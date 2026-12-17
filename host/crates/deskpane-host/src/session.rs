@@ -141,7 +141,13 @@ impl HostRuntime {
         let mut revocations = self.unsaved_revocations(client_id);
         revocations.extend(Credential::of(&st, client_id).map(Withdrawal::Pairing));
         if revocations.is_empty() {
-            return refreshed.map(|()| false);
+            refreshed?;
+            // Already revoked, but perhaps by a process that could not finish.
+            #[cfg(target_os = "linux")]
+            if let Ok(_lock) = self.lock_pairings() {
+                self.forget_consent(client_id)?;
+            }
+            return Ok(false);
         }
         let mut result = Ok(true);
         for revocation in revocations {

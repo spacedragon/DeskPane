@@ -286,9 +286,17 @@ impl HostRuntime {
     /// state themselves. This ends the ones that are already open.
     pub(crate) async fn watch_state(&self) {
         let mut failing = false;
+        #[cfg(target_os = "linux")]
+        let mut swept = false;
         loop {
             tokio::time::sleep(WATCH_INTERVAL).await;
-            let result = self.synchronize(&mut *self.state.lock().await);
+            let mut state = self.state.lock().await;
+            let result = self.synchronize(&mut state);
+            #[cfg(target_os = "linux")]
+            if !swept && result.is_ok() {
+                swept = self.sweep_consent(&state).is_ok();
+            }
+            drop(state);
             if let (Err(e), false) = (&result, failing) {
                 tracing::warn!("cannot synchronize the saved policy: {e}");
             }

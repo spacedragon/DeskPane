@@ -1,7 +1,7 @@
 //! One locally selected pairing. Never retain a PipeWire fd or an input grant
 //! across connections. Only the portal can decide whether to restore consent.
 use super::*;
-use crate::config::{sha256_hex, FileLock, HostState, HostStore};
+use crate::config::{sha256_hex, FileLock, HostState, HostStore, PairedClient};
 use deskpane_protocol::{Hello, SessionRequest};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -38,6 +38,75 @@ fn filename(dir: &Path, client: &str) -> PathBuf {
 
 fn private(meta: &fs::Metadata) -> bool {
     meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
+}
+
+/// What a saved consent belongs to. Changes with the pairing and the options.
+fn scope(
+    host_key: &str,
+    host_id: &str,
+    client: &PairedClient,
+    input: bool,
+    audio: bool,
+) -> io::Result<String> {
+    Ok(sha256_hex(&serde_json::to_vec(&(
+        "kde-monitor-v1",
+        host_key,
+        host_id,
+        &client.client_id,
+        &client.auth_token,
+        input,
+        audio,
+    ))?))
+}
+
+fn host_key(store: &HostStore) -> io::Result<String> {
+    let key = deskpane_iroh::load_secret(&store.dir().join("host_iroh.key"))
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(key.public().to_string())
+}
+
+/// Removes every saved consent that no current pairing can use. The saved
+/// pairings are therefore the record of any cleanup that was not finished, also
+/// by a process that has exited. The caller holds the pairing lock.
+fn sweep(store: &HostStore, state: &HostState) -> io::Result<()> {
+    let dir = store.dir().join("portal");
+    let mut current = None;
+    let mut removed = false;
+    let mut result = Ok(());
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if current.is_none() {
+            let key = host_key(store)?;
+            let mut scopes = std::collections::HashSet::new();
+            for client in &state.paired_clients {
+                for (input, audio) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let scope = scope(&key, &state.host_id, client, input, audio)?;
+                    scopes.insert((filename(store.dir(), &client.client_id), scope));
+                }
+            }
+            current = Some(scopes);
+        }
+        let saved = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()
+            .and_then(|f| serde_json::from_reader::<_, Saved>(f.take(8192)).ok());
+        let keep = saved.is_some_and(|s| {
+            let scopes = current.as_ref().unwrap();
+            scopes.contains(&(path.clone(), s.scope))
+        });
+        if !keep {
+            match fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(e) => result = Err(e),
+            }
+        }
+    }
+    if removed {
+        File::open(&dir)?.sync_all()?;
+    }
+    result
 }
 
 /// Serializes on-demand startup with revocations from other processes. Always
@@ -80,17 +149,7 @@ impl Vault {
         if !private(&directory.metadata()?) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let key = deskpane_iroh::load_secret(&store.dir().join("host_iroh.key"))
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        let scope = sha256_hex(&serde_json::to_vec(&(
-            "kde-monitor-v1",
-            key.public().to_string(),
-            &state.host_id,
-            client,
-            &paired.auth_token,
-            input,
-            audio,
-        ))?);
+        let scope = scope(&host_key(store)?, &state.host_id, paired, input, audio)?;
         Ok(Self {
             directory,
             path,
@@ -179,6 +238,9 @@ impl OnDemand {
         }
         // Other devices may have changed too while this process had no lock.
         *state = saved;
+        if sweep(store, state).is_err() {
+            tracing::warn!("outdated portal consent could not be removed");
+        }
         Ok(Self {
             client: client.into(),
             input,
@@ -329,6 +391,13 @@ impl HostRuntime {
         Ok(())
     }
 
+    /// Finishes consent cleanup that an earlier process could not. Newer consent
+    /// is kept. The caller holds the state lock, so none is being saved.
+    pub(crate) fn sweep_consent(&self, saved: &HostState) -> Result<(), String> {
+        let _lock = self.lock_pairings()?;
+        sweep(&self.store, saved).map_err(|e| e.to_string())
+    }
+
     /// Removes the saved consent of one device. The caller holds the pairing lock.
     pub(crate) fn forget_consent(&self, client: &str) -> Result<(), String> {
         let path = filename(self.store.dir(), client);
@@ -351,7 +420,6 @@ impl HostRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::PairedClient;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn fixture() -> (tempfile::TempDir, HostRuntime) {
@@ -589,6 +657,10 @@ mod tests {
                 rt.store.save_state(&state).unwrap();
             }
             drop(running);
+            if paired_again {
+                let vault = Vault::open(&rt.store, &state, "iroh:a", false, false).unwrap();
+                vault.save("newer".into()).unwrap();
+            }
             let done = async {
                 while !rt.unsaved.lock().unwrap().is_empty() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -602,6 +674,84 @@ mod tests {
             assert_eq!(saved.iter().any(|c| c.client_id == "iroh:a"), paired_again);
             assert_eq!(consent.exists(), paired_again);
         }
+    }
+
+    #[tokio::test]
+    async fn unfinished_consent_cleanup_is_recovered_by_the_next_process() {
+        let (_dir, rt) = fixture();
+        let host = || {
+            HostRuntime::new(
+                HostStore::new(rt.store.dir()).unwrap(),
+                rt.store.load_state().unwrap(),
+                crate::desktop::create_default_backend(false),
+                false,
+                None,
+            )
+        };
+        let consent = |id: &str, token: &str| {
+            let state = rt.store.load_state().unwrap();
+            let vault = Vault::open(&rt.store, &state, id, true, false).unwrap();
+            vault.save(token.into()).unwrap();
+            vault.path.clone()
+        };
+        let removable = |yes: bool| {
+            let mode = if yes { 0o700 } else { 0o500 };
+            let dir = rt.store.dir().join("portal");
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let paired = |id: &str| {
+            let saved = rt.store.load_state().unwrap();
+            saved.paired_clients.iter().any(|c| c.client_id == id)
+        };
+        let (a, b) = (consent("iroh:a", "a"), consent("iroh:b", "b"));
+
+        // The revocation is saved, but this process exits before the cleanup.
+        removable(false);
+        let first = host();
+        assert!(first.revoke_client("iroh:a").await.is_err());
+        drop(first);
+        assert!(!paired("iroh:a") && a.exists());
+        // Repeating it elsewhere must not hide the failure.
+        assert!(host().revoke_client("iroh:a").await.is_err());
+        removable(true);
+        assert!(!host().revoke_client("iroh:a").await.unwrap());
+        assert!(!a.exists() && b.exists());
+
+        // The same, left to the next Host, and the device has paired again.
+        removable(false);
+        assert!(host().revoke_client("iroh:b").await.is_err());
+        let mut state = rt.store.load_state().unwrap();
+        for id in ["iroh:a", "iroh:b"] {
+            state.paired_clients.push(PairedClient {
+                client_id: id.into(),
+                client_name: "fixture".into(),
+                auth_token: "newer".into(),
+                paired_at_unix: 2,
+                clipboard_enabled: false,
+                terminal_enabled: false,
+            });
+        }
+        rt.store.save_state(&state).unwrap();
+        removable(true);
+        let a = consent("iroh:a", "newer");
+        let next = host();
+        let swept = async {
+            while b.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            () = next.watch_state() => unreachable!(),
+            result = tokio::time::timeout(Duration::from_secs(10), swept) => result.unwrap(),
+        }
+        assert!(a.exists());
+
+        // On-demand startup recovers as well and keeps its own consent.
+        fs::write(&b, "outdated").unwrap();
+        let mut state = rt.store.load_state().unwrap();
+        let policy = OnDemand::new(&rt.store, &mut state, "iroh:a", true, false).unwrap();
+        assert!(!b.exists());
+        assert_eq!(policy.vault.take().unwrap().as_deref(), Some("newer"));
     }
 
     /// Pairs over a connection, as a device does. Returns the new credential.
