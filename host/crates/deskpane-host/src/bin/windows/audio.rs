@@ -29,11 +29,41 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// Opens the scene source, and tries again later while that fails. The probe can
+/// live as long as a whole session, so one failure must not disable detection.
+struct SceneReader<F> {
+    open: F,
+    read: Option<Source>,
+    retry: Instant,
+}
+
+impl<F: FnMut() -> std::result::Result<Source, String>> SceneReader<F> {
+    const RETRY: Duration = Duration::from_secs(1);
+
+    fn new(open: F, now: Instant) -> Self {
+        Self {
+            open,
+            read: None,
+            retry: now,
+        }
+    }
+
+    fn sample(&mut self, now: Instant) -> Snapshot {
+        if self.read.is_none() && now >= self.retry {
+            self.retry = now + Self::RETRY;
+            self.read = (self.open)()
+                .inspect_err(|e| tracing::debug!("scene source is unavailable: {e}"))
+                .ok();
+        }
+        self.read.as_ref().map(|read| read()).unwrap_or_default()
+    }
+}
+
 // This role has no access to HostRuntime. A request/response heartbeat
 // prevents queued old defaults from renewing the lease after a stall.
 pub(super) fn report_default() -> Result<()> {
     let id = session()?;
-    let scene = deskpane_host::scene::source().ok();
+    let mut scene = SceneReader::new(deskpane_host::scene::source, Instant::now());
     runtime()?.block_on(async {
         let mut pipe = connect(Channel::Audio)?;
         while timeout(LEASE * 2, pipe.read_u8()).await?? == 1
@@ -44,7 +74,7 @@ pub(super) fn report_default() -> Result<()> {
                 .unwrap_or_default();
             pipe.write_u16(device.len() as u16).await?;
             pipe.write_all(device.as_bytes()).await?;
-            let snapshot = scene.as_ref().map(|read| read()).unwrap_or_default();
+            let snapshot = scene.sample(Instant::now());
             let payload = serde_json::to_vec(&snapshot).map_err(io::Error::other)?;
             pipe.write_u16(payload.len() as u16).await?;
             pipe.write_all(&payload).await?;
@@ -250,4 +280,37 @@ fn launch() -> std::result::Result<Arc<Shared>, String> {
         let sample = rx.borrow();
         sample.clone().filter(|(sent, _, _)| sent.elapsed() < LEASE)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_scene_source_is_opened_again_and_then_kept() {
+        let live: Snapshot = serde_json::from_str(r#"{"app":7}"#).unwrap();
+        let json = |s: Snapshot| serde_json::to_string(&s).unwrap();
+        let mut attempts = 0;
+        let start = Instant::now();
+        let mut reader = SceneReader::new(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    return Err("no thread".into());
+                }
+                Ok(Box::new(move || live) as Source)
+            },
+            start,
+        );
+        let mut app_at = |ms| json(reader.sample(start + Duration::from_millis(ms)));
+        let empty = json(Snapshot::default());
+        // Heartbeats between attempts do not hammer a failing system.
+        for ms in [0, 125, 999, 1000, 1125] {
+            assert_eq!(app_at(ms), empty, "{ms} ms");
+        }
+        for ms in [2000, 2125, 5000] {
+            assert_eq!(app_at(ms), json(live), "{ms} ms");
+        }
+        assert_eq!(attempts, 3, "a working source is never replaced");
+    }
 }
