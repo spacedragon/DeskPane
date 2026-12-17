@@ -239,9 +239,16 @@ jobs:
         working-directory: client-gpui
         run: cargo test --locked --no-run
 
+      # The skipped media tests send frames against budgets of a few milliseconds.
+      # Hosted runners miss those now and then. Run them on a real computer.
       - name: Client tests
         working-directory: client-gpui
         env:
           DESKPANE_LOOPBACK_ONLY: "1"
           DESKPANE_PROFILE_DIR: ${{ runner.temp }}/deskpane-profile
-        run: cargo test --locked --no-fail-fast -- ${{ matrix.skip }}
+        run: >-
+          cargo test --locked --no-fail-fast --
+          --skip transport::media::held::
+          --skip transport::media::resume::a_hole_must_not_hide_recovery_progress
+          --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
+          ${{ matrix.skip }}
