@@ -217,6 +217,8 @@ jobs:
             os: macos-26
           - name: Windows
             os: windows-2025
+            # Windows Server has no HEVC encoder to make the test picture with.
+            skip: --skip end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_slot
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -242,4 +244,4 @@ jobs:
         env:
           DESKPANE_LOOPBACK_ONLY: "1"
           DESKPANE_PROFILE_DIR: ${{ runner.temp }}/deskpane-profile
-        run: cargo test --locked --no-fail-fast
+        run: cargo test --locked --no-fail-fast -- ${{ matrix.skip }}
