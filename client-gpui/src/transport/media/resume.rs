@@ -7,7 +7,7 @@ use deskpane_iroh::{
 use tokio::time::{sleep, timeout};
 
 pub(super) async fn pair() -> (Endpoint, Endpoint, Connection, Connection) {
-    deskpane_iroh::keep_com_alive();
+    deskpane_iroh::keep_com_alive().unwrap();
     let ep = || {
         Endpoint::builder(presets::Minimal)
             .clear_ip_transports()

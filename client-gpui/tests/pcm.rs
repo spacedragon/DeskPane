@@ -17,7 +17,7 @@ async fn pcm_quic_to_player_reorder_loss_and_stream_fence() {
         let builder = Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
             .alpns(vec![ALPN_V2.to_vec()]);
-        deskpane_iroh::confine(builder, RelayMode::Disabled, 0)
+        deskpane_iroh::confine(builder, RelayMode::Disabled, 0).unwrap()
     };
     let a = endpoint().bind().await.unwrap();
     let b = endpoint().bind().await.unwrap();

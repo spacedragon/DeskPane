@@ -138,6 +138,7 @@ impl IrohTransport {
             .transport_config(media_transport_config())
             .secret_key(secret);
         let endpoint = deskpane_iroh::confine(builder, mode, 0)
+            .map_err(|e| e.to_string())?
             .bind()
             .await
             .map_err(|e| e.to_string())?;

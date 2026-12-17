@@ -38,6 +38,7 @@ async fn listener(key: SecretKey, mode: RelayMode) -> Endpoint {
         mode,
         0,
     )
+    .unwrap()
     .bind()
     .await
     .unwrap()

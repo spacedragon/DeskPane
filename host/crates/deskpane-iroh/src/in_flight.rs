@@ -251,11 +251,11 @@ mod tests {
     async fn loopback_pair() -> (Endpoint, Endpoint, Connection, Connection) {
         let server = crate::confine(Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
-            .alpns(vec![ALPN_V2.to_vec()]), RelayMode::Disabled, 0).bind()
+            .alpns(vec![ALPN_V2.to_vec()]), RelayMode::Disabled, 0).unwrap().bind()
             .await
             .unwrap();
         let client = crate::confine(Endpoint::builder(presets::Minimal)
-            .transport_config(media_transport_config()), RelayMode::Disabled, 0).bind()
+            .transport_config(media_transport_config()), RelayMode::Disabled, 0).unwrap().bind()
             .await
             .unwrap();
         let addr = server.addr();

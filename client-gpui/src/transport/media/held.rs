@@ -56,6 +56,7 @@ async fn run(size: usize, plan: Recovery) {
             RelayMode::Disabled,
             0,
         )
+        .unwrap()
         .bind()
     };
     let (server, client) = (ep().await.unwrap(), ep().await.unwrap());
