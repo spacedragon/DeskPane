@@ -202,3 +202,44 @@ jobs:
           cargo build --locked --release --bins -p deskpane-host
           test -f target/release/deskpane.exe
           target/release/deskpane-host.exe --version
+
+  client:
+    name: Shared client (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-26
+          - name: Windows
+            os: windows-2025
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: client-gpui
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Also builds the application itself.
+      - name: Build the client and its tests
+        working-directory: client-gpui
+        run: cargo test --locked --no-run
+
+      - name: Client tests
+        working-directory: client-gpui
+        env:
+          DESKPANE_LOOPBACK_ONLY: "1"
+          DESKPANE_PROFILE_DIR: ${{ runner.temp }}/deskpane-profile
+        run: cargo test --locked --no-fail-fast
