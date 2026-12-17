@@ -464,6 +464,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(header.valid_audio(payload.len()));
+        assert_eq!(header.audio_codec(), Some(AudioCodec::PcmS16le));
+        assert_eq!(header.stream_id, 1);
+        assert!(header.frame_seq > 1, "earlier frames were held back");
         stream.stop();
         a.close().await;
         b.close().await;
