@@ -108,6 +108,32 @@ impl Fixture {
     }
 }
 
+/// The Host never opens a terminal as Administrator, which is how some CI runners
+/// work. There, require that exact refusal through the real client instead.
+async fn refused_as_administrator(fixture: &Fixture) -> bool {
+    #[cfg(windows)]
+    if deskpane_host::elevation::is_process_elevated().unwrap() {
+        let host = fixture.listen().await;
+        let record = fixture.record(host.local_addr.port(), "mac");
+        let mut tab = Tab::new(record, "mac", fixture.transport());
+        loop {
+            match tab.next().await {
+                TerminalClientEvent::Connecting => {}
+                TerminalClientEvent::Disconnected {
+                    reason,
+                    code: Some(ErrorCode::TerminalUnavailable),
+                    retryable: false,
+                } if reason.contains("Administrator privileges") => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(fixture.runtime.terminals.session_count(), 0);
+        return true;
+    }
+    let _ = fixture;
+    false
+}
+
 /// What a tab of the terminal window does, without the window.
 struct Tab {
     connection: TerminalConnection,
@@ -223,6 +249,9 @@ async fn proxy(host_port: u16) -> (u16, watch::Sender<u32>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn tabs_are_independent_and_closing_ends_the_shell() {
     let fixture = Fixture::new();
+    if refused_as_administrator(&fixture).await {
+        return;
+    }
     let server = fixture.listen().await;
     let port = server.local_addr.port();
     let transport = fixture.transport();
@@ -293,6 +322,9 @@ async fn tabs_are_independent_and_closing_ends_the_shell() {
 #[tokio::test(flavor = "multi_thread")]
 async fn lost_connection_resumes_the_same_shell_without_replaying() {
     let fixture = Fixture::new();
+    if refused_as_administrator(&fixture).await {
+        return;
+    }
     let server = fixture.listen().await;
     let (port, cut) = proxy(server.local_addr.port()).await;
     let mut tab = Tab::new(fixture.record(port, "mac"), "mac", fixture.transport());
@@ -390,6 +422,9 @@ async fn refusals_are_final_and_name_their_cause() {
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_input_is_rejected_whole_and_long_pastes_arrive() {
     let fixture = Fixture::new();
+    if refused_as_administrator(&fixture).await {
+        return;
+    }
     let server = fixture.listen().await;
     let port = server.local_addr.port();
     let mut tab = Tab::new(fixture.record(port, "mac"), "mac", fixture.transport());
@@ -422,6 +457,9 @@ async fn oversized_input_is_rejected_whole_and_long_pastes_arrive() {
 #[tokio::test(flavor = "multi_thread")]
 async fn iroh_tabs_share_one_identity_and_close_separately() {
     let fixture = Fixture::new();
+    if refused_as_administrator(&fixture).await {
+        return;
+    }
     let transport = fixture.transport();
     let server = IrohServer::start(fixture.runtime.clone())
         .await
