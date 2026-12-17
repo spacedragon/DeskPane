@@ -5,7 +5,10 @@
 use deskpane_iroh::{confine, iroh::endpoint::presets, Endpoint, RelayMode, LOOPBACK_VAR};
 use std::{
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -45,10 +48,16 @@ fn media_threads_may_end_during_the_route_query() {
 
 fn bind_while_media_threads_come_and_go() {
     let stop = AtomicBool::new(false);
+    let started = Barrier::new(3);
     thread::scope(|scope| {
         for hold in [1, 2] {
-            let stop = &stop;
+            let (stop, started) = (&stop, &started);
             scope.spawn(move || {
+                unsafe {
+                    assert!(CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) >= 0);
+                    started.wait();
+                    CoUninitialize();
+                }
                 while !stop.load(Ordering::SeqCst) {
                     unsafe {
                         assert!(CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) >= 0);
@@ -59,6 +68,7 @@ fn bind_while_media_threads_come_and_go() {
                 }
             });
         }
+        started.wait();
         // Binding waits for the query.
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0)
