@@ -163,10 +163,49 @@ impl HostRuntime {
             .collect()
     }
 
-    /// A new pairing was saved, which replaced the old credential for good.
-    pub(crate) fn forget_withdrawals(&self, client_id: &str) {
-        let mut unsaved = self.unsaved.lock().unwrap();
-        unsaved.retain(|w| w.credential().is_none_or(|c| c.client_id != client_id));
+    /// Saves a new pairing. One that replaces a saved credential needs the same
+    /// lock as a revocation and removes the old portal consent first. If either
+    /// fails, the old pairing stays as it was and pairing can be repeated.
+    /// `only_new` refuses a device that is still paired, with `false`.
+    pub(crate) fn pair(
+        &self,
+        current: &mut HostState,
+        client: PairedClient,
+        only_new: bool,
+    ) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        let lock = self.lock_pairings();
+        let id = client.client_id.clone();
+        // A device whose revocation is not saved yet is no longer paired.
+        let revoked = self.unsaved_revocations(&id);
+        let failure = std::cell::OnceCell::<String>::new();
+        let saved = self.change_state(current, |latest| {
+            if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
+                if only_new && !revoked.contains(&old) {
+                    return None;
+                }
+                #[cfg(target_os = "linux")]
+                if let Err(e) = lock
+                    .as_ref()
+                    .map_or_else(|refused| Err(refused.clone()), |_| self.forget_consent(&id))
+                {
+                    let _ = failure.set(e);
+                    return None;
+                }
+            }
+            latest.paired_clients.retain(|c| c.client_id != id);
+            latest.paired_clients.push(client);
+            Some(())
+        })?;
+        if let Some(e) = failure.into_inner() {
+            return Err(e);
+        }
+        if saved.is_some() {
+            // They named the credential that is now gone for good.
+            let mut unsaved = self.unsaved.lock().unwrap();
+            unsaved.retain(|w| w.credential().is_none_or(|c| c.client_id != id));
+        }
+        Ok(saved.is_some())
     }
 
     fn synchronize(&self, current: &mut HostState) -> Result<(), String> {
@@ -189,14 +228,10 @@ impl HostRuntime {
                 .find(|c| c.client_id == old.client_id && c.auth_token == old.auth_token);
             match kept {
                 None => {
-                    // Only the holder of the portal lock removes saved consent.
+                    // Saved consent is removed by `persist` and `pair`, which
+                    // hold the lock for it.
                     #[cfg(target_os = "linux")]
-                    if self
-                        .disable_linux_share(Some(&old.client_id), self.on_demand.is_some())
-                        .is_err()
-                    {
-                        tracing::warn!("previous portal consent could not be removed");
-                    }
+                    let _ = self.disable_linux_share(Some(&old.client_id), false);
                     self.terminals.close_client(&old.client_id);
                     let _ = self
                         .control_tx

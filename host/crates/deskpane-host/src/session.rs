@@ -631,37 +631,18 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
                 return;
             }
         }
-        #[cfg(target_os = "linux")]
-        let replaces = Credential::of(&current, &client_id).is_some();
-        // A device whose revocation is not saved yet may pair again.
-        let revoked = runtime.unsaved_revocations(&client_id);
+        let client = PairedClient {
+            client_id: client_id.clone(),
+            client_name: client_name.clone(),
+            auth_token: token.clone(),
+            clipboard_enabled: false,
+            terminal_enabled: false,
+            paired_at_unix: now_unix_secs(),
+        };
         // Replacing a credential ends the sessions that used the old one.
-        let result = runtime.change_state(&mut current, |latest| {
-            let paired = Credential::of(latest, &client_id).map(Withdrawal::Pairing);
-            if lan.is_some() && paired.is_some_and(|p| !revoked.contains(&p)) {
-                return None;
-            }
-            latest.paired_clients.retain(|c| c.client_id != client_id);
-            latest.paired_clients.push(PairedClient {
-                client_id: client_id.clone(),
-                client_name: client_name.clone(),
-                auth_token: token.clone(),
-                clipboard_enabled: false,
-                terminal_enabled: false,
-                paired_at_unix: now_unix_secs(),
-            });
-            Some(())
-        });
-        match result {
-            Ok(None) => return,
-            Ok(Some(())) => {
-                runtime.forget_withdrawals(&client_id);
-                #[cfg(target_os = "linux")]
-                if replaces && runtime.disable_linux_share(Some(&client_id), true).is_err() {
-                    tracing::warn!("previous portal consent could not be removed");
-                }
-                true
-            }
+        match runtime.pair(&mut current, client, lan.is_some()) {
+            Ok(true) => true,
+            Ok(false) => return,
             Err(e) => {
                 tracing::error!("failed to save paired client: {e}");
                 false

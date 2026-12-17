@@ -581,7 +581,7 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
     .await
     .unwrap();
 
-    // A failed write withdraws at once, is saved later, and never grants.
+    // A failure to save withdraws at once, is saved later, and never grants.
     let toggle =
         |enabled| WireMessage::v1(MessageBody::ClipboardToggle(ClipboardToggle { enabled }));
     write_message(&mut client, &toggle(true)).await.unwrap();
@@ -602,6 +602,33 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
     .await
     .unwrap();
     assert!(!accepts!() && saved("b"));
+
+    // The same when the state can still be read but not written.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let writable = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(tmp.path(), mode).unwrap()
+        };
+        write_message(&mut client, &toggle(true)).await.unwrap();
+        assert!(accepts!() && saved("a"));
+        writable(0o500);
+        write_message(&mut client, &toggle(false)).await.unwrap();
+        assert!(!accepts!());
+        write_message(&mut client, &toggle(true)).await.unwrap();
+        assert!(!accepts!());
+        assert!(saved("a") && saved("b"));
+        writable(0o700);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while saved("a") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!accepts!() && saved("b"));
+    }
     server.shutdown().await;
 }
 

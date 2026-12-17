@@ -277,7 +277,7 @@ impl HostRuntime {
             Ok(file) => Ok(Some(file)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(
                 "another Host is sharing on demand from this state directory. Nothing was saved. \
-                 Use revoke <id> in its console or stop it first"
+                 Make the change in its console or stop it first"
                     .into(),
             ),
             Err(e) => Err(format!("could not lock the pairing state: {e}")),
@@ -324,23 +324,27 @@ impl HostRuntime {
             }
         }
         if forget {
-            let id = client.ok_or("forget requires an on-demand Host")?;
-            let path = filename(self.store.dir(), id);
-            let dir = path.parent().unwrap();
-            match dir.symlink_metadata() {
-                Ok(meta) if meta.is_dir() && private(&meta) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                _ => return Err("cannot verify private portal directory".into()),
-            }
-            match fs::remove_file(&path) {
-                Ok(()) => File::open(dir)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|_| "could not sync portal directory")?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(_) => return Err("could not remove portal consent".into()),
-            }
+            self.forget_consent(client.ok_or("forget requires an on-demand Host")?)?;
         }
         Ok(())
+    }
+
+    /// Removes the saved consent of one device. The caller holds the pairing lock.
+    pub(crate) fn forget_consent(&self, client: &str) -> Result<(), String> {
+        let path = filename(self.store.dir(), client);
+        let dir = path.parent().unwrap();
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() && private(&meta) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => return Err("cannot verify private portal directory".into()),
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => File::open(dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| "could not sync portal directory".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("could not remove portal consent".into()),
+        }
     }
 }
 
@@ -556,6 +560,13 @@ mod tests {
         fs::rename(&path, &kept).unwrap();
         assert!(rt.revoke_client("iroh:a").await.is_err());
         fs::rename(&kept, &path).unwrap();
+        // And when the state can be read but not written.
+        let writable =
+            |mode| fs::set_permissions(rt.store.dir(), fs::Permissions::from_mode(mode)).unwrap();
+        writable(0o500);
+        assert!(rt.revoke_client("iroh:a").await.is_err());
+        writable(0o700);
+        assert_eq!(ids(), ["iroh:a", "iroh:b"]);
         assert!(consent.exists());
         assert!(rt.revoke_client("iroh:a").await.unwrap());
         assert_eq!(ids(), ["iroh:b"]);
@@ -591,6 +602,81 @@ mod tests {
             assert_eq!(saved.iter().any(|c| c.client_id == "iroh:a"), paired_again);
             assert_eq!(consent.exists(), paired_again);
         }
+    }
+
+    /// Pairs over a connection, as a device does. Returns the new credential.
+    async fn pair(rt: &Arc<HostRuntime>, id: &str) -> Option<String> {
+        use deskpane_protocol::{read_message, write_message, MessageBody, WireMessage};
+        let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
+        let (mut client, server) = tokio::io::duplex(4096);
+        let host = tokio::spawn(crate::session::handle_connection(server, rt.clone()));
+        let request = MessageBody::PairRequest(deskpane_protocol::PairRequest {
+            pairing_code: code,
+            client_id: id.into(),
+            client_name: "fixture".into(),
+        });
+        write_message(&mut client, &WireMessage::v1(request))
+            .await
+            .unwrap();
+        let reply = read_message(&mut client).await.unwrap().unwrap().body;
+        host.await.unwrap();
+        let MessageBody::PairResponse(response) = reply else {
+            panic!("expected a pairing response, got {reply:?}")
+        };
+        assert_eq!(response.approved, response.auth_token.is_some());
+        response.auth_token
+    }
+
+    #[tokio::test]
+    async fn pairing_again_replaces_the_saved_credential_and_its_consent() {
+        let (_dir, mut rt) = fixture();
+        rt.auto_approve_pairing = true;
+        let rt = Arc::new(rt);
+        // Paired by another process, which also revoked a device, after this
+        // one had read the pairings.
+        let mut saved = rt.store.load_state().unwrap();
+        saved.paired_clients.remove(1);
+        saved.paired_clients[0].client_id = "tls".into();
+        rt.store.save_state(&saved).unwrap();
+        let running = OnDemand::new(&rt.store, &mut saved, "tls", false, false).unwrap();
+        running.vault.save("consent".into()).unwrap();
+        let consent = running.vault.path.clone();
+        let tokens = || -> Vec<(String, String)> {
+            let saved = rt.store.load_state().unwrap();
+            let clients = saved.paired_clients.into_iter();
+            clients.map(|c| (c.client_id, c.auth_token)).collect()
+        };
+        let before = tokens();
+
+        // Refused while an on-demand Host uses the pairing, unlike a new device.
+        assert!(pair(&rt, "tls").await.is_none());
+        assert!(tokens() == before && consent.exists());
+        let new = pair(&rt, "new").await.unwrap();
+        assert!(tokens()[1] == ("new".into(), new) && consent.exists());
+        assert!(rt.revoke_client("new").await.is_err());
+        drop(running);
+        assert!(rt.revoke_client("new").await.unwrap());
+
+        // Refused while the old consent cannot be removed.
+        fs::remove_file(&consent).unwrap();
+        fs::create_dir(&consent).unwrap();
+        assert!(pair(&rt, "tls").await.is_none());
+        assert_eq!(tokens(), before);
+        fs::remove_dir(&consent).unwrap();
+        fs::write(&consent, "consent").unwrap();
+
+        let token = pair(&rt, "tls").await.unwrap();
+        assert_ne!(token, before[0].1);
+        assert_eq!(tokens(), [("tls".to_string(), token.clone())]);
+        assert!(!consent.exists());
+
+        // Consent given to the new pairing survives a later cleanup.
+        let mut state = rt.store.load_state().unwrap();
+        let running = OnDemand::new(&rt.store, &mut state, "tls", false, false).unwrap();
+        running.vault.save("newer".into()).unwrap();
+        drop(running);
+        rt.refresh_state(&mut *rt.state.lock().await).unwrap();
+        assert!(consent.exists() && rt.unsaved.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
