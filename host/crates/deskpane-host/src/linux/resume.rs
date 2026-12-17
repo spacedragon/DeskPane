@@ -523,6 +523,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unsaved_revocation_is_retried_with_its_lock_and_cleanup() {
+        let (_dir, mut rt) = fixture();
+        let ids = || -> Vec<String> {
+            let saved = rt.store.load_state().unwrap();
+            saved
+                .paired_clients
+                .into_iter()
+                .map(|c| c.client_id)
+                .collect()
+        };
+        let mut state = rt.store.load_state().unwrap();
+        let running = OnDemand::new(&rt.store, &mut state, "iroh:a", false, false).unwrap();
+        running.vault.save("consent".into()).unwrap();
+        let consent = running.vault.path.clone();
+
+        assert!(rt.revoke_client("iroh:a").await.is_err());
+        // It holds on this Host, but no other change may save it, and neither
+        // may a retry while the on-demand Host runs.
+        rt.set_control_enabled(true).await.unwrap();
+        assert!(rt.set_terminal_enabled("iroh:b", true).await.unwrap());
+        assert!(!rt.set_terminal_enabled("iroh:a", true).await.unwrap());
+        assert!(rt.revoke_client("iroh:a").await.is_err());
+        assert_eq!(rt.state.lock().await.paired_clients.len(), 1);
+        assert_eq!(ids(), ["iroh:a", "iroh:b"]);
+        assert!(consent.exists());
+
+        drop(running);
+        // The same when writing fails while the lock is free.
+        let path = rt.store.dir().join("host_state.json");
+        let kept = path.with_extension("kept");
+        fs::rename(&path, &kept).unwrap();
+        assert!(rt.revoke_client("iroh:a").await.is_err());
+        fs::rename(&kept, &path).unwrap();
+        assert!(consent.exists());
+        assert!(rt.revoke_client("iroh:a").await.unwrap());
+        assert_eq!(ids(), ["iroh:b"]);
+        assert!(!consent.exists());
+        assert!(!rt.revoke_client("iroh:a").await.unwrap());
+        assert!(rt.unsaved.get_mut().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_watcher_finishes_a_revocation_but_spares_a_new_pairing() {
+        for paired_again in [false, true] {
+            let (_dir, rt) = fixture();
+            let mut state = rt.store.load_state().unwrap();
+            let running = OnDemand::new(&rt.store, &mut state, "iroh:a", false, false).unwrap();
+            running.vault.save("consent".into()).unwrap();
+            let consent = running.vault.path.clone();
+            assert!(rt.revoke_client("iroh:a").await.is_err());
+            if paired_again {
+                state.paired_clients[0].auth_token = "new".into();
+                rt.store.save_state(&state).unwrap();
+            }
+            drop(running);
+            let done = async {
+                while !rt.unsaved.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                () = rt.watch_state() => unreachable!(),
+                result = tokio::time::timeout(Duration::from_secs(10), done) => result.unwrap(),
+            }
+            let saved = rt.store.load_state().unwrap().paired_clients;
+            assert_eq!(saved.iter().any(|c| c.client_id == "iroh:a"), paired_again);
+            assert_eq!(consent.exists(), paired_again);
+        }
+    }
+
+    #[tokio::test]
     async fn on_demand_startup_adopts_changes_to_other_devices() {
         let (_dir, mut rt) = fixture();
         assert!(rt.set_terminal_enabled("iroh:b", true).await.unwrap());

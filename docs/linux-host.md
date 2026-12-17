@@ -84,7 +84,7 @@ quit
 
 `terminal deny` and `revoke` immediately end all terminals of that device, both connected and retained after a disconnect. `control off` pauses remote control and closes all terminals. After control is enabled again, existing terminals do not come back by themselves. The client has to create new ones or reconnect.
 
-If saving the state fails, revoking and pausing still close running terminals, but a restart may load the old permissions. Fix the storage problem and confirm that the policy was saved before restarting.
+If saving the state fails, revoking and pausing still take effect on this Host and close running terminals. The running Host tries to save them again every second, and repeating the command reports whether that works. A restart before they are saved loads the old permissions. Fix the storage problem and confirm that the policy was saved before restarting.
 
 Several processes may use one state directory, for example a running `serve` and a one-shot `revoke` or `terminal` command. Every change is applied to the latest saved state under a short lock on `host_state.lock`, so processes do not undo each other's changes. A running Host reads the saved state for every new connection and checks it once per second. A revocation, a new pairing or a withdrawn permission saved by another process therefore also ends the affected open sessions, while other devices stay connected. On-demand mode below is stricter and refuses a `revoke` from another process. If the saved state cannot be read, the Host refuses new connections. All processes that share a state directory must run a version with this behavior, so update and restart a running Host first.
 

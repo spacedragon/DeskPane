@@ -20,7 +20,7 @@ use crate::pairing::Decision;
 use crate::pairing::{
     constant_time_eq, generate_auth_token, ActivePairingWindow, PendingPairingApproval,
 };
-use crate::policy::Withdrawal;
+use crate::policy::{Credential, Withdrawal};
 use crate::video_stream::{default_video_stream_provider, ActiveVideoStream, VideoStreamProvider};
 
 #[derive(Debug, Clone)]
@@ -132,31 +132,22 @@ impl HostRuntime {
         code_out
     }
 
+    /// Returns whether the device was paired. After an error the device stays
+    /// locked out of this Host, and calling this again retries the save.
     pub async fn revoke_client(&self, client_id: &str) -> Result<bool, String> {
         let mut st = self.state.lock().await;
         // The device may have been paired again by another process.
         let refreshed = self.refresh_state(&mut st);
-        let Some(auth_token) = auth_token(&st, client_id) else {
+        let mut revocations = self.unsaved_revocations(client_id);
+        revocations.extend(Credential::of(&st, client_id).map(Withdrawal::Pairing));
+        if revocations.is_empty() {
             return refreshed.map(|()| false);
-        };
-        #[cfg(target_os = "linux")]
-        let lock = self.lock_pairings();
-        // Fail closed in memory even if the state directory became unwritable.
-        self.withdraw(
-            &mut st,
-            Withdrawal::Pairing {
-                client_id: client_id.to_string(),
-                auth_token,
-            },
-        );
-        #[cfg(target_os = "linux")]
-        let _lock = lock?;
-        #[cfg(target_os = "linux")]
-        let forgotten = self.disable_linux_share(Some(client_id), true);
-        self.save_withdrawals(&mut st)?;
-        #[cfg(target_os = "linux")]
-        forgotten?;
-        Ok(true)
+        }
+        let mut result = Ok(true);
+        for revocation in revocations {
+            result = result.and(self.withdraw(&mut st, revocation).map(|()| true));
+        }
+        result
     }
 
     /// Terminal permission is granted per paired device on the Host, and is
@@ -167,30 +158,41 @@ impl HostRuntime {
         enabled: bool,
     ) -> Result<bool, String> {
         let mut st = self.state.lock().await;
-        if enabled {
-            // A grant that was not saved does not take effect.
-            let granted = self.change_state(&mut st, |latest| {
-                latest
-                    .paired_clients
-                    .iter_mut()
-                    .find(|c| c.client_id == client_id)
-                    .map(|c| c.terminal_enabled = true)
-            })?;
-            return Ok(granted.is_some());
-        }
         let refreshed = self.refresh_state(&mut st);
-        let Some(auth_token) = auth_token(&st, client_id) else {
+        let Some(device) = Credential::of(&st, client_id) else {
             return refreshed.map(|()| false);
         };
-        self.withdraw(
-            &mut st,
-            Withdrawal::Terminal {
-                client_id: client_id.to_string(),
-                auth_token,
-            },
-        );
-        self.save_withdrawals(&mut st)?;
-        Ok(true)
+        let withdrawal = Withdrawal::Terminal(device.clone());
+        if enabled {
+            return self.grant(&mut st, withdrawal, |latest| {
+                device.find(latest).map(|c| c.terminal_enabled = true)
+            });
+        }
+        self.withdraw(&mut st, withdrawal).map(|()| true)
+    }
+
+    /// Clipboard sharing of one device, as chosen by the holder of this
+    /// credential. Returns whether it is still paired.
+    pub async fn set_clipboard_enabled(
+        &self,
+        client_id: &str,
+        auth_token: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let mut st = self.state.lock().await;
+        let refreshed = self.refresh_state(&mut st);
+        let device = Credential::of(&st, client_id)
+            .filter(|c| constant_time_eq(c.auth_token.as_bytes(), auth_token.as_bytes()));
+        let Some(device) = device else {
+            return refreshed.map(|()| false);
+        };
+        let withdrawal = Withdrawal::DeviceClipboard(device.clone());
+        if enabled {
+            return self.grant(&mut st, withdrawal, |latest| {
+                device.find(latest).map(|c| c.clipboard_enabled = true)
+            });
+        }
+        self.withdraw(&mut st, withdrawal).map(|()| true)
     }
 
     /// Checked when a terminal opens or resumes and again whenever pairing,
@@ -230,14 +232,13 @@ impl HostRuntime {
         let mut st = self.state.lock().await;
         if enabled {
             return self
-                .change_state(&mut st, |latest| {
+                .grant(&mut st, Withdrawal::Control, |latest| {
                     latest.control_enabled = true;
                     Some(())
                 })
                 .map(|_| ());
         }
-        self.withdraw(&mut st, Withdrawal::Control);
-        self.save_withdrawals(&mut st)
+        self.withdraw(&mut st, Withdrawal::Control)
     }
 
     /// Service and foreground Host only: the local switch for every device.
@@ -245,14 +246,13 @@ impl HostRuntime {
         let mut st = self.state.lock().await;
         if allowed {
             return self
-                .change_state(&mut st, |latest| {
+                .grant(&mut st, Withdrawal::Clipboard, |latest| {
                     latest.clipboard_blocked = false;
                     Some(())
                 })
                 .map(|_| ());
         }
-        self.withdraw(&mut st, Withdrawal::Clipboard);
-        self.save_withdrawals(&mut st)
+        self.withdraw(&mut st, Withdrawal::Clipboard)
     }
 
     pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, String> {
@@ -274,14 +274,6 @@ impl HostRuntime {
             .send(HostControlCommand::SelectDisplay(found.id.clone()));
         Ok(found)
     }
-}
-
-fn auth_token(state: &HostState, client_id: &str) -> Option<String> {
-    state
-        .paired_clients
-        .iter()
-        .find(|c| c.client_id == client_id)
-        .map(|c| c.auth_token.clone())
 }
 
 /// Whether the credential of this connection is still the paired one.
@@ -639,10 +631,14 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
                 return;
             }
         }
-        let replaces = auth_token(&current, &client_id).is_some();
+        #[cfg(target_os = "linux")]
+        let replaces = Credential::of(&current, &client_id).is_some();
+        // A device whose revocation is not saved yet may pair again.
+        let revoked = runtime.unsaved_revocations(&client_id);
         // Replacing a credential ends the sessions that used the old one.
         let result = runtime.change_state(&mut current, |latest| {
-            if lan.is_some() && auth_token(latest, &client_id).is_some() {
+            let paired = Credential::of(latest, &client_id).map(Withdrawal::Pairing);
+            if lan.is_some() && paired.is_some_and(|p| !revoked.contains(&p)) {
                 return None;
             }
             latest.paired_clients.retain(|c| c.client_id != client_id);
@@ -659,6 +655,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
         match result {
             Ok(None) => return,
             Ok(Some(())) => {
+                runtime.forget_withdrawals(&client_id);
                 #[cfg(target_os = "linux")]
                 if replaces && runtime.disable_linux_share(Some(&client_id), true).is_err() {
                     tracing::warn!("previous portal consent could not be removed");
@@ -1129,15 +1126,17 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ClipboardToggle(toggle) if supports_clipboard => {
-                                clipboard_enabled = toggle.enabled;
+                                let saved = runtime
+                                    .set_clipboard_enabled(&hello.client_id, &hello.auth_token, toggle.enabled)
+                                    .await;
+                                // Turning it on counts only once it is saved.
+                                clipboard_enabled = toggle.enabled && matches!(saved, Ok(true));
+                                if let Err(e) = saved {
+                                    tracing::warn!("clipboard permission could not be saved: {e}");
+                                }
                                 if let Some(bridge) = bridge {
                                     bridge.requested(clipboard_enabled);
                                 }
-                                let mut st = runtime.state.lock().await;
-                                let _ = runtime.change_state(&mut st, |latest| {
-                                    paired(latest, &hello)?.clipboard_enabled = clipboard_enabled;
-                                    Some(())
-                                });
                             }
                             MessageBody::ClipboardUpdate(update) => {
                                 let (mut ack, should_write) = clipboard.handle_remote_update(&update, clipboard_enabled);
@@ -1549,8 +1548,14 @@ async fn handle_control_session<S>(
                             ).await;
                             break;
                         }
-                        HostControlCommand::SetClipboardEnabled { client_id, enabled } if client_id == hello.client_id => {
-                            clipboard_enabled = enabled;
+                        HostControlCommand::SetClipboardEnabled { client_id, .. } if client_id == hello.client_id => {
+                            // The message may be older than a toggle of this session.
+                            let enabled = paired(&mut *runtime.state.lock().await, &hello)
+                                .is_some_and(|c| c.clipboard_enabled);
+                            clipboard_enabled = enabled && supports_clipboard;
+                            if let Some(bridge) = bridge {
+                                bridge.requested(clipboard_enabled);
+                            }
                         }
                         HostControlCommand::RefreshDisplays => {
                             if let Ok(latest) = desktop.list_displays() {

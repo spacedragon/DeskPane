@@ -2,49 +2,75 @@
 //! Host processes and one-shot commands change too.
 use std::time::Duration;
 
-use crate::config::HostState;
+use crate::config::{HostState, PairedClient};
 use crate::session::{HostControlCommand, HostRuntime};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// A permission taken away locally. It applies at once and stays applied on top
-/// of whatever the state file says until a save succeeds.
+/// A permission taken away on this Host. It applies at once, whatever the state
+/// file says, and until it has been saved by `persist`. Device entries name the
+/// credential, so a later pairing of the same device is not affected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Withdrawal {
-    /// Names the credential, so a later pairing of the same device survives.
-    Pairing {
-        client_id: String,
-        auth_token: String,
-    },
-    Terminal {
-        client_id: String,
-        auth_token: String,
-    },
+    Pairing(Credential),
+    Terminal(Credential),
+    DeviceClipboard(Credential),
     Control,
     Clipboard,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Credential {
+    pub client_id: String,
+    pub auth_token: String,
+}
+
+impl Credential {
+    /// The current one of a paired device.
+    pub(crate) fn of(state: &HostState, client_id: &str) -> Option<Self> {
+        state
+            .paired_clients
+            .iter()
+            .find(|c| c.client_id == client_id)
+            .map(|c| Self {
+                client_id: c.client_id.clone(),
+                auth_token: c.auth_token.clone(),
+            })
+    }
+
+    pub(crate) fn matches(&self, client: &PairedClient) -> bool {
+        client.client_id == self.client_id && client.auth_token == self.auth_token
+    }
+
+    pub(crate) fn find<'a>(&self, state: &'a mut HostState) -> Option<&'a mut PairedClient> {
+        state.paired_clients.iter_mut().find(|c| self.matches(c))
+    }
+}
+
 impl Withdrawal {
-    fn apply(&self, state: &mut HostState) {
+    /// Returns whether this changed anything.
+    fn apply(&self, state: &mut HostState) -> bool {
         match self {
-            Self::Pairing {
-                client_id,
-                auth_token,
-            } => state
-                .paired_clients
-                .retain(|c| c.client_id != *client_id || c.auth_token != *auth_token),
-            Self::Terminal {
-                client_id,
-                auth_token,
-            } => {
-                for client in &mut state.paired_clients {
-                    if client.client_id == *client_id && client.auth_token == *auth_token {
-                        client.terminal_enabled = false;
-                    }
-                }
+            Self::Pairing(credential) => {
+                let before = state.paired_clients.len();
+                state.paired_clients.retain(|c| !credential.matches(c));
+                state.paired_clients.len() != before
             }
-            Self::Control => state.control_enabled = false,
-            Self::Clipboard => state.clipboard_blocked = true,
+            Self::Terminal(credential) => credential
+                .find(state)
+                .is_some_and(|c| std::mem::take(&mut c.terminal_enabled)),
+            Self::DeviceClipboard(credential) => credential
+                .find(state)
+                .is_some_and(|c| std::mem::take(&mut c.clipboard_enabled)),
+            Self::Control => std::mem::take(&mut state.control_enabled),
+            Self::Clipboard => !std::mem::replace(&mut state.clipboard_blocked, true),
+        }
+    }
+
+    fn credential(&self) -> Option<&Credential> {
+        match self {
+            Self::Pairing(c) | Self::Terminal(c) | Self::DeviceClipboard(c) => Some(c),
+            Self::Control | Self::Clipboard => None,
         }
     }
 }
@@ -53,27 +79,16 @@ impl HostRuntime {
     /// The only way to save policy. Applies one change to the latest saved
     /// state, never to the copy in memory, and then adopts the result. `None`
     /// from `change` saves nothing. On an error memory is left as it was.
+    /// Unsaved withdrawals stay in force but are not saved along with it.
     pub(crate) fn change_state<T>(
         &self,
         current: &mut HostState,
         change: impl FnOnce(&mut HostState) -> Option<T>,
     ) -> Result<Option<T>, String> {
-        let (latest, result) = {
-            let mut unsaved = self.unsaved.lock().unwrap();
-            let (latest, result) = self
-                .store
-                .update_state(|state| {
-                    for withdrawal in unsaved.iter() {
-                        withdrawal.apply(state);
-                    }
-                    change(state)
-                })
-                .map_err(|e| e.to_string())?;
-            if result.is_some() {
-                unsaved.clear();
-            }
-            (latest, result)
-        };
+        let (mut latest, result) = self.store.update_state(change).map_err(|e| e.to_string())?;
+        for withdrawal in self.unsaved.lock().unwrap().iter() {
+            withdrawal.apply(&mut latest);
+        }
         self.adopt(current, latest);
         Ok(result)
     }
@@ -83,22 +98,84 @@ impl HostRuntime {
         self.change_state(current, |_| None::<()>).map(|_| ())
     }
 
-    /// Takes effect in memory before anything is written. Follow it with
-    /// `save_withdrawals`. If that fails, the withdrawal still holds until this
-    /// Host restarts.
-    pub(crate) fn withdraw(&self, current: &mut HostState, withdrawal: Withdrawal) {
+    /// Takes effect before anything is written. If saving fails it stays in
+    /// force, and `watch_state` tries again.
+    pub(crate) fn withdraw(
+        &self,
+        current: &mut HostState,
+        withdrawal: Withdrawal,
+    ) -> Result<(), String> {
         let mut next = current.clone();
         withdrawal.apply(&mut next);
-        let mut unsaved = self.unsaved.lock().unwrap();
-        if !unsaved.contains(&withdrawal) {
-            unsaved.push(withdrawal);
+        {
+            let mut unsaved = self.unsaved.lock().unwrap();
+            if !unsaved.contains(&withdrawal) {
+                unsaved.push(withdrawal.clone());
+            }
         }
-        drop(unsaved);
         self.adopt(current, next);
+        self.persist(current, &withdrawal)
     }
 
-    pub(crate) fn save_withdrawals(&self, current: &mut HostState) -> Result<(), String> {
-        self.change_state(current, |_| Some(())).map(|_| ())
+    /// Saves one withdrawal, at first and on every retry. A revocation needs
+    /// the pairing lock and also removes the saved portal consent.
+    fn persist(&self, current: &mut HostState, withdrawal: &Withdrawal) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let _lock = match withdrawal {
+            Withdrawal::Pairing(_) => self.lock_pairings()?,
+            _ => None,
+        };
+        self.change_state(current, |latest| withdrawal.apply(latest).then_some(()))?;
+        #[cfg(target_os = "linux")]
+        if let Withdrawal::Pairing(credential) = withdrawal {
+            // Consent given to a newer pairing is not ours to remove.
+            if Credential::of(current, &credential.client_id).is_none() {
+                self.disable_linux_share(Some(&credential.client_id), true)?;
+            }
+        }
+        self.unsaved.lock().unwrap().retain(|w| w != withdrawal);
+        Ok(())
+    }
+
+    /// Gives back what `withdrawal` took. Takes effect only once it is saved.
+    pub(crate) fn grant(
+        &self,
+        current: &mut HostState,
+        withdrawal: Withdrawal,
+        change: impl FnOnce(&mut HostState) -> Option<()>,
+    ) -> Result<bool, String> {
+        let before = self.unsaved.lock().unwrap().clone();
+        self.unsaved.lock().unwrap().retain(|w| *w != withdrawal);
+        let result = self.change_state(current, change);
+        if result.is_err() {
+            *self.unsaved.lock().unwrap() = before;
+        }
+        result.map(|granted| granted.is_some())
+    }
+
+    /// Revocations of this device that could not be saved yet.
+    pub(crate) fn unsaved_revocations(&self, client_id: &str) -> Vec<Withdrawal> {
+        let unsaved = self.unsaved.lock().unwrap();
+        unsaved
+            .iter()
+            .filter(|w| matches!(w, Withdrawal::Pairing(c) if c.client_id == client_id))
+            .cloned()
+            .collect()
+    }
+
+    /// A new pairing was saved, which replaced the old credential for good.
+    pub(crate) fn forget_withdrawals(&self, client_id: &str) {
+        let mut unsaved = self.unsaved.lock().unwrap();
+        unsaved.retain(|w| w.credential().is_none_or(|c| c.client_id != client_id));
+    }
+
+    fn synchronize(&self, current: &mut HostState) -> Result<(), String> {
+        let unsaved = self.unsaved.lock().unwrap().clone();
+        let mut result = self.refresh_state(current);
+        for withdrawal in &unsaved {
+            result = result.and(self.persist(current, withdrawal));
+        }
+        result
     }
 
     /// Ends everything that `next` no longer permits. The caller holds the
@@ -125,13 +202,22 @@ impl HostRuntime {
                         .control_tx
                         .send(HostControlCommand::RevokeClient(old.client_id.clone()));
                 }
-                Some(new) if new.terminal_enabled != old.terminal_enabled => {
-                    if !new.terminal_enabled {
-                        self.terminals.close_client(&old.client_id);
+                Some(new) => {
+                    if new.terminal_enabled != old.terminal_enabled {
+                        if !new.terminal_enabled {
+                            self.terminals.close_client(&old.client_id);
+                        }
+                        terminal_access_changed = true;
                     }
-                    terminal_access_changed = true;
+                    if new.clipboard_enabled != old.clipboard_enabled {
+                        let _ = self
+                            .control_tx
+                            .send(HostControlCommand::SetClipboardEnabled {
+                                client_id: new.client_id.clone(),
+                                enabled: new.clipboard_enabled,
+                            });
+                    }
                 }
-                Some(_) => (),
             }
         }
         if terminal_access_changed {
@@ -167,9 +253,9 @@ impl HostRuntime {
         let mut failing = false;
         loop {
             tokio::time::sleep(WATCH_INTERVAL).await;
-            let result = self.refresh_state(&mut *self.state.lock().await);
+            let result = self.synchronize(&mut *self.state.lock().await);
             if let (Err(e), false) = (&result, failing) {
-                tracing::warn!("cannot read the saved pairings: {e}");
+                tracing::warn!("cannot synchronize the saved policy: {e}");
             }
             failing = result.is_err();
         }

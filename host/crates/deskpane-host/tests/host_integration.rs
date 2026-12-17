@@ -474,6 +474,137 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn clipboard_permission_follows_the_saved_state_of_each_device() {
+    use deskpane_host::{config::PairedClient, session::handle_connection};
+    let tmp = TempDir::new().unwrap();
+    let store = HostStore::new(tmp.path()).unwrap();
+    let mut state = store.load_state().unwrap();
+    for id in ["a", "b"] {
+        state.paired_clients.push(PairedClient {
+            client_id: id.into(),
+            client_name: id.into(),
+            auth_token: format!("{id}-token"),
+            clipboard_enabled: true,
+            terminal_enabled: false,
+            paired_at_unix: 1,
+        });
+    }
+    store.save_state(&state).unwrap();
+    let host = |state| {
+        let store = HostStore::new(tmp.path()).unwrap();
+        let desktop = Arc::new(MockDesktopBackend::default());
+        Arc::new(HostRuntime::new(store, state, desktop, false, None))
+    };
+    let running = host(state.clone());
+    let identity = store.load_or_generate_tls("test").unwrap();
+    let server = start_tls_server("127.0.0.1:0", &identity, running.clone())
+        .await
+        .unwrap();
+    let (mut client, stream) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(handle_connection(stream, running.clone()));
+    let hello = Hello {
+        client_id: "a".into(),
+        client_name: "a".into(),
+        auth_token: "a-token".into(),
+        capabilities: Capabilities {
+            clipboard_text: true,
+            ..Default::default()
+        },
+        session: None,
+    };
+    write_message(&mut client, &WireMessage::v1(MessageBody::Hello(hello)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_message(&mut client).await.unwrap().unwrap().body,
+        MessageBody::Welcome(w) if w.clipboard_enabled
+    ));
+    let mut seq = 0;
+    // Whether the session accepts clipboard text right now.
+    macro_rules! accepts {
+        () => {{
+            seq += 1;
+            let update = ClipboardUpdate {
+                update_id: format!("update-{seq}"),
+                source_device_id: "a".into(),
+                host_seq: None,
+                text: format!("text {seq}"),
+            };
+            write_message(
+                &mut client,
+                &WireMessage::v1(MessageBody::ClipboardUpdate(update)),
+            )
+            .await
+            .unwrap();
+            loop {
+                if let MessageBody::ClipboardAck(ack) =
+                    read_message(&mut client).await.unwrap().unwrap().body
+                {
+                    break ack.applied;
+                }
+            }
+        }};
+    }
+    let saved = |id: &str| {
+        let state = store.load_state().unwrap();
+        let client = state.paired_clients.into_iter().find(|c| c.client_id == id);
+        client.unwrap().clipboard_enabled
+    };
+    assert!(accepts!());
+
+    // Another process changes the other device, then this one.
+    let other = host(state);
+    assert!(other
+        .set_clipboard_enabled("b", "b-token", false)
+        .await
+        .unwrap());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(accepts!());
+    assert!(!other
+        .set_clipboard_enabled("a", "wrong", false)
+        .await
+        .unwrap());
+    assert!(other
+        .set_clipboard_enabled("a", "a-token", false)
+        .await
+        .unwrap());
+    assert!(other
+        .set_clipboard_enabled("b", "b-token", true)
+        .await
+        .unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while accepts!() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A failed write withdraws at once, is saved later, and never grants.
+    let toggle =
+        |enabled| WireMessage::v1(MessageBody::ClipboardToggle(ClipboardToggle { enabled }));
+    write_message(&mut client, &toggle(true)).await.unwrap();
+    assert!(accepts!() && saved("a"));
+    let path = tmp.path().join("host_state.json");
+    let kept = tmp.path().join("kept.json");
+    std::fs::rename(&path, &kept).unwrap();
+    write_message(&mut client, &toggle(false)).await.unwrap();
+    assert!(!accepts!());
+    write_message(&mut client, &toggle(true)).await.unwrap();
+    assert!(!accepts!());
+    std::fs::rename(&kept, &path).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while saved("a") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!accepts!() && saved("b"));
+    server.shutdown().await;
+}
+
 /// Real Host processes on one state directory, driven through their consoles.
 #[cfg(unix)]
 mod processes {

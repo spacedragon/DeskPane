@@ -152,11 +152,11 @@ impl HostStore {
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(self.dir.join("host_state.lock"))?;
+        let path = self.dir.join("host_state.lock");
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(FileLock(file)),
+            match FileLock::try_new(options.open(&path)?) {
+                Ok(lock) => return Ok(lock),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
