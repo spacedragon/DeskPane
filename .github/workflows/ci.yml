@@ -202,3 +202,54 @@ jobs:
           cargo build --locked --release --bins -p deskpane-host
           test -f target/release/deskpane.exe
           target/release/deskpane-host.exe --version
+
+  client:
+    name: Shared client (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-26
+          - name: Windows
+            os: windows-2025
+            # Windows Server has no HEVC encoder to make the test picture with.
+            skip: --skip end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_slot
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: client-gpui
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Also builds the application, with the features that the tests need.
+      - name: Build the client and its tests
+        working-directory: client-gpui
+        run: cargo test --locked --no-run
+
+      # The skipped media tests send frames against budgets of a few milliseconds.
+      # Hosted runners miss those now and then. Run them on a real computer.
+      - name: Client tests
+        working-directory: client-gpui
+        env:
+          DESKPANE_LOOPBACK_ONLY: "1"
+          DESKPANE_PROFILE_DIR: ${{ runner.temp }}/deskpane-profile
+        run: >-
+          cargo test --locked --no-fail-fast --
+          --skip transport::media::held::stalled_reader_cannot_let_deltas_pass_the_repair
+          --skip transport::media::held::live_gate_recovers_after_the_missing_delta_then_resumes_on_same_connection
+          --skip transport::media::resume::a_hole_must_not_hide_recovery_progress
+          --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
+          ${{ matrix.skip }}
