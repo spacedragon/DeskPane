@@ -93,8 +93,8 @@ async fn pairing_is_bound_to_verified_peer_and_saved_before_success() {
     let (dir, runtime, server) = fixture(false).await;
     let addr = routes(&server, false).await;
     assert_eq!(addr.relay_urls().count(), 0);
-    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).bind().await.unwrap();
-    let other = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).bind().await.unwrap();
+    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
+    let other = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     assert!(matches!(
         roundtrip(&mac, &addr, hello(&mac, "unknown")).await,
         MessageBody::Error(_)
@@ -195,7 +195,7 @@ async fn mdns_without_relay() {
     assert_eq!(host.name, "DeskPane-Test");
     let addr = parse_ticket(&host.ticket).unwrap();
     assert!(addr.relay_urls().next().is_none());
-    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).bind().await.unwrap();
+    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     assert!(matches!(
         roundtrip(&mac, &addr, hello(&mac, "unknown")).await,
         MessageBody::Error(_)
@@ -221,7 +221,8 @@ async fn mdns_without_relay() {
         RelayMode::Disabled,
         0,
     )
-        .bind()
+    .unwrap()
+    .bind()
         .await
         .unwrap();
     mac.address_lookup()
@@ -278,7 +279,7 @@ async fn manual_denial_and_unauthenticated_messages_never_grant_access() {
         .unwrap()
         .unwrap();
     let addr = routes(&server, false).await;
-    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).bind().await.unwrap();
+    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     let code = runtime
         .start_pairing_window(None, Duration::from_secs(60))
         .await;
@@ -338,7 +339,7 @@ async fn service_gate_cancels_active_iroh_session_and_rejects_while_paused() {
     fs::write(dir.path().join("iroh.json"), r#"{"relay_url":"off"}"#).unwrap();
     let store = HostStore::new(dir.path()).unwrap();
     let mut state = store.load_state().unwrap();
-    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).bind().await.unwrap();
+    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     state
         .paired_clients
         .push(deskpane_host::config::PairedClient {
@@ -585,7 +586,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     fs::write(dir.path().join("iroh.json"), r#"{"relay_url":"off"}"#).unwrap();
     let store = HostStore::new(dir.path()).unwrap();
     let mut state = store.load_state().unwrap();
-    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).bind().await.unwrap();
+    let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     state
         .paired_clients
         .push(deskpane_host::config::PairedClient {
@@ -1139,7 +1140,7 @@ async fn fixed_udp_port_binds_and_publishes_in_ticket() {
         "expected published Ticket direct_addrs to include port {fixed_port}, got {:?}",
         addr.ip_addrs().collect::<Vec<_>>()
     );
-    let client = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).bind().await.unwrap();
+    let client = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     assert!(matches!(
         roundtrip(&client, &addr, hello(&client, "unknown")).await,
         MessageBody::Error(_)
@@ -1269,7 +1270,7 @@ async fn occupied_fixed_udp_port_falls_back_to_ephemeral_port() {
             .any(|sa| sa.is_ipv4() && sa.port() == fallback_port),
         "expected fallback Ticket direct_addrs to advertise fallback port {fallback_port}"
     );
-    let client = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).bind().await.unwrap();
+    let client = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0).unwrap().bind().await.unwrap();
     assert!(matches!(
         roundtrip(&client, &addr, hello(&client, "unknown")).await,
         MessageBody::Error(_)

@@ -1,5 +1,6 @@
 //! DeskPane discovery is only a routing hint. QUIC authenticates the key in
 //! the ticket, and DeskPane separately requires pairing and a bearer token.
+mod com;
 mod identity;
 pub mod in_flight;
 pub mod trace;
@@ -7,6 +8,7 @@ use deskpane_protocol::messages::{TraceStage, VideoTrace};
 mod lan;
 use bytes::{BufMut, BytesMut};
 use deskpane_protocol::{MediaDatagramHeader, MAX_UNI_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN};
+pub use com::keep_com_alive;
 pub use identity::load_secret;
 pub use in_flight::{DeliveryEvent, InFlightVideoTracker};
 use iroh::endpoint::SendDatagramError;
@@ -27,14 +29,25 @@ pub fn loopback_only() -> bool {
     std::env::var_os(LOOPBACK_VAR).is_some_and(|value| value == "1")
 }
 
-/// Applies `loopback_only` and the relay choice to an endpoint about to bind.
+/// Applies `loopback_only` and the relay choice to an endpoint about to bind. Fails,
+/// so that nothing binds, when `keep_com_alive` does.
 pub fn confine(
     builder: iroh::endpoint::Builder,
     relay: RelayMode,
     port: u16,
-) -> iroh::endpoint::Builder {
+) -> std::io::Result<iroh::endpoint::Builder> {
+    confine_after(keep_com_alive, builder, relay, port)
+}
+
+fn confine_after(
+    keep_com_alive: impl FnOnce() -> std::io::Result<()>,
+    builder: iroh::endpoint::Builder,
+    relay: RelayMode,
+    port: u16,
+) -> std::io::Result<iroh::endpoint::Builder> {
+    keep_com_alive()?;
     if !loopback_only() {
-        return builder.relay_mode(relay);
+        return Ok(builder.relay_mode(relay));
     }
     let local = |url: &RelayUrl| url.host_str() == Some("127.0.0.1");
     let relay = match relay {
@@ -42,11 +55,11 @@ pub fn confine(
         RelayMode::Custom(map) if map.urls::<Vec<_>>().iter().all(local) => RelayMode::Custom(map),
         _ => RelayMode::Disabled,
     };
-    builder
+    Ok(builder
         .relay_mode(relay)
         .clear_ip_transports()
         .bind_addr((std::net::Ipv4Addr::LOCALHOST, port))
-        .expect("loopback is a valid address")
+        .expect("loopback is a valid address"))
 }
 
 pub mod pcm;
@@ -525,6 +538,7 @@ async fn quic_media_datagram_roundtrip() {
         RelayMode::Disabled,
         0,
     )
+    .unwrap()
     .bind()
     .await
     .unwrap();
@@ -533,6 +547,7 @@ async fn quic_media_datagram_roundtrip() {
         RelayMode::Disabled,
         0,
     )
+    .unwrap()
     .bind()
     .await
     .unwrap();

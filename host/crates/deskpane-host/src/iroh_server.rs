@@ -67,12 +67,12 @@ pub fn default_udp_port_for_listen(listen: &str) -> u16 {
         .unwrap_or(DEFAULT_QUIC_PORT)
 }
 
-fn is_addr_in_use(err: &BindError) -> bool {
+fn bind_error_kind(err: &BindError) -> std::io::ErrorKind {
     match err {
         BindError::Sockets { source, .. } | BindError::CreateQuicEndpoint { source, .. } => {
-            source.kind() == std::io::ErrorKind::AddrInUse
+            source.kind()
         }
-        _ => false,
+        _ => std::io::ErrorKind::Other,
     }
 }
 
@@ -82,7 +82,7 @@ async fn bind_endpoint(
     host_name: &str,
     port: u16,
     approvals: bool,
-) -> Result<Endpoint, BindError> {
+) -> std::io::Result<Endpoint> {
     let mut alpns = vec![ALPN_V2.to_vec(), ALPN.to_vec()];
     if approvals {
         alpns.push(deskpane_iroh::approval::ALPN.to_vec());
@@ -103,7 +103,10 @@ async fn bind_endpoint(
             .bind_addr_with_opts(v6, BindOpts::default().set_is_required(false))
             .expect("valid IPv6 wildcard socket address");
     }
-    deskpane_iroh::confine(builder, mode, port).bind().await
+    deskpane_iroh::confine(builder, mode, port)?
+        .bind()
+        .await
+        .map_err(|err| std::io::Error::new(bind_error_kind(&err), err))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +182,7 @@ impl IrohServer {
         .await
         {
             Ok(ep) => ep,
-            Err(err) if target_port != 0 && is_addr_in_use(&err) => {
+            Err(err) if target_port != 0 && err.kind() == std::io::ErrorKind::AddrInUse => {
                 tracing::warn!(
                     port = target_port,
                     error = %err,
