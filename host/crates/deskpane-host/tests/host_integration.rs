@@ -105,6 +105,7 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
         paired_at_unix: 1,
     });
     let desktop = Arc::new(MockDesktopBackend::default());
+    store.save_state(&state).unwrap();
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
     let gate = tokio::sync::watch::channel(true).0;
     rt.service_gate = Some(gate.clone());
@@ -471,4 +472,411 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
     }]);
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn clipboard_permission_follows_the_saved_state_of_each_device() {
+    use deskpane_host::{config::PairedClient, session::handle_connection};
+    let tmp = TempDir::new().unwrap();
+    let store = HostStore::new(tmp.path()).unwrap();
+    let mut state = store.load_state().unwrap();
+    for id in ["a", "b"] {
+        state.paired_clients.push(PairedClient {
+            client_id: id.into(),
+            client_name: id.into(),
+            auth_token: format!("{id}-token"),
+            clipboard_enabled: true,
+            terminal_enabled: false,
+            paired_at_unix: 1,
+        });
+    }
+    store.save_state(&state).unwrap();
+    let host = |state| {
+        let store = HostStore::new(tmp.path()).unwrap();
+        let desktop = Arc::new(MockDesktopBackend::default());
+        Arc::new(HostRuntime::new(store, state, desktop, false, None))
+    };
+    let running = host(state.clone());
+    let identity = store.load_or_generate_tls("test").unwrap();
+    let server = start_tls_server("127.0.0.1:0", &identity, running.clone())
+        .await
+        .unwrap();
+    let (mut client, stream) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(handle_connection(stream, running.clone()));
+    let hello = Hello {
+        client_id: "a".into(),
+        client_name: "a".into(),
+        auth_token: "a-token".into(),
+        capabilities: Capabilities {
+            clipboard_text: true,
+            ..Default::default()
+        },
+        session: None,
+    };
+    write_message(&mut client, &WireMessage::v1(MessageBody::Hello(hello)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_message(&mut client).await.unwrap().unwrap().body,
+        MessageBody::Welcome(w) if w.clipboard_enabled
+    ));
+    let mut seq = 0;
+    // Whether the session accepts clipboard text right now.
+    macro_rules! accepts {
+        () => {{
+            seq += 1;
+            let update = ClipboardUpdate {
+                update_id: format!("update-{seq}"),
+                source_device_id: "a".into(),
+                host_seq: None,
+                text: format!("text {seq}"),
+            };
+            write_message(
+                &mut client,
+                &WireMessage::v1(MessageBody::ClipboardUpdate(update)),
+            )
+            .await
+            .unwrap();
+            loop {
+                if let MessageBody::ClipboardAck(ack) =
+                    read_message(&mut client).await.unwrap().unwrap().body
+                {
+                    break ack.applied;
+                }
+            }
+        }};
+    }
+    let saved = |id: &str| {
+        let state = store.load_state().unwrap();
+        let client = state.paired_clients.into_iter().find(|c| c.client_id == id);
+        client.unwrap().clipboard_enabled
+    };
+    assert!(accepts!());
+
+    // Another process changes the other device, then this one.
+    let other = host(state);
+    assert!(other
+        .set_clipboard_enabled("b", "b-token", false)
+        .await
+        .unwrap());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(accepts!());
+    assert!(!other
+        .set_clipboard_enabled("a", "wrong", false)
+        .await
+        .unwrap());
+    assert!(other
+        .set_clipboard_enabled("a", "a-token", false)
+        .await
+        .unwrap());
+    assert!(other
+        .set_clipboard_enabled("b", "b-token", true)
+        .await
+        .unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while accepts!() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A failure to save withdraws at once, is saved later, and never grants.
+    let toggle =
+        |enabled| WireMessage::v1(MessageBody::ClipboardToggle(ClipboardToggle { enabled }));
+    write_message(&mut client, &toggle(true)).await.unwrap();
+    assert!(accepts!() && saved("a"));
+    let path = tmp.path().join("host_state.json");
+    let kept = tmp.path().join("kept.json");
+    std::fs::rename(&path, &kept).unwrap();
+    write_message(&mut client, &toggle(false)).await.unwrap();
+    assert!(!accepts!());
+    write_message(&mut client, &toggle(true)).await.unwrap();
+    assert!(!accepts!());
+    std::fs::rename(&kept, &path).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while saved("a") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!accepts!() && saved("b"));
+
+    // The same when the state can still be read but not written.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let writable = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(tmp.path(), mode).unwrap()
+        };
+        write_message(&mut client, &toggle(true)).await.unwrap();
+        assert!(accepts!() && saved("a"));
+        writable(0o500);
+        write_message(&mut client, &toggle(false)).await.unwrap();
+        assert!(!accepts!());
+        write_message(&mut client, &toggle(true)).await.unwrap();
+        assert!(!accepts!());
+        assert!(saved("a") && saved("b"));
+        writable(0o700);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while saved("a") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!accepts!() && saved("b"));
+    }
+    server.shutdown().await;
+}
+
+/// Real Host processes on one state directory, driven through their consoles.
+#[cfg(unix)]
+mod processes {
+    use super::*;
+    use deskpane_host::config::PairedClient;
+    use deskpane_protocol::SessionRequest;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+    use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    fn state_dir(devices: &[&str]) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("iroh.json"), r#"{"relay_url":"off"}"#).unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.paired_clients = devices
+            .iter()
+            .map(|id| PairedClient {
+                client_id: (*id).into(),
+                client_name: "test".into(),
+                auth_token: format!("{id}-token"),
+                clipboard_enabled: false,
+                terminal_enabled: true,
+                paired_at_unix: 1,
+            })
+            .collect();
+        store.save_state(&state).unwrap();
+        dir
+    }
+
+    fn command(dir: &TempDir) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_deskpane-host"));
+        cmd.env("DESKPANE_LOOPBACK_ONLY", "1")
+            .arg("--state-dir")
+            .arg(dir.path())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    async fn one_shot(dir: &TempDir, args: &[&str]) -> (bool, String) {
+        let out = command(dir).args(args).output().await.unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8(text).unwrap())
+    }
+
+    fn devices(dir: &TempDir) -> Vec<String> {
+        let state = HostStore::new(dir.path()).unwrap().load_state().unwrap();
+        state
+            .paired_clients
+            .into_iter()
+            .map(|c| c.client_id)
+            .collect()
+    }
+
+    struct Host {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: Lines<BufReader<ChildStdout>>,
+        addr: std::net::SocketAddr,
+        fingerprint: String,
+    }
+
+    impl Host {
+        async fn start(mut cmd: Command) -> Self {
+            let mut child = cmd
+                .args(["--listen", "127.0.0.1:0", "--print-ready-json"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+            let ready = timeout(WAIT, stdout.next_line()).await.unwrap();
+            let ready: serde_json::Value =
+                serde_json::from_str(&ready.unwrap().expect("Host exited early")).unwrap();
+            Self {
+                child,
+                stdin,
+                stdout,
+                addr: ready["listen_addr"].as_str().unwrap().parse().unwrap(),
+                fingerprint: ready["cert_fingerprint"].as_str().unwrap().into(),
+            }
+        }
+
+        async fn console(&mut self, line: &str, reply: &str) {
+            let line = format!("{line}\n");
+            self.stdin.write_all(line.as_bytes()).await.unwrap();
+            let answer = timeout(WAIT, self.stdout.next_line()).await.unwrap();
+            let answer = answer.unwrap().unwrap();
+            assert!(answer.starts_with(reply), "{answer}");
+        }
+
+        async fn quit(mut self) {
+            self.stdin.write_all(b"quit\n").await.unwrap();
+            assert!(timeout(WAIT, self.child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success());
+        }
+
+        async fn terminal(&self, device: &str) -> Session {
+            let mut stream = connect_tls(self.addr, &self.fingerprint).await;
+            let hello = Hello {
+                client_id: device.into(),
+                client_name: "test".into(),
+                auth_token: format!("{device}-token"),
+                capabilities: Capabilities {
+                    terminal: true,
+                    ..Default::default()
+                },
+                session: Some(SessionRequest::Terminal {
+                    cols: 80,
+                    rows: 24,
+                    resume: None,
+                }),
+            };
+            write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello)))
+                .await
+                .unwrap();
+            Session(stream)
+        }
+
+        async fn refuses(&self, device: &str) {
+            self.terminal(device).await.ends(WAIT).await;
+        }
+    }
+
+    struct Session(tokio_rustls::client::TlsStream<TcpStream>);
+
+    impl Session {
+        /// The first message that is not terminal output.
+        async fn next(&mut self, limit: Duration) -> MessageBody {
+            timeout(limit, async {
+                loop {
+                    match read_message(&mut self.0).await.unwrap().unwrap().body {
+                        MessageBody::TerminalOutput(_) => (),
+                        body => return body,
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn opened(mut self) -> Self {
+            assert!(matches!(self.next(WAIT).await, MessageBody::Welcome(_)));
+            self
+        }
+
+        async fn ends(&mut self, limit: Duration) {
+            let end = self.next(limit).await;
+            assert!(
+                matches!(&end, MessageBody::Error(e) if e.code == ErrorCode::Unauthorized),
+                "{end:?}"
+            );
+        }
+
+        async fn works(&mut self) {
+            let ping = Ping {
+                seq: 7,
+                sent_at_ms: 0,
+            };
+            write_message(&mut self.0, &WireMessage::v1(MessageBody::Ping(ping)))
+                .await
+                .unwrap();
+            assert!(matches!(self.next(WAIT).await, MessageBody::Pong(p) if p.seq == 7));
+        }
+    }
+
+    #[tokio::test]
+    async fn console_and_offline_revocations_both_survive_a_restart() {
+        let dir = state_dir(&["a", "b", "c"]);
+        let serve = || {
+            let mut cmd = command(&dir);
+            cmd.args(["--mock-desktop", "serve"]);
+            cmd
+        };
+        let mut host = Host::start(serve()).await;
+        let mut a = host.terminal("a").await.opened().await;
+        let mut b = host.terminal("b").await.opened().await;
+        let mut c = host.terminal("c").await.opened().await;
+
+        assert!(one_shot(&dir, &["revoke", "b"]).await.0);
+        b.ends(Duration::from_secs(5)).await;
+        a.works().await;
+        c.works().await;
+        host.console("control on", "Remote control ENABLED").await;
+        host.console("terminal allow a", "").await;
+        assert_eq!(devices(&dir), ["a", "c"]);
+
+        host.console("revoke a", "Revoked a").await;
+        a.ends(Duration::from_secs(5)).await;
+        c.works().await;
+        assert_eq!(devices(&dir), ["c"]);
+        host.quit().await;
+
+        let host = Host::start(serve()).await;
+        host.refuses("a").await;
+        host.refuses("b").await;
+        host.terminal("c").await.opened().await;
+        host.quit().await;
+    }
+
+    /// Only the policy of the process. No device asks for the desktop, so the
+    /// portal is never contacted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_running_on_demand_host_keeps_its_revocations() {
+        let shared = format!("iroh:{}", "a".repeat(64));
+        let dir = state_dir(&[&shared, "b", "c"]);
+        let serve = || {
+            let mut cmd = command(&dir);
+            cmd.args([
+                "serve",
+                "--on-demand",
+                "--no-relay",
+                "--share-with",
+                &shared,
+            ])
+            .env("XDG_CURRENT_DESKTOP", "KDE")
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("WAYLAND_DISPLAY", "wayland-deskpane-test")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env_remove("GAMESCOPE_WAYLAND_DISPLAY");
+            cmd
+        };
+        assert!(one_shot(&dir, &["revoke", "c"]).await.0);
+        let mut host = Host::start(serve()).await;
+        host.refuses("c").await;
+        let mut b = host.terminal("b").await.opened().await;
+        // Its console is the place to revoke while it runs.
+        let (ok, text) = one_shot(&dir, &["revoke", "b"]).await;
+        assert!(!ok && text.contains("Nothing was saved"), "{text}");
+        assert_eq!(devices(&dir), [shared.as_str(), "b"]);
+        b.works().await;
+        host.console("revoke b", "Revoked b").await;
+        b.ends(Duration::from_secs(5)).await;
+        assert_eq!(devices(&dir), [shared.as_str()]);
+        host.quit().await;
+        let host = Host::start(serve()).await;
+        host.refuses("b").await;
+        host.quit().await;
+    }
 }

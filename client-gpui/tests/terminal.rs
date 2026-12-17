@@ -62,6 +62,7 @@ impl Fixture {
             })
             .into();
         let desktop = Arc::new(MockDesktopBackend::default());
+        store.save_state(&state).unwrap();
         let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
         Self {
             runtime,
@@ -452,7 +453,11 @@ async fn iroh_tabs_share_one_identity_and_close_separately() {
         .unwrap();
     let client_id = connected.client_id("mac".into());
     drop(connected);
-    fixture.runtime.state.lock().await.paired_clients[0].client_id = client_id;
+    {
+        let mut state = fixture.runtime.state.lock().await;
+        state.paired_clients[0].client_id = client_id;
+        fixture.runtime.store.save_state(&state).unwrap();
+    }
 
     let mut first = Tab::new(record.clone(), "mac", transport.clone());
     let mut second = Tab::new(record, "mac", transport);

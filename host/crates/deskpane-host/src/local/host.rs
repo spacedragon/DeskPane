@@ -141,15 +141,9 @@ impl LocalHost {
         match req {
             Request::Disconnect {} => (),
             Request::SetClipboard { allowed } => {
-                let mut st = rt.state.lock().await;
-                st.clipboard_blocked = !allowed;
-                if !allowed {
-                    clipboard.allow(false);
-                }
-                rt.store.save_state(&st).map_err(io::Error::other)?;
-                if allowed {
-                    clipboard.allow(true);
-                }
+                rt.set_clipboard_allowed(allowed)
+                    .await
+                    .map_err(io::Error::other)?;
             }
             Request::Pause {} => {
                 // Cancel first, including stalled sends and in-flight pairing.

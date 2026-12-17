@@ -1,7 +1,7 @@
 //! One locally selected pairing. Never retain a PipeWire fd or an input grant
 //! across connections. Only the portal can decide whether to restore consent.
 use super::*;
-use crate::config::{sha256_hex, HostState, HostStore};
+use crate::config::{sha256_hex, FileLock, HostState, HostStore, PairedClient};
 use deskpane_protocol::{Hello, SessionRequest};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -21,7 +21,7 @@ pub(crate) struct OnDemand {
 }
 
 struct Vault {
-    directory: File,
+    directory: FileLock,
     path: PathBuf,
     scope: String,
 }
@@ -40,9 +40,93 @@ fn private(meta: &fs::Metadata) -> bool {
     meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
 }
 
+/// What a saved consent belongs to. Changes with the pairing and the options.
+fn scope(
+    host_key: &str,
+    host_id: &str,
+    client: &PairedClient,
+    input: bool,
+    audio: bool,
+) -> io::Result<String> {
+    Ok(sha256_hex(&serde_json::to_vec(&(
+        "kde-monitor-v1",
+        host_key,
+        host_id,
+        &client.client_id,
+        &client.auth_token,
+        input,
+        audio,
+    ))?))
+}
+
+fn host_key(store: &HostStore) -> io::Result<String> {
+    let key = deskpane_iroh::load_secret(&store.dir().join("host_iroh.key"))
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(key.public().to_string())
+}
+
+/// Reads one consent record. Anything else in its place is an error.
+fn record(path: &Path) -> io::Result<Saved> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || !private(&meta) || meta.nlink() != 1 || meta.len() > 8192 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(serde_json::from_reader(file.take(8192))?)
+}
+
+/// Removes every consent record that no saved pairing can use. The saved
+/// pairings are therefore the record of any cleanup that was not finished, also
+/// by a process that has exited. The caller holds the pairing lock, so the
+/// pairings read here are current for every consent. Only verified records are
+/// removed. An uncertain one is kept and reported, so the caller can try again.
+fn sweep(store: &HostStore) -> io::Result<()> {
+    let dir = store.dir().join("portal");
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || !private(&meta) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut records = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.len() == 64 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit) {
+            records.push(entry.path());
+        }
+    }
+    if records.is_empty() {
+        return Ok(());
+    }
+    let state = store.read_current().map_err(io::Error::other)?;
+    let key = host_key(store)?;
+    let mut current = std::collections::HashSet::new();
+    for client in &state.paired_clients {
+        for (input, audio) in [(false, false), (true, false), (false, true), (true, true)] {
+            current.insert((
+                filename(store.dir(), &client.client_id),
+                scope(&key, &state.host_id, client, input, audio)?,
+            ));
+        }
+    }
+    let mut result = Ok(());
+    for path in records {
+        let outdated = record(&path).map(|saved| !current.contains(&(path.clone(), saved.scope)));
+        match outdated {
+            Ok(true) => result = result.and(fs::remove_file(&path)),
+            Ok(false) => (),
+            Err(e) => result = Err(e),
+        }
+    }
+    File::open(&dir)?.sync_all()?;
+    result
+}
+
 /// Serializes on-demand startup with revocations from other processes. Always
 /// creates the directory, so neither side can miss the other's first lock.
-fn lock(state_dir: &Path) -> io::Result<File> {
+fn lock(state_dir: &Path) -> io::Result<FileLock> {
     let dir = state_dir.join("portal");
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => (),
@@ -53,8 +137,7 @@ fn lock(state_dir: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(&dir)?;
-    directory.try_lock().map_err(io::Error::from)?;
-    Ok(directory)
+    Ok(FileLock::try_new(directory)?)
 }
 
 impl Vault {
@@ -81,17 +164,7 @@ impl Vault {
         if !private(&directory.metadata()?) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let key = deskpane_iroh::load_secret(&store.dir().join("host_iroh.key"))
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        let scope = sha256_hex(&serde_json::to_vec(&(
-            "kde-monitor-v1",
-            key.public().to_string(),
-            &state.host_id,
-            client,
-            &paired.auth_token,
-            input,
-            audio,
-        ))?);
+        let scope = scope(&host_key(store)?, &state.host_id, paired, input, audio)?;
         Ok(Self {
             directory,
             path,
@@ -156,7 +229,7 @@ fn valid(token: &str) -> bool {
 impl OnDemand {
     pub(super) fn new(
         store: &HostStore,
-        state: &HostState,
+        state: &mut HostState,
         client: &str,
         input: bool,
         audio: bool,
@@ -177,6 +250,11 @@ impl OnDemand {
             })
         {
             return Err("pairing changed during startup".into());
+        }
+        // Other devices may have changed too while this process had no lock.
+        *state = saved;
+        if sweep(store).is_err() {
+            tracing::warn!("outdated portal consent could not be removed");
         }
         Ok(Self {
             client: client.into(),
@@ -246,8 +324,10 @@ impl OnDemand {
             _ = disabled.changed() => return Err(CLOSED.into()),
             result = Portal::launch(cmd, &self.client, self.input, self.audio, Consent::Remember(old.as_deref())) => result?,
         };
-        let state = runtime.state.lock().await;
-        if !state.control_enabled || !self.allows(hello) || !portal.live() {
+        let mut state = runtime.state.lock().await;
+        // Consent can take a while. A revocation saved meanwhile disables this.
+        let current = runtime.refresh_state(&mut state).is_ok();
+        if !current || !state.control_enabled || !self.allows(hello) || !portal.live() {
             portal.close();
             return Err(CLOSED.into());
         }
@@ -266,7 +346,7 @@ impl HostRuntime {
     /// Keep the result until the changed pairings are saved. An on-demand Host
     /// already holds the lock. Anyone else must not report a revocation that a
     /// running on-demand Host has not seen.
-    pub(crate) fn lock_pairings(&self) -> Result<Option<File>, String> {
+    pub(crate) fn lock_pairings(&self) -> Result<Option<FileLock>, String> {
         if self.on_demand.is_some() || self.pairing_lock.is_some() {
             return Ok(None);
         }
@@ -274,7 +354,7 @@ impl HostRuntime {
             Ok(file) => Ok(Some(file)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(
                 "another Host is sharing on demand from this state directory. Nothing was saved. \
-                 Use revoke <id> in its console or stop it first"
+                 Make the change in its console or stop it first"
                     .into(),
             ),
             Err(e) => Err(format!("could not lock the pairing state: {e}")),
@@ -321,30 +401,55 @@ impl HostRuntime {
             }
         }
         if forget {
-            let id = client.ok_or("forget requires an on-demand Host")?;
-            let path = filename(self.store.dir(), id);
-            let dir = path.parent().unwrap();
-            match dir.symlink_metadata() {
-                Ok(meta) if meta.is_dir() && private(&meta) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                _ => return Err("cannot verify private portal directory".into()),
-            }
-            match fs::remove_file(&path) {
-                Ok(()) => File::open(dir)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|_| "could not sync portal directory")?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(_) => return Err("could not remove portal consent".into()),
-            }
+            self.forget_consent(client.ok_or("forget requires an on-demand Host")?)?;
         }
         Ok(())
+    }
+
+    /// Finishes consent cleanup that an earlier process could not. Newer consent
+    /// is kept. The caller holds the state lock, so none is being saved.
+    pub(crate) fn sweep_consent(&self) -> Result<(), String> {
+        let _lock = self.lock_pairings()?;
+        sweep(&self.store).map_err(|e| e.to_string())
+    }
+
+    /// Finishes the cleanup for a device that is no longer paired. Another
+    /// process may have paired it again since the caller looked.
+    pub(crate) fn forget_unpaired(&self, client: &str) -> Result<(), String> {
+        match filename(self.store.dir(), client).symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => (),
+        }
+        let _lock = self.lock_pairings()?;
+        let saved = self.store.read_current().map_err(|e| e.to_string())?;
+        if saved.paired_clients.iter().any(|c| c.client_id == client) {
+            return Err("this device was paired again. Try again to revoke it".into());
+        }
+        self.forget_consent(client)
+    }
+
+    /// Removes the saved consent of one device. The caller holds the pairing lock.
+    pub(crate) fn forget_consent(&self, client: &str) -> Result<(), String> {
+        let path = filename(self.store.dir(), client);
+        let dir = path.parent().unwrap();
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() && private(&meta) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => return Err("cannot verify private portal directory".into()),
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => File::open(dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| "could not sync portal directory".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("could not remove portal consent".into()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::PairedClient;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn fixture() -> (tempfile::TempDir, HostRuntime) {
@@ -487,7 +592,7 @@ mod tests {
     #[tokio::test]
     async fn revocation_and_on_demand_startup_exclude_each_other() {
         // No portal directory exists yet in either order.
-        let (_dir, mut rt) = fixture();
+        let (_dir, rt) = fixture();
         let other = || {
             HostRuntime::new(
                 HostStore::new(rt.store.dir()).unwrap(),
@@ -503,7 +608,8 @@ mod tests {
         };
         let (blocked, mut winner) = (other(), other());
         let stale = rt.store.load_state().unwrap();
-        let running = OnDemand::new(&rt.store, &stale, "iroh:a", false, false).unwrap();
+        let start = || OnDemand::new(&rt.store, &mut stale.clone(), "iroh:a", false, false);
+        let running = start().unwrap();
         assert!(blocked.revoke_client("iroh:a").await.is_err());
         assert!(paired(), "a refused revocation must not look saved");
         drop(running);
@@ -511,12 +617,375 @@ mod tests {
         // Another process changes the pairings after this one has read them.
         assert!(other().revoke_client("iroh:b").await.unwrap());
         winner.lock_offline().unwrap();
-        assert!(OnDemand::new(&rt.store, &stale, "iroh:a", false, false).is_err());
+        assert!(start().is_err());
         assert!(winner.revoke_client("iroh:a").await.unwrap());
         assert!(rt.store.load_state().unwrap().paired_clients.is_empty());
         drop(winner);
-        assert!(OnDemand::new(&rt.store, &stale, "iroh:a", false, false).is_err());
-        rt.state.get_mut().paired_clients.clear();
+        assert!(start().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_revocation_is_retried_with_its_lock_and_cleanup() {
+        let (_dir, mut rt) = fixture();
+        let ids = || -> Vec<String> {
+            let saved = rt.store.load_state().unwrap();
+            saved
+                .paired_clients
+                .into_iter()
+                .map(|c| c.client_id)
+                .collect()
+        };
+        let mut state = rt.store.load_state().unwrap();
+        let running = OnDemand::new(&rt.store, &mut state, "iroh:a", false, false).unwrap();
+        running.vault.save("consent".into()).unwrap();
+        let consent = running.vault.path.clone();
+
+        assert!(rt.revoke_client("iroh:a").await.is_err());
+        // It holds on this Host, but no other change may save it, and neither
+        // may a retry while the on-demand Host runs.
+        rt.set_control_enabled(true).await.unwrap();
+        assert!(rt.set_terminal_enabled("iroh:b", true).await.unwrap());
+        assert!(!rt.set_terminal_enabled("iroh:a", true).await.unwrap());
+        assert!(rt.revoke_client("iroh:a").await.is_err());
+        assert_eq!(rt.state.lock().await.paired_clients.len(), 1);
+        assert_eq!(ids(), ["iroh:a", "iroh:b"]);
+        assert!(consent.exists());
+
+        drop(running);
+        // The same when writing fails while the lock is free.
+        let path = rt.store.dir().join("host_state.json");
+        let kept = path.with_extension("kept");
+        fs::rename(&path, &kept).unwrap();
+        assert!(rt.revoke_client("iroh:a").await.is_err());
+        fs::rename(&kept, &path).unwrap();
+        // And when the state can be read but not written.
+        let writable =
+            |mode| fs::set_permissions(rt.store.dir(), fs::Permissions::from_mode(mode)).unwrap();
+        writable(0o500);
+        assert!(rt.revoke_client("iroh:a").await.is_err());
+        writable(0o700);
+        assert_eq!(ids(), ["iroh:a", "iroh:b"]);
+        assert!(consent.exists());
+        assert!(rt.revoke_client("iroh:a").await.unwrap());
+        assert_eq!(ids(), ["iroh:b"]);
+        assert!(!consent.exists());
+        assert!(!rt.revoke_client("iroh:a").await.unwrap());
+        assert!(rt.unsaved.get_mut().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_watcher_finishes_a_revocation_but_spares_a_new_pairing() {
+        for paired_again in [false, true] {
+            let (_dir, rt) = fixture();
+            let mut state = rt.store.load_state().unwrap();
+            let running = OnDemand::new(&rt.store, &mut state, "iroh:a", false, false).unwrap();
+            running.vault.save("consent".into()).unwrap();
+            let consent = running.vault.path.clone();
+            assert!(rt.revoke_client("iroh:a").await.is_err());
+            if paired_again {
+                state.paired_clients[0].auth_token = "new".into();
+                rt.store.save_state(&state).unwrap();
+            }
+            drop(running);
+            if paired_again {
+                let vault = Vault::open(&rt.store, &state, "iroh:a", false, false).unwrap();
+                vault.save("newer".into()).unwrap();
+            }
+            let done = async {
+                while !rt.unsaved.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                () = rt.watch_state() => unreachable!(),
+                result = tokio::time::timeout(Duration::from_secs(10), done) => result.unwrap(),
+            }
+            let saved = rt.store.load_state().unwrap().paired_clients;
+            assert_eq!(saved.iter().any(|c| c.client_id == "iroh:a"), paired_again);
+            assert_eq!(consent.exists(), paired_again);
+        }
+    }
+
+    #[tokio::test]
+    async fn unfinished_consent_cleanup_is_recovered_by_the_next_process() {
+        let (_dir, rt) = fixture();
+        let host = || {
+            HostRuntime::new(
+                HostStore::new(rt.store.dir()).unwrap(),
+                rt.store.load_state().unwrap(),
+                crate::desktop::create_default_backend(false),
+                false,
+                None,
+            )
+        };
+        let consent = |id: &str, token: &str| {
+            let state = rt.store.load_state().unwrap();
+            let vault = Vault::open(&rt.store, &state, id, true, false).unwrap();
+            vault.save(token.into()).unwrap();
+            vault.path.clone()
+        };
+        let removable = |yes: bool| {
+            let mode = if yes { 0o700 } else { 0o500 };
+            let dir = rt.store.dir().join("portal");
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let paired = |id: &str| {
+            let saved = rt.store.load_state().unwrap();
+            saved.paired_clients.iter().any(|c| c.client_id == id)
+        };
+        let (a, b) = (consent("iroh:a", "a"), consent("iroh:b", "b"));
+
+        // The revocation is saved, but this process exits before the cleanup.
+        removable(false);
+        let first = host();
+        assert!(first.revoke_client("iroh:a").await.is_err());
+        drop(first);
+        assert!(!paired("iroh:a") && a.exists());
+        // Repeating it elsewhere must not hide the failure.
+        assert!(host().revoke_client("iroh:a").await.is_err());
+        removable(true);
+        assert!(!host().revoke_client("iroh:a").await.unwrap());
+        assert!(!a.exists() && b.exists());
+
+        // The same, left to the next Host, and the device has paired again.
+        removable(false);
+        assert!(host().revoke_client("iroh:b").await.is_err());
+        let mut state = rt.store.load_state().unwrap();
+        for id in ["iroh:a", "iroh:b"] {
+            state.paired_clients.push(PairedClient {
+                client_id: id.into(),
+                client_name: "fixture".into(),
+                auth_token: "newer".into(),
+                paired_at_unix: 2,
+                clipboard_enabled: false,
+                terminal_enabled: false,
+            });
+        }
+        rt.store.save_state(&state).unwrap();
+        removable(true);
+        let outdated = fs::read(&b).unwrap();
+        let a = consent("iroh:a", "newer");
+        let next = host();
+        let swept = async {
+            while b.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            () = next.watch_state() => unreachable!(),
+            result = tokio::time::timeout(Duration::from_secs(10), swept) => result.unwrap(),
+        }
+        assert!(a.exists());
+
+        // On-demand startup recovers as well and keeps its own consent.
+        fs::write(&b, outdated).unwrap();
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut state = rt.store.load_state().unwrap();
+        let policy = OnDemand::new(&rt.store, &mut state, "iroh:a", true, false).unwrap();
+        assert!(!b.exists());
+        assert_eq!(policy.vault.take().unwrap().as_deref(), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn consent_cleanup_keeps_newer_and_uncertain_files() {
+        let (_dir, rt) = fixture();
+        let vault = |id: &str| {
+            let state = rt.store.load_state().unwrap();
+            Vault::open(&rt.store, &state, id, false, false).unwrap()
+        };
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Two revoked devices with consent left over.
+        for id in ["iroh:a", "iroh:b"] {
+            vault(id).save("outdated".into()).unwrap();
+        }
+        let path = |id: &str| filename(rt.store.dir(), id);
+        let mut state = rt.store.load_state().unwrap();
+        let devices = std::mem::take(&mut state.paired_clients);
+        rt.store.save_state(&state).unwrap();
+        rt.refresh_state(&mut *rt.state.lock().await).unwrap();
+
+        // Another process pairs one again and gets its consent, while this one
+        // still knows it as revoked. Neither cleanup may touch that.
+        state.paired_clients.push(PairedClient {
+            auth_token: "newer".into(),
+            ..devices[0].clone()
+        });
+        rt.store.save_state(&state).unwrap();
+        vault("iroh:a").save("newer".into()).unwrap();
+        assert!(rt.state.lock().await.paired_clients.is_empty());
+        assert!(rt.forget_unpaired("iroh:a").is_err());
+
+        // Not records of this application, or not certain to be.
+        let portal = rt.store.dir().join("portal");
+        let name = |c: &str| portal.join(c.repeat(64));
+        fs::write(portal.join("notes.txt"), "{}").unwrap();
+        fs::create_dir(name("c")).unwrap();
+        fs::write(name("d"), "unknown").unwrap();
+        mode(&name("d"), 0o600);
+        symlink(path("iroh:b"), name("e")).unwrap();
+        // A read error is not a reason to remove it, but to try again.
+        mode(&path("iroh:b"), 0o000);
+        assert!(rt.sweep_consent().is_err());
+        assert!(path("iroh:b").exists());
+        mode(&path("iroh:b"), 0o600);
+        assert!(rt.sweep_consent().is_err());
+        assert!(!path("iroh:b").exists());
+        for kept in [portal.join("notes.txt"), name("c"), name("d"), name("e")] {
+            assert!(kept.symlink_metadata().is_ok(), "{kept:?}");
+        }
+        let running = vault("iroh:a");
+        assert_eq!(running.take().unwrap().as_deref(), Some("newer"));
+
+        // A cleanup that has to wait for the lock says so.
+        fs::write(path("iroh:b"), "left over").unwrap();
+        assert!(rt.revoke_client("iroh:b").await.is_err());
+        assert!(!rt.revoke_client("iroh:unknown").await.unwrap());
+        drop(running);
+        assert!(!rt.revoke_client("iroh:b").await.unwrap());
+        assert!(!path("iroh:b").exists());
+    }
+
+    /// Pairs over a connection, as a device does. Returns the new credential.
+    async fn pair(rt: &Arc<HostRuntime>, id: &str) -> Option<String> {
+        use deskpane_protocol::{read_message, write_message, MessageBody, WireMessage};
+        let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
+        let (mut client, server) = tokio::io::duplex(4096);
+        let host = tokio::spawn(crate::session::handle_connection(server, rt.clone()));
+        let request = MessageBody::PairRequest(deskpane_protocol::PairRequest {
+            pairing_code: code,
+            client_id: id.into(),
+            client_name: "fixture".into(),
+        });
+        write_message(&mut client, &WireMessage::v1(request))
+            .await
+            .unwrap();
+        let reply = read_message(&mut client).await.unwrap().unwrap().body;
+        host.await.unwrap();
+        let MessageBody::PairResponse(response) = reply else {
+            panic!("expected a pairing response, got {reply:?}")
+        };
+        assert_eq!(response.approved, response.auth_token.is_some());
+        response.auth_token
+    }
+
+    #[tokio::test]
+    async fn pairing_again_replaces_the_saved_credential_and_its_consent() {
+        let (_dir, mut rt) = fixture();
+        rt.auto_approve_pairing = true;
+        let rt = Arc::new(rt);
+        // Paired by another process, which also revoked a device, after this
+        // one had read the pairings.
+        let mut saved = rt.store.load_state().unwrap();
+        saved.paired_clients.remove(1);
+        saved.paired_clients[0].client_id = "tls".into();
+        rt.store.save_state(&saved).unwrap();
+        let running = OnDemand::new(&rt.store, &mut saved, "tls", false, false).unwrap();
+        running.vault.save("consent".into()).unwrap();
+        let consent = running.vault.path.clone();
+        let tokens = || -> Vec<(String, String)> {
+            let saved = rt.store.load_state().unwrap();
+            let clients = saved.paired_clients.into_iter();
+            clients.map(|c| (c.client_id, c.auth_token)).collect()
+        };
+        let before = tokens();
+
+        // Refused while an on-demand Host uses the pairing, unlike a new device.
+        assert!(pair(&rt, "tls").await.is_none());
+        assert!(tokens() == before && consent.exists());
+        let new = pair(&rt, "new").await.unwrap();
+        assert!(tokens()[1] == ("new".into(), new) && consent.exists());
+        assert!(rt.revoke_client("new").await.is_err());
+        drop(running);
+        assert!(rt.revoke_client("new").await.unwrap());
+
+        // Refused while the old consent cannot be removed.
+        fs::remove_file(&consent).unwrap();
+        fs::create_dir(&consent).unwrap();
+        assert!(pair(&rt, "tls").await.is_none());
+        assert_eq!(tokens(), before);
+        fs::remove_dir(&consent).unwrap();
+        fs::write(&consent, "consent").unwrap();
+
+        let token = pair(&rt, "tls").await.unwrap();
+        assert_ne!(token, before[0].1);
+        assert_eq!(tokens(), [("tls".to_string(), token.clone())]);
+        assert!(!consent.exists());
+
+        // Consent given to the new pairing survives a later cleanup.
+        let mut state = rt.store.load_state().unwrap();
+        let running = OnDemand::new(&rt.store, &mut state, "tls", false, false).unwrap();
+        running.vault.save("newer".into()).unwrap();
+        drop(running);
+        rt.refresh_state(&mut *rt.state.lock().await).unwrap();
+        assert!(consent.exists() && rt.unsaved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_demand_startup_adopts_changes_to_other_devices() {
+        let (_dir, mut rt) = fixture();
+        assert!(rt.set_terminal_enabled("iroh:b", true).await.unwrap());
+        // Another process revokes the other device after this one has read the
+        // pairings, and is gone before this one takes the lock.
+        let other = HostRuntime::new(
+            HostStore::new(rt.store.dir()).unwrap(),
+            rt.store.load_state().unwrap(),
+            crate::desktop::create_default_backend(false),
+            false,
+            None,
+        );
+        assert!(other.revoke_client("iroh:b").await.unwrap());
+        drop(other);
+        let mut policy =
+            OnDemand::new(&rt.store, rt.state.get_mut(), "iroh:a", false, false).unwrap();
+        // A consented view-only share without a desktop.
+        policy.helper = || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r"printf 'H\0\0\0\0\0\0\0\031[1280,800,1280,800,false]'
+                  printf 'R\0\0\0\0\0\0\0\004null'
+                  exec sleep 60",
+            ]);
+            cmd
+        };
+        rt.on_demand = Some(policy);
+        let terminal = Hello {
+            client_id: "iroh:b".into(),
+            client_name: String::new(),
+            auth_token: "test".into(),
+            capabilities: deskpane_protocol::Capabilities {
+                terminal: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::Terminal {
+                cols: 80,
+                rows: 24,
+                resume: None,
+            }),
+        };
+        let refused = |result: Result<(), crate::terminal::Rejection>| {
+            assert_eq!(
+                result.unwrap_err().0,
+                deskpane_protocol::ErrorCode::Unauthorized
+            )
+        };
+        refused(rt.authorize_terminal(&terminal).await);
+        assert!(!rt.set_terminal_enabled("iroh:b", true).await.unwrap());
+
+        let mut desktop = terminal.clone();
+        desktop.client_id = "iroh:a".into();
+        desktop.capabilities.video_stream = true;
+        desktop.session = Some(SessionRequest::Desktop);
+        let policy = rt.on_demand.as_ref().unwrap();
+        policy.request(&rt, &desktop).await.unwrap();
+        rt.select_display(DISPLAY).await.unwrap();
+        let saved = rt.store.load_state().unwrap();
+        assert_eq!(saved.selected_display_id.as_deref(), Some(DISPLAY));
+        assert_eq!(saved.paired_clients.len(), 1);
+        assert_eq!(saved.paired_clients[0].client_id, "iroh:a");
+        refused(rt.authorize_terminal(&terminal).await);
     }
 
     #[tokio::test]

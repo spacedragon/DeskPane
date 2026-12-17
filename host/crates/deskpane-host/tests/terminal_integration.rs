@@ -118,6 +118,7 @@ fn fixture_with_backend(
         device("other", true),
         device("denied", false),
     ];
+    store.save_state(&state).unwrap();
     let mut runtime = HostRuntime::new(store, state, desktop, false, None);
     runtime.heartbeat_timeout = Duration::from_secs(60);
     runtime.terminals = TerminalRegistry::new(retention);
@@ -940,4 +941,72 @@ async fn shell_exit_reaps_disowned_jobs_without_disturbing_other_sessions() {
     assert_gone(&other).await;
     assert!(!fixture.runtime.terminals.close("mac", &welcome.session_id));
     assert!(unrelated.0.try_wait().unwrap().is_none());
+}
+
+/// Another Host process on the same state directory, with what it read so far.
+fn second_host(fixture: &Fixture) -> HostRuntime {
+    let store = HostStore::new(fixture.runtime.store.dir()).unwrap();
+    let state = store.load_state().unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    HostRuntime::new(store, state, desktop, false, None)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interleaved_revocations_survive_a_restart() {
+    let fixture = fixture(LONG);
+    let console = &fixture.runtime;
+    let offline = second_host(&fixture);
+    assert!(offline.revoke_client("other").await.unwrap());
+    // Every change made from the older copy keeps the revocation.
+    let display = console.desktop.list_displays().unwrap()[0].id.clone();
+    console.select_display(&display).await.unwrap();
+    console.set_control_enabled(true).await.unwrap();
+    assert!(!console.set_terminal_enabled("other", true).await.unwrap());
+    assert!(console.revoke_client("mac").await.unwrap());
+    let restarted = Fixture {
+        runtime: Arc::new(second_host(&fixture)),
+        _dir: TempDir::new().unwrap(),
+    };
+    for host in [&fixture, &restarted] {
+        for device in ["mac", "other"] {
+            assert_eq!(
+                Client::refused(host, device, open(80, 24)).await,
+                ErrorCode::Unauthorized
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_by_another_process_end_only_the_affected_session() {
+    let fixture = fixture(LONG);
+    let store = &fixture.runtime.store;
+    let identity = store.load_or_generate_tls("test").unwrap();
+    let server =
+        deskpane_host::server::start_tls_server("127.0.0.1:0", &identity, fixture.runtime.clone())
+            .await
+            .unwrap();
+    require_console!(fixture);
+    let (mut kept, _) = Client::connect(&fixture, open(80, 24)).await;
+    let mut revoked = Client::hello(&fixture, "other", Some(open(80, 24))).await;
+    assert!(matches!(revoked.next().await, MessageBody::Welcome(_)));
+    assert!(second_host(&fixture).revoke_client("other").await.unwrap());
+    let error = timeout(Duration::from_secs(5), revoked.error()).await;
+    assert_eq!(error.unwrap().code, ErrorCode::Unauthorized);
+    kept.run(&sh::join("KEPT_", "OK"), "KEPT_OK").await;
+
+    // Pairing again elsewhere replaces the credential of the open session.
+    let mut state = store.load_state().unwrap();
+    let mac = state
+        .paired_clients
+        .iter_mut()
+        .find(|c| c.client_id == "mac");
+    mac.unwrap().auth_token = "replaced".into();
+    store.save_state(&state).unwrap();
+    assert_eq!(
+        Client::refused(&fixture, "mac", open(80, 24)).await,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(kept.error().await.code, ErrorCode::Unauthorized);
+    server.shutdown().await;
 }

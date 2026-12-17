@@ -25,6 +25,7 @@ async fn fixture(relay: bool) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServe
     let store = HostStore::new(dir.path()).unwrap();
     let mut state = store.load_state().unwrap();
     state.host_name = "DeskPane-Test".into();
+    store.save_state(&state).unwrap();
     let runtime = Arc::new(HostRuntime::new(
         store,
         state,
@@ -349,6 +350,7 @@ async fn service_gate_cancels_active_iroh_session_and_rejects_while_paused() {
             paired_at_unix: 1,
         });
     let desktop = Arc::new(MockDesktopBackend::default());
+    store.save_state(&state).unwrap();
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
     let gate = tokio::sync::watch::channel(true).0;
     rt.service_gate = Some(gate.clone());
@@ -600,6 +602,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     let desktop = Arc::new(MockDesktopBackend::default());
     state.control_enabled = true;
     let stop_flag = Arc::new(AtomicBool::new(false));
+    store.save_state(&state).unwrap();
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
     let (ctrl, mut controls) = tokio::sync::mpsc::unbounded_channel();
     if scene {
@@ -1089,6 +1092,7 @@ fn make_test_runtime(dir: &std::path::Path) -> Arc<HostRuntime> {
     let store = HostStore::new(dir).unwrap();
     let mut state = store.load_state().unwrap();
     state.host_name = "DeskPane-Port-Test".into();
+    store.save_state(&state).unwrap();
     Arc::new(HostRuntime::new(
         store,
         state,
