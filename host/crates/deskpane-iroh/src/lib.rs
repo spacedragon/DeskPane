@@ -27,12 +27,31 @@ pub fn loopback_only() -> bool {
     std::env::var_os(LOOPBACK_VAR).is_some_and(|value| value == "1")
 }
 
+/// Keeps COM running for the rest of the process. Call it before binding an endpoint.
+///
+/// iroh asks Windows Management Instrumentation for the default route on a thread
+/// that does not initialize COM. It then borrows the multithreaded apartment of any
+/// thread that has one, such as a decoder. If that thread ends during the query, the
+/// apartment disappears under it and the process crashes or corrupts its heap.
+pub fn keep_com_alive() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let mut cookie = std::ptr::null_mut();
+            // Never released. If this fails, the query reports the same error.
+            unsafe { windows_sys::Win32::System::Com::CoIncrementMTAUsage(&mut cookie) };
+        });
+    }
+}
+
 /// Applies `loopback_only` and the relay choice to an endpoint about to bind.
 pub fn confine(
     builder: iroh::endpoint::Builder,
     relay: RelayMode,
     port: u16,
 ) -> iroh::endpoint::Builder {
+    keep_com_alive();
     if !loopback_only() {
         return builder.relay_mode(relay);
     }
@@ -569,4 +588,27 @@ async fn quic_media_datagram_roundtrip() {
 
     client.close().await;
     server.close().await;
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn com_outlives_the_last_thread_that_initialized_it() {
+    use windows_sys::Win32::System::Com::{
+        CoGetApartmentType, CoInitializeEx, CoUninitialize, APTTYPE_MTA, COINIT_MULTITHREADED,
+    };
+    keep_com_alive();
+    std::thread::spawn(|| unsafe {
+        assert!(CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) >= 0);
+        CoUninitialize();
+    })
+    .join()
+    .unwrap();
+    // A thread without its own initialization still has an apartment.
+    std::thread::spawn(|| unsafe {
+        let (mut kind, mut qualifier) = (-1, 0);
+        assert_eq!(CoGetApartmentType(&mut kind, &mut qualifier), 0);
+        assert_eq!(kind, APTTYPE_MTA);
+    })
+    .join()
+    .unwrap();
 }
