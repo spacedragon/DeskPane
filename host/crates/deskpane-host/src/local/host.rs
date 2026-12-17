@@ -1,0 +1,362 @@
+//! Applies local requests to a running Host and reports its state.
+
+use super::*;
+use crate::{
+    iroh_server::{IrohServer, IrohStatus},
+    pairing::{Decision, PendingPairingApproval},
+    session::{HostAddresses, HostRuntime},
+};
+use std::{
+    io,
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch, Mutex};
+
+type Result<T> = io::Result<T>;
+
+fn denied() -> io::Error {
+    io::Error::from(io::ErrorKind::PermissionDenied)
+}
+
+struct Pending {
+    id: String,
+    request: PendingPairingApproval,
+    until: Instant,
+    displayed: bool,
+}
+
+fn clear(slot: &mut Option<Pending>, decision: Decision) {
+    if let Some(p) = slot.take() {
+        let _ = p.request.responder.send(decision);
+    }
+}
+
+fn expire(slot: &mut Option<Pending>, now: Instant) {
+    if let Some(p) = slot {
+        if p.request.responder.is_closed() {
+            *slot = None;
+        } else if now >= p.until {
+            let decision = if p.displayed {
+                Decision::Expired
+            } else {
+                Decision::Unavailable
+            };
+            clear(slot, decision);
+        }
+    }
+}
+
+/// The authority over one running Host. Callers decide who may reach it: the
+/// agent authorizes each pipe request, the application only serves its user.
+pub struct LocalHost {
+    pub runtime: Arc<HostRuntime>,
+    input_error: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    fingerprint: String,
+    lan: watch::Sender<Option<String>>,
+    iroh: Option<IrohServer>,
+    pending: Mutex<Option<Pending>>,
+}
+
+/// The address other computers on this network can use. Route lookup only: no
+/// datagram leaves this machine.
+pub fn lan_route(port: u16) -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(format!("{}:{port}", socket.local_addr().ok()?.ip()))
+}
+
+/// QUIC is an addition to TLS. Without it the Host still works on the LAN.
+pub async fn start_iroh(runtime: &Arc<HostRuntime>, port: u16) -> Option<IrohServer> {
+    match IrohServer::start_with_default_port(runtime.clone(), port).await {
+        Ok(server) => server,
+        Err(err) => {
+            tracing::warn!("iroh unavailable, keeping TLS active: {err}");
+            None
+        }
+    }
+}
+
+fn label(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .take(48)
+        .collect()
+}
+
+impl LocalHost {
+    /// `runtime` must have a service gate and a clipboard relay.
+    pub fn new(
+        runtime: Arc<HostRuntime>,
+        fingerprint: String,
+        iroh: Option<IrohServer>,
+        input_error: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            runtime,
+            input_error: Box::new(input_error),
+            fingerprint,
+            lan: watch::channel(None).0,
+            iroh,
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// Cancels every session and shell, then closes the QUIC endpoint.
+    pub async fn stop(&mut self) {
+        if let Some(gate) = &self.runtime.service_gate {
+            gate.send_replace(false);
+        }
+        clear(&mut *self.pending.lock().await, Decision::Cancelled);
+        self.runtime.terminals.close_all();
+        if let Some(iroh) = self.iroh.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), iroh.shutdown()).await;
+        }
+    }
+
+    /// The graphical session releases held keys as it ends.
+    pub async fn wait_until_released(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while self.runtime.active_session_client_id.lock().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+
+    pub async fn apply(&self, req: Request) -> Result<Snapshot> {
+        let rt = &self.runtime;
+        let gate = rt.service_gate.as_ref().expect("managed agent");
+        let clipboard = rt.service_clipboard.as_ref().expect("managed clipboard");
+        if matches!(req, Request::Disconnect {}) {
+            // Cancel every stream from the current generation. Do not turn
+            // the global permission on when a stale button is clicked.
+            gate.send_modify(|_| {});
+            // Otherwise a client could resume its shell right after the local
+            // user ended the connection.
+            rt.terminals.close_all();
+        }
+        let mut pending = self.pending.lock().await;
+        expire(&mut pending, Instant::now());
+        match req {
+            Request::Disconnect {} => (),
+            Request::SetClipboard { allowed } => {
+                let mut st = rt.state.lock().await;
+                st.clipboard_blocked = !allowed;
+                if !allowed {
+                    clipboard.allow(false);
+                }
+                rt.store.save_state(&st).map_err(io::Error::other)?;
+                if allowed {
+                    clipboard.allow(true);
+                }
+            }
+            Request::Pause {} => {
+                // Cancel first, including stalled sends and in-flight pairing.
+                gate.send_replace(false);
+                clear(&mut pending, Decision::Cancelled);
+                *rt.active_pairing.lock().await = None;
+                rt.set_control_enabled(false)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            Request::Resume {} => {
+                rt.set_control_enabled(true)
+                    .await
+                    .map_err(io::Error::other)?;
+                gate.send_replace(true);
+            }
+            Request::Generate {} if *gate.borrow() => {
+                clear(&mut pending, Decision::Cancelled);
+                rt.start_pairing_window(None, Duration::from_secs(300))
+                    .await;
+            }
+            Request::Review { id } => {
+                pending
+                    .as_mut()
+                    .filter(|p| p.id == id)
+                    .ok_or_else(denied)?
+                    .displayed = true;
+            }
+            Request::Approve { ref id } | Request::Deny { ref id } if *gate.borrow() => {
+                if pending.as_ref().is_none_or(|p| p.id != *id) {
+                    return Err(denied());
+                }
+                let accepted = matches!(req, Request::Approve { .. });
+                pending
+                    .take()
+                    .unwrap()
+                    .request
+                    .responder
+                    .send(if accepted {
+                        Decision::Allow
+                    } else {
+                        Decision::Deny
+                    })
+                    .map_err(|_| denied())?;
+            }
+            Request::AllowTerminal { ref id } | Request::DenyTerminal { ref id } => {
+                let allow = matches!(req, Request::AllowTerminal { .. });
+                if !rt
+                    .set_terminal_enabled(id, allow)
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    return Err(denied());
+                }
+            }
+            Request::Revoke { ref id } => {
+                if !rt.revoke_client(id).await.map_err(io::Error::other)? {
+                    return Err(denied());
+                }
+            }
+            Request::Status {} => (),
+            _ => return Err(denied()),
+        }
+        let active = rt.active_session_client_id.lock().await.clone();
+        let viewing = active.is_some() && !rt.active_session_controls.load(Ordering::SeqCst);
+        let (host, controller, devices) = {
+            let st = rt.state.lock().await;
+            let controller = active.map(|id| {
+                st.paired_clients
+                    .iter()
+                    .find(|c| c.client_id == id)
+                    .map(|c| label(&c.client_name))
+                    .unwrap_or_else(|| "已配对设备".into())
+            });
+            let devices = st
+                .paired_clients
+                .iter()
+                .filter(|c| valid_device_id(&c.client_id))
+                .take(MAX_DEVICES)
+                .map(|c| Device {
+                    id: c.client_id.clone(),
+                    name: label(&c.client_name),
+                    terminal: c.terminal_enabled,
+                })
+                .collect();
+            (label(&st.host_name), controller, devices)
+        };
+        let pairing = rt.active_pairing.lock().await;
+        let win = pairing.as_ref().filter(|w| w.remaining_secs() > 0);
+        let (addresses, iroh) = self.current_addresses();
+        Ok(Snapshot {
+            elapsed: rt
+                .active_session_started
+                .lock()
+                .unwrap()
+                .elapsed()
+                .as_secs(),
+            clipboard_allowed: clipboard.allowed(),
+            clipboard_active: clipboard.generation() != 0,
+            input_error: (self.input_error)(),
+            host,
+            controller,
+            viewing,
+            enabled: *gate.borrow(),
+            fingerprint: self.fingerprint.clone(),
+            addresses,
+            iroh,
+            code: win.map(|w| w.code.clone()),
+            seconds: win.map_or(0, |w| w.remaining_secs()),
+            approval_seconds: pending.as_ref().map_or(0, |p| {
+                p.until
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .div_ceil(1000) as u64
+            }),
+            comparison: pending.as_ref().and_then(|p| p.request.comparison.clone()),
+            peer_key: pending
+                .as_ref()
+                .and_then(|p| p.request.client_id.strip_prefix("iroh:"))
+                .filter(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|k| format!("{}…{}", &k[..10], &k[58..])),
+            pending: pending
+                .as_ref()
+                .map(|p| (p.id.clone(), label(&p.request.client_name))),
+            terminals: rt.terminals.running_count(),
+            devices,
+        })
+    }
+
+    fn current_addresses(&self) -> (HostAddresses, Option<IrohStatus>) {
+        let iroh = self.iroh.as_ref().map(IrohServer::status);
+        let current = self.runtime.addresses.borrow().clone();
+        let lan = current.lan.or_else(|| self.lan.borrow().clone());
+        let ticket = iroh
+            .as_ref()
+            .and_then(|s| s.ticket.clone())
+            .or(current.ticket);
+        let addresses = HostAddresses { lan, ticket };
+        if *self.runtime.addresses.borrow() != addresses {
+            self.runtime.addresses.send_replace(addresses.clone());
+        }
+        (addresses, iroh)
+    }
+
+    pub fn publish_addresses(&self, lan: Option<String>) {
+        self.lan.send_replace(lan.clone());
+        let ticket = self.iroh.as_ref().and_then(|s| s.status().ticket);
+        let addresses = HostAddresses { lan, ticket };
+        if *self.runtime.addresses.borrow() != addresses {
+            self.runtime.addresses.send_replace(addresses);
+        }
+    }
+
+    pub async fn approvals(&self, mut rx: mpsc::Receiver<PendingPairingApproval>) -> Result<()> {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                Some(request) = rx.recv() => {
+                    let mut slot = self.pending.lock().await;
+                    expire(&mut slot,Instant::now());
+                    if !self.runtime.service_gate.as_ref().is_some_and(|g|*g.borrow()) || request.responder.is_closed() {
+                        continue;
+                    }
+                    if slot.is_none() {
+                        *slot = Some(Pending {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            request,
+                            until: Instant::now() + Duration::from_secs(30),
+                            displayed: false,
+                        });
+                    } else {
+                        let _ = request.responder.send(Decision::Busy);
+                    }
+                }
+                _ = tick.tick() => {
+                    let mut slot = self.pending.lock().await;
+                    expire(&mut slot,Instant::now());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn expiry_is_not_a_denial_or_a_grant() {
+        for (displayed, expected) in [(false, Decision::Unavailable), (true, Decision::Expired)] {
+            let (responder, mut rx) = tokio::sync::oneshot::channel();
+            let now = Instant::now();
+            let mut p = Some(Pending {
+                id: "fixture".into(),
+                request: PendingPairingApproval {
+                    client_id: "fixture".into(),
+                    client_name: "fixture".into(),
+                    comparison: None,
+                    responder,
+                },
+                until: now + Duration::from_secs(30),
+                displayed,
+            });
+            expire(&mut p, now + Duration::from_millis(29999));
+            assert!(p.is_some());
+            expire(&mut p, now + Duration::from_secs(30));
+            assert_eq!(rx.try_recv().unwrap(), expected);
+            assert!(p.is_none());
+        }
+    }
+}

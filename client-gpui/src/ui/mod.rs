@@ -1,0 +1,12 @@
+pub mod chrome;
+pub mod controller;
+pub mod local_host;
+pub mod main_window;
+pub mod session_window;
+pub mod terminal;
+pub mod theme;
+mod stream;
+mod preferences;
+
+#[cfg(target_os = "macos")]
+pub mod dock;

@@ -1,0 +1,560 @@
+//! One locally selected pairing. Never retain a PipeWire fd or an input grant
+//! across connections. Only the portal can decide whether to restore consent.
+use super::*;
+use crate::config::{sha256_hex, HostState, HostStore};
+use deskpane_protocol::{Hello, SessionRequest};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub(crate) struct OnDemand {
+    client: String,
+    input: bool,
+    audio: bool,
+    vault: Vault,
+    disabled: watch::Sender<bool>,
+    active: Mutex<Option<Arc<Portal>>>,
+    /// Replaces the portal helper. Tests never touch the real desktop.
+    #[cfg(test)]
+    pub(super) helper: fn() -> Command,
+}
+
+struct Vault {
+    directory: File,
+    path: PathBuf,
+    scope: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Saved {
+    scope: String,
+    token: String,
+}
+
+fn filename(dir: &Path, client: &str) -> PathBuf {
+    dir.join("portal").join(sha256_hex(client.as_bytes()))
+}
+
+fn private(meta: &fs::Metadata) -> bool {
+    meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
+}
+
+/// Serializes on-demand startup with revocations from other processes. Always
+/// creates the directory, so neither side can miss the other's first lock.
+fn lock(state_dir: &Path) -> io::Result<File> {
+    let dir = state_dir.join("portal");
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    let directory = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&dir)?;
+    directory.try_lock().map_err(io::Error::from)?;
+    Ok(directory)
+}
+
+impl Vault {
+    fn open(
+        store: &HostStore,
+        state: &HostState,
+        client: &str,
+        input: bool,
+        audio: bool,
+    ) -> io::Result<Self> {
+        let paired = state
+            .paired_clients
+            .iter()
+            .find(|p| p.client_id == client)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let parent = store.dir().metadata()?;
+        if parent.uid() != unsafe { libc::geteuid() } || parent.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let path = filename(store.dir(), client);
+        // Held for the lifetime of this Host. The desktop slot serializes
+        // connections within the Host, this lock excludes a second process.
+        let directory = lock(store.dir())?;
+        if !private(&directory.metadata()?) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let key = deskpane_iroh::load_secret(&store.dir().join("host_iroh.key"))
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        let scope = sha256_hex(&serde_json::to_vec(&(
+            "kde-monitor-v1",
+            key.public().to_string(),
+            &state.host_id,
+            client,
+            &paired.auth_token,
+            input,
+            audio,
+        ))?);
+        Ok(Self {
+            directory,
+            path,
+            scope,
+        })
+    }
+
+    // Unlink and sync before disclosing a single-use credential to the child.
+    // A crash or a denied request may lose consent, never replay it.
+    fn take(&self) -> io::Result<Option<String>> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        self.clear()?;
+        if !private(&meta) || !meta.is_file() || meta.nlink() != 1 || meta.len() > 8192 {
+            return Ok(None);
+        }
+        Ok(serde_json::from_reader::<_, Saved>(file.take(8192))
+            .ok()
+            .filter(|s| s.scope == self.scope && valid(&s.token))
+            .map(|s| s.token))
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => self.directory.sync_all(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn save(&self, token: String) -> io::Result<()> {
+        if !valid(&token) {
+            return Ok(());
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        serde_json::to_writer(
+            &mut temp,
+            &Saved {
+                scope: self.scope.clone(),
+                token,
+            },
+        )?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.path).map_err(|e| e.error)?;
+        self.directory.sync_all()
+    }
+}
+
+fn valid(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 4096 && !token.contains('\0')
+}
+
+impl OnDemand {
+    pub(super) fn new(
+        store: &HostStore,
+        state: &HostState,
+        client: &str,
+        input: bool,
+        audio: bool,
+    ) -> Result<Self, String> {
+        let vault = Vault::open(store, state, client, input, audio)
+            .map_err(|_| "cannot lock private portal storage; check permissions and other Hosts")?;
+        let saved = store
+            .load_state()
+            .map_err(|_| "cannot confirm current pairing")?;
+        if !saved.control_enabled
+            || saved.host_id != state.host_id
+            || !saved.paired_clients.iter().any(|p| {
+                p.client_id == client
+                    && state
+                        .paired_clients
+                        .iter()
+                        .any(|c| c.client_id == client && c.auth_token == p.auth_token)
+            })
+        {
+            return Err("pairing changed during startup".into());
+        }
+        Ok(Self {
+            client: client.into(),
+            input,
+            audio,
+            vault,
+            disabled: watch::channel(false).0,
+            active: Mutex::default(),
+            #[cfg(test)]
+            helper,
+        })
+    }
+
+    pub(crate) fn allows(&self, hello: &Hello) -> bool {
+        self.client == hello.client_id
+            && !*self.disabled.borrow()
+            && hello.session == Some(SessionRequest::Desktop)
+            && hello.capabilities.video_stream
+    }
+
+    pub(crate) fn current(&self) -> Option<Arc<Portal>> {
+        self.active.lock().unwrap().clone()
+    }
+
+    pub(super) fn stop(&self, client: Option<&str>) {
+        if client.is_none_or(|id| self.client == id) {
+            if let Some(p) = self.active.lock().unwrap().take() {
+                // A local stop in Plasma can arrive as helper termination.
+                // Fail closed if it died before we asked it to stop.
+                if !p.live() && self.vault.clear().is_err() {
+                    tracing::warn!("could not forget interrupted portal session");
+                }
+                p.close();
+            }
+        }
+    }
+
+    // Caller holds the desktop slot. Withdrawals take the same state lock as
+    // both credential transitions, including while the consent UI is open.
+    pub(crate) async fn request(
+        &self,
+        runtime: &HostRuntime,
+        hello: &Hello,
+    ) -> Result<Arc<Portal>, String> {
+        let mut disabled = self.disabled.subscribe();
+        let old = {
+            let state = runtime.state.lock().await;
+            if !state.control_enabled || !self.allows(hello) {
+                return Err(CLOSED.into());
+            }
+            self.vault
+                .take()
+                .map_err(|_| "portal storage unavailable")?
+        };
+        #[cfg(not(test))]
+        let mut cmd = helper();
+        #[cfg(test)]
+        let mut cmd = (self.helper)();
+        if self.input {
+            cmd.arg("input");
+        }
+        if self.audio {
+            cmd.arg("audio");
+        }
+        let (portal, replacement) = tokio::select! {
+            biased;
+            _ = disabled.changed() => return Err(CLOSED.into()),
+            result = Portal::launch(cmd, &self.client, self.input, self.audio, Consent::Remember(old.as_deref())) => result?,
+        };
+        let state = runtime.state.lock().await;
+        if !state.control_enabled || !self.allows(hello) || !portal.live() {
+            portal.close();
+            return Err(CLOSED.into());
+        }
+        if let Some(token) = replacement {
+            if self.vault.save(token).is_err() {
+                tracing::warn!("portal consent could not be saved");
+            }
+        }
+        let portal = Arc::new(portal);
+        *self.active.lock().unwrap() = Some(portal.clone());
+        Ok(portal)
+    }
+}
+
+impl HostRuntime {
+    /// Keep the result until the changed pairings are saved. An on-demand Host
+    /// already holds the lock. Anyone else must not report a revocation that a
+    /// running on-demand Host has not seen.
+    pub(crate) fn lock_pairings(&self) -> Result<Option<File>, String> {
+        if self.on_demand.is_some() || self.pairing_lock.is_some() {
+            return Ok(None);
+        }
+        match lock(self.store.dir()) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(
+                "another Host is sharing on demand from this state directory. Nothing was saved. \
+                 Use revoke <id> in its console or stop it first"
+                    .into(),
+            ),
+            Err(e) => Err(format!("could not lock the pairing state: {e}")),
+        }
+    }
+
+    /// For one-shot commands. Locks first and then reads the pairings again, so
+    /// a change saved by a Host that just exited is not overwritten.
+    pub fn lock_offline(&mut self) -> Result<(), String> {
+        self.pairing_lock = self.lock_pairings()?;
+        *self.state.get_mut() = self.store.load_state().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The desktop that local commands refer to, including an on-demand share.
+    pub fn current_desktop(&self) -> Arc<dyn DesktopBackend> {
+        match self.on_demand.as_ref().and_then(OnDemand::current) {
+            Some(portal) => portal,
+            None => self.desktop.clone(),
+        }
+    }
+
+    pub async fn stop_linux_desktop(&self, forget: bool) -> Result<(), String> {
+        let _state = self.state.lock().await;
+        self.disable_linux_share(None, forget)
+    }
+
+    pub(crate) fn disable_linux_share(
+        &self,
+        client: Option<&str>,
+        forget: bool,
+    ) -> Result<(), String> {
+        self.end_linux_share(client);
+        if let Some(policy) = &self.on_demand {
+            if client.is_none_or(|id| policy.client == id) {
+                policy.disabled.send_replace(true);
+                if forget {
+                    policy
+                        .vault
+                        .clear()
+                        .map_err(|_| "could not remove portal consent")?;
+                }
+                return Ok(());
+            }
+        }
+        if forget {
+            let id = client.ok_or("forget requires an on-demand Host")?;
+            let path = filename(self.store.dir(), id);
+            let dir = path.parent().unwrap();
+            match dir.symlink_metadata() {
+                Ok(meta) if meta.is_dir() && private(&meta) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                _ => return Err("cannot verify private portal directory".into()),
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => File::open(dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| "could not sync portal directory")?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(_) => return Err("could not remove portal consent".into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PairedClient;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn fixture() -> (tempfile::TempDir, HostRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = HostState::default();
+        for id in ["iroh:a", "iroh:b"] {
+            state.paired_clients.push(PairedClient {
+                client_id: id.into(),
+                client_name: "fixture".into(),
+                auth_token: "test".into(),
+                paired_at_unix: 1,
+                clipboard_enabled: false,
+                terminal_enabled: false,
+            });
+        }
+        store.save_state(&state).unwrap();
+        (
+            dir,
+            HostRuntime::new(
+                store,
+                state,
+                crate::desktop::create_default_backend(false),
+                false,
+                None,
+            ),
+        )
+    }
+
+    #[test]
+    fn exclusive_consumption_rotation_and_restart() {
+        let (_dir, rt) = fixture();
+        let open = || {
+            Vault::open(
+                &rt.store,
+                &rt.store.load_state().unwrap(),
+                "iroh:a",
+                false,
+                false,
+            )
+        };
+        let vault = open().unwrap();
+        assert!(open().is_err());
+        assert!(vault.take().unwrap().is_none());
+        vault.save("first".into()).unwrap();
+        assert_eq!(vault.path.metadata().unwrap().mode() & 0o777, 0o600);
+        drop(vault);
+        let vault = open().unwrap();
+        assert_eq!(vault.take().unwrap().as_deref(), Some("first"));
+        assert!(vault.take().unwrap().is_none());
+        vault.save("next".into()).unwrap();
+        assert_eq!(vault.take().unwrap().as_deref(), Some("next"));
+        fs::write(&vault.path, b"broken").unwrap();
+        assert!(vault.take().unwrap().is_none());
+        vault.save("unsafe".into()).unwrap();
+        fs::set_permissions(&vault.path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(vault.take().unwrap().is_none());
+        symlink("other", &vault.path).unwrap();
+        assert!(vault.take().is_err());
+    }
+
+    #[test]
+    fn no_restore_across_devices_pairings_hosts_or_permissions() {
+        let (_dir, mut rt) = fixture();
+        let st = rt.state.get_mut();
+        let save = || {
+            Vault::open(&rt.store, st, "iroh:a", false, false)
+                .unwrap()
+                .save("test".into())
+                .unwrap()
+        };
+        save();
+        assert!(Vault::open(&rt.store, st, "iroh:b", false, false)
+            .unwrap()
+            .take()
+            .unwrap()
+            .is_none());
+        for (input, audio) in [(true, false), (false, true)] {
+            save();
+            assert!(Vault::open(&rt.store, st, "iroh:a", input, audio)
+                .unwrap()
+                .take()
+                .unwrap()
+                .is_none());
+        }
+        let mut replaced = st.clone();
+        replaced.paired_clients[0].auth_token = "new".into();
+        let mut other = st.clone();
+        other.host_id = "other".into();
+        for state in [other, replaced] {
+            save();
+            assert!(Vault::open(&rt.store, &state, "iroh:a", false, false)
+                .unwrap()
+                .take()
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_explicit_video_and_local_policy_can_request_consent() {
+        for mode in ["stop", "forget", "revoke", "pause"] {
+            let (_dir, mut rt) = fixture();
+            rt.on_demand =
+                Some(OnDemand::new(&rt.store, rt.state.get_mut(), "iroh:a", false, false).unwrap());
+            let policy = rt.on_demand.as_ref().unwrap();
+            let mut hello = Hello {
+                client_id: "iroh:a".into(),
+                client_name: String::new(),
+                auth_token: "test".into(),
+                capabilities: Default::default(),
+                session: Some(SessionRequest::Desktop),
+            };
+            assert!(!policy.allows(&hello));
+            hello.capabilities.video_stream = true;
+            assert!(policy.allows(&hello));
+            hello.session = None;
+            assert!(!policy.allows(&hello));
+            hello.session = Some(SessionRequest::Terminal {
+                cols: 80,
+                rows: 24,
+                resume: None,
+            });
+            assert!(!policy.allows(&hello));
+            hello.session = Some(SessionRequest::Desktop);
+            hello.client_id = "iroh:b".into();
+            assert!(!policy.allows(&hello));
+            hello.client_id = "iroh:a".into();
+            policy.vault.save("saved".into()).unwrap();
+            match mode {
+                "revoke" => assert!(rt.revoke_client("iroh:a").await.unwrap()),
+                "pause" => rt.set_control_enabled(false).await.unwrap(),
+                _ => rt.stop_linux_desktop(mode == "forget").await.unwrap(),
+            }
+            assert!(!policy.allows(&hello));
+            assert_eq!(policy.vault.path.exists(), matches!(mode, "stop" | "pause"));
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_and_on_demand_startup_exclude_each_other() {
+        // No portal directory exists yet in either order.
+        let (_dir, mut rt) = fixture();
+        let other = || {
+            HostRuntime::new(
+                HostStore::new(rt.store.dir()).unwrap(),
+                rt.store.load_state().unwrap(),
+                crate::desktop::create_default_backend(false),
+                false,
+                None,
+            )
+        };
+        let paired = || {
+            let saved = rt.store.load_state().unwrap();
+            saved.paired_clients.iter().any(|c| c.client_id == "iroh:a")
+        };
+        let (blocked, mut winner) = (other(), other());
+        let stale = rt.store.load_state().unwrap();
+        let running = OnDemand::new(&rt.store, &stale, "iroh:a", false, false).unwrap();
+        assert!(blocked.revoke_client("iroh:a").await.is_err());
+        assert!(paired(), "a refused revocation must not look saved");
+        drop(running);
+        fs::remove_dir(rt.store.dir().join("portal")).unwrap();
+        // Another process changes the pairings after this one has read them.
+        assert!(other().revoke_client("iroh:b").await.unwrap());
+        winner.lock_offline().unwrap();
+        assert!(OnDemand::new(&rt.store, &stale, "iroh:a", false, false).is_err());
+        assert!(winner.revoke_client("iroh:a").await.unwrap());
+        assert!(rt.store.load_state().unwrap().paired_clients.is_empty());
+        drop(winner);
+        assert!(OnDemand::new(&rt.store, &stale, "iroh:a", false, false).is_err());
+        rt.state.get_mut().paired_clients.clear();
+    }
+
+    #[tokio::test]
+    async fn pending_consent_ends_on_revocation_or_disconnect() {
+        let (_dir, mut rt) = fixture();
+        let mut policy =
+            OnDemand::new(&rt.store, rt.state.get_mut(), "iroh:a", false, false).unwrap();
+        policy.helper = || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exec sleep 60"]);
+            cmd
+        };
+        rt.on_demand = Some(policy);
+        let policy = rt.on_demand.as_ref().unwrap();
+        let hello = Hello {
+            client_id: "iroh:a".into(),
+            client_name: String::new(),
+            auth_token: "test".into(),
+            capabilities: deskpane_protocol::Capabilities {
+                video_stream: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::Desktop),
+        };
+        let wait = Duration::from_millis(200);
+        // A disconnect drops the request. The next one can still ask.
+        policy.vault.save("saved".into()).unwrap();
+        assert!(tokio::time::timeout(wait, policy.request(&rt, &hello))
+            .await
+            .is_err());
+        assert!(policy.current().is_none() && !policy.vault.path.exists());
+        assert!(policy.allows(&hello));
+        let (result, revoked) = tokio::join!(policy.request(&rt, &hello), async {
+            tokio::time::sleep(wait).await;
+            rt.revoke_client("iroh:a").await
+        });
+        assert!(result.is_err() && revoked.unwrap());
+        assert!(policy.current().is_none() && !policy.allows(&hello));
+        assert!(!policy.vault.path.exists());
+    }
+}

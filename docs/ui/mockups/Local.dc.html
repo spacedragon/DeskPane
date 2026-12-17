@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DeskPane: Windows Host, waiting for connections</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#2563EB}a:hover{color:#1D4ED8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 860px; height: 580px; overflow: hidden; background: #FAFAFA; font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif; color: #18181B">
+  <div style="height: 32px; display: flex; align-items: center; background: #FFFFFF; border-bottom: 1px solid #E4E4E7; font-size: 12px">
+    <span style="flex: 1; display: flex; align-items: center; gap: 8px; padding: 0 12px"><svg width="16" height="16" viewBox="0 0 1024 1024" aria-hidden="true" style="flex-shrink: 0"><rect x="0" y="0" width="1024" height="1024" rx="208" fill="#2563EB"></rect><path fill-rule="evenodd" fill="#FFFFFF" d="M284 192H512A320 320 0 0 1 512 832H284A72 72 0 0 1 212 760V264A72 72 0 0 1 284 192ZM370.38 400.15Q360 372 388.15 382.38L651.85 479.62Q680 490 652.57 502.15L540 552L490.15 664.57Q478 692 467.62 663.85Z"></path></svg>DeskPane</span>
+    <button aria-label="关闭" style="width: 46px; height: 32px; padding: 0; border: 0; background: transparent; color: #3F3F46"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor"></path></svg></button>
+  </div>
+  <div style="position: relative; width: 860px; height: 548px">
+    <div style="position: absolute; left: 22px; top: 18px; width: 32px; height: 32px"><svg width="32" height="32" viewBox="0 0 1024 1024" aria-hidden="true" style="flex-shrink: 0"><rect x="0" y="0" width="1024" height="1024" rx="208" fill="#2563EB"></rect><path fill-rule="evenodd" fill="#FFFFFF" d="M284 192H512A320 320 0 0 1 512 832H284A72 72 0 0 1 212 760V264A72 72 0 0 1 284 192ZM370.38 400.15Q360 372 388.15 382.38L651.85 479.62Q680 490 652.57 502.15L540 552L490.15 664.57Q478 692 467.62 663.85Z"></path></svg></div>
+    <span style="position: absolute; left: 66px; top: 14px; width: 140px; height: 40px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 20px; font-weight: 600; color: #18181B; white-space: nowrap">DeskPane</span>
+    <span style="position: absolute; left: 242px; top: 16px; width: 150px; height: 36px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 15px; font-weight: 600; color: #52525B; white-space: nowrap">本机 Host</span>
+    <div style="position: absolute; left: 616px; top: 16px; width: 222px; height: 36px; box-sizing: border-box; background: #DCFCE7; border: 1px solid #DCFCE7; border-radius: 15px"></div>
+    <span style="position: absolute; left: 618px; top: 16px; width: 218px; height: 36px; box-sizing: border-box; margin: 0; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 600; color: #166534; white-space: nowrap">服务运行中 · 等待连接</span>
+    <div style="position: absolute; left: 22px; top: 68px; width: 816px; height: 120px; box-sizing: border-box; background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 12px"></div>
+    <h1 style="position: absolute; left: 44px; top: 85px; width: 440px; height: 44px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 27px; font-weight: 600; color: #18181B; white-space: nowrap">服务运行中 · 等待连接</h1>
+    <span style="position: absolute; left: 44px; top: 132px; width: 585px; height: 34px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 400; color: #52525B; white-space: nowrap">DEMO-PC &nbsp; · &nbsp; 已配对设备可远程控制本机</span>
+    <button style="position: absolute; left: 646px; top: 110px; width: 170px; height: 40px; box-sizing: border-box; padding: 0; border: 1px solid #FECACA; border-radius: 6px; background: #FFFFFF; color: #B91C1C; font-size: 14px; font-weight: 600; white-space: nowrap">断开并暂停控制</button>
+    <div style="position: absolute; left: 22px; top: 208px; width: 452px; height: 316px; box-sizing: border-box; background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 12px"></div>
+    <h2 style="position: absolute; left: 44px; top: 221px; width: 184px; height: 34px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 16px; font-weight: 600; color: #18181B; white-space: nowrap">配对新设备</h2>
+    <span style="position: absolute; left: 294px; top: 222px; width: 160px; height: 30px; box-sizing: border-box; margin: 0; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 400; color: #52525B; white-space: nowrap">4:32 后失效</span>
+    <div style="position: absolute; left: 44px; top: 256px; width: 408px; height: 38px; box-sizing: border-box; background: #F4F4F5; border: 1px solid #F4F4F5; border-radius: 6px"></div>
+    <span style="position: absolute; left: 44px; top: 256px; width: 408px; height: 38px; box-sizing: border-box; margin: 0; display: flex; align-items: center; justify-content: center; font-size: 28px; font-weight: 600; color: #18181B; white-space: nowrap; font-family: Consolas, Menlo, monospace">482913</span>
+    <button style="position: absolute; left: 44px; top: 300px; width: 128px; height: 36px; box-sizing: border-box; padding: 0; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 14px; font-weight: 600; white-space: nowrap">重新生成</button>
+    <button style="position: absolute; left: 184px; top: 300px; width: 160px; height: 36px; box-sizing: border-box; padding: 0; border: 1px solid #18181B; border-radius: 6px; background: #18181B; color: #FFFFFF; font-size: 14px; font-weight: 600; white-space: nowrap">复制配对信息</button>
+    <span style="position: absolute; left: 44px; top: 348px; width: 72px; height: 32px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 400; color: #52525B; white-space: nowrap">局域网</span>
+    <span style="position: absolute; left: 118px; top: 348px; width: 222px; height: 32px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 400; color: #18181B; white-space: nowrap; font-family: Consolas, Menlo, monospace">192.168.1.20:39450</span>
+    <button style="position: absolute; left: 348px; top: 348px; width: 104px; height: 32px; box-sizing: border-box; padding: 0; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 14px; font-weight: 600; white-space: nowrap">复制地址</button>
+    <span style="position: absolute; left: 44px; top: 390px; width: 72px; height: 32px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 400; color: #52525B; white-space: nowrap">网络连接</span>
+    <span style="position: absolute; left: 118px; top: 390px; width: 222px; height: 32px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 12px; font-weight: 400; color: #18181B; white-space: nowrap; font-family: Consolas, Menlo, monospace">a91f03c7…5be20d · 局域网·中继</span>
+    <button style="position: absolute; left: 348px; top: 390px; width: 104px; height: 32px; box-sizing: border-box; padding: 0; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 14px; font-weight: 600; white-space: nowrap">复制 Ticket</button>
+    <span style="position: absolute; left: 44px; top: 432px; width: 72px; height: 28px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 400; color: #52525B; white-space: nowrap">证书指纹</span>
+    <span style="position: absolute; left: 118px; top: 432px; width: 334px; height: 28px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 13px; font-weight: 400; color: #18181B; white-space: nowrap; font-family: Consolas, Menlo, monospace">7f3a9c41d2…08b7e2c1a4</span>
+    <span style="position: absolute; left: 44px; top: 474px; width: 405px; height: 32px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 13px; font-weight: 400; color: #52525B; white-space: nowrap">请通过可信渠道分享配对信息，核对后再批准。</span>
+    <div style="position: absolute; left: 498px; top: 208px; width: 340px; height: 150px; box-sizing: border-box; background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 12px"></div>
+    <h2 style="position: absolute; left: 520px; top: 221px; width: 292px; height: 34px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 16px; font-weight: 600; color: #18181B; white-space: nowrap">Windows 服务</h2>
+    <span style="position: absolute; left: 520px; top: 254px; width: 292px; height: 32px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 13px; font-weight: 400; color: #52525B; white-space: nowrap">开机自启 &nbsp;·&nbsp; 管理操作需要 UAC 授权</span>
+    <button style="position: absolute; left: 520px; top: 300px; width: 170px; height: 36px; box-sizing: border-box; padding: 0; border: 1px solid #18181B; border-radius: 6px; background: #18181B; color: #FFFFFF; font-size: 14px; font-weight: 600; white-space: nowrap">停止服务</button>
+    <button style="position: absolute; left: 702px; top: 300px; width: 114px; height: 36px; box-sizing: border-box; padding: 0; border: 1px solid #FECACA; border-radius: 6px; background: #FFFFFF; color: #B91C1C; font-size: 14px; font-weight: 600; white-space: nowrap">卸载服务</button>
+    <div style="position: absolute; left: 498px; top: 378px; width: 340px; height: 146px; box-sizing: border-box; background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 12px"></div>
+    <h2 style="position: absolute; left: 520px; top: 390px; width: 70px; height: 30px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 16px; font-weight: 600; color: #18181B; white-space: nowrap">访问策略</h2>
+    <span style="position: absolute; left: 592px; top: 390px; width: 134px; height: 30px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 13px; font-weight: 400; color: #52525B; white-space: nowrap">新设备需管理员批准</span>
+    <button style="position: absolute; left: 730px; top: 389px; width: 86px; height: 32px; box-sizing: border-box; padding: 0; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 14px; font-weight: 600; white-space: nowrap">终端权限</button>
+    <button style="position: absolute; left: 520px; top: 425px; width: 296px; height: 34px; box-sizing: border-box; padding: 0; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 14px; font-weight: 600; white-space: nowrap">✓ 被控时默认收起为悬浮条</button>
+    <button style="position: absolute; left: 520px; top: 470px; width: 170px; height: 36px; box-sizing: border-box; padding: 0; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 14px; font-weight: 600; white-space: nowrap">关闭剪贴板同步</button>
+    <span style="position: absolute; left: 700px; top: 470px; width: 120px; height: 36px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 13px; font-weight: 400; color: #52525B; white-space: nowrap">等待设备启用</span>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":860,"height":580}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

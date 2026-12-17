@@ -1,0 +1,235 @@
+// A console would open next to the window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use deskpane_gpui::model::state::ControlState;
+use deskpane_gpui::platform::local_host::LocalHostControl;
+use deskpane_gpui::ui::chrome;
+use deskpane_gpui::ui::controller::AppController;
+use deskpane_gpui::ui::local_host::LocalHostPanel;
+use deskpane_gpui::ui::main_window::MainWindowView;
+use deskpane_gpui::ui::theme::apply_deskpane_theme;
+use gpui_kit::*;
+
+actions!(
+    deskpane,
+    [QuitApp, ToggleFullscreen, ToggleControls, ToggleAudioMute]
+);
+
+#[derive(Debug, Default)]
+struct CliOptions {
+    source_override: Option<String>,
+    open_session: bool,
+    connect_session: bool,
+    open_hud: bool,
+    auto_exit_secs: Option<u64>,
+}
+
+impl CliOptions {
+    fn parse() -> Self {
+        let mut opts = Self::default();
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--source" => {
+                    opts.source_override = args.next();
+                }
+                "--open-session" => {
+                    opts.open_session = true;
+                }
+                "--connect" => {
+                    opts.connect_session = true;
+                }
+                "--open-hud" => {
+                    opts.open_hud = true;
+                }
+                "--auto-exit-secs" => {
+                    if let Some(val) = args.next() {
+                        opts.auto_exit_secs = val.parse::<u64>().ok();
+                    }
+                }
+                _ => {}
+            }
+        }
+        opts
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = CliOptions::parse();
+
+    #[cfg(windows)]
+    let (tray, tray_events) = {
+        use deskpane_gpui::platform::tray::{self, Instance};
+        match tray::start() {
+            Ok((Instance::First(tray), events)) => (Some(std::rc::Rc::new(tray)), Some(events)),
+            // The running one comes to the front instead.
+            Ok((Instance::Running, _)) => return,
+            Err(e) => {
+                tracing::warn!("no tray: {e}");
+                (None, None)
+            }
+        }
+    };
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            apply_deskpane_theme(cx);
+            deskpane_gpui::ui::terminal::bind_terminal_keys(cx);
+
+            cx.bind_keys(
+                [
+                    chrome::QUIT.binding.map(|key| KeyBinding::new(key, QuitApp, None)),
+                    chrome::FULLSCREEN
+                        .binding
+                        .map(|key| KeyBinding::new(key, ToggleFullscreen, None)),
+                    chrome::CONTROLS
+                        .binding
+                        .map(|key| KeyBinding::new(key, ToggleControls, None)),
+                    chrome::MUTE
+                        .binding
+                        .map(|key| KeyBinding::new(key, ToggleAudioMute, None)),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+
+            let controller = cx.new(|cx| {
+                AppController::new(cli.source_override.clone(), cli.auto_exit_secs, cx)
+            });
+
+            #[cfg(target_os = "macos")]
+            deskpane_gpui::ui::dock::install(&controller, cx);
+            let local_control = std::sync::Arc::new(LocalHostControl::default());
+            let local_host = cx.new(|cx| LocalHostPanel::new(local_control.clone(), cx));
+
+            #[cfg(windows)]
+            if let Some(tray) = tray.clone() {
+                cx.observe(&local_host, move |panel, cx| tray.set(panel.read(cx).tray()))
+                    .detach();
+            }
+            #[cfg(windows)]
+            if let Some(events) = tray_events {
+                use deskpane_gpui::platform::tray::TrayEvent;
+                let (controller, control) = (controller.clone(), local_control.clone());
+                cx.spawn(async move |cx| {
+                    while let Ok(event) = events.recv().await {
+                        match event {
+                            TrayEvent::Open => {
+                                controller.update(cx, |c, cx| c.focus_main_window(cx));
+                            }
+                            TrayEvent::Disconnect => {
+                                let control = control.clone();
+                                cx.background_spawn(async move {
+                                    use deskpane_host::local::Request;
+                                    if let Err(e) = control.request(Request::Disconnect {}) {
+                                        tracing::warn!("disconnect failed: {e}");
+                                    }
+                                })
+                                .detach();
+                            }
+                            TrayEvent::Quit => cx.update(|cx| cx.dispatch_action(&QuitApp)),
+                        }
+                    }
+                })
+                .detach();
+            }
+
+            let ctrl_quit = controller.clone();
+            cx.on_action(move |_: &QuitApp, cx| {
+                ctrl_quit.update(cx, |c, _| c.shutdown());
+                cx.quit();
+            });
+
+            let ctrl_app_quit = controller.clone();
+            cx.on_app_quit(move |cx| {
+                ctrl_app_quit.update(cx, |c, _| c.shutdown());
+                // A Host inside this process ends with it, visitors included.
+                local_control.stop_application();
+                async {}
+            })
+            .detach();
+
+            cx.on_action(|_: &ToggleFullscreen, cx| {
+                AppController::toggle_active_fullscreen(cx);
+            });
+
+            let ctrl_toggle = controller.clone();
+            cx.on_action(move |_: &ToggleControls, cx| {
+                ctrl_toggle.update(cx, |c, cx| {
+                    c.toggle_control_center();
+                    cx.notify();
+                });
+            });
+
+            let ctrl_mute = controller.clone();
+            cx.on_action(move |_: &ToggleAudioMute, cx| {
+                ctrl_mute.update(cx, |c, cx| {
+                    c.toggle_audio_mute();
+                    cx.notify();
+                });
+            });
+
+            let main_bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+            let main_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(main_bounds)),
+                window_min_size: Some(size(px(960.0), px(640.0))),
+                titlebar: Some(chrome::title_bar("DeskPane", point(px(20.0), px(20.0)))),
+                show: !chrome::hidden(),
+                focus: !chrome::hidden(),
+                ..Default::default()
+            };
+
+            let ctrl_main = controller.clone();
+            gpui_kit::open_window(main_options, cx, move |window, cx| {
+                let main_handle = window.window_handle();
+                ctrl_main.update(cx, |c, _| {
+                    c.main_window = Some(main_handle);
+                });
+                #[cfg(windows)]
+                {
+                    let controller = ctrl_main.clone();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        // Visitors stay connected and the icon brings it back. A
+                        // session returns to this window when it ends.
+                        let keep = tray.as_ref().is_some_and(|tray| tray.shown())
+                            || controller
+                                .read(cx)
+                                .session_window
+                                .is_some_and(|session| cx.windows().contains(&session));
+                        if keep {
+                            chrome::hide(window);
+                        }
+                        !keep
+                    });
+                }
+                cx.new(|cx| MainWindowView::new(ctrl_main, local_host, window, cx))
+            })
+            .detach_and_log_err(cx);
+
+            if cli.open_session || cli.connect_session {
+                let open_hud = cli.open_hud;
+                let initial_mode = if cli.connect_session {
+                    ControlState::Controlling
+                } else {
+                    ControlState::ViewOnly
+                };
+                controller.update(cx, |ctrl, cx| {
+                    ctrl.hud_visible = open_hud;
+                    ctrl.open_or_focus_session_window(initial_mode, cx);
+                });
+            }
+
+            if !chrome::hidden() {
+                cx.activate(true);
+            }
+        });
+}

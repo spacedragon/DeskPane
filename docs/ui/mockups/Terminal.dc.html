@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DeskPane: Terminal window</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#2563EB}a:hover{color:#1D4ED8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 1120px; height: 768px; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; background: #09090B; color: #D4D4D8; font-family: Inter, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', sans-serif; font-size: 13px">
+  <div style="position: relative; height: 28px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: #ECECEE; color: #3F3F46">
+    <div style="position: absolute; left: 10px; display: flex; gap: 8px"><span style="width: 12px; height: 12px; border-radius: 6px; background: #FF5F57"></span><span style="width: 12px; height: 12px; border-radius: 6px; background: #FEBC2E"></span><span style="width: 12px; height: 12px; border-radius: 6px; background: #28C840"></span></div>
+    <h1 style="margin: 0; font-size: 13px; font-weight: 600">DeskPane 终端 · DEMO-PC</h1>
+  </div>
+  <div style="height: 42px; flex-shrink: 0; display: flex; justify-content: space-between; background: #111113; border-bottom: 1px solid #27272A">
+    <div role="tablist" style="display: flex"><div style="width: 170px; box-sizing: border-box; padding: 0 11px; display: flex; align-items: center; gap: 8px; border-right: 1px solid #27272A; background: #18181B; color: #F4F4F5"><span style="width: 7px; height: 7px; border-radius: 4px; background: #4ADE80; flex-shrink: 0"></span><button role="tab" aria-selected="true" style="flex: 1; height: 100%; padding: 0; border: 0; background: transparent; color: inherit; font-size: 12px; text-align: left">终端 1</button><button aria-label="关闭终端 1" style="width: 18px; height: 18px; padding: 0; border: 0; background: transparent; color: inherit; font-size: 14px; line-height: 18px">×</button></div><div style="width: 170px; box-sizing: border-box; padding: 0 11px; display: flex; align-items: center; gap: 8px; border-right: 1px solid #27272A; background: #111113; color: #A1A1AA"><span style="width: 7px; height: 7px; border-radius: 4px; background: #4ADE80; flex-shrink: 0"></span><button role="tab" aria-selected="false" style="flex: 1; height: 100%; padding: 0; border: 0; background: transparent; color: inherit; font-size: 12px; text-align: left">终端 2</button><button aria-label="关闭终端 2" style="width: 18px; height: 18px; padding: 0; border: 0; background: transparent; color: inherit; font-size: 14px; line-height: 18px">×</button></div><button aria-label="新标签" style="width: 42px; padding: 0; border: 0; background: transparent; color: #D4D4D8; font-size: 18px">+</button></div>
+    <span style="padding: 0 14px; display: flex; align-items: center; font-size: 12px; color: #A1A1AA">DEMO-PC</span>
+  </div>
+  <div style="height: 38px; flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-bottom: 1px solid #1F1F23"><button style="padding: 4px 9px; border: 0; border-radius: 5px; background: transparent; color: #D4D4D8; font-size: 12px">复制</button><button style="padding: 4px 9px; border: 0; border-radius: 5px; background: transparent; color: #D4D4D8; font-size: 12px">粘贴</button></div>
+  <pre style="flex: 1; margin: 0; padding: 10px 12px; font-family: Menlo, Consolas, ui-monospace, monospace; font-size: 13px; line-height: 1.4">Windows PowerShell
+
+PS C:\Users\demo&gt; hostname
+DEMO-PC
+PS C:\Users\demo&gt; <span style="background: #D4D4D8; color: #09090B"> </span></pre>
+  <div style="height: 25px; flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-top: 1px solid #1F1F23; background: #111113; color: #A1A1AA; font-size: 11px"><span style="width: 7px; height: 7px; border-radius: 4px; background: #4ADE80; flex-shrink: 0"></span><span style="flex: 1">已连接 · 独立加密连接，普通用户权限</span><span>Ctrl+C 中断 · ⌘C 复制 · ⌘V 粘贴 · ⌘T 新标签 · ⌘W 关闭</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1120,"height":768}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

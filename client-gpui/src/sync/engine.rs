@@ -1,0 +1,1105 @@
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// Base network audio ring-buffer latency configured on `NetworkAudioPlayer` (ms).
+pub const BASE_AUDIO_TARGET_LATENCY_MS: f64 = 24.0;
+/// Maximum video pacing hold delay in Media mode (ms).
+/// Kept well below the 500 ms `behind` / 750 ms `stalled` watchdogs and within safe IOSurface pool depth.
+pub const MAX_MEDIA_VIDEO_HOLD_MS: f64 = 150.0;
+/// Maximum extra audio target buffer boost in Media mode (ms).
+/// Added on top of `BASE_AUDIO_TARGET_LATENCY_MS` (24 + 60 = 84 ms total, well within 341 ms ring capacity).
+pub const MAX_MEDIA_AUDIO_EXTRA_MS: f64 = 60.0;
+/// Maximum number of decoded frames queued in the Media video pacer (protects VideoToolbox IOSurface pool).
+pub const MAX_PACED_VIDEO_FRAMES: usize = 8;
+
+/// Deadband around zero residual offset (ms) to avoid unnecessary actuator chatter.
+const SYNC_DEADBAND_MS: f64 = 6.0;
+/// Video hold slew rate in Media mode (ms of delay change per second). Smooth and imperceptible.
+const VIDEO_HOLD_SLEW_MS_PER_SEC: f64 = 45.0;
+/// Audio extra-buffer setpoint slew rate (ms per second).
+/// Strictly below the SPSC ring buffer PI loop's 5.0 ms/s (+/- 5000 ppm) authority so it never fights or saturates PI!
+const AUDIO_EXTRA_SLEW_UP_MS_PER_SEC: f64 = 3.0;
+const AUDIO_EXTRA_SLEW_DOWN_MS_PER_SEC: f64 = 3.5;
+
+/// Baseline systematic estimation error (ms) inherent to current Windows Host sampling points
+/// (WASAPI shared loopback polling/drain delay + Opus FIFO remainder + DXGI acquire vs DWM present).
+const BASE_HOST_ESTIMATION_UNCERTAINTY_MS: f64 = 6.0;
+
+/// Rolling median window size for outlier-resistant AV offset estimation.
+const MEDIAN_WINDOW: usize = 9;
+/// Minimum valid samples before declaring `Locked`.
+const MIN_LOCK_SAMPLES: usize = 4;
+/// Maximum plausible raw offset before rejecting as outlier (ms).
+const MAX_PLAUSIBLE_OFFSET_MS: f64 = 1_500.0;
+/// Outlier jump threshold relative to current estimate (ms).
+const OUTLIER_JUMP_MS: f64 = 140.0;
+/// Consecutive large jumps required to accept a genuine step change (e.g. route/encoder latency shift).
+const STEP_CONFIRM_COUNT: u32 = 4;
+
+/// If no video presentation occurred within this duration, mark video as static/stale.
+const VIDEO_STALE_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// If audio output clock timestamp lags current Mac monotonic clock by more than this, audio is stale.
+const AUDIO_CLOCK_STALE_NS: u64 = 500_000_000;
+
+/// User-selected synchronization policy in the Control Center (persisted, defaults to `Auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncModePolicy {
+    #[default]
+    Auto,
+    Game,
+    Media,
+}
+
+impl SyncModePolicy {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Game => "游戏",
+            Self::Media => "影音",
+        }
+    }
+}
+
+/// Active effective runtime mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveSyncMode {
+    #[default]
+    Office,
+    Game,
+    Media,
+}
+
+impl EffectiveSyncMode {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Office => "办公",
+            Self::Game => "游戏",
+            Self::Media => "影音",
+        }
+    }
+}
+
+/// Validity state of AV synchronization measurement. Unknown/unavailable states NEVER report `0 ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncValidity {
+    Locked,
+    Measuring,
+    NoAudio,
+    NoVideo,
+    StaticVideo,
+    AudioMuted,
+    AudioStale,
+    DeviceSwitching,
+    ProtectedDesktop,
+    WindowHidden,
+    #[default]
+    Disconnected,
+}
+
+impl SyncValidity {
+    pub fn is_valid(self) -> bool {
+        matches!(self, Self::Locked)
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Locked => "有效",
+            Self::Measuring => "校准中",
+            Self::NoAudio => "无音频",
+            Self::NoVideo => "无画面",
+            Self::StaticVideo => "静态画面",
+            Self::AudioMuted => "已静音",
+            Self::AudioStale => "音频等待",
+            Self::DeviceSwitching => "设备切换",
+            Self::ProtectedDesktop => "受保护桌面",
+            Self::WindowHidden => "窗口隐藏",
+            Self::Disconnected => "未连接",
+        }
+    }
+}
+
+/// Snapshot of the macOS realtime audio output clock read lock-free from `NetworkAudioPlayer`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AudioClockObservation {
+    pub valid: bool,
+    pub is_active: bool,
+    pub is_muted: bool,
+    pub has_active_signal: bool,
+    pub generation: u64,
+    /// Unwrapped 64-bit Host QPC timestamp (microseconds) of the audio sample at `mac_host_time_ns`.
+    pub host_ts_us: u64,
+    /// Exact macOS `mach_absolute_time()` (nanoseconds) when that sample reaches acoustic output
+    /// (including CoreAudio device/stream hardware output latency).
+    pub mac_host_time_ns: u64,
+    pub ring_latency_ms: f64,
+    pub hw_output_latency_ms: f64,
+    pub drift_ppm: f64,
+    pub input_peak_dbfs: f64,
+    pub underrun_count: u64,
+    pub overrun_count: u64,
+    pub rx_packets: u64,
+    pub lost_packets: u64,
+}
+
+/// Read-only AV sync status snapshot for Performance Stats overlay, JSONL telemetry, and UI.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct AvSyncSnapshot {
+    pub policy: SyncModePolicy,
+    pub effective_mode: EffectiveSyncMode,
+    pub validity: SyncValidity,
+    /// Residual display-vs-audio offset in ms (`+` = video behind audio, `-` = video ahead of audio).
+    /// Always `None` when `!validity.is_valid()` — NEVER uses `0.0` to represent unknown!
+    pub offset_ms: Option<f64>,
+    /// Unfiltered instantaneous residual offset from the latest valid sample, or `None`.
+    pub raw_offset_ms: Option<f64>,
+    /// Explicit estimation uncertainty (±ms) combining Host sampling bounds and observed jitter.
+    pub uncertainty_ms: Option<f64>,
+    /// Natural (zero-extra-buffering) reconstructed offset in ms, or `None`.
+    pub natural_offset_ms: Option<f64>,
+    /// Currently applied video pacing hold in ms (`0.0` in Office and Game modes).
+    pub video_hold_ms: f64,
+    /// Currently applied extra audio buffer target offset in ms (`0.0` in Office and Game modes once settled).
+    pub audio_extra_ms: f64,
+    /// Reported macOS audio hardware output latency in ms (e.g. ~3–8 ms speakers, ~150–200 ms Bluetooth).
+    pub audio_hw_latency_ms: Option<f64>,
+    /// Current audio ring buffer fill latency in ms.
+    pub audio_ring_latency_ms: Option<f64>,
+    pub sample_count: u64,
+}
+
+impl AvSyncSnapshot {
+    pub fn mode_badge_zh(&self) -> String {
+        match self.policy {
+            SyncModePolicy::Auto => format!("自动（{}）", self.effective_mode.label_zh()),
+            SyncModePolicy::Game => "手动（游戏）".to_string(),
+            SyncModePolicy::Media => "手动（影音）".to_string(),
+        }
+    }
+
+    /// Concise Chinese performance-overlay line with no underlying library names.
+    pub fn overlay_line_zh(&self) -> String {
+        let mode = self.mode_badge_zh();
+        let state = self.validity.label_zh();
+        match (self.validity.is_valid(), self.offset_ms, self.uncertainty_ms) {
+            (true, Some(off), Some(unc)) => {
+                let extra = if self.video_hold_ms >= 0.5 || self.audio_extra_ms >= 0.5 {
+                    format!(
+                        "    缓冲 画面 {:.0} ms / 音频 {:.0} ms",
+                        self.video_hold_ms, self.audio_extra_ms
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "音画同步 {mode}    时差 {off:+.1} ms (±{unc:.0} ms)    状态 {state}{extra}"
+                )
+            }
+            _ => format!("音画同步 {mode}    时差 —    状态 {state}"),
+        }
+    }
+}
+
+/// Core cross-stream AV synchronization estimator and smooth bounded actuator controller.
+///
+/// Design invariants:
+/// - **Game mode**: zero video pacing hold immediately; audio extra buffer smoothly decays to 0 ms.
+///   Dropped video frames or sync loss NEVER stall input or audio.
+/// - **Media mode**: smoothly aligns video presentation to audio acoustic output using:
+///   1. Bounded video pacing hold (`0..150 ms`) when video naturally leads audio (`natural_offset < 0`),
+///   2. Bounded audio ring-buffer target setpoint boost (`0..60 ms`, slewed `<= 3 ms/s` so it never
+///      fights the ring buffer's internal `±5 ms/s` PI clock-drift controller) when video lags audio.
+/// - **Never reports 0 for unknown**: every non-locked state returns `offset_ms: None`.
+pub struct AvSyncEngine {
+    policy: SyncModePolicy,
+    effective_mode: EffectiveSyncMode,
+
+    // Lifecycle / environment flags
+    connected: bool,
+    video_active: bool,
+    window_hidden: bool,
+    protected_desktop: bool,
+
+    // Clock tracking state
+    last_video_epoch: Option<u32>,
+    last_audio_generation: Option<u64>,
+    last_audio_underruns: u64,
+    last_video_present_at: Option<Instant>,
+    last_audio_obs: Option<AudioClockObservation>,
+    device_switching_until: Option<Instant>,
+
+    // Robust offset filter state (stores recent residual & natural offsets in ms)
+    residual_window: VecDeque<f64>,
+    natural_window: VecDeque<f64>,
+    smoothed_residual_ms: Option<f64>,
+    smoothed_natural_ms: Option<f64>,
+    raw_residual_ms: Option<f64>,
+    measured_jitter_ms: f64,
+    outlier_streak: u32,
+    sample_count: u64,
+
+    // Smooth actuator states
+    desired_video_hold_ms: f64,
+    applied_video_hold_ms: f64,
+    desired_audio_extra_ms: f64,
+    applied_audio_extra_ms: f64,
+    last_slew_at: Option<Instant>,
+}
+
+impl Default for AvSyncEngine {
+    fn default() -> Self {
+        Self::new(SyncModePolicy::Auto)
+    }
+}
+
+impl AvSyncEngine {
+    pub fn new(policy: SyncModePolicy) -> Self {
+        let effective_mode = match policy {
+            SyncModePolicy::Media => EffectiveSyncMode::Media,
+            SyncModePolicy::Auto => EffectiveSyncMode::Office,
+            SyncModePolicy::Game => EffectiveSyncMode::Game,
+        };
+        Self {
+            policy,
+            effective_mode,
+            connected: false,
+            video_active: false,
+            window_hidden: false,
+            protected_desktop: false,
+            last_video_epoch: None,
+            last_audio_generation: None,
+            last_audio_underruns: 0,
+            last_video_present_at: None,
+            last_audio_obs: None,
+            device_switching_until: None,
+            residual_window: VecDeque::with_capacity(MEDIAN_WINDOW + 1),
+            natural_window: VecDeque::with_capacity(MEDIAN_WINDOW + 1),
+            smoothed_residual_ms: None,
+            smoothed_natural_ms: None,
+            raw_residual_ms: None,
+            measured_jitter_ms: 0.0,
+            outlier_streak: 0,
+            sample_count: 0,
+            desired_video_hold_ms: 0.0,
+            applied_video_hold_ms: 0.0,
+            desired_audio_extra_ms: 0.0,
+            applied_audio_extra_ms: 0.0,
+            last_slew_at: None,
+        }
+    }
+
+    pub fn policy(&self) -> SyncModePolicy {
+        self.policy
+    }
+
+    pub fn effective_mode(&self) -> EffectiveSyncMode {
+        self.effective_mode
+    }
+
+    pub fn set_policy(&mut self, policy: SyncModePolicy, now: Instant) {
+        self.policy = policy;
+        match policy {
+            SyncModePolicy::Game => self.set_effective_mode(EffectiveSyncMode::Game, now),
+            SyncModePolicy::Media => self.set_effective_mode(EffectiveSyncMode::Media, now),
+            SyncModePolicy::Auto => {}
+        }
+    }
+
+    /// Updates effective mode (called by `ModeClassifier` in Auto mode or directly on manual lock).
+    /// Smoothly transitions actuators without reconnecting, restarting decode, or forcing keyframes.
+    pub fn set_effective_mode(&mut self, mode: EffectiveSyncMode, now: Instant) {
+        if self.effective_mode == mode {
+            return;
+        }
+        self.effective_mode = mode;
+        if mode != EffectiveSyncMode::Media {
+            // Fast return to low latency: drop video pacing hold immediately;
+            // audio extra buffer slews down smoothly to avoid any audible click or PI fight.
+            self.desired_video_hold_ms = 0.0;
+            self.applied_video_hold_ms = 0.0;
+            self.desired_audio_extra_ms = 0.0;
+        } else {
+            self.recompute_targets();
+        }
+        self.last_slew_at = Some(now);
+    }
+
+    pub fn on_connected(&mut self, now: Instant) {
+        self.connected = true;
+        self.protected_desktop = false;
+        self.clear_measurements();
+        self.applied_video_hold_ms = 0.0;
+        self.desired_video_hold_ms = 0.0;
+        self.applied_audio_extra_ms = 0.0;
+        self.desired_audio_extra_ms = 0.0;
+        self.last_slew_at = Some(now);
+    }
+
+    pub fn on_disconnected(&mut self) {
+        self.connected = false;
+        self.video_active = false;
+        self.protected_desktop = false;
+        self.last_video_epoch = None;
+        self.last_audio_generation = None;
+        self.last_audio_obs = None;
+        self.clear_measurements();
+        self.desired_video_hold_ms = 0.0;
+        self.applied_video_hold_ms = 0.0;
+        self.desired_audio_extra_ms = 0.0;
+        self.applied_audio_extra_ms = 0.0;
+    }
+
+    pub fn set_video_active(&mut self, active: bool) {
+        if self.video_active != active {
+            self.video_active = active;
+            if !active {
+                self.last_video_present_at = None;
+                self.desired_video_hold_ms = 0.0;
+                self.applied_video_hold_ms = 0.0;
+                self.desired_audio_extra_ms = 0.0;
+            }
+        }
+    }
+
+    pub fn set_window_hidden(&mut self, hidden: bool) {
+        if self.window_hidden != hidden {
+            self.window_hidden = hidden;
+            if hidden {
+                self.desired_video_hold_ms = 0.0;
+                self.applied_video_hold_ms = 0.0;
+                self.desired_audio_extra_ms = 0.0;
+                self.clear_measurements();
+            }
+        }
+    }
+
+    pub fn set_protected_desktop(&mut self, protected: bool) {
+        if self.protected_desktop != protected {
+            self.protected_desktop = protected;
+            if protected {
+                self.desired_video_hold_ms = 0.0;
+                self.applied_video_hold_ms = 0.0;
+                self.desired_audio_extra_ms = 0.0;
+                self.clear_measurements();
+            }
+        }
+    }
+
+    pub fn on_video_epoch_change(&mut self, new_epoch: Option<u32>) {
+        if self.last_video_epoch != new_epoch {
+            self.last_video_epoch = new_epoch;
+            // Keep prior audio generation; only reset stale presentation timestamp so we wait for
+            // a presented frame from the new generation without fighting audio.
+            self.last_video_present_at = None;
+        }
+    }
+
+    fn clear_measurements(&mut self) {
+        self.residual_window.clear();
+        self.natural_window.clear();
+        self.smoothed_residual_ms = None;
+        self.smoothed_natural_ms = None;
+        self.raw_residual_ms = None;
+        self.measured_jitter_ms = 0.0;
+        self.outlier_streak = 0;
+        self.last_video_present_at = None;
+    }
+
+    /// Current video hold delay to apply to newly decoded frames in Media mode (`0.0` in Office and Game modes).
+    pub fn applied_video_hold_ms(&self) -> f64 {
+        if self.effective_mode != EffectiveSyncMode::Media {
+            0.0
+        } else {
+            self.applied_video_hold_ms.clamp(0.0, MAX_MEDIA_VIDEO_HOLD_MS)
+        }
+    }
+
+    /// Current extra audio buffer latency target (ms) to send to `NetworkAudioPlayer` (`0..60 ms`).
+    pub fn applied_audio_extra_ms(&self) -> f64 {
+        self.applied_audio_extra_ms
+            .clamp(0.0, MAX_MEDIA_AUDIO_EXTRA_MS)
+    }
+
+    /// Periodic maintenance tick (e.g. every 50–200 ms) to handle audio-only / static-video /
+    /// device-switch states and slew actuators smoothly even when video stops arriving.
+    pub fn tick(&mut self, now: Instant, now_mac_ns: u64, audio: AudioClockObservation) {
+        self.observe_audio_state(now, audio);
+        let validity = self.compute_validity(now, now_mac_ns);
+        if !validity.is_valid() && validity != SyncValidity::Measuring {
+            // Release extra buffers smoothly when sync is not actionable (muted, no audio, static, etc.)
+            self.desired_video_hold_ms = 0.0;
+            self.desired_audio_extra_ms = 0.0;
+        } else if self.effective_mode != EffectiveSyncMode::Media {
+            self.desired_video_hold_ms = 0.0;
+            self.applied_video_hold_ms = 0.0;
+            self.desired_audio_extra_ms = 0.0;
+        }
+        self.slew_actuators(now);
+    }
+
+    fn observe_audio_state(&mut self, now: Instant, audio: AudioClockObservation) {
+        if audio.is_active && audio.generation != 0 {
+            if let Some(prev_gen) = self.last_audio_generation {
+                if prev_gen != audio.generation {
+                    // Audio device switch or Host audio stream discontinuity: clear old clock filter
+                    // and re-lock cleanly to the new hardware/stream latency!
+                    self.clear_measurements();
+                    self.device_switching_until = Some(now + Duration::from_millis(600));
+                }
+            }
+            self.last_audio_generation = Some(audio.generation);
+        }
+        if audio.underrun_count > self.last_audio_underruns {
+            self.last_audio_underruns = audio.underrun_count;
+            // Don't let an underrun spike corrupt the filter; reset outlier streak.
+            self.outlier_streak = 0;
+        }
+        self.last_audio_obs = Some(audio);
+    }
+
+    /// Records a real display presentation callback (`MTLDrawable.presentedTime`) paired with a
+    /// realtime CoreAudio output sample clock snapshot (`mHostTime + hwOutputLatency`).
+    ///
+    /// - `epoch`: video stream generation.
+    /// - `video_host_ts_us`: unwrapped 64-bit Host QPC timestamp of this video frame (`0` = unknown).
+    /// - `video_present_mac_ns`: `MTLDrawable.presentedTime` converted to Mach uptime nanoseconds.
+    /// - `frame_hold_ms`: exact pacing delay this specific frame waited in `VideoPacingQueue`.
+    /// - `audio`: realtime audio clock snapshot from `NetworkAudioPlayer`.
+    /// - `now`: monotonic `Instant` for staleness and slew-rate calculations.
+    pub fn on_video_presented(
+        &mut self,
+        epoch: u32,
+        video_host_ts_us: u64,
+        video_present_mac_ns: u64,
+        frame_hold_ms: f64,
+        audio: AudioClockObservation,
+        now: Instant,
+    ) {
+        self.connected = true;
+        self.video_active = true;
+        self.protected_desktop = false;
+        self.last_video_epoch = Some(epoch);
+        self.last_video_present_at = Some(now);
+        self.observe_audio_state(now, audio);
+
+        if self.window_hidden
+            || video_host_ts_us == 0
+            || video_present_mac_ns == 0
+            || !audio.is_active
+            || audio.is_muted
+            || !audio.valid
+            || audio.host_ts_us == 0
+            || audio.mac_host_time_ns == 0
+        {
+            self.slew_actuators(now);
+            return;
+        }
+
+        // Check audio clock freshness relative to video presentation time.
+        let clock_age_ns = video_present_mac_ns.abs_diff(audio.mac_host_time_ns);
+        if clock_age_ns > AUDIO_CLOCK_STALE_NS {
+            self.slew_actuators(now);
+            return;
+        }
+
+        // Core cross-stream sync formula (both M_v and M_a in Mach ns, both H_v and H_a in Host QPC us):
+        //   residual_us = (M_v - M_a) - (H_v - H_a)
+        // Positive residual => video is presented LATER than audio (video behind / audio early).
+        // Negative residual => video is presented EARLIER than audio (video ahead / audio late).
+        let mac_diff_us = (video_present_mac_ns as i128 - audio.mac_host_time_ns as i128) as f64 / 1000.0;
+        let host_diff_us = (video_host_ts_us as i128 - audio.host_ts_us as i128) as f64;
+        let residual_ms = (mac_diff_us - host_diff_us) / 1000.0;
+
+        if !residual_ms.is_finite() || residual_ms.abs() > MAX_PLAUSIBLE_OFFSET_MS {
+            self.slew_actuators(now);
+            return;
+        }
+
+        // Reconstruct zero-extra-buffering natural offset so closed-loop actuators never oscillate:
+        //   residual = natural + frame_hold_ms - (ring_latency_ms - BASE_AUDIO_TARGET_LATENCY_MS)
+        //   => natural = residual - frame_hold_ms + (ring_latency_ms - BASE_AUDIO_TARGET_LATENCY_MS)
+        let audio_ring_delta_ms = (audio.ring_latency_ms - BASE_AUDIO_TARGET_LATENCY_MS)
+            .clamp(-15.0, MAX_MEDIA_AUDIO_EXTRA_MS + 25.0);
+        let clamped_hold_ms = frame_hold_ms.clamp(0.0, MAX_MEDIA_VIDEO_HOLD_MS);
+        let natural_ms = residual_ms - clamped_hold_ms + audio_ring_delta_ms;
+
+        // Outlier rejection with step-change detection (e.g., sudden network/HW latency shift).
+        if let Some(prev_nat) = self.smoothed_natural_ms {
+            if (natural_ms - prev_nat).abs() > OUTLIER_JUMP_MS {
+                self.outlier_streak += 1;
+                if self.outlier_streak < STEP_CONFIRM_COUNT {
+                    self.slew_actuators(now);
+                    return;
+                }
+                // Confirmed sustained step change: reset rolling windows to re-lock fast.
+                self.residual_window.clear();
+                self.natural_window.clear();
+                self.smoothed_residual_ms = None;
+                self.smoothed_natural_ms = None;
+                self.outlier_streak = 0;
+            } else {
+                self.outlier_streak = 0;
+            }
+        }
+
+        self.device_switching_until = None;
+        self.raw_residual_ms = Some(residual_ms);
+        self.sample_count = self.sample_count.saturating_add(1);
+
+        if self.residual_window.len() >= MEDIAN_WINDOW {
+            self.residual_window.pop_front();
+        }
+        self.residual_window.push_back(residual_ms);
+
+        if self.natural_window.len() >= MEDIAN_WINDOW {
+            self.natural_window.pop_front();
+        }
+        self.natural_window.push_back(natural_ms);
+
+        let med_res = median(&self.residual_window);
+        let med_nat = median(&self.natural_window);
+        let mad_res = mad(&self.residual_window, med_res);
+
+        // Smooth EWMA on top of rolling median for rock-solid display & control.
+        let alpha = if self.residual_window.len() < MIN_LOCK_SAMPLES {
+            0.5
+        } else {
+            0.18
+        };
+        self.smoothed_residual_ms = Some(match self.smoothed_residual_ms {
+            Some(prev) => prev + alpha * (med_res - prev),
+            None => med_res,
+        });
+        self.smoothed_natural_ms = Some(match self.smoothed_natural_ms {
+            Some(prev) => prev + alpha * (med_nat - prev),
+            None => med_nat,
+        });
+        // Scale MAD (~1.4826 * MAD approximates sigma) for jitter uncertainty estimate.
+        self.measured_jitter_ms =
+            self.measured_jitter_ms * 0.8 + (mad_res * 1.4826).clamp(0.0, 80.0) * 0.2;
+
+        self.recompute_targets();
+        self.slew_actuators(now);
+    }
+
+    fn recompute_targets(&mut self) {
+        if self.effective_mode != EffectiveSyncMode::Media {
+            self.desired_video_hold_ms = 0.0;
+            self.desired_audio_extra_ms = 0.0;
+            return;
+        }
+        if self.natural_window.len() < MIN_LOCK_SAMPLES {
+            return;
+        }
+        let Some(nat) = self.smoothed_natural_ms else {
+            return;
+        };
+
+        if nat < -SYNC_DEADBAND_MS {
+            // Video naturally leads audio -> hold video up to MAX_MEDIA_VIDEO_HOLD_MS; audio stays at base 24 ms.
+            let target_hold = (-nat).clamp(0.0, MAX_MEDIA_VIDEO_HOLD_MS);
+            if (target_hold - self.desired_video_hold_ms).abs() > 3.0 || self.desired_video_hold_ms == 0.0 {
+                self.desired_video_hold_ms = target_hold;
+            }
+            self.desired_audio_extra_ms = 0.0;
+        } else if nat > SYNC_DEADBAND_MS {
+            // Video naturally lags audio -> release video hold to 0; raise audio target buffer up to +60 ms.
+            self.desired_video_hold_ms = 0.0;
+            let target_audio = nat.clamp(0.0, MAX_MEDIA_AUDIO_EXTRA_MS);
+            if (target_audio - self.desired_audio_extra_ms).abs() > 3.0 || self.desired_audio_extra_ms == 0.0 {
+                self.desired_audio_extra_ms = target_audio;
+            }
+        } else {
+            // Naturally aligned within deadband: keep extra buffering at zero.
+            self.desired_video_hold_ms = 0.0;
+            self.desired_audio_extra_ms = 0.0;
+        }
+    }
+
+    fn slew_actuators(&mut self, now: Instant) {
+        let dt_secs = self
+            .last_slew_at
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 0.5);
+        self.last_slew_at = Some(now);
+
+        if self.effective_mode != EffectiveSyncMode::Media {
+            self.applied_video_hold_ms = 0.0;
+        } else if dt_secs > 0.0 {
+            let max_step = VIDEO_HOLD_SLEW_MS_PER_SEC * dt_secs;
+            let diff = self.desired_video_hold_ms - self.applied_video_hold_ms;
+            self.applied_video_hold_ms = (self.applied_video_hold_ms
+                + diff.clamp(-max_step, max_step))
+            .clamp(0.0, MAX_MEDIA_VIDEO_HOLD_MS);
+        }
+
+        if dt_secs > 0.0 {
+            let diff = self.desired_audio_extra_ms - self.applied_audio_extra_ms;
+            let step = if diff >= 0.0 {
+                diff.min(AUDIO_EXTRA_SLEW_UP_MS_PER_SEC * dt_secs)
+            } else {
+                diff.max(-AUDIO_EXTRA_SLEW_DOWN_MS_PER_SEC * dt_secs)
+            };
+            self.applied_audio_extra_ms = (self.applied_audio_extra_ms + step)
+                .clamp(0.0, MAX_MEDIA_AUDIO_EXTRA_MS);
+            if self.applied_audio_extra_ms < 0.05 && self.desired_audio_extra_ms == 0.0 {
+                self.applied_audio_extra_ms = 0.0;
+            }
+        }
+    }
+
+    fn compute_validity(&self, now: Instant, now_mac_ns: u64) -> SyncValidity {
+        if !self.connected {
+            return SyncValidity::Disconnected;
+        }
+        if self.window_hidden {
+            return SyncValidity::WindowHidden;
+        }
+        if self.protected_desktop {
+            return SyncValidity::ProtectedDesktop;
+        }
+        if !self.video_active {
+            return SyncValidity::NoVideo;
+        }
+        if self
+            .device_switching_until
+            .is_some_and(|until| now < until)
+        {
+            return SyncValidity::DeviceSwitching;
+        }
+        let Some(audio) = self.last_audio_obs else {
+            return SyncValidity::NoAudio;
+        };
+        if !audio.is_active {
+            return SyncValidity::NoAudio;
+        }
+        if audio.is_muted {
+            return SyncValidity::AudioMuted;
+        }
+        if !audio.valid || audio.host_ts_us == 0 || audio.mac_host_time_ns == 0 {
+            return SyncValidity::AudioStale;
+        }
+        if now_mac_ns > 0 && now_mac_ns.abs_diff(audio.mac_host_time_ns) > AUDIO_CLOCK_STALE_NS {
+            return SyncValidity::AudioStale;
+        }
+        let Some(last_v) = self.last_video_present_at else {
+            return SyncValidity::Measuring;
+        };
+        if now.saturating_duration_since(last_v) > VIDEO_STALE_TIMEOUT {
+            return SyncValidity::StaticVideo;
+        }
+        if self.residual_window.len() < MIN_LOCK_SAMPLES || self.smoothed_residual_ms.is_none() {
+            return SyncValidity::Measuring;
+        }
+        SyncValidity::Locked
+    }
+
+    pub fn snapshot(&self, now: Instant, now_mac_ns: u64) -> AvSyncSnapshot {
+        let validity = self.compute_validity(now, now_mac_ns);
+        let (offset_ms, raw_offset_ms, uncertainty_ms, natural_offset_ms) = if validity.is_valid() {
+            let unc = (BASE_HOST_ESTIMATION_UNCERTAINTY_MS + self.measured_jitter_ms).clamp(
+                BASE_HOST_ESTIMATION_UNCERTAINTY_MS,
+                99.0,
+            );
+            (
+                self.smoothed_residual_ms,
+                self.raw_residual_ms,
+                Some(unc),
+                self.smoothed_natural_ms,
+            )
+        } else {
+            // Strictly NEVER emit 0.0 for unknown/unavailable states.
+            (None, None, None, None)
+        };
+        let (audio_hw_latency_ms, audio_ring_latency_ms) = match self.last_audio_obs {
+            Some(a) if a.is_active && a.valid => {
+                (Some(a.hw_output_latency_ms), Some(a.ring_latency_ms))
+            }
+            _ => (None, None),
+        };
+        AvSyncSnapshot {
+            policy: self.policy,
+            effective_mode: self.effective_mode,
+            validity,
+            offset_ms,
+            raw_offset_ms,
+            uncertainty_ms,
+            natural_offset_ms,
+            video_hold_ms: self.applied_video_hold_ms(),
+            audio_extra_ms: self.applied_audio_extra_ms(),
+            audio_hw_latency_ms,
+            audio_ring_latency_ms,
+            sample_count: self.sample_count,
+        }
+    }
+}
+
+/// Entry held in the bounded decoded video pacing queue (Media mode only).
+pub struct PacedVideoFrame<T> {
+    pub frame: T,
+    pub epoch: u32,
+    pub enqueued_at: Instant,
+    pub release_at: Instant,
+}
+
+/// Bounded FIFO pacer for decoded video frames.
+///
+/// - In Game mode (`hold_ms <= 0`): never delays frames; draining immediately returns the newest frame.
+/// - In Media mode (`hold_ms > 0`): releases each frame at its scheduled `release_at` (capped to
+///   `MAX_MEDIA_VIDEO_HOLD_MS` and `MAX_PACED_VIDEO_FRAMES`) without ever blocking audio or input.
+pub struct VideoPacingQueue<T> {
+    queue: VecDeque<PacedVideoFrame<T>>,
+    dropped_overflow: u64,
+}
+
+impl<T> Default for VideoPacingQueue<T> {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(MAX_PACED_VIDEO_FRAMES + 1),
+            dropped_overflow: 0,
+        }
+    }
+}
+
+impl<T> VideoPacingQueue<T> {
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn dropped_overflow(&self) -> u64 {
+        self.dropped_overflow
+    }
+
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    /// Discards any held frames that do not belong to `keep_epoch`.
+    pub fn retain_epoch(&mut self, keep_epoch: u32) {
+        self.queue.retain(|item| item.epoch == keep_epoch);
+    }
+
+    /// Enqueues a decoded frame with bounded hold delay `hold_ms`.
+    pub fn push(&mut self, frame: T, epoch: u32, now: Instant, hold_ms: f64) {
+        let clamped_ms = hold_ms.clamp(0.0, MAX_MEDIA_VIDEO_HOLD_MS);
+        let hold = Duration::from_secs_f64(clamped_ms / 1000.0);
+        let release_at = now + hold;
+        // Maintain strictly monotonic release timestamps across sequential frames.
+        let adjusted_release = self
+            .queue
+            .back()
+            .map(|back| release_at.max(back.release_at))
+            .unwrap_or(release_at);
+
+        while self.queue.len() >= MAX_PACED_VIDEO_FRAMES {
+            self.queue.pop_front();
+            self.dropped_overflow = self.dropped_overflow.saturating_add(1);
+        }
+        self.queue.push_back(PacedVideoFrame {
+            frame,
+            epoch,
+            enqueued_at: now,
+            release_at: adjusted_release,
+        });
+    }
+
+    /// Select once per draw, never once per decoder wakeup. Quantize the
+    /// requested hold to the closest 60 Hz tick. Keep distinct frames for
+    /// adjacent refreshes, but retire stale work after a stall.
+    pub fn pop_for_display(&mut self, now: Instant) -> Option<(T, f64)> {
+        let near = now + Duration::from_micros(8_333);
+        while self.queue.len() > 1
+            && self.queue[1].release_at <= near
+            && (now.saturating_duration_since(self.queue[0].release_at) > Duration::from_millis(25)
+                || now.saturating_duration_since(self.queue[0].enqueued_at)
+                    > Duration::from_millis(MAX_MEDIA_VIDEO_HOLD_MS as u64))
+        {
+            self.queue.pop_front();
+        }
+        // A 150 ms target can exceed the eight-surface budget at 60 Hz.
+        // Release at capacity instead of evicting every frame before its due time.
+        if self.queue.front()?.release_at > near && self.queue.len() < MAX_PACED_VIDEO_FRAMES {
+            return None;
+        }
+        let item = self.queue.pop_front()?;
+        Some((item.frame, now.saturating_duration_since(item.enqueued_at).as_secs_f64() * 1_000.))
+    }
+
+    /// Pops the newest frame whose `release_at <= now`, discarding any older overdue frames.
+    /// Returns `(frame, actual_hold_ms)` if a frame is ready now.
+    pub fn pop_due(&mut self, now: Instant) -> Option<(T, f64)> {
+        let mut ready: Option<PacedVideoFrame<T>> = None;
+        while let Some(front) = self.queue.front() {
+            if front.release_at <= now {
+                ready = self.queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        ready.map(|item| {
+            let held_ms = now
+                .saturating_duration_since(item.enqueued_at)
+                .as_secs_f64()
+                * 1000.0;
+            (item.frame, held_ms)
+        })
+    }
+
+    /// Immediately flushes the queue and returns the freshest held frame (used on fast Game switch).
+    pub fn flush_to_latest(&mut self, now: Instant) -> Option<(T, f64)> {
+        let latest = self.queue.pop_back();
+        self.queue.clear();
+        latest.map(|item| {
+            let held_ms = now
+                .saturating_duration_since(item.enqueued_at)
+                .as_secs_f64()
+                * 1000.0;
+            (item.frame, held_ms)
+        })
+    }
+
+    /// Returns the next scheduled wakeup instant if a future frame is waiting.
+    pub fn next_release_at(&self) -> Option<Instant> {
+        self.queue.front().map(|f| f.release_at)
+    }
+}
+
+fn median(values: &VecDeque<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted: Vec<f64> = values.iter().copied().collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    }
+}
+
+fn mad(values: &VecDeque<f64>, med: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut devs: Vec<f64> = values.iter().map(|v| (v - med).abs()).collect();
+    devs.sort_by(|a, b| a.total_cmp(b));
+    let mid = devs.len() / 2;
+    if devs.len() % 2 == 1 {
+        devs[mid]
+    } else {
+        0.5 * (devs[mid - 1] + devs[mid])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::clock::UNWRAPPED_QPC_BASE;
+
+    fn audio_obs(host_us: u64, mac_ns: u64, ring_ms: f64, hw_ms: f64) -> AudioClockObservation {
+        AudioClockObservation {
+            valid: true,
+            is_active: true,
+            is_muted: false,
+            has_active_signal: true,
+            generation: 1,
+            host_ts_us: host_us,
+            mac_host_time_ns: mac_ns,
+            ring_latency_ms: ring_ms,
+            hw_output_latency_ms: hw_ms,
+            drift_ppm: 0.0,
+            input_peak_dbfs: -18.0,
+            underrun_count: 0,
+            overrun_count: 0,
+            rx_packets: 100,
+            lost_packets: 0,
+        }
+    }
+
+    #[test]
+    fn never_reports_zero_when_unknown_or_single_stream() {
+        let mut eng = AvSyncEngine::new(SyncModePolicy::Auto);
+        let t0 = Instant::now();
+        // Disconnected
+        let s = eng.snapshot(t0, 1_000_000_000);
+        assert_eq!(s.validity, SyncValidity::Disconnected);
+        assert_eq!(s.offset_ms, None);
+        assert!(s.overlay_line_zh().contains("时差 —"));
+
+        // Connected, video active, no audio
+        eng.on_connected(t0);
+        eng.set_video_active(true);
+        let mut no_audio = AudioClockObservation::default();
+        no_audio.is_active = false;
+        eng.tick(t0, 1_000_000_000, no_audio);
+        let s = eng.snapshot(t0, 1_000_000_000);
+        assert_eq!(s.validity, SyncValidity::NoAudio);
+        assert_eq!(s.offset_ms, None);
+
+        // Muted audio
+        let mut muted = audio_obs(UNWRAPPED_QPC_BASE + 100_000, 1_000_000_000, 24.0, 5.0);
+        muted.is_muted = true;
+        eng.tick(t0, 1_000_000_000, muted);
+        let s = eng.snapshot(t0, 1_000_000_000);
+        assert_eq!(s.validity, SyncValidity::AudioMuted);
+        assert_eq!(s.offset_ms, None);
+
+        // Protected desktop & hidden window
+        eng.set_protected_desktop(true);
+        assert_eq!(eng.snapshot(t0, 1_000_000_000).validity, SyncValidity::ProtectedDesktop);
+        assert_eq!(eng.snapshot(t0, 1_000_000_000).offset_ms, None);
+        eng.set_protected_desktop(false);
+        eng.set_window_hidden(true);
+        assert_eq!(eng.snapshot(t0, 1_000_000_000).validity, SyncValidity::WindowHidden);
+        assert_eq!(eng.snapshot(t0, 1_000_000_000).offset_ms, None);
+    }
+
+    #[test]
+    fn media_mode_converges_video_ahead_of_audio_without_oscillation() {
+        let mut eng = AvSyncEngine::new(SyncModePolicy::Media);
+        let t0 = Instant::now();
+        eng.on_connected(t0);
+        eng.set_video_active(true);
+
+        // Simulate video naturally 40 ms ahead of audio (e.g. audio takes 70ms, video takes 30ms).
+        let base_mac_ns = 10_000_000_000u64;
+        for i in 0..180u64 {
+            let dt_ms = i * 16;
+            let now = t0 + Duration::from_millis(dt_ms);
+            let host_us = UNWRAPPED_QPC_BASE + dt_ms * 1_000;
+            let hold_ms = eng.applied_video_hold_ms();
+            let v_mac_ns = base_mac_ns + ((dt_ms as f64 + 30.0 + hold_ms) * 1_000_000.0) as u64;
+            let a_mac_ns = base_mac_ns + ((dt_ms as f64 + 70.0) * 1_000_000.0) as u64;
+            let audio = audio_obs(host_us, a_mac_ns, 24.0, 10.0);
+            eng.on_video_presented(1, host_us, v_mac_ns, hold_ms, audio, now);
+        }
+
+        let snap = eng.snapshot(
+            t0 + Duration::from_millis(180 * 16),
+            base_mac_ns + (180 * 16 + 70) * 1_000_000,
+        );
+        assert_eq!(snap.validity, SyncValidity::Locked);
+        let residual = snap.offset_ms.unwrap();
+        assert!(
+            residual.abs() < 3.0,
+            "expected converged residual near 0 ms, got {residual:.2} ms (hold={:.2})",
+            snap.video_hold_ms
+        );
+        assert!((snap.video_hold_ms - 40.0).abs() < 3.0);
+        assert_eq!(snap.audio_extra_ms, 0.0);
+    }
+
+    #[test]
+    fn media_mode_converges_video_behind_audio_via_bounded_audio_setpoint() {
+        let mut eng = AvSyncEngine::new(SyncModePolicy::Media);
+        let t0 = Instant::now();
+        eng.on_connected(t0);
+        eng.set_video_active(true);
+
+        // Simulate video naturally 24 ms BEHIND audio (audio 40 ms, video 64 ms).
+        let base_mac_ns = 20_000_000_000u64;
+        let mut simulated_ring_ms = BASE_AUDIO_TARGET_LATENCY_MS;
+        for i in 0..700u64 {
+            let dt_ms = i * 16;
+            let now = t0 + Duration::from_millis(dt_ms);
+            let host_us = UNWRAPPED_QPC_BASE + dt_ms * 1_000;
+            // Ring buffer PI loop tracks target smoothly
+            let target_ring = BASE_AUDIO_TARGET_LATENCY_MS + eng.applied_audio_extra_ms();
+            simulated_ring_ms += (target_ring - simulated_ring_ms) * 0.08;
+
+            let v_mac_ns = base_mac_ns + ((dt_ms as f64 + 64.0) * 1_000_000.0) as u64;
+            let extra_ring = simulated_ring_ms - BASE_AUDIO_TARGET_LATENCY_MS;
+            let a_mac_ns = base_mac_ns + ((dt_ms as f64 + 40.0 + extra_ring) * 1_000_000.0) as u64;
+            let audio = audio_obs(host_us, a_mac_ns, simulated_ring_ms, 5.0);
+            eng.on_video_presented(1, host_us, v_mac_ns, 0.0, audio, now);
+        }
+
+        let snap = eng.snapshot(
+            t0 + Duration::from_millis(700 * 16),
+            base_mac_ns + (700 * 16 + 64) * 1_000_000,
+        );
+        assert_eq!(snap.validity, SyncValidity::Locked);
+        let residual = snap.offset_ms.unwrap();
+        assert!(
+            residual.abs() < 3.0,
+            "expected converged residual near 0 ms, got {residual:.2} ms (audio_extra={:.2})",
+            snap.audio_extra_ms
+        );
+        assert!((snap.audio_extra_ms - 24.0).abs() < 3.0);
+        assert_eq!(snap.video_hold_ms, 0.0);
+    }
+
+    #[test]
+    fn game_mode_keeps_zero_video_hold_and_handles_static_screen() {
+        let mut eng = AvSyncEngine::new(SyncModePolicy::Game);
+        let t0 = Instant::now();
+        eng.on_connected(t0);
+        eng.set_video_active(true);
+
+        let base_mac_ns = 30_000_000_000u64;
+        for i in 0..20u64 {
+            let dt_ms = i * 16;
+            let now = t0 + Duration::from_millis(dt_ms);
+            let host_us = UNWRAPPED_QPC_BASE + dt_ms * 1_000;
+            let audio = audio_obs(
+                host_us,
+                base_mac_ns + (dt_ms + 75) * 1_000_000,
+                24.0,
+                10.0,
+            );
+            eng.on_video_presented(1, host_us, base_mac_ns + (dt_ms + 25) * 1_000_000, 0.0, audio, now);
+        }
+        let s1 = eng.snapshot(
+            t0 + Duration::from_millis(320),
+            base_mac_ns + 395_000_000,
+        );
+        assert_eq!(s1.validity, SyncValidity::Locked);
+        assert!((s1.offset_ms.unwrap() - (-50.0)).abs() < 2.0);
+        assert_eq!(s1.video_hold_ms, 0.0);
+        assert_eq!(s1.audio_extra_ms, 0.0);
+
+        // Static screen for 2 seconds -> StaticVideo, offset becomes None
+        let static_t = t0 + Duration::from_millis(2_500);
+        let static_audio = audio_obs(
+            UNWRAPPED_QPC_BASE + 2_500_000,
+            base_mac_ns + 2_575_000_000,
+            24.0,
+            10.0,
+        );
+        eng.tick(static_t, base_mac_ns + 2_575_000_000, static_audio);
+        let s2 = eng.snapshot(static_t, base_mac_ns + 2_575_000_000);
+        assert_eq!(s2.validity, SyncValidity::StaticVideo);
+        assert_eq!(s2.offset_ms, None);
+    }
+
+    #[test]
+    fn video_pacing_queue_respects_bounds_and_epoch_fences() {
+        let mut q = VideoPacingQueue::default();
+        let t0 = Instant::now();
+        for seq in 1..=12u32 {
+            q.push(seq, 1, t0 + Duration::from_millis(seq as u64 * 16), 80.0);
+        }
+        assert_eq!(q.len(), MAX_PACED_VIDEO_FRAMES);
+        assert_eq!(q.dropped_overflow(), 4);
+
+        // Epoch change drops stale epoch frames cleanly
+        q.retain_epoch(2);
+        assert!(q.is_empty());
+
+        q.push(100, 2, t0, 50.0);
+        assert!(q.pop_due(t0 + Duration::from_millis(30)).is_none());
+        let (frame, held_ms) = q.pop_due(t0 + Duration::from_millis(55)).unwrap();
+        assert_eq!(frame, 100);
+        assert!(held_ms >= 50.0);
+    }
+}

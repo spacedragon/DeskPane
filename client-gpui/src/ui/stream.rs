@@ -1,0 +1,1253 @@
+//! Local monotonic timings only. Metal times are differenced only against Metal times.
+use crate::bridge::NativeBridge;
+use crate::sync::{AvSyncEngine, AvSyncSnapshot};
+use crate::transport::NetworkVideoMetrics;
+use deskpane_protocol::{HostWindow, VideoHealth, VideoPresented};
+use parking_lot::Mutex;
+use serde_json::json;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Display {
+    last: Option<(VideoPresented, f64, Instant)>,
+    picked: Option<u16>,
+    drawn: Option<VideoPresented>,
+    submitted: Option<VideoPresented>,
+    picks: u32,
+    replaced: u32,
+    draws: u32,
+    first_presented: Option<(Instant, VideoPresented)>,
+    submits: u32,
+    shown: u32,
+    max_ms: f64,
+    peak_seq: u16,
+    long: u32,
+    recovering: Option<Instant>,
+    repaired: Option<(u32, u16, u64)>,
+}
+
+impl Display {
+    fn pick(&mut self, seq: u16) {
+        if self.picked.replace(seq).is_some() {
+            self.replaced += 1;
+        }
+        self.picks += 1;
+    }
+
+    fn draw(&mut self, frame: VideoPresented) {
+        if self.picked == Some(frame.seq) {
+            self.picked = None;
+        }
+        if self.drawn.replace(frame) != Some(frame) {
+            self.draws += 1;
+        }
+    }
+
+    fn commit(&mut self, frame: VideoPresented) {
+        if self.submitted.replace(frame) != Some(frame) {
+            self.submits += 1;
+        }
+    }
+
+    fn presented(&mut self, frame: VideoPresented, time: f64) {
+        if !time.is_finite() || time <= 0.0 {
+            return;
+        }
+        if let Some((prev, stamp, _)) = self.last {
+            if time <= stamp
+                || prev == frame
+                || prev.epoch != frame.epoch
+                || frame.seq.wrapping_sub(prev.seq) >= 0x8000
+            {
+                return;
+            }
+            let gap = (time - stamp) * 1000.;
+            if gap > 1000. / 30. {
+                self.long += 1;
+            }
+            if gap > self.max_ms {
+                self.max_ms = gap;
+                self.peak_seq = frame.seq;
+            }
+        }
+        let at = Instant::now();
+        self.first_presented.get_or_insert((at, frame));
+        self.last = Some((frame, time, at));
+        self.shown += 1;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VideoAction {
+    Stop,
+    Start,
+}
+
+// These states are independent of keyboard focus. A partially visible window
+// still draws, even when another application owns the keyboard.
+#[derive(Default)]
+pub(super) struct Visibility {
+    hidden: bool,
+    stopping: bool,
+}
+
+impl Visibility {
+    pub fn suspended(&self) -> bool {
+        self.hidden || self.stopping
+    }
+
+    pub fn change(&mut self, visible: bool, active: bool) -> Option<VideoAction> {
+        if visible != self.hidden {
+            return None;
+        }
+        self.hidden = !visible;
+        if !active || self.stopping {
+            return None;
+        }
+        if visible {
+            Some(VideoAction::Start)
+        } else {
+            self.stopping = true;
+            Some(VideoAction::Stop)
+        }
+    }
+
+    // StopStream and its explicit reply share FIFO control ordering with
+    // VideoHealth. Never let pre-stop announcements authorize a new surface.
+    pub fn stopped(&mut self) -> Option<VideoAction> {
+        (std::mem::take(&mut self.stopping) && !self.hidden).then_some(VideoAction::Start)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Rebuild {
+    AccessDenied,
+    DesktopChangedOrUnavailable,
+    DesktopAccess,
+    DuplicationLost,
+    CaptureBackend,
+    Resize,
+    FirstImageTimeout,
+    EncoderOutputTimeout,
+    KeyframeTimeout,
+    Other,
+}
+
+// The installed host sends diagnostic strings. Only persist known categories,
+// never the original text (which may contain device or user details).
+impl Rebuild {
+    pub fn classify(reason: &str) -> Self {
+        match reason {
+            "display resized" => Self::Resize,
+            "desktop changed during encode" => Self::DesktopChangedOrUnavailable,
+            "no first image after desktop bind" => Self::FirstImageTimeout,
+            "new desktop image produced no encoded output" => Self::EncoderOutputTimeout,
+            "encoder did not produce requested keyframe" => Self::KeyframeTimeout,
+            r if r.contains("E_ACCESSDENIED")
+                || r.contains("0x80070005")
+                || r.starts_with("secure desktop (") =>
+            {
+                Self::AccessDenied
+            }
+            r if r.contains("input desktop changed or unavailable") => {
+                Self::DesktopChangedOrUnavailable
+            }
+            r if r.starts_with("OpenInputDesktop:")
+                || r.starts_with("SetThreadDesktop:")
+                || r.starts_with("desktop identity unavailable:") =>
+            {
+                Self::DesktopAccess
+            }
+            r if r.contains("desktop duplication access lost") => Self::DuplicationLost,
+            r if r.starts_with("GPU/Win32 capture failure:")
+                || r.starts_with("DuplicateOutput failed:")
+                || r.starts_with("DXGI display unavailable:") =>
+            {
+                Self::CaptureBackend
+            }
+            _ => Self::Other,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::AccessDenied | Self::DesktopAccess | Self::DesktopChangedOrUnavailable => {
+                "主机桌面已切换或无法访问。请在电脑前查看系统提示。"
+            }
+            Self::FirstImageTimeout => "正在等待主机的第一张画面。请确认所选屏幕已亮起。",
+            Self::KeyframeTimeout | Self::EncoderOutputTimeout => "主机编码超时。正在重新获取画面…",
+            _ => "主机正在重新获取画面…",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Request {
+    Gap(u32),
+    Decoder,
+    Watchdog,
+}
+
+pub(super) struct Stream {
+    pub visibility: Visibility,
+    pub game_draw: crate::sync::game::GameDraw,
+    rebuilding: Option<Rebuild>,
+    capture_blocked: bool,
+    last_rebuild: Option<Rebuild>,
+    rebuilds: u64,
+    restored: u64,
+    by_cause: [u64; 3],
+    last_request: Option<Instant>,
+    pub health: Option<(VideoHealth, Instant)>,
+    pub rejected: Option<u32>,
+    pub metrics: NetworkVideoMetrics,
+    pub legacy: bool,
+    pub desktop_input: bool,
+    pub hevc_recovery: bool,
+    pub holding: bool,
+    pub overlay: String,
+    pub output_fps: f64,
+    pub requests: u64,
+    pub handoff_us: u64,
+    pub input_peak: u64,
+    pub last_decode: Option<u16>,
+    waiting: Option<Instant>,
+    behind: Option<(u16, Instant)>,
+    target: Option<(u32, u32)>,
+    display: Arc<Mutex<Display>>,
+    start: Instant,
+    request_at: Option<Instant>,
+    request_number: u32,
+    written: Option<(Instant, Instant, u64)>,
+    suspended_at: Option<Instant>,
+    first_key: Option<(u32, u16, Instant)>,
+    pub first_decode: Option<Instant>,
+    pub setup_ms: Option<u64>,
+    window: Instant,
+    host: Option<HostWindow>,
+    counters: (u64, u64, u64),
+    log: Option<mpsc::SyncSender<String>>,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Self {
+            visibility: Default::default(),
+            game_draw: Default::default(),
+            rebuilding: None,
+            capture_blocked: false,
+            last_rebuild: None,
+            rebuilds: 0,
+            restored: 0,
+            by_cause: [0; 3],
+            last_request: None,
+            health: None,
+            rejected: None,
+            metrics: Default::default(),
+            legacy: false,
+            desktop_input: false,
+            hevc_recovery: false,
+            holding: false,
+            overlay: String::new(),
+            output_fps: 0.,
+            requests: 0,
+            handoff_us: 0,
+            input_peak: 0,
+            last_decode: None,
+            waiting: None,
+            behind: None,
+            target: None,
+            display: Default::default(),
+            start: Instant::now(),
+            request_at: None,
+            request_number: 0,
+            written: None,
+            suspended_at: None,
+            first_key: None,
+            first_decode: None,
+            setup_ms: None,
+            window: Instant::now(),
+            host: None,
+            counters: (0, 0, 0),
+            log: None,
+        }
+    }
+}
+
+impl Stream {
+    pub fn start(&mut self, received: u64, dropped: u64) {
+        *self = Self {
+            legacy: self.legacy,
+            desktop_input: self.desktop_input,
+            hevc_recovery: self.hevc_recovery,
+            visibility: Visibility {
+                hidden: self.visibility.hidden,
+                stopping: false,
+            },
+            log: log_writer(),
+            counters: (received, dropped, 0),
+            ..Default::default()
+        };
+    }
+
+    pub fn begin_video_request(&mut self) {
+        self.request_number += 1;
+        self.request_at = Some(Instant::now());
+        self.written = None;
+        self.suspended_at = None;
+        self.first_key = None;
+        self.first_decode = None;
+        self.display.lock().first_presented = None;
+    }
+
+    pub fn note_suspension(&mut self) {
+        self.suspended_at.get_or_insert_with(Instant::now);
+    }
+
+    pub fn request_written(&mut self, started: Instant, written: Instant, connect_ms: u64) {
+        if self.request_at.is_some_and(|at| started >= at) && written >= started {
+            self.written = Some((started, written, connect_ms));
+        }
+    }
+
+    pub fn update_metrics(&mut self, metrics: NetworkVideoMetrics) {
+        if let Some(key) = metrics.first_key
+            && self.request_at.is_some_and(|at| key.2 >= at)
+            && self.health.is_some_and(|(h, _)| h.epoch == key.0)
+        {
+            self.first_key.get_or_insert(key);
+        }
+        self.metrics = metrics;
+    }
+
+    pub fn same_desktop(&self, active: Option<u32>, next: Option<u32>) -> bool {
+        self.desktop_input && active.is_some() && active == next && !self.visibility.suspended()
+    }
+
+    pub fn input_token(&self, ack: VideoPresented) -> Option<u32> {
+        if self.desktop_input {
+            self.health
+                .filter(|(h, _)| h.epoch == ack.epoch)?
+                .0
+                .input_epoch
+        } else {
+            Some(ack.epoch)
+        }
+    }
+
+    pub fn clear_source(&mut self) {
+        self.game_draw.clear();
+        self.health = None;
+        self.display.lock().recovering = None;
+        self.rejected = None;
+        self.last_request = None;
+    }
+
+    pub fn unavailable(&mut self, reason: &str) -> Rebuild {
+        let category = Rebuild::classify(reason);
+        self.rebuilds += 1;
+        self.last_rebuild = Some(category);
+        self.rebuilding = Some(category);
+        self.capture_blocked = true;
+        self.clear_source();
+        category
+    }
+
+    pub fn running(&mut self) {
+        // The host has sent its first frame; it has not necessarily been shown.
+        self.capture_blocked = false;
+    }
+
+    pub fn invalidate(&mut self) {
+        self.game_draw.clear();
+        crate::bridge::display::trace_surface(None);
+        self.behind = None;
+        // Retire the callback target, not the counters already measured in
+        // this window. Old receipts must not unlock a resumed session.
+        let previous = std::mem::take(&mut self.display);
+        let mut counts = std::mem::take(&mut *previous.lock());
+        counts.last = None;
+        counts.picked = None;
+        counts.drawn = None;
+        counts.submitted = None;
+        *self.display.lock() = counts;
+        self.last_decode = None;
+        self.waiting = None;
+    }
+
+    pub fn update(&mut self, h: VideoHealth, at: Instant, input: u64) {
+        if self.visibility.suspended() {
+            return;
+        }
+        if self.health.is_none_or(|(old, _)| old.epoch != h.epoch) {
+            self.rejected = None;
+            self.waiting = None;
+        }
+        self.health = Some((h, at));
+        if let Some(w) = h.window {
+            self.target = Some((w.target_fps, w.target_bps));
+            self.host = h.window;
+        }
+        self.input_peak = self.input_peak.max(input);
+    }
+
+    pub fn epoch(&self) -> Option<u32> {
+        let (health, at) = self.health?;
+        if self.visibility.suspended()
+            || self.capture_blocked
+            || health.latest.is_none()
+            || at.elapsed() > Duration::from_millis(850)
+            || self.rejected == Some(health.epoch)
+        {
+            return None;
+        }
+        Some(health.epoch)
+    }
+
+    pub fn picked(&mut self, seq: u16) {
+        self.last_decode = Some(seq);
+        self.display.lock().pick(seq);
+    }
+
+    pub fn observe(
+        &self,
+        ptr: usize,
+        tag: u64,
+        pts_us: u64,
+        hold_ms: f64,
+        client: &Arc<crate::transport::HostSessionClient>,
+        av_sync: &Arc<Mutex<AvSyncEngine>>,
+        bridge: &Arc<NativeBridge>,
+    ) {
+        let frame = VideoPresented {
+            epoch: (tag >> 16) as u32,
+            seq: tag as u16,
+        };
+        if Some(frame.epoch) != self.epoch() {
+            return;
+        }
+        let display = self.display.clone();
+        let ready = (self.hevc_recovery && tag & ((1 << 60) | (1 << 61)) != 0)
+            .then(|| Arc::downgrade(client));
+        display.lock().draw(frame);
+        let display = Arc::downgrade(&display);
+        let sync_weak = Arc::downgrade(av_sync);
+        let bridge_weak = Arc::downgrade(bridge);
+        use crate::bridge::display::SurfaceEvent;
+        crate::bridge::display::trace_surface(Some((
+            ptr,
+            Arc::new(move |event| {
+                let Some(display) = display.upgrade() else {
+                    return;
+                };
+                let mut d = display.lock();
+                let SurfaceEvent::Presented(time) = event else {
+                    d.commit(frame);
+                    return;
+                };
+                let before = d.shown;
+                d.presented(frame, time);
+                let newly_presented = d.shown != before;
+                if newly_presented
+                    && let Some(client) = ready.as_ref().and_then(|c| c.upgrade())
+                {
+                    if let Some(start) = d.recovering.take() {
+                        d.repaired =
+                            Some((frame.epoch, frame.seq, start.elapsed().as_micros() as u64));
+                    }
+                    drop(d);
+                    client.send(deskpane_protocol::WireMessage::v1(
+                        deskpane_protocol::MessageBody::VideoPresented(frame),
+                    ));
+                } else {
+                    drop(d);
+                }
+                if newly_presented
+                    && time.is_finite()
+                    && time > 0.0
+                    && let (Some(sync), Some(bridge)) = (sync_weak.upgrade(), bridge_weak.upgrade())
+                {
+                    let present_mac_ns = (time * 1_000_000_000.0).round() as u64;
+                    let audio_obs = bridge.network_audio_clock_snapshot();
+                    sync.lock().on_video_presented(
+                        frame.epoch,
+                        pts_us,
+                        present_mac_ns,
+                        hold_ms,
+                        audio_obs,
+                        Instant::now(),
+                    );
+                }
+            }),
+        )));
+    }
+
+    /// Renew a static frame only if the producer still reports that same frame.
+    pub fn receipt(&mut self) -> Option<VideoPresented> {
+        let (shown, _, at) = self.display.lock().last?;
+        if self.hevc_recovery
+            && self.last_request.is_some_and(|request| at >= request)
+            && self.display.lock().recovering.is_none()
+        {
+            self.last_request = None;
+        }
+        if Some(shown.epoch) != self.epoch() {
+            return None;
+        }
+        let latest = self.health?.0.latest?;
+        let behind = latest.wrapping_sub(shown.seq);
+        // Measure from the first evidence of a pending change. A minute-old
+        // still image followed by a new packet is not a minute-long stall.
+        if (1..0x8000).contains(&behind) {
+            if let Some((seq, at)) = self.behind
+                && seq == shown.seq
+            {
+                if at.elapsed() > Duration::from_millis(500) {
+                    return None;
+                }
+            } else {
+                self.behind = Some((shown.seq, Instant::now()));
+            }
+        } else {
+            self.behind = None;
+        }
+        self.waiting = None;
+        if self.rebuilding.take().is_some() {
+            self.restored += 1;
+        }
+        Some(shown)
+    }
+
+    // A new IDR can only repair a broken decode chain. If the decoder
+    // already delivered the producer's latest frame, wait for drawing.
+    pub fn caught_up(&self) -> bool {
+        self.epoch().is_some()
+            && self
+                .last_decode
+                .zip(self.health.and_then(|h| h.0.latest))
+                .is_some_and(|(seq, latest)| seq.wrapping_sub(latest) < 0x8000)
+    }
+
+    pub fn can_recover(&self, cause: Request) -> bool {
+        !self.legacy
+            && !self.visibility.suspended()
+            && !self.capture_blocked
+            && self.health.is_some_and(|(h, _)| {
+                h.latest.is_some() && !matches!(cause, Request::Gap(epoch) if epoch != h.epoch)
+            })
+            // An untagged Swift notification can be in flight from the
+            // previous decoder. A missing first frame has its own watchdog.
+            && (!matches!(cause, Request::Decoder) || self.last_decode.is_some())
+            && (matches!(cause, Request::Gap(_)) || (self.hevc_recovery && matches!(cause,Request::Decoder)) || !self.caught_up())
+    }
+
+    pub fn request(&mut self, cause: Request) -> bool {
+        if !self.can_recover(cause)
+            || self
+                .health
+                .is_none_or(|(_, at)| at.elapsed() > Duration::from_millis(850))
+            || (!(self.hevc_recovery && matches!(cause, Request::Decoder) && self.holding)
+                && self
+                    .last_request
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(500)))
+        {
+            return false;
+        }
+        self.last_request = Some(Instant::now());
+        self.display
+            .lock()
+            .recovering
+            .get_or_insert_with(Instant::now);
+        self.requests += 1;
+        self.by_cause[match cause {
+            Request::Gap(_) => 0,
+            Request::Decoder => 1,
+            Request::Watchdog => 2,
+        }] += 1;
+        true
+    }
+
+    pub fn stalled(&mut self) -> bool {
+        if self.visibility.suspended() || self.capture_blocked {
+            return false;
+        }
+        if self.receipt().is_some() {
+            self.waiting = None;
+            return false;
+        }
+        let Some((h, at)) = self.health else {
+            return false;
+        };
+        if at.elapsed() > Duration::from_millis(850) {
+            return true;
+        }
+        if h.latest.is_none() {
+            return false;
+        }
+        self.rejected == Some(h.epoch)
+            || self.waiting.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(750)
+    }
+
+    pub fn trace(&self, host: bool, rows: Vec<deskpane_protocol::messages::VideoTrace>) {
+        if let Some(log) = self.log.as_ref()
+            && rows.len() <= 24
+        {
+            let side = if host { "send" } else { "receive" };
+            let _ = log.try_send(
+                json!({"elapsed_ms":self.start.elapsed().as_millis() as u64,
+                "video_request_at_log":self.request_number,
+                "trace_side":side,"first_fault":rows})
+                .to_string(),
+            );
+        }
+    }
+
+    pub fn sample(
+        &mut self,
+        decoded: u64,
+        overwritten: u64,
+        vt: (u64, u64),
+        rtt: Option<u64>,
+        encoder: Option<&str>,
+        av_sync: AvSyncSnapshot,
+    ) {
+        let seconds = self.window.elapsed().as_secs_f64();
+        if seconds < 0.95 {
+            return;
+        }
+        self.window = Instant::now();
+        let mut d = self.display.lock();
+        let shown = d.shown;
+        let submitted = d.submits;
+        let fps = shown as f64 / seconds;
+        self.output_fps = fps;
+        let rx = self.metrics;
+        let host = self.host.take();
+        let send = host.map(|w| w.bytes as f64 * 0.008 / w.duration_ms.max(1) as f64);
+        let (prev, slots, drops) = self.counters;
+        let delta = decoded.saturating_sub(prev);
+        let slot_drops = overwritten.saturating_sub(slots);
+        let vt_drops = vt.0.saturating_sub(drops);
+        self.counters = (decoded, overwritten, vt.0);
+        let target = self
+            .target
+            .map(|(fps, bps)| format!("目标 {} 帧/秒  {} Mbps", fps, bps / 1_000_000))
+            .unwrap_or_else(|| "等待主机统计".into());
+        let ping = rtt
+            .map(|n| format!("{n} ms"))
+            .unwrap_or_else(|| "待测".into());
+        let tx = host
+            .zip(send)
+            .map(|(w, mbps)| {
+                format!(
+                    "发送 {mbps:.1} Mbps    峰值 {:.1} Mbps    编码前跳过 {}    编码后丢弃 {}",
+                    w.peak_100ms_bytes as f64 * 0.00008,
+                    w.budget_skips + w.hold_skips + w.pressure_skips,
+                    w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed
+                )
+            })
+            .unwrap_or_else(|| "等待主机采样".into());
+        let sync_line = av_sync.overlay_line_zh();
+        self.overlay = format!(
+            "{target}    {}   往返 {ping}\n{tx}\n接收 {:.1} Mbps    解码 {:.1}    提交 {:.1}    显示 {:.1} 帧/秒\n最长间隔 {:.1} ms    长间隔 {}    解码丢帧 {}    缺口累计 {}\n{sync_line}",
+            rx.path,
+            rx.bitrate_mbps,
+            delta as f64 / seconds,
+            submitted as f64 / seconds,
+            fps,
+            d.max_ms,
+            d.long,
+            vt_drops,
+            rx.sequence_gaps
+        );
+        if let Some(log) = &self.log {
+            let since_request = |at: Option<Instant>| {
+                at.zip(self.request_at)
+                    .and_then(|(end, start)| end.checked_duration_since(start))
+                    .map(|elapsed| elapsed.as_millis() as u64)
+            };
+            let from_write = |end: Option<Instant>| {
+                end.zip(self.written)
+                    .and_then(|(at, (start, _, _))| at.checked_duration_since(start))
+                    .map(|elapsed| elapsed.as_micros() as u64)
+            };
+            let presented = d.first_presented.map(|(at, _)| at);
+            let startup = json!({
+                "client_setup_ms":self.setup_ms,
+                "connect_to_welcome_ms":self.written.map(|(_,_,ms)| ms),
+                "request_number":self.request_number,
+                "video_request_at_ms":self.request_at.map(|at|at.duration_since(self.start).as_millis() as u64),
+                "enqueue_to_write_ms":since_request(self.written.map(|(a,_,_)| a)),
+                "write_us":from_write(self.written.map(|(_,b,_)| b)),
+                "write_to_key_us":from_write(self.first_key.map(|k| k.2)),
+                "key_epoch_seq":self.first_key.map(|(epoch,seq,_)| (epoch,seq)),
+                "write_to_decode_us":from_write(self.first_decode),
+                "write_to_present_callback_us":from_write(presented),
+                "present_epoch_seq":d.first_presented.map(|(_,f)| (f.epoch,f.seq)),
+                "write_to_suspend_us":from_write(self.suspended_at),
+                "first_decode_ms":since_request(self.first_decode),
+                "first_present_callback_ms":since_request(presented)
+            });
+            let mut row = json!({
+                "elapsed_ms":self.start.elapsed().as_millis() as u64,"window_ms":(seconds*1000.) as u64,
+                "epoch":self.health.map(|h|h.0.epoch),"host_last_seq":self.health.and_then(|h|h.0.latest),
+                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC")),
+                "send_peak_100ms_mbps":host.map(|h|h.peak_100ms_bytes as f64*0.00008),
+                "send_mbps":send,"path":rx.path,"ping_rtt_ms":rtt,
+                "rx_mbps":rx.bitrate_mbps,"rx_fps":rx.rx_fps,"gap_total":rx.sequence_gaps,
+                "reorder_total":rx.reordered,"late_total":rx.late,"incomplete_total":rx.incomplete,
+                "request_total":self.requests,"recovery_total":rx.recovered,
+                "request_gap_total":self.by_cause[0],"request_decoder_total":self.by_cause[1],
+                "request_watchdog_total":self.by_cause[2],"window_visible":!self.visibility.hidden,
+                "video_suspended":self.visibility.suspended(),"rebuild_active":self.rebuilding,
+                "last_rebuild":self.last_rebuild,"rebuild_total":self.rebuilds,"rebuild_presented_total":self.restored,
+                "decoded":delta,"decode_drops":vt_drops,"decode_queue_to_callback_max_us":vt.1,
+                "slot_overwrites":slot_drops,"handoff_max_us":self.handoff_us,
+                "submit":submitted,"present":shown,"present_fps":fps,"present_seq":d.last.map(|v|v.0.seq),
+                "interval_max_ms":d.max_ms,"interval_peak_seq":d.peak_seq,"over_33ms":d.long,
+                "input_queue_max_us":self.input_peak,"input_to_photon_ms":null
+            });
+            row["picked"] = json!(d.picks);
+            row["replaced_before_draw"] = json!(d.replaced);
+            row["draw"] = json!(d.draws);
+            row["client_startup"] = startup;
+            row["desktop_input"] = json!(self.desktop_input);
+            row["hevc_recovery"] = json!(self.hevc_recovery);
+            row["av_sync"] = json!({
+                "policy": av_sync.policy,
+                "effective_mode": av_sync.effective_mode,
+                "validity": av_sync.validity,
+                "valid": av_sync.validity.is_valid(),
+                "offset_ms": av_sync.offset_ms,
+                "raw_offset_ms": av_sync.raw_offset_ms,
+                "uncertainty_ms": av_sync.uncertainty_ms,
+                "natural_offset_ms": av_sync.natural_offset_ms,
+                "video_hold_ms": av_sync.video_hold_ms,
+                "audio_extra_ms": av_sync.audio_extra_ms,
+                "audio_hw_latency_ms": av_sync.audio_hw_latency_ms,
+                "audio_ring_latency_ms": av_sync.audio_ring_latency_ms,
+                "sample_count": av_sync.sample_count,
+            });
+            if let Some((epoch, seq, us)) = d.repaired.take() {
+                row["repair_presented"] =
+                    json!({"epoch":epoch,"seq":seq,"request_to_metal_callback_us":us});
+            }
+            row["receive_total"] = json!({
+                "frames":rx.frames_received,"keys":rx.keys_received,
+                "header_timeouts":rx.header_timeouts,"payload_timeouts":rx.payload_timeouts,
+                "transport_errors":rx.read_errors,"invalid":rx.invalid_frames
+            });
+            let _ = log.try_send(row.to_string());
+        }
+        self.input_peak = 0;
+        self.handoff_us = 0;
+        d.picks = 0;
+        d.replaced = 0;
+        d.draws = 0;
+        d.submits = 0;
+        d.shown = 0;
+        d.max_ms = 0.;
+        d.long = 0;
+        d.peak_seq = 0;
+    }
+}
+
+// A slow disk cannot backlog frame delivery. Keep eight sessions, each with
+// one 4 MiB file and at most one rotated predecessor. Never log packet bodies.
+fn log_writer() -> Option<mpsc::SyncSender<String>> {
+    use std::{fs, io::Write};
+    let dir = crate::platform::log_dir()?.join("Streams");
+    let (tx, rx) = mpsc::sync_channel::<String>(4);
+    std::thread::Builder::new()
+        .name("video-windows".into())
+        .spawn(move || {
+            let result = (|| -> std::io::Result<()> {
+                fs::create_dir_all(&dir)?;
+                let mut files: Vec<_> = fs::read_dir(&dir)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+                            s.starts_with("stream-")
+                                && s.ends_with(".jsonl")
+                                && !s.contains(".prev.")
+                        })
+                    })
+                    .collect();
+                files.sort();
+                for stale in files.into_iter().rev().skip(7) {
+                    let _ = fs::remove_file(stale.with_extension("prev.jsonl"));
+                    let _ = fs::remove_file(stale);
+                }
+                let path = dir.join(format!(
+                    "stream-{}-{}.jsonl",
+                    chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                    uuid::Uuid::new_v4()
+                ));
+                let open = || {
+                    let mut options = fs::OpenOptions::new();
+                    options.write(true).create_new(true);
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                    options.open(&path)
+                };
+                let mut f = open()?;
+                let mut size = 0;
+                for line in rx {
+                    if size + line.len() + 1 > 4 * 1024 * 1024 {
+                        fs::rename(&path, path.with_extension("prev.jsonl"))?;
+                        f = open()?;
+                        size = 0;
+                    }
+                    writeln!(f, "{line}")?;
+                    size += line.len() + 1;
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                tracing::warn!(%err,"stream log unavailable");
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn health(epoch: u32, seq: u16) -> VideoHealth {
+        VideoHealth {
+            epoch,
+            repair: false,
+            input_epoch: None,
+            latest: Some(seq),
+            window: None,
+        }
+    }
+
+    #[test]
+    fn coalescing_draw_commit_and_presentation_are_distinct() {
+        let mut s = Stream::default();
+        let frame = VideoPresented { epoch: 7, seq: 8 };
+        s.picked(7);
+        s.picked(8);
+        {
+            let mut d = s.display.lock();
+            d.draw(frame);
+            d.draw(frame);
+            assert_eq!((d.picks, d.replaced, d.draws, d.submits), (2, 1, 1, 0));
+            d.commit(frame);
+            d.commit(frame);
+            assert_eq!((d.submits, d.shown), (1, 0));
+            d.presented(frame, 1.);
+            d.presented(frame, 2.);
+            assert_eq!(d.shown, 1);
+        }
+        s.picked(9);
+        s.invalidate();
+        s.picked(1);
+        let d = s.display.lock();
+        assert_eq!((d.picks, d.replaced, d.draws, d.submits, d.shown), (4, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn video_gap_keeps_only_confirmed_same_desktop_input_and_never_counts_a_held_frame() {
+        use crate::model::input::InputSessionController;
+        use deskpane_protocol::{MessageBody, MouseButton};
+        let mut s = Stream::default();
+        let mut input = InputSessionController::default();
+        input.set_host_state(true, true);
+        input.set_window_focused(true);
+        input.set_user_control_enabled(true);
+        s.desktop_input = true;
+        s.start(0, 0);
+        let mut h = health(7, 1);
+        h.input_epoch = Some(81);
+        s.update(h, Instant::now(), 0);
+        let frame = VideoPresented { epoch: 7, seq: 1 };
+        s.display.lock().presented(frame, 1.);
+        let ack = s.receipt().unwrap();
+        input.video_epoch = s.input_token(ack);
+        input.set_video_signal_active(true);
+        assert!(
+            !input
+                .handle_mouse_button(MouseButton::Left, true, None)
+                .is_empty()
+        );
+        for epoch in 8..24 {
+            h.epoch = epoch;
+            s.invalidate();
+            s.update(h, Instant::now(), 0);
+            assert_eq!(s.receipt(), None);
+            assert!(s.same_desktop(input.video_epoch, h.input_epoch));
+            assert!(
+                matches!(input.handle_mouse_move_abs(0.5,0.5).unwrap().body, MessageBody::InputEvent(ev) if ev.video_epoch==Some(81))
+            );
+        }
+        assert!(
+            !input
+                .handle_mouse_button(MouseButton::Left, false, None)
+                .is_empty()
+        );
+        assert!(
+            input
+                .handle_mouse_button(MouseButton::Left, false, Some((0.2, 0.2)))
+                .is_empty()
+        );
+        assert!(!s.same_desktop(input.video_epoch, None));
+        assert!(!s.same_desktop(input.video_epoch, Some(82)));
+        assert_eq!(s.input_token(frame), None);
+        input.set_window_focused(false);
+        assert!(!input.is_forwarding_active());
+        input.set_host_state(true, false);
+        input.set_window_focused(true);
+        assert!(!input.is_forwarding_active());
+        input.set_host_state(true, true);
+        input.set_user_control_enabled(false);
+        assert!(!input.is_forwarding_active());
+        s.desktop_input = false;
+        assert!(!s.same_desktop(Some(81), Some(81)));
+    }
+
+    #[test]
+    fn hidden_video_stops_once_and_rapid_reappearance_waits_for_stop_fence() {
+        let mut s = Stream::default();
+        let old = VideoPresented { epoch: 7, seq: 8 };
+        s.update(health(7, 8), Instant::now(), 0);
+        s.display.lock().presented(old, 1.);
+        // Focus changes have no bearing on a still-visible session's video.
+        assert_eq!(s.visibility.change(true, true), None);
+        assert_eq!(s.receipt(), Some(old));
+        assert_eq!(s.visibility.change(false, true), Some(VideoAction::Stop));
+        assert!(s.receipt().is_none());
+        let old_display = s.display.clone();
+        s.invalidate();
+        s.clear_source();
+        for _ in 0..215 {
+            assert_eq!(s.visibility.change(false, true), None);
+            s.update(health(7, 9), Instant::now(), 0);
+            assert!(!s.stalled());
+            for cause in [Request::Gap(7), Request::Decoder, Request::Watchdog] {
+                assert!(!s.request(cause));
+            }
+        }
+        assert_eq!(s.requests, 0);
+        assert_eq!(s.visibility.change(true, true), None);
+        s.update(health(7, 10), Instant::now(), 0);
+        assert!(s.health.is_none());
+        assert_eq!(s.visibility.stopped(), Some(VideoAction::Start));
+        assert_eq!(s.visibility.stopped(), None);
+        s.update(health(8, 1), Instant::now(), 0);
+        old_display
+            .lock()
+            .presented(VideoPresented { seq: 10, ..old }, 2.);
+        assert!(s.receipt().is_none());
+        assert!(!s.can_recover(Request::Gap(7)));
+        assert!(!s.can_recover(Request::Decoder));
+        let fresh = VideoPresented { epoch: 8, seq: 1 };
+        s.display.lock().presented(fresh, 3.);
+        assert_eq!(s.receipt(), Some(fresh));
+    }
+
+    #[test]
+    fn initial_occlusion_and_multiple_visibility_changes_coalesce() {
+        let mut v = Visibility::default();
+        assert_eq!(v.change(false, false), None);
+        assert!(v.suspended());
+        assert_eq!(v.change(true, true), Some(VideoAction::Start));
+        assert_eq!(v.change(false, true), Some(VideoAction::Stop));
+        assert_eq!(v.change(true, true), None);
+        assert_eq!(v.change(false, true), None);
+        assert_eq!(v.stopped(), None);
+        assert!(v.suspended());
+        assert_eq!(v.change(true, true), Some(VideoAction::Start));
+        assert!(!v.suspended());
+        // Local capture never starts or stops a network producer.
+        assert_eq!(v.change(false, false), None);
+        assert_eq!(v.change(true, false), None);
+    }
+
+    #[test]
+    fn draw_starvation_is_not_a_missing_reference_or_static_frame_loss() {
+        let mut s = Stream::default();
+        for seq in 1..=60 {
+            s.update(health(1, seq), Instant::now(), 0);
+            s.last_decode = Some(seq);
+            s.waiting = Some(Instant::now() - Duration::from_secs(1));
+            assert!(s.stalled());
+            assert!(s.receipt().is_none());
+            assert!(!s.request(Request::Watchdog));
+        }
+        let frame = VideoPresented { epoch: 1, seq: 60 };
+        s.display.lock().presented(frame, 12.);
+        for _ in 0..100 {
+            s.update(health(1, 60), Instant::now(), 0);
+            assert_eq!(s.receipt(), Some(frame));
+            assert!(!s.stalled());
+        }
+        assert_eq!(s.requests, 0);
+        s.update(health(1, 62), Instant::now(), 0);
+        assert!(s.request(Request::Gap(1)));
+        assert!(!s.request(Request::Decoder));
+        assert!(!s.request(Request::Watchdog));
+        s.last_request = Some(Instant::now() - Duration::from_secs(1));
+        assert!(s.request(Request::Watchdog));
+        s.health.as_mut().unwrap().1 -= Duration::from_secs(2);
+        assert!(!s.request(Request::Watchdog));
+        assert_eq!(s.by_cause, [1, 0, 1]);
+        s.last_request = None;
+        s.update(health(1, 63), Instant::now(), 0);
+        assert!(s.request(Request::Decoder));
+        assert_eq!(s.by_cause, [1, 1, 1]);
+    }
+
+    #[test]
+    fn protected_desktop_ignores_late_callbacks_until_new_display_and_logs_only_categories() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut s = Stream {
+            log: Some(tx),
+            ..Default::default()
+        };
+        let stale = VideoPresented {
+            epoch: 4,
+            seq: 65535,
+        };
+        s.update(health(4, 65535), Instant::now(), 0);
+        let previous = s.display.clone();
+        previous.lock().presented(stale, 12.);
+        assert_eq!(s.receipt(), Some(stale));
+        s.invalidate();
+        assert_eq!(
+            s.unavailable("OpenInputDesktop: private_device_name"),
+            Rebuild::DesktopAccess
+        );
+        previous
+            .lock()
+            .presented(VideoPresented { seq: 0, ..stale }, 13.);
+        s.update(health(5, 1), Instant::now(), 0);
+        assert_eq!(s.epoch(), None);
+        assert!(!s.request(Request::Decoder));
+        assert!(!s.stalled());
+        s.window -= Duration::from_secs(1);
+        s.sample(0, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        let blocked = rx.recv().unwrap();
+        assert!(!blocked.contains("private_device_name"));
+        let row: serde_json::Value = serde_json::from_str(&blocked).unwrap();
+        assert_eq!(row["rebuild_active"], "desktop_access");
+        assert_eq!(row["present"], 1);
+        assert!(row["present_seq"].is_null());
+        s.running();
+        assert!(s.receipt().is_none());
+        assert!(!s.request(Request::Gap(4)));
+        let fresh = VideoPresented { epoch: 5, seq: 1 };
+        s.display.lock().presented(fresh, 0.);
+        assert!(s.receipt().is_none());
+        s.display.lock().presented(fresh, 14.);
+        assert_eq!(s.receipt(), Some(fresh));
+        assert_eq!(s.receipt(), Some(fresh));
+        s.window -= Duration::from_secs(1);
+        s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        assert!(row["rebuild_active"].is_null());
+        assert_eq!(row["last_rebuild"], "desktop_access");
+        assert_eq!(row["rebuild_total"], 1);
+        assert_eq!(row["rebuild_presented_total"], 1);
+        assert_eq!(row["present"], 1);
+    }
+
+    #[test]
+    fn distinguishes_capture_and_encoder_rebuilds_without_guessing_uac() {
+        for (reason, category) in [
+            (
+                "DuplicateOutput failed: secure desktop (lock screen / UAC) is protected by OS policy: DuplicateOutput E_ACCESSDENIED",
+                Rebuild::AccessDenied,
+            ),
+            (
+                "desktop duplication access lost (rebuilding): input desktop changed or unavailable",
+                Rebuild::DesktopChangedOrUnavailable,
+            ),
+            (
+                "desktop duplication access lost (rebuilding): DXGI_ERROR_ACCESS_LOST",
+                Rebuild::DuplicationLost,
+            ),
+            (
+                "desktop changed during encode",
+                Rebuild::DesktopChangedOrUnavailable,
+            ),
+            (
+                "no first image after desktop bind",
+                Rebuild::FirstImageTimeout,
+            ),
+            (
+                "new desktop image produced no encoded output",
+                Rebuild::EncoderOutputTimeout,
+            ),
+            (
+                "encoder did not produce requested keyframe",
+                Rebuild::KeyframeTimeout,
+            ),
+            ("unknown data", Rebuild::Other),
+        ] {
+            assert_eq!(Rebuild::classify(reason), category);
+        }
+    }
+
+    #[test]
+    fn visible_generation_requires_non_skipped_metal_receipt_and_live_health() {
+        let mut s = Stream::default();
+        let ack = VideoPresented { epoch: 9, seq: 10 };
+        let h = VideoHealth {
+            epoch: 9,
+            repair: false,
+            input_epoch: None,
+            latest: Some(10),
+            window: None,
+        };
+        s.update(h, Instant::now(), 0);
+        s.display.lock().presented(ack, 0.);
+        assert_eq!(s.receipt(), None);
+        s.display.lock().presented(ack, 12.);
+        s.display.lock().last.as_mut().unwrap().2 -= Duration::from_secs(600);
+        assert_eq!(s.receipt(), Some(ack));
+        s.update(
+            VideoHealth {
+                latest: Some(11),
+                ..h
+            },
+            Instant::now(),
+            0,
+        );
+        assert_eq!(s.receipt(), Some(ack));
+        s.behind.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert_eq!(s.receipt(), None);
+        let old = s.display.clone();
+        s.invalidate();
+        s.update(VideoHealth { epoch: 10, ..h }, Instant::now(), 0);
+        old.lock().presented(VideoPresented { seq: 11, ..ack }, 13.);
+        assert_eq!(s.receipt(), None);
+        s.display
+            .lock()
+            .presented(VideoPresented { epoch: 10, ..ack }, 14.);
+        assert!(s.receipt().is_some());
+        s.health.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert!(s.stalled());
+    }
+
+    #[test]
+    fn startup_times_use_the_current_request_and_only_real_presentations() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut s = Stream {
+            log: Some(tx),
+            ..Default::default()
+        };
+        s.begin_video_request();
+        let at = Instant::now();
+        s.request_written(at, at, 27);
+        s.first_decode = Some(Instant::now());
+        let frame = VideoPresented { epoch: 1, seq: 1 };
+        s.display.lock().presented(frame, 0.);
+        assert!(s.display.lock().first_presented.is_none());
+        s.display.lock().presented(frame, 12.);
+        s.window -= Duration::from_secs(1);
+        s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        assert!(row["client_startup"]["first_decode_ms"].is_number());
+        assert!(row["client_startup"]["first_present_callback_ms"].is_number());
+        assert!(row["client_startup"]["write_to_present_callback_us"].is_number());
+        assert_eq!(row["client_startup"]["present_epoch_seq"], json!([1, 1]));
+        s.invalidate();
+        s.begin_video_request();
+        s.window -= Duration::from_secs(1);
+        s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        assert!(row["client_startup"]["first_decode_ms"].is_null());
+        assert!(row["client_startup"]["first_present_callback_ms"].is_null());
+    }
+
+    #[test]
+    fn new_requests_discard_old_startup_events_and_distinguish_occlusion() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut s = Stream {
+            log: Some(tx),
+            ..Default::default()
+        };
+        s.begin_video_request();
+        let old = Instant::now();
+        s.invalidate();
+        s.begin_video_request();
+        s.request_written(old, old, 999);
+        assert!(s.written.is_none());
+        let start = Instant::now();
+        s.request_written(start, start + Duration::from_micros(17), 91);
+        s.update(health(3, 1), Instant::now(), 0);
+        for epoch in [2, 3] {
+            s.update_metrics(NetworkVideoMetrics {
+                first_key: Some((epoch, 1, start + Duration::from_millis(270))),
+                frames_received: 1,
+                keys_received: 1,
+                ..Default::default()
+            });
+        }
+        s.first_decode = Some(start + Duration::from_millis(291));
+        s.note_suspension();
+        s.window -= Duration::from_secs(1);
+        s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
+        let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        let startup = &row["client_startup"];
+        assert_eq!(startup["connect_to_welcome_ms"], 91);
+        assert_eq!(startup["request_number"], 2);
+        assert_eq!(startup["write_us"], 17);
+        assert_eq!(startup["write_to_key_us"], 270000);
+        assert_eq!(startup["key_epoch_seq"], json!([3, 1]));
+        assert_eq!(startup["write_to_decode_us"], 291000);
+        assert!(startup["write_to_present_callback_us"].is_null());
+        assert!(startup["write_to_suspend_us"].is_number());
+        assert_eq!(row["receive_total"]["keys"], 1);
+        assert!(s.receipt().is_none());
+    }
+
+    #[test]
+    fn peaks_repeats_and_zero_rate_windows_are_measured_without_payloads() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut s = Stream {
+            log: Some(tx),
+            ..Default::default()
+        };
+        let ack = VideoPresented { epoch: 3, seq: 7 };
+        s.display.lock().presented(ack, 10.);
+        s.display.lock().presented(ack, 10.01);
+        s.display
+            .lock()
+            .presented(VideoPresented { seq: 8, ..ack }, 10.05);
+        s.window -= Duration::from_secs(1);
+        s.host = Some(HostWindow {
+            duration_ms: 1000,
+            bytes: 125000,
+            ..Default::default()
+        });
+        s.sample(
+            5,
+            1,
+            (2, 888),
+            Some(4),
+            Some("never record arbitrary host text"),
+            AvSyncSnapshot::default(),
+        );
+        s.window -= Duration::from_secs(1);
+        s.sample(5, 1, (2, 0), None, None, AvSyncSnapshot::default());
+        let first: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        let next: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        assert_eq!(first["present"], 2);
+        assert_eq!(first["over_33ms"], 1);
+        assert_eq!(first["interval_peak_seq"], 8);
+        assert_eq!(first["send_mbps"], 1.);
+        assert_eq!(first["decode_drops"], 2);
+        assert!(first["encoder"].is_null());
+        assert_eq!(next["decode_drops"], 0);
+        assert_eq!(next["present_fps"], 0.);
+        assert!(next["send_mbps"].is_null());
+    }
+}

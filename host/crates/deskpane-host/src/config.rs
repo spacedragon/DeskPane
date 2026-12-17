@@ -1,0 +1,228 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rcgen::{CertificateParams, DnType, KeyPair, SanType};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("certificate error: {0}")]
+    Cert(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedClient {
+    pub client_id: String,
+    pub client_name: String,
+    pub auth_token: String,
+    pub clipboard_enabled: bool,
+    /// Granted on the Host, per device. Pairing alone does not include it, so
+    /// records written before terminals existed load as not granted.
+    #[serde(default)]
+    pub terminal_enabled: bool,
+    pub paired_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostState {
+    #[serde(default)]
+    pub clipboard_blocked: bool,
+    pub host_id: String,
+    pub host_name: String,
+    pub selected_display_id: Option<String>,
+    pub control_enabled: bool,
+    pub paired_clients: Vec<PairedClient>,
+}
+
+impl Default for HostState {
+    fn default() -> Self {
+        let host_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "DeskPane-Host".to_string());
+        Self {
+            clipboard_blocked: false,
+            host_id: Uuid::new_v4().to_string(),
+            host_name,
+            selected_display_id: None,
+            control_enabled: true,
+            paired_clients: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TlsIdentity {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub cert_der: Vec<u8>,
+    /// Lowercase 64-character hex SHA-256 fingerprint of leaf certificate DER bytes.
+    pub fingerprint_sha256: String,
+}
+
+impl TlsIdentity {
+    pub fn formatted_fingerprint(&self) -> String {
+        self.fingerprint_sha256
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap_or("").to_uppercase())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HostStore {
+    dir: PathBuf,
+}
+
+impl HostStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Result<Self, ConfigError> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(Self { dir })
+    }
+
+    pub fn default_state_dir() -> PathBuf {
+        if let Ok(custom) = std::env::var("DESKPANE_STATE_DIR") {
+            return PathBuf::from(custom);
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("DeskPane");
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".deskpane");
+        }
+        PathBuf::from(".deskpane")
+    }
+
+    pub(crate) fn scene_path(&self) -> PathBuf {
+        self.dir.join("scene_preferences.json")
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.dir.join("host_state.json")
+    }
+
+    fn cert_path(&self) -> PathBuf {
+        self.dir.join("host_cert.pem")
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.dir.join("host_key.pem")
+    }
+
+    pub fn load_state(&self) -> Result<HostState, ConfigError> {
+        let path = self.state_path();
+        if !path.exists() {
+            let state = HostState::default();
+            self.save_state(&state)?;
+            return Ok(state);
+        }
+        let raw = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn save_state(&self, state: &HostState) -> Result<(), ConfigError> {
+        let json = serde_json::to_string_pretty(state)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        std::io::Write::write_all(&mut tmp, json.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(self.state_path()).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    pub fn load_or_generate_tls(&self, host_name: &str) -> Result<TlsIdentity, ConfigError> {
+        let cert_path = self.cert_path();
+        let key_path = self.key_path();
+        if cert_path.exists() && key_path.exists() {
+            let cert_pem = fs::read_to_string(&cert_path)?;
+            let key_pem = fs::read_to_string(&key_path)?;
+            let cert_der = parse_single_cert_der(&cert_pem)?;
+            let fingerprint_sha256 = sha256_hex(&cert_der);
+            return Ok(TlsIdentity {
+                cert_pem,
+                key_pem,
+                cert_der,
+                fingerprint_sha256,
+            });
+        }
+
+        let mut params = CertificateParams::new(vec![
+            "localhost".to_string(),
+            host_name.to_string(),
+        ])
+        .map_err(|e| ConfigError::Cert(e.to_string()))?;
+        params
+            .distinguished_name
+            .push(DnType::CommonName, format!("DeskPane Host ({host_name})"));
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+
+        let key_pair = KeyPair::generate().map_err(|e| ConfigError::Cert(e.to_string()))?;
+        let cert = params
+            .self_signed(&key_pair)
+            .map_err(|e| ConfigError::Cert(e.to_string()))?;
+
+        let cert_pem = cert.pem();
+        let key_pem = key_pair.serialize_pem();
+        let cert_der = cert.der().to_vec();
+        let fingerprint_sha256 = sha256_hex(&cert_der);
+
+        fs::write(&cert_path, &cert_pem)?;
+        fs::write(&key_path, &key_pem)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(TlsIdentity {
+            cert_pem,
+            key_pem,
+            cert_der,
+            fingerprint_sha256,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn parse_single_cert_der(pem: &str) -> Result<Vec<u8>, ConfigError> {
+    let mut slice = pem.as_bytes();
+    let certs: Vec<_> = rustls_pemfile::certs(&mut slice)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ConfigError::Cert(e.to_string()))?;
+    certs
+        .into_iter()
+        .next()
+        .map(|c| c.to_vec())
+        .ok_or_else(|| ConfigError::Cert("no certificate found in PEM".to_string()))
+}

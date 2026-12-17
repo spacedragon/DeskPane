@@ -1,0 +1,135 @@
+use super::{Slider, SliderState, hud_layer};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext, Context, Entity, InteractiveElement, IntoElement, Modifiers, MouseButton,
+    ParentElement, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
+    TestAppContext, Window, div, point, px,
+};
+
+// Exercise the production hitboxes without starting a NativeBridge or connecting to a host.
+struct SessionProbe {
+    open: bool,
+    titlebar: bool,
+    slider: Entity<SliderState>,
+    underlying: Vec<&'static str>,
+}
+
+impl Render for SessionProbe {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("underlying")
+                    .size_full()
+                    .on_any_mouse_down(cx.listener(|s, _, _, _| s.underlying.push("down")))
+                    .on_mouse_move(cx.listener(|s, ev: &gpui_kit::MouseMoveEvent, _, _| {
+                        if ev.pressed_button.is_some() {
+                            s.underlying.push("drag");
+                        }
+                    }))
+                    .capture_any_mouse_up(cx.listener(|s, _, _, _| s.underlying.push("up")))
+                    .on_scroll(cx.listener(|s, _, _, _| s.underlying.push("scroll")))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.underlying.push("click");
+                        s.open = !s.open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.open, |root| {
+                let panel = div()
+                    .h(px(100.0))
+                    .flex()
+                    .items_center()
+                    .child(Slider::new(&self.slider));
+                root.child(hud_layer(panel.id("panel"), None, self.titlebar, cx, |s, cx| {
+                    s.open = false;
+                    cx.notify();
+                }))
+            })
+    }
+}
+
+fn session(_: &mut Window, cx: &mut Context<SessionProbe>) -> SessionProbe {
+    SessionProbe {
+        open: true,
+        titlebar: true,
+        slider: cx.new(|_| SliderState::new()),
+        underlying: Vec::new(),
+    }
+}
+
+#[test]
+fn outside_click_only_dismisses_then_next_click_reaches_underlying_control() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(session);
+    let right = cx.update(|window, _| window.viewport_size().width);
+    let toolbar = point(right - px(80.), px(22.));
+    let canvas = point(px(80.), px(250.));
+    let below_panel = point(right - px(80.), px(161.));
+
+    for (position, button, titlebar) in [
+        (toolbar, MouseButton::Left, true),
+        (canvas, MouseButton::Left, true),
+        (below_panel, MouseButton::Right, true),
+        (canvas, MouseButton::Middle, false),
+        (point(px(10.), px(8.)), MouseButton::Left, false),
+    ] {
+        view.update(cx, |s, cx| {
+            s.titlebar = titlebar;
+            s.underlying.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_down(position, button, Modifiers::none());
+        cx.simulate_mouse_move(position + point(px(2.), px(2.)), button, Modifiers::none());
+        cx.simulate_mouse_up(position, button, Modifiers::none());
+        view.read_with(cx, |s, _| {
+            assert!(!s.open);
+            assert!(s.underlying.is_empty(), "{:?}", s.underlying);
+        });
+        cx.simulate_click(position, Modifiers::none());
+        view.read_with(cx, |s, _| {
+            assert!(s.open);
+            assert_eq!(s.underlying, ["down", "up", "click"]);
+        });
+    }
+}
+
+#[test]
+fn panel_owns_inside_clicks_and_slider_drags_but_allows_outside_scroll() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(session);
+    let right = cx.update(|window, _| window.viewport_size().width);
+    let inside = point(right - px(180.), px(110.));
+    let outside = point(px(20.), px(110.));
+    cx.simulate_click(point(right - px(40.), px(70.)), Modifiers::none());
+    cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+    assert!(view.read_with(cx, |s, cx| s.slider.read(cx).value().end()) > 0.);
+    cx.simulate_mouse_move(
+        inside - point(px(30.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    view.read_with(cx, |s, cx| {
+        assert_eq!(s.slider.read(cx).value().end(), 0.);
+        assert!(s.open);
+        assert!(s.underlying.is_empty());
+    });
+
+    for (position, expected_scrolls) in [(inside, 0), (outside, 1)] {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        });
+        view.read_with(cx, |s, _| {
+            assert!(s.open);
+            assert_eq!(s.underlying, vec!["scroll"; expected_scrolls]);
+        });
+    }
+}

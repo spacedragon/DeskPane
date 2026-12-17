@@ -1,0 +1,304 @@
+use std::{
+    fs,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    sync::Arc,
+    time::Duration,
+};
+
+use deskpane_iroh::{
+    iroh::endpoint::presets, load_secret, mdns, media_transport_config, relay_mode, BindError,
+    BindOpts, Endpoint, EndpointTicket, RelayMode, SecretKey, ALPN, ALPN_V2, DEFAULT_QUIC_PORT,
+};
+use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+
+use crate::session::{handle_peer, HostRuntime};
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct IrohConfig {
+    pub enabled: bool,
+    /// Absent uses the public relay pool, "off" is LAN only.
+    pub relay_url: Option<String>,
+    /// Optional fixed QUIC UDP bind port.
+    ///
+    /// - `None`: uses the caller's default port (normally [`DEFAULT_QUIC_PORT`] = `39450`).
+    /// - `Some(0)`: binds an OS-assigned ephemeral UDP port.
+    /// - `Some(port)`: attempts to bind `0.0.0.0:port` (and optional `[::]:port`),
+    ///   falling back to ephemeral port `0` with a warning if already in use.
+    pub bind_port: Option<u16>,
+}
+
+impl IrohConfig {
+    fn load(state_dir: &std::path::Path, no_relay: bool) -> Result<Self, String> {
+        let mut config: Self = match fs::read(state_dir.join("iroh.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e.to_string()),
+        };
+        if no_relay {
+            config.relay_url = Some("off".into());
+        }
+        Ok(config)
+    }
+}
+
+impl Default for IrohConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            relay_url: None,
+            bind_port: None,
+        }
+    }
+}
+
+/// Derives the default QUIC UDP bind port from a `--listen` address string.
+///
+/// For example, `"0.0.0.0:39450"` yields `39450`, `"127.0.0.1:0"` yields `0`,
+/// and any unparseable address falls back to [`DEFAULT_QUIC_PORT`].
+pub fn default_udp_port_for_listen(listen: &str) -> u16 {
+    if let Ok(addr) = listen.parse::<SocketAddr>() {
+        return addr.port();
+    }
+    listen
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_QUIC_PORT)
+}
+
+fn is_addr_in_use(err: &BindError) -> bool {
+    match err {
+        BindError::Sockets { source, .. } | BindError::CreateQuicEndpoint { source, .. } => {
+            source.kind() == std::io::ErrorKind::AddrInUse
+        }
+        _ => false,
+    }
+}
+
+async fn bind_endpoint(
+    secret: SecretKey,
+    mode: RelayMode,
+    host_name: &str,
+    port: u16,
+    approvals: bool,
+) -> Result<Endpoint, BindError> {
+    let mut alpns = vec![ALPN_V2.to_vec(), ALPN.to_vec()];
+    if approvals {
+        alpns.push(deskpane_iroh::approval::ALPN.to_vec());
+    }
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .transport_config(media_transport_config())
+        .secret_key(secret)
+        .alpns(alpns);
+    if let Ok(data) = host_name.parse() {
+        builder = builder.user_data_for_address_lookup(data);
+    }
+    if port != 0 {
+        let v4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+        let v6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
+        builder = builder
+            .bind_addr(v4)
+            .expect("valid IPv4 wildcard socket address")
+            .bind_addr_with_opts(v6, BindOpts::default().set_is_required(false))
+            .expect("valid IPv6 wildcard socket address");
+    }
+    deskpane_iroh::confine(builder, mode, port).bind().await
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrohStatus {
+    pub endpoint_id: String,
+    pub ticket: Option<String>,
+    pub relay_url: Option<String>,
+    pub mdns: bool,
+}
+
+pub struct IrohServer {
+    endpoint: Endpoint,
+    mdns: bool,
+    _publisher: Option<deskpane_iroh::LanPublisher>,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl IrohServer {
+    /// Optional side listener. A broken config or key must not take down TLS.
+    ///
+    /// Defaults to binding fixed QUIC UDP port [`DEFAULT_QUIC_PORT`] (`39450`)
+    /// unless overridden by `bind_port` in `iroh.json`.
+    pub async fn start(runtime: Arc<HostRuntime>) -> Result<Option<Self>, String> {
+        Self::start_with_default_port(runtime, DEFAULT_QUIC_PORT).await
+    }
+
+    /// Starts the QUIC listener using `default_port` unless `iroh.json` explicitly sets `bind_port`.
+    ///
+    /// Pass `0` in tests or automated harnesses to bind an ephemeral UDP port without conflicts.
+    pub async fn start_with_default_port(
+        runtime: Arc<HostRuntime>,
+        default_port: u16,
+    ) -> Result<Option<Self>, String> {
+        Self::start_with_options(runtime, default_port, false).await
+    }
+
+    /// `no_relay` applies to the configuration that is actually bound, so an
+    /// edited or missing `iroh.json` cannot turn a relay back on.
+    pub async fn start_with_options(
+        runtime: Arc<HostRuntime>,
+        default_port: u16,
+        no_relay: bool,
+    ) -> Result<Option<Self>, String> {
+        let config = IrohConfig::load(runtime.store.dir(), no_relay)?;
+        if !config.enabled {
+            return Ok(None);
+        }
+        let target_port = config.bind_port.unwrap_or(default_port);
+        Self::bind(runtime, config, target_port).await.map(Some)
+    }
+
+    async fn bind(
+        runtime: Arc<HostRuntime>,
+        config: IrohConfig,
+        target_port: u16,
+    ) -> Result<Self, String> {
+        let secret =
+            load_secret(&runtime.store.dir().join("host_iroh.key")).map_err(|e| e.to_string())?;
+        let mode = relay_mode(config.relay_url.as_deref())?;
+        let use_relay = !matches!(mode, RelayMode::Disabled) && !deskpane_iroh::loopback_only();
+        let name = runtime.state.lock().await.host_name.clone();
+        let approvals = runtime.service_gate.is_some()
+            && runtime.approval_tx.is_some()
+            && !runtime.auto_approve_pairing;
+        let endpoint = match bind_endpoint(
+            secret.clone(),
+            mode.clone(),
+            &name,
+            target_port,
+            approvals,
+        )
+        .await
+        {
+            Ok(ep) => ep,
+            Err(err) if target_port != 0 && is_addr_in_use(&err) => {
+                tracing::warn!(
+                    port = target_port,
+                    error = %err,
+                    "fixed QUIC UDP port {target_port} is already in use; falling back to ephemeral UDP port 0"
+                );
+                bind_endpoint(secret, mode, &name, 0, approvals)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let bound_sockets = endpoint.bound_sockets();
+        tracing::info!(
+            requested_port = target_port,
+            ?bound_sockets,
+            endpoint_id = %endpoint.id(),
+            "QUIC endpoint bound"
+        );
+        let publisher = deskpane_iroh::advertise(&endpoint, name)
+            .map_err(|err| tracing::warn!("DNS-SD unavailable: {err}"))
+            .ok();
+        let advertising = match mdns(endpoint.id(), true) {
+            Ok(service) => {
+                endpoint
+                    .address_lookup()
+                    .map_err(|e| e.to_string())?
+                    .add(service);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("mDNS unavailable: {e}");
+                false
+            }
+        };
+        let acceptor = endpoint.clone();
+        let listener = tokio::spawn(async move {
+            while let Some(incoming) = acceptor.accept().await {
+                let runtime = runtime.clone();
+                let local = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(Ok(conn)) = timeout(Duration::from_secs(10), incoming).await else {
+                        return;
+                    };
+                    let Ok(Ok((mut send, recv))) =
+                        timeout(Duration::from_secs(10), conn.accept_bi()).await
+                    else {
+                        return;
+                    };
+                    let _ = send.set_priority(deskpane_iroh::CONTROL_STREAM_PRIORITY);
+                    // Primary reliable bidirectional control stream; video frames travel on per-frame QUIC Uni-Streams.
+                    let mut stream = tokio::io::join(recv, &mut send);
+                    let addr = deskpane_iroh::public_routes(local.addr());
+                    let ticket = (!addr.is_empty()).then(|| EndpointTicket::new(addr).to_string());
+                    handle_peer(&mut stream, runtime, Some(conn.clone()), ticket).await;
+                    let _ = send.finish();
+                    // Allow the peer to receive the final response before dropping QUIC.
+                    let _ = timeout(deskpane_iroh::approval::RESPONSE_DRAIN, send.stopped()).await;
+                });
+            }
+        });
+        // Bound the initial ticket wait even on an isolated network.
+        if use_relay {
+            let _ = timeout(Duration::from_secs(2), endpoint.online()).await;
+        }
+        Ok(Self {
+            endpoint,
+            mdns: advertising || publisher.is_some(),
+            _publisher: publisher,
+            listener,
+        })
+    }
+
+    /// Returns the local UDP socket addresses currently bound by this QUIC endpoint.
+    pub fn bound_sockets(&self) -> Vec<SocketAddr> {
+        self.endpoint.bound_sockets()
+    }
+
+    /// Read a fresh snapshot when displaying or copying. Routes may change.
+    pub fn status(&self) -> IrohStatus {
+        let addr = deskpane_iroh::public_routes(self.endpoint.addr());
+        let relay_url = addr.relay_urls().next().map(ToString::to_string);
+        IrohStatus {
+            endpoint_id: addr.id.to_string(),
+            ticket: (!addr.is_empty()).then(|| EndpointTicket::new(addr).to_string()),
+            relay_url,
+            mdns: self.mdns,
+        }
+    }
+
+    pub async fn shutdown(self) {
+        self.endpoint.close().await;
+    }
+}
+
+impl Drop for IrohServer {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_relay_overrides_missing_and_replaced_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |no_relay| {
+            let config = IrohConfig::load(dir.path(), no_relay).unwrap();
+            relay_mode(config.relay_url.as_deref()).unwrap()
+        };
+        assert!(matches!(mode(true), RelayMode::Disabled));
+        assert!(!matches!(mode(false), RelayMode::Disabled));
+        fs::write(
+            dir.path().join("iroh.json"),
+            r#"{"relay_url":"https://relay.example.invalid/"}"#,
+        )
+        .unwrap();
+        assert!(matches!(mode(true), RelayMode::Disabled));
+        assert!(!matches!(mode(false), RelayMode::Disabled));
+    }
+}

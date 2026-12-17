@@ -1,0 +1,41 @@
+pub mod framing;
+pub mod input;
+pub mod media;
+pub mod messages;
+pub mod priority;
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAX_FRAME_BYTES: usize = 131_072; // 128 KiB
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 65_536; // 64 KiB
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 2_000;
+pub const DEFAULT_HEARTBEAT_TIMEOUT_MS: u32 = 6_000;
+pub const MAX_OUTBOUND_QUEUE_LEN: usize = 256;
+pub const TERMINAL_MAX_INPUT_BYTES: usize = 32 * 1024;
+pub const TERMINAL_MAX_OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
+pub const TERMINAL_REPLAY_BUFFER_BYTES: usize = 256 * 1024;
+pub const TERMINAL_RETENTION_MS: u64 = 30_000;
+pub const TERMINAL_MAX_COLS: u16 = 500;
+pub const TERMINAL_MAX_ROWS: u16 = 200;
+
+pub use framing::{decode_frame, encode_frame, read_message, write_message, FrameError};
+pub use input::{map_normalized_to_virtual_desktop, DisplayInfo, KeyCode, MouseButton, VirtualPoint};
+pub use media::{
+    MediaDatagramHeader, MediaHeaderError, MediaKind, BROADCAST_STREAM_ID,
+    DEFAULT_DISPLAY_STREAM_ID, MAX_AUDIO_DATAGRAM_PAYLOAD_BYTES, MAX_UNI_VIDEO_FRAME_BYTES,
+    MEDIA_FLAG_BT601_FULL_RANGE, MEDIA_FLAG_END_OF_FRAME, MEDIA_FLAG_HAS_REDUNDANT_PREV_AUDIO,
+    MEDIA_FLAG_IS_FEC_PARITY, MEDIA_FLAG_IS_IDR, MEDIA_HEADER_LEN,
+};
+pub use messages::{
+    AppScene, Scene, HostWindow, VideoPolicy, VideoHealth, VideoPresented, VideoStartup,
+    AudioCaptureMode, AudioCodec, AudioStreamState, AudioStreamStatus, Capabilities, CaptureTarget,
+    ClipboardAck, ClipboardToggle, ClipboardUpdate, ControlState, DisplayState, ErrorCode,
+    ErrorMessage, Hello, InputEvent, InputEventMessage, InputTarget, MessageBody, PairRequest,
+    PairResponse, Ping, Pong, ReleaseAllInput, RequestIdr, SelectDisplay, SessionRequest,
+    StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, TerminalClose,
+    TerminalExit, TerminalInput, TerminalOutput, TerminalResize, TerminalResume, TerminalWelcome,
+    VideoCodec, VideoStreamState, VideoStreamStatus, Welcome, WireMessage, AUDIO_CHANNELS,
+    AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_DURATION_MS, AUDIO_FRAME_SAMPLES_PER_CHANNEL,
+    AUDIO_SAMPLE_RATE_HZ,
+};
+pub use messages::{decode_terminal_bytes, encode_terminal_bytes};
+pub use priority::{MessagePriority, PrioritizedOutboundQueue};

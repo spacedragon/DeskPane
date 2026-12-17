@@ -1,0 +1,1005 @@
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+
+use crate::input::{DisplayInfo, KeyCode, MouseButton};
+use crate::{
+    MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
+    TERMINAL_MAX_ROWS,
+};
+
+pub fn encode_terminal_bytes(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+pub fn decode_terminal_bytes(encoded: &str) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .map_err(|e| format!("invalid terminal base64 data: {e}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireMessage {
+    pub version: u16,
+    #[serde(flatten)]
+    pub body: MessageBody,
+}
+
+impl WireMessage {
+    pub fn v1(body: MessageBody) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            body,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(format!(
+                "unsupported protocol version {} (expected {})",
+                self.version, PROTOCOL_VERSION
+            ));
+        }
+
+        match &self.body {
+            MessageBody::SetVideoPolicy(p)
+            | MessageBody::StartStream(StartStream { policy: Some(p), .. }) if !p.valid() => {
+                return Err("invalid video bitrate ceiling".into())
+            }
+            MessageBody::VideoTrace(rows) if rows.len() > 24 => {
+                return Err("oversize video trace".into())
+            }
+            MessageBody::ClipboardUpdate(update) => {
+                if update.text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                    return Err(format!(
+                        "clipboard text exceeds {} bytes (got {})",
+                        MAX_CLIPBOARD_TEXT_BYTES,
+                        update.text.len()
+                    ));
+                }
+            }
+            MessageBody::InputEvent(msg) => {
+                if let InputEvent::MouseMoveAbs { x, y } = msg.event {
+                    if !x.is_finite() || !y.is_finite() {
+                        return Err("non-finite mouse coordinates".to_string());
+                    }
+                }
+            }
+            MessageBody::Hello(hello) => {
+                if let Some(SessionRequest::Terminal { cols, rows, .. }) = &hello.session {
+                    validate_terminal_size(*cols, *rows)?;
+                }
+            }
+            MessageBody::TerminalInput(input) => {
+                let bytes = decode_terminal_bytes(&input.data)?;
+                if bytes.is_empty() || bytes.len() > TERMINAL_MAX_INPUT_BYTES {
+                    return Err(format!(
+                        "terminal input must contain 1..={TERMINAL_MAX_INPUT_BYTES} bytes"
+                    ));
+                }
+            }
+            MessageBody::TerminalResize(resize) => {
+                validate_terminal_size(resize.cols, resize.rows)?;
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum MessageBody {
+    PairRequest(PairRequest),
+    PairResponse(PairResponse),
+    Hello(Hello),
+    Welcome(Welcome),
+    Ping(Ping),
+    Pong(Pong),
+    DisplayState(DisplayState),
+    SelectDisplay(SelectDisplay),
+    ControlState(ControlState),
+    InputEvent(InputEventMessage),
+    ReleaseAllInput(ReleaseAllInput),
+    ClipboardToggle(ClipboardToggle),
+    ClipboardUpdate(ClipboardUpdate),
+    ClipboardAck(ClipboardAck),
+    StartStream(StartStream),
+    SetVideoPolicy(VideoPolicy),
+    StopStream(StopStream),
+    RequestIdr(RequestIdr),
+    VideoStreamStatus(VideoStreamStatus),
+    VideoHealth(VideoHealth),
+    VideoPresented(VideoPresented),
+    VideoTrace(Vec<VideoTrace>),
+    PcmAvailable(bool),
+    SceneLock(Option<Scene>),
+    SceneChanged(Scene),
+    AppScene(AppScene),
+    SetAppScene(AppScene),
+    AudioCaptureMode(AudioCaptureMode),
+    StartAudioStream(StartAudioStream),
+    StopAudioStream(StopAudioStream),
+    AudioStreamStatus(AudioStreamStatus),
+    TerminalInput(TerminalInput),
+    TerminalResize(TerminalResize),
+    TerminalClose(TerminalClose),
+    TerminalOutput(TerminalOutput),
+    TerminalExit(TerminalExit),
+    Error(ErrorMessage),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Scene {
+    #[default]
+    Office,
+    Game,
+    Media,
+}
+
+/// A random token for this foreground interval only. Zero disables edits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppScene {
+    pub token: u64,
+    pub mode: Option<Scene>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_scale_factor() -> f32 {
+    1.0
+}
+
+fn default_max_fps() -> u32 {
+    60
+}
+
+fn default_terminal_retention_ms() -> u64 {
+    crate::TERMINAL_RETENTION_MS
+}
+
+pub fn validate_terminal_size(cols: u16, rows: u16) -> Result<(), String> {
+    if cols == 0 || cols > TERMINAL_MAX_COLS || rows == 0 || rows > TERMINAL_MAX_ROWS {
+        return Err(format!(
+            "terminal size must be 1..={TERMINAL_MAX_COLS} columns and 1..={TERMINAL_MAX_ROWS} rows"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub keyboard: bool,
+    pub mouse_absolute: bool,
+    pub mouse_relative: bool,
+    pub clipboard_text: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub video_stream: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub audio_stream: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pcm_s16le: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_scene: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub app_scene: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gpui_bt601_surface: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub video_visibility: bool,
+    /// Use a desktop-scoped input token across video codec resets.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub desktop_input: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hevc_recovery: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub video_policy: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal: bool,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            keyboard: true,
+            mouse_absolute: true,
+            mouse_relative: false,
+            clipboard_text: true,
+            video_stream: false,
+            audio_stream: false,
+            pcm_s16le: false,
+            host_scene: false,
+            app_scene: false,
+            gpui_bt601_surface: false,
+            video_visibility: false,
+            desktop_input: false,
+            hevc_recovery: false,
+            video_policy: false,
+            terminal: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairRequest {
+    pub client_id: String,
+    pub client_name: String,
+    pub pairing_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairResponse {
+    pub approved: bool,
+    pub host_id: String,
+    pub host_name: String,
+    pub auth_token: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub client_id: String,
+    pub client_name: String,
+    pub auth_token: String,
+    pub capabilities: Capabilities,
+    /// Absent means the legacy desktop control session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionRequest {
+    Desktop,
+    Terminal {
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<TerminalResume>,
+    },
+}
+
+impl SessionRequest {
+    pub fn terminal_size(&self) -> Option<(u16, u16)> {
+        match self {
+            Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
+            Self::Desktop => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalResume {
+    pub session_id: String,
+    /// Last output sequence already applied by this client.
+    pub after_output_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Welcome {
+    /// Optional fresh routes from the authenticated Host. Legacy/TCP peers omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_ticket: Option<String>,
+    pub session_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub capabilities: Capabilities,
+    pub heartbeat_interval_ms: u32,
+    pub heartbeat_timeout_ms: u32,
+    pub control_enabled: bool,
+    pub clipboard_enabled: bool,
+    pub selected_display: Option<DisplayInfo>,
+    pub displays: Vec<DisplayInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalWelcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalWelcome {
+    pub session_id: String,
+    pub resumed: bool,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default = "default_terminal_retention_ms")]
+    pub retention_ms: u64,
+    pub buffer_start_seq: u64,
+    pub next_output_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ping {
+    pub seq: u64,
+    pub sent_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pong {
+    pub seq: u64,
+    pub sent_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayState {
+    pub displays: Vec<DisplayInfo>,
+    pub selected_display_id: Option<String>,
+    pub layout_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectDisplay {
+    pub display_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlState {
+    pub active: bool,
+    pub reason: String,
+}
+
+/// Target routing destination for remote input events.
+/// Defaults to full-display routing (`Display { display_id: None }`) for 100% v1 compatibility.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target_kind", rename_all = "snake_case")]
+pub enum InputTarget {
+    Display {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<String>,
+    },
+    Window {
+        stream_id: u16,
+    },
+}
+
+impl Default for InputTarget {
+    fn default() -> Self {
+        Self::Display { display_id: None }
+    }
+}
+
+impl InputTarget {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Display { display_id: None })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputEventMessage {
+    pub seq: u64,
+    pub event: InputEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_epoch: Option<u32>,
+    #[serde(default, skip_serializing_if = "InputTarget::is_default")]
+    pub target: InputTarget,
+}
+
+impl InputEventMessage {
+    pub fn display(seq: u64, event: InputEvent) -> Self {
+        Self {
+            seq,
+            event,
+            video_epoch: None,
+            target: InputTarget::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputEvent {
+    Key {
+        key: KeyCode,
+        pressed: bool,
+        repeat: bool,
+    },
+    MouseMoveAbs {
+        x: f64,
+        y: f64,
+    },
+    MouseButton {
+        button: MouseButton,
+        pressed: bool,
+    },
+    MouseWheel {
+        delta_x: i32,
+        delta_y: i32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAllInput {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardToggle {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardUpdate {
+    pub update_id: String,
+    pub source_device_id: String,
+    pub host_seq: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardAck {
+    pub update_id: String,
+    pub host_seq: u64,
+    pub applied: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    Hevc,
+    H264,
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn to_wire_byte(self) -> u8 {
+        match self {
+            Self::Hevc => 1,
+            Self::H264 => 2,
+            Self::Av1 => 3,
+        }
+    }
+
+    pub fn from_wire_byte(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Hevc),
+            2 => Some(Self::H264),
+            3 => Some(Self::Av1),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hevc => "HEVC",
+            Self::H264 => "H.264",
+            Self::Av1 => "AV1",
+        }
+    }
+}
+
+/// Capture target reservation for unified Display (M1) and per-Window (M4) streaming.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CaptureTarget {
+    Display {
+        display_id: String,
+    },
+    Window {
+        hwnd: u64,
+        pid: u32,
+        #[serde(default = "default_true")]
+        include_popups: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCursorMode {
+    #[default]
+    RemoteOnly,
+    LocalSynced,
+}
+
+/// Policy for the single active network video stream. None selects automatic
+/// adaptation. The limit is decimal Mbps of video, not measured link capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoPolicy {
+    pub game: bool,
+    pub max_mbps: Option<u16>,
+}
+
+impl Default for VideoPolicy {
+    fn default() -> Self {
+        Self { game: true, max_mbps: None }
+    }
+}
+
+impl VideoPolicy {
+    pub const MIN: u16 = 2;
+    pub const MAX: u16 = 45;
+
+    pub fn valid(self) -> bool {
+        self.max_mbps.is_none_or(|v| (Self::MIN..=Self::MAX).contains(&v))
+    }
+
+    /// Manual caps leave 5% headroom for keyframe variation and control/audio.
+    /// Automatic mode relies on measured pressure and the native codec ceiling.
+    pub fn video_budget_bps(self) -> u32 {
+        self.max_mbps.map_or(u32::from(Self::MAX) * 1_000_000, |mbps| {
+            (u32::from(mbps.clamp(Self::MIN, Self::MAX)) * 950_000).max(2_000_000)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartStream {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<VideoPolicy>,
+    #[serde(default)]
+    pub stream_id: u16,
+    pub target: CaptureTarget,
+    #[serde(default)]
+    pub codec_prefs: Vec<VideoCodec>,
+    #[serde(default)]
+    pub max_width: u32,
+    #[serde(default)]
+    pub max_height: u32,
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: f32,
+    #[serde(default = "default_max_fps")]
+    pub max_fps: u32,
+    #[serde(default)]
+    pub cursor_mode: StreamCursorMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopStream {
+    #[serde(default)]
+    pub stream_id: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestIdr {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u32>,
+    /// Slot zero in this decoder was actually decoded, not merely received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_ltr: Option<u16>,
+    #[serde(default)]
+    pub stream_id: u16,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoStreamState {
+    Starting,
+    Running,
+    Stopped,
+    SecureDesktopProtected,
+    Unsupported,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStreamStatus {
+    #[serde(default)]
+    pub stream_id: u16,
+    pub state: VideoStreamState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<VideoCodec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Default audio streaming parameters (M2 low-latency LAN profile: 48 kHz Stereo 5 ms Opus).
+pub const AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
+pub const AUDIO_CHANNELS: u8 = 2;
+pub const AUDIO_FRAME_DURATION_MS: u16 = 5;
+pub const AUDIO_FRAME_SAMPLES_PER_CHANNEL: usize = 240;
+pub const AUDIO_DEFAULT_BITRATE_BPS: u32 = 128_000;
+
+fn default_audio_stream_id() -> u16 {
+    crate::BROADCAST_STREAM_ID
+}
+
+fn default_audio_sample_rate() -> u32 {
+    AUDIO_SAMPLE_RATE_HZ
+}
+
+fn default_audio_channels() -> u8 {
+    AUDIO_CHANNELS
+}
+
+fn default_audio_frame_duration_ms() -> u16 {
+    AUDIO_FRAME_DURATION_MS
+}
+
+fn default_audio_bitrate_bps() -> u32 {
+    AUDIO_DEFAULT_BITRATE_BPS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    #[default]
+    Opus,
+    PcmS16le,
+}
+
+impl AudioCodec {
+    pub fn to_wire_byte(self) -> u8 {
+        match self {
+            Self::Opus => 1,
+            Self::PcmS16le => 2,
+        }
+    }
+
+    pub fn from_wire_byte(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Opus),
+            2 => Some(Self::PcmS16le),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Opus => "Opus",
+            Self::PcmS16le => "PCM S16LE",
+        }
+    }
+}
+
+/// Audio capture scope reservation for system-wide (M2) and per-window Process Loopback (M4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AudioCaptureMode {
+    #[default]
+    #[serde(alias = "system_wide")]
+    SystemAll,
+    ProcessLoopback {
+        pid: u32,
+    },
+    SelectedWindows {
+        #[serde(default)]
+        pids: Vec<u32>,
+    },
+    FocusedWindowOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartAudioStream {
+    #[serde(default = "default_audio_stream_id")]
+    pub stream_id: u16,
+    #[serde(default)]
+    pub capture_mode: AudioCaptureMode,
+    #[serde(default)]
+    pub codec: AudioCodec,
+    #[serde(default = "default_audio_sample_rate")]
+    pub sample_rate: u32,
+    #[serde(default = "default_audio_channels")]
+    pub channels: u8,
+    #[serde(default = "default_audio_frame_duration_ms")]
+    pub frame_duration_ms: u16,
+    #[serde(default = "default_audio_bitrate_bps")]
+    pub bitrate_bps: u32,
+}
+
+impl StartAudioStream {
+    /// Auto and explicit PCM share the same bilateral route requirement.
+    pub fn auto_format(local: bool, remote: bool) -> (AudioCodec, u32) {
+        if local && remote {
+            (AudioCodec::PcmS16le, 1_536_000)
+        } else {
+            (AudioCodec::Opus, AUDIO_DEFAULT_BITRATE_BPS)
+        }
+    }
+
+    pub fn default_low_latency() -> Self {
+        Self {
+            stream_id: default_audio_stream_id(),
+            capture_mode: AudioCaptureMode::SystemAll,
+            codec: AudioCodec::Opus,
+            sample_rate: AUDIO_SAMPLE_RATE_HZ,
+            channels: AUDIO_CHANNELS,
+            frame_duration_ms: AUDIO_FRAME_DURATION_MS,
+            bitrate_bps: AUDIO_DEFAULT_BITRATE_BPS,
+        }
+    }
+}
+
+impl Default for StartAudioStream {
+    fn default() -> Self {
+        Self::default_low_latency()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopAudioStream {
+    #[serde(default = "default_audio_stream_id")]
+    pub stream_id: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioStreamState {
+    Starting,
+    Running,
+    Stopped,
+    Unsupported,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioStreamStatus {
+    #[serde(default = "default_audio_stream_id")]
+    pub stream_id: u16,
+    pub state: AudioStreamState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<AudioCodec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_duration_ms: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    UnsupportedVersion,
+    Unauthorized,
+    PairingExpired,
+    PairingRejected,
+    SessionBusy,
+    InvalidMessage,
+    PayloadTooLarge,
+    ControlDisabled,
+    Unsupported,
+    TerminalUnavailable,
+    TerminalPermissionDenied,
+    TerminalSessionNotFound,
+    TerminalSessionExpired,
+    TerminalClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalInput {
+    /// Base64-encoded bytes. Input is never buffered for a detached session.
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalResize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalClose {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalOutput {
+    pub session_id: String,
+    pub seq: u64,
+    /// Base64-encoded output bytes, at most 32 KiB per chunk.
+    pub data: String,
+    pub replay: bool,
+    /// True when the requested after-sequence predates the bounded ring buffer.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalExit {
+    pub session_id: String,
+    pub exit_code: Option<i32>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorMessage {
+    pub code: ErrorCode,
+    pub message: String,
+    pub fatal: bool,
+}
+
+/// Cumulative within a single StartStream. Times share the host's local
+/// monotonic origin, never the client's clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStartup {
+    pub first_poll_ms: Option<u64>,
+    pub first_image_ms: Option<u64>,
+    pub first_encoded_ms: Option<u64>,
+    pub first_sent_ms: Option<u64>,
+    pub wait_timeouts: u32,
+    pub pointer_only: u32,
+    pub missing_texture: u32,
+    pub snapshot_unavailable: u32,
+    pub snapshot_blank: u32,
+    pub snapshot_copied: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceStage {
+    #[default]
+    Complete,
+    QueueFull,
+    Expired,
+    OpenTimeout,
+    OpenFailed,
+    WriteTimeout,
+    WriteFailed,
+    PeerStop,
+    HeaderTimeout,
+    PayloadTimeout,
+    PeerReset,
+    ReadFailed,
+    Invalid,
+    Reorder,
+    Late,
+    Gap,
+    Requested,
+    Oversize,
+    Superseded,
+    NoReceipt,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicDelta {
+    pub sample_us: u64,
+    pub loss: u64,
+    pub lost_bytes: u64,
+    pub blocked: u64,
+    pub stream_blocked: u64,
+    pub uni_blocked: u64,
+    pub max_stream_data: u64,
+    pub stops: u64,
+    pub resets: u64,
+    pub cwnd: u64,
+}
+
+/// Endpoint-relative times only. Fixed fields, no arbitrary data from either peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoTrace {
+    pub at_us: u64,
+    pub epoch: Option<u32>,
+    pub seq: Option<u16>,
+    pub uni: Option<u64>,
+    pub stage: TraceStage,
+    pub bytes: u32,
+    pub progress: u32,
+    pub last_progress_us: u64,
+    pub queue_us: u64,
+    pub open_us: u64,
+    pub elapsed_us: u64,
+    pub deadline_ms: u32,
+    pub reset_sent: bool,
+    pub stop_sent: bool,
+    pub quic: Option<QuicDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<VideoReadTrace>,
+}
+
+/// Local diagnostics only. Offsets exclude the media header. A gap records
+/// the first non-contiguous range observed, even if it was later filled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoReadTrace {
+    pub slots_at_accept: u8,
+    pub contiguous: u32,
+    pub out_of_order: u32,
+    pub first_gap: Option<(u32, u32)>,
+    pub gap_at_exit: Option<(u32, u32)>,
+    pub high_water: u32,
+    pub fin: bool,
+    pub deadline_drain: bool,
+    pub timeout: Option<ReadDeadline>,
+    pub deadline_late_us: u64,
+    pub max_poll_interval_us: u64,
+    pub max_wake_to_poll_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadDeadline {
+    Header,
+    Idle,
+    Total,
+}
+
+/// Sent only after negotiation. No wall time or input contents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<VideoPolicy>,
+    #[serde(default)]
+    pub encoder_bps: u32,
+    #[serde(default)]
+    pub budget_skips: u32,
+    #[serde(default)]
+    pub hold_skips: u32,
+    #[serde(default)]
+    pub pressure_skips: u32,
+    #[serde(default)]
+    pub pointer_updates: u32,
+    #[serde(default)]
+    pub encoder_restarts: u32,
+    #[serde(default)]
+    pub recovery_ltr: u32,
+    #[serde(default)]
+    pub recovery_small: u32,
+    #[serde(default)]
+    pub recovery_full: u32,
+    #[serde(default)]
+    pub recovery_bytes: u32,
+    #[serde(default)]
+    pub recovery_seq: u16,
+    #[serde(default)]
+    pub recovery_epoch: u32,
+    #[serde(default)]
+    pub recovery_timeouts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<VideoStartup>,
+    pub duration_ms: u64,
+    pub captured: u32,
+    pub idle: u32,
+    pub reused: u32,
+    pub capture_max_us: u64,
+    pub convert_max_us: u64,
+    pub encode_max_us: u64,
+    pub encoded: u32,
+    pub queue_max_us: u64,
+    pub queue_peak_seq: u16,
+    pub send_peak_seq: u16,
+    pub peak_epoch: u32,
+    pub peak_100ms_bytes: u64,
+    pub expired: u32,
+    pub send_failed: u32,
+    pub queue_full: u32,
+    pub skipped: u32,
+    pub timeouts: u32,
+    pub send_max_us: u64,
+    pub sent: u32,
+    pub bytes: u64,
+    pub idrs: u32,
+    pub peak_bytes: u32,
+    pub peak_seq: u16,
+    pub input_count: u32,
+    pub inject_max_us: u64,
+    pub target_bps: u32,
+    pub target_fps: u32,
+    pub rate_set: bool,
+    pub rate_readback: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoHealth {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repair: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_epoch: Option<u32>,
+    pub epoch: u32,
+    pub latest: Option<u16>,
+    pub window: Option<HostWindow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoPresented {
+    pub epoch: u32,
+    pub seq: u16,
+}

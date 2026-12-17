@@ -1,0 +1,591 @@
+use std::path::PathBuf;
+
+use deskpane_protocol::{
+    decode_frame, encode_frame, map_normalized_to_virtual_desktop, ClipboardUpdate, DisplayInfo,
+    FrameError, InputEvent, InputEventMessage, KeyCode, MessageBody, MouseButton, Ping,
+    PrioritizedOutboundQueue, WireMessage, MAX_CLIPBOARD_TEXT_BYTES, MAX_FRAME_BYTES,
+    PROTOCOL_VERSION,
+};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct VectorFile {
+    protocol_version: u16,
+    max_frame_bytes: usize,
+    max_clipboard_text_bytes: usize,
+    vectors: Vec<TestVector>,
+}
+
+#[derive(Deserialize)]
+struct TestVector {
+    name: String,
+    json: String,
+}
+
+fn vectors_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../protocol/test-vectors/v1-messages.json")
+}
+
+#[test]
+fn shared_test_vectors_roundtrip_and_frame() {
+    let raw = std::fs::read_to_string(vectors_path()).expect("read shared test vectors");
+    let file: VectorFile = serde_json::from_str(&raw).expect("parse vector file");
+    assert_eq!(file.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(file.max_frame_bytes, MAX_FRAME_BYTES);
+    assert_eq!(file.max_clipboard_text_bytes, MAX_CLIPBOARD_TEXT_BYTES);
+    assert!(!file.vectors.is_empty());
+
+    for vec in file.vectors {
+        let parsed: WireMessage =
+            serde_json::from_str(&vec.json).unwrap_or_else(|e| panic!("vector {}: {}", vec.name, e));
+        parsed
+            .validate()
+            .unwrap_or_else(|e| panic!("vector {} validation failed: {}", vec.name, e));
+
+        let frame = encode_frame(&parsed).expect("encode frame");
+        let decoded = decode_frame(&frame).expect("decode frame");
+        assert_eq!(parsed, decoded, "roundtrip mismatch for vector {}", vec.name);
+
+        // Compare canonical JSON value equality.
+        let expected_val: serde_json::Value = serde_json::from_str(&vec.json).unwrap();
+        let actual_val: serde_json::Value = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(expected_val, actual_val, "JSON mismatch for {}", vec.name);
+    }
+}
+
+#[test]
+fn clipboard_limit_enforced() {
+    let ok = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+        update_id: "u1".into(),
+        source_device_id: "mac-1".into(),
+        host_seq: None,
+        text: "a".repeat(MAX_CLIPBOARD_TEXT_BYTES),
+    }));
+    assert!(encode_frame(&ok).is_ok());
+
+    let too_big = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+        update_id: "u2".into(),
+        source_device_id: "mac-1".into(),
+        host_seq: None,
+        text: "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1),
+    }));
+    assert!(matches!(encode_frame(&too_big), Err(FrameError::Validation(_))));
+}
+
+#[test]
+fn multi_monitor_coordinate_mapping_handles_negative_and_secondary_origins() {
+    let left_secondary = DisplayInfo {
+        id: "LEFT".into(),
+        name: "Left 4K".into(),
+        x: -3840,
+        y: 0,
+        width: 3840,
+        height: 2160,
+        dpi_scale: 1.5,
+        is_primary: false,
+    };
+    let primary = DisplayInfo {
+        id: "PRIMARY".into(),
+        name: "Main 2K".into(),
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        dpi_scale: 1.0,
+        is_primary: true,
+    };
+    let displays = vec![left_secondary.clone(), primary.clone()];
+
+    let top_left = map_normalized_to_virtual_desktop(0.0, 0.0, &left_secondary, &displays).unwrap();
+    assert_eq!(top_left.desktop_x, -3840);
+    assert_eq!(top_left.desktop_y, 0);
+    assert_eq!(top_left.win32_abs_x, 0);
+    assert_eq!(top_left.win32_abs_y, 0);
+
+    let bottom_right =
+        map_normalized_to_virtual_desktop(1.0, 1.0, &left_secondary, &displays).unwrap();
+    assert_eq!(bottom_right.desktop_x, -1);
+    assert_eq!(bottom_right.desktop_y, 2159);
+    assert_eq!(bottom_right.win32_abs_y, 65535);
+
+    // Clamps out-of-range coordinates safely.
+    let clamped = map_normalized_to_virtual_desktop(1.5, -0.5, &primary, &displays).unwrap();
+    assert_eq!(clamped.desktop_x, 2559);
+    assert_eq!(clamped.desktop_y, 0);
+}
+
+#[test]
+fn prioritized_queue_prioritizes_control_and_input_and_coalesces_mouse_moves() {
+    let mut q = PrioritizedOutboundQueue::new(8);
+
+    // Enqueue clipboard first.
+    q.push(WireMessage::v1(MessageBody::ClipboardUpdate(
+        ClipboardUpdate {
+            update_id: "c1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "hello".into(),
+        },
+    )));
+
+    // Enqueue 3 consecutive mouse moves -> should coalesce to the latest one.
+    for i in 1..=3 {
+        q.push(WireMessage::v1(MessageBody::InputEvent(
+            InputEventMessage::display(
+                i,
+                InputEvent::MouseMoveAbs {
+                    x: i as f64 * 0.1,
+                    y: 0.5,
+                },
+            ),
+        )));
+    }
+    // Enqueue mouse button press (must stay after coalesced move).
+    q.push(WireMessage::v1(MessageBody::InputEvent(
+        InputEventMessage::display(
+            4,
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+        ),
+    )));
+    // Enqueue control ping -> must dequeue first!
+    q.push(WireMessage::v1(MessageBody::Ping(Ping {
+        seq: 1,
+        sent_at_ms: 100,
+    })));
+
+    assert_eq!(q.len(), 4); // 1 ping + 1 coalesced move + 1 click + 1 clipboard
+
+    assert!(matches!(q.pop().unwrap().body, MessageBody::Ping(_)));
+    match q.pop().unwrap().body {
+        MessageBody::InputEvent(m) => assert_eq!(m.seq, 3),
+        other => panic!("expected coalesced mouse move, got {:?}", other),
+    }
+    match q.pop().unwrap().body {
+        MessageBody::InputEvent(m) => assert_eq!(m.seq, 4),
+        other => panic!("expected mouse click, got {:?}", other),
+    }
+    assert!(matches!(
+        q.pop().unwrap().body,
+        MessageBody::ClipboardUpdate(_)
+    ));
+}
+
+#[test]
+fn keycode_win32_mapping_sanity() {
+    assert_eq!(KeyCode::KeyC.to_win32_vk(), 0x43);
+    assert_eq!(KeyCode::ControlLeft.to_win32_vk(), 0xA2);
+    assert!(KeyCode::ArrowUp.is_win32_extended());
+    assert!(!KeyCode::KeyC.is_win32_extended());
+}
+
+#[test]
+fn media_datagram_header_roundtrip_and_stream_id_layout() {
+    use deskpane_protocol::{
+        MediaDatagramHeader, MediaHeaderError, MediaKind, BROADCAST_STREAM_ID,
+        DEFAULT_DISPLAY_STREAM_ID, MEDIA_FLAG_BT601_FULL_RANGE, MEDIA_FLAG_END_OF_FRAME,
+        MEDIA_FLAG_IS_IDR, MEDIA_HEADER_LEN, VideoCodec,
+    };
+
+    // Exact 16-byte layout check with stream_id = 0 (M1 full display).
+    let hdr = MediaDatagramHeader::video_uni_frame(
+        DEFAULT_DISPLAY_STREAM_ID,
+        0x1234,
+        0xDEAD_BEEF,
+        VideoCodec::Hevc,
+        1024,
+        true,
+        true,
+    );
+    let raw = hdr.encode();
+    assert_eq!(raw.len(), MEDIA_HEADER_LEN);
+    assert_eq!(raw[0], MediaKind::VideoFrameShard as u8);
+    assert_eq!(
+        raw[1],
+        MEDIA_FLAG_END_OF_FRAME | MEDIA_FLAG_IS_IDR | MEDIA_FLAG_BT601_FULL_RANGE
+    );
+    assert_eq!(&raw[2..4], &0x1234u16.to_be_bytes());
+    assert_eq!(&raw[4..8], &0xDEAD_BEEFu32.to_be_bytes());
+    assert_eq!(raw[8], 0);
+    assert_eq!(raw[9], 1);
+    assert_eq!(raw[10], 0);
+    assert_eq!(raw[11], VideoCodec::Hevc.to_wire_byte());
+    assert_eq!(&raw[12..14], &1024u16.to_be_bytes());
+    assert_eq!(&raw[14..16], &0u16.to_be_bytes());
+
+    let decoded = MediaDatagramHeader::decode(&raw).unwrap();
+    assert_eq!(decoded, hdr);
+    assert!(decoded.is_idr());
+    assert!(decoded.is_end_of_frame());
+    assert!(decoded.is_bt601_full_range());
+    assert_eq!(decoded.video_codec(), Some(VideoCodec::Hevc));
+
+    // Per-window stream_id (M4 reservation) and large >64 KiB Uni-Stream frame (payload_len = 0).
+    let big_payload = vec![0xABu8; 70_000];
+    let big_hdr = MediaDatagramHeader::video_uni_frame(
+        42,
+        7,
+        999_000,
+        VideoCodec::H264,
+        big_payload.len(),
+        false,
+        false,
+    );
+    assert_eq!(big_hdr.payload_len, 0);
+    assert_eq!(big_hdr.stream_id, 42);
+    let pkt = big_hdr.encode_packet(&big_payload).unwrap();
+    let (dec_hdr, dec_payload) = MediaDatagramHeader::decode_packet(&pkt).unwrap();
+    assert_eq!(dec_hdr, big_hdr);
+    assert_eq!(dec_payload.len(), 70_000);
+
+    // Broadcast audio datagram header.
+    let audio_hdr = MediaDatagramHeader {
+        kind: MediaKind::OpusAudio,
+        flags: 0,
+        frame_seq: 9,
+        capture_ts_us: 12345,
+        shard_idx: 0,
+        data_shards: 1,
+        parity_shards: 0,
+        codec_mode: 0,
+        payload_len: 120,
+        stream_id: BROADCAST_STREAM_ID,
+    };
+    let audio_pkt = audio_hdr.encode_packet(&[1u8; 120]).unwrap();
+    let (dec_audio, payload) = MediaDatagramHeader::decode_packet(&audio_pkt).unwrap();
+    assert_eq!(dec_audio.stream_id, BROADCAST_STREAM_ID);
+    assert_eq!(payload.len(), 120);
+
+    // Error cases.
+    assert_eq!(
+        MediaDatagramHeader::decode(&[0u8; 15]),
+        Err(MediaHeaderError::TooShort(15))
+    );
+    let mut bad_kind = raw;
+    bad_kind[0] = 0xFF;
+    assert_eq!(
+        MediaDatagramHeader::decode(&bad_kind),
+        Err(MediaHeaderError::UnknownKind(0xFF))
+    );
+    assert!(matches!(
+        hdr.encode_packet(&[0u8; 10]),
+        Err(MediaHeaderError::PayloadLengthMismatch {
+            declared: 1024,
+            actual: 10
+        })
+    ));
+}
+
+#[test]
+fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() {
+    use deskpane_protocol::{
+        AudioCaptureMode, CaptureTarget, InputTarget, RequestIdr, StartStream, StopStream,
+        StreamCursorMode, VideoCodec, VideoStreamState, VideoStreamStatus,
+    };
+
+    // 1. StartStream Display & Window targets.
+    let start_disp = WireMessage::v1(MessageBody::StartStream(StartStream {
+        policy: None,
+        stream_id: 0,
+        target: CaptureTarget::Display {
+            display_id: "DISPLAY1".into(),
+        },
+        codec_prefs: vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
+        max_width: 3840,
+        max_height: 2160,
+        scale_factor: 2.0,
+        max_fps: 60,
+        cursor_mode: StreamCursorMode::RemoteOnly,
+    }));
+    let frame = encode_frame(&start_disp).unwrap();
+    assert_eq!(decode_frame(&frame).unwrap(), start_disp);
+
+    let start_win = WireMessage::v1(MessageBody::StartStream(StartStream {
+        policy: None,
+        stream_id: 3,
+        target: CaptureTarget::Window {
+            hwnd: 0x0012_3456,
+            pid: 9876,
+            include_popups: true,
+        },
+        codec_prefs: vec![VideoCodec::Hevc],
+        max_width: 1920,
+        max_height: 1080,
+        scale_factor: 2.0,
+        max_fps: 60,
+        cursor_mode: StreamCursorMode::LocalSynced,
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&start_win).unwrap()).unwrap(),
+        start_win
+    );
+
+    // 2. StopStream, RequestIdr, VideoStreamStatus, AudioCaptureMode.
+    for msg in [
+        WireMessage::v1(MessageBody::StopStream(StopStream { stream_id: 0 })),
+        WireMessage::v1(MessageBody::RequestIdr(RequestIdr {
+            epoch: None, decoded_ltr: None,
+            stream_id: 0,
+            reason: "packet_loss".into(),
+        })),
+        WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+            stream_id: 0,
+            state: VideoStreamState::SecureDesktopProtected,
+            codec: Some(VideoCodec::Hevc),
+            encoder_name: Some("NVENC".into()),
+            width: Some(3840),
+            height: Some(2160),
+            fps: Some(60),
+            reason: Some("uac_desktop_protected".into()),
+        })),
+        WireMessage::v1(MessageBody::AudioCaptureMode(
+            AudioCaptureMode::SelectedWindows {
+                pids: vec![1234, 5678],
+            },
+        )),
+    ] {
+        let encoded = encode_frame(&msg).unwrap();
+        assert_eq!(decode_frame(&encoded).unwrap(), msg);
+    }
+
+    // 3. InputEventMessage window target roundtrip while keeping v1 display JSON untouched.
+    let win_input = WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
+        video_epoch: None,
+        seq: 55,
+        event: InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 },
+        target: InputTarget::Window { stream_id: 2 },
+    }));
+    let encoded_win = encode_frame(&win_input).unwrap();
+    assert_eq!(decode_frame(&encoded_win).unwrap(), win_input);
+
+    // Legacy v1 JSON without `target` field still deserializes to Display { display_id: None }.
+    let legacy_json = r#"{"version":1,"type":"input_event","payload":{"seq":10,"event":{"kind":"mouse_move_abs","x":0.1,"y":0.2}}}"#;
+    let parsed: WireMessage = serde_json::from_str(legacy_json).unwrap();
+    match parsed.body {
+        MessageBody::InputEvent(msg) => assert_eq!(msg.target, InputTarget::default()),
+        other => panic!("unexpected body: {other:?}"),
+    }
+}
+
+#[test]
+fn audio_streaming_protocol_and_datagram_header_roundtrip() {
+    use deskpane_protocol::{
+        AudioCaptureMode, AudioCodec, AudioStreamState, AudioStreamStatus, MediaDatagramHeader,
+        MediaKind, StartAudioStream, StopAudioStream, AUDIO_CHANNELS, AUDIO_DEFAULT_BITRATE_BPS,
+        AUDIO_FRAME_DURATION_MS, AUDIO_SAMPLE_RATE_HZ, BROADCAST_STREAM_ID, MEDIA_HEADER_LEN,
+    };
+
+    let start = WireMessage::v1(MessageBody::StartAudioStream(
+        StartAudioStream::default_low_latency(),
+    ));
+    let encoded = encode_frame(&start).unwrap();
+    assert_eq!(decode_frame(&encoded).unwrap(), start);
+
+    // Minimal JSON with all optional fields omitted fills in M2 48kHz/2ch/5ms/128kbps defaults.
+    let minimal_start: WireMessage =
+        serde_json::from_str(r#"{"version":1,"type":"start_audio_stream","payload":{}}"#).unwrap();
+    assert_eq!(minimal_start, start);
+
+    // ProcessLoopback M4 reservation & SystemWide alias roundtrip.
+    let proc_mode = WireMessage::v1(MessageBody::AudioCaptureMode(
+        AudioCaptureMode::ProcessLoopback { pid: 4242 },
+    ));
+    assert_eq!(
+        decode_frame(&encode_frame(&proc_mode).unwrap()).unwrap(),
+        proc_mode
+    );
+    let alias_mode: AudioCaptureMode = serde_json::from_str(r#"{"mode":"system_wide"}"#).unwrap();
+    assert_eq!(alias_mode, AudioCaptureMode::SystemAll);
+
+    let status = WireMessage::v1(MessageBody::AudioStreamStatus(AudioStreamStatus {
+        stream_id: BROADCAST_STREAM_ID,
+        state: AudioStreamState::Running,
+        codec: Some(AudioCodec::Opus),
+        sample_rate: Some(AUDIO_SAMPLE_RATE_HZ),
+        channels: Some(AUDIO_CHANNELS),
+        frame_duration_ms: Some(AUDIO_FRAME_DURATION_MS),
+        bitrate_bps: Some(AUDIO_DEFAULT_BITRATE_BPS),
+        device_name: Some("Speakers (Parallels Audio)".into()),
+        reason: None,
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&status).unwrap()).unwrap(),
+        status
+    );
+
+    let stop = WireMessage::v1(MessageBody::StopAudioStream(StopAudioStream {
+        stream_id: BROADCAST_STREAM_ID,
+    }));
+    assert_eq!(decode_frame(&encode_frame(&stop).unwrap()).unwrap(), stop);
+
+    // 16-byte Opus audio datagram packet encode/decode.
+    let payload = [0xFCu8, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let hdr = MediaDatagramHeader::audio_opus_datagram(
+        BROADCAST_STREAM_ID,
+        77,
+        1_234_567,
+        payload.len(),
+    );
+    let pkt = hdr.encode_packet(&payload).unwrap();
+    assert_eq!(pkt.len(), MEDIA_HEADER_LEN + payload.len());
+    let (decoded_hdr, decoded_payload) = MediaDatagramHeader::decode_packet(&pkt).unwrap();
+    assert_eq!(decoded_hdr, hdr);
+    assert_eq!(decoded_hdr.kind, MediaKind::OpusAudio);
+    assert_eq!(decoded_hdr.audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(decoded_hdr.stream_id, BROADCAST_STREAM_ID);
+    assert_eq!(decoded_hdr.frame_seq, 77);
+    assert_eq!(decoded_hdr.capture_ts_us, 1_234_567);
+    assert_eq!(decoded_payload, &payload);
+}
+
+#[test]
+fn negotiated_video_generation_roundtrip_does_not_change_legacy_headers() {
+    use deskpane_protocol::{MediaDatagramHeader, VideoCodec};
+    let mut h = MediaDatagramHeader::video_uni_frame(0, 65535, 37, VideoCodec::Hevc, 41, true, true);
+    assert_eq!(h.video_epoch(), None);
+    h.set_video_epoch(0xabcdef);
+    let decoded = MediaDatagramHeader::decode(&h.encode()).unwrap();
+    assert_eq!(decoded.video_epoch(), Some(0xabcdef));
+    assert!(decoded.is_idr() && decoded.is_bt601_full_range());
+    assert_eq!(decoded.capture_ts_us, 37);
+}
+
+#[test]
+fn limit_negotiation_and_validation() {
+    use deskpane_protocol::{VideoPolicy, Capabilities};
+    let legacy = serde_json::to_string(&Capabilities::default()).unwrap();
+    assert!(!legacy.contains("video_policy"));
+    assert!(!serde_json::from_str::<Capabilities>(&legacy).unwrap().video_policy);
+    for game in [true, false] {
+        for max_mbps in [None, Some(2), Some(45), Some(0), Some(46), Some(u16::MAX)] {
+            let msg = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy { game, max_mbps }));
+            if matches!(max_mbps, None | Some(2..=45)) {
+                assert_eq!(decode_frame(&encode_frame(&msg).unwrap()).unwrap(), msg);
+            } else {
+                assert!(encode_frame(&msg).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_messages_round_trip_and_enforce_limits() {
+    use deskpane_protocol::{
+        encode_terminal_bytes, Hello, SessionRequest, TerminalInput, TerminalOutput,
+        TerminalResize, TerminalResume, TERMINAL_MAX_INPUT_BYTES, TERMINAL_MAX_OUTPUT_CHUNK_BYTES,
+    };
+    let input = |bytes: &[u8]| {
+        WireMessage::v1(MessageBody::TerminalInput(TerminalInput {
+            data: encode_terminal_bytes(bytes),
+        }))
+    };
+    let largest = input(&[b'x'; TERMINAL_MAX_INPUT_BYTES]);
+    assert_eq!(
+        decode_frame(&encode_frame(&largest).unwrap()).unwrap(),
+        largest
+    );
+    assert!(input(&[b'x'; TERMINAL_MAX_INPUT_BYTES + 1])
+        .validate()
+        .is_err());
+    assert!(input(b"").validate().is_err());
+    let not_base64 = TerminalInput { data: "%".into() };
+    assert!(WireMessage::v1(MessageBody::TerminalInput(not_base64))
+        .validate()
+        .is_err());
+
+    // The largest output chunk has to fit into one frame.
+    let output = WireMessage::v1(MessageBody::TerminalOutput(TerminalOutput {
+        session_id: "session".into(),
+        seq: u64::MAX,
+        data: encode_terminal_bytes(&[0xFF; TERMINAL_MAX_OUTPUT_CHUNK_BYTES]),
+        replay: true,
+        truncated: true,
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&output).unwrap()).unwrap(),
+        output
+    );
+
+    for (cols, rows, valid) in [
+        (1, 1, true),
+        (500, 200, true),
+        (0, 24, false),
+        (80, 201, false),
+    ] {
+        let resize = WireMessage::v1(MessageBody::TerminalResize(TerminalResize { cols, rows }));
+        assert_eq!(resize.validate().is_ok(), valid, "{cols}x{rows}");
+        let hello = WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: "mac".into(),
+            client_name: "Mac".into(),
+            auth_token: "token".into(),
+            capabilities: Default::default(),
+            session: Some(SessionRequest::Terminal {
+                cols,
+                rows,
+                resume: Some(TerminalResume {
+                    session_id: "session".into(),
+                    after_output_seq: 3,
+                }),
+            }),
+        }));
+        assert_eq!(hello.validate().is_ok(), valid, "{cols}x{rows}");
+    }
+}
+
+#[test]
+fn hello_and_welcome_from_before_terminals_still_decode() {
+    let hello = r#"{"version":1,"type":"hello","payload":{"client_id":"a","client_name":"b","auth_token":"c","capabilities":{"keyboard":true,"mouse_absolute":true,"mouse_relative":false,"clipboard_text":true}}}"#;
+    let MessageBody::Hello(hello) = serde_json::from_str::<WireMessage>(hello).unwrap().body else {
+        panic!("not a hello");
+    };
+    assert!(hello.session.is_none());
+    assert!(!hello.capabilities.terminal);
+    // Nothing new is sent to a Host unless a terminal is requested.
+    let text = serde_json::to_string(&WireMessage::v1(MessageBody::Hello(hello))).unwrap();
+    assert!(!text.contains("\"session\""), "{text}");
+    let welcome = r#"{"version":1,"type":"welcome","payload":{"session_id":"s","host_id":"h","host_name":"Host","capabilities":{"keyboard":true,"mouse_absolute":true,"mouse_relative":false,"clipboard_text":true},"heartbeat_interval_ms":1000,"heartbeat_timeout_ms":5000,"control_enabled":true,"clipboard_enabled":false,"selected_display":null,"displays":[]}}"#;
+    let MessageBody::Welcome(welcome) = serde_json::from_str::<WireMessage>(welcome).unwrap().body
+    else {
+        panic!("not a welcome");
+    };
+    assert!(welcome.terminal.is_none());
+    assert!(!welcome.capabilities.terminal);
+    let text = serde_json::to_string(&WireMessage::v1(MessageBody::Welcome(welcome))).unwrap();
+    assert!(!text.contains("\"terminal\""), "{text}");
+}
+
+#[test]
+fn opt_in_scene_and_pcm_messages_are_bounded_and_legacy_safe() {
+    use deskpane_protocol::{AudioCodec, Capabilities, Scene, StartAudioStream};
+    let legacy = serde_json::to_value(Capabilities::default()).unwrap();
+    assert!(legacy.get("pcm_s16le").is_none() && legacy.get("host_scene").is_none());
+    let decoded: Capabilities = serde_json::from_value(legacy).unwrap();
+    assert!(!decoded.pcm_s16le && !decoded.host_scene);
+    for body in [
+        MessageBody::SceneLock(None),
+        MessageBody::SceneLock(Some(Scene::Media)),
+        MessageBody::SceneChanged(Scene::Office),
+        MessageBody::SceneChanged(Scene::Game),
+        MessageBody::PcmAvailable(true),
+        MessageBody::StartAudioStream(StartAudioStream {
+            codec: AudioCodec::PcmS16le,
+            bitrate_bps: 1_536_000,
+            ..Default::default()
+        }),
+    ] {
+        let msg = WireMessage::v1(body);
+        let wire = deskpane_protocol::encode_frame(&msg).unwrap();
+        assert_eq!(deskpane_protocol::decode_frame(&wire).unwrap(), msg);
+    }
+    let mut h = deskpane_protocol::MediaDatagramHeader::audio_datagram(AudioCodec::PcmS16le, 2, 65535, u32::MAX, 960);
+    assert!(h.valid_audio(960));
+    assert_eq!((h.encode()[0], h.encode()[11]), (5, 2));
+    h.codec_mode = 1;
+    assert!(!h.valid_audio(960));
+    h.codec_mode = 2;
+    h.data_shards = 2;
+    assert!(!h.valid_audio(960));
+}

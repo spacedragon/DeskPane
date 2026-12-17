@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DeskPane: Client, device details</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#2563EB}a:hover{color:#1D4ED8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 1280px; height: 820px; box-sizing: border-box; display: flex; font-family: Inter, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif; color: #18181B; background: #FFFFFF; font-size: 14px; overflow: hidden">
+
+  <!-- Sidebar -->
+  <aside style="width: 248px; flex-shrink: 0; box-sizing: border-box; background: #FAFAFA; border-right: 1px solid #E4E4E7; display: flex; flex-direction: column; padding: 0 12px 12px">
+    <div style="height: 52px; display: flex; align-items: center; gap: 8px; padding: 0 8px">
+      <span style="width: 12px; height: 12px; border-radius: 6px; background: #FF5F57"></span>
+      <span style="width: 12px; height: 12px; border-radius: 6px; background: #FEBC2E"></span>
+      <span style="width: 12px; height: 12px; border-radius: 6px; background: #28C840"></span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px; padding: 4px 8px 16px">
+      <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true" style="flex-shrink: 0"><path fill-rule="evenodd" fill="#2563EB" d="M4 0H12A13 13 0 0 1 12 26H4A3 3 0 0 1 1 23V3A3 3 0 0 1 4 0ZM7 8.18Q6.6 7.1 7.68 7.5L17.84 11.24Q18.92 11.64 17.86 12.11L13.53 14.03L11.61 18.36Q11.14 19.42 10.74 18.34Z"></path></svg>
+      <span style="font-weight: 700; font-size: 16px; letter-spacing: -0.01em">DeskPane</span>
+    </div>
+    <label style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #71717A; margin: 0 4px 16px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+      <input placeholder="搜索设备" aria-label="搜索设备" style="border: 0; outline: 0; background: transparent; font: inherit; font-size: 13px; width: 100%; color: #18181B">
+    </label>
+
+    <div style="display: flex; align-items: center; justify-content: space-between; padding: 0 8px 6px">
+      <span style="font-size: 12px; font-weight: 500; color: #71717A">我的设备</span>
+      <button aria-label="配对新设备" style="width: 24px; height: 24px; border: 0; border-radius: 6px; background: transparent; color: #52525B; display: flex; align-items: center; justify-content: center; padding: 0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></button>
+    </div>
+    <nav style="display: flex; flex-direction: column; gap: 2px">
+      <a href="#" style="display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: 6px; color: #18181B; text-decoration: none">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#52525B" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>
+        <span style="flex: 1">GAMING-PC</span>
+        <span style="width: 7px; height: 7px; border-radius: 4px; background: #16A34A"></span>
+      </a>
+      <a href="#" aria-current="page" style="display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: 6px; color: #18181B; text-decoration: none; background: #F0F0F2; font-weight: 600">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#18181B" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>
+        <span style="flex: 1">DEMO-PC</span>
+        <span style="width: 7px; height: 7px; border-radius: 4px; background: #16A34A"></span>
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: 6px; color: #18181B; text-decoration: none">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#52525B" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>
+        <span style="flex: 1">steamdeck</span>
+        <span style="width: 7px; height: 7px; border-radius: 4px; background: #16A34A"></span>
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: 6px; color: #71717A; text-decoration: none">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>
+        <span style="flex: 1">MINI-PC</span>
+        <span style="font-size: 12px; color: #71717A">待机</span>
+      </a>
+    </nav>
+
+    <div style="padding: 20px 8px 6px; font-size: 12px; font-weight: 500; color: #71717A">连接</div>
+    <nav style="display: flex; flex-direction: column; gap: 2px">
+      <a href="#" style="display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: 6px; color: #18181B; text-decoration: none">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#52525B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"></path><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"></path></svg>
+        <span>通过地址连接</span>
+      </a>
+    </nav>
+
+  </aside>
+
+  <!-- Content -->
+  <main style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+    <header style="height: 56px; flex-shrink: 0; box-sizing: border-box; border-bottom: 1px solid #E4E4E7; display: flex; align-items: center; gap: 12px; padding: 0 20px 0 32px">
+      <span style="display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 11px; background: #DCFCE7; color: #166534; font-size: 12px; font-weight: 600"><span style="width: 6px; height: 6px; border-radius: 3px; background: #16A34A"></span>在线</span>
+      <h1 style="margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em">DEMO-PC</h1>
+      <button aria-label="设备操作" style="width: 32px; height: 32px; border: 0; border-radius: 6px; background: transparent; color: #52525B; display: flex; align-items: center; justify-content: center"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg></button>
+      <div style="flex: 1"></div>
+      <button aria-label="通知" style="width: 36px; height: 36px; border: 0; border-radius: 6px; background: transparent; color: #52525B; display: flex; align-items: center; justify-content: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 6 3 8 3 8H3s3-2 3-8"></path><path d="M10 21a2 2 0 0 0 4 0"></path></svg></button>
+    </header>
+
+    <div style="flex: 1; box-sizing: border-box; padding: 28px 32px 32px; display: flex; flex-direction: column; gap: 24px">
+      <!-- Hero preview -->
+      <section style="border: 1px solid #E4E4E7; border-radius: 12px; overflow: hidden; background: #FFFFFF">
+        <div style="position: relative; height: 336px; background: #0E1117; overflow: hidden">
+          <!-- drawn remote desktop -->
+          <div style="position: absolute; left: 20px; top: 20px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px">
+            <span style="width: 30px; height: 30px; border-radius: 7px; background: #1F2937"></span><span style="width: 30px; height: 30px; border-radius: 7px; background: #1E3A5F"></span>
+            <span style="width: 30px; height: 30px; border-radius: 7px; background: #283142"></span><span style="width: 30px; height: 30px; border-radius: 7px; background: #3B2A4A"></span>
+            <span style="width: 30px; height: 30px; border-radius: 7px; background: #1F2937"></span><span style="width: 30px; height: 30px; border-radius: 7px; background: #283142"></span>
+            <span style="width: 30px; height: 30px; border-radius: 7px; background: #2D3B2E"></span><span style="width: 30px; height: 30px; border-radius: 7px; background: #1F2937"></span>
+          </div>
+          <div style="position: absolute; left: 260px; top: 46px; width: 470px; height: 220px; border-radius: 8px; background: #161A23; border: 1px solid #262C38">
+            <div style="height: 26px; border-bottom: 1px solid #262C38; display: flex; align-items: center; gap: 6px; padding: 0 10px"><span style="width: 60px; height: 6px; border-radius: 3px; background: #2E3545"></span></div>
+            <div style="display: flex; gap: 12px; padding: 14px"><span style="width: 90px; height: 160px; border-radius: 4px; background: #1C2130"></span><span style="flex: 1; height: 160px; border-radius: 4px; background: #232A3B"></span></div>
+          </div>
+          <div style="position: absolute; left: 0; right: 0; bottom: 0; height: 28px; background: #0A0C10; border-top: 1px solid #1C2130; display: flex; align-items: center; justify-content: center; gap: 8px">
+            <span style="width: 14px; height: 14px; border-radius: 3px; background: #3B82F6"></span><span style="width: 14px; height: 14px; border-radius: 3px; background: #2E3545"></span><span style="width: 14px; height: 14px; border-radius: 3px; background: #2E3545"></span><span style="width: 14px; height: 14px; border-radius: 3px; background: #2E3545"></span>
+          </div>
+          <!-- scrim + overlay -->
+          <div style="position: absolute; inset: 0; background: rgba(9, 11, 16, 0.55)"></div>
+          <div style="position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px">
+            <a href="Session.dc.html" style="display: inline-flex; align-items: center; gap: 10px; height: 48px; padding: 0 24px; border-radius: 8px; background: #FFFFFF; color: #18181B; font-size: 16px; font-weight: 600; text-decoration: none">进入桌面<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg></a>
+            <span style="font-size: 13px; color: #D4D4D8">网络视频 · 3840 × 2160 · 60 Hz</span>
+          </div>
+        </div>
+        <!-- main actions: descriptions appear on hover / focus -->
+        <div style="position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid #E4E4E7">
+          <div onMouseEnter="{{tips.watch.show}}" onMouseLeave="{{tips.hide}}" onFocus="{{tips.watch.show}}" onBlur="{{tips.hide}}" style="position: relative">
+            <a href="Session.dc.html" aria-label="仅观看：观看画面，不转发键鼠输入" style="width: 100%; height: 64px; box-sizing: border-box; border: 0; background: {{tips.watch.bg}}; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 16px; font-weight: 600; text-decoration: none; color: #18181B"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg>仅观看</a><span style="position: absolute; right: 0; top: 20px; width: 1px; height: 24px; background: #E4E4E7"></span>
+            <sc-if value="{{tips.watch.on}}" hint-placeholder-val="{{ false }}"><span role="tooltip" style="position: absolute; left: 50%; transform: translateX(-50%); bottom: 72px; z-index: 3; padding: 6px 10px; border-radius: 6px; background: #18181B; color: #FAFAFA; font-size: 12px; white-space: nowrap; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3)">观看画面，不转发键鼠输入</span></sc-if>
+          </div>
+          <div onMouseEnter="{{tips.term.show}}" onMouseLeave="{{tips.hide}}" onFocus="{{tips.term.show}}" onBlur="{{tips.hide}}" style="position: relative">
+            <a href="Terminal.dc.html" aria-label="终端：打开此设备的独立多标签终端" style="width: 100%; height: 64px; box-sizing: border-box; border: 0; background: {{tips.term.bg}}; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 16px; font-weight: 600; text-decoration: none; color: #18181B"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="m7 9 3 3-3 3M12 15h5"></path></svg>终端</a><span style="position: absolute; right: 0; top: 20px; width: 1px; height: 24px; background: #E4E4E7"></span>
+            <sc-if value="{{tips.term.on}}" hint-placeholder-val="{{ false }}"><span role="tooltip" style="position: absolute; left: 50%; transform: translateX(-50%); bottom: 72px; z-index: 3; padding: 6px 10px; border-radius: 6px; background: #18181B; color: #FAFAFA; font-size: 12px; white-space: nowrap; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3)">打开此设备的独立多标签终端</span></sc-if>
+          </div>
+          <div onMouseEnter="{{tips.files.show}}" onMouseLeave="{{tips.hide}}" onFocus="{{tips.files.show}}" onBlur="{{tips.hide}}" style="position: relative">
+            <button aria-disabled="true" aria-label="文件传输：即将推出" style="width: 100%; height: 64px; box-sizing: border-box; border: 0; background: {{tips.files.bg}}; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 16px; font-weight: 600; text-decoration: none; color: #71717A"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 20V4M3 8l4-4 4 4M17 4v16M13 16l4 4 4-4"></path></svg>文件传输</button><span style="position: absolute; right: 0; top: 20px; width: 1px; height: 24px; background: #E4E4E7"></span>
+            <sc-if value="{{tips.files.on}}" hint-placeholder-val="{{ false }}"><span role="tooltip" style="position: absolute; left: 50%; transform: translateX(-50%); bottom: 72px; z-index: 3; padding: 6px 10px; border-radius: 6px; background: #18181B; color: #FAFAFA; font-size: 12px; white-space: nowrap; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3)">即将推出</span></sc-if>
+          </div>
+          <div onMouseEnter="{{tips.set.show}}" onMouseLeave="{{tips.hide}}" onFocus="{{tips.set.show}}" onBlur="{{tips.hide}}" style="position: relative">
+            <a href="Settings.dc.html" aria-label="设备设置：视频源、显示器、音频、剪贴板和远程控制" style="width: 100%; height: 64px; box-sizing: border-box; border: 0; background: {{tips.set.bg}}; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 16px; font-weight: 600; text-decoration: none; color: #18181B"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"></path><circle cx="15" cy="6" r="2"></circle><circle cx="9" cy="12" r="2"></circle><circle cx="17" cy="18" r="2"></circle></svg>设备设置</a>
+            <sc-if value="{{tips.set.on}}" hint-placeholder-val="{{ false }}"><span role="tooltip" style="position: absolute; right: 12px; bottom: 72px; z-index: 3; padding: 6px 10px; border-radius: 6px; background: #18181B; color: #FAFAFA; font-size: 12px; white-space: nowrap; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3)">视频源、显示器、音频、剪贴板和远程控制</span></sc-if>
+          </div>
+        </div>
+      </section>
+
+      <!-- Info cards -->
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px">
+        <section style="border: 1px solid #E4E4E7; border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px">
+          <h2 style="margin: 0; font-size: 14px; font-weight: 600">连接信息</h2>
+          <dl style="margin: 0; display: grid; grid-template-columns: 88px minmax(0, 1fr); row-gap: 10px; font-size: 13px">
+            <dt style="color: #71717A">地址</dt><dd style="margin: 0">192.168.1.20:39450 · 局域网</dd>
+            <dt style="color: #71717A">主机身份</dt><dd style="margin: 0; font-family: Menlo, Consolas, ui-monospace, monospace; font-size: 12px">SHA256 7F:3A:9C:…:E2:C1</dd>
+            <dt style="color: #71717A">网络音频</dt><dd style="margin: 0">Opus 48kHz · 进入桌面后启用</dd>
+            <dt style="color: #71717A">协议</dt><dd style="margin: 0">v1 · TLS 1.3 · 延迟 8 ms</dd>
+          </dl>
+        </section>
+        <section style="border: 1px solid #E4E4E7; border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px">
+          <div style="display: flex; align-items: center; justify-content: space-between">
+            <h2 style="margin: 0; font-size: 14px; font-weight: 600">最近会话</h2>
+            <span style="font-size: 13px; color: #2563EB">本机记录</span>
+          </div>
+          <ul style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 10px; font-size: 13px">
+            <li style="display: flex; justify-content: space-between"><span>今天 13:48 · 键鼠控制</span><span style="color: #71717A">1 小时 12 分</span></li>
+            <li style="display: flex; justify-content: space-between"><span>今天 09:20 · 仅观看</span><span style="color: #71717A">18 分</span></li>
+            <li style="display: flex; justify-content: space-between"><span>昨天 22:05 · 键鼠控制</span><span style="color: #71717A">2 小时 40 分</span></li>
+            <li style="display: flex; justify-content: space-between"><span>12-12 20:31 · 键鼠控制</span><span style="color: #71717A">54 分</span></li>
+          </ul>
+        </section>
+      </div>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":820}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { tip: '' };
+  }
+  renderVals() {
+    const tips = { hide: () => this.setState({ tip: '' }) };
+    ['watch', 'term', 'files', 'set'].forEach((k) => {
+      const on = this.state.tip === k;
+      tips[k] = { on, bg: on && k !== 'files' ? '#EFF6FF' : '#FFFFFF', show: () => this.setState({ tip: k }) };
+    });
+    return { tips };
+  }
+}
+</script>
+</body>
+</html>

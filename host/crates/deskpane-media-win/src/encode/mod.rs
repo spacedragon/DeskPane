@@ -1,0 +1,591 @@
+use deskpane_protocol::VideoCodec;
+use thiserror::Error;
+
+use crate::ColorMatrix;
+#[cfg(any(windows, test))]
+mod ltr;
+#[cfg(any(windows, test))]
+mod sample_clock;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recovery {
+    #[default]
+    Normal,
+    Anchor,
+    Mark,
+    Ltr(u64),
+    Compact,
+    Full,
+}
+
+#[cfg(windows)]
+pub mod mft;
+#[cfg(windows)]
+pub mod nvenc;
+
+#[cfg(windows)]
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderTier {
+    Nvenc,
+    MediaFoundationHw,
+    MediaFoundationSw,
+    #[cfg(target_os = "linux")]
+    X264,
+}
+
+impl EncoderTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NVENC",
+            Self::MediaFoundationHw => "MFT-HW",
+            Self::MediaFoundationSw => "MFT-SW",
+            #[cfg(target_os = "linux")]
+            Self::X264 => "libx264",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderConfig {
+    pub recovery: bool,
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    /// Pre-allocated upper resolution bound for dynamic `nvEncReconfigureEncoder` (M4 resize).
+    pub max_width: u32,
+    pub max_height: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+    pub color_matrix: ColorMatrix,
+}
+
+impl EncoderConfig {
+    pub fn for_display(
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        color_matrix: ColorMatrix,
+    ) -> Self {
+        let clamped_fps = fps.clamp(15, 120);
+        // Sensible LAN CBR bitrate heuristic: 4K60 ~45 Mbps, 1440p60 ~24 Mbps, 1080p60 ~15 Mbps.
+        let pixels = u64::from(width) * u64::from(height);
+        let default_bitrate = if pixels >= 3840 * 2160 {
+            45_000_000
+        } else if pixels >= 2560 * 1440 {
+            24_000_000
+        } else {
+            15_000_000
+        };
+        Self {
+            codec,
+            width,
+            height,
+            recovery: false,
+            max_width: width.max(3840),
+            max_height: height.max(2160),
+            fps: clamped_fps,
+            bitrate_bps: default_bitrate,
+            color_matrix,
+        }
+    }
+
+    /// Tight single-frame VBV buffer size in bits (`averageBitRate / fps`) to prevent encoder queuing.
+    pub fn single_frame_vbv_bits(&self) -> u32 {
+        let fps = self.fps.max(1);
+        (self.bitrate_bps / fps).max(64_000)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedVideoFrame {
+    pub recovery: Recovery,
+    pub codec: VideoCodec,
+    pub is_idr: bool,
+    pub capture_ts_us: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Encoded Annex-B bitstream bytes (IDR frames always include VPS/SPS/PPS inline).
+    pub annex_b: Vec<u8>,
+}
+
+#[derive(Debug, Error)]
+pub enum EncodeError {
+    #[error("hardware encoder unavailable: {0}")]
+    Unavailable(String),
+    #[error("unsupported codec {0:?}")]
+    UnsupportedCodec(VideoCodec),
+    #[error("invalid encoder configuration: {0}")]
+    InvalidConfig(String),
+    #[error("encoder session capacity reached: {0}")]
+    SessionLimit(String),
+    #[error("hardware encode error: {0}")]
+    Backend(String),
+}
+
+/// Hardware low-latency video encoder abstraction (Tier 1: NVENC D3D11; Tier 2: Media Foundation MFT).
+pub trait HardwareVideoEncoder: Send {
+    fn tier(&self) -> EncoderTier;
+    fn codec(&self) -> VideoCodec;
+    fn config(&self) -> &EncoderConfig;
+    #[cfg(windows)]
+    fn prepare(&mut self, _plan: Recovery) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    fn drain_ready(&mut self) -> Result<Vec<EncodedVideoFrame>, EncodeError> {
+        Ok(Vec::new())
+    }
+
+    fn intel_hevc(&self) -> bool {
+        false
+    }
+
+    /// Keep the live session and let the measured-byte gate limit throughput
+    /// when a driver rejects a downshift and reopening would block capture.
+    fn keep_on_rate_rejection(&self, _desired: u32) -> bool {
+        false
+    }
+
+    fn rate_control(&self) -> (bool, Option<u32>) {
+        (false, None)
+    }
+
+    /// Encodes a single GPU NV12 (`420f`) texture synchronously with zero frame reordering.
+    #[cfg(windows)]
+    fn encode_nv12(
+        &mut self,
+        nv12_texture: &ID3D11Texture2D,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedVideoFrame>, EncodeError>;
+
+    /// Dynamically updates target bitrate without destroying the hardware session (`nvEncReconfigureEncoder`).
+    fn reconfigure_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), EncodeError>;
+}
+
+/// Creates the best available hardware encoder on Windows (Tier 1 NVENC -> Tier 2 MFT fallback),
+/// honoring client codec preferences (e.g. `[Hevc, H264]`).
+#[cfg(windows)]
+pub fn create_hardware_encoder(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec_prefs: &[VideoCodec],
+    recovery: bool,
+    color_matrix: ColorMatrix,
+) -> Result<Box<dyn HardwareVideoEncoder>, EncodeError> {
+    create_encoder_at_rate(device, (width, height), fps, codec_prefs, recovery, color_matrix, u32::MAX)
+}
+
+#[cfg(windows)]
+pub(crate) fn create_encoder_at_rate(
+    device: &ID3D11Device,
+    (width, height): (u32, u32),
+    fps: u32,
+    codec_prefs: &[VideoCodec],
+    recovery: bool,
+    color_matrix: ColorMatrix,
+    initial_bps: u32,
+) -> Result<Box<dyn HardwareVideoEncoder>, EncodeError> {
+    let config = |codec| {
+        let mut cfg = EncoderConfig::for_display(codec, width, height, fps, color_matrix);
+        cfg.bitrate_bps = cfg.bitrate_bps.min(initial_bps.max(2_000_000));
+        cfg
+    };
+    let prefs: Vec<VideoCodec> = if codec_prefs.is_empty() {
+        vec![VideoCodec::Hevc, VideoCodec::H264]
+    } else {
+        codec_prefs.to_vec()
+    };
+
+    let mut last_err = None;
+    // Tier 1: Direct NVENC (`nvEncodeAPI64.dll`) across preferred codecs.
+    for &codec in &prefs {
+        if codec == VideoCodec::Av1 {
+            continue;
+        }
+        let cfg = config(codec);
+        match nvenc::NvencEncoder::new(device, cfg) {
+            Ok(enc) => {
+                tracing::info!(
+                    tier = "NVENC",
+                    codec = codec.label(),
+                    width,
+                    height,
+                    fps,
+                    "initialized Tier-1 NVENC ultra-low-latency hardware encoder"
+                );
+                return Ok(Box::new(enc));
+            }
+            Err(e) => {
+                tracing::debug!(codec = codec.label(), "NVENC unavailable: {e}");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    // Tier 2: Windows Media Foundation `IMFTransform` hardware encoder fallback (AMD / Intel / NV).
+    for &codec in &prefs {
+        if codec == VideoCodec::Av1 {
+            continue;
+        }
+        let mut cfg = config(codec);
+        cfg.recovery = recovery && codec == VideoCodec::Hevc;
+        let encoder = mft::MftHardwareEncoder::new_hardware(device, cfg.clone()).or_else(|err| {
+            if !cfg.recovery {
+                return Err(err);
+            }
+            cfg.recovery = false;
+            mft::MftHardwareEncoder::new_hardware(device, cfg)
+        });
+        match encoder {
+            Ok(enc) => {
+                tracing::info!(
+                    tier = enc.tier().name(),
+                    mft_name = enc.friendly_name(),
+                    codec = codec.label(),
+                    width,
+                    height,
+                    fps,
+                    "initialized Tier-2 Media Foundation hardware encoder"
+                );
+                return Ok(Box::new(enc));
+            }
+            Err(e) => {
+                tracing::warn!(codec = codec.label(), "MFT-HW encoder unavailable: {e}");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    // Tier 3: Windows Media Foundation software encoder fallback (VMs / no HW video encoder).
+    for &codec in &prefs {
+        if codec == VideoCodec::Av1 {
+            continue;
+        }
+        let mut cfg = config(codec);
+        cfg.recovery = recovery && codec == VideoCodec::Hevc;
+        match mft::MftHardwareEncoder::new_software(device, cfg) {
+            Ok(enc) => {
+                tracing::info!(
+                    tier = enc.tier().name(),
+                    mft_name = enc.friendly_name(),
+                    codec = codec.label(),
+                    width,
+                    height,
+                    fps,
+                    "initialized Tier-3 Media Foundation software encoder fallback"
+                );
+                return Ok(Box::new(enc));
+            }
+            Err(e) => {
+                tracing::warn!(codec = codec.label(), "MFT-SW encoder unavailable: {e}");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        EncodeError::Unavailable("no supported hardware video encoder found".into())
+    }))
+}
+
+/// Construct a replacement before relinquishing a working session. Never
+/// silently change tier, codec, dimensions or color space during a rate change.
+#[cfg(windows)]
+pub fn reopen_at_rate(
+    device: &ID3D11Device,
+    current: &dyn HardwareVideoEncoder,
+    bitrate_bps: u32,
+) -> Result<Box<dyn HardwareVideoEncoder>, EncodeError> {
+    let mut cfg = current.config().clone();
+    cfg.bitrate_bps = bitrate_bps;
+    Ok(match current.tier() {
+        EncoderTier::Nvenc => Box::new(nvenc::NvencEncoder::new(device, cfg)?),
+        EncoderTier::MediaFoundationHw => Box::new(mft::MftHardwareEncoder::new_hardware(device, cfg)?),
+        EncoderTier::MediaFoundationSw => Box::new(mft::MftHardwareEncoder::new_software(device, cfg)?),
+    })
+}
+
+/// Cached Annex-B parameter sets (VPS/SPS/PPS) extracted from encoder output or sequence headers.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CachedParameterSets {
+    pub vps: Option<Vec<u8>>,
+    pub sps: Option<Vec<u8>>,
+    pub pps: Option<Vec<u8>>,
+}
+
+impl CachedParameterSets {
+    /// Updates cached VPS/SPS/PPS from any Annex-B bitstream chunk.
+    pub fn update_from_annex_b(&mut self, codec: VideoCodec, data: &[u8]) {
+        for nalu in split_annex_b_nalus(data) {
+            let Some(&first) = nalu.first() else {
+                continue;
+            };
+            match codec {
+                VideoCodec::Hevc => match (first >> 1) & 0x3F {
+                    32 => self.vps = Some(nalu.to_vec()),
+                    33 => self.sps = Some(nalu.to_vec()),
+                    34 => self.pps = Some(nalu.to_vec()),
+                    _ => {}
+                },
+                VideoCodec::H264 => match first & 0x1F {
+                    7 => self.sps = Some(nalu.to_vec()),
+                    8 => self.pps = Some(nalu.to_vec()),
+                    _ => {}
+                },
+                VideoCodec::Av1 => {}
+            }
+        }
+    }
+
+    /// Ensures an IDR Access Unit includes inline VPS/SPS/PPS parameter sets for VideoToolbox.
+    pub fn ensure_idr_inline(&mut self, codec: VideoCodec, annex_b: Vec<u8>) -> Vec<u8> {
+        self.update_from_annex_b(codec, &annex_b);
+        let (mut has_vps, mut has_sps, mut has_pps) = (false, false, false);
+        for nalu in split_annex_b_nalus(&annex_b) {
+            let Some(&first) = nalu.first() else {
+                continue;
+            };
+            match codec {
+                VideoCodec::Hevc => match (first >> 1) & 0x3F {
+                    32 => has_vps = true,
+                    33 => has_sps = true,
+                    34 => has_pps = true,
+                    _ => {}
+                },
+                VideoCodec::H264 => match first & 0x1F {
+                    7 => has_sps = true,
+                    8 => has_pps = true,
+                    _ => {}
+                },
+                VideoCodec::Av1 => {}
+            }
+        }
+
+        let needs_prepend = match codec {
+            VideoCodec::Hevc => !(has_vps && has_sps && has_pps),
+            VideoCodec::H264 => !(has_sps && has_pps),
+            VideoCodec::Av1 => false,
+        };
+        if !needs_prepend {
+            return annex_b;
+        }
+
+        let mut prefix = Vec::new();
+        if codec == VideoCodec::Hevc && !has_vps {
+            if let Some(vps) = &self.vps {
+                prefix.extend_from_slice(&[0, 0, 0, 1]);
+                prefix.extend_from_slice(vps);
+            }
+        }
+        if !has_sps {
+            if let Some(sps) = &self.sps {
+                prefix.extend_from_slice(&[0, 0, 0, 1]);
+                prefix.extend_from_slice(sps);
+            }
+        }
+        if !has_pps {
+            if let Some(pps) = &self.pps {
+                prefix.extend_from_slice(&[0, 0, 0, 1]);
+                prefix.extend_from_slice(pps);
+            }
+        }
+        if prefix.is_empty() {
+            return annex_b;
+        }
+        prefix.extend_from_slice(&annex_b);
+        prefix
+    }
+}
+
+/// Splits an Annex-B bitstream into raw NALU slices (without start codes).
+pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
+    let mut nalus = Vec::new();
+    let mut i = 0usize;
+    let mut current_start: Option<usize> = None;
+
+    while i < data.len() {
+        let start_len = if i + 3 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if i + 2 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            0
+        };
+
+        if start_len > 0 {
+            if let Some(start) = current_start {
+                if start < i {
+                    nalus.push(&data[start..i]);
+                }
+            }
+            i += start_len;
+            current_start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+
+    if let Some(start) = current_start {
+        if start < data.len() {
+            nalus.push(&data[start..]);
+        }
+    }
+    nalus
+}
+
+/// Inspects an Annex-B bitstream to detect whether it contains an IDR / random-access keyframe NALU.
+pub fn annex_b_contains_idr(codec: VideoCodec, data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        let start_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else if i + 4 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let nalu_idx = i + start_len;
+        if nalu_idx < data.len() {
+            let b = data[nalu_idx];
+            match codec {
+                VideoCodec::Hevc => {
+                    let nal_type = (b >> 1) & 0x3F;
+                    // IDR_W_RADL (19), IDR_N_LP (20), CRA_NUT (21)
+                    if matches!(nal_type, 19..=21) {
+                        return true;
+                    }
+                }
+                VideoCodec::H264 => {
+                    let nal_type = b & 0x1F;
+                    // Coded slice of an IDR picture (5)
+                    if nal_type == 5 {
+                        return true;
+                    }
+                }
+                VideoCodec::Av1 => {}
+            }
+        }
+        i = nalu_idx + 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoder_config_calculates_single_frame_vbv() {
+        let cfg = EncoderConfig::for_display(
+            VideoCodec::Hevc,
+            3840,
+            2160,
+            60,
+            ColorMatrix::Bt601FullRange,
+        );
+        assert_eq!(cfg.bitrate_bps, 45_000_000);
+        assert_eq!(cfg.single_frame_vbv_bits(), 750_000);
+    }
+
+    #[test]
+    fn annex_b_idr_detection_works_for_hevc_and_h264() {
+        // HEVC VPS (32) + IDR_W_RADL (19 -> byte0 = 19 << 1 = 0x26)
+        let hevc_idr = [0, 0, 0, 1, 0x40, 0x01, 0, 0, 1, 0x26, 0x01, 0xAA];
+        assert!(annex_b_contains_idr(VideoCodec::Hevc, &hevc_idr));
+        // HEVC TRAIL_R (1 -> byte0 = 0x02)
+        let hevc_p = [0, 0, 0, 1, 0x02, 0x01, 0xBB];
+        assert!(!annex_b_contains_idr(VideoCodec::Hevc, &hevc_p));
+
+        // H.264 SPS (7) + IDR (5 -> 0x65)
+        let h264_idr = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88];
+        assert!(annex_b_contains_idr(VideoCodec::H264, &h264_idr));
+        // H.264 non-IDR (1 -> 0x41)
+        let h264_p = [0, 0, 0, 1, 0x41, 0x9A];
+        assert!(!annex_b_contains_idr(VideoCodec::H264, &h264_p));
+    }
+
+    #[test]
+    fn cached_parameter_sets_prepends_missing_headers_on_idr() {
+        let mut cache = CachedParameterSets::default();
+        // First H.264 IDR contains SPS (7) + PPS (8) + IDR (5).
+        let first_idr = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x33, 0, 0, 0, 1, 0x68, 0xEE, 0, 0, 0, 1, 0x65, 0x88,
+        ];
+        let out1 = cache.ensure_idr_inline(VideoCodec::H264, first_idr.clone());
+        assert_eq!(out1, first_idr);
+
+        // Subsequent IDR omits SPS/PPS -> cache prepends them inline.
+        let bare_idr = vec![0, 0, 0, 1, 0x65, 0x99, 0xAA];
+        let out2 = cache.ensure_idr_inline(VideoCodec::H264, bare_idr);
+        let nalus = split_annex_b_nalus(&out2);
+        assert_eq!(nalus.len(), 3);
+        assert_eq!(nalus[0][0] & 0x1F, 7);
+        assert_eq!(nalus[1][0] & 0x1F, 8);
+        assert_eq!(nalus[2][0] & 0x1F, 5);
+
+        // HEVC VPS/SPS/PPS caching and prepend
+        let mut hevc_cache = CachedParameterSets::default();
+        let hevc_hdr = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x11, // VPS (32)
+            0, 0, 0, 1, 0x42, 0x01, 0x22, // SPS (33)
+            0, 0, 0, 1, 0x44, 0x01, 0x33, // PPS (34)
+        ];
+        hevc_cache.update_from_annex_b(VideoCodec::Hevc, &hevc_hdr);
+        let hevc_bare_idr = vec![0, 0, 0, 1, 0x26, 0x01, 0xAA];
+        let hevc_out = hevc_cache.ensure_idr_inline(VideoCodec::Hevc, hevc_bare_idr);
+        let hevc_nalus = split_annex_b_nalus(&hevc_out);
+        assert_eq!(hevc_nalus.len(), 4);
+        assert_eq!((hevc_nalus[0][0] >> 1) & 0x3F, 32);
+        assert_eq!((hevc_nalus[1][0] >> 1) & 0x3F, 33);
+        assert_eq!((hevc_nalus[2][0] >> 1) & 0x3F, 34);
+        assert_eq!((hevc_nalus[3][0] >> 1) & 0x3F, 19);
+    }
+
+    #[test]
+    fn encoder_tier_names_distinguish_hw_and_sw_mft() {
+        assert_eq!(EncoderTier::Nvenc.name(), "NVENC");
+        assert_eq!(EncoderTier::MediaFoundationHw.name(), "MFT-HW");
+        assert_eq!(EncoderTier::MediaFoundationSw.name(), "MFT-SW");
+    }
+}
+
+#[cfg(any(windows, test))]
+fn set_codec_property(support_hr: i32, write: impl FnOnce() -> i32) -> Result<(), String> {
+    // windows-rs Result<()> maps S_FALSE to success. Only S_OK means supported.
+    if support_hr != 0 {
+        return Err(format!("unsupported (HRESULT {support_hr:#x})"));
+    }
+    let hr = write();
+    if hr != 0 {
+        return Err(format!("SetValue HRESULT {hr:#x}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn codec_support_and_set_failures_are_not_success() {
+    for hr in [1, -1] {
+        assert!(set_codec_property(hr, || panic!("unsupported property written")).is_err());
+        assert!(set_codec_property(0, || hr).is_err());
+    }
+    assert!(set_codec_property(0, || 0).is_ok());
+}

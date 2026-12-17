@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DeskPane: Windows tray menu</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#2563EB}a:hover{color:#1D4ED8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="position: relative; width: 560px; height: 720px; box-sizing: border-box; font-family: Inter, 'Noto Sans SC', 'Microsoft YaHei', sans-serif; color: #18181B; background: #1B2333; font-size: 13px; overflow: hidden">
+
+  <!-- Floating bar: 420 x 40 -->
+  <div style="position: absolute; left: 70px; top: 0; width: 420px; height: 40px; border-radius: 0 0 9px 9px; background: #2563EB; color: #FFFFFF; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35)">
+    <span style="position: absolute; left: 16px; top: 16px; width: 8px; height: 8px; border-radius: 4px; background: #FFFFFF"></span>
+    <span style="position: absolute; left: 32px; top: 0px; width: 56px; height: 40px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 600; color: #FFFFFF; white-space: nowrap">被控中</span>
+    <span style="position: absolute; left: 92px; top: 0px; width: 84px; height: 40px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 15px; font-weight: 400; color: #FFFFFF; white-space: nowrap; font-family: Consolas, Menlo, monospace">00:12:41</span>
+    <span style="position: absolute; left: 182px; top: 0px; width: 148px; height: 40px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 13px; font-weight: 400; color: #FFFFFF; white-space: nowrap">my-macbook</span>
+    <button style="position: absolute; left: 340px; top: 6px; width: 70px; height: 28px; padding: 0; border: 0; border-radius: 5px; background: #FFFFFF; color: #2563EB; font-size: 14px; font-weight: 600">断开</button>
+  </div>
+
+  <!-- Native Win32 popup menu -->
+  <div role="menu" aria-label="DeskPane 托盘菜单" style="position: absolute; right: 56px; bottom: 56px; width: 300px; box-sizing: border-box; padding: 4px 0; background: #F9F9F9; border: 1px solid #C8CBD1; border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4)">
+    <button role="menuitem" disabled style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #6B7280; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">DeskPane</span></button>
+    <button role="menuitem" disabled style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #6B7280; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">本机被控中</span></button>
+    <button role="menuitem" disabled style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 12px; font-weight: 400; color: #6B7280; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">网络连接 · a91f03c7…5be20d · 局域网·中继</span></button>
+    <div style="height: 1px; background: #D4D4D8; margin: 4px 0"></div>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 700; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">打开 DeskPane</span></button>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">复制配对码</span></button>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">复制配对信息</span></button>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">复制地址</span></button>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">复制 Ticket</span></button>
+    <div style="height: 1px; background: #D4D4D8; margin: 4px 0"></div>
+    <button role="menuitemcheckbox" aria-checked="true" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center">✓</span><span style="flex: 1">允许远程控制</span></button>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">断开所有连接</span></button>
+    <button role="menuitemcheckbox" aria-checked="true" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center">✓</span><span style="flex: 1">允许剪贴板同步</span></button>
+    <div style="height: 1px; background: #D4D4D8; margin: 4px 0"></div>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">停止服务</span></button>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">卸载服务</span></button>
+    <button role="menuitem" aria-haspopup="menu" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">独立终端权限</span><span aria-hidden="true">›</span></button>
+    <button role="menuitemcheckbox" aria-checked="true" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center">✓</span><span style="flex: 1">被控时默认收起为悬浮条</span></button>
+    <div style="height: 1px; background: #D4D4D8; margin: 4px 0"></div>
+    <button role="menuitem" style="width: 100%; height: 27px; display: flex; align-items: center; padding: 0 12px 0 0; border: 0; background: transparent; font-size: 13px; font-weight: 400; color: #18181B; text-align: left"><span aria-hidden="true" style="width: 30px; text-align: center"></span><span style="flex: 1">退出托盘</span></button>
+  </div>
+
+  <!-- Windows 11 taskbar -->
+  <div style="position: absolute; left: 0; right: 0; bottom: 0; height: 48px; background: #E9EBEF; border-top: 1px solid #D4D4D8; display: flex; align-items: center; justify-content: flex-end; gap: 2px; padding: 0 8px">
+    <button aria-label="显示隐藏的图标" style="width: 28px; height: 36px; border: 0; border-radius: 4px; background: transparent; color: #3F3F46; display: flex; align-items: center; justify-content: center"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"></path></svg></button>
+    <button aria-label="DeskPane：被控中" style="position: relative; width: 36px; height: 36px; border: 0; border-radius: 4px; background: #D4D7DD; display: flex; align-items: center; justify-content: center">
+      <svg width="18" height="18" viewBox="0 0 1024 1024" aria-hidden="true" style="flex-shrink: 0"><rect x="0" y="0" width="1024" height="1024" rx="208" fill="#2563EB"></rect><path fill-rule="evenodd" fill="#FFFFFF" d="M284 192H512A320 320 0 0 1 512 832H284A72 72 0 0 1 212 760V264A72 72 0 0 1 284 192ZM370.38 400.15Q360 372 388.15 382.38L651.85 479.62Q680 490 652.57 502.15L540 552L490.15 664.57Q478 692 467.62 663.85Z"></path><circle cx="772" cy="772" r="228" fill="#FFFFFF"></circle><circle cx="772" cy="772" r="172" fill="#22C55E"></circle></svg>
+    </button>
+    <span style="width: 32px; height: 36px; display: flex; align-items: center; justify-content: center; color: #3F3F46"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0"></path><circle cx="12" cy="20" r="1"></circle></svg></span>
+    <span style="width: 32px; height: 36px; display: flex; align-items: center; justify-content: center; color: #3F3F46"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"></path><path d="M16 9a4 4 0 0 1 0 6"></path></svg></span>
+    <div style="display: flex; flex-direction: column; align-items: flex-end; padding: 0 8px; font-size: 12px; line-height: 16px; color: #18181B; font-variant-numeric: tabular-nums"><span>13:48</span><span>2026/12/14</span></div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":560,"height":720}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,588 @@
+use std::collections::HashSet;
+
+use deskpane_protocol::{
+    ControlState as WireControlState, InputEvent, InputEventMessage, KeyCode, MessageBody,
+    MouseButton, ReleaseAllInput, WireMessage,
+};
+
+/// Maps macOS physical `CGKeyCode` (`NSEvent.keyCode`) to DeskPane protocol `KeyCode`.
+/// Matches `client-macos/Sources/DeskPaneCore/Input/KeyCodeMapper.swift` 1:1.
+pub fn map_mac_keycode(mac_key_code: u16) -> Option<KeyCode> {
+    Some(match mac_key_code {
+        0x00 => KeyCode::KeyA,
+        0x0B => KeyCode::KeyB,
+        0x08 => KeyCode::KeyC,
+        0x02 => KeyCode::KeyD,
+        0x0E => KeyCode::KeyE,
+        0x03 => KeyCode::KeyF,
+        0x05 => KeyCode::KeyG,
+        0x04 => KeyCode::KeyH,
+        0x22 => KeyCode::KeyI,
+        0x26 => KeyCode::KeyJ,
+        0x28 => KeyCode::KeyK,
+        0x25 => KeyCode::KeyL,
+        0x2E => KeyCode::KeyM,
+        0x2D => KeyCode::KeyN,
+        0x1F => KeyCode::KeyO,
+        0x23 => KeyCode::KeyP,
+        0x0C => KeyCode::KeyQ,
+        0x0F => KeyCode::KeyR,
+        0x01 => KeyCode::KeyS,
+        0x11 => KeyCode::KeyT,
+        0x20 => KeyCode::KeyU,
+        0x09 => KeyCode::KeyV,
+        0x0D => KeyCode::KeyW,
+        0x07 => KeyCode::KeyX,
+        0x10 => KeyCode::KeyY,
+        0x06 => KeyCode::KeyZ,
+
+        0x1D => KeyCode::Digit0,
+        0x12 => KeyCode::Digit1,
+        0x13 => KeyCode::Digit2,
+        0x14 => KeyCode::Digit3,
+        0x15 => KeyCode::Digit4,
+        0x17 => KeyCode::Digit5,
+        0x16 => KeyCode::Digit6,
+        0x1A => KeyCode::Digit7,
+        0x1C => KeyCode::Digit8,
+        0x19 => KeyCode::Digit9,
+
+        0x7A => KeyCode::F1,
+        0x78 => KeyCode::F2,
+        0x63 => KeyCode::F3,
+        0x76 => KeyCode::F4,
+        0x60 => KeyCode::F5,
+        0x61 => KeyCode::F6,
+        0x62 => KeyCode::F7,
+        0x64 => KeyCode::F8,
+        0x65 => KeyCode::F9,
+        0x6D => KeyCode::F10,
+        0x67 => KeyCode::F11,
+        0x6F => KeyCode::F12,
+
+        0x35 => KeyCode::Escape,
+        0x30 => KeyCode::Tab,
+        0x39 => KeyCode::CapsLock,
+        0x31 => KeyCode::Space,
+        0x24 => KeyCode::Enter,
+        0x33 => KeyCode::Backspace,
+        0x75 => KeyCode::Delete,
+        0x72 => KeyCode::Insert,
+        0x73 => KeyCode::Home,
+        0x77 => KeyCode::End,
+        0x74 => KeyCode::PageUp,
+        0x79 => KeyCode::PageDown,
+
+        0x7E => KeyCode::ArrowUp,
+        0x7D => KeyCode::ArrowDown,
+        0x7B => KeyCode::ArrowLeft,
+        0x7C => KeyCode::ArrowRight,
+
+        0x1B => KeyCode::Minus,
+        0x18 => KeyCode::Equal,
+        0x21 => KeyCode::BracketLeft,
+        0x1E => KeyCode::BracketRight,
+        0x2A => KeyCode::Backslash,
+        0x29 => KeyCode::Semicolon,
+        0x27 => KeyCode::Quote,
+        0x32 => KeyCode::Backquote,
+        0x2B => KeyCode::Comma,
+        0x2F => KeyCode::Period,
+        0x2C => KeyCode::Slash,
+
+        0x38 => KeyCode::ShiftLeft,
+        0x3C => KeyCode::ShiftRight,
+        0x3B => KeyCode::ControlLeft,
+        0x3E => KeyCode::ControlRight,
+        0x3A => KeyCode::AltLeft,
+        0x3D => KeyCode::AltRight,
+        0x37 => KeyCode::MetaLeft,
+        0x36 => KeyCode::MetaRight,
+        _ => return None,
+    })
+}
+
+/// Maps a Windows set 1 scan code to the same physical `KeyCode`.
+pub fn map_windows_scancode(scan: u16, extended: bool) -> Option<KeyCode> {
+    use KeyCode::*;
+    if extended {
+        return Some(match scan & 0xff {
+            0x1c => Enter,
+            0x1d => ControlRight,
+            0x35 => Slash,
+            0x38 => AltRight,
+            0x47 => Home,
+            0x48 => ArrowUp,
+            0x49 => PageUp,
+            0x4b => ArrowLeft,
+            0x4d => ArrowRight,
+            0x4f => End,
+            0x50 => ArrowDown,
+            0x51 => PageDown,
+            0x52 => Insert,
+            0x53 => Delete,
+            0x5b => MetaLeft,
+            0x5c => MetaRight,
+            // The hook flags the right Shift key as extended.
+            0x36 => ShiftRight,
+            _ => return None,
+        });
+    }
+    const ROW1: [KeyCode; 14] = [
+        Escape, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9, Digit0,
+        Minus, Equal, Backspace,
+    ];
+    const ROW2: [KeyCode; 14] = [
+        Tab,
+        KeyQ,
+        KeyW,
+        KeyE,
+        KeyR,
+        KeyT,
+        KeyY,
+        KeyU,
+        KeyI,
+        KeyO,
+        KeyP,
+        BracketLeft,
+        BracketRight,
+        Enter,
+    ];
+    const ROW3: [KeyCode; 12] = [
+        KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK, KeyL, Semicolon, Quote, Backquote,
+    ];
+    const ROW4: [KeyCode; 12] = [
+        ShiftLeft, Backslash, KeyZ, KeyX, KeyC, KeyV, KeyB, KeyN, KeyM, Comma, Period, Slash,
+    ];
+    const FUNCTION: [KeyCode; 10] = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10];
+    let at = |row: &[KeyCode], base: u16| row.get(usize::from(scan - base)).copied();
+    match scan {
+        0x01..=0x0e => at(&ROW1, 0x01),
+        0x0f..=0x1c => at(&ROW2, 0x0f),
+        0x1d => Some(ControlLeft),
+        0x1e..=0x29 => at(&ROW3, 0x1e),
+        0x2a..=0x35 => at(&ROW4, 0x2a),
+        0x36 => Some(ShiftRight),
+        0x38 => Some(AltLeft),
+        0x39 => Some(Space),
+        0x3a => Some(CapsLock),
+        0x3b..=0x44 => at(&FUNCTION, 0x3b),
+        0x57 => Some(F11),
+        0x58 => Some(F12),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChordOutcome {
+    None,
+    Release,
+}
+
+/// Ctrl+Alt pressed and let go with no other key hands input back. Unlike
+/// macOS, Windows uses Ctrl+Alt+key for shortcuts and AltGr for typing, so the
+/// chord only counts once it ends untouched.
+#[derive(Debug, Default)]
+pub struct ReleaseChord {
+    ctrl: bool,
+    alt: bool,
+    other: usize,
+    armed: bool,
+}
+
+impl ReleaseChord {
+    pub fn on_key(&mut self, key: KeyCode, pressed: bool) -> ChordOutcome {
+        match key {
+            KeyCode::ControlLeft => self.ctrl = pressed,
+            KeyCode::AltLeft => self.alt = pressed,
+            _ => {
+                self.armed = false;
+                self.other = if pressed {
+                    self.other + 1
+                } else {
+                    self.other.saturating_sub(1)
+                };
+                return ChordOutcome::None;
+            }
+        }
+        if pressed {
+            self.armed = self.ctrl && self.alt && self.other == 0;
+        } else if std::mem::take(&mut self.armed) {
+            return ChordOutcome::Release;
+        }
+        ChordOutcome::None
+    }
+}
+
+#[cfg(test)]
+mod native_key_tests {
+    use super::*;
+
+    #[test]
+    fn scan_codes_cover_the_layout_and_keep_left_and_right_apart() {
+        for (scan, extended, key) in [
+            (0x1e, false, KeyCode::KeyA),
+            (0x2c, false, KeyCode::KeyZ),
+            (0x35, false, KeyCode::Slash),
+            (0x0b, false, KeyCode::Digit0),
+            (0x29, false, KeyCode::Backquote),
+            (0x2b, false, KeyCode::Backslash),
+            (0x44, false, KeyCode::F10),
+            (0x1d, false, KeyCode::ControlLeft),
+            (0x1d, true, KeyCode::ControlRight),
+            (0x38, true, KeyCode::AltRight),
+            (0x36, true, KeyCode::ShiftRight),
+            (0x48, true, KeyCode::ArrowUp),
+            (0x5b, true, KeyCode::MetaLeft),
+        ] {
+            assert_eq!(map_windows_scancode(scan, extended), Some(key), "{scan:#x}");
+        }
+        assert_eq!(map_windows_scancode(0, false), None);
+        assert_eq!(
+            map_windows_scancode(0x48, false),
+            None,
+            "keypad is not an arrow"
+        );
+    }
+
+    #[test]
+    fn release_chord_ignores_shortcuts_and_altgr() {
+        use KeyCode::*;
+        let run = |keys: &[(KeyCode, bool)]| {
+            let mut chord = ReleaseChord::default();
+            keys.iter()
+                .any(|&(k, p)| chord.on_key(k, p) == ChordOutcome::Release)
+        };
+        assert!(run(&[
+            (ControlLeft, true),
+            (AltLeft, true),
+            (AltLeft, false)
+        ]));
+        assert!(run(&[
+            (AltLeft, true),
+            (ControlLeft, true),
+            (AltLeft, true),
+            (ControlLeft, false)
+        ]));
+        assert!(!run(&[
+            (ControlLeft, true),
+            (AltLeft, true),
+            (Delete, true),
+            (Delete, false),
+            (AltLeft, false),
+            (ControlLeft, false)
+        ]));
+        // AltGr arrives as left Ctrl plus right Alt.
+        assert!(!run(&[
+            (ControlLeft, true),
+            (AltRight, true),
+            (AltRight, false),
+            (ControlLeft, false)
+        ]));
+        assert!(!run(&[(ControlLeft, true), (ControlLeft, false)]));
+    }
+}
+
+pub fn is_command_to_control_shortcut_key(key: KeyCode) -> bool {
+    matches!(
+        key,
+        KeyCode::KeyA
+            | KeyCode::KeyC
+            | KeyCode::KeyV
+            | KeyCode::KeyX
+            | KeyCode::KeyZ
+            | KeyCode::KeyY
+            | KeyCode::KeyS
+            | KeyCode::KeyF
+            | KeyCode::KeyW
+            | KeyCode::KeyT
+            | KeyCode::KeyR
+            | KeyCode::KeyL
+    )
+}
+
+/// Client-side input gatekeeper guaranteeing zero stuck keys and clean macOS->Windows
+/// shortcut translation (`⌘C`/`⌘V` -> `Ctrl+C`/`Ctrl+V`).
+#[derive(Debug, Default)]
+pub struct InputSessionController {
+    pub window_focused: bool,
+    pub user_control_enabled: bool,
+    pub host_connected: bool,
+    pub host_control_enabled: bool,
+    pub video_signal_active: bool,
+    pub video_epoch: Option<u32>,
+    /// The local keyboard already has a Windows key and Ctrl shortcuts, so
+    /// nothing is translated from Command.
+    pub forward_meta: bool,
+
+    seq: u64,
+    held_keys: HashSet<KeyCode>,
+    held_buttons: HashSet<MouseButton>,
+    command_held_locally: bool,
+    control_held_locally: bool,
+    synthetic_control_for_command: bool,
+}
+
+impl InputSessionController {
+    /// Translates shortcuts only where the local keyboard has a Command key.
+    pub fn native() -> Self {
+        Self {
+            forward_meta: !cfg!(target_os = "macos"),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_forwarding_active(&self) -> bool {
+        self.window_focused
+            && self.user_control_enabled
+            && self.host_connected
+            && self.host_control_enabled
+            && self.video_signal_active
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) -> Vec<WireMessage> {
+        let was_active = self.is_forwarding_active();
+        self.window_focused = focused;
+        if was_active && !self.is_forwarding_active() {
+            self.release_all("window_blur")
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn set_user_control_enabled(&mut self, enabled: bool) -> Vec<WireMessage> {
+        let was_active = self.is_forwarding_active();
+        self.user_control_enabled = enabled;
+        let mut out = Vec::new();
+        if self.host_connected {
+            out.push(WireMessage::v1(MessageBody::ControlState(
+                WireControlState {
+                    active: enabled && self.video_signal_active,
+                    reason: "user_toggle".to_string(),
+                },
+            )));
+        }
+        if was_active && !self.is_forwarding_active() {
+            out.extend(self.release_all("control_paused"));
+        }
+        out
+    }
+
+    pub fn set_host_state(
+        &mut self,
+        connected: bool,
+        host_control_enabled: bool,
+    ) -> Vec<WireMessage> {
+        let was_active = self.is_forwarding_active();
+        self.host_connected = connected;
+        self.host_control_enabled = host_control_enabled;
+        if was_active && !self.is_forwarding_active() {
+            if connected {
+                self.release_all("host_paused")
+            } else {
+                self.clear_local_held_state();
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn set_video_signal_active(&mut self, active: bool) -> Vec<WireMessage> {
+        let was_active = self.is_forwarding_active();
+        self.video_signal_active = active;
+        let mut out = Vec::new();
+        if !active && self.host_connected {
+            out.push(WireMessage::v1(MessageBody::ControlState(
+                WireControlState {
+                    active: false,
+                    reason: "signal_lost".to_string(),
+                },
+            )));
+            if was_active {
+                out.extend(self.release_all("signal_lost"));
+            }
+        } else if active && self.host_connected && self.user_control_enabled {
+            out.push(WireMessage::v1(MessageBody::ControlState(
+                WireControlState {
+                    active: true,
+                    reason: "ready".to_string(),
+                },
+            )));
+        }
+        out
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: KeyCode,
+        pressed: bool,
+        is_repeat: bool,
+    ) -> (Vec<WireMessage>, bool) {
+        if !self.is_forwarding_active() {
+            return (Vec::new(), false);
+        }
+
+        if is_repeat && !self.held_keys.contains(&key) {
+            return (Vec::new(), false);
+        }
+        if !self.forward_meta && matches!(key, KeyCode::MetaLeft | KeyCode::MetaRight) {
+            self.command_held_locally = pressed;
+            let mut out = Vec::new();
+            if !pressed && self.synthetic_control_for_command {
+                self.synthetic_control_for_command = false;
+                out.push(self.emit_key(KeyCode::ControlLeft, false, false));
+            }
+            return (out, false);
+        }
+
+        if matches!(key, KeyCode::ControlLeft | KeyCode::ControlRight) {
+            self.control_held_locally = pressed;
+        }
+
+        let is_paste = pressed
+            && !is_repeat
+            && key == KeyCode::KeyV
+            && (self.command_held_locally || self.control_held_locally);
+
+        if self.command_held_locally && is_command_to_control_shortcut_key(key) {
+            let mut out = Vec::new();
+            if pressed && !self.synthetic_control_for_command && !self.control_held_locally {
+                self.synthetic_control_for_command = true;
+                out.push(self.emit_key(KeyCode::ControlLeft, true, false));
+            }
+            out.push(self.emit_key(key, pressed, is_repeat));
+            return (out, is_paste);
+        }
+
+        (vec![self.emit_key(key, pressed, is_repeat)], is_paste)
+    }
+
+    pub fn handle_mouse_move_abs(&mut self, nx: f64, ny: f64) -> Option<WireMessage> {
+        if !self.is_forwarding_active() {
+            return None;
+        }
+        Some(self.emit_input(InputEvent::MouseMoveAbs {
+            x: nx.clamp(0.0, 1.0),
+            y: ny.clamp(0.0, 1.0),
+        }))
+    }
+
+    pub fn pointer_down(&self) -> bool {
+        !self.held_buttons.is_empty()
+    }
+
+    pub fn handle_mouse_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        pos: Option<(f64, f64)>,
+    ) -> Vec<WireMessage> {
+        // A button pressed in local chrome can be released on the canvas.
+        // Never forward an unmatched release or its implicit pointer move.
+        if !self.is_forwarding_active() || (!pressed && !self.held_buttons.contains(&button)) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((nx, ny)) = pos {
+            out.push(self.emit_input(InputEvent::MouseMoveAbs {
+                x: nx.clamp(0.0, 1.0),
+                y: ny.clamp(0.0, 1.0),
+            }));
+        }
+        if pressed {
+            self.held_buttons.insert(button);
+        } else {
+            self.held_buttons.remove(&button);
+        }
+        out.push(self.emit_input(InputEvent::MouseButton { button, pressed }));
+        out
+    }
+
+    pub fn handle_mouse_wheel(&mut self, delta_x: i32, delta_y: i32) -> Option<WireMessage> {
+        if !self.is_forwarding_active() || (delta_x == 0 && delta_y == 0) {
+            return None;
+        }
+        Some(self.emit_input(InputEvent::MouseWheel { delta_x, delta_y }))
+    }
+
+    /// Generates a safe `Ctrl+Alt+Delete` key sequence (HUD quick button).
+    pub fn build_ctrl_alt_del(&mut self) -> Vec<WireMessage> {
+        if !self.is_forwarding_active() {
+            return Vec::new();
+        }
+        vec![
+            self.emit_input(InputEvent::Key {
+                key: KeyCode::ControlLeft,
+                pressed: true,
+                repeat: false,
+            }),
+            self.emit_input(InputEvent::Key {
+                key: KeyCode::AltLeft,
+                pressed: true,
+                repeat: false,
+            }),
+            self.emit_input(InputEvent::Key {
+                key: KeyCode::Delete,
+                pressed: true,
+                repeat: false,
+            }),
+            self.emit_input(InputEvent::Key {
+                key: KeyCode::Delete,
+                pressed: false,
+                repeat: false,
+            }),
+            self.emit_input(InputEvent::Key {
+                key: KeyCode::AltLeft,
+                pressed: false,
+                repeat: false,
+            }),
+            self.emit_input(InputEvent::Key {
+                key: KeyCode::ControlLeft,
+                pressed: false,
+                repeat: false,
+            }),
+        ]
+    }
+
+    pub fn release_all(&mut self, reason: &str) -> Vec<WireMessage> {
+        self.clear_local_held_state();
+        if self.host_connected {
+            vec![WireMessage::v1(MessageBody::ReleaseAllInput(
+                ReleaseAllInput {
+                    reason: reason.to_string(),
+                },
+            ))]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn emit_key(&mut self, key: KeyCode, pressed: bool, repeat: bool) -> WireMessage {
+        if pressed {
+            self.held_keys.insert(key);
+        } else {
+            self.held_keys.remove(&key);
+        }
+        self.emit_input(InputEvent::Key {
+            key,
+            pressed,
+            repeat,
+        })
+    }
+
+    fn emit_input(&mut self, event: InputEvent) -> WireMessage {
+        self.seq = self.seq.wrapping_add(1);
+        let mut ev = InputEventMessage::display(self.seq, event);
+        ev.video_epoch = self.video_epoch;
+        WireMessage::v1(MessageBody::InputEvent(ev))
+    }
+
+    fn clear_local_held_state(&mut self) {
+        self.held_keys.clear();
+        self.held_buttons.clear();
+        self.command_held_locally = false;
+        self.control_held_locally = false;
+        self.synthetic_control_for_command = false;
+    }
+}

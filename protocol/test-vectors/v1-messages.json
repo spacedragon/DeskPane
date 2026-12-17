@@ -1,0 +1,79 @@
+{
+  "protocol_version": 1,
+  "max_frame_bytes": 131072,
+  "max_clipboard_text_bytes": 65536,
+  "vectors": [
+    {
+      "name": "pair_request",
+      "json": "{\"version\":1,\"type\":\"pair_request\",\"payload\":{\"client_id\":\"mac-001\",\"client_name\":\"Demo MacBook Pro\",\"pairing_code\":\"482913\"}}"
+    },
+    {
+      "name": "pair_response_approved",
+      "json": "{\"version\":1,\"type\":\"pair_response\",\"payload\":{\"approved\":true,\"host_id\":\"win-001\",\"host_name\":\"WORKSTATION\",\"auth_token\":\"tok_abc123\",\"reason\":null}}"
+    },
+    {
+      "name": "hello",
+      "json": "{\"version\":1,\"type\":\"hello\",\"payload\":{\"client_id\":\"mac-001\",\"client_name\":\"Demo MacBook Pro\",\"auth_token\":\"tok_abc123\",\"capabilities\":{\"keyboard\":true,\"mouse_absolute\":true,\"mouse_relative\":false,\"clipboard_text\":true}}}"
+    },
+    {
+      "name": "welcome",
+      "json": "{\"version\":1,\"type\":\"welcome\",\"payload\":{\"session_id\":\"sess-1\",\"host_id\":\"win-001\",\"host_name\":\"WORKSTATION\",\"capabilities\":{\"keyboard\":true,\"mouse_absolute\":true,\"mouse_relative\":false,\"clipboard_text\":true},\"heartbeat_interval_ms\":2000,\"heartbeat_timeout_ms\":6000,\"control_enabled\":true,\"clipboard_enabled\":false,\"selected_display\":{\"id\":\"DISPLAY1\",\"name\":\"HDMI 4K\",\"x\":0,\"y\":0,\"width\":3840,\"height\":2160,\"dpi_scale\":1.5,\"is_primary\":true},\"displays\":[{\"id\":\"DISPLAY1\",\"name\":\"HDMI 4K\",\"x\":0,\"y\":0,\"width\":3840,\"height\":2160,\"dpi_scale\":1.5,\"is_primary\":true}]}}"
+    },
+    {
+      "name": "ping",
+      "json": "{\"version\":1,\"type\":\"ping\",\"payload\":{\"seq\":42,\"sent_at_ms\":1730000000000}}"
+    },
+    {
+      "name": "pong",
+      "json": "{\"version\":1,\"type\":\"pong\",\"payload\":{\"seq\":42,\"sent_at_ms\":1730000000000}}"
+    },
+    {
+      "name": "display_state",
+      "json": "{\"version\":1,\"type\":\"display_state\",\"payload\":{\"displays\":[{\"id\":\"DISPLAY1\",\"name\":\"Primary\",\"x\":0,\"y\":0,\"width\":2560,\"height\":1440,\"dpi_scale\":1.0,\"is_primary\":true},{\"id\":\"DISPLAY2\",\"name\":\"Capture 4K\",\"x\":2560,\"y\":0,\"width\":3840,\"height\":2160,\"dpi_scale\":1.5,\"is_primary\":false}],\"selected_display_id\":\"DISPLAY2\",\"layout_revision\":3}}"
+    },
+    {
+      "name": "select_display",
+      "json": "{\"version\":1,\"type\":\"select_display\",\"payload\":{\"display_id\":\"DISPLAY2\"}}"
+    },
+    {
+      "name": "control_state",
+      "json": "{\"version\":1,\"type\":\"control_state\",\"payload\":{\"active\":false,\"reason\":\"signal_lost\"}}"
+    },
+    {
+      "name": "input_key_down",
+      "json": "{\"version\":1,\"type\":\"input_event\",\"payload\":{\"seq\":101,\"event\":{\"kind\":\"key\",\"key\":\"key_c\",\"pressed\":true,\"repeat\":false}}}"
+    },
+    {
+      "name": "input_mouse_move_abs",
+      "json": "{\"version\":1,\"type\":\"input_event\",\"payload\":{\"seq\":102,\"event\":{\"kind\":\"mouse_move_abs\",\"x\":0.5,\"y\":0.25}}}"
+    },
+    {
+      "name": "input_mouse_button",
+      "json": "{\"version\":1,\"type\":\"input_event\",\"payload\":{\"seq\":103,\"event\":{\"kind\":\"mouse_button\",\"button\":\"left\",\"pressed\":true}}}"
+    },
+    {
+      "name": "input_mouse_wheel",
+      "json": "{\"version\":1,\"type\":\"input_event\",\"payload\":{\"seq\":104,\"event\":{\"kind\":\"mouse_wheel\",\"delta_x\":0,\"delta_y\":-120}}}"
+    },
+    {
+      "name": "release_all_input",
+      "json": "{\"version\":1,\"type\":\"release_all_input\",\"payload\":{\"reason\":\"window_blur\"}}"
+    },
+    {
+      "name": "clipboard_toggle",
+      "json": "{\"version\":1,\"type\":\"clipboard_toggle\",\"payload\":{\"enabled\":true}}"
+    },
+    {
+      "name": "clipboard_update_unicode",
+      "json": "{\"version\":1,\"type\":\"clipboard_update\",\"payload\":{\"update_id\":\"clip-1\",\"source_device_id\":\"mac-001\",\"host_seq\":7,\"text\":\"你好 DeskPane\\nLine 2\\r\\nEmoji 🚀\"}}"
+    },
+    {
+      "name": "clipboard_ack",
+      "json": "{\"version\":1,\"type\":\"clipboard_ack\",\"payload\":{\"update_id\":\"clip-1\",\"host_seq\":7,\"applied\":true,\"reason\":null}}"
+    },
+    {
+      "name": "error_unauthorized",
+      "json": "{\"version\":1,\"type\":\"error\",\"payload\":{\"code\":\"unauthorized\",\"message\":\"client token revoked\",\"fatal\":true}}"
+    }
+  ]
+}

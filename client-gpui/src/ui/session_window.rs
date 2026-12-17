@@ -1,0 +1,2223 @@
+use super::preferences::{self, Surface};
+use deskpane_protocol::{MouseButton as WireMouseButton, Scene};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{
+    Disableable as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    kbd::Kbd,
+    slider::{Slider, SliderEvent, SliderState},
+    switch::Switch,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::bridge::display::video_surface;
+use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, ScaleMode};
+use crate::model::viewport::{PointF, SizeF, effective_video_rect, normalized_video_point};
+use crate::sync::{EffectiveSyncMode, SyncModePolicy};
+use crate::ui::controller::{AppController, NoticeLevel};
+use crate::ui::theme::{format_duration_hms, status_dot, tokens};
+
+#[cfg(test)]
+mod tests;
+
+const TITLEBAR_HEIGHT: f64 = 44.0;
+const HUD_WIDTH: f64 = 340.0;
+const HUD_MARGIN: f64 = 16.0;
+
+// Keep the backdrop in place through mouse-up. A press inside the occluding
+// panel (including a slider drag) never arms a click on the backdrop.
+fn hud_layer<V: 'static>(
+    panel: Stateful<Div>,
+    corner: Option<&corner::Corner>,
+    titlebar_visible: bool,
+    cx: &Context<V>,
+    dismiss: fn(&mut V, &mut Context<V>),
+) -> impl IntoElement {
+    let panel = if let Some(corner) = corner {
+        corner.place_panel(panel)
+    } else {
+        let title_height = if titlebar_visible {
+            TITLEBAR_HEIGHT
+        } else {
+            0.
+        };
+        panel
+            .right(px(HUD_MARGIN as f32))
+            .top(px((title_height + HUD_MARGIN) as f32))
+            .w(px(HUD_WIDTH as f32))
+    };
+    let close = move |view: &mut V, _: &ClickEvent, _: &mut Window, cx: &mut Context<V>| {
+        cx.stop_propagation();
+        dismiss(view, cx);
+    };
+    div()
+        .id("session-hud-backdrop")
+        .absolute()
+        .inset_0()
+        .block_mouse_except_scroll()
+        .on_click(cx.listener(close))
+        .on_aux_click(cx.listener(close))
+        .child(panel.absolute().occlude())
+}
+mod corner;
+
+pub struct SessionWindowView {
+    controller: Entity<AppController>,
+    focus_handle: FocusHandle,
+    brightness_slider: Entity<SliderState>,
+    audio_volume_slider: Entity<SliderState>,
+    canvas_size: SizeF,
+    corner: corner::Corner,
+    saved_hud: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// One of several equal-width choices in the control center.
+fn hud_choice(
+    id: impl Into<ElementId>,
+    name: String,
+    label: &'static str,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(name)
+        .aria_toggled(if selected {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .tab_index(0)
+        .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+        .flex_1()
+        .h(px(26.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(11.0))
+        .bg(rgba(if selected { 0xFFFFFF40 } else { 0xFFFFFF14 }))
+        .hover(|s| s.bg(rgba(0xFFFFFF33)))
+        .child(label)
+}
+
+impl SessionWindowView {
+    pub fn new(
+        controller: Entity<AppController>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let init_brightness = (controller.read(cx).brightness * 100.0).clamp(20.0, 100.0);
+        let brightness_slider = cx.new(|_| {
+            SliderState::new()
+                .min(20.0)
+                .max(100.0)
+                .default_value(init_brightness)
+                .step(1.0)
+        });
+
+        let (audio_volume_slider, ctrl_obs, vol_sub) =
+            preferences::bind_volume(&controller, Surface::Session, window, cx);
+
+        let bright_sub = cx.subscribe_in(
+            &brightness_slider,
+            window,
+            |this, _, event: &SliderEvent, _, cx| {
+                if let SliderEvent::Change(val) = event {
+                    let b = (val.end() / 100.0).clamp(0.2, 1.0);
+                    this.controller.update(cx, |ctrl, cx| {
+                        ctrl.edit_profile(Surface::Session, |p| {
+                            p.brightness_percent = (b * 100.).round() as u8
+                        });
+                        cx.notify();
+                    });
+                }
+            },
+        );
+
+        let is_active = window.is_window_active();
+        let is_fs = corner::fullscreen(window);
+        let saved_hud = controller.read(cx).hud_visible;
+        controller.update(cx, |ctrl, _| {
+            if is_fs {
+                ctrl.fullscreen_chrome.on_enter_fullscreen();
+                ctrl.hud_visible = false;
+            }
+            ctrl.set_session_window_focused(is_active);
+            ctrl.set_session_visible(window.is_visible());
+        });
+
+        let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            this.controller.update(cx, |ctrl, cx| {
+                ctrl.set_session_visible(visibility.is_visible());
+                cx.notify();
+            });
+        });
+
+        let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if !active {
+                this.corner.cancel_press();
+            }
+            this.controller.update(cx, |ctrl, cx| {
+                ctrl.set_session_window_focused(active);
+                cx.notify();
+            });
+        });
+
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.sync_fullscreen(window, cx);
+            if corner::fullscreen(window) && this.controller.read(cx).status_open {
+                this.dismiss_status(cx);
+            }
+            cx.notify();
+        });
+
+        let ctrl_close = controller.clone();
+        window.on_window_should_close(cx, move |_window, cx| {
+            ctrl_close.update(cx, |ctrl, cx| {
+                ctrl.exit_desktop_session("session_window_closed", cx);
+                ctrl.focus_main_window(cx);
+            });
+            true
+        });
+
+        let ctrl_release = controller.clone();
+        let release_sub = cx.on_release(move |_this, cx| {
+            ctrl_release.update(cx, |ctrl, cx| {
+                ctrl.exit_desktop_session("session_window_released", cx);
+            });
+        });
+
+        let vp = window.viewport_size();
+        let canvas_size = SizeF {
+            width: f64::from(vp.width).max(1.0),
+            height: (f64::from(vp.height) - TITLEBAR_HEIGHT).max(1.0),
+        };
+
+        Self {
+            controller,
+            focus_handle,
+            brightness_slider,
+            audio_volume_slider,
+            canvas_size,
+            corner: Default::default(),
+            saved_hud,
+            _subscriptions: vec![
+                ctrl_obs,
+                bright_sub,
+                vol_sub,
+                act_sub,
+                visibility_sub,
+                bounds_sub,
+                release_sub,
+            ],
+        }
+    }
+
+    fn dismiss_hud(&mut self, cx: &mut Context<Self>) {
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.hud_visible = false;
+            ctrl.sync_native_control_hooks();
+            cx.notify();
+        });
+    }
+
+    fn window_point_to_canvas(&self, pos: Point<Pixels>, titlebar_visible: bool) -> PointF {
+        let top_offset = if titlebar_visible {
+            TITLEBAR_HEIGHT
+        } else {
+            0.0
+        };
+        PointF {
+            x: f64::from(pos.x),
+            y: f64::from(pos.y) - top_offset,
+        }
+    }
+
+    fn map_wire_button(button: MouseButton) -> Option<WireMouseButton> {
+        match button {
+            MouseButton::Left => Some(WireMouseButton::Left),
+            MouseButton::Right => Some(WireMouseButton::Right),
+            MouseButton::Middle => Some(WireMouseButton::Middle),
+            MouseButton::Navigate(NavigationDirection::Back) => Some(WireMouseButton::X1),
+            MouseButton::Navigate(NavigationDirection::Forward) => Some(WireMouseButton::X2),
+        }
+    }
+
+    fn handle_canvas_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let titlebar_vis = self
+            .controller
+            .read(cx)
+            .fullscreen_chrome
+            .titlebar_visible();
+        let vp = window.viewport_size();
+        self.canvas_size = SizeF {
+            width: f64::from(vp.width).max(1.0),
+            height: (f64::from(vp.height) - if titlebar_vis { TITLEBAR_HEIGHT } else { 0.0 })
+                .max(1.0),
+        };
+
+        let pt = self.window_point_to_canvas(event.position, titlebar_vis);
+        let local_drag = event.pressed_button.is_some()
+            && !self.controller.read(cx).input_controller.pointer_down();
+
+        let (vw, vh, scale_mode) = {
+            let ctrl = self.controller.read(cx);
+            match &ctrl.current_frame {
+                Some(f) => (f.width, f.height, ctrl.scale_mode),
+                None => (0, 0, ctrl.scale_mode),
+            }
+        };
+
+        let video_rect = effective_video_rect(self.canvas_size, vw, vh, scale_mode);
+        let in_video = pt.y >= 0.0 && video_rect.contains(pt);
+
+        self.controller.update(cx, |ctrl, _| {
+            ctrl.update_pointer_state(in_video, false);
+            if local_drag || pt.y < 0.0 {
+                return;
+            }
+            let dragging = event.pressed_button.is_some();
+            if let Some(norm) =
+                normalized_video_point(pt, self.canvas_size, vw, vh, scale_mode, dragging)
+            {
+                if let Some(msg) = ctrl.input_controller.handle_mouse_move_abs(norm.x, norm.y) {
+                    ctrl.note_pointer_move(norm.x, norm.y, dragging);
+                    ctrl.host_client.send(msg);
+                }
+            }
+        });
+    }
+
+    fn handle_canvas_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let titlebar_vis = self
+            .controller
+            .read(cx)
+            .fullscreen_chrome
+            .titlebar_visible();
+        let pt = self.window_point_to_canvas(event.position, titlebar_vis);
+        if pt.y < 0.0 {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+
+        let (vw, vh, scale_mode) = {
+            let ctrl = self.controller.read(cx);
+            match &ctrl.current_frame {
+                Some(f) => (f.width, f.height, ctrl.scale_mode),
+                None => (0, 0, ctrl.scale_mode),
+            }
+        };
+
+        self.controller.update(cx, |ctrl, cx| {
+            // A click resumes a temporary ⌃⌥ release only. The click itself
+            // stays local, as does the unmatched release.
+            if ctrl.desired_control_state() == ControlState::ViewOnly {
+                if ctrl.resume_on_canvas_click
+                    && ctrl.host_link().is_connected()
+                    && ctrl.video_signal.has_signal()
+                    && event.button == MouseButton::Left
+                {
+                    ctrl.set_control_state(ControlState::Controlling);
+                    cx.notify();
+                }
+                return;
+            }
+
+            if let Some(wire_btn) = Self::map_wire_button(event.button) {
+                if let Some(norm) =
+                    normalized_video_point(pt, self.canvas_size, vw, vh, scale_mode, false)
+                {
+                    let msgs = ctrl.input_controller.handle_mouse_button(
+                        wire_btn,
+                        true,
+                        Some((norm.x, norm.y)),
+                    );
+                    if !msgs.is_empty() {
+                        ctrl.note_pointer_button(true);
+                    }
+                    ctrl.host_client.send_batch(msgs);
+                }
+            }
+        });
+    }
+
+    fn handle_canvas_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let titlebar_vis = self
+            .controller
+            .read(cx)
+            .fullscreen_chrome
+            .titlebar_visible();
+        let pt = self.window_point_to_canvas(event.position, titlebar_vis);
+
+        let (vw, vh, scale_mode) = {
+            let ctrl = self.controller.read(cx);
+            match &ctrl.current_frame {
+                Some(f) => (f.width, f.height, ctrl.scale_mode),
+                None => (0, 0, ctrl.scale_mode),
+            }
+        };
+
+        self.controller.update(cx, |ctrl, _| {
+            if let Some(wire_btn) = Self::map_wire_button(event.button) {
+                let pos = normalized_video_point(pt, self.canvas_size, vw, vh, scale_mode, true)
+                    .map(|p| (p.x, p.y));
+                let msgs = ctrl
+                    .input_controller
+                    .handle_mouse_button(wire_btn, false, pos);
+                if !msgs.is_empty() {
+                    ctrl.note_pointer_button(false);
+                }
+                ctrl.host_client.send_batch(msgs);
+            }
+        });
+    }
+
+    fn handle_canvas_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let titlebar_vis = self
+            .controller
+            .read(cx)
+            .fullscreen_chrome
+            .titlebar_visible();
+        let pt = self.window_point_to_canvas(event.position, titlebar_vis);
+        if pt.y < 0.0 {
+            return;
+        }
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Lines(p) => ((p.x * 120.0).round() as i32, (p.y * 120.0).round() as i32),
+            ScrollDelta::Pixels(p) => (
+                (f32::from(p.x) * 4.0).round() as i32,
+                (f32::from(p.y) * 4.0).round() as i32,
+            ),
+        };
+        self.controller.update(cx, |ctrl, _| {
+            if let Some(msg) = ctrl.input_controller.handle_mouse_wheel(dx, dy) {
+                ctrl.note_scroll();
+                ctrl.host_client.send(msg);
+            }
+        });
+    }
+
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ctrl = self.controller.read(cx);
+        let host = ctrl.session_host();
+        let host_name = host.map_or_else(|| "本地预览".to_string(), |h| h.host_name.clone());
+        let displays = host.map_or(&[][..], |host| ctrl.displays_for(host));
+        let selected_disp_id = host.and_then(|host| ctrl.display_id_for(host));
+        let fallback_disp_label = host.map(|h| ctrl.display_label_for(h)).unwrap_or_default();
+        let (signal, color, level) = link_summary(ctrl);
+        let hud_open = ctrl.hud_visible;
+        let is_fs = ctrl.fullscreen_chrome.is_fullscreen;
+
+        div()
+            .h(px(TITLEBAR_HEIGHT as f32))
+            .w_full()
+            .flex_shrink_0()
+            .bg(rgb(tokens::TITLEBAR_SESSION))
+            .border_b_1()
+            .border_color(rgb(tokens::BORDER))
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .pl(px(if is_fs { 16.0 } else { super::chrome::button_space(80.0, 16.0) }))
+            .pr(px(14.0))
+            // Return to Main Window (auto-disconnects Host)
+            .child(
+                Button::new("sess-btn-exit-desktop")
+                    .icon(Icon::new(LucideIcon::ArrowLeft).size(px(14.0)))
+                    .label("返回")
+                    .ghost()
+                    .small()
+                    .tooltip("退出桌面并断开主机")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.controller.update(cx, |ctrl, cx| {
+                            ctrl.exit_desktop_session("return_to_main", cx);
+                            ctrl.focus_main_window(cx);
+                        });
+                        window.remove_window();
+                    })),
+            )
+            // Device name
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(tokens::FG))
+                    .w(px(86.))
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(host_name),
+            )
+            .child(
+                div()
+                    .id("session-signal")
+                    .role(Role::Button)
+                    .aria_label(format!("连接状态，{signal}"))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(format!("连接状态 · {signal}"))
+                            .build(window, cx)
+                    })
+                    .aria_expanded(ctrl.status_open)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .hover(|s| s.bg(rgb(tokens::BORDER)))
+                    .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+                    .when(ctrl.status_open, |b| b.bg(rgb(tokens::BORDER)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.update(cx, |ctrl, cx| {
+                            ctrl.set_status_open(!ctrl.status_open);
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(2.))
+                            .children((0..3).map(|i| {
+                                div()
+                                    .w(px(3.5))
+                                    .h(px(5. + i as f32 * 4.))
+                                    .rounded(px(1.))
+                                    .bg(rgb(if i < level { color } else { 0xd4d4d8 }))
+                            })),
+                    )
+                    .when(level < 3, |b| {
+                        b.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(color))
+                                .child(signal),
+                        )
+                    }),
+            )
+            .when_some(host, |row, host| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .when(displays.is_empty(), |bar| {
+                            bar.child(
+                                div()
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(tokens::BG))
+                                    .border_1()
+                                    .border_color(rgb(tokens::BORDER))
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(tokens::FG))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(Icon::new(LucideIcon::Monitor).size(px(14.0)))
+                                    .child(fallback_disp_label),
+                            )
+                        })
+                        .children(displays.iter().enumerate().map(|(i, disp)| {
+                            let host_id = host.host_id.clone();
+                            let is_active = selected_disp_id == Some(disp.id.as_str())
+                                || (selected_disp_id.is_none() && i == 0);
+                            let disp_id = disp.id.clone();
+                            let label = format!("显示器 {}", i + 1);
+                            div()
+                                .id(SharedString::from(format!("sess-tab-disp-{i}")))
+                                .role(Role::Button)
+                                .aria_label(label.clone())
+                                .tab_index(0)
+                                .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .text_size(px(13.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .when(is_active, |t| {
+                                    t.bg(rgb(tokens::BG))
+                                        .border_1()
+                                        .border_color(rgb(tokens::BORDER))
+                                        .text_color(rgb(tokens::FG))
+                                })
+                                .when(!is_active, |t| {
+                                    t.text_color(rgb(tokens::SECONDARY_FG))
+                                        .hover(|h| h.bg(rgb(0xE4E4E7)))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.controller.update(cx, |ctrl, cx| {
+                                        ctrl.select_remote_display(&host_id, disp_id.clone());
+                                        cx.notify();
+                                    });
+                                }))
+                                .child(Icon::new(LucideIcon::Monitor).size(px(14.0)))
+                                .child(label)
+                        }))
+                        .min_w_0()
+                        .overflow_hidden(),
+                )
+            })
+            .child(div().flex_1())
+            // Fullscreen quick button (⌃⌘F)
+            .child(
+                Button::new("sess-btn-fullscreen")
+                    .accessibility_label("切换全屏")
+                    .icon(Icon::new(LucideIcon::Maximize2).size(px(14.0)))
+                    .ghost()
+                    .small()
+                    .tooltip(format!("切换全屏 ({})", super::chrome::FULLSCREEN.label))
+                    .on_click(cx.listener(|_, _, window, _| {
+                        corner::toggle(window);
+                    })),
+            )
+            // Control Center HUD toggle button (spec §8)
+            .child(
+                Button::new("sess-btn-hud-toggle")
+                    .accessibility_label("控制中心")
+                    .icon(Icon::new(LucideIcon::SlidersHorizontal).size(px(16.)))
+                    .ghost()
+                    .small()
+                    .tooltip(format!("控制中心 ({})", super::chrome::CONTROLS.label))
+                    .when(hud_open, |b| b.bg(rgb(tokens::BORDER)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.update(cx, |ctrl, cx| {
+                            ctrl.toggle_control_center();
+                            cx.notify();
+                        });
+                    })),
+            )
+    }
+
+    fn dismiss_status(&mut self, cx: &mut Context<Self>) {
+        self.controller.update(cx, |c, cx| {
+            c.set_status_open(false);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn connection_details(&self, cx: &Context<Self>) -> impl IntoElement {
+        let c = self.controller.read(cx);
+        let (label, color, _) = link_summary(c);
+        let host = c.session_host();
+        let network = c.is_network_video_selected();
+        let source = if network {
+            c.network_video_codec.map_or_else(
+                || "网络视频".into(),
+                |codec| format!("网络视频 · {}", codec.label()),
+            )
+        } else {
+            c.active_video_device()
+                .map_or_else(|| "无信号".into(), |d| d.name.clone())
+        };
+        let video = c.current_frame.as_ref().map_or_else(
+            || format!("{source} · 等待画面"),
+            |f| format!("{source} · {} × {}", f.width, f.height),
+        );
+        let fps = if network {
+            c.stream.output_fps
+        } else {
+            c.render_fps.max(c.capture_fps)
+        };
+        let rate = if network {
+            format!("{fps:.0} fps · {:.1} Mbps", c.network_video_bitrate_mbps)
+        } else {
+            format!("{fps:.0} fps")
+        };
+        let (link, rtt) = match c.host_link() {
+            HostLink::Connected { rtt_ms, transport } => (
+                format!(
+                    "{} · {}",
+                    transport.label_zh(),
+                    host.map_or_else(String::new, |h| h.route_label())
+                ),
+                rtt_ms.map_or_else(|| "已连接".into(), |v| format!("{v} ms")),
+            ),
+            HostLink::Connecting => ("正在连接".into(), String::new()),
+            HostLink::Disconnected => ("未连接".into(), String::new()),
+            HostLink::Error(_) => ("连接失败".into(), String::new()),
+        };
+        let action = if matches!(c.host_link(), HostLink::Error(_)) {
+            "重试连接"
+        } else if c.desired_control_state() == ControlState::Controlling {
+            "切到仅观看"
+        } else {
+            "开启控制"
+        };
+        let input_unavailable = c.host_link().is_connected() && !c.desktop_access.input;
+        let input = match c.effective_control_state() {
+            _ if input_unavailable => "Host 未开放键鼠",
+            ControlState::Controlling => "键鼠控制中",
+            ControlState::ViewOnly => "仅观看",
+            ControlState::Paused => "控制暂停",
+        };
+        let row = |title: &'static str, description: String, metric: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(rgb(0xf4f4f5))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(title)
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(tokens::MUTED_FG))
+                                .truncate()
+                                .child(description),
+                        ),
+                )
+                .child(div().flex_shrink_0().child(metric))
+        };
+        let audio_delay = c
+            .audio_snapshot
+            .telemetry
+            .as_ref()
+            .map_or_else(String::new, |t| {
+                format!("{:.0} ms", t.estimated_total_latency_ms)
+            });
+        let panel = div()
+            .id("connection-details")
+            .absolute()
+            .left(px(254.))
+            .top(px(50.))
+            .w(px(320.))
+            .occlude()
+            .bg(rgb(tokens::BG))
+            .text_color(rgb(tokens::FG))
+            .text_size(px(13.))
+            .shadow_lg()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(tokens::BORDER))
+            .px(px(16.))
+            .pb(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .py(px(12.))
+                    .items_center()
+                    .justify_between()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("连接状态")
+                    .child(div().text_color(rgb(color)).child(label)),
+            )
+            .child(row("视频", video, rate))
+            .child(row("音频", c.session_audio_summary_zh(), audio_delay))
+            .child(row("主机", link, rtt))
+            .when_some(
+                if let HostLink::Error(err) = c.host_link() {
+                    Some(err.clone())
+                } else {
+                    None
+                },
+                |d, e| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(tokens::DANGER_FG))
+                            .child(e),
+                    )
+                },
+            )
+            .child(
+                row("键鼠", input.into(), String::new()).when(host.is_some() && !input_unavailable, |r| {
+                    r.child(
+                        Button::new("session-control")
+                            .label(action)
+                            .outline()
+                            .small()
+                            .disabled(c.host_link().is_connecting())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    if matches!(ctrl.host_link(), HostLink::Error(_)) {
+                                        ctrl.retry_host_connection();
+                                    } else if !ctrl.host_link().is_connecting() {
+                                        let next = if ctrl.desired_control_state()
+                                            == ControlState::Controlling
+                                        {
+                                            ControlState::ViewOnly
+                                        } else {
+                                            ControlState::Controlling
+                                        };
+                                        ctrl.set_control_state(next);
+                                    }
+                                    cx.notify();
+                                });
+                                this.dismiss_status(cx);
+                            })),
+                    )
+                }),
+            )
+            .child(row(
+                "会话时长",
+                host.map_or("本地预览", |h| &h.host_name).into(),
+                format_duration_hms(c.session_elapsed_secs()),
+            ));
+        let close = |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            cx.stop_propagation();
+            this.dismiss_status(cx)
+        };
+        div()
+            .id("connection-shield")
+            .absolute()
+            .inset_0()
+            .block_mouse_except_scroll()
+            .on_click(cx.listener(close))
+            .on_aux_click(cx.listener(close))
+            .child(panel)
+    }
+
+    fn render_hud_panel(&self, cx: &mut Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let host_link = ctrl.host_link().clone();
+        let host_connected = host_link.is_connected();
+        let host_connecting = host_link.is_connecting();
+        let scale_mode = ctrl.scale_mode;
+        let brightness_pct = (ctrl.brightness * 100.0).round() as u32;
+        let forward_sys = ctrl.forward_system_shortcuts;
+        let rel_mouse = ctrl.relative_mouse_mode;
+        let hide_cursor = ctrl.cursor_state.hide_local_cursor_enabled;
+
+        let network_active = ctrl.network_video_active();
+        let network_selected = ctrl.is_network_video_selected();
+        let network_avail = ctrl.network_video_availability();
+        let network_status_note = ctrl.network_video_status_note.clone();
+
+        let audio = ctrl.audio_snapshot.clone();
+        let audio_detail = ctrl.session_audio_detail_zh();
+        let quality = ctrl.audio_quality();
+        let actual_audio = ctrl
+            .actual_audio
+            .clone()
+            .unwrap_or_else(|| "等待音频".into());
+        let limit = ctrl.video_policy().max_mbps;
+        let limit_label = limit.map_or_else(|| "自动".to_owned(), |v| format!("{v} Mbps"));
+        let limit_hint = if network_active && !ctrl.host_video_policy {
+            "主机版本不支持限速，设置仅保存到本机"
+        } else if ctrl.video_policy().game {
+            "游戏优先保帧率，带宽不足时降低画质"
+        } else if ctrl.sync_snapshot.effective_mode == EffectiveSyncMode::Office {
+            "办公优先保文字清晰，带宽不足时降低帧率"
+        } else {
+            "影音优先保画质，带宽不足时降低帧率"
+        };
+        let app_scene = ctrl
+            .app_scene
+            .filter(|_| ctrl.effective_control_state() == ControlState::Controlling);
+        let sync_snap = ctrl.sync_snapshot;
+        let sync_policy = sync_snap.policy;
+        let sync_status_right = match (sync_snap.validity.is_valid(), sync_snap.offset_ms) {
+            (true, Some(off)) => format!("时差 {off:+.1} ms"),
+            _ => sync_snap.validity.label_zh().to_string(),
+        };
+        let sync_hint_zh = match (sync_policy, sync_snap.effective_mode) {
+            (SyncModePolicy::Auto, EffectiveSyncMode::Office) => {
+                "自动 · 当前办公（清晰优先，无额外画面缓冲）"
+            }
+            (SyncModePolicy::Auto, EffectiveSyncMode::Game) if ctrl.host_scene => {
+                "自动 · 主机识别为游戏（低延迟）"
+            }
+            (SyncModePolicy::Auto, EffectiveSyncMode::Game) => "自动 · 当前游戏低延迟（相对鼠标）",
+            (SyncModePolicy::Auto, EffectiveSyncMode::Media) if ctrl.host_scene => {
+                "自动 · 主机识别为影音（平滑音画对齐）"
+            }
+            (SyncModePolicy::Auto, EffectiveSyncMode::Media) => {
+                "自动 · 当前影音同步（平滑音画对齐）"
+            }
+            (SyncModePolicy::Game, _) => "已锁定游戏模式（零额外画面缓冲）",
+            (SyncModePolicy::Media, _) => "已锁定影音模式（有上限平滑缓冲）",
+        };
+        div()
+            .w_full()
+            .p(px(16.0))
+            .text_color(rgb(0xF4F4F5))
+            .text_size(px(13.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .when_some(ctrl.session_host(), |panel, host| {
+                panel
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xA1A1AA))
+                                    .child("显示器"),
+                            )
+                            .child(preferences::displays(
+                                &self.controller,
+                                host,
+                                Surface::Session,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(if host_connected && !ctrl.desktop_access.clipboard {
+                                "Host 不支持剪贴板同步"
+                            } else {
+                                "剪贴板同步"
+                            })
+                            .child(preferences::clipboard(
+                                &self.controller,
+                                host,
+                                Surface::Session,
+                                cx,
+                            )),
+                    )
+            })
+            // Video source
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xA1A1AA))
+                            .child("视频源"),
+                    )
+                    .child(preferences::video_sources(
+                        &self.controller,
+                        Surface::Session,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(if network_status_note.is_some() {
+                                0xFDE68A
+                            } else {
+                                0xA1A1AA
+                            }))
+                            .child(
+                                if let Some(missing) = ctrl.missing_source(Surface::Session) {
+                                    missing
+                                } else if let Some(note) = network_status_note {
+                                    note
+                                } else if network_active {
+                                    "硬件解码视频 · 低延迟网络音频".to_string()
+                                } else if network_selected {
+                                    if host_connecting {
+                                        "正在连接视频和音频…".to_string()
+                                    } else {
+                                        "已选网络视频，连接主机后自动开始 4K60 串流".to_string()
+                                    }
+                                } else {
+                                    match &network_avail {
+                                        NetworkVideoAvailability::ReadyConnected { .. } => {
+                                            "已连接主机，可随时在采集卡与网络视频间切换".to_string()
+                                        }
+                                        NetworkVideoAvailability::ReadyOnConnect { .. } => {
+                                            "点击「网络视频」将自动连接并开始 4K60 串流".to_string()
+                                        }
+                                        NetworkVideoAvailability::Unavailable { reason } => {
+                                            reason.clone()
+                                        }
+                                    }
+                                },
+                            ),
+                    ),
+            )
+            // 3. Picture: Fit / 1:1 + Brightness Slider (spec §8)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xA1A1AA))
+                            .child("画面"),
+                    )
+                    .child(
+                        div()
+                            .p(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0xFFFFFF14))
+                            .flex()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("hud-scale-fit")
+                                    .role(Role::Button)
+                                    .aria_label("适应窗口")
+                                    .tab_index(0)
+                                    .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(scale_mode == ScaleMode::FitWindow, |el| {
+                                        el.bg(rgba(0xFFFFFFEB))
+                                            .text_color(rgb(tokens::FG))
+                                            .font_weight(FontWeight::MEDIUM)
+                                    })
+                                    .when(scale_mode != ScaleMode::FitWindow, |el| {
+                                        el.text_color(rgb(0xE4E4E7))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.edit_profile(Surface::Session, |p| {
+                                                p.original_scale = false
+                                            });
+                                            cx.notify();
+                                        });
+                                    }))
+                                    .child("适应窗口"),
+                            )
+                            .child(
+                                div()
+                                    .id("hud-scale-1to1")
+                                    .role(Role::Button)
+                                    .aria_label("原始像素")
+                                    .tab_index(0)
+                                    .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(scale_mode == ScaleMode::Original1to1, |el| {
+                                        el.bg(rgba(0xFFFFFFEB))
+                                            .text_color(rgb(tokens::FG))
+                                            .font_weight(FontWeight::MEDIUM)
+                                    })
+                                    .when(scale_mode != ScaleMode::Original1to1, |el| {
+                                        el.text_color(rgb(0xE4E4E7))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.edit_profile(Surface::Session, |p| {
+                                                p.original_scale = true
+                                            });
+                                            cx.notify();
+                                        });
+                                    }))
+                                    .child("1 : 1 原始像素"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(div().w(px(38.0)).text_color(rgb(0xD4D4D8)).child("亮度"))
+                            .child(
+                                div().flex_1().child(
+                                    Slider::new(&self.brightness_slider)
+                                        .bg(rgb(0x93c5fd))
+                                        .accessibility_label("亮度"),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(38.0))
+                                    .text_right()
+                                    .font_family(crate::ui::chrome::MONOSPACE)
+                                    .text_color(rgb(0xD4D4D8))
+                                    .child(format!("{brightness_pct}%")),
+                            ),
+                    ),
+            )
+            // 4. Audio Passthrough Strip (Mute + Volume + Live dB + Warnings)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(12.0)).text_color(rgb(0xA1A1AA)).child(
+                                if audio.is_network_audio() || network_selected {
+                                    "网络音频"
+                                } else {
+                                    "音频直通"
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xD4D4D8))
+                                    .truncate()
+                                    .max_w(px(245.0))
+                                    .child(audio_detail),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("hud-audio-mute")
+                                    .role(Role::Button)
+                                    .aria_label("切换静音")
+                                    .tab_index(0)
+                                    .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(if audio.effective_muted {
+                                        0xDC2626B0
+                                    } else {
+                                        0xFFFFFF18
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.toggle_audio_mute();
+                                            cx.notify();
+                                        });
+                                    }))
+                                    .child(
+                                        Icon::new(if audio.effective_muted {
+                                            LucideIcon::VolumeX
+                                        } else {
+                                            LucideIcon::Volume2
+                                        })
+                                        .size(px(14.0)),
+                                    ),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    Slider::new(&self.audio_volume_slider)
+                                        .bg(rgb(0x93c5fd))
+                                        .accessibility_label("音量"),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(36.0))
+                                    .text_right()
+                                    .font_family(crate::ui::chrome::MONOSPACE)
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0xD4D4D8))
+                                    .child(format!("{}%", (audio.volume * 100.0).round() as u32)),
+                            ),
+                    )
+                    .when_some(
+                        audio
+                            .hdmi_silence_warning()
+                            .or_else(|| audio.monitor_output_warning()),
+                        |col, warn| {
+                            col.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xFBBF2426))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xFDE68A))
+                                    .child(warn),
+                            )
+                        },
+                    ),
+            )
+            // Network audio quality, saved for this Host
+            .when(network_selected, |hud| {
+                use crate::model::store::NetworkAudioQuality as Quality;
+                let choices = [
+                    ("自动", Quality::Auto),
+                    ("PCM", Quality::Pcm),
+                    ("Opus 128", Quality::Opus),
+                    ("Opus 256", Quality::OpusHigh),
+                ];
+                hud.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(0xA1A1AA))
+                                        .child("音质"),
+                                )
+                                .child(div().text_size(px(11.0)).child(actual_audio)),
+                        )
+                        .child(div().flex().gap(px(4.0)).children(
+                            choices.into_iter().enumerate().map(|(index, (label, value))| {
+                                hud_choice(
+                                    ("audio-quality", index),
+                                    format!("音质 {label}"),
+                                    label,
+                                    quality == value,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.set_audio_quality(value, cx)
+                                        });
+                                    },
+                                ))
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xA1A1AA))
+                                .child("按主机保存 · 仅在确认局域网直连时使用无损 PCM"),
+                        ),
+                )
+            })
+            // 4b. AV Sync Mode Selector (Auto default + manual Game / Media lock; Chinese UI, zero library names)
+            .when(network_selected, |hud| {
+                hud.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(0xA1A1AA))
+                                        .child("同步模式"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_family(crate::ui::chrome::MONOSPACE)
+                                        .text_color(rgb(if sync_snap.validity.is_valid() {
+                                            0x86EFAC
+                                        } else {
+                                            0xA1A1AA
+                                        }))
+                                        .child(sync_status_right),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p(px(3.0))
+                                .rounded(px(8.0))
+                                .bg(rgba(0xFFFFFF14))
+                                .flex()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("hud-sync-auto")
+                                        .role(Role::Button)
+                                        .aria_label("自动同步")
+                                        .tab_index(0)
+                                        .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                                        .flex_1()
+                                        .h(px(30.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .when(sync_policy == SyncModePolicy::Auto, |el| {
+                                            el.bg(rgba(0xFFFFFFEB))
+                                                .text_color(rgb(tokens::FG))
+                                                .font_weight(FontWeight::MEDIUM)
+                                        })
+                                        .when(sync_policy != SyncModePolicy::Auto, |el| {
+                                            el.text_color(rgb(0xE4E4E7))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.set_sync_mode_policy(SyncModePolicy::Auto, cx);
+                                            });
+                                        }))
+                                        .child("自动"),
+                                )
+                                .child(
+                                    div()
+                                        .id("hud-sync-game")
+                                        .role(Role::Button)
+                                        .aria_label("游戏模式")
+                                        .tab_index(0)
+                                        .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                                        .flex_1()
+                                        .h(px(30.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .when(sync_policy == SyncModePolicy::Game, |el| {
+                                            el.bg(rgba(0xFFFFFFEB))
+                                                .text_color(rgb(tokens::FG))
+                                                .font_weight(FontWeight::MEDIUM)
+                                        })
+                                        .when(sync_policy != SyncModePolicy::Game, |el| {
+                                            el.text_color(rgb(0xE4E4E7))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.set_sync_mode_policy(SyncModePolicy::Game, cx);
+                                            });
+                                        }))
+                                        .child("游戏"),
+                                )
+                                .child(
+                                    div()
+                                        .id("hud-sync-media")
+                                        .role(Role::Button)
+                                        .aria_label("影音模式")
+                                        .tab_index(0)
+                                        .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                                        .flex_1()
+                                        .h(px(30.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .when(sync_policy == SyncModePolicy::Media, |el| {
+                                            el.bg(rgba(0xFFFFFFEB))
+                                                .text_color(rgb(tokens::FG))
+                                                .font_weight(FontWeight::MEDIUM)
+                                        })
+                                        .when(sync_policy != SyncModePolicy::Media, |el| {
+                                            el.text_color(rgb(0xE4E4E7))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.set_sync_mode_policy(
+                                                    SyncModePolicy::Media,
+                                                    cx,
+                                                );
+                                            });
+                                        }))
+                                        .child("影音"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xA1A1AA))
+                                .child(sync_hint_zh),
+                        )
+                        .when_some(app_scene, |col, app| {
+                            let choices = [
+                                ("办公", Some(Scene::Office)),
+                                ("游戏", Some(Scene::Game)),
+                                ("影音", Some(Scene::Media)),
+                                ("取消记忆", None),
+                            ];
+                            col.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xA1A1AA))
+                                    .child("记住当前应用 · 仅在自动模式下生效"),
+                            )
+                            .child(div().flex().gap(px(4.0)).children(
+                                choices.into_iter().enumerate().map(|(index, (label, mode))| {
+                                    hud_choice(
+                                        ("app-scene", index),
+                                        format!("当前应用 {label}"),
+                                        label,
+                                        mode.is_some() && app.mode == mode,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.controller.read(cx).remember_scene(app.token, mode);
+                                    }))
+                                }),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(6.0))
+                                .child("最大视频码率")
+                                .child(div().text_size(px(12.0)).child(limit_label)),
+                        )
+                        .child(
+                            div().flex().gap(px(4.0)).children(
+                                [
+                                    ("自动", None),
+                                    ("6", Some(6)),
+                                    ("12", Some(12)),
+                                    ("25", Some(25)),
+                                    ("45", Some(45)),
+                                    ("−1", Some(limit.unwrap_or(45) - 1)),
+                                    ("+1", Some(limit.unwrap_or(45) + 1)),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (label, value))| {
+                                    div()
+                                        .id(("video-limit", index))
+                                        .role(Role::Button)
+                                        .aria_label(format!("最大视频码率 {label}"))
+                                        .tab_index(0)
+                                        .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                                        .flex_1()
+                                        .h(px(26.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(rgba(if limit == value && index < 5 {
+                                            0xFFFFFF40
+                                        } else {
+                                            0xFFFFFF14
+                                        }))
+                                        .hover(|s| s.bg(rgba(0xFFFFFF33)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.set_video_limit(value, cx)
+                                            });
+                                        }))
+                                        .child(label)
+                                }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xA1A1AA))
+                                .child("按主机保存 · 2–45 Mbps · 可用带宽低时自动下调"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xA1A1AA))
+                                .child(limit_hint),
+                        ),
+                )
+            })
+            // 5. Input Switches (spec §8)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xA1A1AA))
+                            .pb(px(4.0))
+                            .child("输入"),
+                    )
+                    .child(
+                        div()
+                            .h(px(32.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child("转发系统快捷键")
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(0xA1A1AA))
+                                            .child(super::chrome::SYSTEM_KEYS),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("hud-sw-syskeys")
+                                    .accessibility_label("转发系统快捷键")
+                                    .checked(forward_sys)
+                                    .color(rgb(0x3B82F6))
+                                    .disabled(!host_connected || !ctrl.desktop_access.input)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        let v = *checked;
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.edit_profile(Surface::Session, |p| {
+                                                p.forward_shortcuts = v
+                                            });
+                                            cx.notify();
+                                        });
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(32.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child("隐藏本地光标（远端光标）")
+                            .child(
+                                Switch::new("hud-sw-hidecursor")
+                                    .accessibility_label("隐藏本地光标")
+                                    .checked(hide_cursor)
+                                    .color(rgb(0x3B82F6))
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        let v = *checked;
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.edit_profile(Surface::Session, |p| {
+                                                p.hide_cursor = v
+                                            });
+                                            cx.notify();
+                                        });
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(32.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child("相对鼠标（游戏）")
+                            .child(
+                                Switch::new("hud-sw-relmouse")
+                                    .accessibility_label("相对鼠标")
+                                    .checked(rel_mouse)
+                                    .color(rgb(0x3B82F6))
+                                    .disabled(!host_connected || !ctrl.desktop_access.input)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        let v = *checked;
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.set_relative_mouse_mode(v, cx);
+                                        });
+                                    })),
+                            ),
+                    ),
+            )
+            .when(network_selected, |hud| {
+                hud.child(
+                    div()
+                        .h(px(30.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("显示性能统计")
+                        .child(
+                            Switch::new("hud-stats")
+                                .accessibility_label("显示性能统计")
+                                .checked(ctrl.show_stats)
+                                .color(rgb(0x3B82F6))
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    this.controller.update(cx, |ctrl, cx| {
+                                        ctrl.edit_profile(Surface::Session, |p| {
+                                            p.show_stats = *checked
+                                        });
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
+                )
+            })
+            .when(
+                ctrl.effective_control_state() == ControlState::Controlling,
+                |panel| {
+                    panel.child(
+                        div()
+                            .id("hud-btn-cad")
+                            .role(Role::Button)
+                            .aria_label("Ctrl + Alt + Del")
+                            .tab_index(0)
+                            .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                            .w_full()
+                            .h(px(32.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(0xFFFFFF10))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF29))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .cursor_pointer()
+                            .hover(|h| h.bg(rgba(0xFFFFFF20)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.send_ctrl_alt_del();
+                                    cx.notify();
+                                });
+                            }))
+                            .child("Ctrl + Alt + Del"),
+                    )
+                },
+            )
+            .when(
+                ctrl.fullscreen_chrome.is_fullscreen && ctrl.session_host().is_some()
+                    && (!host_connected || ctrl.desktop_access.input),
+                |panel| {
+                    let retry = matches!(ctrl.host_link(), HostLink::Error(_));
+                    let controlling = ctrl.desired_control_state() == ControlState::Controlling;
+                    panel.child(
+                        Button::new("fullscreen-control")
+                            .w_full()
+                            .outline()
+                            .label(if retry {
+                                "重试连接"
+                            } else if controlling {
+                                "切到仅观看"
+                            } else {
+                                "开启控制"
+                            })
+                            .disabled(host_connecting)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controller.update(cx, |c, cx| {
+                                    if retry {
+                                        c.retry_host_connection();
+                                    } else {
+                                        c.set_control_state(if controlling {
+                                            ControlState::ViewOnly
+                                        } else {
+                                            ControlState::Controlling
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                },
+            )
+    }
+
+    fn exit_footer(&self, cx: &Context<Self>) -> Div {
+        let ctrl = self.controller.read(cx);
+        let connected = ctrl.host_link().is_connected() || ctrl.host_link().is_connecting();
+        div()
+            .flex_none()
+            .p(px(14.))
+            .border_t_1()
+            .border_color(tokens::hud_border())
+            .child(
+                div()
+                    .id("hud-btn-exit-desktop")
+                    .role(Role::Button)
+                    .aria_label(if connected {
+                        "退出桌面并断开主机"
+                    } else {
+                        "退出桌面"
+                    })
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(36.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(rgb(tokens::DANGER))
+                    .text_color(rgb(0xffffff))
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(|s| s.bg(rgb(tokens::DANGER_FG)))
+                    .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
+                    .child(if connected {
+                        "退出桌面并断开主机"
+                    } else {
+                        "退出桌面"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.controller.update(cx, |ctrl, cx| {
+                            ctrl.exit_desktop_session("hud_exit_desktop", cx);
+                            ctrl.focus_main_window(cx);
+                        });
+                        window.remove_window();
+                    })),
+            )
+    }
+}
+
+fn link_summary(c: &AppController) -> (&'static str, u32, usize) {
+    match c.host_link() {
+        HostLink::Error(_) => ("已断开", tokens::DANGER_FG, 1),
+        HostLink::Connecting => ("连接中", tokens::WARNING_FG, 2),
+        HostLink::Disconnected
+            if c.desired_control_state() == ControlState::ViewOnly
+                && !c.is_network_video_selected() =>
+        {
+            ("本地观看", tokens::SECONDARY_FG, 2)
+        }
+        HostLink::Disconnected => ("已断开", tokens::DANGER_FG, 1),
+        HostLink::Connected { rtt_ms, .. }
+            if rtt_ms.is_some_and(|ms| ms >= 150)
+                || (c.network_video_active()
+                    && (c.stream.holding
+                // Still desktops send very few frames. Only flag a low
+                // presentation rate while media is actively arriving.
+                || (c.network_video_bitrate_mbps >= 1.0
+                    && c.stream.output_fps > 0.0 && c.stream.output_fps < 15.0))) =>
+        {
+            ("不稳定", tokens::WARNING_FG, 2)
+        }
+        HostLink::Connected { .. } if !c.video_signal.has_signal() => {
+            ("等待画面", tokens::WARNING_FG, 2)
+        }
+        HostLink::Connected { .. } => ("良好", 0x15803d, 3),
+    }
+}
+
+impl Focusable for SessionWindowView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SessionWindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_fullscreen(window, cx);
+        self.controller
+            .update(cx, |ctrl, _| ctrl.draw_paced_frame(window));
+        let ctrl = self.controller.read(cx);
+        let is_fs = ctrl.fullscreen_chrome.is_fullscreen;
+        let titlebar_visible = ctrl.fullscreen_chrome.titlebar_visible();
+        let hud_visible = ctrl.hud_visible;
+        let status_open = ctrl.status_open && !hud_visible && !is_fs;
+        let show_release_hint = ctrl.release_hint_visible();
+        let scale_mode = ctrl.scale_mode;
+        let brightness = ctrl.brightness;
+        let toast = ctrl.session_toast.clone();
+        let host_connecting = ctrl.host_link().is_connecting();
+        let host_disconnected_error = matches!(ctrl.host_link(), HostLink::Error(_));
+        let host_name = ctrl
+            .session_host()
+            .map(|h| h.host_name.clone())
+            .unwrap_or_else(|| "Host".to_string());
+        let frame_pb = ctrl
+            .current_frame
+            .as_ref()
+            .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
+        let network_selected = ctrl.is_network_video_selected();
+        let network_active = ctrl.network_video_active();
+        let holding = network_active && ctrl.stream.holding;
+        let stats = (ctrl.show_stats && network_active).then(|| ctrl.stream.overlay.clone());
+        if network_active && let Some(f) = &ctrl.current_frame {
+            ctrl.stream.observe(
+                crate::bridge::display::frame_id(&f.pixel_buffer),
+                f.sequence,
+                f.pts_us,
+                f.hold_ms,
+                &ctrl.host_client,
+                &ctrl.av_sync,
+                &ctrl.bridge,
+            );
+        }
+        let no_desktop = ctrl.host_link().is_connected() && !ctrl.desktop_access.available;
+        let signal_desc = if no_desktop {
+            "已连接 Host，当前未共享桌面".into()
+        } else if let Some(missing) = ctrl.missing_source(Surface::Session) {
+            missing
+        } else if network_selected {
+            if host_connecting {
+                format!("正在连接 {host_name} 并启动 4K60 网络视频…")
+            } else if network_active {
+                ctrl.network_video_status_note
+                    .clone()
+                    .unwrap_or_else(|| "正在等待主机画面…".into())
+            } else {
+                "已选网络视频，等待连接主机".to_string()
+            }
+        } else {
+            ctrl.video_signal.short_tag_zh()
+        };
+        let empty_hint = if no_desktop {
+            "请在 Host 端开启共享，或返回主窗口打开独立终端（需另行授权）"
+        } else if network_selected {
+            "可在控制中心切换视频源"
+        } else {
+            "可在控制中心或设备设置切换视频源"
+        };
+
+        let vp = window.viewport_size();
+        self.canvas_size = SizeF {
+            width: f64::from(vp.width).max(1.0),
+            height: (f64::from(vp.height)
+                - if titlebar_visible {
+                    TITLEBAR_HEIGHT
+                } else {
+                    0.0
+                })
+            .max(1.0),
+        };
+
+        let dim_alpha = ((1.0 - brightness).clamp(0.0, 0.8) * 255.0).round() as u32;
+        let dim_color = rgba(dim_alpha);
+
+        div()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(tokens::VIDEO_BLACK))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.controller.read(cx).status_open {
+                    this.dismiss_status(cx);
+                    window.focus(&this.focus_handle, cx);
+                    return;
+                }
+                // Esc closes HUD when HUD is open (spec §8).
+                if ev.keystroke.key == "escape" && this.controller.read(cx).hud_visible {
+                    this.dismiss_hud(cx);
+                    window.focus(&this.focus_handle, cx);
+                    return;
+                }
+                // Cmd+W cleanly exits desktop when not actively forwarding keys to Windows.
+                if super::chrome::is_close_shortcut(&ev.keystroke)
+                    && !this
+                        .controller
+                        .read(cx)
+                        .input_controller
+                        .is_forwarding_active()
+                {
+                    this.controller.update(cx, |ctrl, cx| {
+                        ctrl.exit_desktop_session("cmd_w_close", cx);
+                        ctrl.focus_main_window(cx);
+                    });
+                    window.remove_window();
+                }
+            }))
+            .when(titlebar_visible, |root| {
+                root.child(self.render_titlebar(cx))
+            })
+            // Main Video Canvas Surface
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .bg(rgb(if frame_pb.is_some() {
+                        tokens::VIDEO_BLACK
+                    } else {
+                        tokens::VIDEO_SURFACE
+                    }))
+                    // 1. Bottom Layer: Zero-copy CVPixelBuffer Metal Surface (ObjectFit::Contain or 1:1)
+                    .child(match frame_pb {
+                        Some((pb, w, h)) => match scale_mode {
+                            ScaleMode::FitWindow => video_surface(pb)
+                                .object_fit(ObjectFit::Contain)
+                                .size_full()
+                                .into_any_element(),
+                            ScaleMode::Original1to1 => div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .child(
+                                    video_surface(pb)
+                                        .object_fit(ObjectFit::None)
+                                        .w(px(w as f32))
+                                        .h(px(h as f32)),
+                                )
+                                .into_any_element(),
+                        },
+                        None => div()
+                            .size_full()
+                            .when(
+                                hud_visible && !is_fs && self.canvas_size.width < 1000.,
+                                |empty| empty.pr(px((HUD_WIDTH + HUD_MARGIN) as f32)),
+                            )
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.0))
+                            .text_color(rgb(0xA1A1AA))
+                            .child(
+                                Icon::new(LucideIcon::Video)
+                                    .size(px(32.0))
+                                    .text_color(rgb(0x71717A)),
+                            )
+                            .child(div().text_size(px(15.0)).child(signal_desc))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0x71717A))
+                                    .child(empty_hint),
+                            )
+                            .into_any_element(),
+                    })
+                    // 2. Local brightness dimmer scrim (local display only)
+                    .when(dim_alpha > 0, |canvas| {
+                        canvas.child(div().absolute().inset_0().bg(dim_color))
+                    })
+                    .child(
+                        div()
+                            .id("session-input")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_move(cx.listener(Self::handle_canvas_mouse_move))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(Self::handle_canvas_mouse_down),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(Self::handle_canvas_mouse_down),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(Self::handle_canvas_mouse_down),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(Self::handle_canvas_mouse_up),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                cx.listener(Self::handle_canvas_mouse_up),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Middle,
+                                cx.listener(Self::handle_canvas_mouse_up),
+                            )
+                            .on_scroll(cx.listener(Self::handle_canvas_scroll)),
+                    )
+                    .when(holding, |canvas| {
+                        canvas.child(
+                            div()
+                                .absolute()
+                                .left(px(16.))
+                                .top(px(16.))
+                                .bg(tokens::hud_bg())
+                                .text_color(rgb(0xf8fafc))
+                                .rounded(px(12.))
+                                .px(px(12.))
+                                .py(px(6.))
+                                .text_size(px(13.))
+                                .child("画面暂时停滞，正在恢复…"),
+                        )
+                    })
+                    // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)
+                    .when(host_connecting && toast.is_none(), |canvas| {
+                        canvas.child(
+                            div()
+                                .absolute()
+                                .top(px(16.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .h(px(36.0))
+                                        .px(px(14.0))
+                                        .rounded(px(18.0))
+                                        .bg(tokens::hud_bg())
+                                        .border_1()
+                                        .border_color(tokens::hud_border())
+                                        .text_color(rgb(0xF4F4F5))
+                                        .text_size(px(13.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
+                                        .child(format!("正在连接 {host_name}…")),
+                                ),
+                        )
+                    })
+                    // 3b. Lightweight disconnect / error toast with Retry (visible EVEN in fullscreen!)
+                    .when_some(toast, |canvas, notice| {
+                        let accent = match notice.level {
+                            NoticeLevel::Error => tokens::DANGER,
+                            NoticeLevel::Warning => tokens::WARNING,
+                            NoticeLevel::Success => tokens::SUCCESS,
+                            NoticeLevel::Info => tokens::PRIMARY,
+                        };
+                        canvas.child(
+                            div()
+                                .absolute()
+                                .top(px(16.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .h(px(36.0))
+                                        .px(px(14.0))
+                                        .rounded(px(18.0))
+                                        .bg(tokens::hud_bg())
+                                        .border_1()
+                                        .border_color(tokens::hud_border())
+                                        .text_color(rgb(0xF4F4F5))
+                                        .text_size(px(13.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(status_dot(accent, 7.0))
+                                        .child(notice.message)
+                                        .when(host_disconnected_error, |pill| {
+                                            pill.child(
+                                                div()
+                                                    .id("toast-btn-reconnect")
+                                                    .px(px(10.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(tokens::PRIMARY))
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.controller.update(cx, |ctrl, cx| {
+                                                            ctrl.retry_host_connection();
+                                                            cx.notify();
+                                                        });
+                                                    }))
+                                                    .child("重试"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("toast-btn-dismiss")
+                                                .cursor_pointer()
+                                                .text_color(rgb(0xA1A1AA))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.controller.update(cx, |ctrl, cx| {
+                                                        ctrl.session_toast = None;
+                                                        cx.notify();
+                                                    });
+                                                }))
+                                                .child(Icon::new(LucideIcon::X).size(px(14.0))),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(stats, |canvas, text| {
+                        canvas.child(
+                            div()
+                                .absolute()
+                                .left(px(14.))
+                                .top(px(14.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(rgba(0x101014D9))
+                                .text_color(rgb(0xFAFAFA))
+                                .text_size(px(12.))
+                                .child(text),
+                        )
+                    })
+                    // 5. Release Hint Capsule (bottom: 64px, 3s after entering Controlling, spec §8)
+                    .when(show_release_hint, |canvas| {
+                        canvas.child(
+                            div()
+                                .absolute()
+                                .bottom(px(64.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .h(px(36.0))
+                                        .px(px(14.0))
+                                        .rounded(px(18.0))
+                                        .bg(tokens::hud_bg())
+                                        .border_1()
+                                        .border_color(tokens::hud_border())
+                                        .text_color(rgb(0xE4E4E7))
+                                        .text_size(px(13.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child("按")
+                                        .children(super::chrome::RELEASE_KEYS.map(Kbd::label))
+                                        .child(format!("把鼠标键盘交还给{}{}", if cfg!(target_os = "macos") { " " } else { "" }, super::chrome::THIS_COMPUTER)),
+                                ),
+                        )
+                    })
+                    // Local controls are occluding siblings of the input
+                    // surface, never children of the forwarding listener.
+                    .when(is_fs, |canvas| canvas.child(self.corner_button(cx))),
+            )
+            .when(status_open, |root| root.child(self.connection_details(cx)))
+            .when(hud_visible, |root| {
+                let max_h = (self.canvas_size.height - 2. * HUD_MARGIN).max(100.) as f32;
+                root.child(hud_layer(
+                    div()
+                        .id("session-control-center")
+                        .max_h(px(max_h))
+                        .rounded(px(12.))
+                        .shadow_xl()
+                        .bg(tokens::hud_bg())
+                        .border_1()
+                        .border_color(tokens::hud_border())
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                            if *inside {
+                                this.controller
+                                    .update(cx, |ctrl, _| ctrl.enter_local_controls());
+                            }
+                        }))
+                        .when(!is_fs, |panel| {
+                            panel.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(16.))
+                                    .h(px(44.))
+                                    .border_b_1()
+                                    .border_color(tokens::hud_border())
+                                    .text_color(rgb(0xfafafa))
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("控制中心")
+                                    .child(
+                                        div()
+                                            .id("close-controls")
+                                            .role(Role::Button)
+                                            .aria_label("关闭控制中心")
+                                            .tab_index(0)
+                                            .size(px(26.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba(0xffffff29)))
+                                            .focus_visible(|s| s.bg(rgb(tokens::PRIMARY)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.dismiss_hud(cx);
+                                                window.focus(&this.focus_handle, cx);
+                                            }))
+                                            .child(Icon::new(LucideIcon::X).size(px(15.))),
+                                    ),
+                            )
+                        })
+                        .when(is_fs, |panel| {
+                            panel.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(16.))
+                                    .h(px(52.))
+                                    .border_b_1()
+                                    .border_color(tokens::hud_border())
+                                    .text_color(rgb(0xfafafa))
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("控制中心")
+                                    .child(
+                                        div()
+                                            .id("exit-fullscreen")
+                                            .role(Role::Button)
+                                            .aria_label("退出全屏")
+                                            .tab_index(0)
+                                            .focus_visible(|s| {
+                                                s.border_2().border_color(rgb(0x60a5fa))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .h(px(30.))
+                                            .px(px(10.))
+                                            .rounded(px(7.))
+                                            .bg(rgb(0xf1f5f9))
+                                            .text_color(rgb(0x172033))
+                                            .text_size(px(13.))
+                                            .cursor_pointer()
+                                            .hover(|b| b.bg(rgb(0xffffff)))
+                                            .on_click(cx.listener(|_, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if corner::fullscreen(window) {
+                                                    corner::toggle(window);
+                                                }
+                                            }))
+                                            .child(Icon::new(LucideIcon::Minimize2).size(px(14.)))
+                                            .child("退出全屏"),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("session-control-body")
+                                .w_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(self.render_hud_panel(cx)),
+                        )
+                        .child(self.exit_footer(cx)),
+                    is_fs.then_some(&self.corner),
+                    titlebar_visible,
+                    cx,
+                    Self::dismiss_hud,
+                ))
+            })
+    }
+}

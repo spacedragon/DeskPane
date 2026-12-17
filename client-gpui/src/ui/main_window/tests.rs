@@ -1,0 +1,90 @@
+use super::{DeviceAction, device_actions};
+use gpui_kit::{
+    Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext,
+    Window, point, px, size,
+};
+
+// Use the real action row with an event sink instead of opening a shell or session.
+#[derive(Default)]
+struct ActionProbe(Vec<DeviceAction>);
+
+impl Render for ActionProbe {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        device_actions(window, cx, |probe, action, _| probe.0.push(action))
+    }
+}
+
+#[test]
+fn each_action_activates_once_including_padding_at_both_window_sizes() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| ActionProbe::default());
+    for width in [646., 966.] {
+        cx.simulate_resize(size(px(width), px(100.)));
+        cx.run_until_parked();
+        for x in [
+            4.,
+            width / 4. - 4.,
+            width / 4. + 4.,
+            width / 2. - 4.,
+            width / 2. + 4.,
+            width * 0.75 - 4.,
+            width * 0.75 + 4.,
+            width - 4.,
+        ] {
+            let point = point(px(x), px(55.));
+            cx.simulate_mouse_move(point, None, Modifiers::none());
+            cx.simulate_click(point, Modifiers::none());
+        }
+        view.update(cx, |probe, _| {
+            use DeviceAction::*;
+            assert_eq!(
+                probe.0,
+                [Watch, Watch, Terminal, Terminal, Settings, Settings]
+            );
+            probe.0.clear();
+        });
+    }
+}
+
+#[test]
+fn named_actions_are_focusable_and_activate_with_enter_and_space() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| ActionProbe::default());
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    let nodes = tree["nodes"].as_object().unwrap();
+    for label in ["仅观看", "终端", "文件传输", "设备设置"] {
+        assert!(
+            nodes
+                .values()
+                .any(|node| { node["aria"]["role"] == "Button" && node["aria"]["label"] == label }),
+            "{tree}"
+        );
+    }
+    for key in ["enter", "space", "enter", "space"] {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        let keystroke =
+            cx.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+    }
+    view.read_with(cx, |probe, _| {
+        assert_eq!(
+            probe.0,
+            [
+                DeviceAction::Watch,
+                DeviceAction::Terminal,
+                DeviceAction::Settings
+            ]
+        )
+    });
+}

@@ -1,0 +1,183 @@
+# DeskPane Control Protocol v1
+
+## Transport & Framing
+
+- **Transport**: TCP + TLS 1.2/1.3 or one reliable bidirectional iroh QUIC stream per connection (ALPN `deskpane/control/1`). Both transports use the same frames.
+- **iroh identity**: The client verifies the ticket's EndpointId during QUIC establishment. For both `pair_request` and `hello`, the Host requires `client_id` to equal `iroh:` followed by the verified remote EndpointId in lowercase hex. TLS cannot use this namespace. Discovery and tickets convey no authorization. Pairing still requires a valid code and approval, and control requires the saved token for that identity.
+- **TLS certificate verification**: Host presents a self-signed X.509 certificate. Client pins the SHA-256 fingerprint of the leaf certificate DER bytes (canonicalized as 64 lowercase hexadecimal characters).
+- **Framing**: Every message is framed as:
+  - 4-byte unsigned big-endian integer `length` (byte length of payload).
+  - `length` bytes of UTF-8 encoded JSON representing a `WireMessage` envelope.
+- **Limits**:
+  - `PROTOCOL_VERSION = 1`
+  - `MAX_FRAME_BYTES = 131_072` (128 KiB)
+  - `MAX_CLIPBOARD_TEXT_BYTES = 65_536` (64 KiB UTF-8)
+  - `TERMINAL_MAX_INPUT_BYTES = 32_768` per message, before base64
+  - `TERMINAL_MAX_OUTPUT_CHUNK_BYTES = 32_768`, before base64
+  - `TERMINAL_REPLAY_BUFFER_BYTES = 262_144` per terminal
+  - `TERMINAL_RETENTION_MS = 30_000`
+  - `TERMINAL_MAX_COLS = 500`, `TERMINAL_MAX_ROWS = 200`
+  - `DEFAULT_HEARTBEAT_INTERVAL_MS = 2_000`
+  - `DEFAULT_HEARTBEAT_TIMEOUT_MS = 6_000`
+  - `MAX_OUTBOUND_QUEUE_LEN = 256` (priority order: Control/Session > Input > Clipboard; mouse moves coalesce when queued)
+
+## Envelope
+
+```json
+{
+  "version": 1,
+  "type": "<message_type>",
+  "payload": { ... }
+}
+```
+
+## Message Types
+
+### 1. Pairing & Session Handshake
+
+- `pair_request`: Client requests pairing with a time-limited one-time code.
+  - `client_id`: string (legacy UUID or verified iroh identity)
+  - `client_name`: string
+  - `pairing_code`: string
+- `pair_response`: Host accepts or rejects pairing.
+  - `approved`: bool
+  - `host_id`: string
+  - `host_name`: string
+  - `auth_token`: optional string (present when approved; persisted by client)
+  - `reason`: optional string (present when rejected)
+- `hello`: Paired client initiates a control session.
+  - `client_id`: string
+  - `client_name`: string
+  - `auth_token`: string
+  - `capabilities`: `Capabilities` (`keyboard`, `mouse_absolute`, `mouse_relative`, `clipboard_text`, `terminal`, and the optional ones described in sections 6 and 7)
+  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal).
+- `welcome`: Host authenticates client and establishes a new session.
+  - `session_id`: string
+  - `host_id`: string
+  - `host_name`: string
+  - `capabilities`: `Capabilities`
+  - `heartbeat_interval_ms`: u32
+  - `heartbeat_timeout_ms`: u32
+  - `control_enabled`: bool
+  - `clipboard_enabled`: bool
+  - `selected_display`: optional `DisplayInfo`
+  - `displays`: array of `DisplayInfo`
+  - `terminal`: present only for an independent terminal
+- `error`: Protocol/auth/session error.
+  - `code`: string (`unsupported_version`, `unauthorized`, `pairing_expired`, `pairing_rejected`, `session_busy`, `invalid_message`, `payload_too_large`, `control_disabled`, `unsupported`, `terminal_unavailable`, `terminal_permission_denied`, `terminal_session_not_found`, `terminal_session_expired`, `terminal_closed`)
+  - `message`: string
+  - `fatal`: bool
+
+### 2. Heartbeat & Display State
+
+- `ping`: `{ "seq": u64, "sent_at_ms": u64 }`
+- `pong`: `{ "seq": u64, "sent_at_ms": u64 }`
+- `display_state`: Host publishes updated display layout / active target display.
+  - `displays`: array of `DisplayInfo`
+  - `selected_display_id`: optional string
+  - `layout_revision`: u64
+- `select_display`: Client or Host requests binding session to a specific display ID.
+  - `display_id`: string
+- `control_state`: Bidirectional session control gate notification (e.g. Host toggled remote control, Client paused/blurred/lost video signal).
+  - `active`: bool
+  - `reason`: string (`user_toggle`, `window_blur`, `signal_lost`, `display_changed`, `host_paused`, `ready`)
+
+### 3. Input Events & State Safety
+
+- `input_event`: Client sends keyboard/mouse event (only accepted when session is active and control is enabled).
+  - `seq`: u64
+  - `event`: tagged union:
+    - `{ "kind": "key", "key": "<KeyCode>", "pressed": bool, "repeat": bool }`
+    - `{ "kind": "mouse_move_abs", "x": f64, "y": f64 }` (`x`, `y` normalized in `[0.0, 1.0]` across effective frame)
+    - `{ "kind": "mouse_button", "button": "left"|"right"|"middle"|"x1"|"x2", "pressed": bool }`
+    - `{ "kind": "mouse_wheel", "delta_x": i32, "delta_y": i32 }` (standard wheel notches or scaled pixels; positive `delta_y` scrolls up)
+- `release_all_input`: Client explicitly requests Host to release every currently held key and mouse button.
+  - `reason`: string (`window_blur`, `control_paused`, `signal_lost`, `display_changed`, `disconnect`)
+
+### 4. Bidirectional Plain-Text Clipboard
+
+- `clipboard_toggle`: Client notifies Host of per-device clipboard sync enable/disable.
+  - `enabled`: bool
+- `clipboard_update`: Either side publishes newly copied plain text (UTF-8, `<= 65536` bytes, preserves Unicode & newlines).
+  - `update_id`: string (UUID)
+  - `source_device_id`: string
+  - `host_seq`: optional u64 (null when sent from Client; monotonic positive integer when broadcast by Host)
+  - `text`: string
+- `clipboard_ack`: Confirms receipt/application of a clipboard update (used for cross-device sync-before-paste and conflict ordering).
+  - `update_id`: string
+  - `host_seq`: u64
+  - `applied`: bool
+  - `reason`: optional string
+
+### 5. Independent Terminal
+
+Each terminal uses its own connection. It carries no media, does not count as a control session and never takes graphical control. See [the usage guide](../docs/terminal.md) for permissions and identity rules.
+
+- `hello.session` with `kind = "terminal"`:
+  - `cols`, `rows`: u16, initial size
+  - `resume`: optional `{ "session_id": string, "after_output_seq": u64 }`. Continue an existing shell, sending output after that sequence number.
+- `welcome.terminal`:
+  - `session_id`: string
+  - `resumed`: bool
+  - `cols`, `rows`: u16
+  - `retention_ms`: u64, how long the Host keeps the shell after the connection is lost
+  - `buffer_start_seq`: u64, oldest output still available
+  - `next_output_seq`: u64
+- `terminal_input` (client): `data` is base64 of 1 to 32768 raw bytes.
+- `terminal_resize` (client): `cols`, `rows`.
+- `terminal_close` (client): `reason`. Ends the shell and its process tree.
+- `terminal_output` (Host):
+  - `session_id`: string
+  - `seq`: u64, increasing from 1 for the lifetime of the shell
+  - `data`: base64 of at most 32768 raw bytes. A UTF-8 character or escape sequence may span messages.
+  - `replay`: bool, produced before this connection attached
+  - `truncated`: bool, earlier output was dropped. The client resets its screen before applying this chunk.
+- `terminal_exit` (Host): `session_id`, optional `exit_code` (i32), `reason`. Sent after all output.
+
+Rules:
+
+- The Host checks the saved device token, the per-device terminal permission and the remote control switch on every `hello`, including resumes. It checks them again while connected when any of them changes, and ends the shell if one is withdrawn.
+- A shell belongs to the `client_id` that opened it. Resuming from another device reports `terminal_session_not_found`.
+- A shell has one connection. Resuming it replaces the previous one, which receives `terminal_closed`.
+- Input is written only while its connection owns the shell. Clients do not queue input while offline or send it again.
+- A connection that ends without `terminal_close` detaches. The shell keeps running until `retention_ms` has passed, then its process tree is ended.
+- A Host that predates terminals ignores `session` and answers without `welcome.terminal`, or with `session_busy`. Clients treat both as unsupported and disconnect.
+
+### 6. Negotiated Network Audio
+
+Both peers advertise the optional capability `pcm_s16le` (absent means false).
+
+- `pcm_available` (Host): bool. Sent when the Host's own check of the current path changes.
+- `start_audio_stream.codec`: `opus` or `pcm_s16le`. The client requests PCM only while its own check and `pcm_available` both hold. Automatic quality and explicit PCM otherwise use Opus at 128 kbps. Explicit Opus is 128 or 256 kbps.
+- Every start uses a new stream ID, so late datagrams and status of the previous stream are recognizable. Running status describes the actual format.
+- A Host that can no longer confirm the path answers a PCM request with Opus and `pcm_available = false`. The client then starts again with Opus.
+
+Path rules:
+
+- Each end checks the IP path that QUIC currently uses: room for a 976-byte datagram, a physical interface, a direct route without a gateway and a resolved neighbor. It repeats the check at least once per second.
+- Private IPv4, IPv6 ULA, scoped link-local IPv6 and global unicast IPv6 in the same physical on-link prefix are eligible. Relays, routed addresses, known virtual interfaces, missing evidence and timeouts are not.
+- A changed peer address immediately invalidates the sender's earlier result, and it stops sending PCM.
+- The check is implemented on Windows and macOS. Other systems always report false and use Opus.
+- If a ticket also lists addresses that are not on-link, the client dials the on-link addresses and the relays first for at most 350 ms. This is only a preference and does not enable PCM.
+
+PCM datagrams use kind 5 and codec 2, only the end-of-frame flag, and shard fields 0/1/0. Each has the 16-byte header and 240 interleaved left/right sample pairs (48 kHz S16LE, 5 ms, 1536 kbps). Sequence and end-of-frame QPC microseconds wrap at 16 and 32 bits. The receiver waits up to 8 ms for reordering, drops late packets and fills at most five lost packets with silence.
+
+Delivered S16LE samples are exact. Windows mixing, conversion from Float32, packet loss, volume, drift correction and device resampling are outside that guarantee.
+
+### 7. Host Scenes
+
+`host_scene` is an optional capability that also requires `video_policy`.
+
+- `scene_lock` (client): null for automatic, or the scene chosen by hand. Sent before starting video and when the choice changes.
+- `scene_changed` (Host): `office`, `game` or `media`, at the start of a stream and on every change. Everything that is neither a game nor media is `office`.
+
+The Host applies frame-rate priority for `game` itself and ignores `set_video_policy.game`. The user's bitrate cap still applies. The client uses bounded A/V pacing for `media` and flushes it when leaving. Without `host_scene`, for example with a Linux Host or an older version, the client decides from its own signals as before and the Host follows `set_video_policy.game`. No pointer lock, window title, application name or playback metadata is sent.
+
+`app_scene` is a further optional capability for rules per application:
+
+- `app_scene` (Host): `{ "token": u64, "mode": scene or null }` for the visible foreground application. Token 0 means there is nothing to edit.
+- `set_app_scene` (client): the current nonzero token and a scene to save, or null to forget the rule. Accepted only while control is active.
+
+Tokens are random and expire when the foreground application changes or the client disconnects. The Host stores rules under a digest of client identity, local user and application. It never sends a stable application identifier. A manual lock wins over a saved rule and never edits it. A saved rule wins over detection.
+
+Detection runs in the interactive user session. It checks that the foreground window is on the captured display and matches system media sessions to the foreground application. Idle, reused and pointer-only frames do not count as motion. An unknown game needs sustained rendering plus controller input, a known engine window or directional keys, and is remembered for the rest of the stream. In browsers and known players, motion counts as video unless the user scrolls or playback is paused. This is a heuristic: a busy page can look like video, and tabs of one browser cannot be told apart.

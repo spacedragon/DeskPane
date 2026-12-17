@@ -1,0 +1,84 @@
+//! Synthetic QUIC media path. No paired host, user preference writes or
+//! audible signal. Route negotiation is separately tested and intentionally
+//! excludes loopback, so inject framed data directly into the receiver.
+#![cfg(any(target_os = "macos", windows))]
+use deskpane_gpui::{bridge::NativeBridge, transport::spawn_iroh_media_receiver};
+use deskpane_iroh::{
+    ALPN_V2, Endpoint, RelayMode, iroh::endpoint::presets, media_transport_config,
+    send_media_datagram,
+};
+use deskpane_media_win::OpusAudioEncoder;
+use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
+use std::{sync::Arc, time::Duration};
+
+#[tokio::test]
+async fn pcm_quic_to_player_reorder_loss_and_stream_fence() {
+    let endpoint = || {
+        let builder = Endpoint::builder(presets::Minimal)
+            .transport_config(media_transport_config())
+            .alpns(vec![ALPN_V2.to_vec()]);
+        deskpane_iroh::confine(builder, RelayMode::Disabled, 0)
+    };
+    let a = endpoint().bind().await.unwrap();
+    let b = endpoint().bind().await.unwrap();
+    let (tx, rx) = tokio::join!(a.connect(b.addr(), ALPN_V2), async {
+        b.accept().await.unwrap().await.unwrap()
+    });
+    let tx = tx.unwrap();
+    assert!(deskpane_iroh::pcm::verified(&tx).await.is_none());
+    let (bridge, _, _, _) = NativeBridge::new();
+    let bridge = Arc::new(bridge);
+    bridge.start_network_audio(true, 2, 48000, 2, 5).unwrap();
+    let task = spawn_iroh_media_receiver(
+        rx,
+        bridge.clone(),
+        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
+        Arc::new(|_| {}),
+    );
+    let mut enc = OpusAudioEncoder::for_codec(Default::default(), AudioCodec::PcmS16le).unwrap();
+    let mut packets = vec![];
+    enc.push_interleaved_pcm(&[0.; 480], 5000, &mut packets)
+        .unwrap();
+    let pkt = &packets[0];
+    let mut stats = Default::default();
+    for (stream, seq) in [
+        (2, 65535u16),
+        (2, 1),
+        (2, 0),
+        (1, 2),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+    ] {
+        let h = MediaDatagramHeader::audio_datagram(
+            pkt.codec,
+            stream,
+            seq,
+            (seq as u32).wrapping_mul(5000),
+            pkt.payload.len(),
+        );
+        send_media_datagram(&tx, &h, &pkt.payload, &mut stats).unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = bridge.audio_snapshot();
+            assert_eq!(snapshot.source_kind, "network_pcm");
+            let n = snapshot.network_audio.unwrap();
+            if n.decoded_packets >= 6 {
+                assert_eq!(
+                    (n.decoded_packets, n.lost_packets, n.decode_errors),
+                    (6, 1, 0)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    bridge.stop_network_audio();
+    a.close().await;
+    b.close().await;
+}

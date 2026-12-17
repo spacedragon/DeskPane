@@ -1,0 +1,317 @@
+use super::{Snapshot, Source};
+use std::time::{Duration, Instant};
+use windows::{
+    core::PWSTR,
+    Media::{
+        Control::{
+            GlobalSystemMediaTransportControlsSessionManager as Manager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+        },
+        MediaPlaybackType,
+    },
+    Win32::{
+        Foundation::{CloseHandle, RECT},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+        Storage::Packaging::Appx::GetApplicationUserModelId,
+        System::{
+            Threading::{
+                OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+            WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+        },
+        UI::{
+            Input::XboxController::{XInputGetState, XINPUT_STATE},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+// No titles, metadata, media properties or command lines are fetched.
+fn matches_app(id: &str, aumid: &str, exe: &str) -> bool {
+    if !aumid.is_empty() {
+        return id == aumid;
+    }
+    let name = exe.trim_end_matches(".exe");
+    id == exe
+        || id == name
+        || match name {
+            "msedge" => id.starts_with("msedge"),
+            "chrome" => id.starts_with("chrome"),
+            "firefox" => id.contains("firefox"),
+            "video.ui" => id.starts_with("microsoft.zunevideo_"),
+            "mediaplayer" => id.starts_with("microsoft.zunemusic_"),
+            _ => false,
+        }
+}
+
+fn apply_playback(s: &mut Snapshot, status: Status, kind: Option<MediaPlaybackType>) {
+    if status != Status::Playing {
+        s.paused = true;
+        return;
+    }
+    s.playing = true;
+    s.video |= kind == Some(MediaPlaybackType::Video);
+    s.music |= kind == Some(MediaPlaybackType::Music);
+}
+
+fn media(manager: &Manager, exe: &str, aumid: &str, s: &mut Snapshot) -> windows::core::Result<()> {
+    let list = manager.GetSessions()?;
+    for n in 0..list.Size()?.min(32) {
+        let Ok(session) = list.GetAt(n) else { continue };
+        let Ok(id) = session.SourceAppUserModelId() else {
+            continue;
+        };
+        if !matches_app(&id.to_string().to_lowercase(), aumid, exe) {
+            continue;
+        }
+        let Ok(info) = session.GetPlaybackInfo() else {
+            continue;
+        };
+        let status = info.PlaybackStatus()?;
+        let kind = if status == Status::Playing {
+            info.PlaybackType().and_then(|k| k.Value()).ok()
+        } else {
+            None
+        };
+        apply_playback(s, status, kind);
+    }
+    if s.video {
+        s.music = false;
+    }
+    Ok(())
+}
+
+fn identity(pid: u32) -> Option<(String, String)> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path = [0u16; 2048];
+        let mut len = path.len() as u32;
+        let query = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        );
+        let mut app = [0u16; 512];
+        let mut n = app.len() as u32;
+        let result = GetApplicationUserModelId(process, &mut n, PWSTR(app.as_mut_ptr()));
+        let _ = CloseHandle(process);
+        query.ok()?;
+        let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
+        let aumid = if result.is_ok() && n > 0 {
+            String::from_utf16_lossy(&app[..(n - 1) as usize]).to_lowercase()
+        } else {
+            String::new()
+        };
+        Some((path, aumid))
+    }
+}
+
+fn foreground(manager: Option<&Manager>) -> Option<Snapshot> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL), &mut info).as_bool() {
+            return None;
+        }
+        let mon = info.rcMonitor;
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let (path, aumid) = identity(pid)?;
+        let mut class = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut class);
+        let class = String::from_utf16_lossy(&class[..n as usize]).to_lowercase();
+        let mut s = Snapshot {
+            app: super::app_key(&path, &aumid),
+            monitor: (mon.left, mon.top),
+            fullscreen: rect.left <= mon.left
+                && rect.top <= mon.top
+                && rect.right >= mon.right
+                && rect.bottom >= mon.bottom,
+            ..Default::default()
+        };
+        s.identify(&path, &class);
+        if !s.known && !s.blocked {
+            if let Some(m) = manager {
+                let _ = media(m, path.rsplit('\\').next()?, &aumid, &mut s);
+            }
+            s.pad = (0..4).any(|i| {
+                let mut state = XINPUT_STATE::default();
+                if XInputGetState(i, &mut state) != 0 {
+                    return false;
+                }
+                let p = state.Gamepad;
+                p.wButtons.0 != 0
+                    || p.bLeftTrigger > 35
+                    || p.bRightTrigger > 35
+                    || [p.sThumbLX, p.sThumbLY, p.sThumbRX, p.sThumbRY]
+                        .iter()
+                        .any(|x| x.unsigned_abs() > 9000)
+            });
+        }
+        (GetForegroundWindow() == hwnd).then_some(s)
+    }
+}
+
+pub fn source() -> Result<Source, String> {
+    let (tx, rx) = tokio::sync::watch::channel((Instant::now(), Snapshot::default()));
+    std::thread::Builder::new()
+        .name("deskpane-scene".into())
+        .spawn(move || {
+            let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+            // RequestAsync can be slow or denied. Keep foreground/game
+            // sampling alive while the media broker starts, and retry later.
+            let mut manager = None;
+            let mut request = None;
+            let mut retry = Instant::now();
+            while !tx.is_closed() {
+                let t = Instant::now();
+                if initialized && manager.is_none() && t >= retry {
+                    request = Manager::RequestAsync().ok();
+                    retry = t + Duration::from_secs(10);
+                }
+                if let Some(op) = request.as_ref() {
+                    if op.Status().ok() != Some(windows::Foundation::AsyncStatus::Started) {
+                        manager = op.GetResults().ok();
+                        request = None;
+                    }
+                }
+                tx.send_replace((t, foreground(manager.as_ref()).unwrap_or_default()));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            drop(request);
+            drop(manager);
+            if initialized {
+                unsafe { RoUninitialize() };
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Box::new(move || {
+        let (t, s) = *rx.borrow();
+        if t.elapsed() < Duration::from_millis(500) {
+            s
+        } else {
+            Snapshot::default()
+        }
+    }))
+}
+
+#[test]
+#[ignore = "requires an interactive Windows user session"]
+fn interactive_api_smoke() -> windows::core::Result<()> {
+    // Query our test process only. No desktop, input, audio or session metadata.
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED)?;
+    }
+    let result = (|| {
+        let manager = Manager::RequestAsync()?.get()?;
+        let _ = manager.GetSessions()?.Size()?;
+        let (path, id) = identity(std::process::id()).expect("query self");
+        assert!(!path.is_empty());
+        let mut sample = Snapshot {
+            app: super::app_key(&path, &id),
+            ..Default::default()
+        };
+        sample.identify(&path, "");
+        let mut detector = super::Detector::default();
+        let now = Instant::now();
+        assert_eq!(
+            detector.tick(now, sample, false),
+            deskpane_protocol::Scene::Office
+        );
+        // Wall-clock the production detector with synthetic evidence only.
+        use deskpane_protocol::Scene::*;
+        let mut known = Snapshot {
+            app: 1,
+            ..Default::default()
+        };
+        known.identify(r"d:\steamapps\common\demo\game.exe", "");
+        let mut movie = Snapshot {
+            app: 2,
+            ..Default::default()
+        };
+        movie.identify("msedge.exe", "");
+        assert!(matches_app("msedge.test", "", "msedge.exe"));
+        apply_playback(&mut movie, Status::Playing, Some(MediaPlaybackType::Video));
+        let unknown = Snapshot {
+            app: 3,
+            pad: true,
+            ..Default::default()
+        };
+        for (evidence, motion, target) in [
+            (known, false, Game),
+            (movie, true, Media),
+            (unknown, true, Game),
+            (sample, false, Office),
+        ] {
+            let start = Instant::now();
+            while detector.tick(Instant::now(), evidence, motion) != target {
+                assert!(start.elapsed() < Duration::from_secs(4));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            println!("synthetic {target:?} {} ms", start.elapsed().as_millis());
+        }
+        Ok(())
+    })();
+    unsafe {
+        RoUninitialize();
+    }
+    result
+}
+
+#[test]
+fn test_executable_preference_survives_restart() {
+    use super::Preferences;
+    use crate::config::HostStore;
+    use deskpane_protocol::Scene;
+    // Relaunch this test executable, with the same image but a fresh PID.
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let (path, id) = identity(std::process::id()).unwrap();
+    let sample = Snapshot {
+        app: super::app_key(&path, &id),
+        ..Default::default()
+    };
+    let mut p = Preferences::load(&store, "test").unwrap();
+    let mut state = p.focus(sample);
+    state.mode = Some(Scene::Game);
+    p.update(state, sample).unwrap();
+    drop(p);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("DESKPANE_TEST_REOPEN", dir.path())
+        .args(["--ignored", "--exact", "scene::windows::reopen_child"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(Preferences::load(&store, "test")
+        .unwrap()
+        .focus(sample)
+        .mode
+        .is_none());
+}
+
+#[test]
+#[ignore = "child of test_executable_preference_survives_restart"]
+fn reopen_child() {
+    let store =
+        crate::config::HostStore::new(std::env::var_os("DESKPANE_TEST_REOPEN").unwrap()).unwrap();
+    let (path, id) = identity(std::process::id()).unwrap();
+    let sample = Snapshot {
+        app: super::app_key(&path, &id),
+        ..Default::default()
+    };
+    let mut p = super::Preferences::load(&store, "test").unwrap();
+    let mut state = p.focus(sample);
+    assert_eq!(state.mode, Some(deskpane_protocol::Scene::Game));
+    state.mode = None;
+    p.update(state, sample).unwrap();
+}

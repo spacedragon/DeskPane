@@ -1,0 +1,196 @@
+//! Only a pinned connection followed by Welcome may teach us new persistent routes.
+use std::{
+    fs,
+    io::{self, Write},
+    net::SocketAddr,
+};
+
+use crate::model::store::{PairedHostRecord, PairingStore};
+use deskpane_iroh::{
+    Connection, EndpointTicket, PREFIX, device_id,
+    iroh::{TransportAddr, Watcher},
+    parse_ticket, public_routes,
+};
+
+#[derive(Clone)]
+pub struct RouteRefresh {
+    original: PairedHostRecord,
+    address: String,
+}
+
+impl std::fmt::Debug for RouteRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouteRefresh")
+    }
+}
+
+impl RouteRefresh {
+    pub(super) fn after_welcome(
+        record: &PairedHostRecord,
+        conn: &Connection,
+        ticket: Option<&str>,
+    ) -> Option<Self> {
+        if record.host_id != device_id(conn.remote_id()) {
+            return None;
+        }
+        let direct = conn
+            .paths()
+            .get()
+            .iter()
+            .find_map(|p| match p.remote_addr() {
+                TransportAddr::Ip(sa) if p.is_selected() && !p.is_closed() => Some(*sa),
+                _ => None,
+            });
+        Self::merge(record, direct, ticket)
+    }
+
+    fn merge(
+        record: &PairedHostRecord,
+        direct: Option<SocketAddr>,
+        ticket: Option<&str>,
+    ) -> Option<Self> {
+        let old = parse_ticket(record.address.strip_prefix(PREFIX)?).ok()?;
+        if record.host_id != device_id(old.id) || record.cert_fingerprint != old.id.to_string() {
+            return None;
+        }
+
+        // The authenticated Host may supply its actual relay even when first paired on LAN.
+        // A missing/invalid extension (including pre-upgrade hosts) is harmless.
+        let mut next = ticket
+            .and_then(|s| parse_ticket(s).ok())
+            .filter(|a| a.id == old.id)
+            .map(public_routes)
+            .unwrap_or_else(|| deskpane_iroh::EndpointAddr::new(old.id));
+        if let Some(sa) = direct {
+            // Interface indices are local to a machine and can change on wake.
+            if !matches!(sa, SocketAddr::V6(v) if v.ip().is_unicast_link_local()) {
+                next.addrs.insert(TransportAddr::Ip(sa));
+            }
+        }
+        // Supersede stale ports for the same IP, retaining other manual/VPN and trusted relay paths.
+        let fresh: std::collections::BTreeSet<_> = next.ip_addrs().map(|sa| sa.ip()).collect();
+        next.addrs.extend(
+            old.addrs
+                .iter()
+                .filter(|a| !matches!(a, TransportAddr::Ip(sa) if fresh.contains(&sa.ip())))
+                .cloned(),
+        );
+        if next == old {
+            return None;
+        }
+        let ticket = EndpointTicket::new(next).to_string();
+        parse_ticket(&ticket).ok()?;
+        Some(Self {
+            original: record.clone(),
+            address: format!("{PREFIX}{ticket}"),
+        })
+    }
+
+    /// Apply only to the same pairing that initiated the dial. Preserve unknown Swift fields,
+    /// changes to display/clipboard preferences, and file permissions.
+    pub fn apply(&self, store: &PairingStore, current: &mut PairedHostRecord) -> io::Result<bool> {
+        let matches = |h: &PairedHostRecord| {
+            h.host_id == self.original.host_id
+                && h.cert_fingerprint == self.original.cert_fingerprint
+                && h.address == self.original.address
+                && h.auth_token == self.original.auth_token
+        };
+        if !matches(current) {
+            return Ok(false);
+        }
+        let path = store.path();
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let bytes = fs::read(path)?;
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let Some(hosts) = json["hosts"].as_array_mut() else {
+            return Ok(false);
+        };
+        let Some(host) = hosts.iter_mut().find(|h| h["hostId"] == current.host_id) else {
+            return Ok(false);
+        };
+        let mut saved: PairedHostRecord = serde_json::from_value(host.clone())?;
+        saved.cert_fingerprint =
+            crate::model::store::normalize_fingerprint(&saved.cert_fingerprint);
+        if !matches(&saved) {
+            return Ok(false);
+        }
+        host["address"] = self.address.clone().into();
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+        tmp.write_all(&serde_json::to_vec_pretty(&json)?)?;
+        tmp.as_file().set_permissions(meta.permissions())?;
+        tmp.as_file().sync_all()?;
+        if fs::read(path)? != bytes {
+            return Ok(false);
+        }
+        tmp.persist(path).map_err(|e| e.error)?;
+        current.address.clone_from(&self.address);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskpane_iroh::{EndpointAddr, SecretKey};
+
+    #[test]
+    fn authenticated_refresh_preserves_fallback_and_rejects_stale_pairing() {
+        let id = SecretKey::generate().public();
+        let old = EndpointAddr::new(id)
+            .with_ip_addr("192.168.1.2:56962".parse().unwrap())
+            .with_ip_addr("100.90.1.1:39450".parse().unwrap())
+            .with_relay_url("https://prior.example.org".parse().unwrap());
+        let mut paired = PairedHostRecord {
+            address: format!("iroh:{}", EndpointTicket::new(old)),
+            port: 0,
+            host_name: "Test".into(),
+            host_id: device_id(id),
+            cert_fingerprint: id.to_string(),
+            auth_token: "fixture".into(),
+            selected_display_id: None,
+            clipboard_enabled: false,
+        };
+        let fresh = |id| {
+            EndpointTicket::new(
+                EndpointAddr::new(id)
+                    .with_relay_url("https://trusted.example.org".parse().unwrap()),
+            )
+            .to_string()
+        };
+        assert!(
+            RouteRefresh::merge(&paired, None, Some(&fresh(SecretKey::generate().public())))
+                .is_none()
+        );
+        let update = RouteRefresh::merge(
+            &paired,
+            Some("192.168.1.2:39450".parse().unwrap()),
+            Some(&fresh(id)),
+        )
+        .unwrap();
+        let addr = parse_ticket(update.address.strip_prefix(PREFIX).unwrap()).unwrap();
+        assert_eq!(addr.relay_urls().count(), 2);
+        assert_eq!(addr.ip_addrs().count(), 2);
+        assert!(addr.ip_addrs().all(|a| a.port() == 39450));
+        let dir = tempfile::tempdir().unwrap();
+        let pairs = PairingStore::new(dir.path().join("pairs.json"));
+        let mut changed = paired.clone();
+        changed.auth_token = "different".into();
+        pairs.upsert_host(changed).unwrap();
+        assert!(!update.apply(&pairs, &mut paired).unwrap());
+        pairs.upsert_host(paired.clone()).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(pairs.path()).unwrap()).unwrap();
+        json["hosts"][0]["futureField"] = true.into();
+        fs::write(pairs.path(), serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(update.apply(&pairs, &mut paired).unwrap());
+        json["hosts"][0]["address"] = paired.address.into();
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(pairs.path()).unwrap()).unwrap()
+                == json
+        );
+    }
+}

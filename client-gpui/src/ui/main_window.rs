@@ -1,0 +1,2595 @@
+use super::preferences::{self, Surface};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{
+    Disableable as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
+    slider::{Slider, SliderState},
+    switch::Switch,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::bridge::{NativeBridge, display::video_surface};
+use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, VideoSignal};
+use crate::model::store::{CaptureInput, PairedHostRecord, format_fingerprint_short};
+use crate::ui::controller::{AppController, NoticeLevel, transport_kind_for_host};
+use crate::ui::local_host::{LocalHostEvent, LocalHostPanel};
+use crate::ui::theme::{
+    deskpane_logo, format_duration_zh, format_relative_time_zh, status_dot, tokens,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarNav {
+    LocalHost,
+    DeviceDetail,
+    CaptureCard,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenPopover {
+    None,
+    DeviceMore,
+    Notifications,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairMethod {
+    Lan,
+    Ticket,
+    Manual,
+}
+
+pub struct MainWindowView {
+    controller: Entity<AppController>,
+    local_host: Entity<LocalHostPanel>,
+    nav: SidebarNav,
+    popover: OpenPopover,
+    search_input: Entity<InputState>,
+    search_query: String,
+
+    // Pairing modal
+    pair_modal_open: bool,
+    pair_method: PairMethod,
+    pair_ticket_input: Entity<InputState>,
+    lan_hosts: std::collections::BTreeMap<deskpane_iroh::EndpointId, deskpane_iroh::LanHost>,
+    lan_selection: Option<deskpane_iroh::EndpointId>,
+    lan_error: Option<String>,
+    discovery: Option<Task<()>>,
+    pair_addr_input: Entity<InputState>,
+    pair_port_input: Entity<InputState>,
+    pair_code_input: Entity<InputState>,
+    pair_fp_input: Entity<InputState>,
+
+    // Unpair confirmation modal (spec §13 secondary confirmation)
+    confirm_unpair_host: Option<(String, String)>,
+
+    // Audio volume slider in Capture Card / Settings view
+    audio_volume_slider: Entity<SliderState>,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceAction {
+    Terminal,
+    Watch,
+    Settings,
+}
+
+fn device_actions<V: 'static>(
+    window: &mut Window,
+    cx: &mut Context<V>,
+    activate: fn(&mut V, DeviceAction, &mut Context<V>),
+) -> Div {
+    let mut button = |id: &'static str,
+                      label: &'static str,
+                      description: &'static str,
+                      icon,
+                      action: Option<DeviceAction>| {
+        let focus = window
+            .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let focused = focus.is_focused(window) && window.last_input_was_keyboard();
+        div()
+            .id(id)
+            .group(id)
+            .relative()
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_description(description)
+            .track_focus(&focus)
+            .tab_index(0)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .text_size(px(16.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(action.is_none(), |b| b.text_color(rgb(tokens::MUTED_FG)))
+            .when_some(action, |b, action| {
+                b.cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(tokens::PRIMARY_SOFT_BG))
+                            .text_color(rgb(tokens::PRIMARY))
+                    })
+                    .active(|s| s.bg(rgb(tokens::PRIMARY_SOFT_BORDER)))
+                    .on_click(cx.listener(move |view, _, _, cx| activate(view, action, cx)))
+            })
+            .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+            .when(action == Some(DeviceAction::Watch), |b| {
+                b.rounded_bl(px(11.))
+            })
+            .when(action == Some(DeviceAction::Settings), |b| {
+                b.rounded_br(px(11.))
+            })
+            .child(Icon::new(icon).size(px(21.)))
+            .child(label)
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(72.))
+                    .whitespace_nowrap()
+                    .when(action == Some(DeviceAction::Settings), |tip| {
+                        tip.right(px(12.))
+                    })
+                    .when(action == Some(DeviceAction::Watch), |tip| tip.left(px(12.)))
+                    .when(!focused, |tip| {
+                        tip.invisible().group_hover(id, |s| s.visible())
+                    })
+                    .rounded(px(6.))
+                    .bg(rgb(0x18181B))
+                    .text_color(rgb(0xffffff))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::NORMAL)
+                    .px(px(10.))
+                    .py(px(5.))
+                    .child(description),
+            )
+    };
+    let divider = || div().h(px(24.)).w(px(1.)).bg(rgb(tokens::BORDER));
+    div()
+        .h(px(64.))
+        .w_full()
+        .border_t_1()
+        .border_color(rgb(tokens::BORDER))
+        .flex()
+        .items_center()
+        .child(button(
+            "qa-view-only",
+            "仅观看",
+            "观看画面，不转发键鼠输入",
+            LucideIcon::Eye,
+            Some(DeviceAction::Watch),
+        ))
+        .child(divider())
+        .child(button(
+            "qa-terminal",
+            "终端",
+            "打开此设备的独立多标签终端",
+            LucideIcon::SquareTerminal,
+            Some(DeviceAction::Terminal),
+        ))
+        .child(divider())
+        .child(button(
+            "qa-files",
+            "文件传输",
+            "即将推出",
+            LucideIcon::ArrowUpDown,
+            None,
+        ))
+        .child(divider())
+        .child(button(
+            "device-settings",
+            "设备设置",
+            "视频源、显示器、音频、剪贴板和远程控制",
+            LucideIcon::Settings,
+            Some(DeviceAction::Settings),
+        ))
+}
+
+fn settings_card() -> Div {
+    div()
+        .flex_shrink_0()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(tokens::BORDER))
+        .p(px(20.))
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+}
+
+fn section_title(icon: LucideIcon, label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .text_size(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(
+            Icon::new(icon)
+                .size(px(17.))
+                .text_color(rgb(tokens::SECONDARY_FG)),
+        )
+        .child(label)
+}
+
+fn setting_hint(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(rgb(tokens::MUTED_FG))
+        .child(text.into())
+}
+
+fn network_hint(ctrl: &AppController) -> Option<String> {
+    if let Some(missing) = ctrl.missing_source(Surface::Settings) {
+        return Some(
+            if ctrl.video_availability(Surface::Settings).is_selectable() {
+                format!("{missing}，也可切换到网络视频")
+            } else {
+                missing
+            },
+        );
+    }
+    match ctrl.video_availability(Surface::Settings) {
+        NetworkVideoAvailability::Unavailable { reason } => {
+            Some(format!("网络视频不可用 · {reason}"))
+        }
+        NetworkVideoAvailability::ReadyOnConnect { .. }
+            if ctrl.selected_router().active_video_device_id.as_deref()
+                == Some(crate::model::state::NETWORK_VIDEO_DEVICE_ID) =>
+        {
+            let prefs = ctrl.profile(Surface::Settings);
+            if let Some(name) = &prefs.capture_name {
+                Some(format!("进入桌面时使用网络音视频 · 已记住采集卡「{name}」"))
+            } else {
+                Some("进入桌面时自动连接视频和音频".into())
+            }
+        }
+        _ => None,
+    }
+}
+
+impl MainWindowView {
+    pub fn new(
+        controller: Entity<AppController>,
+        local_host: Entity<LocalHostPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设备"));
+        let pair_ticket_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴主机的连接码"));
+        let pair_addr_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("例如 192.168.1.20 或 100.64.0.20"));
+        let pair_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("39450")
+                .default_value("39450")
+        });
+        let pair_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("6 位配对码（如 123456）"));
+        let pair_fp_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选：SHA-256 证书指纹（留空则配对时固定）")
+        });
+
+        let (audio_volume_slider, ctrl_obs, vol_sub) =
+            preferences::bind_volume(&controller, Surface::Settings, window, cx);
+
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.search_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+
+        let focus_sub = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            this.controller.update(cx, |ctrl, _| {
+                ctrl.bridge.set_window_active(active);
+            });
+        });
+
+        // Incoming control is a separate role. It never touches the outgoing
+        // session, only tells its window that somebody arrived.
+        let host_obs = cx.observe(&local_host, |_, _, cx| cx.notify());
+        let host_sub = cx.subscribe_in(
+            &local_host,
+            window,
+            |this, _, LocalHostEvent::Controlled(name), window, cx| {
+                let outgoing = this.controller.update(cx, |ctrl, cx| {
+                    ctrl.push_session_toast(NoticeLevel::Warning, format!("「{name}」开始控制本机"));
+                    cx.notify();
+                    ctrl.session_window.is_some()
+                });
+                // Taking the focus would interrupt typing in that session.
+                if !outgoing {
+                    super::chrome::activate(window);
+                }
+            },
+        );
+
+        let ctrl_release = controller.clone();
+        let release_sub = cx.on_release(move |_, cx| {
+            ctrl_release.update(cx, |ctrl, _| {
+                ctrl.main_window = None;
+            });
+        });
+
+        Self {
+            controller,
+            local_host,
+            nav: SidebarNav::DeviceDetail,
+            popover: OpenPopover::None,
+            search_input,
+            search_query: String::new(),
+            pair_modal_open: false,
+            pair_method: PairMethod::Lan,
+            pair_ticket_input,
+            lan_hosts: Default::default(),
+            lan_selection: None,
+            lan_error: None,
+            discovery: None,
+            pair_addr_input,
+            pair_port_input,
+            pair_code_input,
+            pair_fp_input,
+            confirm_unpair_host: None,
+            audio_volume_slider,
+            _subscriptions: vec![
+                ctrl_obs, search_sub, vol_sub, focus_sub, release_sub, host_obs, host_sub,
+            ],
+        }
+    }
+
+    fn activate_device_action(&mut self, action: DeviceAction, cx: &mut Context<Self>) {
+        match action {
+            DeviceAction::Terminal => {
+                let id = self.controller.read(cx).selected_host_id.clone();
+                if let Some(id) = id {
+                    self.controller
+                        .update(cx, |ctrl, cx| ctrl.open_terminal_window(Some(id), cx));
+                } else {
+                    self.open_pair_modal(cx);
+                }
+            }
+            DeviceAction::Settings => {
+                self.nav = SidebarNav::Settings;
+                self.popover = OpenPopover::None;
+                cx.notify();
+            }
+            DeviceAction::Watch => self.controller.update(cx, |ctrl, cx| {
+                ctrl.open_or_focus_session_window(ControlState::ViewOnly, cx);
+            }),
+        }
+    }
+
+    fn toggle_popover(&mut self, target: OpenPopover, cx: &mut Context<Self>) {
+        self.popover = if self.popover == target {
+            OpenPopover::None
+        } else {
+            target
+        };
+        cx.notify();
+    }
+
+    fn open_pair_modal(&mut self, cx: &mut Context<Self>) {
+        self.popover = OpenPopover::None;
+        self.pair_method = PairMethod::Lan;
+        self.pair_modal_open = true;
+        self.lan_selection = None;
+        self.lan_hosts.clear();
+        self.lan_error = None;
+        let rx = crate::transport::discover();
+        self.discovery = Some(cx.spawn(async move |this, cx| {
+            while let Ok(update) = rx.recv().await {
+                if this
+                    .update(cx, |view, cx| {
+                        match update {
+                            Ok((id, Some(host))) => {
+                                if view.lan_hosts.len() < 128 || view.lan_hosts.contains_key(&id) {
+                                    view.lan_hosts.insert(id, host);
+                                }
+                            }
+                            Ok((id, None)) => {
+                                view.lan_hosts.remove(&id);
+                                if view.lan_selection == Some(id) {
+                                    view.lan_selection = None;
+                                }
+                            }
+                            Err(err) => view.lan_error = Some(err),
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        self.controller.update(cx, |ctrl, _| {
+            ctrl.pairing_status = None;
+        });
+        cx.notify();
+    }
+
+    fn submit_pairing(&mut self, cx: &mut Context<Self>) {
+        let code = self
+            .pair_code_input
+            .read(cx)
+            .value()
+            .trim()
+            .replace([' ', '-'], "");
+        let target = match self.pair_method {
+            PairMethod::Lan => self
+                .lan_selection
+                .and_then(|id| {
+                    self.lan_hosts
+                        .get(&id)
+                        .map(|host| (format!("iroh:{}", host.ticket), 0, Some(id.to_string())))
+                })
+                .ok_or("请选择局域网中的主机"),
+            PairMethod::Ticket => {
+                let raw = self.pair_ticket_input.read(cx).value().trim().to_string();
+                deskpane_iroh::parse_ticket(&raw)
+                    .map(|_| (format!("iroh:{raw}"), 0, None))
+                    .map_err(|_| "无法识别连接码，请从主机重新复制")
+            }
+            PairMethod::Manual => {
+                let addr = self.pair_addr_input.read(cx).value().trim().to_string();
+                let port = self.pair_port_input.read(cx).value().trim().parse::<u16>();
+                let fp = self.pair_fp_input.read(cx).value().trim().to_string();
+                match port {
+                    Ok(port)
+                        if port > 0
+                            && !addr.is_empty()
+                            && !addr.starts_with(deskpane_iroh::PREFIX) =>
+                    {
+                        Ok((addr, port, (!fp.is_empty()).then_some(fp)))
+                    }
+                    _ => Err("请填写有效的主机地址与端口"),
+                }
+            }
+        };
+        self.controller.update(cx, |ctrl, cx| {
+            match target {
+                Err(e) => ctrl.pairing_status = Some(Err(e.into())),
+                Ok((addr, port, fp)) if self.pair_method == PairMethod::Lan => {
+                    ctrl.start_pairing(addr, port, None, fp)
+                }
+                Ok(_) if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) => {
+                    ctrl.pairing_status = Some(Err("请输入 6 位数字配对码".into()));
+                }
+                Ok((addr, port, fp)) => ctrl.start_pairing(addr, port, Some(code), fp),
+            }
+            cx.notify();
+        });
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ctrl = self.controller.read(cx);
+        let query = self.search_query.trim().to_lowercase();
+        let hosts: Vec<PairedHostRecord> = ctrl
+            .store_data
+            .hosts
+            .iter()
+            .filter(|h| query.is_empty() || h.host_name.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        let selected_id = ctrl.selected_host_id.clone();
+        div()
+            .w(px(248.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(tokens::SIDEBAR))
+            .border_r_1()
+            .border_color(rgb(tokens::BORDER))
+            .flex()
+            .flex_col()
+            .px(px(12.0))
+            .pb(px(12.0))
+            // 1. macOS window buttons (52px, spec §6)
+            .child(div().h(px(super::chrome::button_space(52.0, 14.0))).w_full().flex_shrink_0())
+            // 2. Brand row: Logo + DeskPane
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(16.0))
+                    .child(deskpane_logo(26.0))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(tokens::FG))
+                            .child("DeskPane"),
+                    ),
+            )
+            // 3. Search box (height 32, spec §6)
+            .child(
+                div().px(px(4.0)).pb(px(16.0)).child(
+                    Input::new(&self.search_input).small().prefix(
+                        Icon::new(LucideIcon::Search)
+                            .size(px(15.0))
+                            .text_color(rgb(tokens::MUTED_FG)),
+                    ),
+                ),
+            )
+            // 4. Device list section header + "+" button
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.0))
+                    .pb(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(tokens::MUTED_FG))
+                            .child("我的设备"),
+                    )
+                    .child(
+                        Button::new("btn-pair-plus")
+                            .accessibility_label("配对新设备")
+                            .icon(Icon::new(LucideIcon::Plus).size(px(14.0)))
+                            .ghost()
+                            .xsmall()
+                            .tooltip("配对新设备")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_pair_modal(cx);
+                            })),
+                    ),
+            )
+            // 5. Paired device list
+            .child(
+                div()
+                    .id("host-list")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(hosts.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .text_size(px(12.0))
+                                .text_color(rgb(tokens::MUTED_FG))
+                                .child("暂无已配对设备，点击 + 配对"),
+                        )
+                    })
+                    .children(hosts.into_iter().map(|host| {
+                        let is_selected = selected_id.as_deref() == Some(host.host_id.as_str());
+                        let is_online = ctrl.is_host_connected_for(&host.host_id);
+                        let is_connecting = ctrl.is_host_connecting_for(&host.host_id);
+                        let is_error = ctrl.is_host_error_for(&host.host_id)
+                            || ctrl
+                                .last_connect_error
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == &host.host_id);
+                        let host_id = host.host_id.clone();
+
+                        div()
+                            .id(SharedString::from(format!("sidebar-host-{}", host.host_id)))
+                            .role(Role::Button)
+                            .aria_label(host.host_name.clone())
+                            .tab_index(0)
+                            .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+                            .flex_shrink_0()
+                            .h(px(36.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .when(is_selected, |el| {
+                                el.bg(rgb(tokens::LIST_ACTIVE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(tokens::FG))
+                            })
+                            .when(!is_selected, |el| {
+                                el.text_color(rgb(if is_online || is_connecting {
+                                    tokens::FG
+                                } else {
+                                    tokens::SECONDARY_FG
+                                }))
+                                .hover(|h| h.bg(rgb(tokens::LIST_ACTIVE)))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nav = SidebarNav::DeviceDetail;
+                                this.popover = OpenPopover::None;
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.select_host(host_id.clone());
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::Monitor)
+                                    .size(px(16.0))
+                                    .text_color(rgb(if is_selected {
+                                        tokens::FG
+                                    } else {
+                                        tokens::SECONDARY_FG
+                                    })),
+                            )
+                            .child(div().flex_1().truncate().child(host.host_name.clone()))
+                            .child(if is_online {
+                                status_dot(tokens::SUCCESS, 7.0).into_any_element()
+                            } else if is_connecting {
+                                status_dot(tokens::WARNING, 7.0).into_any_element()
+                            } else if is_error {
+                                status_dot(tokens::DANGER, 7.0).into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(tokens::MUTED_FG))
+                                    .child("待机")
+                                    .into_any_element()
+                            })
+                    })),
+            )
+            .children(self.render_local_group(cx))
+            // 6. Connection group
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(20.0))
+                    .pb(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(tokens::MUTED_FG))
+                    .child("连接"),
+            )
+            .child(
+                div().flex().flex_col().gap(px(2.0)).child(
+                    div()
+                        .id("nav-connect-by-addr")
+                        .role(Role::Button)
+                        .aria_label("通过地址连接")
+                        .tab_index(0)
+                        .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+                        .h(px(36.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .text_color(rgb(tokens::FG))
+                        .hover(|h| h.bg(rgb(tokens::LIST_ACTIVE)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_pair_modal(cx);
+                        }))
+                        .child(
+                            Icon::new(LucideIcon::Link)
+                                .size(px(16.0))
+                                .text_color(rgb(tokens::SECONDARY_FG)),
+                        )
+                        .child("通过地址连接"),
+                ),
+            )
+            .child(div().flex_1())
+    }
+
+    /// Only where this computer can be controlled at all.
+    fn render_local_group(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = self.local_host.read(cx);
+        if !panel.supported() {
+            return None;
+        }
+        let tag = panel.incoming().label();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .pt(px(20.0))
+                        .pb(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(tokens::MUTED_FG))
+                        .child("本机"),
+                )
+                .child(
+                    div()
+                        .id("nav-local-host")
+                        .h(px(36.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .when(self.nav == SidebarNav::LocalHost, |el| {
+                            el.bg(rgb(tokens::LIST_ACTIVE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .hover(|h| h.bg(rgb(tokens::LIST_ACTIVE)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.nav = SidebarNav::LocalHost;
+                            this.popover = OpenPopover::None;
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(LucideIcon::MonitorSmartphone)
+                                .size(px(16.0))
+                                .text_color(rgb(tokens::SECONDARY_FG)),
+                        )
+                        .child(div().flex_1().child("本机被控"))
+                        .children(tag.map(|tag| {
+                            div()
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(tokens::CONTROL_TAG_BG))
+                                .text_color(rgb(tokens::CONTROL_TAG_FG))
+                                .text_size(px(11.0))
+                                .child(tag)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_device_detail(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let height = window.viewport_size().height;
+        let actions = device_actions(window, cx, Self::activate_device_action);
+        let ctrl = self.controller.read(cx);
+        let selected_host = ctrl.selected_host().cloned();
+        let host_link = ctrl.current_host_link_for_selected();
+        let video_signal = ctrl.video_signal.clone();
+        let audio = ctrl.selected_audio();
+        let display_label = selected_host
+            .as_ref()
+            .map(|h| ctrl.display_label_for(h))
+            .unwrap_or_default();
+        let router = ctrl.selected_router();
+        let active_video_dev = ctrl
+            .video_devices
+            .iter()
+            .find(|d| Some(&d.id) == router.active_video_device_id.as_ref());
+        let active_video_name = active_video_dev
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "未选择视频源".to_string());
+        let network_selected =
+            router.is_network_selected(&ctrl.video_availability(Surface::Settings));
+        let network_active = router.network_video_active;
+        let audio_detail = if network_selected && !network_active && !host_link.is_connecting() {
+            "连接后启用 · 48 kHz".to_string()
+        } else if !ctrl.selected_is_live() {
+            "进入桌面后启用".into()
+        } else {
+            ctrl.main_audio_detail_zh()
+        };
+        let notices_count = ctrl.notices.len();
+        let session_open = ctrl.is_session_open();
+        let last_error = ctrl.last_error_for_selected_host().map(ToString::to_string);
+
+        let (status_bg, status_fg, status_dot_hex, status_text) = match (&selected_host, &host_link)
+        {
+            (None, _) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, "未配对"),
+            (Some(_), HostLink::Connected { .. }) => (
+                tokens::SUCCESS_TAG_BG,
+                tokens::SUCCESS_TAG_FG,
+                tokens::SUCCESS,
+                "在线",
+            ),
+            (Some(_), HostLink::Connecting) => (
+                tokens::WARNING_BG,
+                tokens::WARNING_FG,
+                tokens::WARNING,
+                "连接中",
+            ),
+            (Some(_), HostLink::Disconnected) if last_error.is_some() => {
+                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, "连接失败")
+            }
+            (Some(_), HostLink::Disconnected) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, "待机"),
+            (Some(_), HostLink::Error(_)) => {
+                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, "连接失败")
+            }
+        };
+
+        let host_title = selected_host
+            .as_ref()
+            .map_or_else(|| "本地预览".to_string(), |h| h.host_name.clone());
+        let source = if network_selected {
+            "网络视频".to_string()
+        } else {
+            active_video_name
+        };
+        let video_spec_line = if !ctrl.selected_is_live() {
+            format!("{source} · 请先退出另一台设备的会话")
+        } else if ctrl.awaiting_desktop {
+            "正在确认主机是否共享桌面…".into()
+        } else if selected_host.as_ref().is_some_and(|h| {
+            ctrl.cached_displays_by_host.get(&h.host_id).is_some_and(Vec::is_empty)
+        }) && last_error.is_none() {
+            "Host 未共享桌面 · 可单独打开终端，需 Host 授权".into()
+        } else if let Some(missing) = ctrl.missing_source(Surface::Settings) {
+            missing
+        } else if selected_host.is_none() {
+            "进入桌面或使用终端前需配对设备，采集卡可直接观看".to_string()
+        } else if last_error.is_some() && !host_link.is_connected() && !host_link.is_connecting() {
+            "连接失败，请确认主机在线后重试".to_string()
+        } else if network_selected && !network_active {
+            format!("{display_label} · {source}")
+        } else if let VideoSignal::Signal {
+            width, height, fps, ..
+        } = video_signal
+        {
+            format!("{source} · {width} × {height} · {fps:.0} Hz")
+        } else {
+            format!("{source} · 等待视频信号")
+        };
+
+        let preview_pb = if !ctrl.selected_is_live()
+            || (network_selected && (!network_active || ctrl.is_session_open()))
+        {
+            None
+        } else {
+            ctrl.current_frame.as_ref().map(|f| f.pixel_buffer.clone())
+        };
+        let recent_sessions: Vec<_> = ctrl
+            .session_history
+            .iter()
+            .filter(|e| {
+                selected_host
+                    .as_ref()
+                    .map(|h| h.host_id == e.host_id)
+                    .unwrap_or(true)
+            })
+            .take(4)
+            .cloned()
+            .collect();
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(tokens::BG))
+            // Header bar (56px, spec §6)
+            .child(
+                div()
+                    .h(px(56.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(tokens::BORDER))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .pl(px(32.0))
+                    .pr(px(20.0))
+                    .child(
+                        div()
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded(px(11.0))
+                            .bg(rgb(status_bg))
+                            .text_color(rgb(status_fg))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(status_dot(status_dot_hex, 6.0))
+                            .child(status_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(tokens::FG))
+                            .min_w_0().truncate().child(host_title),
+                    )
+                    .when(selected_host.is_some(), |row| row.child(
+                        Button::new("btn-device-more").accessibility_label("设备操作")
+                            .icon(Icon::new(LucideIcon::Ellipsis).size(px(16.0)))
+                            .ghost()
+                            .small()
+                            .tooltip("设备操作")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_popover(OpenPopover::DeviceMore, cx);
+                            }))),
+                    )
+                    .child(div().flex_1())
+                    .when(session_open, |row| row.child(
+                        Button::new("btn-open-session-window")
+                            .icon(Icon::new(LucideIcon::AppWindow).size(px(16.0)))
+                            .label(if ctrl.awaiting_desktop { "取消连接" } else { "返回会话" })
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    if ctrl.awaiting_desktop {
+                                        ctrl.exit_desktop_session("cancel_desktop", cx);
+                                    } else {
+                                        ctrl.focus_session_window(cx);
+                                    }
+                                });
+                            })),
+                    ))
+                    .child(
+                        Button::new("btn-notifications").accessibility_label("通知")
+                            .icon(Icon::new(LucideIcon::Bell).size(px(18.0)))
+                            .ghost()
+                            .small()
+                            .tooltip(format!("通知 ({notices_count})"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_popover(OpenPopover::Notifications, cx);
+                            })),
+                    ),
+            )
+            // Scrollable Content Body (padding 28 32 32, gap 24)
+            .child(
+                div().id("device-scroll").min_h_0().overflow_y_scroll()
+                    .flex_1()
+                    .px(px(32.0))
+                    .pt(px(28.0))
+                    .pb(px(32.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(24.0))
+                    // Hero Preview Card (spec §6)
+                    .child(
+                        div().flex_shrink_0()
+                            .w_full()
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(rgb(tokens::BORDER))
+                            .bg(rgb(tokens::BG))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            // Keep the full action row visible even at minimum height.
+                            .child(
+                                div()
+                                    .relative()
+                                    .h((height - px(398.)).clamp(px(220.), px(336.)))
+                                    .rounded_t(px(11.))
+                                    .w_full()
+                                    .bg(rgb(tokens::VIDEO_SURFACE))
+                                    .overflow_hidden()
+                                    // Live zero-copy video frame thumbnail
+                                    .when_some(preview_pb, |box_el, pb| {
+                                        box_el.child(
+                                            video_surface(pb)
+                                                .object_fit(ObjectFit::Contain)
+                                                .size_full(),
+                                        )
+                                    })
+                                    // Scrim overlay rgba(9,11,16,0.55)
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .rounded_t(px(11.)).bg(tokens::hero_scrim()),
+                                    )
+                                    // Center CTA: enter the desktop + display/capture subtitle
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .id("btn-enter-desktop")
+                                                    .role(Role::Button)
+                                                    .aria_label("进入桌面")
+                                                    .tab_index(0)
+                                                    .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+                                                    .h(px(48.0))
+                                                    .px(px(24.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgb(0xFFFFFF))
+                                                    .text_color(rgb(tokens::FG))
+                                                    .text_size(px(16.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .cursor_pointer()
+                                                    .shadow_md()
+                                                    .hover(|h| h.bg(rgb(0xF4F4F5)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let has_host = this
+                                                            .controller
+                                                            .read(cx)
+                                                            .selected_host()
+                                                            .is_some();
+                                                        if !has_host {
+                                                            this.controller.update(cx, |ctrl, cx| {
+                                                                ctrl.push_notice(
+                                                                    NoticeLevel::Info,
+                                                                    "请先配对主机，或点击「仅观看」预览采集卡画面"
+                                                                        .to_string(),
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                            this.open_pair_modal(cx);
+                                                            return;
+                                                        }
+                                                        this.controller.update(cx, |ctrl, cx| {
+                                                            ctrl.open_or_focus_session_window(
+                                                                ControlState::Controlling,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }))
+                                                    .child("进入桌面")
+                                                    .child(
+                                                        Icon::new(LucideIcon::ArrowRight)
+                                                            .size(px(18.0))
+                                                            .text_color(rgb(tokens::FG)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(rgb(0xD4D4D8))
+                                                    .px(px(18.)).max_w_full().truncate().child(video_spec_line),
+                                            ),
+                                    ),
+                            )
+                            // Whole segments are clickable, including the padding.
+                            .child(actions),
+                    )
+                    // Info Cards Row (2 equal columns, gap 24px, spec §6)
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(24.0))
+                            .w_full()
+                            // Left Card: connection details
+                            .child(self.render_connection_info_card(
+                                selected_host.as_ref(),
+                                &host_link,
+                                last_error.as_deref(),
+                                &audio,
+                                (
+                                    if network_selected || audio.is_network_audio() {
+                                        "网络音频"
+                                    } else {
+                                        "音频直通"
+                                    },
+                                    audio_detail.as_str(),
+                                ),
+                                cx,
+                            ))
+                            // Right Card: recent sessions
+                            .child(self.render_recent_sessions_card(&recent_sessions)),
+                    ),
+            )
+    }
+
+    fn render_connection_info_card(
+        &self,
+        host: Option<&PairedHostRecord>,
+        link: &HostLink,
+        last_error: Option<&str>,
+        audio: &crate::bridge::AudioSnapshot,
+        audio_row: (&'static str, &str),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (addr_val, fp_val, proto_val) = match host {
+            Some(h) => {
+                let kind = transport_kind_for_host(h);
+                let rtt_part = match link {
+                    HostLink::Connected {
+                        rtt_ms: Some(ms), ..
+                    } => format!(" · 延迟 {ms} ms"),
+                    HostLink::Connected { rtt_ms: None, .. } => " · 已连接".to_string(),
+                    HostLink::Connecting => " · 连接中…".to_string(),
+                    HostLink::Disconnected if last_error.is_some() => " · 连接失败".to_string(),
+                    HostLink::Disconnected => " · 待机".to_string(),
+                    HostLink::Error(_) => " · 连接失败".to_string(),
+                };
+                if kind == crate::model::state::TransportKind::Iroh {
+                    (
+                        h.route_label(),
+                        h.cert_fingerprint.clone(),
+                        format!("v1 · QUIC{rtt_part}"),
+                    )
+                } else {
+                    (
+                        format!("{} · {}", h.route_label(), kind.label_zh()),
+                        format_fingerprint_short(&h.cert_fingerprint),
+                        format!("v1 · TLS 1.3{rtt_part}"),
+                    )
+                }
+            }
+            None => (
+                "未配对设备".to_string(),
+                "—".to_string(),
+                "v1 · QUIC 或 TLS / TCP".to_string(),
+            ),
+        };
+        let last_err_owned = last_error.map(ToString::to_string);
+
+        let row = |label: &'static str, value: String, mono: bool| {
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(12.0))
+                .text_size(px(13.0))
+                .child(
+                    div()
+                        .w(px(76.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(tokens::MUTED_FG))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(tokens::FG))
+                        .when(mono, |el| el.font_family(crate::ui::chrome::MONOSPACE).text_size(px(12.0)))
+                        .child(value),
+                )
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(tokens::BORDER))
+            .px(px(20.0))
+            .py(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(tokens::FG))
+                    .child("连接信息"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(row("地址", addr_val, false))
+                    .child(row("主机身份", fp_val, true))
+                    .child(row(audio_row.0, audio_row.1.to_string(), false))
+                    .child(row("协议", proto_val, false)),
+            )
+            .when_some(last_err_owned, |card, err_msg| {
+                card.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0xFEF2F2))
+                        .border_1()
+                        .border_color(rgb(0xFECACA))
+                        .text_size(px(12.0))
+                        .text_color(rgb(tokens::DANGER_FG))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("上次连接失败：{err_msg}")),
+                        )
+                        .child(
+                            div()
+                                .id("btn-dismiss-last-connect-err")
+                                .cursor_pointer()
+                                .text_color(rgb(tokens::DANGER_FG))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.controller.update(cx, |ctrl, cx| {
+                                        ctrl.clear_last_connect_error();
+                                        cx.notify();
+                                    });
+                                }))
+                                .child(Icon::new(LucideIcon::X).size(px(13.0))),
+                        ),
+                )
+            })
+            .when_some(audio.hdmi_silence_warning(), |card, msg| {
+                card.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(tokens::WARNING_BG))
+                        .border_1()
+                        .border_color(rgb(tokens::WARNING_BORDER))
+                        .text_size(px(12.0))
+                        .text_color(rgb(tokens::WARNING_FG))
+                        .child(msg),
+                )
+            })
+            .when_some(audio.monitor_output_warning(), |card, msg| {
+                card.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(tokens::PRIMARY_SOFT_BG))
+                        .border_1()
+                        .border_color(rgb(tokens::PRIMARY_SOFT_BORDER))
+                        .text_size(px(12.0))
+                        .text_color(rgb(tokens::CONTROL_TAG_FG))
+                        .child(msg),
+                )
+            })
+    }
+
+    fn render_recent_sessions_card(
+        &self,
+        sessions: &[crate::model::store::SessionHistoryEntry],
+    ) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_w_0()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(tokens::BORDER))
+            .px(px(20.0))
+            .py(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(tokens::FG))
+                            .child("最近会话"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(tokens::PRIMARY))
+                            .child("本机记录"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .text_size(px(13.0))
+                    .when(sessions.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_color(rgb(tokens::MUTED_FG))
+                                .child("暂无会话记录，点击“进入桌面”开始远程会话"),
+                        )
+                    })
+                    .children(sessions.iter().map(|entry| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_color(rgb(tokens::FG)).child(format!(
+                                "{} · {}",
+                                format_relative_time_zh(entry.started_at_unix),
+                                entry.mode_label
+                            )))
+                            .child(
+                                div()
+                                    .text_color(rgb(tokens::MUTED_FG))
+                                    .child(format_duration_zh(entry.duration_secs)),
+                            )
+                    })),
+            )
+    }
+
+    fn render_capture_and_audio_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ctrl = self.controller.read(cx);
+        let audio = ctrl.selected_audio();
+        let audio_summary = if ctrl.selected_is_live() {
+            ctrl.main_audio_summary_zh()
+        } else {
+            "下次使用这台设备时生效".into()
+        };
+        let recv = ctrl.received_frames;
+        let pres = ctrl.presented_frames;
+        let drop_cnt = ctrl.dropped_frames;
+        let render_fps = ctrl.render_fps;
+        let cap_fps = ctrl.capture_fps;
+        let frame_info = ctrl.current_frame.as_ref().map(|f| {
+            format!(
+                "{}×{} · {} · handoff {} µs",
+                f.width,
+                f.height,
+                crate::bridge::format_fourcc(f.pixel_format),
+                f.capture_to_ui_us
+            )
+        });
+
+        let (in_db, out_db, lat_ms) = match &audio.telemetry {
+            Some(t) => (
+                t.input_peak_dbfs,
+                t.output_peak_dbfs,
+                t.estimated_total_latency_ms,
+            ),
+            None => (-96.0, -96.0, 0.0),
+        };
+        let in_meter_pct = (((in_db + 60.0) / 60.0).clamp(0.0, 1.0) * 100.0) as f32;
+        let out_meter_pct = (((out_db + 60.0) / 60.0).clamp(0.0, 1.0) * 100.0) as f32;
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(tokens::BG))
+            .child(
+                div()
+                    .h(px(56.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(tokens::BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(32.0))
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::BOLD)
+                            .truncate().child(format!("{} · 采集与音频详情", ctrl.selected_host().map_or("本地预览", |h| &h.host_name))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("back-settings")
+                            .label("返回设备设置")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav = SidebarNav::Settings;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-refresh-audio")
+                            .label("刷新设备")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.update_video_devices(ctrl.bridge.list_video_devices());
+                                    ctrl.bridge.refresh_audio_devices();
+                                    ctrl.audio_snapshot = ctrl.bridge.audio_snapshot();
+                                    cx.notify();
+                                });
+                            })),
+                    ),
+            )
+            .child(
+                div().id("capture-scroll").min_h_0().overflow_y_scroll()
+                    .flex_1()
+                    .px(px(32.0))
+                    .py(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.0))
+                    // Video Capture Devices Card
+                    .child(
+                        div().flex_shrink_0()
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(rgb(tokens::BORDER))
+                            .p(px(20.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("视频源"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_family(crate::ui::chrome::MONOSPACE)
+                                            .text_color(rgb(tokens::MUTED_FG))
+                                            .when(ctrl.selected_is_live(), |d| d.child(format!(
+                                                "{} | {:.1}/{:.1} fps | rx:{recv} show:{pres} drop:{drop_cnt}",
+                                                frame_info.unwrap_or_else(|| "等待首帧".to_string()),
+                                                render_fps,
+                                                cap_fps
+                                            ))),
+                                    ),
+                            )
+                            .child(preferences::video_sources(&self.controller, Surface::Settings, cx))
+                            .when_some(network_hint(ctrl), |card,hint|card.child(setting_hint(hint))),
+                    )
+                    // CoreAudio AUHAL Passthrough Card
+                    .child(
+                        div().flex_shrink_0()
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(rgb(tokens::BORDER))
+                            .p(px(20.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("音频"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(tokens::SECONDARY_FG))
+                                            .child(if audio.is_running {
+                                                format!("{audio_summary} · 延迟 {lat_ms:.1} ms")
+                                            } else {
+                                                audio_summary
+                                            }),
+                                    ),
+                            )
+                            // Live dBFS level meters
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_family(crate::ui::chrome::MONOSPACE)
+                                                    .text_color(rgb(tokens::MUTED_FG))
+                                                    .child(format!("输入峰值: {in_db:.1} dBFS")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h(px(6.0))
+                                                    .w_full()
+                                                    .rounded(px(3.0))
+                                                    .bg(rgb(0xE4E4E7))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(in_meter_pct / 100.0))
+                                                            .bg(rgb(tokens::SUCCESS)),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_family(super::chrome::MONOSPACE)
+                                                    .text_color(rgb(tokens::MUTED_FG))
+                                                    .child(format!("输出峰值: {out_db:.1} dBFS")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h(px(6.0))
+                                                    .w_full()
+                                                    .rounded(px(3.0))
+                                                    .bg(rgb(0xE4E4E7))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(out_meter_pct / 100.0))
+                                                            .bg(rgb(tokens::PRIMARY)),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(self.volume_controls(cx))
+                            // Input device selector
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(tokens::MUTED_FG))
+                                            .child("采集卡音频输入"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(
+                                                Button::new("ain-auto")
+                                                    .label("自动跟随采集卡")
+                                                    .xsmall()
+                                                    .when(audio.input_selection_mode == "auto", |b| {
+                                                        b.primary()
+                                                    })
+                                                    .when(audio.input_selection_mode != "auto", |b| {
+                                                        b.outline()
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.controller.update(cx, |ctrl, cx| {
+                                                            ctrl.edit_profile(Surface::Settings, |p| p.audio.input = CaptureInput::Auto);
+                                                            cx.notify();
+                                                        });
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("ain-off")
+                                                    .label("关闭")
+                                                    .xsmall()
+                                                    .when(audio.input_selection_mode == "off", |b| {
+                                                        b.primary()
+                                                    })
+                                                    .when(audio.input_selection_mode != "off", |b| {
+                                                        b.outline()
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.controller.update(cx, |ctrl, cx| {
+                                                            ctrl.edit_profile(Surface::Settings, |p| p.audio.input = CaptureInput::Off);
+                                                            cx.notify();
+                                                        });
+                                                    })),
+                                            )
+                                            .children(audio.inputs.iter().map(|dev| {
+                                                let selected = audio.input_selection_mode == "device"
+                                                    && audio.input_selection_uid.as_deref()
+                                                        == Some(dev.uid.as_str());
+                                                let uid = dev.uid.clone();
+                                                Button::new(SharedString::from(format!(
+                                                    "ain-{}",
+                                                    dev.id
+                                                )))
+                                                .label(dev.name.clone())
+                                                .xsmall()
+                                                .when(selected, |b| b.primary())
+                                                .when(!selected, |b| b.outline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.controller.update(cx, |ctrl, cx| {
+                                                        ctrl.edit_profile(Surface::Settings, |p| p.audio.input = CaptureInput::Device(uid.clone()));
+                                                        cx.notify();
+                                                    });
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            // Output device selector
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(tokens::MUTED_FG))
+                                            .child("音频输出"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(
+                                                Button::new("aout-default")
+                                                    .label("系统默认")
+                                                    .xsmall()
+                                                    .when(
+                                                        audio.output_selection_mode
+                                                            == "system_default",
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        audio.output_selection_mode
+                                                            != "system_default",
+                                                        |b| b.outline(),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.controller.update(cx, |ctrl, cx| {
+                                                            ctrl.edit_profile(Surface::Settings, |p| p.audio.output_uid = None);
+                                                            cx.notify();
+                                                        });
+                                                    })),
+                                            )
+                                            .children(audio.outputs.iter().map(|dev| {
+                                                let selected = audio.output_selection_mode == "device"
+                                                    && audio.output_selection_uid.as_deref()
+                                                        == Some(dev.uid.as_str());
+                                                let uid = dev.uid.clone();
+                                                Button::new(SharedString::from(format!(
+                                                    "aout-{}",
+                                                    dev.id
+                                                )))
+                                                .label(dev.name.clone())
+                                                .xsmall()
+                                                .when(selected, |b| b.primary())
+                                                .when(!selected, |b| b.outline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.controller.update(cx, |ctrl, cx| {
+                                                        ctrl.edit_profile(Surface::Settings, |p| p.audio.output_uid = Some(uid.clone()));
+                                                        cx.notify();
+                                                    });
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            .when(audio.is_permission_denied, |card| {
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(tokens::WARNING_BG))
+                                        .border_1()
+                                        .border_color(rgb(tokens::WARNING_BORDER))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(tokens::WARNING_FG))
+                                                .child("缺少麦克风权限，无法采集 USB 音频。请在系统设置授权后点击重试。"),
+                                        )
+                                        .child(
+                                            Button::new("btn-retry-mic")
+                                                .label("重试权限")
+                                                .xsmall()
+                                                .primary()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.controller.update(cx, |ctrl, cx| {
+                                                        ctrl.retry_audio_permission();
+                                                        cx.notify();
+                                                    });
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when_some(audio.hdmi_silence_warning(), |card, msg| {
+                                card.child(
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(tokens::WARNING_BG))
+                                        .border_1()
+                                        .border_color(rgb(tokens::WARNING_BORDER))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(tokens::WARNING_FG))
+                                        .child(msg),
+                                )
+                            })
+                            .when_some(audio.monitor_output_warning(), |card, msg| {
+                                card.child(
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(tokens::PRIMARY_SOFT_BG))
+                                        .border_1()
+                                        .border_color(rgb(tokens::PRIMARY_SOFT_BORDER))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(tokens::CONTROL_TAG_FG))
+                                        .child(msg),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn volume_controls(&self, cx: &Context<Self>) -> Div {
+        let audio = self.controller.read(cx).selected_audio();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.0))
+            .child(
+                Button::new("btn-audio-mute")
+                    .label({
+                        let action = if audio.is_muted_pref { "取消静音" } else { "静音" };
+                        if self.controller.read(cx).selected_is_live() {
+                            format!("{action} ({})", super::chrome::MUTE.label)
+                        } else {
+                            action.to_owned()
+                        }
+                    })
+                    .small()
+                    .when(audio.is_muted_pref, |b| b.danger())
+                    .when(!audio.is_muted_pref, |b| b.outline())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.update(cx, |ctrl, cx| {
+                            ctrl.edit_profile(Surface::Settings, |p| {
+                                p.audio.muted = !p.audio.muted
+                            });
+                            cx.notify();
+                        });
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(tokens::MUTED_FG))
+                            .child(format!("音量 {}%", (audio.volume * 100.0).round() as u32)),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Slider::new(&self.audio_volume_slider)
+                                .bg(rgb(tokens::PRIMARY))
+                                .accessibility_label("音量"),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(tokens::SECONDARY_FG))
+                            .child("窗口失焦静音"),
+                    )
+                    .child(
+                        Switch::new("sw-mute-inactive")
+                            .color(rgb(0x3b82f6))
+                            .accessibility_label("窗口失焦静音")
+                            .checked(audio.mute_when_window_inactive)
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                let v = *checked;
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.edit_profile(Surface::Settings, |p| {
+                                        p.audio.mute_inactive = v
+                                    });
+                                    cx.notify();
+                                });
+                            })),
+                    ),
+            )
+    }
+
+    fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ctrl = self.controller.read(cx);
+        let prefs = ctrl.profile(Surface::Settings);
+        let hide_cursor = prefs.hide_cursor;
+
+        let forward_sys = prefs.forward_shortcuts;
+        let auto_reconn = prefs.auto_reconnect;
+        let client_id = ctrl.store_data.client_id.clone();
+        let client_name = ctrl.store_data.client_name.clone();
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(tokens::BG))
+            .child(
+                div()
+                    .h(px(56.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(tokens::BORDER))
+                    .flex()
+                    .items_center()
+                    .px(px(32.0))
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::BOLD)
+                            .truncate()
+                            .child(format!(
+                                "{} · 设备设置",
+                                ctrl.selected_host().map_or("本地预览", |h| &h.host_name)
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("back-device")
+                            .label("返回主页")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav = SidebarNav::DeviceDetail;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .px(px(32.0))
+                    .py(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.0))
+                    .child(
+                        settings_card()
+                            .child(
+                                section_title(LucideIcon::Monitor, "显示与剪贴板").when(
+                                    !ctrl.selected_is_live(),
+                                    |title| {
+                                        title.child(setting_hint("仅保存到此设备，不影响当前会话"))
+                                    },
+                                ),
+                            )
+                            .when(ctrl.selected_host().is_none(), |card| {
+                                card.child(setting_hint(
+                                    "配对后可为每台设备选择显示器并设置剪贴板同步",
+                                ))
+                            })
+                            .when_some(ctrl.selected_host(), |card, host| {
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(16.))
+                                        .items_center()
+                                        .child(div().w(px(100.)).flex_shrink_0().child("显示器"))
+                                        .child(preferences::displays(
+                                            &self.controller,
+                                            host,
+                                            Surface::Settings,
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(16.))
+                                        .child(div().w(px(100.)).child("剪贴板同步"))
+                                        .child(setting_hint(
+                                            if ctrl.is_host_connected_for(&host.host_id) && !ctrl.desktop_access.clipboard {
+                                                "Host 不支持剪贴板同步"
+                                            } else if ctrl.is_host_connected_for(&host.host_id) {
+                                                "同步本机和远程设备间的文本"
+                                            } else {
+                                                "下次连接这台设备时生效"
+                                            },
+                                        ))
+                                        .child(div().flex_1())
+                                        .child(preferences::clipboard(
+                                            &self.controller,
+                                            host,
+                                            Surface::Settings,
+                                            cx,
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        settings_card()
+                            .child(
+                                section_title(LucideIcon::Video, "视频与音频")
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new("capture-details")
+                                            .small()
+                                            .outline()
+                                            .label("采集与音频详情")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.nav = SidebarNav::CaptureCard;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(16.))
+                                    .items_center()
+                                    .child(div().w(px(100.)).flex_shrink_0().child("视频源"))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .child(preferences::video_sources(
+                                                &self.controller,
+                                                Surface::Settings,
+                                                cx,
+                                            ))
+                                            .when_some(network_hint(ctrl), |col, hint| {
+                                                col.child(setting_hint(hint))
+                                            }),
+                                    ),
+                            )
+                            .child(self.volume_controls(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(rgb(tokens::BORDER))
+                            .px(px(20.0))
+                            .py(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .py(px(12.0))
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(section_title(LucideIcon::Mouse, "远程控制")),
+                            )
+                            .child(
+                                div()
+                                    .py(px(12.0))
+                                    .border_t_1()
+                                    .border_color(rgb(tokens::BORDER_SUBTLE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child("远控时隐藏本地光标")
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(tokens::MUTED_FG))
+                                                    .child(
+                                                        "移出画面、打开控制中心或切换窗口时恢复",
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("set-hide-cursor")
+                                            .color(rgb(0x3b82f6))
+                                            .accessibility_label("远控时隐藏本地光标")
+                                            .checked(hide_cursor)
+                                            .on_change(cx.listener(|this, checked, _, cx| {
+                                                let v = *checked;
+                                                this.controller.update(cx, |ctrl, cx| {
+                                                    ctrl.edit_profile(Surface::Settings, |p| {
+                                                        p.hide_cursor = v
+                                                    });
+                                                    cx.notify();
+                                                });
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .py(px(12.0))
+                                    .border_t_1()
+                                    .border_color(rgb(tokens::BORDER_SUBTLE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(format!("转发系统快捷键（{}）", super::chrome::SYSTEM_KEYS))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(tokens::MUTED_FG))
+                                                    .child(super::chrome::SYSTEM_KEYS_NOTE),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("set-fwd-sys")
+                                            .color(rgb(0x3b82f6))
+                                            .accessibility_label("转发系统快捷键")
+                                            .checked(forward_sys)
+                                            .on_change(cx.listener(|this, checked, _, cx| {
+                                                let v = *checked;
+                                                this.controller.update(cx, |ctrl, cx| {
+                                                    ctrl.edit_profile(Surface::Settings, |p| {
+                                                        p.forward_shortcuts = v
+                                                    });
+                                                    cx.notify();
+                                                });
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .py(px(12.0))
+                                    .border_t_1()
+                                    .border_color(rgb(tokens::BORDER_SUBTLE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child("断线自动重连")
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(tokens::MUTED_FG))
+                                                    .child("会话意外断开后，每 4 秒重试一次"),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("set-auto-reconn")
+                                            .color(rgb(0x3b82f6))
+                                            .accessibility_label("断线自动重连")
+                                            .checked(auto_reconn)
+                                            .on_change(cx.listener(|this, checked, _, cx| {
+                                                let v = *checked;
+                                                this.controller.update(cx, |ctrl, cx| {
+                                                    ctrl.edit_profile(Surface::Settings, |p| {
+                                                        p.auto_reconnect = v
+                                                    });
+                                                    cx.notify();
+                                                });
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(rgb(tokens::BORDER))
+                            .p(px(20.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("关于此客户端"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(tokens::SECONDARY_FG))
+                                    .child(format!(
+                                        "本机名称：{client_name} · Client ID：{client_id}"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(tokens::SECONDARY_FG))
+                                    .child("网络传输 · 直连或自动中继"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(tokens::MUTED_FG))
+                                    .child("配置文件路径：~/.deskpane/client_hosts.json"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_popovers(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ctrl = self.controller.read(cx);
+        match self.popover {
+            OpenPopover::None => None,
+            OpenPopover::DeviceMore => {
+                let host = ctrl.selected_host().cloned()?;
+                let ticket = host.address.strip_prefix(deskpane_iroh::PREFIX);
+                let addr_full = ticket
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| host.route_label());
+                let copy_label = if ticket.is_some() {
+                    "复制连接码"
+                } else {
+                    "复制地址"
+                };
+                let host_id = host.host_id.clone();
+                let host_name = host.host_name.clone();
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(412.0))
+                        .top(px(52.0))
+                        .w(px(190.0))
+                        .p(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(tokens::BG))
+                        .border_1()
+                        .border_color(rgb(tokens::BORDER))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            Button::new("pop-copy-addr")
+                                .label(copy_label)
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    NativeBridge::clipboard_write_string(&addr_full);
+                                    this.popover = OpenPopover::None;
+                                    this.controller.update(cx, |c, cx| {
+                                        c.push_notice(
+                                            NoticeLevel::Info,
+                                            format!("{copy_label}成功"),
+                                        );
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("pop-unpair")
+                                .label("取消配对…")
+                                .ghost()
+                                .small()
+                                .danger()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.popover = OpenPopover::None;
+                                    this.confirm_unpair_host =
+                                        Some((host_id.clone(), host_name.clone()));
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            }
+            OpenPopover::Notifications => {
+                let notices = ctrl.notices.clone();
+                Some(
+                    div()
+                        .absolute()
+                        .right(px(20.0))
+                        .top(px(52.0))
+                        .w(px(340.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(tokens::BG))
+                        .border_1()
+                        .border_color(rgb(tokens::BORDER))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("最近通知"),
+                                )
+                                .child(
+                                    Button::new("pop-close-notif")
+                                        .icon(Icon::new(LucideIcon::X).size(px(14.0)))
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.popover = OpenPopover::None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(notices.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(tokens::MUTED_FG))
+                                    .child("暂无通知"),
+                            )
+                        })
+                        .children(notices.into_iter().take(6).map(|n| {
+                            let color = match n.level {
+                                NoticeLevel::Success => tokens::SUCCESS_TAG_FG,
+                                NoticeLevel::Warning => tokens::WARNING_FG,
+                                NoticeLevel::Error => tokens::DANGER_FG,
+                                NoticeLevel::Info => tokens::SECONDARY_FG,
+                            };
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(color))
+                                .py(px(4.0))
+                                .border_t_1()
+                                .border_color(rgb(tokens::BORDER_SUBTLE))
+                                .child(n.message)
+                        }))
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    fn render_pair_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.pair_modal_open {
+            return None;
+        }
+        let ctrl = self.controller.read(cx);
+        let in_progress = ctrl.pairing_in_progress;
+        let status = ctrl.pairing_status.clone();
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000066))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(440.0))
+                        .p(px(24.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(tokens::BG))
+                        .border_1()
+                        .border_color(rgb(tokens::BORDER))
+                        .shadow_xl()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("配对新主机"),
+                                )
+                                .child(
+                                    Button::new("btn-close-pair")
+                                        .icon(Icon::new(LucideIcon::X).size(px(16.0)))
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, _| ctrl.cancel_pairing());
+                                            this.discovery = None;
+                                            this.pair_modal_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(div().flex().gap(px(8.0)).children([
+                            (PairMethod::Lan, "自动发现"),
+                            (PairMethod::Ticket, "连接码"),
+                            (PairMethod::Manual, "手动 IP"),
+                        ].into_iter().map(|(method, label)| {
+                            Button::new(label).label(label).small().disabled(in_progress)
+                                .when(method == self.pair_method, |b| b.primary())
+                                .when(method != self.pair_method, |b| b.outline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pair_method = method;
+                                    this.controller.update(cx, |ctrl, _| ctrl.pairing_status = None);
+                                    cx.notify();
+                                }))
+                        })))
+                        .when(self.pair_method == PairMethod::Lan, |modal| {
+                            modal.child(div().id("lan-hosts").flex().flex_col().gap(px(6.0))
+                                .max_h(px(135.0)).overflow_y_scroll()
+                                .text_size(px(12.0)).text_color(rgb(tokens::MUTED_FG))
+                                .child("点选设备后请在 Host 核对标识。命令行 Host 请用「连接码（Ticket）」和一次性配对码。")
+                                .when(self.lan_hosts.is_empty(), |list| {
+                                    list.child(self.lan_error.clone().unwrap_or_else(||
+                                        "正在自动发现局域网设备… 若未发现，请检查本地网络权限或使用连接码".into()))
+                                })
+                                .children(self.lan_hosts.iter().map(|(&id, host)| {
+                                    let key = id.to_string();
+                                    let label = format!("{}…{} · {}", &key[..10], &key[58..], host.name);
+                                    Button::new(SharedString::from(id.to_string())).label(label).small()
+                                        .disabled(in_progress)
+                                        .when(self.lan_selection == Some(id), |b| b.primary())
+                                        .when(self.lan_selection != Some(id), |b| b.outline())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.lan_selection = Some(id);
+                                            this.submit_pairing(cx);
+                                            cx.notify();
+                                        }))
+                                })))
+                        })
+                        .when(self.pair_method == PairMethod::Ticket, |modal| {
+                            modal.child(Input::new(&self.pair_ticket_input).small())
+                        })
+                        .when(self.pair_method == PairMethod::Manual, |modal| {
+                            modal.child(
+                            div()
+                                .flex()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(tokens::MUTED_FG))
+                                                .child("主机 IP / 地址"),
+                                        )
+                                        .child(Input::new(&self.pair_addr_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(96.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(tokens::MUTED_FG))
+                                                .child("端口"),
+                                        )
+                                        .child(Input::new(&self.pair_port_input).small()),
+                                ),
+                        )
+                        })
+                        .when(self.pair_method != PairMethod::Lan, |modal| modal.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(tokens::MUTED_FG))
+                                        .child("6 位一次性配对码"),
+                                )
+                                .child(Input::new(&self.pair_code_input).small()),
+                        ))
+                        .when(self.pair_method == PairMethod::Manual, |modal| {
+                            modal.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(tokens::MUTED_FG))
+                                        .child("TLS 1.3 证书 SHA-256 指纹（可选校验）"),
+                                )
+                                .child(Input::new(&self.pair_fp_input).small()),
+                        )
+                        })
+                        .when_some(status, |modal, res| {
+                            let (bg, fg, text) = match res {
+                                Ok(ok) => (tokens::SUCCESS_TAG_BG, tokens::SUCCESS_TAG_FG, ok),
+                                Err(err) => (0xFEF2F2, tokens::DANGER_FG, err),
+                            };
+                            modal.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(bg))
+                                    .text_color(rgb(fg))
+                                    .text_size(px(12.0))
+                                    .child(text),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .pt(px(4.0))
+                                .child(
+                                    Button::new("btn-cancel-pair")
+                                        .label(if in_progress { "取消申请" } else { "关闭" })
+                                        .outline()
+                                        .small()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, _| ctrl.cancel_pairing());
+                                            this.discovery = None;
+                                            this.pair_modal_open = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(self.pair_method != PairMethod::Lan, |buttons| buttons.child(
+                                    Button::new("btn-submit-pair")
+                                        .label(if in_progress { "配对中…" } else { "开始配对" })
+                                        .primary()
+                                        .small()
+                                        .disabled(in_progress)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_pairing(cx);
+                                        })),
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_unpair_confirm_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (host_id, host_name) = self.confirm_unpair_host.clone()?;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000066))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(380.0))
+                        .p(px(22.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(tokens::BG))
+                        .border_1()
+                        .border_color(rgb(tokens::BORDER))
+                        .shadow_xl()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("取消配对 {host_name}？")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(rgb(tokens::MUTED_FG))
+                                .child("取消配对将删除本地保存的授权令牌并立即断开当前连接，下次连接前需要重新配对。"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    Button::new("btn-cancel-unpair")
+                                        .label("取消")
+                                        .outline()
+                                        .small()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_unpair_host = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-confirm-unpair")
+                                        .label("确认取消配对")
+                                        .danger()
+                                        .small()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_unpair_host = None;
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.remove_host(&host_id, cx);
+                                                cx.notify();
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for MainWindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the selected device and any dialogs intact behind incoming control.
+        if self.local_host.read(cx).covers_client() {
+            return div().size_full().child(self.local_host.clone());
+        }
+        let content: AnyElement = match self.nav {
+            SidebarNav::LocalHost => self.local_host.clone().into_any_element(),
+            SidebarNav::DeviceDetail => self.render_device_detail(window, cx).into_any_element(),
+            SidebarNav::CaptureCard => self.render_capture_and_audio_view(cx).into_any_element(),
+            SidebarNav::Settings => self.render_settings_view(cx).into_any_element(),
+        };
+
+        let content = if let Some(banner) = LocalHostPanel::render_banner(&self.local_host, cx) {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(banner)
+                .child(div().flex_1().min_h_0().flex().child(content))
+                .into_any_element()
+        } else {
+            content
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .bg(rgb(tokens::BG))
+            .text_color(rgb(tokens::FG))
+            .text_size(px(14.0))
+            .flex()
+            .overflow_hidden()
+            .child(self.render_sidebar(cx))
+            .child(content)
+            .children(self.render_popovers(cx))
+            .children(self.render_pair_modal(cx))
+            .children(self.render_unpair_confirm_modal(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,204 @@
+name: CI
+
+# Pull requests can come from anyone and run their own code. Every job therefore
+# uses a disposable GitHub-hosted runner, a read-only token and no secrets. Do not
+# add pull_request_target or self-hosted runners here.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  notices:
+    name: Third-party notices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Generate the notices again and compare
+        env:
+          ABOUT_URL: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+        run: |
+          curl -fsSL --retry 3 "$ABOUT_URL" -o "$RUNNER_TEMP/about.tar.gz"
+          echo "$ABOUT_SHA256  $RUNNER_TEMP/about.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/about"
+          tar -xzf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP/about" --strip-components=1
+          PATH="$RUNNER_TEMP/about:$PATH" python3 scripts/third-party-notices.py
+          git diff --exit-code --stat
+
+  macos:
+    name: macOS (Rust + Swift + Smoke)
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      # Pull requests can read the cache of main but not change it.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Show Apple tools
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Rust clippy
+        working-directory: host
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: host
+        run: cargo test --locked
+
+      - name: Swift tests
+        working-directory: client-macos
+        run: swift test
+
+      - name: Swift debug build
+        working-directory: client-macos
+        run: swift build
+
+      - name: Verify macOS app packaging script
+        run: |
+          rm -rf dist
+          ./scripts/package-macos.sh
+          test -x dist/DeskPane.app/Contents/MacOS/DeskPane
+          test -f dist/DeskPane.app/Contents/Info.plist
+          file dist/DeskPane.app/Contents/MacOS/DeskPane
+
+      - name: Cross-language TLS smoke test (Rust Host <-> Swift CLI)
+        run: |
+          set -euo pipefail
+          (cd host && cargo build --locked -p deskpane-host)
+          SWIFT_BIN_DIR="$(cd client-macos && swift build --show-bin-path)"
+          HOST_BIN="$PWD/host/target/debug/deskpane-host"
+          CLI_BIN="$SWIFT_BIN_DIR/DeskPaneCLI"
+          test -x "$HOST_BIN"
+          test -x "$CLI_BIN"
+
+          SMOKE_DIR="$(mktemp -d)"
+          HOST_PID=""
+          cleanup() {
+            if [[ -n "$HOST_PID" ]] && kill -0 "$HOST_PID" 2>/dev/null; then
+              kill "$HOST_PID" 2>/dev/null || true
+              wait "$HOST_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup EXIT
+
+          "$HOST_BIN" \
+            --state-dir "$SMOKE_DIR/state" \
+            --mock-desktop \
+            serve \
+            --listen 127.0.0.1:0 \
+            --open-pairing \
+            --pairing-code 482913 \
+            --auto-approve-pairing \
+            --print-ready-json \
+            < /dev/null > "$SMOKE_DIR/ready.json" 2> "$SMOKE_DIR/host.log" &
+          HOST_PID=$!
+
+          READY_LINE=""
+          for _ in $(seq 1 60); do
+            if [[ -s "$SMOKE_DIR/ready.json" ]]; then
+              READY_LINE="$(head -n 1 "$SMOKE_DIR/ready.json")"
+              if [[ -n "$READY_LINE" ]]; then
+                break
+              fi
+            fi
+            if ! kill -0 "$HOST_PID" 2>/dev/null; then
+              echo "ERROR: deskpane-host exited prematurely" >&2
+              cat "$SMOKE_DIR/host.log" >&2 || true
+              exit 1
+            fi
+            sleep 0.25
+          done
+
+          if [[ -z "$READY_LINE" ]]; then
+            echo "ERROR: Timed out waiting for deskpane-host ready JSON" >&2
+            cat "$SMOKE_DIR/host.log" >&2 || true
+            exit 1
+          fi
+
+          echo "Host ready: $READY_LINE"
+          PORT="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["listen_addr"].rsplit(":", 1)[1])' "$READY_LINE")"
+          FP="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["cert_fingerprint"])' "$READY_LINE")"
+
+          if ! "$CLI_BIN" smoke --host 127.0.0.1 --port "$PORT" --fingerprint "$FP" --code 482913; then
+            echo "=== Host stderr ===" >&2
+            cat "$SMOKE_DIR/host.log" >&2 || true
+            exit 1
+          fi
+
+  windows:
+    name: Windows (Rust Win32 Host)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Rust clippy
+        working-directory: host
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: host
+        run: cargo test --locked
+
+      - name: Rust release build (deskpane-host)
+        working-directory: host
+        run: |
+          cargo build --locked --release --bins -p deskpane-host
+          test -f target/release/deskpane.exe
+          target/release/deskpane-host.exe --version

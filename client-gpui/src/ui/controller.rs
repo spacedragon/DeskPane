@@ -1,0 +1,3013 @@
+mod device;
+use super::preferences::Surface;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_channel::Receiver;
+use deskpane_protocol::{
+    AUDIO_CHANNELS, AUDIO_FRAME_DURATION_MS, AUDIO_SAMPLE_RATE_HZ, AppScene, AudioCodec,
+    AudioStreamState, BROADCAST_STREAM_ID, CaptureTarget, DisplayInfo, MessageBody, RequestIdr,
+    Scene, SelectDisplay, StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, VideoCodec,
+    VideoPolicy, VideoStreamState, WireMessage,
+};
+use gpui_kit::*;
+
+use super::stream::{Request, VideoAction};
+use crate::bridge::{
+    AudioSnapshot, BridgeEvent, IncomingFrame, NativeBridge, PixelBuffer, SharedBridgeState, VideoDeviceInfo,
+    VideoSignalSnapshot, format_fourcc,
+};
+use crate::sync::{
+    AvSyncEngine, AvSyncSnapshot, EffectiveSyncMode, ModeClassifier, SyncModePolicy,
+    VideoPacingQueue,
+};
+use crate::model::clipboard::ClipboardSyncController;
+use crate::model::input::InputSessionController;
+use crate::model::state::{
+    ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
+    HostConnectedVideoAction, HostLink, LocalCursorAppearance, LocalSelectAction,
+    NETWORK_VIDEO_DEVICE_ID, NetworkSelectAction, NetworkVideoAvailability, ScaleMode,
+    SessionCommand, SessionLifecycle, TransportKind, VideoSignal, VideoSourcePreference,
+    VideoSourceRouter, resolve_display_selection_on_connect, resolve_network_video_availability,
+};
+pub use crate::model::state::should_auto_select_network_video;
+use crate::model::store::{
+    ClientPrefsData, ClientPrefsStore, ClientStoreData, NetworkAudioQuality, PairedHostRecord,
+    PairingStore, SessionHistoryEntry, SessionHistoryStore,
+};
+use crate::transport::{HostClientEvent, HostSessionClient, PairOutcome};
+
+#[derive(Debug, Clone)]
+pub struct AppNotice {
+    pub level: NoticeLevel,
+    pub message: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+// Capabilities are negotiated per connection. A saved preference or a later
+// control-resumed event cannot grant a capability missing from Welcome.
+#[derive(Clone, Copy, Default)]
+pub(super) struct DesktopAccess {
+    pub available: bool,
+    pub input: bool,
+    pub clipboard: bool,
+}
+
+impl DesktopAccess {
+    fn negotiated(caps: &deskpane_protocol::Capabilities, has_display: bool) -> Self {
+        if !has_display {
+            return Self::default();
+        }
+        Self {
+            available: true,
+            input: caps.keyboard && caps.mouse_absolute,
+            clipboard: caps.clipboard_text,
+        }
+    }
+
+    fn input_enabled(self, control_enabled: bool) -> bool {
+        self.input && control_enabled
+    }
+}
+
+pub struct ActiveVideoFrame {
+    pub pixel_buffer: PixelBuffer,
+    pub sequence: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    pub has_iosurface: bool,
+    pub capture_to_ui_us: u64,
+    /// Unwrapped 64-bit Host QPC microsecond timestamp (`0` = unknown/unavailable).
+    pub pts_us: u64,
+    /// Actual Media-mode pacing hold delay applied to this frame before presentation (ms).
+    pub hold_ms: f64,
+}
+
+/// Central shared GPUI entity coordinating video capture, CoreAudio passthrough,
+/// TLS 1.3 Host session, input/clipboard/cursor controllers, and persistence across
+/// both the Main Window and the Remote Session Window.
+pub struct AppController {
+    pub bridge: Arc<NativeBridge>,
+    pub shared_video: Arc<SharedBridgeState>,
+    pub host_client: Arc<HostSessionClient>,
+    pub pairing_store: PairingStore,
+    pub history_store: SessionHistoryStore,
+    pub prefs_store: ClientPrefsStore,
+    prefs: ClientPrefsData,
+    media_host_id: Option<String>,
+    pub host_video_policy: bool,
+    /// The connected Host detects scenes. Otherwise Auto uses local signals.
+    pub host_scene: bool,
+    /// Foreground application on the Host, while its rule can be edited.
+    pub app_scene: Option<AppScene>,
+    /// This end and the Host each confirm that the current path is a LAN path.
+    local_pcm: bool,
+    remote_pcm: bool,
+    audio_stream_id: u16,
+    requested_audio: Option<(AudioCodec, u32)>,
+    /// Format reported by the Host for the running stream.
+    pub actual_audio: Option<String>,
+
+    pub store_data: ClientStoreData,
+    pub selected_host_id: Option<String>,
+    pub session_history: Vec<SessionHistoryEntry>,
+
+    // Video state
+    pub video_router: VideoSourceRouter,
+    pub video_devices: Vec<VideoDeviceInfo>,
+    pub video_signal: VideoSignal,
+    pub current_frame: Option<ActiveVideoFrame>,
+    pub received_frames: u64,
+    pub presented_frames: u64,
+    pub dropped_frames: u64,
+    pub capture_fps: f64,
+    pub render_fps: f64,
+    render_fps_start: Instant,
+    render_fps_frames: u64,
+
+    // Network video & audio stream state (stream_id = 0 for video; a new ID for every audio start)
+    pub host_supports_video_stream: bool,
+    pub host_supports_audio_stream: bool,
+    pub network_video_codec: Option<VideoCodec>,
+    pub network_video_encoder: Option<String>,
+    pub network_video_bitrate_mbps: f64,
+    pub network_video_status_note: Option<String>,
+    pub(super) stream: super::stream::Stream,
+    pub av_sync: Arc<parking_lot::Mutex<AvSyncEngine>>,
+    pub mode_classifier: ModeClassifier,
+    pub sync_snapshot: AvSyncSnapshot,
+    video_pacer: VideoPacingQueue<IncomingFrame>,
+    last_applied_audio_extra_ms: f64,
+    pub show_stats: bool,
+    pub network_audio_status_note: Option<String>,
+    input_since: Instant,
+
+    // Audio state (CoreAudio AUHAL)
+    pub audio_snapshot: AudioSnapshot,
+
+    // Host & remote control state (strictly decoupled from video_signal!)
+    pub lifecycle: SessionLifecycle,
+    pub host_control_enabled: bool,
+    pub(super) desktop_access: DesktopAccess,
+    pub remote_displays: Vec<DisplayInfo>,
+    pub cached_displays_by_host: HashMap<String, Vec<DisplayInfo>>,
+    pub selected_display_id: Option<String>,
+    pub last_connect_error: Option<(String, String)>,
+    pub input_controller: InputSessionController,
+    pub clipboard_controller: ClipboardSyncController,
+    pub clipboard_state: ClipboardSyncState,
+    pub cursor_state: CursorPresentationState,
+
+    // Session UX state
+    pub main_window: Option<AnyWindowHandle>,
+    pub session_window: Option<AnyWindowHandle>,
+    pub(super) awaiting_desktop: bool,
+    pub terminal_windows: HashMap<String, AnyWindowHandle>,
+    pub(super) desktop_used: Instant,
+    pub session_started_at: Option<Instant>,
+    pub session_mode_was_control: bool,
+    // Only a temporary keyboard release allows click-to-resume. Explicit
+    // watch mode requires a separate, deliberate control action.
+    pub(super) resume_on_canvas_click: bool,
+    pub fullscreen_chrome: FullscreenChromeState,
+    pub hud_visible: bool,
+    pub(super) status_open: bool,
+    pub scale_mode: ScaleMode,
+    pub brightness: f32,
+    pub forward_system_shortcuts: bool,
+    pub relative_mouse_mode: bool,
+    pub auto_reconnect: bool,
+    pub release_hint_until: Option<Instant>,
+    pub session_toast: Option<AppNotice>,
+
+    // Pairing state
+    pub pairing_in_progress: bool,
+    pub pairing_status: Option<Result<String, String>>,
+    pair_generation: u64,
+    pending_pair_target: Option<(String, u16)>,
+
+    // Notifications log
+    pub notices: Vec<AppNotice>,
+
+    // Reconnect timer tracking
+    last_disconnect_at: Option<Instant>,
+    manual_disconnect: bool,
+
+    // Last applied native states to avoid redundant FFI calls
+    last_cursor_hidden: bool,
+    last_key_capture: (bool, bool),
+
+    _frame_task: Task<()>,
+    _bridge_task: Task<()>,
+    _host_task: Task<()>,
+    _tick_task: Task<()>,
+}
+
+impl AppController {
+    pub fn new(
+        initial_source_override: Option<String>,
+        auto_exit_secs: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (bridge, shared_video, frame_wakeup_rx, bridge_event_rx) = NativeBridge::new();
+        let bridge = Arc::new(bridge);
+        let pairing_store = PairingStore::open_default();
+        let key = pairing_store.path().with_file_name("client_iroh.key");
+        let transport = crate::transport::DeskPaneTransport(crate::transport::IrohTransport::new(key));
+        let (host_client, host_event_rx) = HostSessionClient::new(Arc::new(transport));
+        host_client.set_media_bridge(bridge.clone());
+        let host_client = Arc::new(host_client);
+
+        let store_data = pairing_store.load();
+        let initial_host = store_data.hosts.first();
+        let selected_host_id = initial_host.map(|h| h.host_id.clone());
+        let selected_display_id = initial_host.and_then(|h| h.selected_display_id.clone());
+        let initial_clipboard_state = if initial_host.is_some_and(|h| h.clipboard_enabled) {
+            ClipboardSyncState::On {
+                last_synced_at: None,
+            }
+        } else {
+            ClipboardSyncState::Off
+        };
+
+        let history_store = SessionHistoryStore::open_default();
+        let session_history = history_store.load();
+        let prefs_store = ClientPrefsStore::open_default();
+        let mut saved_prefs = prefs_store.load();
+        if saved_prefs.initialize_profiles(&store_data.hosts, (&bridge.audio_snapshot()).into())
+            && let Err(err) = prefs_store.save(&saved_prefs) {
+            tracing::warn!(?err, "failed to migrate device preferences");
+        }
+
+        let video_devices = bridge.list_video_devices();
+        let clipboard_controller =
+            ClipboardSyncController::new(store_data.client_id.clone(), 0);
+
+        let saved_sync_policy = saved_prefs.profile(selected_host_id.as_deref()).sync_mode;
+        let av_sync = Arc::new(parking_lot::Mutex::new(AvSyncEngine::new(saved_sync_policy)));
+        let mode_classifier = ModeClassifier::new(saved_sync_policy);
+        let sync_snapshot = av_sync.lock().snapshot(Instant::now(), 0);
+        let video_router = VideoSourceRouter::new(VideoSourcePreference::Auto, initial_source_override, false, &[]);
+        let audio_snapshot = bridge.audio_snapshot();
+
+        let frame_task = Self::spawn_frame_pump(frame_wakeup_rx, cx);
+        let bridge_task = Self::spawn_bridge_events(bridge_event_rx, cx);
+        let host_task = Self::spawn_host_events(host_event_rx, cx);
+        let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
+
+        let mut controller = Self {
+            bridge,
+            shared_video,
+            host_client,
+            pairing_store,
+            history_store,
+            prefs_store,
+            prefs: saved_prefs,
+            media_host_id: None,
+            host_video_policy: false,
+            host_scene: false,
+            app_scene: None,
+            local_pcm: false,
+            remote_pcm: false,
+            audio_stream_id: BROADCAST_STREAM_ID,
+            requested_audio: None,
+            actual_audio: None,
+            store_data,
+            selected_host_id,
+            session_history,
+            video_router,
+            video_devices,
+            video_signal: VideoSignal::NoDevice,
+            current_frame: None,
+            received_frames: 0,
+            presented_frames: 0,
+            dropped_frames: 0,
+            capture_fps: 0.0,
+            render_fps: 0.0,
+            render_fps_start: Instant::now(),
+            render_fps_frames: 0,
+            host_supports_video_stream: false,
+            host_supports_audio_stream: false,
+            network_video_codec: None,
+            network_video_encoder: None,
+            network_video_bitrate_mbps: 0.0,
+            network_video_status_note: None,
+            stream: Default::default(),
+            av_sync,
+            mode_classifier,
+            sync_snapshot,
+            video_pacer: VideoPacingQueue::default(),
+            last_applied_audio_extra_ms: 0.0,
+            show_stats: false,
+            network_audio_status_note: None,
+            input_since: Instant::now(),
+            audio_snapshot,
+            lifecycle: SessionLifecycle::new(),
+            host_control_enabled: false,
+            desktop_access: DesktopAccess::default(),
+            remote_displays: Vec::new(),
+            cached_displays_by_host: HashMap::new(),
+            selected_display_id,
+            last_connect_error: None,
+            input_controller: InputSessionController::native(),
+            clipboard_controller,
+            clipboard_state: initial_clipboard_state,
+            cursor_state: CursorPresentationState::default(),
+            main_window: None,
+            session_window: None,
+            awaiting_desktop: false,
+            terminal_windows: HashMap::new(),
+            desktop_used: Instant::now(),
+            session_started_at: None,
+            session_mode_was_control: false,
+            resume_on_canvas_click: false,
+            fullscreen_chrome: FullscreenChromeState::default(),
+            hud_visible: false,
+            status_open: false,
+            scale_mode: ScaleMode::FitWindow,
+            brightness: 1.0,
+            forward_system_shortcuts: true,
+            relative_mouse_mode: false,
+            auto_reconnect: false,
+            release_hint_until: None,
+            session_toast: None,
+            pairing_in_progress: false,
+            pairing_status: None,
+            pair_generation: 0,
+            pending_pair_target: None,
+            notices: Vec::new(),
+            last_disconnect_at: None,
+            manual_disconnect: false,
+            last_cursor_hidden: false,
+            last_key_capture: (false, true),
+            _frame_task: frame_task,
+            _bridge_task: bridge_task,
+            _host_task: host_task,
+            _tick_task: tick_task,
+        };
+        controller.reconcile_standby_preview_for_selected_host();
+        controller
+    }
+
+    fn spawn_frame_pump(rx: Receiver<()>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                let Ok(wake) = this.update(cx, |ctrl, cx| {
+                    let last = ctrl.stream.last_decode;
+                    ctrl.consume_latest_frame();
+                    cx.notify();
+                    let game = ctrl.can_draw_game();
+                    let changed = ctrl.stream.last_decode != last;
+                    ctrl.stream.game_draw.after_update(cx, game, changed)
+                }) else {
+                    break;
+                };
+                // The frame source enters GPUI. Release the entity and app
+                // borrows above first, and keep normal refresh as fallback.
+                if let Some(wake) = wake {
+                    wake.request();
+                }
+            }
+        })
+    }
+
+    fn spawn_bridge_events(rx: Receiver<BridgeEvent>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let alive = this
+                    .update(cx, |ctrl, cx| {
+                        ctrl.handle_bridge_event(ev, cx);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn spawn_host_events(rx: Receiver<HostClientEvent>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let alive = this
+                    .update(cx, |ctrl, cx| {
+                        ctrl.handle_host_event(ev, cx);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn spawn_periodic_tick(auto_exit_secs: Option<u64>, cx: &mut Context<Self>) -> Task<()> {
+        let start = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let mut ticks: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                ticks = ticks.wrapping_add(1);
+                let should_exit =
+                    auto_exit_secs.is_some_and(|secs| start.elapsed() >= Duration::from_secs(secs));
+                let alive = this
+                    .update(cx, |ctrl, cx| {
+                        ctrl.on_periodic_tick(ticks);
+                        if should_exit {
+                            ctrl.shutdown();
+                            cx.quit();
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || should_exit {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub fn shutdown(&mut self) {
+        self.record_active_session_history();
+        self.manual_disconnect = true;
+        let _ = self.lifecycle.exit_session("app_quit");
+        self.session_window = None;
+        self.session_started_at = None;
+        self.bridge.set_cursor_hidden(false);
+        self.bridge.set_key_capture(false, false);
+        self.stop_network_video_stream("app_quit");
+        let msgs = self.input_controller.release_all("app_quit");
+        self.host_client.send_batch(msgs);
+        self.host_client.disconnect();
+        self.bridge.stop_video();
+    }
+
+    // MARK: - Queries
+
+    pub fn host_link(&self) -> &HostLink {
+        &self.lifecycle.host_link
+    }
+
+    pub fn desired_control_state(&self) -> ControlState {
+        self.lifecycle.desired_control_state
+    }
+
+    pub fn is_session_open(&self) -> bool {
+        self.lifecycle.session_open || self.session_window.is_some()
+    }
+
+    pub fn selected_host(&self) -> Option<&PairedHostRecord> {
+        let id = self.selected_host_id.as_deref()?;
+        self.store_data.hosts.iter().find(|h| h.host_id == id)
+    }
+
+    pub fn active_video_device_id(&self) -> Option<&str> {
+        self.video_router.active_video_device_id.as_deref()
+    }
+
+    pub fn network_video_active(&self) -> bool {
+        self.video_router.network_video_active
+    }
+
+    pub fn network_audio_active(&self) -> bool {
+        self.video_router.network_audio_active
+    }
+
+    pub fn network_video_availability(&self) -> NetworkVideoAvailability {
+        let selected_host = self.session_host();
+        let selected_link = self.lifecycle.host_link_for(selected_host.map(|h| h.host_id.as_str()));
+        if selected_link.is_connected() && !self.desktop_access.available {
+            return NetworkVideoAvailability::Unavailable {
+                reason: if matches!(selected_link, HostLink::Connected { transport: TransportKind::Iroh, .. }) {
+                    "Host 未共享桌面。请在 Host 开启共享后重新连接"
+                } else {
+                    "Host 未共享桌面。请用连接码（Ticket）配对，并在 Host 开启共享"
+                }.into(),
+            };
+        }
+        resolve_network_video_availability(
+            selected_host.map(|h| h.host_name.as_str()),
+            selected_host.map(transport_kind_for_host),
+            &selected_link,
+            self.host_supports_video_stream,
+        )
+    }
+
+    pub fn is_network_video_selected(&self) -> bool {
+        let avail = self.network_video_availability();
+        self.video_router.is_network_selected(&avail)
+    }
+
+    pub fn is_network_video_armed_standby(&self) -> bool {
+        let avail = self.network_video_availability();
+        self.video_router.is_armed_network_standby(&avail)
+    }
+
+    pub fn main_audio_summary_zh(&self) -> String {
+        if self.audio_snapshot.is_network_audio() {
+            return self.audio_snapshot.summary_zh();
+        }
+        if self.is_network_video_selected() {
+            if self.current_host_link_for_selected().is_connecting() || self.network_video_active()
+            {
+                return "网络音频 48 kHz · 正在启动…".to_string();
+            }
+            return "网络音频 48 kHz · 进入桌面自动启用".to_string();
+        }
+        self.audio_snapshot.summary_zh()
+    }
+
+    pub fn main_audio_detail_zh(&self) -> String {
+        if self.audio_snapshot.is_network_audio() {
+            return self.audio_snapshot.detail_zh();
+        }
+        if self.is_network_video_selected() {
+            if self.current_host_link_for_selected().is_connecting() || self.network_video_active()
+            {
+                return "48 kHz · 正在启动…".to_string();
+            }
+            return "48 kHz · 进入桌面自动启用".to_string();
+        }
+        self.audio_snapshot.summary_zh()
+    }
+
+    pub fn session_audio_summary_zh(&self) -> String {
+        if self.audio_snapshot.is_network_audio() {
+            return self.audio_snapshot.summary_zh();
+        }
+        if self.is_network_video_selected() {
+            if self.lifecycle.host_link.is_connecting() || self.network_video_active() {
+                return "网络音频 48 kHz · 启动中…".to_string();
+            }
+            return "网络音频 48 kHz · 连接后启用".to_string();
+        }
+        self.audio_snapshot.summary_zh()
+    }
+
+    pub fn session_audio_detail_zh(&self) -> String {
+        if self.audio_snapshot.is_network_audio() {
+            return self.audio_snapshot.detail_zh();
+        }
+        if self.is_network_video_selected() {
+            if self.lifecycle.host_link.is_connecting() || self.network_video_active() {
+                return "48 kHz · 启动中…".to_string();
+            }
+            return "48 kHz · 连接后启用".to_string();
+        }
+        self.audio_snapshot.summary_zh()
+    }
+
+    fn armed_network_video_signal() -> VideoSignal {
+        VideoSignal::NoSignal {
+            device_name: Some("网络视频".to_string()),
+            reason: Some("已选网络视频，进入桌面后开始 4K60 串流".to_string()),
+        }
+    }
+
+    fn save_preferences(&self) {
+        if let Err(err) = self.prefs_store.save(&self.prefs) {
+            tracing::warn!(?err, "failed to persist client preferences");
+        }
+    }
+
+    fn session_host_id(&self) -> Option<&str> {
+        self.media_host_id.as_deref()
+    }
+
+    pub fn video_policy(&self) -> VideoPolicy {
+        let max_mbps = self.session_host_id()
+            .and_then(|id| self.prefs.video_limits_mbps.get(id).copied())
+            .map(|n| n.clamp(VideoPolicy::MIN, VideoPolicy::MAX));
+        VideoPolicy {
+            game: self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            max_mbps,
+        }
+    }
+
+    fn send_video_policy(&self) {
+        if self.host_video_policy && self.network_video_active() && !self.stream.visibility.suspended() {
+            self.host_client.send(WireMessage::v1(MessageBody::SetVideoPolicy(self.video_policy())));
+        }
+    }
+
+    pub fn set_video_limit(&mut self, limit: Option<u16>, cx: &mut Context<Self>) {
+        let Some(id) = self.session_host_id().map(str::to_owned) else { return };
+        match limit {
+            Some(v) => { self.prefs.video_limits_mbps.insert(id, v.clamp(VideoPolicy::MIN, VideoPolicy::MAX)); }
+            None => { self.prefs.video_limits_mbps.remove(&id); }
+        }
+        self.save_preferences();
+        self.send_video_policy();
+        cx.notify();
+    }
+
+    pub fn set_sync_mode_policy(&mut self, policy: SyncModePolicy, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let next = self.mode_classifier.set_policy(policy);
+        {
+            let mut sync = self.av_sync.lock();
+            sync.set_policy(policy, now);
+            sync.set_effective_mode(next, now);
+            self.sync_snapshot = sync.snapshot(now, NativeBridge::mach_now_ns());
+        }
+        if next != EffectiveSyncMode::Game { self.stream.game_draw.clear(); }
+        if next != EffectiveSyncMode::Media {
+            if let Some((frame, held_ms)) = self.video_pacer.flush_to_latest(now) {
+                self.present_incoming_frame(frame, held_ms);
+            }
+        }
+        self.apply_audio_extra_buffer_if_needed();
+        self.send_scene_lock();
+        self.send_video_policy();
+        self.edit_profile(Surface::Session, |p| p.sync_mode = policy);
+        cx.notify();
+    }
+
+    pub fn set_relative_mouse_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.edit_profile(Surface::Session, |p| p.relative_mouse = enabled);
+        let now = Instant::now();
+        let next = self.mode_classifier.set_relative_mouse_mode(enabled, now);
+        self.apply_classified_mode(next, now);
+        cx.notify();
+    }
+
+    /// Saves the scene for the application the user was looking at, or forgets it.
+    pub fn remember_scene(&self, token: u64, mode: Option<Scene>) {
+        if self.network_video_active()
+            && token != 0
+            && self.app_scene.is_some_and(|app| app.token == token)
+        {
+            self.host_client
+                .send(WireMessage::v1(MessageBody::SetAppScene(AppScene { token, mode })));
+        }
+    }
+
+    fn send_scene_lock(&self) {
+        if self.host_scene && self.network_video_active() {
+            let lock = MessageBody::SceneLock(self.mode_classifier.manual());
+            self.host_client.send(WireMessage::v1(lock));
+        }
+    }
+
+    /// Privacy-safe interaction signal hooks (never retain keycodes, text, or pixel contents).
+    pub fn note_pointer_move(&mut self, norm_x: f64, norm_y: f64, dragging: bool) {
+        if !self.network_video_active() {
+            return;
+        }
+        let now = Instant::now();
+        let next = self
+            .mode_classifier
+            .on_pointer_move(norm_x, norm_y, dragging, now);
+        self.apply_classified_mode(next, now);
+    }
+
+    pub fn note_pointer_button(&mut self, pressed: bool) {
+        if !self.network_video_active() {
+            return;
+        }
+        let now = Instant::now();
+        let next = self.mode_classifier.on_pointer_button(pressed, now);
+        self.apply_classified_mode(next, now);
+    }
+
+    pub fn note_scroll(&mut self) {
+        if !self.network_video_active() {
+            return;
+        }
+        let now = Instant::now();
+        let next = self.mode_classifier.on_scroll(now);
+        self.apply_classified_mode(next, now);
+    }
+
+    fn note_key_activity(&mut self, pressed: bool, is_repeat: bool) {
+        if !self.network_video_active() {
+            return;
+        }
+        let now = Instant::now();
+        let next = self
+            .mode_classifier
+            .on_key_activity(pressed, is_repeat, now);
+        self.apply_classified_mode(next, now);
+    }
+
+    fn apply_classified_mode(&mut self, next: EffectiveSyncMode, now: Instant) {
+        let changed = {
+            let mut sync = self.av_sync.lock();
+            if sync.effective_mode() != next {
+                sync.set_effective_mode(next, now);
+                self.sync_snapshot = sync.snapshot(now, NativeBridge::mach_now_ns());
+                true
+            } else {
+                false
+            }
+        };
+        if changed { self.stream.game_draw.clear(); }
+        if changed && next != EffectiveSyncMode::Media {
+            // Instant low-latency return without reconnect, decoder restart, or forced keyframe.
+            if let Some((frame, held_ms)) = self.video_pacer.flush_to_latest(now) {
+                self.present_incoming_frame(frame, held_ms);
+            }
+        }
+        if changed {
+            self.send_video_policy();
+            self.apply_audio_extra_buffer_if_needed();
+        }
+    }
+
+    fn apply_audio_extra_buffer_if_needed(&mut self) {
+        let target = self.av_sync.lock().applied_audio_extra_ms();
+        let should_apply = (target - self.last_applied_audio_extra_ms).abs() >= 0.25
+            || (target == 0.0 && self.last_applied_audio_extra_ms > 0.0);
+        if should_apply {
+            self.bridge.set_network_audio_extra_buffer_ms(target);
+            self.last_applied_audio_extra_ms = target;
+        }
+    }
+
+    pub fn active_video_device(&self) -> Option<&VideoDeviceInfo> {
+        let id = self.video_router.active_video_device_id.as_deref()?;
+        self.video_devices.iter().find(|d| d.id == id)
+    }
+
+    pub fn external_capture_card_count(&self) -> usize {
+        self.video_devices.iter().filter(|d| d.is_external).count()
+    }
+
+    pub fn effective_control_state(&self) -> ControlState {
+        ControlState::effective(
+            self.lifecycle.desired_control_state,
+            self.input_controller.video_signal_active,
+            self.lifecycle.host_link.is_connected(),
+            self.host_control_enabled,
+        )
+    }
+
+    pub fn is_host_connected_for(&self, host_id: &str) -> bool {
+        self.lifecycle.is_host_connected_for(host_id)
+    }
+
+    pub fn is_host_connecting_for(&self, host_id: &str) -> bool {
+        self.lifecycle.is_host_connecting_for(host_id)
+    }
+
+    pub fn is_host_error_for(&self, host_id: &str) -> bool {
+        self.lifecycle.is_host_error_for(host_id)
+    }
+
+    pub fn current_host_link_for_selected(&self) -> HostLink {
+        self.lifecycle.host_link_for(self.selected_host_id.as_deref())
+    }
+
+    // Browsing a second device (e.g. to open its terminal) does not retarget
+    // the session window or its live display / clipboard controls.
+    pub(super) fn session_host(&self) -> Option<&PairedHostRecord> {
+        let id = self.session_host_id()?;
+        self.store_data.hosts.iter().find(|h| h.host_id == id)
+    }
+
+    pub(super) fn displays_for(&self, host: &PairedHostRecord) -> &[DisplayInfo] {
+        if self.is_host_connected_for(&host.host_id) {
+            &self.remote_displays
+        } else {
+            self.cached_displays_by_host.get(&host.host_id).map_or(&[], Vec::as_slice)
+        }
+    }
+
+    pub(super) fn display_id_for<'a>(&'a self, host: &'a PairedHostRecord) -> Option<&'a str> {
+        if self.is_host_connected_for(&host.host_id) {
+            self.selected_display_id.as_deref()
+        } else {
+            host.selected_display_id.as_deref()
+        }
+    }
+
+    pub fn last_error_for_selected_host(&self) -> Option<&str> {
+        let selected_id = self.selected_host_id.as_deref()?;
+        if self.lifecycle.active_host_id.as_deref() == Some(selected_id) {
+            if let HostLink::Error(ref err) = self.lifecycle.host_link {
+                return Some(err.as_str());
+            }
+        }
+        if let Some((ref err_host_id, ref err_msg)) = self.last_connect_error {
+            if err_host_id == selected_id {
+                return Some(err_msg.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn clear_last_connect_error(&mut self) {
+        self.last_connect_error = None;
+    }
+
+    pub(super) fn display_label_for(&self, host: &PairedHostRecord) -> String {
+        let displays = self.displays_for(host);
+        if displays.is_empty() && self.is_host_connected_for(&host.host_id) {
+            return "未共享显示器".into();
+        }
+        let selected = self.display_id_for(host);
+        let index = displays.iter().position(|d| Some(d.id.as_str()) == selected).unwrap_or(0);
+        if let Some(display) = displays.get(index) {
+            return crate::transport::client::format_display_label(index, display);
+        }
+        selected.map_or_else(|| "默认显示器".to_string(), |id| format!("显示器 ({id})"))
+    }
+
+    pub fn release_hint_visible(&self) -> bool {
+        self.effective_control_state() == ControlState::Controlling
+            && self
+                .release_hint_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn session_elapsed_secs(&self) -> u64 {
+        self.session_started_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
+    // MARK: - Frame Consumption & Periodic Tick
+
+    fn consume_latest_frame(&mut self) {
+        let now = Instant::now();
+        let network_active = self.network_video_active();
+        let suspended = self.stream.visibility.suspended();
+        let legacy = self.stream.legacy;
+        let expected_epoch = self.stream.epoch();
+
+        let drained: Vec<IncomingFrame> = {
+            let primary_slot = self.shared_video.primary_slot();
+            let mut slot = primary_slot.lock();
+            self.received_frames = slot.received_frames;
+            self.dropped_frames = slot.dropped_frames;
+            self.capture_fps = slot.capture_fps;
+
+            let mut out = Vec::new();
+            while let Some(frame) = slot.pending.front() {
+                let network = frame.sequence >> 63 != 0;
+                let epoch = (frame.sequence >> 16) as u32;
+                if network != network_active || (network && suspended) {
+                    slot.pending.pop_front();
+                    continue;
+                }
+                // Control and video arrive on independent streams. Preserve a
+                // newer frame until the matching health announcement arrives.
+                if network && !legacy && Some(epoch) != expected_epoch {
+                    break;
+                }
+                if let Some(f) = slot.pending.pop_front() {
+                    out.push(f);
+                }
+            }
+            out
+        };
+
+        if self.video_router.should_ignore_bridge_video_event(None) {
+            return;
+        }
+
+        if !network_active {
+            self.video_pacer.clear();
+            if let Some(latest) = drained.into_iter().last() {
+                self.present_incoming_frame(latest, 0.0);
+            }
+            return;
+        }
+
+        for _ in 0..drained.len() {
+            self.mode_classifier.on_video_frame(now);
+        }
+
+        let hold_ms = self.av_sync.lock().applied_video_hold_ms();
+        if hold_ms < 1.0 {
+            let flushed = self.video_pacer.flush_to_latest(now);
+            if let Some(latest) = drained.into_iter().last() {
+                self.present_incoming_frame(latest, 0.0);
+            } else if let Some((frame, held_ms)) = flushed {
+                self.present_incoming_frame(frame, held_ms);
+            }
+            return;
+        }
+
+        for frame in drained {
+            let epoch = (frame.sequence >> 16) as u32;
+            self.video_pacer.push(frame, epoch, now, hold_ms);
+        }
+
+    }
+
+    fn can_draw_game(&self) -> bool {
+        self.network_video_active()
+            && !self.stream.visibility.suspended()
+            && self.stream.epoch().is_some()
+            && self.mode_classifier.effective_mode() == EffectiveSyncMode::Game
+    }
+
+    pub(super) fn draw_paced_frame(&mut self, window: &mut Window) {
+        self.stream.game_draw.observe(window, self.can_draw_game());
+        if let Some((frame, held_ms)) = self.video_pacer.pop_for_display(Instant::now()) {
+            self.present_incoming_frame(frame, held_ms);
+        }
+        if !self.video_pacer.is_empty() {
+            window.request_animation_frame();
+        }
+    }
+
+    fn present_incoming_frame(&mut self, incoming: IncomingFrame, hold_ms: f64) {
+        let handoff_us = incoming.received_at.elapsed().as_micros() as u64;
+        if self.network_video_active() {
+            let seq = incoming.sequence as u16;
+            if self
+                .stream
+                .last_decode
+                .is_some_and(|prev| !(1..0x8000).contains(&seq.wrapping_sub(prev)))
+            {
+                return;
+            }
+            self.stream.picked(seq);
+            self.stream.first_decode.get_or_insert(incoming.received_at);
+            self.stream.handoff_us = self.stream.handoff_us.max(handoff_us);
+        }
+        let width = incoming.width;
+        let height = incoming.height;
+        let fmt = incoming.pixel_format;
+
+        self.current_frame = Some(ActiveVideoFrame {
+            pixel_buffer: incoming.pixel_buffer.0,
+            sequence: incoming.sequence,
+            width,
+            height,
+            pixel_format: fmt,
+            has_iosurface: incoming.has_iosurface,
+            capture_to_ui_us: handoff_us,
+            pts_us: incoming.pts_us,
+            hold_ms,
+        });
+        self.presented_frames = self.presented_frames.wrapping_add(1);
+        self.render_fps_frames += 1;
+        let elapsed = self.render_fps_start.elapsed().as_secs_f64();
+        if elapsed >= 0.5 {
+            self.render_fps = self.render_fps_frames as f64 / elapsed;
+            self.render_fps_start = Instant::now();
+            self.render_fps_frames = 0;
+        }
+
+        if !self.video_signal.has_signal() {
+            let dev_name = if self.video_router.network_video_active {
+                self.session_host()
+                    .map(|h| format!("网络视频 · {}", h.host_name))
+                    .unwrap_or_else(|| "网络视频".to_string())
+            } else {
+                self.active_video_device()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "采集卡".to_string())
+            };
+            self.video_signal = VideoSignal::Signal {
+                device_name: dev_name,
+                width,
+                height,
+                fps: if self.capture_fps > 0.5 {
+                    self.capture_fps
+                } else {
+                    60.0
+                },
+                pixel_format: format_fourcc(fmt),
+            };
+            if !self.network_video_active() {
+                let msgs = self.input_controller.set_video_signal_active(true);
+                self.host_client.send_batch(msgs);
+                self.sync_native_control_hooks();
+            }
+        } else if let VideoSignal::Signal {
+            width: ref mut sw,
+            height: ref mut sh,
+            fps: ref mut sfps,
+            ..
+        } = self.video_signal
+        {
+            *sw = width;
+            *sh = height;
+            if self.capture_fps > 0.5 {
+                *sfps = self.capture_fps;
+            }
+        }
+    }
+
+    fn pause_video(&mut self, keep_epoch: Option<u32>) {
+        self.reset_video(keep_epoch, None);
+    }
+
+    fn reset_video(&mut self, keep_epoch: Option<u32>, desktop: Option<u32>) {
+        let hold = self.stream.same_desktop(self.input_controller.video_epoch, desktop);
+        self.stream.invalidate();
+        self.bridge.discard_video(keep_epoch);
+        if let Some(ep) = keep_epoch {
+            self.video_pacer.retain_epoch(ep);
+        } else {
+            self.video_pacer.clear();
+        }
+        self.av_sync.lock().on_video_epoch_change(keep_epoch);
+        self.stream.holding = hold && self.current_frame.is_some();
+        if !hold {
+            self.current_frame = None;
+            self.video_signal = Self::armed_network_video_signal();
+        }
+        let primary = self.shared_video.primary_slot();
+        let mut slot = primary.lock();
+        if slot.decoded_ltr.map(|(epoch,_)|epoch)!=keep_epoch {slot.decoded_ltr=None;}
+        if let Some(ep) = keep_epoch {
+            slot.pending.retain(|f| (f.sequence >> 16) as u32 == ep);
+        } else {
+            slot.pending.clear();
+        }
+        drop(slot);
+        if !hold { self.pause_network_input(); }
+    }
+
+    fn pause_network_input(&mut self) {
+        self.input_since = Instant::now();
+        self.input_controller.video_epoch = None;
+        let msgs = self.input_controller.set_video_signal_active(false);
+        self.host_client.send_batch(msgs);
+        self.sync_native_control_hooks();
+    }
+
+    pub(super) fn set_session_visible(&mut self, visible: bool) {
+        let active = self.network_video_active();
+        self.av_sync.lock().set_window_hidden(!visible);
+        if !visible {
+            self.video_pacer.clear();
+        }
+        match self.stream.visibility.change(visible, active) {
+            Some(VideoAction::Stop) => {
+                self.stream.note_suspension();
+                self.pause_video(None);
+                self.stream.clear_source();
+                self.network_video_bitrate_mbps = 0.;
+                // ReleaseAllInput also removes unsent input from the priority queue.
+                self.host_client
+                    .send_batch(self.input_controller.release_all("window_hidden"));
+                self.host_client
+                    .send(WireMessage::v1(MessageBody::StopStream(StopStream {
+                        stream_id: 0,
+                    })));
+            }
+            Some(VideoAction::Start) => self.resume_visible_video(),
+            None => {}
+        }
+    }
+
+    fn resume_visible_video(&mut self) {
+        self.pause_video(None);
+        self.stream.clear_source();
+        self.network_video_status_note = None;
+        self.request_network_video();
+    }
+
+    fn recover_video(&mut self, cause: Request) {
+        if !self.network_video_active() || !self.stream.can_recover(cause) {
+            return;
+        }
+        let Some((h,_)) = self.stream.health else {return;};
+        if !self.stream.request(cause) {return;}
+        let decoded_ltr = if self.stream.hevc_recovery && matches!(cause,Request::Gap(_)) {
+            self.shared_video.primary_slot().lock().decoded_ltr
+                .filter(|(epoch,_)| *epoch==h.epoch).map(|(_,seq)|seq)
+        } else { None };
+        if self.stream.hevc_recovery {
+            // Retain the DPB and any newer IDR that raced its health notice.
+            // The Host fences failed decoders with a fresh codec generation.
+            if matches!(cause,Request::Decoder) {
+                self.shared_video.primary_slot().lock().decoded_ltr=None;
+            }
+            self.stream.holding=self.current_frame.is_some();
+        } else if self.stream.rejected != Some(h.epoch) {
+            self.stream.rejected = Some(h.epoch);
+            self.reset_video(None, h.input_epoch);
+            self.network_video_status_note = Some("画面暂时停滞，正在恢复…".into());
+        }
+        self.host_client.send(WireMessage::v1(MessageBody::RequestIdr(RequestIdr {
+            stream_id: 0,
+            epoch:self.stream.hevc_recovery.then_some(h.epoch),
+            decoded_ltr,
+            reason: "video_unavailable".into(),
+        })));
+    }
+
+    fn on_periodic_tick(&mut self, ticks: u64) {
+        if self.network_video_active() {
+            if let Some(ack) = self.stream.receipt() {
+                self.host_client
+                    .send(WireMessage::v1(MessageBody::VideoPresented(ack)));
+                if self.stream.caught_up() {self.stream.holding = false;}
+                if !self.input_controller.video_signal_active && let Some(token) = self.stream.input_token(ack) {
+                    self.input_since = Instant::now();
+                    self.input_controller.video_epoch = Some(token);
+                    let msgs = self.input_controller.set_video_signal_active(true);
+                    self.host_client.send_batch(msgs);
+                    self.sync_native_control_hooks();
+                }
+            } else if self.is_session_open()
+                && !self.stream.legacy
+                && ((!self.stream.desktop_input && self.input_controller.video_signal_active) || self.stream.stalled())
+            {
+                if self.stream.caught_up() {
+                    if !self.stream.desktop_input && self.input_controller.video_signal_active {
+                        self.pause_network_input();
+                    }
+                } else {
+                    self.recover_video(Request::Watchdog);
+                }
+            }
+            let now = Instant::now();
+            let now_mac_ns = NativeBridge::mach_now_ns();
+            let audio_obs = self.bridge.network_audio_clock_snapshot();
+            let classified = self.mode_classifier.evaluate(
+                now,
+                !self.stream.visibility.suspended() && self.current_frame.is_some(),
+                audio_obs.is_active && !audio_obs.is_muted,
+                audio_obs.has_active_signal,
+            );
+            self.apply_classified_mode(classified, now);
+            {
+                let mut sync = self.av_sync.lock();
+                sync.tick(now, now_mac_ns, audio_obs);
+                self.sync_snapshot = sync.snapshot(now, now_mac_ns);
+            }
+            self.apply_audio_extra_buffer_if_needed();
+            if ticks.is_multiple_of(5) {
+                let rtt = match self.lifecycle.host_link {
+                    HostLink::Connected { rtt_ms, .. } => rtt_ms,
+                    _ => None,
+                };
+                self.stream.sample(
+                    self.received_frames,
+                    self.dropped_frames,
+                    self.bridge.take_video_metrics(),
+                    rtt,
+                    self.network_video_encoder.as_deref(),
+                    self.sync_snapshot,
+                );
+            }
+        }
+        // 1. Poll local clipboard every 200ms while connected & enabled.
+        if self.clipboard_controller.connected && self.clipboard_controller.enabled {
+            let count = NativeBridge::clipboard_change_count();
+            if let Some(msg) = self
+                .clipboard_controller
+                .poll_local_change(count, NativeBridge::clipboard_read_string)
+            {
+                self.host_client.send(msg);
+                self.clipboard_state = ClipboardSyncState::On {
+                    last_synced_at: self.clipboard_controller.last_synced_at,
+                };
+            }
+        }
+
+        // 2. Refresh live audio peak dBFS telemetry every 400ms (2 ticks).
+        if ticks % 2 == 0 {
+            self.audio_snapshot = self.bridge.audio_snapshot();
+            if self.video_router.network_audio_active
+                && ticks % 5 == 0
+                && std::env::var_os("DESKPANE_AUDIO_TELEMETRY").is_some()
+            {
+                if let Some(net) = &self.audio_snapshot.network_audio {
+                    let (in_db, out_db, lat_ms, underruns, written, read) =
+                        match &self.audio_snapshot.telemetry {
+                            Some(t) => (
+                                t.input_peak_dbfs,
+                                t.output_peak_dbfs,
+                                t.estimated_total_latency_ms,
+                                t.underrun_count,
+                                t.input_frames_written,
+                                t.output_frames_read,
+                            ),
+                            None => (-96.0, -96.0, 0.0, 0, 0, 0),
+                        };
+                    let (vw, vh) = self
+                        .current_frame
+                        .as_ref()
+                        .map(|f| (f.width, f.height))
+                        .unwrap_or((0, 0));
+                    eprintln!(
+                        "[deskpane-audio] rx_pkts={} decoded={} errs={} lost={} ooo={} rx_pps={:.1} rx_kbps={:.1} in_dbfs={:.1} out_dbfs={:.1} lat_ms={:.1} underruns={} pcm_in={} pcm_out={} muted={} | video={}x{} rx_f={} show_f={} fps={:.1} mbps={:.2}",
+                        net.rx_packets,
+                        net.decoded_packets,
+                        net.decode_errors,
+                        net.lost_packets,
+                        net.out_of_order_packets,
+                        net.rx_packets_per_sec,
+                        net.rx_bitrate_kbps,
+                        in_db,
+                        out_db,
+                        lat_ms,
+                        underruns,
+                        written,
+                        read,
+                        self.audio_snapshot.effective_muted,
+                        vw,
+                        vh,
+                        self.received_frames,
+                        self.presented_frames,
+                        self.render_fps,
+                        self.network_video_bitrate_mbps,
+                    );
+                }
+            }
+        }
+
+        // 3. Clear expired release hint.
+        if self
+            .release_hint_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.release_hint_until = None;
+        }
+
+        // 4. Optional auto-reconnect (every 4s while an active Control session hit a link error).
+        if self.lifecycle.should_auto_reconnect(self.auto_reconnect) && !self.manual_disconnect {
+            if let Some(last_disc) = self.last_disconnect_at {
+                if last_disc.elapsed() >= Duration::from_secs(4) {
+                    self.last_disconnect_at = Some(Instant::now());
+                    self.retry_desktop(false);
+                }
+            }
+        }
+    }
+
+    // MARK: - Bridge Event Handling
+
+    fn handle_bridge_event(&mut self, ev: BridgeEvent, _cx: &mut Context<Self>) {
+        match ev {
+            BridgeEvent::VideoSignal(snap) => {
+                self.apply_video_signal_snapshot(snap);
+            }
+            BridgeEvent::VideoDevices(devices) => {
+                self.update_video_devices(devices);
+            }
+            BridgeEvent::AudioSnapshot(snap) => {
+                // A queued snapshot may belong to the previous device.
+                if crate::model::store::DeviceAudio::from(&snap) == self.profile(Surface::Session).audio {
+                    self.audio_snapshot = snap;
+                }
+            }
+            BridgeEvent::LocalShortcut(action) => match action.as_str() {
+                "release_control" if self.desired_control_state() == ControlState::Controlling => {
+                    self.set_control_state(ControlState::ViewOnly);
+                    self.resume_on_canvas_click = true;
+                    self.push_session_toast(
+                        NoticeLevel::Info,
+                        format!(
+                            "已通过 {} 释放键鼠控制，点击画面可重新进入控制",
+                            super::chrome::RELEASE_LABEL
+                        ),
+                    );
+                }
+                "toggle_fullscreen" => {
+                    Self::toggle_active_fullscreen(_cx);
+                }
+                "toggle_controls" => {
+                    self.toggle_control_center();
+                }
+                "toggle_mute" => {
+                    self.toggle_audio_mute();
+                }
+                _ => {}
+            },
+            BridgeEvent::WindowEvent(kind) => match kind.as_str() {
+                "resign_active" => {
+                    self.set_session_window_focused(false);
+                }
+                "become_active" => {
+                    self.audio_snapshot = self.bridge.audio_snapshot();
+                }
+                _ => {}
+            },
+            BridgeEvent::RawKey(raw) => {
+                if self.status_open || self.hud_visible || raw.captured < self.input_since {
+                    return;
+                }
+                if self.input_controller.is_forwarding_active() {
+                    // Privacy: pass only press/repeat cadence; never pass keycodes or text.
+                    self.note_key_activity(raw.pressed, raw.is_repeat);
+                }
+                {
+                    let code = raw.key;
+                    let (msgs, is_paste) =
+                        self.input_controller
+                            .handle_key(code, raw.pressed, raw.is_repeat);
+                    if is_paste && self.clipboard_controller.connected && self.clipboard_controller.enabled {
+                        // Sync latest Mac pasteboard immediately before forwarding Ctrl+V!
+                        let count = NativeBridge::clipboard_change_count();
+                        if let Some(clip_msg) = self
+                            .clipboard_controller
+                            .poll_local_change(count, NativeBridge::clipboard_read_string)
+                        {
+                            self.host_client.send(clip_msg);
+                        }
+                    }
+                    self.host_client.send_batch(msgs);
+                }
+            }
+            BridgeEvent::NetworkNeedIdr(ev) => {
+                if ev.stream_id == 0 {
+                    self.recover_video(Request::Decoder);
+                }
+            }
+        }
+    }
+
+    fn apply_video_signal_snapshot(&mut self, snap: VideoSignalSnapshot) {
+        // A decoder signal is not a presentation receipt.
+        if self.network_video_active() || snap.device_id.as_deref() == Some(NETWORK_VIDEO_DEVICE_ID)
+        {
+            return;
+        }
+        if self
+            .video_router
+            .should_ignore_bridge_video_event(snap.device_id.as_deref())
+        {
+            return;
+        }
+        if snap.device_id.is_none() { return; }
+        let prev_active = self.video_signal.has_signal();
+        self.video_signal = match snap.kind.as_str() {
+            "active" => VideoSignal::Signal {
+                device_name: snap
+                    .device_name
+                    .unwrap_or_else(|| "采集卡".to_string()),
+                width: snap.width.unwrap_or(0),
+                height: snap.height.unwrap_or(0),
+                fps: snap.fps.unwrap_or(60.0),
+                pixel_format: snap.pixel_format.unwrap_or_else(|| "420f".to_string()),
+            },
+            "searching" | "signal_lost" | "device_disconnected" | "idle" => {
+                self.current_frame = None;
+                VideoSignal::NoSignal {
+                    device_name: snap.device_name,
+                    reason: snap.reason.or(Some(snap.description)),
+                }
+            }
+            "error" => {
+                self.current_frame = None;
+                VideoSignal::Error(snap.reason.unwrap_or(snap.description))
+            }
+            _ => self.video_signal.clone(),
+        };
+
+        let now_active = self.video_signal.has_signal();
+        if prev_active != now_active {
+            let msgs = self.input_controller.set_video_signal_active(now_active);
+            self.host_client.send_batch(msgs);
+            self.sync_native_control_hooks();
+        }
+    }
+
+    // MARK: - Host Event Handling
+
+    fn handle_host_event(&mut self, ev: HostClientEvent, cx: &mut Context<Self>) {
+        match ev {
+            HostClientEvent::Connecting {
+                host_id,
+                address,
+                port: _,
+            } => {
+                if self.session_host_id() != Some(&host_id) || !self.lifecycle.on_host_connecting(&host_id) {
+                    return;
+                }
+                self.push_notice(NoticeLevel::Info, format!("正在连接 Host {address}…"));
+            }
+            HostClientEvent::Connected {
+                host_id,
+                transport,
+                welcome,
+                routes,
+            } => {
+                if self.is_session_open() && self.session_host_id() != Some(&host_id) { return; }
+                if self.lifecycle.on_host_connected(&host_id, transport).is_some() {
+                    self.host_client.disconnect();
+                    return;
+                }
+                if let Some(routes) = routes
+                    && let Some(host) = self.store_data.hosts.iter_mut().find(|h| h.host_id == host_id)
+                    && routes.apply(&self.pairing_store, host).is_err()
+                {
+                    tracing::warn!("Could not persist updated Host routes");
+                }
+                self.last_connect_error = None;
+                self.desktop_access = DesktopAccess::negotiated(&welcome.capabilities, !welcome.displays.is_empty());
+                if !self.desktop_access.input {
+                    self.lifecycle.desired_control_state = ControlState::ViewOnly;
+                    self.session_mode_was_control = false;
+                    self.resume_on_canvas_click = false;
+                    self.release_hint_until = None;
+                }
+                self.host_control_enabled = self.desktop_access.input_enabled(welcome.control_enabled);
+                self.stream.legacy = !welcome.capabilities.video_visibility;
+                self.stream.desktop_input = welcome.capabilities.desktop_input;
+                self.stream.hevc_recovery = welcome.capabilities.hevc_recovery;
+                self.local_pcm = false;
+                self.remote_pcm = false;
+                self.host_scene = welcome.capabilities.host_scene;
+                self.mode_classifier.use_host(self.host_scene);
+                self.app_scene = None;
+                self.host_video_policy = welcome.capabilities.video_policy;
+                self.host_supports_video_stream =
+                    self.desktop_access.available && transport == TransportKind::Iroh && welcome.capabilities.video_stream;
+                self.host_supports_audio_stream =
+                    self.desktop_access.available && transport == TransportKind::Iroh && welcome.capabilities.audio_stream;
+                self.remote_displays = welcome.displays.clone();
+                self.cached_displays_by_host
+                    .insert(host_id.clone(), welcome.displays);
+                if self.awaiting_desktop && !self.desktop_access.available {
+                    self.exit_desktop_session("no_shared_display", cx);
+                    self.push_notice(NoticeLevel::Info, "Host 未共享桌面。可单独打开终端，需 Host 授权".into());
+                    return;
+                }
+
+                let saved_display_id = self
+                    .store_data
+                    .hosts
+                    .iter()
+                    .find(|h| h.host_id == host_id)
+                    .and_then(|h| h.selected_display_id.clone());
+                let welcome_sel_id = welcome.selected_display.as_ref().map(|d| d.id.as_str());
+                let (effective_disp, send_disp) = resolve_display_selection_on_connect(
+                    saved_display_id.as_deref(),
+                    welcome_sel_id,
+                    &self.remote_displays,
+                );
+                self.selected_display_id = effective_disp;
+                if let Some(disp_id) = send_disp {
+                    self.host_client
+                        .send(WireMessage::v1(MessageBody::SelectDisplay(SelectDisplay {
+                            display_id: disp_id,
+                        })));
+                }
+
+                let saved_clip = self
+                    .store_data
+                    .hosts
+                    .iter()
+                    .find(|h| h.host_id == host_id)
+                    .map(|h| h.clipboard_enabled)
+                    .unwrap_or(welcome.clipboard_enabled);
+
+                let supported = self.desktop_access.clipboard;
+                let saved_clip = supported && saved_clip;
+                let change_count = if supported {
+                    NativeBridge::clipboard_change_count()
+                } else {
+                    0
+                };
+                self.clipboard_controller
+                    .set_session_connected(supported, saved_clip, change_count);
+                if supported && saved_clip != welcome.clipboard_enabled {
+                    if let Some(msg) = self.clipboard_controller.set_enabled(saved_clip, change_count) {
+                        self.host_client.send(msg);
+                    }
+                }
+                self.clipboard_state = if saved_clip {
+                    ClipboardSyncState::On {
+                        last_synced_at: None,
+                    }
+                } else {
+                    ClipboardSyncState::Off
+                };
+
+                let msgs = self
+                    .input_controller
+                    .set_host_state(self.desktop_access.input, self.host_control_enabled);
+                self.host_client.send_batch(msgs);
+
+                // Sync desired control state to Host.
+                let want_control = self.desktop_access.input
+                    && self.lifecycle.desired_control_state == ControlState::Controlling;
+                let ctrl_msgs = self
+                    .input_controller
+                    .set_user_control_enabled(want_control);
+                self.host_client.send_batch(ctrl_msgs);
+                if want_control {
+                    self.release_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+
+                if self.session_started_at.is_none() {
+                    self.session_started_at = Some(Instant::now());
+                }
+                self.session_toast = None;
+                let path_label = self
+                    .store_data
+                    .hosts
+                    .iter()
+                    .find(|h| h.host_id == host_id)
+                    .map(|h| h.connection_path_label_zh())
+                    .unwrap_or_else(|| transport.label_zh());
+                self.push_notice(
+                    NoticeLevel::Success,
+                    format!("已连接到 {} ({path_label})", welcome.host_name),
+                );
+                match self.video_router.on_host_connected(
+                    transport,
+                    self.host_supports_video_stream,
+                    self.host_supports_audio_stream,
+                    self.external_capture_card_count(),
+                ) {
+                    HostConnectedVideoAction::StartNetworkStream { start_audio } => {
+                        self.start_active_network_video_stream(start_audio);
+                    }
+                    HostConnectedVideoAction::WarnHostUnsupported => {
+                        self.push_session_toast(
+                            NoticeLevel::Warning,
+                            "已连接 Host，但当前 Host 未启用网络视频串流能力",
+                        );
+                        self.sync_native_control_hooks();
+                    }
+                    HostConnectedVideoAction::KeepLocal => {
+                        self.sync_native_control_hooks();
+                    }
+                }
+                if self.awaiting_desktop {
+                    self.awaiting_desktop = false;
+                    self.show_session_window(cx);
+                }
+            }
+            HostClientEvent::RttUpdated { rtt_ms } => {
+                if let HostLink::Connected {
+                    rtt_ms: ref mut slot,
+                    ..
+                } = self.lifecycle.host_link
+                {
+                    *slot = Some(rtt_ms);
+                }
+            }
+            HostClientEvent::DisplayStateChanged(ds) => {
+                self.remote_displays = ds.displays.clone();
+                if let Some(host_id) = self.lifecycle.active_host_id.clone() {
+                    self.cached_displays_by_host.insert(host_id, ds.displays);
+                }
+                self.selected_display_id = ds.selected_display_id;
+                let msgs = self.input_controller.release_all("display_changed");
+                self.host_client.send_batch(msgs);
+            }
+            HostClientEvent::ControlStateChanged(cs) => {
+                if !self.desktop_access.input || !self.host_link().is_connected() {
+                    return;
+                }
+                self.host_control_enabled = self.desktop_access.input_enabled(cs.active);
+                let msgs = self
+                    .input_controller
+                    .set_host_state(self.lifecycle.host_link.is_connected(), self.host_control_enabled);
+                self.host_client.send_batch(msgs);
+                if !cs.active {
+                    self.push_session_toast(
+                        NoticeLevel::Warning,
+                        format!("远端暂停了键鼠控制 ({})", cs.reason),
+                    );
+                }
+                self.sync_native_control_hooks();
+            }
+            HostClientEvent::ClipboardUpdate(update) => {
+                if !self.desktop_access.clipboard || !self.clipboard_controller.connected {
+                    return;
+                }
+                if let Some(ack_msg) = self
+                    .clipboard_controller
+                    .handle_remote_update(&update, |text| {
+                        NativeBridge::clipboard_write_string(text);
+                        NativeBridge::clipboard_change_count()
+                    })
+                {
+                    self.host_client.send(ack_msg);
+                    self.clipboard_state = ClipboardSyncState::On {
+                        last_synced_at: self.clipboard_controller.last_synced_at,
+                    };
+                }
+            }
+            HostClientEvent::ClipboardAck(ack) => {
+                self.clipboard_controller.handle_host_ack(&ack);
+                if self.clipboard_state.is_on() {
+                    self.clipboard_state = ClipboardSyncState::On {
+                        last_synced_at: self.clipboard_controller.last_synced_at,
+                    };
+                }
+            }
+            HostClientEvent::VideoTrace(host,rows) => self.stream.trace(host,rows),
+            HostClientEvent::VideoGap(epoch) => self.recover_video(Request::Gap(epoch)),
+            HostClientEvent::VideoRequestWritten { started, written, connect_to_welcome_ms } => {
+                self.stream.request_written(started, written, connect_to_welcome_ms);
+            }
+            HostClientEvent::VideoHealth(h, at, input) => {
+                if self.network_video_active()
+                    && !self.stream.legacy
+                    && !self.stream.visibility.suspended()
+                {
+                    if self
+                        .stream
+                        .health
+                        .is_none_or(|(old, _)| {
+                            old.epoch != h.epoch || old.input_epoch != h.input_epoch || (old.latest.is_some() && h.latest.is_none())
+                        })
+                    {
+                        self.reset_video(Some(h.epoch), h.input_epoch);
+                    }
+                    self.stream.update(h, at, input);
+                    // The bounded control queue can evict messages. Reconcile the
+                    // peer echo on stats windows, including after a reconnect.
+                    if h.window.is_some_and(|w| w.policy != Some(self.video_policy())) {
+                        self.send_video_policy();
+                    }
+                    self.consume_latest_frame();
+                    if h.repair && self.stream.hevc_recovery {
+                        self.recover_video(Request::Gap(h.epoch));
+                    }
+                }
+            }
+            HostClientEvent::VideoStreamStatus(status) => {
+                if status.stream_id == 0 && self.network_video_active() {
+                    if self.stream.visibility.suspended() {
+                        if status.state == VideoStreamState::Stopped
+                            && status.reason.as_deref() == Some("stopped_by_client")
+                            && self.stream.visibility.stopped() == Some(VideoAction::Start)
+                        {
+                            self.resume_visible_video();
+                        }
+                        return;
+                    }
+                    if !matches!(
+                        status.state,
+                        VideoStreamState::Running | VideoStreamState::Starting
+                    ) {
+                        // Health and status are ordered on the same control stream.
+                        // A desktop boundary has already revoked the token here.
+                        let desktop = self.stream.health.and_then(|(h, _)| h.input_epoch);
+                        self.reset_video(None, desktop);
+                        self.stream.clear_source();
+                    }
+                    if let Some(codec) = status.codec {
+                        self.network_video_codec = Some(codec);
+                    }
+                    if let Some(enc) = status.encoder_name {
+                        self.network_video_encoder = Some(enc);
+                    }
+                    match status.state {
+                        VideoStreamState::Starting => {
+                            if !self.stream.desktop_input && self.input_controller.video_signal_active {
+                                self.pause_video(None);
+                            }
+                        }
+                        VideoStreamState::Running => {
+                            self.stream.running();
+                            {
+                                let mut sync = self.av_sync.lock();
+                                sync.set_protected_desktop(false);
+                                sync.set_video_active(true);
+                            }
+                            self.consume_latest_frame();
+                            if self.stream.legacy {
+                                self.push_session_toast(
+                                    NoticeLevel::Warning,
+                                    "请更新主机端后再使用网络画面控制",
+                                );
+                            }
+                            self.network_video_status_note = None;
+                        }
+                        VideoStreamState::SecureDesktopProtected => {
+                            // The empty canvas owns this transient message. A session
+                            // toast outlives the outage and used to obscure recovered video.
+                            self.av_sync.lock().set_protected_desktop(true);
+                            self.video_pacer.clear();
+                            let category = self.stream
+                                .unavailable(status.reason.as_deref().unwrap_or_default());
+                            self.network_video_status_note = Some(category.message().to_owned());
+                        }
+                        VideoStreamState::Unsupported => {
+                            let reason = status
+                                .reason
+                                .unwrap_or_else(|| "Host 不支持当前视频流模式".to_string());
+                            self.network_video_status_note = Some(reason.clone());
+                            self.push_session_toast(NoticeLevel::Warning, reason);
+                        }
+                        VideoStreamState::Error => {
+                            let reason = status
+                                .reason
+                                .unwrap_or_else(|| "网络视频编码器异常".to_string());
+                            self.network_video_status_note = Some(reason.clone());
+                            self.push_session_toast(NoticeLevel::Error, reason);
+                        }
+                        VideoStreamState::Stopped => {
+                            if self.video_router.network_video_active {
+                                self.network_video_bitrate_mbps = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+            HostClientEvent::AppScene(state) => {
+                self.app_scene = (self.network_video_active() && state.token != 0).then_some(state);
+            }
+            HostClientEvent::SceneChanged(scene) => {
+                if self.network_video_active() {
+                    let next = self.mode_classifier.from_host(scene);
+                    self.apply_classified_mode(next, Instant::now());
+                }
+            }
+            HostClientEvent::PcmAvailable(ok) => {
+                self.remote_pcm = ok;
+                self.refresh_audio_format();
+            }
+            // Left over from a stream that has been replaced or stopped.
+            HostClientEvent::AudioStreamStatus(status)
+                if status.stream_id != self.audio_stream_id
+                    || !self.video_router.network_audio_active => {}
+            HostClientEvent::AudioStreamStatus(status) => match status.state {
+                AudioStreamState::Starting | AudioStreamState::Running => {
+                    self.actual_audio = if status.state == AudioStreamState::Running {
+                        status.codec.map(|codec| {
+                            let channels = match status.channels {
+                                Some(2) => "双声道",
+                                Some(1) => "单声道",
+                                _ => "",
+                            };
+                            format!("{} · {} kHz {channels} · {} kbps", codec.label(),
+                                status.sample_rate.unwrap_or_default() / 1000,
+                                status.bitrate_bps.unwrap_or_default() / 1000)
+                        })
+                    } else { None };
+                    self.network_audio_status_note = status.device_name;
+                    self.audio_snapshot = self.bridge.audio_snapshot();
+                }
+                AudioStreamState::Unsupported => {
+                    self.actual_audio = None;
+                    let reason = status
+                        .reason
+                        .unwrap_or_else(|| "Host 不支持网络音频流".to_string());
+                    self.network_audio_status_note = Some(reason.clone());
+                    self.push_session_toast(NoticeLevel::Warning, reason);
+                }
+                AudioStreamState::Error => {
+                    self.actual_audio = None;
+                    let reason = status
+                        .reason
+                        .unwrap_or_else(|| "远端网络音频采集异常".to_string());
+                    self.network_audio_status_note = Some(reason.clone());
+                    self.push_session_toast(NoticeLevel::Warning, reason);
+                }
+                AudioStreamState::Stopped => {
+                    self.actual_audio = None;
+                    self.network_audio_status_note = None;
+                }
+            },
+            HostClientEvent::NetworkVideoMetrics { stream_id, metrics } => {
+                if stream_id == 0 && self.video_router.network_video_active {
+                    if let Some(codec) = metrics.codec {
+                        self.network_video_codec = Some(codec);
+                    }
+                    self.network_video_bitrate_mbps = metrics.bitrate_mbps;
+                    self.local_pcm = metrics.pcm_lan;
+                    self.refresh_audio_format();
+                    self.stream.update_metrics(metrics);
+                }
+            }
+            HostClientEvent::HostError { message, fatal } => {
+                self.push_notice(NoticeLevel::Error, format!("Host 错误: {message}"));
+                self.push_session_toast(NoticeLevel::Error, format!("Host 错误: {message}"));
+                if fatal && self.lifecycle.session_open {
+                    if let Some(host_id) = self
+                        .lifecycle
+                        .active_host_id
+                        .clone()
+                        .or_else(|| self.media_host_id.clone())
+                    {
+                        self.last_connect_error = Some((host_id, message.clone()));
+                    }
+                    self.lifecycle.host_link = HostLink::Error(message);
+                }
+            }
+            HostClientEvent::Disconnected { reason } => {
+                self.app_scene = None;
+                self.record_active_session_history();
+                self.last_disconnect_at = Some(Instant::now());
+                let is_manual = self.manual_disconnect;
+                self.host_supports_video_stream = false;
+                self.host_supports_audio_stream = false;
+                self.video_pacer.clear();
+                self.last_applied_audio_extra_ms = 0.0;
+                self.mode_classifier.reset_session();
+                {
+                    let mut sync = self.av_sync.lock();
+                    sync.on_disconnected();
+                    self.sync_snapshot = sync.snapshot(Instant::now(), 0);
+                }
+                let (was_net_video, was_net_audio) = self.video_router.on_host_disconnected();
+                if was_net_audio {
+                    self.network_audio_status_note = None;
+                    self.bridge.stop_network_audio();
+                    self.audio_snapshot = self.bridge.audio_snapshot();
+                }
+                if was_net_video {
+                    self.pause_video(None);
+                    self.network_video_codec = None;
+                    self.network_video_encoder = None;
+                    self.network_video_bitrate_mbps = 0.0;
+                    self.network_video_status_note = None;
+                    self.bridge.close_network_video(0);
+                    self.current_frame = None;
+                }
+                if self.video_router.preference == VideoSourcePreference::NetworkIroh {
+                    self.current_frame = None;
+                    self.video_signal = Self::armed_network_video_signal();
+                }
+                self.clear_desktop_access();
+
+                if is_manual || !self.lifecycle.session_open {
+                    let _ = self.lifecycle.on_host_disconnected(reason);
+                    self.lifecycle.host_link = HostLink::Disconnected;
+                    self.sync_native_control_hooks();
+                    return;
+                }
+
+                if self.lifecycle.on_host_disconnected(reason.clone()) {
+                    let failed_host_id = self
+                        .lifecycle
+                        .active_host_id
+                        .clone()
+                        .or_else(|| self.media_host_id.clone());
+                    let host_name = failed_host_id
+                        .as_deref()
+                        .and_then(|id| self.store_data.hosts.iter().find(|h| h.host_id == id))
+                        .map(|h| h.host_name.as_str())
+                        .unwrap_or("Host");
+                    if let Some(hid) = failed_host_id {
+                        self.last_connect_error = Some((hid, reason.clone()));
+                    }
+                    let toast_msg = format!("连接 {host_name} 失败：{reason}");
+                    self.push_notice(NoticeLevel::Warning, toast_msg.clone());
+                    self.push_session_toast(NoticeLevel::Error, toast_msg);
+                }
+                if self.awaiting_desktop {
+                    self.exit_desktop_session("desktop_connect_failed", cx);
+                    return;
+                }
+                self.sync_native_control_hooks();
+            }
+            HostClientEvent::PairWaiting(id, tag) => {
+                if self.pair_generation == id && self.pairing_in_progress {
+                    self.pairing_status = Some(Ok(format!(
+                        "核对标识  {tag}  ·  请在主机弹窗或托盘「查看申请」核对，标识一致再允许"
+                    )));
+                }
+            }
+            HostClientEvent::PairFinished(id, res) => {
+                if id != self.pair_generation || !self.pairing_in_progress {
+                    return;
+                }
+                self.pairing_in_progress = false;
+                match res {
+                    Ok(outcome) => self.handle_pair_outcome(outcome, cx),
+                    Err(err) => {
+                        self.pairing_status = Some(Err(err.clone()));
+                        self.push_notice(NoticeLevel::Error, err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_pair_outcome(&mut self, outcome: PairOutcome, cx: &mut Context<Self>) {
+        if !outcome.approved {
+            let reason = match outcome.reason.as_deref() {
+                Some(deskpane_iroh::approval::ROUTE_PENDING) => {
+                    "直连路径尚未就绪，申请未送审，请稍后重新发现设备"
+                }
+                Some(deskpane_iroh::approval::ROUTE_INVALID) => {
+                    "无法验证同网段直连，申请未送审，请检查两台设备的网络"
+                }
+                Some(deskpane_iroh::approval::ROUTE_CHANGED) => {
+                    "直连地址已变化，配对已取消，请重新发现设备"
+                }
+                Some(deskpane_iroh::approval::REQUEST_INVALID) => {
+                    "主机未收到有效的配对申请，请检查网络后重新申请"
+                }
+                Some("pairing_rejected_by_host") => "对方拒绝了配对申请，请先联系对方",
+                Some("pairing_approval_timeout") => {
+                    "等待批准超时，请重新申请并在 30 秒内通过主机弹窗或托盘「查看申请」核对"
+                }
+                Some("pairing_approval_unavailable") => {
+                    "Windows 暂时无法审核，请确认已登录且 DeskPane 托盘正在运行"
+                }
+                Some("pairing_cancelled") => "申请已取消，请重新发起配对",
+                Some("pairing_busy") => "主机忙、已信任此设备或申请过于频繁，请先检查设备列表，稍后再试",
+                Some("pairing_save_failed") => "Host 未能保存配对，请检查主机后重试",
+                Some("pairing_code_invalid_or_expired") => "配对码错误或已失效，请重新获取",
+                _ => "配对未完成，请核对 Host 的提示",
+            }.to_string();
+            self.pairing_status = Some(Err(reason.clone()));
+            self.push_notice(NoticeLevel::Warning, reason);
+            return;
+        }
+        let Some(token) = outcome.auth_token.filter(|t| !t.is_empty()) else {
+            self.pairing_status = Some(Err("Host 未返回授权令牌".to_string()));
+            return;
+        };
+        let Some((address, port)) = self.pending_pair_target.take() else {
+            self.pairing_status = Some(Err("配对请求已失效".into()));
+            return;
+        };
+
+        let existing = self.store_data.hosts.iter().find(|h| h.host_id == outcome.host_id);
+        let record = PairedHostRecord {
+            host_id: outcome.host_id.clone(),
+            host_name: outcome.host_name.clone(),
+            address,
+            port,
+            cert_fingerprint: outcome.cert_fingerprint,
+            auth_token: token,
+            clipboard_enabled: existing.is_none_or(|h| h.clipboard_enabled),
+            selected_display_id: existing.and_then(|h| h.selected_display_id.clone()),
+        };
+
+        match self.pairing_store.upsert_host(record.clone()) {
+            Ok(updated) => {
+                self.store_data = updated;
+                // Its tabs would reconnect with the token this one replaces.
+                self.close_terminal_window(&record.host_id, cx);
+                if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
+                    self.save_preferences();
+                }
+                self.select_host(record.host_id.clone());
+                self.last_connect_error = None;
+                let _ = self.lifecycle.on_host_paired(&record.host_id);
+                self.pairing_status = Some(Ok(format!(
+                    "已成功配对 {}，点击「进入桌面」即可自动连接",
+                    record.host_name
+                )));
+                self.push_notice(
+                    NoticeLevel::Success,
+                    format!("已配对新设备 {}（进入桌面时自动连接）", record.host_name),
+                );
+            }
+            Err(e) => {
+                self.pairing_status = Some(Err(format!("保存配对信息失败: {e}")));
+            }
+        }
+    }
+
+    // MARK: - User Actions
+
+    fn sync_selected_host_standby_prefs(&mut self) {
+        if self.is_session_open() {
+            return;
+        }
+        self.remote_displays.clear();
+        self.selected_display_id = self.selected_host().and_then(|h| h.selected_display_id.clone());
+        self.clipboard_state = if self.selected_host().is_some_and(|h| h.clipboard_enabled) {
+            ClipboardSyncState::On { last_synced_at: None }
+        } else {
+            ClipboardSyncState::Off
+        };
+    }
+
+    pub fn select_host(&mut self, host_id: String) {
+        if self.selected_host_id.as_ref() == Some(&host_id)
+            || !self.store_data.hosts.iter().any(|host| host.host_id == host_id)
+        {
+            return;
+        }
+        self.selected_host_id = Some(host_id);
+        self.sync_selected_host_standby_prefs();
+        self.reconcile_standby_preview_for_selected_host();
+    }
+
+    fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
+        self.manual_disconnect = false;
+        self.session_toast = None;
+        self.last_connect_error = None;
+        self.lifecycle.active_host_id = Some(record.host_id.clone());
+        self.lifecycle.host_link = HostLink::Connecting;
+        self.host_client.connect_desktop(
+            record,
+            self.store_data.client_id.clone(),
+            self.store_data.client_name.clone(),
+            explicit,
+        );
+    }
+
+    fn connect_host_by_id(&mut self, host_id: &str) {
+        self.connect_desktop_by_id(host_id, true);
+    }
+
+    fn connect_desktop_by_id(&mut self, host_id: &str, explicit: bool) {
+        if let Some(host) = self
+            .store_data
+            .hosts
+            .iter()
+            .find(|h| h.host_id == host_id)
+            .cloned()
+        {
+            self.connect_host_record(host, explicit);
+        }
+    }
+
+    pub fn retry_host_connection(&mut self) {
+        self.retry_desktop(true);
+    }
+
+    fn retry_desktop(&mut self, explicit: bool) {
+        let selected_id = self.session_host_id().map(str::to_owned);
+        if let Some(SessionCommand::ConnectHost(host_id)) =
+            self.lifecycle.retry_connect(selected_id.as_deref())
+        {
+            self.connect_desktop_by_id(&host_id, explicit);
+            self.sync_native_control_hooks();
+        }
+    }
+
+    fn clear_desktop_access(&mut self) {
+        self.desktop_access = DesktopAccess::default();
+        self.host_control_enabled = false;
+        let _ = self.input_controller.set_host_state(false, false);
+        self.clipboard_controller.set_session_connected(false, false, 0);
+    }
+
+    pub fn disconnect_host(&mut self) {
+        self.manual_disconnect = true;
+        self.stop_network_video_stream("disconnect");
+        let msgs = self.input_controller.release_all("disconnect");
+        self.host_client.send_batch(msgs);
+        self.host_client.disconnect();
+        self.host_supports_video_stream = false;
+        self.host_supports_audio_stream = false;
+        self.clear_desktop_access();
+        self.record_active_session_history();
+        self.lifecycle.host_link = HostLink::Disconnected;
+        self.lifecycle.active_host_id = None;
+        self.sync_native_control_hooks();
+    }
+
+    /// Cleanly exits the remote desktop session (by returning to the main window, closing the session window, or leaving from the HUD).
+    /// Idempotently disconnects Host, releases remote keys, restores cursor/key-capture hooks,
+    /// and returns the app to main-window standby.
+    pub fn exit_desktop_session(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+        if !self.lifecycle.session_open
+            && self.session_window.is_none()
+            && matches!(self.lifecycle.host_link, HostLink::Disconnected)
+        {
+            return;
+        }
+
+        // Preserve any last connection failure for concise display in standby, clear on clean exit.
+        match &self.lifecycle.host_link {
+            HostLink::Error(err) => {
+                if let Some(hid) = self
+                    .lifecycle
+                    .active_host_id
+                    .clone()
+                    .or_else(|| self.media_host_id.clone())
+                {
+                    self.last_connect_error = Some((hid, err.clone()));
+                }
+            }
+            HostLink::Connected { .. } => {
+                self.last_connect_error = None;
+            }
+            HostLink::Connecting | HostLink::Disconnected => {}
+        }
+
+        self.record_active_session_history();
+        let cmd = self.lifecycle.exit_session(reason);
+
+        self.manual_disconnect = true;
+        self.stop_network_video_stream(reason);
+        let msgs = self.input_controller.release_all(reason);
+        self.host_client.send_batch(msgs);
+        self.host_supports_video_stream = false;
+        self.host_supports_audio_stream = false;
+        if matches!(cmd, Some(SessionCommand::DisconnectHost { .. })) {
+            self.host_client.disconnect();
+            self.push_notice(NoticeLevel::Info, "已退出桌面并断开 Host 连接".to_string());
+        } else {
+            self.host_client.disconnect();
+        }
+
+        self.clear_desktop_access();
+        let _ = self.input_controller.set_user_control_enabled(false);
+        let _ = self.input_controller.set_window_focused(false);
+
+        self.session_window = None;
+        self.awaiting_desktop = false;
+        self.session_started_at = None;
+        self.session_mode_was_control = false;
+        self.resume_on_canvas_click = false;
+        self.status_open = false;
+        self.hud_visible = false;
+        self.release_hint_until = None;
+        self.session_toast = None;
+        self.fullscreen_chrome.on_exit_fullscreen();
+
+        self.cursor_state.window_focused = false;
+        self.cursor_state.pointer_in_video_rect = false;
+        self.cursor_state.pointer_over_hud = false;
+        self.cursor_state.host_connected = false;
+        self.cursor_state.control_active = false;
+
+        self.sync_native_control_hooks();
+        self.bridge.set_cursor_hidden(false);
+        self.bridge.set_key_capture(false, false);
+        self.last_cursor_hidden = false;
+        self.last_key_capture = (false, self.forward_system_shortcuts);
+
+        self.sync_selected_host_standby_prefs();
+        self.reconcile_standby_preview_for_selected_host();
+        cx.notify();
+    }
+
+    pub fn focus_main_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.main_window {
+            let ok = handle
+                .update(cx, |_, window, _| {
+                    super::chrome::activate(window);
+                })
+                .is_ok();
+            if !ok {
+                self.main_window = None;
+            }
+        }
+    }
+
+    pub fn focus_session_window(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(handle) = self.session_window {
+            let ok = handle
+                .update(cx, |_, window, _| {
+                    super::chrome::activate(window);
+                })
+                .is_ok();
+            if ok {
+                return true;
+            }
+            self.session_window = None;
+        }
+        false
+    }
+
+    pub fn cancel_pairing(&mut self) {
+        self.host_client.cancel_pairing();
+        self.pair_generation = self.pair_generation.wrapping_add(1);
+        self.pairing_in_progress = false;
+        self.pending_pair_target = None;
+    }
+
+    pub fn open_terminal_window(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|host| host.host_id == id))
+            .cloned()
+        else {
+            self.push_notice(
+                NoticeLevel::Info,
+                "请先配对一台 Host，再打开独立终端".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        if let Some(handle) = self.terminal_windows.get(&host.host_id).copied() {
+            let alive = handle
+                .update(cx, |_, window, _| super::chrome::activate(window))
+                .is_ok();
+            if alive {
+                return;
+            }
+            self.terminal_windows.remove(&host.host_id);
+        }
+
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        let controller = cx.entity().clone();
+        let map_host_id = host.host_id.clone();
+        let bounds = Bounds::centered(None, size(px(1120.0), px(740.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(720.0), px(480.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("DeskPane 终端 · {}", host.host_name).into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            show: !super::chrome::hidden(),
+            focus: !super::chrome::hidden(),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let handle = window.window_handle();
+            controller.update(cx, |ctrl, _| {
+                ctrl.terminal_windows.insert(map_host_id.clone(), handle);
+            });
+            let view = cx.new(|cx| {
+                crate::ui::terminal::TerminalWorkspaceView::new(
+                    host,
+                    client_id,
+                    client_name,
+                    transport,
+                    window,
+                    cx,
+                )
+            });
+            #[cfg(target_os = "macos")]
+            super::dock::register_terminal(&controller, &view, window, cx);
+            view
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub fn start_pairing(
+        &mut self,
+        address: String,
+        port: u16,
+        pairing_code: Option<String>,
+        fingerprint: Option<String>,
+    ) {
+        if self.pairing_in_progress {
+            return;
+        }
+        self.pair_generation = self.pair_generation.wrapping_add(1);
+        self.pairing_in_progress = true;
+        self.pairing_status = None;
+        self.pending_pair_target = Some((address.clone(), port));
+        self.host_client.pair(
+            address,
+            port,
+            fingerprint,
+            self.store_data.client_id.clone(),
+            self.store_data.client_name.clone(),
+            pairing_code,
+            self.pair_generation,
+        );
+    }
+
+    fn close_terminal_window(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        if let Some(handle) = self.terminal_windows.remove(host_id) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        if self.media_host_id.as_deref() == Some(host_id) && self.is_session_open() {
+            let handle = self.session_window;
+            self.exit_desktop_session("unpair", cx);
+            if let Some(handle) = handle {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        self.cached_displays_by_host.remove(host_id);
+        if self
+            .last_connect_error
+            .as_ref()
+            .is_some_and(|(id, _)| id == host_id)
+        {
+            self.last_connect_error = None;
+        }
+        if let Ok(updated) = self.pairing_store.remove_host(host_id) {
+            self.store_data = updated;
+            self.close_terminal_window(host_id, cx);
+            if self.selected_host_id.as_deref() == Some(host_id) {
+                self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
+            }
+            self.sync_selected_host_standby_prefs();
+            self.reconcile_standby_preview_for_selected_host();
+            self.prefs.video_limits_mbps.remove(host_id);
+            self.prefs.host_profiles.remove(host_id);
+            self.save_preferences();
+            self.push_notice(NoticeLevel::Info, "已取消配对该设备".to_string());
+        }
+    }
+
+    pub fn audio_quality(&self) -> NetworkAudioQuality {
+        self.profile(Surface::Session).audio_quality
+    }
+
+    pub fn set_audio_quality(&mut self, quality: NetworkAudioQuality, cx: &mut Context<Self>) {
+        self.edit_profile(Surface::Session, |p| p.audio_quality = quality);
+        self.refresh_audio_format();
+        cx.notify();
+    }
+
+    fn refresh_audio_format(&mut self) {
+        let target = self.audio_quality().format(self.local_pcm, self.remote_pcm);
+        if self.video_router.network_audio_active && self.requested_audio != Some(target) {
+            self.start_network_audio_stream();
+        }
+    }
+
+    fn start_network_audio_stream(&mut self) {
+        if !self.lifecycle.host_link.is_connected() || !self.host_supports_audio_stream {
+            return;
+        }
+        let mut req = StartAudioStream::default_low_latency();
+        (req.codec, req.bitrate_bps) = self.audio_quality().format(self.local_pcm, self.remote_pcm);
+        req.stream_id = self.audio_stream_id.wrapping_add(1).max(1);
+        if let Err(rc) = self.bridge.start_network_audio(
+            req.codec == AudioCodec::PcmS16le,
+            req.stream_id,
+            AUDIO_SAMPLE_RATE_HZ,
+            AUDIO_CHANNELS,
+            AUDIO_FRAME_DURATION_MS,
+        ) {
+            tracing::warn!(rc, "failed to start network audio player");
+            return;
+        }
+        self.requested_audio = Some((req.codec, req.bitrate_bps));
+        self.audio_stream_id = req.stream_id;
+        self.actual_audio = None;
+        self.last_applied_audio_extra_ms = 0.0;
+        self.apply_audio_extra_buffer_if_needed();
+        self.video_router.network_audio_active = true;
+        self.network_audio_status_note = None;
+        self.audio_snapshot = self.bridge.audio_snapshot();
+        self.host_client
+            .send(WireMessage::v1(MessageBody::StartAudioStream(req)));
+    }
+
+    fn stop_network_video_stream(&mut self, reason: &str) {
+        let (was_video, was_audio) = self.video_router.on_host_disconnected();
+        self.teardown_network_media_streams(was_video, was_audio, reason);
+        if self.video_router.preference == VideoSourcePreference::NetworkIroh {
+            self.current_frame = None;
+            self.video_signal = Self::armed_network_video_signal();
+        }
+    }
+
+    fn teardown_network_media_streams(
+        &mut self,
+        had_video: bool,
+        had_audio: bool,
+        _reason: &str,
+    ) {
+        if had_audio {
+            self.actual_audio = None;
+            self.requested_audio = None;
+            self.network_audio_status_note = None;
+            self.last_applied_audio_extra_ms = 0.0;
+            self.bridge.set_network_audio_extra_buffer_ms(0.0);
+            if self.lifecycle.host_link.is_connected() {
+                self.host_client
+                    .send(WireMessage::v1(MessageBody::StopAudioStream(
+                        StopAudioStream {
+                            stream_id: self.audio_stream_id,
+                        },
+                    )));
+            }
+            self.bridge.stop_network_audio();
+        }
+        if had_video {
+            self.app_scene = None;
+            self.pause_video(None);
+            self.av_sync.lock().set_video_active(false);
+            self.network_video_codec = None;
+            self.network_video_encoder = None;
+            self.network_video_bitrate_mbps = 0.0;
+            self.network_video_status_note = None;
+            if self.lifecycle.host_link.is_connected() {
+                self.host_client
+                    .send(WireMessage::v1(MessageBody::StopStream(StopStream {
+                        stream_id: 0,
+                    })));
+            }
+            self.bridge.close_network_video(0);
+        }
+        if had_audio || had_video {
+            self.audio_snapshot = self.bridge.audio_snapshot();
+        }
+    }
+
+    fn start_active_network_video_stream(&mut self, start_audio: bool) {
+        // Safety gate: always release all held remote keys/buttons before switching video sources!
+        let release_msgs = self.input_controller.release_all("video_source_switch");
+        self.host_client.send_batch(release_msgs);
+
+        let host_label = self
+            .session_host()
+            .map(|h| format!("网络视频 · {}", h.host_name))
+            .unwrap_or_else(|| "网络视频".to_string());
+        self.current_frame = None;
+        self.render_fps = 0.0;
+        self.render_fps_frames = 0;
+        self.render_fps_start = Instant::now();
+        self.network_video_bitrate_mbps = 0.0;
+        self.network_video_codec = Some(VideoCodec::Hevc);
+        self.network_video_status_note = None;
+        self.video_router.network_video_active = true;
+        self.pause_video(None);
+        self.stream.start(self.received_frames, self.dropped_frames);
+        self.mode_classifier.reset_session();
+        let initial_mode = self
+            .mode_classifier
+            .set_relative_mouse_mode(self.relative_mouse_mode, Instant::now());
+        {
+            let now = Instant::now();
+            let mut sync = self.av_sync.lock();
+            sync.on_connected(now);
+            sync.set_effective_mode(initial_mode, now);
+            sync.set_video_active(true);
+            sync.set_window_hidden(self.stream.visibility.suspended());
+            self.sync_snapshot = sync.snapshot(now, NativeBridge::mach_now_ns());
+        }
+        self.last_applied_audio_extra_ms = 0.0;
+        self.bridge.set_network_audio_extra_buffer_ms(0.0);
+        self.video_router.active_video_device_id = Some(NETWORK_VIDEO_DEVICE_ID.to_string());
+
+        let setup = Instant::now();
+        let _ = self
+            .bridge
+            .open_network_video(0, VideoCodec::Hevc, Some(&host_label));
+        // Start remote capture as soon as the decoder is ready. Output-device
+        // setup may take time and does not participate in the video handshake.
+        if !self.stream.visibility.suspended() {
+            self.request_network_video();
+        }
+        if start_audio && self.host_supports_audio_stream {
+            self.start_network_audio_stream();
+        } else {
+            self.audio_snapshot = self.bridge.audio_snapshot();
+        }
+
+        self.stream.setup_ms = Some(setup.elapsed().as_millis() as u64);
+        self.sync_native_control_hooks();
+    }
+
+    fn request_network_video(&mut self) {
+        self.send_scene_lock();
+        self.stream.begin_video_request();
+        let display_id = self
+            .selected_display_id
+            .clone()
+            .or_else(|| self.remote_displays.first().map(|d| d.id.clone()))
+            .unwrap_or_else(|| "DISPLAY1".to_string());
+        self.host_client
+            .send(WireMessage::v1(MessageBody::StartStream(StartStream {
+                stream_id: 0,
+                target: CaptureTarget::Display { display_id },
+                codec_prefs: self.bridge.supported_codecs(),
+                max_width: 3840,
+                max_height: 2160,
+                scale_factor: 2.0,
+                max_fps: 60,
+                policy: self.host_video_policy.then(|| self.video_policy()),
+                cursor_mode: StreamCursorMode::RemoteOnly,
+            })));
+    }
+
+    fn select_network_video(&mut self) {
+        let availability = self.network_video_availability();
+        let session_open = self.is_session_open();
+        let host_connecting = self.lifecycle.host_link.is_connecting();
+        let action = self.video_router.select_network_video(
+            &availability,
+            session_open,
+            host_connecting,
+            self.host_supports_audio_stream,
+        );
+        match action {
+            NetworkSelectAction::Rejected { reason } => {
+                self.push_notice(NoticeLevel::Warning, reason.clone());
+                self.push_session_toast(NoticeLevel::Warning, reason);
+            }
+            NetworkSelectAction::StartStreamNow { start_audio } => {
+                self.start_active_network_video_stream(start_audio);
+            }
+            NetworkSelectAction::ArmStandby { connect_host } => {
+                let release_msgs = self.input_controller.release_all("video_source_switch");
+                self.host_client.send_batch(release_msgs);
+                self.network_video_bitrate_mbps = 0.;
+                self.network_video_status_note = None;
+                self.activate_preview();
+
+                if connect_host {
+                    let selected_id = self.session_host_id().map(str::to_owned);
+                    if let Some(SessionCommand::ConnectHost(host_id)) =
+                        self.lifecycle.connect_in_open_session(selected_id.as_deref())
+                    {
+                        self.connect_host_by_id(&host_id);
+                    }
+                } else {
+                    self.push_notice(
+                        NoticeLevel::Info,
+                        "已选择网络视频，进入桌面后自动开始 4K60 串流与网络音频".to_string(),
+                    );
+                }
+                self.sync_native_control_hooks();
+            }
+        }
+    }
+
+    fn select_video_device(&mut self, device_id: &str) {
+        // Safety gate: always release all held remote keys/buttons before switching video sources!
+        let release_msgs = self.input_controller.release_all("video_source_switch");
+        self.host_client.send_batch(release_msgs);
+
+        let had_video = self.video_router.network_video_active;
+        let had_audio = self.video_router.network_audio_active;
+        let LocalSelectAction::ActivateLocal {
+            stop_network_stream, ..
+        } = self.video_router.select_local_device(device_id);
+        if stop_network_stream {
+            self.teardown_network_media_streams(had_video, had_audio, "switch_to_local_device");
+        }
+        self.activate_preview();
+    }
+
+    pub fn select_remote_display(&mut self, host_id: &str, display_id: String) {
+        let Some(mut host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+            return;
+        };
+        if !self.displays_for(&host).iter().any(|d| d.id == display_id) {
+            return;
+        }
+        if self.is_host_connected_for(host_id) {
+            self.selected_display_id = Some(display_id.clone());
+            self.host_client
+                .send(WireMessage::v1(MessageBody::SelectDisplay(SelectDisplay {
+                    display_id: display_id.clone(),
+                })));
+            if self.video_router.network_video_active {
+                let start_audio =
+                    self.host_supports_audio_stream && !self.video_router.network_audio_active;
+                self.start_active_network_video_stream(start_audio);
+            }
+        }
+        host.selected_display_id = Some(display_id);
+        if let Ok(updated) = self.pairing_store.upsert_host(host) {
+            self.store_data = updated;
+            self.sync_selected_host_standby_prefs();
+        }
+    }
+
+    pub fn set_clipboard_sync(&mut self, host_id: &str, enabled: bool) {
+        let Some(mut host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+            return;
+        };
+        if self.is_host_connected_for(host_id) {
+            if !self.desktop_access.clipboard {
+                return;
+            }
+            let change_count = NativeBridge::clipboard_change_count();
+            if let Some(msg) = self.clipboard_controller.set_enabled(enabled, change_count) {
+                self.host_client.send(msg);
+            }
+            self.clipboard_state = if enabled {
+                ClipboardSyncState::On { last_synced_at: self.clipboard_controller.last_synced_at }
+            } else {
+                ClipboardSyncState::Off
+            };
+        }
+        host.clipboard_enabled = enabled;
+        if let Ok(updated) = self.pairing_store.upsert_host(host) {
+            self.store_data = updated;
+            self.sync_selected_host_standby_prefs();
+        }
+    }
+
+    pub fn set_control_state(&mut self, desired: ControlState) {
+        self.resume_on_canvas_click = false;
+        if desired == ControlState::Controlling && self.host_link().is_connected() && !self.desktop_access.input {
+            self.push_session_toast(NoticeLevel::Warning, "当前 Host 未开放键鼠控制");
+            return;
+        }
+        let selected_id = self.session_host_id().map(str::to_owned);
+        match self.lifecycle.set_control_state(desired, selected_id.as_deref()) {
+            Some(SessionCommand::PromptPairing) => {
+                self.release_hint_until = None;
+                self.push_session_toast(
+                    NoticeLevel::Warning,
+                    "尚未配对 Host，请先在主窗口配对后再开启键鼠控制",
+                );
+            }
+            Some(SessionCommand::ConnectHost(host_id)) => {
+                self.session_mode_was_control = true;
+                self.release_hint_until = None;
+                self.connect_host_by_id(&host_id);
+            }
+            Some(SessionCommand::DisconnectHost { .. }) => {
+                self.disconnect_host();
+            }
+            None => {
+                if desired == ControlState::Controlling {
+                    self.session_mode_was_control = true;
+                    if self.lifecycle.host_link.is_connected() {
+                        self.release_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                } else {
+                    self.release_hint_until = None;
+                }
+            }
+        }
+        let msgs = self.input_controller.set_user_control_enabled(
+            self.lifecycle.desired_control_state == ControlState::Controlling,
+        );
+        self.host_client.send_batch(msgs);
+        self.sync_native_control_hooks();
+    }
+
+    pub fn set_session_window_focused(&mut self, focused: bool) {
+        if focused { self.desktop_used = Instant::now(); }
+        let msgs = self.input_controller.set_window_focused(focused);
+        self.host_client.send_batch(msgs);
+        self.cursor_state.window_focused = focused;
+        if !focused {
+            self.cursor_state.pointer_in_video_rect = false;
+        }
+        self.bridge.set_window_active(focused);
+        self.sync_native_control_hooks();
+    }
+
+    pub fn update_pointer_state(&mut self, in_video_rect: bool, over_hud: bool) {
+        self.cursor_state.pointer_in_video_rect = in_video_rect;
+        self.cursor_state.pointer_over_hud = over_hud;
+        self.sync_native_control_hooks();
+    }
+
+    pub fn set_cursor_mode(&mut self, mode: CursorMode) {
+        self.cursor_state.mode = mode;
+        self.sync_native_control_hooks();
+    }
+
+    pub fn send_ctrl_alt_del(&mut self) {
+        let msgs = self.input_controller.build_ctrl_alt_del();
+        if msgs.is_empty() {
+            return;
+        }
+        self.host_client.send_batch(msgs);
+        self.push_session_toast(NoticeLevel::Info, "已发送 Ctrl + Alt + Del");
+    }
+
+    pub fn toggle_active_fullscreen(cx: &mut App) {
+        if let Some(handle) = cx.active_window() {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| {
+                    if window.is_simple_fullscreen() {
+                        window.toggle_simple_fullscreen();
+                    } else {
+                        window.toggle_fullscreen();
+                    }
+                });
+            });
+        }
+    }
+
+    pub fn enter_local_controls(&mut self) {
+        if self.input_controller.pointer_down() {
+            self.host_client.send_batch(self.input_controller.release_all("local_controls"));
+        }
+        self.update_pointer_state(false, true);
+    }
+
+    pub(super) fn set_status_open(&mut self, open: bool) {
+        self.status_open = open;
+        if open {
+            self.host_client.send_batch(self.input_controller.release_all("session_status"));
+            self.enter_local_controls();
+        }
+        self.sync_native_control_hooks();
+    }
+
+    pub fn toggle_control_center(&mut self) {
+        self.status_open = false;
+        self.hud_visible = !self.hud_visible;
+        if self.hud_visible {
+            self.host_client.send_batch(self.input_controller.release_all("control_center"));
+        }
+        self.sync_native_control_hooks();
+    }
+
+    pub fn sync_native_control_hooks(&mut self) {
+        let controlling = self.effective_control_state() == ControlState::Controlling;
+        self.cursor_state.host_connected = self.lifecycle.host_link.is_connected();
+        self.cursor_state.control_active = controlling;
+
+        // The backdrop intercepts canvas moves. Wait for a fresh canvas position
+        // before hiding the cursor again, especially after dismissal on the toolbar.
+        if self.hud_visible {
+            self.cursor_state.pointer_in_video_rect = false;
+        }
+        let should_hide_cursor = self.cursor_state.appearance() == LocalCursorAppearance::Hidden;
+        if should_hide_cursor != self.last_cursor_hidden {
+            self.last_cursor_hidden = should_hide_cursor;
+            self.bridge.set_cursor_hidden(should_hide_cursor);
+        }
+
+        let should_capture_keys =
+            self.input_controller.is_forwarding_active() && !self.hud_visible && !self.status_open;
+        let next_key_capture = (should_capture_keys, self.forward_system_shortcuts);
+        if next_key_capture != self.last_key_capture {
+            self.last_key_capture = next_key_capture;
+            self.bridge
+                .set_key_capture(next_key_capture.0, next_key_capture.1);
+        }
+    }
+
+    // MARK: - Audio Actions
+
+    pub fn toggle_audio_mute(&mut self) {
+        self.edit_profile(Surface::Session, |p| p.audio.muted = !p.audio.muted);
+    }
+
+    pub fn retry_audio_permission(&mut self) {
+        self.bridge.retry_audio_permission();
+        self.audio_snapshot = self.bridge.audio_snapshot();
+    }
+
+    // MARK: - Helpers
+
+    pub fn push_notice(&mut self, level: NoticeLevel, message: String) {
+        self.notices.insert(
+            0,
+            AppNotice {
+                level,
+                message,
+                created_at: Instant::now(),
+            },
+        );
+        self.notices.truncate(20);
+    }
+
+    pub fn push_session_toast(&mut self, level: NoticeLevel, message: impl Into<String>) {
+        self.session_toast = Some(AppNotice {
+            level,
+            message: message.into(),
+            created_at: Instant::now(),
+        });
+    }
+
+    fn record_active_session_history(&mut self) {
+        let Some(started) = self.session_started_at else {
+            return;
+        };
+        let duration_secs = started.elapsed().as_secs();
+        if duration_secs < 2 {
+            return;
+        }
+        let host_id = self
+            .lifecycle
+            .active_host_id
+            .clone()
+            .or_else(|| self.media_host_id.clone())
+            .unwrap_or_else(|| "local".to_string());
+        let host_name = self
+            .store_data
+            .hosts
+            .iter()
+            .find(|h| h.host_id == host_id)
+            .map(|h| h.host_name.clone())
+            .unwrap_or_else(|| "Host".to_string());
+        let started_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64 - duration_secs as i64)
+            .unwrap_or(0);
+        let entry = SessionHistoryEntry {
+            host_id,
+            host_name,
+            started_at_unix: started_unix,
+            duration_secs,
+            mode_label: if self.session_mode_was_control {
+                "键鼠控制".to_string()
+            } else {
+                "仅观看".to_string()
+            },
+        };
+        self.history_store.record(entry);
+        self.session_history = self.history_store.load();
+    }
+
+    pub fn open_or_focus_session_window(&mut self, control_mode: ControlState, cx: &mut Context<Self>) {
+        if !self.selected_is_live() {
+            self.push_notice(NoticeLevel::Info, "请先退出当前会话，再进入另一台设备".into());
+            self.focus_session_window(cx);
+            self.push_session_toast(NoticeLevel::Info, "请先退出当前会话，再进入另一台设备");
+            cx.notify();
+            return;
+        }
+        if self.awaiting_desktop {
+            return;
+        }
+        if self.host_link().is_connected() && !self.desktop_access.input {
+            self.focus_session_window(cx);
+            return;
+        }
+        let selected_id = self.selected_host_id.clone();
+        self.resume_on_canvas_click = false;
+        match control_mode {
+            ControlState::Controlling => {
+                match self.lifecycle.enter_desktop(selected_id.as_deref()) {
+                    Some(SessionCommand::PromptPairing) => {
+                        self.push_notice(
+                            NoticeLevel::Info,
+                            "请先配对一台 Host，或点击「仅观看」预览采集卡画面".to_string(),
+                        );
+                        return;
+                    }
+                    Some(SessionCommand::ConnectHost(host_id)) => {
+                        self.session_mode_was_control = true;
+                        self.connect_host_by_id(&host_id);
+                    }
+                    Some(SessionCommand::DisconnectHost { .. }) => {
+                        self.disconnect_host();
+                    }
+                    None => {
+                        self.session_mode_was_control = true;
+                        if self.lifecycle.host_link.is_connected() {
+                            self.release_hint_until = Some(Instant::now() + Duration::from_secs(3));
+                            if self.video_router.preference == VideoSourcePreference::NetworkIroh
+                                && !self.video_router.network_video_active
+                                && self.host_supports_video_stream
+                            {
+                                let start_audio = self.host_supports_audio_stream
+                                    && !self.video_router.network_audio_active;
+                                self.start_active_network_video_stream(start_audio);
+                            }
+                        }
+                    }
+                }
+            }
+            ControlState::ViewOnly | ControlState::Paused => {
+                let connect_for_network = self.is_network_video_selected();
+                if let Some(SessionCommand::ConnectHost(host_id)) = self
+                    .lifecycle
+                    .enter_view_only_with_host(selected_id.as_deref(), connect_for_network)
+                {
+                    self.connect_host_by_id(&host_id);
+                } else if connect_for_network
+                    && self.lifecycle.host_link.is_connected()
+                    && !self.video_router.network_video_active
+                    && self.host_supports_video_stream
+                {
+                    let start_audio =
+                        self.host_supports_audio_stream && !self.video_router.network_audio_active;
+                    self.start_active_network_video_stream(start_audio);
+                }
+                self.release_hint_until = None;
+            }
+        }
+
+        let msgs = self.input_controller.set_user_control_enabled(
+            self.lifecycle.desired_control_state == ControlState::Controlling,
+        );
+        self.host_client.send_batch(msgs);
+        self.sync_native_control_hooks();
+
+        // Only a new remote session needs Welcome. Local previews and existing
+        // windows (including a reconnect) keep their own lifecycle.
+        if self.session_window.is_none() && self.host_link().is_connecting() {
+            self.awaiting_desktop = true;
+            cx.notify();
+            return;
+        }
+        self.show_session_window(cx);
+    }
+
+    fn show_session_window(&mut self, cx: &mut Context<Self>) {
+        if self.session_started_at.is_none() {
+            self.session_started_at = Some(Instant::now());
+        }
+
+        if self.focus_session_window(cx) {
+            cx.notify();
+            return;
+        }
+
+        let ctrl_entity = cx.entity().clone();
+        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(800.0), px(520.0))),
+            // A visible viewer can be unfocused. Occlusion still stops video,
+            // and the system power and thermal limits are left intact.
+            inactive_frame_interval: None,
+            titlebar: Some(super::chrome::title_bar(
+                "DeskPane 远程会话",
+                point(px(14.0), px(14.0)),
+            )),
+            show: !super::chrome::hidden(),
+            focus: !super::chrome::hidden(),
+            ..Default::default()
+        };
+
+        let weak_self = cx.weak_entity();
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let win_handle = window.window_handle();
+            #[cfg(target_os = "macos")]
+            super::dock::native_window(window, false);
+            let _ = weak_self.update(cx, |this, cx| {
+                this.desktop_used = Instant::now();
+                this.session_window = Some(win_handle);
+                cx.notify();
+            });
+            cx.new(|cx| crate::ui::session_window::SessionWindowView::new(ctrl_entity, window, cx))
+        })
+        .detach_and_log_err(cx);
+        cx.notify();
+    }
+}
+
+pub fn transport_kind_for_host(host: &PairedHostRecord) -> TransportKind {
+    TransportKind::infer_from_address(&host.address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_auto_select_network_video;
+    use crate::model::state::VideoSourcePreference;
+
+    #[test]
+    fn desktop_access_respects_negotiation_even_when_control_resumes() {
+        let mut caps = deskpane_protocol::Capabilities::default();
+        let legacy = super::DesktopAccess::negotiated(&caps, true);
+        assert!(legacy.input_enabled(true) && legacy.clipboard);
+        assert!(!legacy.input_enabled(false));
+
+        caps.keyboard = false;
+        caps.mouse_absolute = false;
+        caps.clipboard_text = false;
+        for video in [false, true] {
+            caps.video_stream = video;
+            let access = super::DesktopAccess::negotiated(&caps, video);
+            assert_eq!(access.available, video);
+            assert!(!access.input_enabled(true));
+            assert!(!access.clipboard);
+        }
+    }
+
+    #[test]
+    fn auto_selects_network_video_when_no_capture_card_or_explicit_override() {
+        assert!(should_auto_select_network_video(
+            &VideoSourcePreference::Auto,
+            None,
+            0,
+            false
+        ));
+        assert!(!should_auto_select_network_video(
+            &VideoSourcePreference::Auto,
+            None,
+            1,
+            false
+        ));
+        assert!(!should_auto_select_network_video(
+            &VideoSourcePreference::Auto,
+            None,
+            0,
+            true
+        ));
+        assert!(should_auto_select_network_video(
+            &VideoSourcePreference::NetworkIroh,
+            None,
+            1,
+            false
+        ));
+        assert!(!should_auto_select_network_video(
+            &VideoSourcePreference::LocalDevice {
+                device_id: "lcc5046b".into(),
+            },
+            None,
+            0,
+            false
+        ));
+        assert!(should_auto_select_network_video(
+            &VideoSourcePreference::Auto,
+            Some("network"),
+            1,
+            false
+        ));
+        assert!(should_auto_select_network_video(
+            &VideoSourcePreference::Auto,
+            Some("iroh"),
+            2,
+            false
+        ));
+        assert!(!should_auto_select_network_video(
+            &VideoSourcePreference::NetworkIroh,
+            Some("test"),
+            0,
+            false
+        ));
+        assert!(!should_auto_select_network_video(
+            &VideoSourcePreference::NetworkIroh,
+            Some("capture"),
+            0,
+            false
+        ));
+    }
+}

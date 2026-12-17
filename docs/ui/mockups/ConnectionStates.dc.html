@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DeskPane: Connection states</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#93C5FD}a:hover{color:#BFDBFE}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 1120px; height: 620px; box-sizing: border-box; display: flex; justify-content: space-between; align-items: flex-start; padding: 32px; background: #F4F4F5; font-family: Inter, 'Noto Sans SC', 'PingFang SC', sans-serif; font-size: 14px; color: #18181B">
+  <div style="width: 320px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px">
+    <span role="img" aria-label="信号图标：良好" style="height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 7px; border-radius: 6px; background: #E4E4E7; color: #15803D; font-size: 12px; font-weight: 600"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="1" y="10" width="3.4" height="5" rx="1"></rect><rect x="6.3" y="6" width="3.4" height="9" rx="1" opacity="1"></rect><rect x="11.6" y="1" width="3.4" height="14" rx="1" opacity="1"></rect></svg></span>
+    <section aria-label="连接状态详情" style="width: 320px; box-sizing: border-box; padding: 0 16px 6px; border-radius: 10px; background: #FFFFFF; border: 1px solid #E4E4E7; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); color: #18181B">
+          <div style="display: flex; align-items: center; justify-content: space-between; height: 48px; border-bottom: 1px solid #E4E4E7">
+            <h2 style="margin: 0; font-size: 14px; font-weight: 600">连接状态</h2>
+            <span style="height: 22px; display: inline-flex; align-items: center; padding: 0 8px; border-radius: 11px; background: #DCFCE7; color: #166534; font-size: 12px; font-weight: 600">良好</span>
+          </div>
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">视频</span><span style="font-size: 12px; color: #71717A">网络视频 · HEVC · 3840 × 2160</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">60 fps · 42 Mbps</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">网络丢包</span><span style="font-size: 12px; color: #71717A">最近 5 秒</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: #18181B">0%</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">视频丢帧</span><span style="font-size: 12px; color: #71717A">最近 5 秒</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: #18181B">0%</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">音频</span><span style="font-size: 12px; color: #71717A">网络音频 · Opus 48 kHz</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">28 ms</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">主机</span><span style="font-size: 12px; color: #71717A">局域网 · 192.168.1.20</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">8 ms</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">键鼠</span><span style="font-size: 12px; color: #71717A">键鼠控制中 · ⌃⌥ 释放</span></div>
+            <button style="height: 28px; padding: 0 10px; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 12px; white-space: nowrap">切到仅观看</button>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">会话时长</span><span style="font-size: 12px; color: #71717A">DEMO-PC</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">00:12:41</span>
+          </div>
+        </section>
+  </div>
+  <div style="width: 320px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px">
+    <span role="img" aria-label="信号图标：不稳定" style="height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 7px; border-radius: 6px; background: #E4E4E7; color: #92400E; font-size: 12px; font-weight: 600"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="1" y="10" width="3.4" height="5" rx="1"></rect><rect x="6.3" y="6" width="3.4" height="9" rx="1" opacity="1"></rect><rect x="11.6" y="1" width="3.4" height="14" rx="1" opacity="0.25"></rect></svg><span>不稳定</span></span>
+    <section aria-label="连接状态详情" style="width: 320px; box-sizing: border-box; padding: 0 16px 6px; border-radius: 10px; background: #FFFFFF; border: 1px solid #E4E4E7; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); color: #18181B">
+          <div style="display: flex; align-items: center; justify-content: space-between; height: 48px; border-bottom: 1px solid #E4E4E7">
+            <h2 style="margin: 0; font-size: 14px; font-weight: 600">连接状态</h2>
+            <span style="height: 22px; display: inline-flex; align-items: center; padding: 0 8px; border-radius: 11px; background: #FEF3C7; color: #92400E; font-size: 12px; font-weight: 600">不稳定</span>
+          </div>
+          <p style="margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; background: #FEF3C7; color: #92400E; font-size: 12px; line-height: 18px">网络带宽不足，正在丢帧并降低画质</p>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">视频</span><span style="font-size: 12px; color: #71717A">网络视频 · HEVC · 3840 × 2160</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">41 fps · 6 Mbps</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">网络丢包</span><span style="font-size: 12px; color: #71717A">最近 5 秒</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: #92400E">3.2%</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">视频丢帧</span><span style="font-size: 12px; color: #71717A">最近 5 秒</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: #92400E">8%</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">音频</span><span style="font-size: 12px; color: #71717A">网络音频 · Opus 48 kHz</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">36 ms</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">主机</span><span style="font-size: 12px; color: #71717A">局域网 · 192.168.1.20</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">12 ms</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">键鼠</span><span style="font-size: 12px; color: #71717A">键鼠控制中 · ⌃⌥ 释放</span></div>
+            <button style="height: 28px; padding: 0 10px; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 12px; white-space: nowrap">切到仅观看</button>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">会话时长</span><span style="font-size: 12px; color: #71717A">DEMO-PC</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">00:12:41</span>
+          </div>
+        </section>
+  </div>
+  <div style="width: 320px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px">
+    <span role="img" aria-label="信号图标：已断开" style="height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 7px; border-radius: 6px; background: #E4E4E7; color: #B91C1C; font-size: 12px; font-weight: 600"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="1" y="10" width="3.4" height="5" rx="1"></rect><rect x="6.3" y="6" width="3.4" height="9" rx="1" opacity="0.25"></rect><rect x="11.6" y="1" width="3.4" height="14" rx="1" opacity="0.25"></rect></svg><span>已断开</span></span>
+    <section aria-label="连接状态详情" style="width: 320px; box-sizing: border-box; padding: 0 16px 6px; border-radius: 10px; background: #FFFFFF; border: 1px solid #E4E4E7; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); color: #18181B">
+          <div style="display: flex; align-items: center; justify-content: space-between; height: 48px; border-bottom: 1px solid #E4E4E7">
+            <h2 style="margin: 0; font-size: 14px; font-weight: 600">连接状态</h2>
+            <span style="height: 22px; display: inline-flex; align-items: center; padding: 0 8px; border-radius: 11px; background: #FEE2E2; color: #991B1B; font-size: 12px; font-weight: 600">已断开</span>
+          </div>
+          <p style="margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; background: #FEE2E2; color: #991B1B; font-size: 12px; line-height: 18px">主机连接已断开</p>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">视频</span><span style="font-size: 12px; color: #71717A">网络视频 · HEVC · 3840 × 2160</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">无信号</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">网络丢包</span><span style="font-size: 12px; color: #71717A">最近 5 秒</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: #71717A">—</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">视频丢帧</span><span style="font-size: 12px; color: #71717A">最近 5 秒</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: #71717A">—</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">音频</span><span style="font-size: 12px; color: #71717A">网络音频 · Opus 48 kHz</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">已停止</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">主机</span><span style="font-size: 12px; color: #71717A">局域网 · 192.168.1.20</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">未连接</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">键鼠</span><span style="font-size: 12px; color: #71717A">主机未连接</span></div>
+            <button style="height: 28px; padding: 0 10px; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 12px; white-space: nowrap">重试连接</button>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">会话时长</span><span style="font-size: 12px; color: #71717A">DEMO-PC</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">00:12:41</span>
+          </div>
+        </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1120,"height":620}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

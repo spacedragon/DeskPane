@@ -1,0 +1,577 @@
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc,
+};
+
+use deskpane_protocol::{CaptureTarget, StreamCursorMode, VideoCodec};
+
+use crate::{ColorMatrix, EncodedVideoFrame, EncoderTier};
+
+mod budget;
+pub mod quality;
+pub use budget::Budget as EncodeBudget;
+pub const KEY_LIMIT: usize = 1_200_000;
+
+#[derive(Debug, Default)]
+pub struct RecoveryControl {
+    pub pending: std::sync::Mutex<crate::encode::Recovery>,
+    pub hold: AtomicBool,
+    pub target_bps: AtomicU32,
+    pub backpressure: AtomicBool,
+    pub media: AtomicBool,
+    /// Largest game delta payload a sender could admit even at maximum RTT.
+    /// Zero disables preflight for sinks without a compact recovery contract.
+    pub game_delta_limit: AtomicU32,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamPipelineConfig {
+    pub recovery: Option<Arc<RecoveryControl>>,
+    pub stream_id: u16,
+    pub target: CaptureTarget,
+    pub codec_prefs: Vec<VideoCodec>,
+    pub max_fps: u32,
+    pub cursor_mode: StreamCursorMode,
+    pub color_matrix: ColorMatrix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnapshotResult {
+    #[default]
+    NotAttempted,
+    Unavailable,
+    Blank,
+    OutputChanged,
+    Copied,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AcquireSample {
+    pub hold_skip: bool,
+    pub pressure_skip: bool,
+    pub budget_skip: bool,
+    pub encoder_restarted: bool,
+    pub wait_timeout: bool,
+    pub pointer_only: bool,
+    pub missing_texture: bool,
+    pub protected: bool,
+    pub snapshot: SnapshotResult,
+}
+
+#[derive(Debug)]
+pub enum StreamPipelineEvent {
+    Started {
+        stream_id: u16,
+        codec: VideoCodec,
+        tier: EncoderTier,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    Capture {
+        acquire: AcquireSample,
+        polled_at: std::time::Instant,
+        desktop_id: u64,
+        idle: bool,
+        reused: bool,
+        wait_us: u64,
+        convert_us: u64,
+        encode_us: u64,
+        target_bps: u32,
+        rate: (bool, Option<u32>),
+    },
+    Frame(EncodedVideoFrame),
+    /// An unsendable reference was discarded before any bytes were queued.
+    OversizeDelta { bytes: usize },
+    MediaRestart {
+        stream_id: u16,
+        reason: String,
+    },
+    SecureDesktopProtected {
+        stream_id: u16,
+        reason: String,
+    },
+    Error {
+        stream_id: u16,
+        message: String,
+    },
+    Stopped {
+        stream_id: u16,
+    },
+}
+
+/// Thread-safe handle controlling a running capture + encode pipeline thread.
+pub struct StreamPipelineHandle {
+    stop: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StreamPipelineHandle {
+    pub fn request_idr(&self) {
+        self.force_idr.store(true, Ordering::Release);
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StreamPipelineHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Spawns a dedicated windowless `COINIT_MULTITHREADED` background thread that runs:
+/// DXGI Desktop Duplication -> D3D11 BGRA-to-NV12 (`420f`, Plan 1 cursor composite) -> NVENC/MFT.
+///
+/// Strictly avoids creating any Win32 window or installing any hook on the capture thread so
+/// `SetThreadDesktop` can seamlessly follow Lock Screen / UAC secure desktop transitions.
+#[cfg(windows)]
+pub fn spawn_display_stream_pipeline<F>(
+    config: StreamPipelineConfig,
+    mut on_event: F,
+) -> Result<StreamPipelineHandle, String>
+where
+    F: FnMut(StreamPipelineEvent) -> bool + Send + 'static,
+{
+    let display_id = match &config.target {
+        CaptureTarget::Display { display_id } => display_id.clone(),
+        CaptureTarget::Window { .. } => {
+            return Err("CaptureTarget::Window is reserved for M4 and unsupported in M1".into());
+        }
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let force_idr = Arc::new(AtomicBool::new(true));
+    let stop_thread = stop.clone();
+    let idr_thread = force_idr.clone();
+
+    let join = std::thread::Builder::new()
+        .name(format!("deskpane-capture-s{}", config.stream_id))
+        .spawn(move || {
+            run_windows_display_pipeline(
+                config,
+                display_id,
+                stop_thread,
+                idr_thread,
+                &mut on_event,
+            );
+        })
+        .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
+
+    Ok(StreamPipelineHandle {
+        stop,
+        force_idr,
+        join: Some(join),
+    })
+}
+
+#[cfg(windows)]
+fn run_windows_display_pipeline<F>(
+    config: StreamPipelineConfig,
+    display_id: String,
+    stop: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
+    on_event: &mut F,
+) where
+    F: FnMut(StreamPipelineEvent) -> bool,
+{
+    use std::time::Duration;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    use crate::{
+        capture::dxgi::DxgiCaptureBackend, color::d3d11_nv12::D3d11Nv12Converter,
+        encode::{create_encoder_at_rate, reopen_at_rate}, CaptureBackend,
+    };
+
+    // Dedicated windowless MTA thread for DXGI + D3D11 + Media Foundation / NVENC.
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let com_initialized = com_hr.is_ok();
+
+    let mut reported = false;
+    let mut masked = false;
+    let mut media_outage = false;
+    while !stop.load(Ordering::Acquire) {
+        // Scope all desktop-dependent state together. Even initial access
+        // denial is retryable. Never retry Acquire on a poisoned duplication.
+        let attempt = (|| -> Result<(), String> {
+            let mut capture = DxgiCaptureBackend::new(config.stream_id, display_id.clone())
+                .inspect_err(|_| {
+                    // Escalate an earlier codec-only warning on failed desktop access.
+                    if media_outage {
+                        reported = false;
+                        media_outage = false;
+                    }
+                })?;
+            let (width, height) = capture.dimensions();
+            let fps = config.max_fps.clamp(15, 120);
+            let mut converter = D3d11Nv12Converter::new(
+                capture.device(),
+                capture.context(),
+                width,
+                height,
+                config.color_matrix,
+            )
+            .map_err(|e| e.to_string())?;
+            let initial = config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
+                quality::encoder_target(ctrl.target_bps.load(Ordering::Acquire),
+                    u32::MAX, ctrl.media.load(Ordering::Acquire))
+            });
+            let mut encoder = create_encoder_at_rate(
+                capture.device(),
+                (width, height),
+                fps,
+                &config.codec_prefs,
+                config.recovery.is_some(),
+                config.color_matrix,
+                initial,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut started = false;
+            let mut key = KeyRecovery::default();
+            let timeout = (1000 / fps).clamp(8, 33);
+            let created = std::time::Instant::now();
+
+            let ceiling = crate::EncoderConfig::for_display(encoder.codec(), width, height, fps, config.color_matrix).bitrate_bps;
+            let mut budget = budget::Budget::new(created, fps, ceiling);
+            let mut quality = quality::Quality::new(encoder.config().bitrate_bps, created);
+            let mut restarted = false;
+            let mut intel_change = quality::IntelRateChange::default();
+            let mut refresh = false;
+            let mut last_compact = None::<std::time::Instant>;
+            let mut stalled_since = None;
+            let mut media_only = false;
+            let run = (|| -> Result<(), String> {
+                while !stop.load(Ordering::Acquire) {
+                    let before = std::time::Instant::now();
+                    media_only = false;
+                    let fresh = capture.acquire_frame(timeout).map_err(|e| {
+                        media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
+                        e.to_string()
+                    })?;
+                    if capture.sample.protected && !masked {
+                        // Retire the converter and delayed encoder output, including
+                        // any cached unmasked texture. Never bootstrap from it.
+                        masked = true;
+                        reported = false;
+                        return Err("protected content masked".into());
+                    }
+                    if !capture.sample.wait_timeout {
+                        masked = capture.sample.protected;
+                    }
+                    let wait_us = before.elapsed().as_micros() as u64;
+                    let idle = fresh.is_none();
+                    if fresh
+                        .as_ref()
+                        .is_some_and(|f| (f.width, f.height) != (width, height))
+                    {
+                        return Err("display resized".into());
+                    }
+                    media_only = true;
+                    // Consume both sources even on the first frame.
+                    let request = force_idr.swap(false, Ordering::AcqRel)
+                        | fresh.as_ref().is_some_and(|f| f.force_idr);
+                    // Idle is not an invalid duplication. Report the absence
+                    // once, keep polling, and let actual errors trigger rebind.
+                    if key.first_timeout(created.elapsed(), !idle) && !reported {
+                        if !on_event(StreamPipelineEvent::MediaRestart {
+                            stream_id: config.stream_id,
+                            reason: "no first image after desktop bind".into(),
+                        }) {
+                            return Ok(());
+                        }
+                        reported = true;
+                        media_outage = true;
+                    }
+                    use crate::encode::Recovery;
+                    let now = std::time::Instant::now();
+                    let mut acquire = capture.sample;
+                    let mut held = false;
+                    let mut pressure = false;
+                    let mut blocked = false;
+                    let mut plan = Recovery::Normal;
+                    if let Some(ctrl) = &config.recovery {
+                        let target = ctrl.target_bps.load(Ordering::Acquire).clamp(2_000_000, ceiling);
+                        let media = ctrl.media.load(Ordering::Acquire);
+                        if budget.target != target {
+                            budget.change(now, target);
+                        }
+                        let desired = quality::encoder_target(target, ceiling, media);
+                        if quality.request(desired, now) {
+                            let accepted = encoder.reconfigure_bitrate(desired).is_ok();
+                            quality.accepted(accepted);
+                        }
+                        held = ctrl.hold.load(Ordering::Acquire);
+                        pressure = ctrl.backpressure.load(Ordering::Acquire);
+                        blocked = budget.blocked(now);
+                        plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
+                        if !idle && !held && !pressure && !blocked && plan == Recovery::Normal && !restarted {
+                            let next = if encoder.intel_hevc() && quality.rejected() {
+                                intel_change.poll(capture.device(), encoder.as_ref(), &mut quality, media, now)
+                                    .map(|next| {
+                                        budget.charge_next_key();
+                                        Box::new(next) as Box<dyn crate::HardwareVideoEncoder>
+                                    })
+                            } else if quality.should_reopen(now) {
+                                reopen_at_rate(capture.device(), encoder.as_ref(), desired)
+                                    .map_err(|error| tracing::warn!(%error, "rate restart unavailable, preserving existing encoder"))
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            if let Some(next) = next {
+                                encoder = next;
+                                restarted = true;
+                                acquire.encoder_restarted = true;
+                                quality.reopened();
+                            }
+                        }
+                    }
+                    let hold = held || pressure || blocked;
+                    let ltr = matches!(plan, Recovery::Ltr(_)) && encoder.prepare(plan);
+                    let explicit = plan != Recovery::Normal;
+                    if explicit && !ltr && plan != Recovery::Full {
+                        encoder.prepare(Recovery::Compact);
+                    }
+                    let force = restarted || (explicit && !ltr)
+                        || key.next(
+                            created.elapsed(),
+                            !idle || converter.last_output_texture().is_some(),
+                            request,
+                        )?;
+                    // Old clients cannot confirm LTR. A forced HEVC IDR is
+                    // still independently decodable at reduced quality. Let
+                    // subsequent retries within the same second use full quality.
+                    let compatibility = started
+                        && force
+                        && !explicit
+                        && config.recovery.is_none()
+                        && encoder.codec() == VideoCodec::Hevc
+                        && last_compact.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                    if compatibility {
+                        encoder.prepare(Recovery::Compact);
+                        last_compact = Some(std::time::Instant::now());
+                    }
+                    let convert = std::time::Instant::now();
+                    let sample = if let Some(frame) = fresh {
+                        let overlay = (config.cursor_mode == StreamCursorMode::RemoteOnly)
+                            .then(|| capture.plan1_cursor_overlay())
+                            .flatten();
+                        let tex = converter
+                            .convert(&frame.texture, overlay.as_ref())
+                            .map_err(|e| e.to_string())?;
+                        Some((tex, frame.capture_ts_us))
+                    } else if force || ltr || (refresh && !hold) {
+                        converter
+                            .last_output_texture()
+                            .map(|tex| (tex.clone(), capture.now_qpc_us()))
+                    } else {
+                        None
+                    };
+                    let convert_us = convert.elapsed().as_micros() as u64;
+                    let encode = std::time::Instant::now();
+                    // While a repair is outstanding keep just the newest GPU
+                    // image and continue checking desktop identity, not a FIFO
+                    // of dependent frames. Refresh even a now-static desktop.
+                    let skip = hold && !explicit && !force;
+                    if skip && !idle {
+                        acquire.hold_skip = held;
+                        acquire.pressure_skip = !held && pressure;
+                        acquire.budget_skip = !held && !pressure && blocked;
+                    }
+                    if !skip {
+                        refresh =
+                            compatibility || matches!(plan, Recovery::Compact | Recovery::Ltr(_));
+                    } else {
+                        refresh |= !idle;
+                    }
+                    let frames = match sample {
+                        Some(_) if skip => encoder.drain_ready().map_err(|e| e.to_string())?,
+                        Some((tex, ts)) => encoder
+                            .encode_nv12(&tex, ts, force)
+                            .map_err(|e| e.to_string())?,
+                        None => encoder.drain_ready().map_err(|e| e.to_string())?,
+                    };
+                    let encode_us = encode.elapsed().as_micros() as u64;
+                    if !skip && !idle && frames.is_empty() {
+                        stalled_since.get_or_insert(before);
+                    }
+                    if !frames.is_empty() {
+                        stalled_since = None;
+                    }
+                    if stalled_since.is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
+                        return Err("new desktop image produced no encoded output".into());
+                    }
+                    if !frames.is_empty() && !capture.still_current() {
+                        media_only = false;
+                        return Err("desktop changed during encode".into());
+                    }
+                    if !on_event(StreamPipelineEvent::Capture {
+                        acquire,
+                        polled_at: before,
+                        desktop_id: capture.desktop_id(),
+                        idle,
+                        reused: idle && force,
+                        wait_us,
+                        convert_us,
+                        encode_us,
+                        target_bps: encoder.config().bitrate_bps,
+                        rate: encoder.rate_control(),
+                    }) {
+                        return Ok(());
+                    }
+                    for encoded in frames {
+                        // A replacement must independently seed the decoder.
+                        if restarted && !encoded.is_idr {
+                            continue;
+                        }
+                        restarted = false;
+                        if encoded.is_idr {
+                            key.confirm();
+                            if !started {
+                                started = true;
+                                reported = false;
+                                media_outage = false;
+                                if !on_event(StreamPipelineEvent::Started {
+                                    stream_id: config.stream_id,
+                                    codec: encoder.codec(),
+                                    tier: encoder.tier(),
+                                    width,
+                                    height,
+                                    fps,
+                                }) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        if started {
+                            let event = match &config.recovery {
+                                Some(ctrl) => budget.stream_event(now, encoded, ctrl, &mut quality),
+                                None => StreamPipelineEvent::Frame(encoded),
+                            };
+                            if !on_event(event) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            // Fence inputs before potentially slow GPU/codec teardown.
+            if let Err(reason) = &run {
+                let same = media_only && capture.still_current();
+                if !reported || (media_outage && !same) {
+                    media_outage = same;
+                    tracing::warn!(%reason, "desktop invalidated");
+                    let stream_id = config.stream_id;
+                    let reason = reason.clone();
+                    if !on_event(if same {
+                        StreamPipelineEvent::MediaRestart { stream_id, reason }
+                    } else {
+                        StreamPipelineEvent::SecureDesktopProtected { stream_id, reason }
+                    }) {
+                        return Ok(());
+                    }
+                    reported = true;
+                }
+            }
+            run
+        })();
+        let Err(reason) = attempt else { break };
+        if !reported {
+            tracing::warn!(%reason, "capture unavailable; rebuilding desktop and encoder");
+            if !on_event(StreamPipelineEvent::SecureDesktopProtected {
+                stream_id: config.stream_id,
+                reason,
+            }) {
+                break;
+            }
+            reported = true;
+        }
+        force_idr.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(180));
+    }
+    let _ = on_event(StreamPipelineEvent::Stopped {
+        stream_id: config.stream_id,
+    });
+
+    if com_initialized {
+        unsafe { CoUninitialize() };
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct KeyRecovery {
+    first_seen: bool,
+    pending: bool,
+    last: Option<std::time::Duration>,
+    attempts: u8,
+}
+
+#[cfg(any(windows, test))]
+impl KeyRecovery {
+    fn first_timeout(&mut self, now: std::time::Duration, received: bool) -> bool {
+        self.first_seen |= received;
+        !self.first_seen && now.as_secs() >= 2
+    }
+
+    fn next(
+        &mut self,
+        now: std::time::Duration,
+        has_image: bool,
+        request: bool,
+    ) -> Result<bool, String> {
+        self.pending |= request;
+        if !has_image
+            || !self.pending
+            || self
+                .last
+                .is_some_and(|last| now.saturating_sub(last).as_millis() < 250)
+        {
+            return Ok(false);
+        }
+        if self.attempts >= 4 {
+            return Err("encoder did not produce requested keyframe".into());
+        }
+        self.attempts += 1;
+        self.last = Some(now);
+        Ok(true)
+    }
+
+    fn confirm(&mut self) {
+        self.pending = false;
+        self.attempts = 0;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn static_desktop_only_reuses_valid_same_generation_on_request() {
+    use std::time::Duration as D;
+    let mut key = KeyRecovery::default();
+    assert!(!key.next(D::ZERO, false, true).unwrap());
+    assert!(key.next(D::ZERO, true, true).unwrap());
+    assert!(!key.next(D::from_millis(20), true, true).unwrap());
+    key.confirm();
+    for second in 1..600 {
+        assert!(!key.next(D::from_secs(second), true, false).unwrap());
+    }
+    assert!(key.next(D::from_secs(600), true, true).unwrap());
+    let mut rebound = KeyRecovery::default();
+    assert!(!rebound.next(D::ZERO, false, true).unwrap());
+    assert!(!rebound.first_timeout(D::from_millis(1999), false));
+    for second in 2..120 {
+        assert!(rebound.first_timeout(D::from_secs(second), false));
+        assert!(!rebound.next(D::from_secs(second), false, true).unwrap());
+    }
+    assert!(!rebound.first_timeout(D::from_secs(120), true));
+    assert!(rebound.next(D::from_secs(120), true, false).unwrap());
+    rebound.confirm();
+    assert!(!rebound.first_timeout(D::from_secs(600), false));
+}

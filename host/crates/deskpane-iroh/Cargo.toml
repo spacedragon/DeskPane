@@ -1,0 +1,28 @@
+[package]
+name = "deskpane-iroh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.89"
+
+[dependencies]
+netdev = {version="0.42", default-features=false}
+bytes = "1"
+async-stream = "0.3"
+data-encoding = "2"
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
+deskpane-protocol = { path = "../deskpane-protocol" }
+iroh = { version = "0.98.2", default-features = false, features = ["tls-ring", "address-lookup-mdns"] }
+iroh-tickets = "0.5"
+n0-future = "0.3"
+tokio = { version = "1", features = ["io-util", "time", "sync", "macros", "rt"] }
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

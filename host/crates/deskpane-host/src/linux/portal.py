@@ -1,0 +1,531 @@
+"""One local portal session. Only inherited pipes speak to Host."""
+import json
+import os
+import secrets
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version('Gst', '1.0')
+from gi.repository import Gio, GLib, Gst
+
+ROOT = '/org/freedesktop/portal/desktop'
+BUS = 'org.freedesktop.portal.Desktop'
+CAST = 'org.freedesktop.portal.ScreenCast'
+REMOTE = 'org.freedesktop.portal.RemoteDesktop'
+V = GLib.Variant
+
+
+def trace(stage, result):
+    # Only constant stage names and allowlisted outcomes. stdout is binary.
+    if os.environ.get('DESKPANE_PORTAL_DIAGNOSTICS') == '1':
+        try:
+            print(f'deskpane-portal {stage} {result}', file=sys.stderr, flush=True)
+        except OSError:
+            pass
+
+
+class RequestEnded(PermissionError):
+    pass
+
+
+class InvalidStream(ValueError):
+    pass
+
+
+def monitor_source(properties):
+    # Keep the wire type until validation. unpack() also maps a D-Bus
+    # handle to int, and Python bool compares equal to 1.
+    source = properties.lookup_value('source_type', None)
+    if source is None:
+        trace('source', 'missing_video_only')
+        return False
+    if source.get_type_string() == 'v':
+        trace('source_encoding', 'nested_variant')
+    for _ in range(4):
+        if source.get_type_string() != 'v':
+            break
+        source = source.get_variant()
+    if source.get_type_string() not in ('y', 'n', 'q', 'i', 'u', 'x', 't'):
+        trace('source', 'invalid_type')
+        raise InvalidStream('source_type')
+    trace('source_encoding', 'uint32' if source.get_type_string() == 'u' else 'other_integer')
+    value = source.unpack()
+    if value == 1:
+        trace('source', 'monitor')
+        return True
+    if value == 0:
+        # Unspecified, not proof of a monitor. As for pre-v3 replies, only
+        # consume the single node granted for our monitor-only request.
+        trace('source', 'unspecified_video_only')
+        return False
+    trace('source', {2: 'window', 4: 'virtual'}.get(value, 'unknown'))
+    raise InvalidStream('source_type')
+
+
+def packet(kind, generation, payload):
+    sys.stdout.buffer.write(struct.pack('!cII', kind, generation, len(payload)))
+    sys.stdout.buffer.write(payload)
+    sys.stdout.buffer.flush()
+
+
+class Portal:
+    def persistence(self, token):
+        try:
+            reply = self.bus.call_sync(
+                BUS, ROOT, 'org.freedesktop.DBus.Properties', 'Get',
+                V('(ss)', (self.interface, 'version')), GLib.VariantType.new('(v)'),
+                Gio.DBusCallFlags.NONE, 2000, None)
+            version = reply.get_child_value(0).get_variant()
+            minimum = 2 if self.interface == REMOTE else 4
+            if version.get_type_string() != 'u' or version.get_uint32() < minimum:
+                return {}
+        except GLib.Error:
+            return {}
+        options = {'persist_mode': V('u', 2)}
+        if token:
+            options['restore_token'] = V('s', token)
+        return options
+
+    def __init__(self, allow_input, resume=False, token=None):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.interface = REMOTE if allow_input else CAST
+        self.path = self.request(self.interface, 'CreateSession', '', (), {
+            'session_handle_token': V('s', 'dp' + secrets.token_hex(12)),
+        }).unpack()['session_handle']
+        # The screen and audio grant both end if the portal itself disappears.
+        self.ready = False
+        self.bus.connect('closed', self.closed)
+        Gio.bus_watch_name_on_connection(self.bus, BUS, Gio.BusNameWatcherFlags.NONE,
+                                         None, self.closed)
+        self.bus.signal_subscribe(BUS, 'org.freedesktop.portal.Session', 'Closed',
+                                  self.path, None, Gio.DBusSignalFlags.NONE,
+                                  self.closed)
+        # Combined sessions must use RemoteDesktop exclusively for persistence.
+        options = self.persistence(token) if resume else {}
+        if resume:
+            trace('persistence', 'unsupported' if not options else 'restore' if token else 'request')
+        if allow_input:
+            self.request(REMOTE, 'SelectDevices', 'o', (self.path,), {'types': V('u', 3), **options})
+        self.request(CAST, 'SelectSources', 'o', (self.path,), {
+            'types': V('u', 1), 'multiple': V('b', False), 'cursor_mode': V('u', 2),
+            **({} if allow_input else options),
+        })
+        result = self.request(self.interface, 'Start', 'os', (self.path, ''), {})
+        streams = result.lookup_value('streams', None)
+        if streams is None:
+            raise InvalidStream('missing_streams')
+        if streams.get_type_string() != 'a(ua{sv})':
+            raise InvalidStream('stream')
+        if streams.n_children() != 1:
+            raise InvalidStream('stream_count')
+        stream = streams.get_child_value(0)
+        self.node = stream.get_child_value(0).get_uint32()
+        if self.node in (0, 0xffffffff):
+            raise InvalidStream('stream')
+        properties = stream.get_child_value(1)
+        monitor = monitor_source(properties)
+        devices = result.lookup_value('devices', GLib.VariantType.new('u'))
+        self.input = allow_input and monitor and devices is not None and devices.get_uint32() & 3 == 3
+        # ScreenCast.Start may omit the compositor-space size. Use a padded
+        # video canvas only, never map pointer coordinates to guessed bounds.
+        size = properties.lookup_value('size', None)
+        self.canvas_only = size is None
+        if size is not None and size.get_type_string() != '(ii)':
+            raise InvalidStream('geometry')
+        self.size = (1280, 800) if self.canvas_only else size.unpack()
+        if not all(2 <= n <= 16384 for n in self.size):
+            raise InvalidStream('geometry')
+        if self.canvas_only:
+            self.input = False
+            trace('stream', 'video_only_canvas')
+        self.replacement = None
+        if options and monitor and self.input == allow_input:
+            value = result.lookup_value('restore_token', GLib.VariantType.new('s'))
+            if value is not None:
+                candidate = value.unpack()
+                # Some portal versions reissue the same opaque string. Only
+                # trust an explicit Start result, never reuse a missing token.
+                if candidate and len(candidate.encode()) <= 4096:
+                    self.replacement = candidate
+
+    def closed(self, *_):
+        # Session.Closed can precede Request.Response on cancellation. Never
+        # wait for another signal or infer a response code from closure.
+        trace('session', 'closed')
+        try:
+            if not self.ready:
+                packet(b'E', 0, b'closed')
+        finally:
+            os._exit(1)
+
+    def request(self, interface, method, signature, args, options):
+        token = 'dp' + secrets.token_hex(12)
+        options['handle_token'] = V('s', token)
+        sender = self.bus.get_unique_name()[1:].replace('.', '_')
+        path = f'{ROOT}/request/{sender}/{token}'
+        wait = GLib.MainLoop()
+        response = []
+
+        def received(bus, sender, path, interface, signal, params):
+            if params.get_type_string() == '(ua{sv})':
+                response.extend((params.get_child_value(0).get_uint32(), params.get_child_value(1)))
+            else:
+                response.append(None)
+            wait.quit()
+
+        sub = self.bus.signal_subscribe(BUS, 'org.freedesktop.portal.Request', 'Response',
+                                        path, None, Gio.DBusSignalFlags.NONE, received)
+        try:
+            params = V('(' + signature + 'a{sv})', (*args, options))
+            reply = self.bus.call_sync(BUS, ROOT, interface, method, params, None,
+                                       Gio.DBusCallFlags.NONE, 5000, None)
+            if reply.unpack() != (path,):
+                raise RuntimeError('unexpected portal request handle')
+            if not response:
+                wait.run()
+            code = response[0]
+            trace(method, code if code in (0, 1, 2) else 'unknown')
+            if code != 0:
+                raise RequestEnded('cancelled' if code == 1 else 'ended')
+            return response[1]
+        finally:
+            self.bus.signal_unsubscribe(sub)
+
+    def pipewire_fd(self):
+        reply, fds = self.bus.call_with_unix_fd_list_sync(
+            BUS, ROOT, CAST, 'OpenPipeWireRemote', V('(oa{sv})', (self.path, {})),
+            None, Gio.DBusCallFlags.NONE, 5000, None, None)
+        fd = fds.get(reply.unpack()[0])
+        if fd < 0:
+            raise RuntimeError('invalid PipeWire fd')
+        return fd
+
+    def notify(self, operation, args):
+        if not self.input:
+            raise PermissionError('input was not authorized')
+        method, signature = {
+            'key': ('KeyboardKeycode', 'iu'), 'button': ('PointerButton', 'iu'),
+            'move': ('PointerMotionAbsolute', 'udd'), 'wheel': ('PointerAxis', 'dd'),
+        }[operation]
+        if operation == 'move':
+            args = [self.node, *args]
+        self.bus.call_sync(BUS, ROOT, REMOTE, 'Notify' + method,
+                           V('(oa{sv}' + signature + ')', (self.path, {}, *args)), None,
+                           Gio.DBusCallFlags.NONE, 1000, None)
+
+
+# Linux evdev physical codes, independent of the local keyboard layout.
+KEYS = {f'key_{c}': i for start, row in [(16, 'qwertyuiop'), (30, 'asdfghjkl'), (44, 'zxcvbnm')]
+        for i, c in enumerate(row, start)}
+KEYS.update({f'digit{i % 10}': i + 1 for i in range(1, 11)})
+KEYS.update({f'f{i}': i + 58 for i in range(1, 11)})
+KEYS.update(escape=1, minus=12, equal=13, backspace=14, tab=15, bracket_left=26,
+            bracket_right=27, enter=28, control_left=29, semicolon=39, quote=40,
+            backquote=41, shift_left=42, backslash=43, comma=51, period=52, slash=53,
+            shift_right=54, alt_left=56, space=57, caps_lock=58, f11=87, f12=88,
+            control_right=97, alt_right=100, home=102, arrow_up=103, page_up=104,
+            arrow_left=105, arrow_right=106, end=107, arrow_down=108, page_down=109,
+            insert=110, delete=111, meta_left=125, meta_right=126)
+
+
+# Raw pictures between capture and the end of a Host send. The parser holds
+# one access unit until the next begins, so the Host's two-slot queue sees at
+# most the other two. Excess pictures are dropped before encoding, which never
+# leaves a hole in the reference chain.
+WINDOW = 3
+# Repeats of an unchanged picture that flush the encoder and let its quality
+# settle. After that only keep the Host's 1 s capture lease alive.
+FLUSH = 10
+IDLE = 0.4
+
+
+class Media:
+    def __init__(self, portal, audio):
+        self.portal = portal
+        self.audio = audio
+        self.output = threading.Lock()
+        self.pipelines = {}
+        self.encoder = None
+        self.remote_fd = None
+        self.first_video = True
+        self.loop = GLib.MainLoop()
+        self.failed = False
+        self.pending = threading.BoundedSemaphore(64)
+        self.video_args = None
+        self.last_start = 0
+        self.credit = threading.Lock()
+        self.generation = None
+        self.encoding = 0
+        self.unsent = 0
+        self.due = 0
+        self.shown = None
+        self.repeats = 0
+        self.last = 0
+        w, h = portal.size if portal else (320, 200)
+        # Keep the original logical bounds for input. Only the encoder needs
+        # even dimensions. Reject ultrathin streams instead of distorting them.
+        self.size = (min(w, 1280, 800 * w // h) & ~1,
+                     min(h, 800, 1280 * h // w) & ~1)
+        if min(self.size) < 2:
+            raise InvalidStream('geometry')
+
+    def emit(self, kind, generation, payload):
+        with self.output:
+            packet(kind, generation, payload)
+            if kind in (b'I', b'V') and self.first_video:
+                self.first_video = False
+                trace('video', 'first_packet')
+
+    def admit(self, _pad, info, fps):
+        # Pace by arrival. Compositor timestamps can be arbitrarily old.
+        now = time.monotonic()
+        buf = info.get_buffer()
+        picture = buf.offset
+        with self.credit:
+            # pipewiresrc repeats keep the compositor's sequence number but
+            # lose the timestamp. Without both signs, assume a new picture.
+            repeat = (picture == self.shown and picture != Gst.BUFFER_OFFSET_NONE
+                      and buf.pts == Gst.CLOCK_TIME_NONE)
+            if (now < self.due - 0.005 or self.encoding + self.unsent >= WINDOW
+                    or repeat and self.repeats >= FLUSH and now < self.last + IDLE):
+                return Gst.PadProbeReturn.DROP
+            self.encoding += 1
+            # Make up for at most one late picture. KWin's grid alternates
+            # long and short gaps. Counting from each late arrival would drop
+            # every picture after a short one and settle at half the rate.
+            self.due = max(self.due + 1 / fps, now)
+            self.repeats = self.repeats + 1 if repeat else 0
+            self.shown, self.last = picture, now
+        return Gst.PadProbeReturn.OK
+
+    def sent(self, generation):
+        with self.credit:
+            if generation == self.generation:
+                self.unsent = max(0, self.unsent - 1)
+
+    def sample(self, sink, kind, generation):
+        sample = sink.emit('pull-sample')
+        if not sample:
+            return Gst.FlowReturn.EOS
+        buf = sample.get_buffer()
+        if kind == b'V' and not buf.has_flags(Gst.BufferFlags.DELTA_UNIT):
+            kind = b'I'
+        if kind != b'A':
+            with self.credit:
+                self.encoding = max(0, self.encoding - 1)
+                self.unsent += 1
+        try:
+            self.emit(kind, generation, buf.extract_dup(0, buf.get_size()))
+        except BrokenPipeError:
+            self.loop.quit()
+            return Gst.FlowReturn.ERROR
+        return Gst.FlowReturn.OK
+
+    def failed_stream(self, *_):
+        trace('media', 'failed')
+        self.failed = True
+        self.loop.quit()
+
+    def play(self, name, pipeline, generation):
+        self.pipelines[name] = pipeline
+        sink = pipeline.get_by_name('out')
+        if sink:
+            sink.connect('new-sample', self.sample, name, generation)
+        bus = pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect('message::error', self.failed_stream)
+        bus.connect('message::eos', self.failed_stream)
+        if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise RuntimeError('media pipeline could not start')
+
+    def video(self, generation, fps, matrix):
+        self.stop(b'V')
+        with self.credit:
+            self.encoding = self.due = 0
+            self.shown = None
+            # After an IDR restart the Host still returns earlier credit.
+            if generation != self.generation:
+                self.generation = generation
+                self.unsent = 0
+        self.first_video = True
+        source = 'videotestsrc is-live=true'
+        pad = 'false'
+        if self.portal:
+            trace('pipewire', 'opening')
+            try:
+                self.remote_fd = self.portal.pipewire_fd()
+            except Exception:
+                trace('pipewire', 'failed')
+                raise
+            trace('pipewire', 'received')
+            # KWin sends nothing while the screen is static. Offer the last
+            # picture again. admit() decides how often it is encoded.
+            source = (f'pipewiresrc fd={self.remote_fd} path={self.portal.node} '
+                      f'keepalive-time={1500 // fps}')
+            if self.portal.canvas_only:
+                pad = 'true'
+        trace('pipeline', 'starting')
+        self.last_start = time.monotonic()
+        self.video_args = (generation, fps, matrix)
+        w, h = self.size
+        self.encoder = subprocess.Popen([
+            '/usr/bin/ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'rawvideo',
+            '-pix_fmt', 'bgr0', '-s', f'{w}x{h}', '-r', str(fps), '-i', 'pipe:0',
+            '-vf', f'scale=out_range=full:out_color_matrix={matrix},format=yuv420p',
+            '-colorspace', matrix, '-color_range', 'pc', '-c:v', 'libx264', '-threads', '2',
+            '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
+            '-bufsize', '1M', '-g', str(fps), '-x264-params', 'repeat-headers=1:aud=1',
+            '-f', 'h264', 'pipe:1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL)
+        parser = Gst.parse_launch(
+            f'fdsrc fd={self.encoder.stdout.fileno()} ! h264parse config-interval=-1 ! '
+            'video/x-h264,stream-format=byte-stream,alignment=au ! '
+            'appsink name=out emit-signals=true sync=false')
+        self.play(b'V', parser, generation)
+        pipeline = Gst.parse_launch(
+            f'{source} ! queue name=paced leaky=downstream max-size-buffers=2 ! '
+            f'videoscale add-borders={pad} ! videoconvert ! video/x-raw,format=BGRx,'
+            f'width={w},height={h} ! fdsink fd={self.encoder.stdin.fileno()} sync=false')
+        pipeline.get_by_name('paced').get_static_pad('src').add_probe(
+            Gst.PadProbeType.BUFFER, self.admit, fps)
+        if self.portal:
+            # The first picture carries its last repaint time. A clock would
+            # delay every later one by however long the screen was static.
+            pipeline.use_clock(None)
+        self.play(b'R', pipeline, generation)
+        trace('pipeline', 'play_requested')
+
+    def sound(self, generation, bitrate):
+        if not self.audio:
+            raise PermissionError('system audio was not authorized locally')
+        self.stop(b'A')
+        source = 'pulsesrc name=monitor' if self.portal else 'audiotestsrc is-live=true'
+        pipeline = Gst.parse_launch(
+            f'{source} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! '
+            f'opusenc frame-size=5 bitrate={bitrate} ! appsink name=out emit-signals=true sync=false')
+        if self.portal:
+            sink = subprocess.check_output(['/usr/bin/pactl', 'get-default-sink'], timeout=2).decode().strip()
+            if not sink:
+                raise RuntimeError('no output monitor')
+            pipeline.get_by_name('monitor').set_property('device', sink + '.monitor')
+        self.play(b'A', pipeline, generation)
+
+    def stop(self, kind):
+        for name in ([b'R', b'V'] if kind == b'V' else [b'A']):
+            pipeline = self.pipelines.pop(name, None)
+            if pipeline:
+                pipeline.get_bus().remove_signal_watch()
+                pipeline.set_state(Gst.State.NULL)
+        if kind == b'V' and self.remote_fd is not None:
+            os.close(self.remote_fd)
+            self.remote_fd = None
+        if kind == b'V' and self.encoder:
+            self.encoder.stdin.close()
+            self.encoder.stdout.close()
+            self.encoder.kill()
+            self.encoder.wait()
+            self.encoder = None
+            self.video_args = None
+
+    def command(self, line):
+        self.pending.release()
+        try:
+            op, *args = json.loads(line)
+            if op == 'video':
+                self.video(*args)
+            elif op == 'audio':
+                self.sound(*args)
+            elif op == 'stop_video':
+                self.stop(b'V')
+            elif op == 'stop_audio':
+                self.stop(b'A')
+            elif op == 'idr':
+                # Bound restart work, and let a starting pipeline finish. Its
+                # first packet is the requested IDR.
+                wait = 3 if self.first_video else 0.5
+                if self.video_args and time.monotonic() - self.last_start >= wait:
+                    self.video(*self.video_args)
+            elif self.portal and self.video_args:
+                if op == 'key':
+                    args[0] = KEYS[args[0]]
+                self.portal.notify(op, args)
+            else:
+                raise PermissionError('no shared screen')
+        except Exception:
+            self.failed_stream()
+        return False
+
+    def run(self):
+        def read():
+            for line in sys.stdin.buffer:
+                # Do not queue flow control behind input or pipeline restarts.
+                if line.startswith(b'["sent",'):
+                    self.sent(json.loads(line)[1])
+                    continue
+                self.pending.acquire()
+                GLib.idle_add(self.command, line)
+            GLib.idle_add(self.loop.quit)
+
+        if self.portal:
+            self.portal.ready = True
+        self.emit(b'H', 0, json.dumps([*self.size, *(self.portal.size if self.portal else self.size),
+                                       bool(self.portal and self.portal.input)]).encode())
+        if 'resume' in sys.argv:
+            token = self.portal.replacement if self.portal else None
+            self.emit(b'R', 0, json.dumps(token).encode())
+            trace('persistence', 'issued' if token else 'none')
+        trace('helper', 'ready')
+        threading.Thread(target=read, daemon=True).start()
+        try:
+            self.loop.run()
+        finally:
+            self.stop(b'A')
+            self.stop(b'V')
+        if self.failed:
+            sys.exit(1)
+
+
+def prepare():
+    Gst.init(None)
+    synthetic = 'synthetic' in sys.argv
+    audio = 'audio' in sys.argv
+    for name in ['h264parse', 'videoscale', 'videoconvert', 'appsink'] + (
+            [] if synthetic else ['pipewiresrc']) + (['opusenc', 'pulsesrc'] if audio else []):
+        if not Gst.ElementFactory.find(name):
+            raise RuntimeError('missing media element')
+    if audio and not synthetic and not os.access('/usr/bin/pactl', os.X_OK):
+        raise RuntimeError('missing audio tool')
+    if b'libx264 ' not in subprocess.check_output(['/usr/bin/ffmpeg', '-hide_banner', '-encoders'],
+                                                  stderr=subprocess.DEVNULL):
+        raise RuntimeError('missing video encoder')
+    return synthetic, audio
+
+
+def startup():
+    failure = 'preflight'
+    try:
+        synthetic, audio = prepare()
+        failure = 'request'
+        resume = 'resume' in sys.argv
+        token = json.loads(sys.stdin.buffer.readline(32768)) if resume else None
+        portal = None if synthetic else Portal('input' in sys.argv, resume, token)
+        failure = 'stream'
+        return Media(portal, audio)
+    except (RequestEnded, InvalidStream) as exc:
+        failure = exc.args[0]
+    except (KeyError, ValueError, TypeError):
+        failure = 'stream'
+    except Exception:
+        pass
+    trace('exit', failure)
+    packet(b'E', 0, failure.encode('ascii'))
+    sys.exit(1)
+
+
+if __name__ == '__main__':
+    startup().run()

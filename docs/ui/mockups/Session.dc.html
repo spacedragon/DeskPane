@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DeskPane: Remote session window, status on click</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#93C5FD}a:hover{color:#BFDBFE}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 1440px; height: 900px; box-sizing: border-box; display: flex; flex-direction: column; font-family: Inter, 'Noto Sans SC', 'PingFang SC', sans-serif; color: #18181B; background: #FFFFFF; font-size: 14px; overflow: hidden">
+
+  <!-- macOS title bar: device + display tabs only -->
+  <div style="position: relative; z-index: 2; height: 44px; flex-shrink: 0; box-sizing: border-box; display: flex; align-items: center; gap: 14px; padding: 0 14px 0 18px; background: #F4F4F5; border-bottom: 1px solid #E4E4E7">
+    <div style="display: flex; gap: 8px">
+      <span style="width: 12px; height: 12px; border-radius: 6px; background: #FF5F57"></span>
+      <span style="width: 12px; height: 12px; border-radius: 6px; background: #FEBC2E"></span>
+      <span style="width: 12px; height: 12px; border-radius: 6px; background: #28C840"></span>
+    </div>
+    <a href="Main.dc.html" title="退出桌面并断开主机" style="height: 28px; display: flex; align-items: center; gap: 6px; padding: 0 8px; border-radius: 6px; color: #18181B; font-size: 13px; text-decoration: none"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"></path></svg>返回</a>
+    <span style="font-size: 13px; font-weight: 600">DEMO-PC</span>
+    <div style="position: relative; margin-left: -6px">
+      <button aria-label="连接状态" aria-expanded="{{statusOpen}}" onClick="{{toggleStatus}}" style="height: 30px; min-width: 30px; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 7px; border: 0; border-radius: 6px; background: {{statusBtnBg}}; color: {{link.color}}; font-size: 12px; font-weight: 600; white-space: nowrap">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="1" y="10" width="3.4" height="5" rx="1"></rect><rect x="6.3" y="6" width="3.4" height="9" rx="1" opacity="{{link.bar2}}"></rect><rect x="11.6" y="1" width="3.4" height="14" rx="1" opacity="{{link.bar3}}"></rect></svg>
+        <sc-if value="{{link.bad}}" hint-placeholder-val="{{ false }}"><span>{{link.label}}</span></sc-if>
+      </button>
+      <sc-if value="{{statusOpen}}" hint-placeholder-val="{{ true }}">
+        <section aria-label="连接状态详情" style="position: absolute; left: 0; top: 42px; width: 320px; box-sizing: border-box; padding: 0 16px 6px; border-radius: 10px; background: #FFFFFF; border: 1px solid #E4E4E7; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28); color: #18181B">
+          <div style="display: flex; align-items: center; justify-content: space-between; height: 48px; border-bottom: 1px solid #E4E4E7">
+            <h2 style="margin: 0; font-size: 14px; font-weight: 600">连接状态</h2>
+            <span style="height: 22px; display: inline-flex; align-items: center; padding: 0 8px; border-radius: 11px; background: {{link.badgeBg}}; color: {{link.badgeFg}}; font-size: 12px; font-weight: 600">{{link.label}}</span>
+          </div>
+          <sc-if value="{{link.bad}}" hint-placeholder-val="{{ false }}"><p style="margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; background: {{link.badgeBg}}; color: {{link.badgeFg}}; font-size: 12px; line-height: 18px">{{link.reason}}</p></sc-if>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">视频</span><span style="font-size: 12px; color: #71717A">网络视频 · HEVC · 3840 × 2160</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">{{link.video}}</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">网络丢包</span><span style="font-size: 12px; color: #71717A">最近 5 秒</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: {{link.lossC}}">{{link.loss}}</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">视频丢帧</span><span style="font-size: 12px; color: #71717A">最近 5 秒</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: {{link.dropC}}">{{link.drop}}</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">音频</span><span style="font-size: 12px; color: #71717A">网络音频 · Opus 48 kHz</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">{{link.audio}}</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">主机</span><span style="font-size: 12px; color: #71717A">局域网 · 192.168.1.20</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">{{link.host}}</span>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #F4F4F5">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">键鼠</span><span style="font-size: 12px; color: #71717A">{{link.input}}</span></div>
+            <button onClick="{{toggleControl}}" style="height: 28px; padding: 0 10px; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #18181B; font-size: 12px; white-space: nowrap">{{link.action}}</button>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 13px; font-weight: 500">会话时长</span><span style="font-size: 12px; color: #71717A">DEMO-PC</span></div>
+            <span style="font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap">00:12:41</span>
+          </div>
+        </section>
+      </sc-if>
+    </div>
+    <div role="tablist" aria-label="显示器" style="display: flex; align-items: center; gap: 4px; height: 44px">
+      <div style="height: 32px; box-sizing: border-box; display: flex; align-items: center; padding: 0; border: 1px solid {{tab1.border}}; border-radius: 8px; background: {{tab1.bg}}">
+        <button role="tab" aria-selected="{{tab1.on}}" onClick="{{tab1.pick}}" style="height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border: 0; background: transparent; font-size: 13px; color: #18181B; white-space: nowrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>显示器 1</button>
+      </div>
+      <div style="height: 32px; box-sizing: border-box; display: flex; align-items: center; padding: 0; border: 1px solid {{tab2.border}}; border-radius: 8px; background: {{tab2.bg}}">
+        <button role="tab" aria-selected="{{tab2.on}}" onClick="{{tab2.pick}}" style="height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border: 0; background: transparent; font-size: 13px; color: #18181B; white-space: nowrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>显示器 2</button>
+      </div>
+    </div>
+    <div style="flex: 1"></div>
+    <div style="display: flex; align-items: center; gap: 4px">
+      <button aria-label="全屏" style="width: 32px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #3F3F46; display: flex; align-items: center; justify-content: center"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 10l7-7M15 3h6v6M10 14l-7 7M9 21H3v-6"></path></svg></button>
+      <button aria-label="控制中心" aria-pressed="{{hudOpen}}" onClick="{{toggleHud}}" style="width: 32px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: {{hudBtnBg}}; color: #18181B; display: flex; align-items: center; justify-content: center"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"></path><circle cx="15" cy="6" r="2"></circle><circle cx="9" cy="12" r="2"></circle><circle cx="17" cy="18" r="2"></circle></svg></button>
+    </div>
+  </div>
+
+  <!-- Remote desktop surface -->
+  <div style="position: relative; flex: 1; background: #0F1420; overflow: hidden">
+    <!-- drawn Windows desktop -->
+    <div style="position: absolute; left: 24px; top: 24px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px 18px">
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #1E3A5F"></span><span style="width: 46px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #3B2A4A"></span><span style="width: 40px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #2D3B2E"></span><span style="width: 48px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #283142"></span><span style="width: 42px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #4A2F2A"></span><span style="width: 46px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #1E3A5F"></span><span style="width: 38px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #283142"></span><span style="width: 44px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #2D3B2E"></span><span style="width: 40px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 6px"><span style="width: 44px; height: 44px; border-radius: 10px; background: #3B2A4A"></span><span style="width: 46px; height: 6px; border-radius: 3px; background: #334155"></span></div>
+    </div>
+    <div style="position: absolute; left: 300px; top: 120px; width: 640px; height: 440px; border-radius: 10px; background: #151B28; border: 1px solid #263043; overflow: hidden">
+      <div style="height: 34px; border-bottom: 1px solid #263043; display: flex; align-items: center; padding: 0 14px"><span style="width: 90px; height: 8px; border-radius: 4px; background: #2E3A52"></span></div>
+      <div style="display: flex; gap: 16px; padding: 18px; height: 370px; box-sizing: border-box">
+        <div style="width: 130px; display: flex; flex-direction: column; gap: 12px"><span style="height: 10px; border-radius: 5px; background: #2E3A52"></span><span style="height: 10px; width: 80%; border-radius: 5px; background: #232C3F"></span><span style="height: 10px; width: 70%; border-radius: 5px; background: #232C3F"></span><span style="height: 10px; width: 85%; border-radius: 5px; background: #232C3F"></span></div>
+        <div style="flex: 1; border-radius: 6px; background: #1E2638"></div>
+      </div>
+    </div>
+    <div style="position: absolute; left: 0; right: 0; bottom: 0; height: 40px; background: #0A0D15; border-top: 1px solid #1C2333; display: flex; align-items: center; justify-content: center; gap: 10px">
+      <span style="width: 20px; height: 20px; border-radius: 4px; background: #3B82F6"></span><span style="width: 20px; height: 20px; border-radius: 4px; background: #2E3A52"></span><span style="width: 20px; height: 20px; border-radius: 4px; background: #2E3A52"></span><span style="width: 20px; height: 20px; border-radius: 4px; background: #2E3A52"></span><span style="width: 20px; height: 20px; border-radius: 4px; background: #2E3A52"></span>
+    </div>
+
+    <!-- HUD: control center (gpui-kit translucent card) -->
+    <sc-if value="{{hudOpen}}" hint-placeholder-val="{{ true }}">
+    <section aria-label="控制中心" style="position: absolute; right: 16px; top: 16px; width: 340px; box-sizing: border-box; max-height: calc(100% - 32px); border-radius: 12px; background: rgba(24, 24, 27, 0.82); border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45); color: #F4F4F5; display: flex; flex-direction: column; overflow: hidden; font-size: 13px">
+      <div style="height: 44px; flex-shrink: 0; box-sizing: border-box; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.12)">
+        <h2 style="margin: 0; font-size: 14px; font-weight: 600">控制中心</h2>
+        <button aria-label="关闭控制中心" onClick="{{toggleHud}}" style="width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #F4F4F5; display: flex; align-items: center; justify-content: center"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+      </div>
+      <div style="flex: 1 1 auto; min-height: 0; overflow-y: auto; box-sizing: border-box; padding: 16px; display: flex; flex-direction: column; gap: 14px">
+        <div style="display: flex; flex-direction: column; gap: 6px"><span style="font-size: 12px; color: #A1A1AA">显示器</span><button aria-pressed="true" style="height: 31px; padding: 0 10px; border-radius: 7px; font-size: 12px; white-space: nowrap; width: 100%; background: #FAFAFA; border: 1px solid #FAFAFA; color: #18181B; font-weight: 600">显示器 1 (DISPLAY1) · 3840 × 2160</button><button aria-pressed="false" style="height: 31px; padding: 0 10px; border-radius: 7px; font-size: 12px; white-space: nowrap; width: 100%; background: #303034; border: 1px solid rgba(255, 255, 255, 0.12); color: #E4E4E7">显示器 2 (DISPLAY2) · 2560 × 1440</button></div>
+        <div style="height: 22px; display: flex; align-items: center; justify-content: space-between"><span>剪贴板同步</span><button role="switch" aria-checked="true" aria-label="剪贴板同步" style="width: 36px; height: 20px; flex-shrink: 0; border: 0; border-radius: 10px; background: #3B82F6; padding: 2px; display: flex; justify-content: flex-end"><span style="width: 16px; height: 16px; border-radius: 8px; background: #FFFFFF"></span></button></div>
+        <div style="display: flex; flex-direction: column; gap: 6px"><span style="font-size: 12px; color: #A1A1AA">视频源</span><div style="display: flex; flex-wrap: wrap; gap: 6px"><button aria-pressed="true" style="height: 31px; padding: 0 10px; border-radius: 7px; font-size: 12px; white-space: nowrap; background: #FAFAFA; border: 1px solid #FAFAFA; color: #18181B; font-weight: 600">网络视频</button><button aria-pressed="false" style="height: 31px; padding: 0 10px; border-radius: 7px; font-size: 12px; white-space: nowrap; background: #303034; border: 1px solid rgba(255, 255, 255, 0.12); color: #E4E4E7">采集卡 · LCC5046B</button></div><span style="font-size: 11px; color: #A1A1AA">硬件解码视频 · 低延迟网络音频</span></div>
+        <div style="display: flex; flex-direction: column; gap: 8px"><span style="font-size: 12px; color: #A1A1AA">画面</span><div style="display: flex; gap: 4px; padding: 3px; border-radius: 8px; background: rgba(255, 255, 255, 0.08)"><button aria-pressed="true" style="flex: 1; height: 28px; border: 0; border-radius: 6px; font-size: 13px; background: rgba(255, 255, 255, 0.92); color: #18181B; font-weight: 500">适应窗口</button><button aria-pressed="false" style="flex: 1; height: 28px; border: 0; border-radius: 6px; font-size: 13px; background: transparent; color: #E4E4E7">1 : 1 原始像素</button></div><div style="height: 20px; display: flex; align-items: center; gap: 10px"><span style="width: 38px; color: #D4D4D8">亮度</span><div style="position: relative; flex: 1; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.22)"><span style="position: absolute; left: 0; top: 0; width: 100%; height: 4px; border-radius: 2px; background: #60A5FA"></span><span style="position: absolute; left: calc(100% - 8px); top: -6px; box-sizing: border-box; width: 16px; height: 16px; margin-left: -8px; border-radius: 8px; background: #FFFFFF; border: 1px solid transparent"></span></div><span style="width: 38px; text-align: right; color: #D4D4D8; font-size: 12px">100%</span></div></div>
+        <div style="display: flex; flex-direction: column; gap: 6px"><div style="display: flex; justify-content: space-between"><span style="font-size: 12px; color: #A1A1AA">网络音频</span><span style="font-size: 11px; color: #D4D4D8">Opus 48kHz · 28 ms</span></div><div style="display: flex; align-items: center; gap: 12px"><button aria-label="切换静音" style="width: 30px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.1); color: #F4F4F5; display: flex; align-items: center; justify-content: center"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"></path><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"></path></svg></button><div style="position: relative; flex: 1; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.22)"><span style="position: absolute; left: 0; top: 0; width: 80%; height: 4px; border-radius: 2px; background: #93C5FD"></span><span style="position: absolute; left: 80%; top: -6px; box-sizing: border-box; width: 16px; height: 16px; margin-left: -8px; border-radius: 8px; background: #FFFFFF; border: 1px solid transparent"></span></div><span style="width: 36px; text-align: right; color: #D4D4D8; font-size: 12px">80%</span></div></div>
+        <div style="display: flex; flex-direction: column; gap: 6px"><div style="display: flex; justify-content: space-between"><span style="font-size: 12px; color: #A1A1AA">同步模式</span><span style="font-size: 11px; color: #86EFAC">时差 +4.2 ms</span></div><div style="display: flex; gap: 4px; padding: 3px; border-radius: 8px; background: rgba(255, 255, 255, 0.08)"><button aria-pressed="true" style="flex: 1; height: 28px; border: 0; border-radius: 6px; font-size: 13px; background: rgba(255, 255, 255, 0.92); color: #18181B; font-weight: 500">自动</button><button aria-pressed="false" style="flex: 1; height: 28px; border: 0; border-radius: 6px; font-size: 13px; background: transparent; color: #E4E4E7">游戏</button><button aria-pressed="false" style="flex: 1; height: 28px; border: 0; border-radius: 6px; font-size: 13px; background: transparent; color: #E4E4E7">影音</button></div><span style="font-size: 11px; color: #A1A1AA">自动 · 当前办公（清晰优先，无额外画面缓冲）</span><div style="display: flex; justify-content: space-between; padding-top: 6px"><span>最大视频码率</span><span style="font-size: 12px">自动</span></div><div style="display: flex; gap: 4px"><button aria-label="最大视频码率 自动" aria-pressed="true" style="flex: 1; height: 26px; padding: 0; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.25); color: #F4F4F5; font-size: 13px">自动</button><button aria-label="最大视频码率 6" aria-pressed="false" style="flex: 1; height: 26px; padding: 0; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.08); color: #F4F4F5; font-size: 13px">6</button><button aria-label="最大视频码率 12" aria-pressed="false" style="flex: 1; height: 26px; padding: 0; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.08); color: #F4F4F5; font-size: 13px">12</button><button aria-label="最大视频码率 25" aria-pressed="false" style="flex: 1; height: 26px; padding: 0; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.08); color: #F4F4F5; font-size: 13px">25</button><button aria-label="最大视频码率 45" aria-pressed="false" style="flex: 1; height: 26px; padding: 0; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.08); color: #F4F4F5; font-size: 13px">45</button><button aria-label="最大视频码率 −1" aria-pressed="false" style="flex: 1; height: 26px; padding: 0; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.08); color: #F4F4F5; font-size: 13px">−1</button><button aria-label="最大视频码率 +1" aria-pressed="false" style="flex: 1; height: 26px; padding: 0; border: 0; border-radius: 6px; background: rgba(255, 255, 255, 0.08); color: #F4F4F5; font-size: 13px">+1</button></div><span style="font-size: 11px; color: #A1A1AA">按主机保存 · 2–45 Mbps · 可用带宽低时自动下调</span><span style="font-size: 11px; color: #A1A1AA">办公优先保文字清晰，带宽不足时降低帧率</span></div>
+        <div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 12px; color: #A1A1AA; padding-bottom: 4px">输入</span><div style="height: 32px; display: flex; align-items: center; justify-content: space-between"><span>转发系统快捷键 <span style="font-size: 12px; color: #A1A1AA">⌘Tab · ⌘Space</span></span><button role="switch" aria-checked="true" aria-label="转发系统快捷键" style="width: 36px; height: 20px; flex-shrink: 0; border: 0; border-radius: 10px; background: #3B82F6; padding: 2px; display: flex; justify-content: flex-end"><span style="width: 16px; height: 16px; border-radius: 8px; background: #FFFFFF"></span></button></div><div style="height: 32px; display: flex; align-items: center; justify-content: space-between"><span>隐藏本地光标（远端光标）</span><button role="switch" aria-checked="true" aria-label="隐藏本地光标" style="width: 36px; height: 20px; flex-shrink: 0; border: 0; border-radius: 10px; background: #3B82F6; padding: 2px; display: flex; justify-content: flex-end"><span style="width: 16px; height: 16px; border-radius: 8px; background: #FFFFFF"></span></button></div><div style="height: 32px; display: flex; align-items: center; justify-content: space-between"><span>相对鼠标（游戏）</span><button role="switch" aria-checked="false" aria-label="相对鼠标" style="width: 36px; height: 20px; flex-shrink: 0; border: 0; border-radius: 10px; background: rgba(255, 255, 255, 0.22); padding: 2px; display: flex; justify-content: flex-start"><span style="width: 16px; height: 16px; border-radius: 8px; background: #FFFFFF"></span></button></div></div>
+        <div style="height: 30px; display: flex; align-items: center; justify-content: space-between"><span>显示性能统计</span><button role="switch" aria-checked="false" aria-label="显示性能统计" style="width: 36px; height: 20px; flex-shrink: 0; border: 0; border-radius: 10px; background: rgba(255, 255, 255, 0.22); padding: 2px; display: flex; justify-content: flex-start"><span style="width: 16px; height: 16px; border-radius: 8px; background: #FFFFFF"></span></button></div>
+        <button style="height: 32px; flex-shrink: 0; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 6px; background: rgba(255, 255, 255, 0.06); color: #F4F4F5; font-size: 13px">Ctrl + Alt + Del</button>
+      </div>
+      <div style="flex-shrink: 0; padding: 12px 16px; border-top: 1px solid rgba(255, 255, 255, 0.12)">
+        <a href="Main.dc.html" style="height: 36px; border-radius: 6px; background: #DC2626; color: #FFFFFF; font-size: 14px; font-weight: 600; text-decoration: none; display: flex; align-items: center; justify-content: center">退出桌面并断开主机</a>
+      </div>
+    </section>
+    </sc-if>
+
+    <sc-if value="{{controlling}}" hint-placeholder-val="{{ true }}">
+    <!-- release hint -->
+    <div style="position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px; border-radius: 18px; background: rgba(24, 24, 27, 0.82); border: 1px solid rgba(255, 255, 255, 0.12); color: #E4E4E7; font-size: 13px; white-space: nowrap">
+      按 <kbd style="font-family: inherit; padding: 1px 6px; border-radius: 4px; background: rgba(255, 255, 255, 0.14); color: #FFFFFF">⌃</kbd> <kbd style="font-family: inherit; padding: 1px 6px; border-radius: 4px; background: rgba(255, 255, 255, 0.14); color: #FFFFFF">⌥</kbd> 把鼠标键盘交还给 Mac
+    </div>
+    </sc-if>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"link":{"editor":"enum","options":["良好","不稳定","已断开"],"default":"良好","section":"连接状态"},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { tab: 1, status: true, hud: true, control: true };
+  }
+  renderVals() {
+    const s = this.state;
+    const links = {
+      '良好': { label: '良好', loss: '0%', drop: '0%', lossC: '#18181B', dropC: '#18181B', reason: '', bad: false, color: '#15803D', dot: '#16A34A', bar2: 1, bar3: 1, badgeBg: '#DCFCE7', badgeFg: '#166534', video: '60 fps · 42 Mbps', audio: '28 ms', host: '8 ms' },
+      '不稳定': { label: '不稳定', loss: '3.2%', drop: '8%', lossC: '#92400E', dropC: '#92400E', reason: '网络带宽不足，正在丢帧并降低画质', bad: true, color: '#92400E', dot: '#D97706', bar2: 1, bar3: 0.25, badgeBg: '#FEF3C7', badgeFg: '#92400E', video: '41 fps · 6 Mbps', audio: '36 ms', host: '12 ms' },
+      '已断开': { label: '已断开', loss: '—', drop: '—', lossC: '#71717A', dropC: '#71717A', reason: '主机连接已断开', bad: true, color: '#B91C1C', dot: '#DC2626', bar2: 0.25, bar3: 0.25, badgeBg: '#FEE2E2', badgeFg: '#991B1B', video: '无信号', audio: '已停止', host: '未连接' }
+    };
+    const tab = (n) => ({ on: s.tab === n, bg: s.tab === n ? '#FFFFFF' : 'transparent', border: s.tab === n ? '#E4E4E7' : 'transparent', pick: () => this.setState({ tab: n }) });
+    const base = links[this.props.link] || links['良好'];
+    const lost = base.label === '已断开';
+    const on = s.control && !lost;
+    const link = Object.assign({}, base, {
+      input: on ? '键鼠控制中 · ⌃⌥ 释放' : lost ? '主机未连接' : '仅观看 · 点击画面控制',
+      action: lost ? '重试连接' : on ? '切到仅观看' : '开启控制',
+      ctlBg: on ? '#DBEAFE' : '#E4E4E7',
+      ctlFg: on ? '#1E40AF' : '#3F3F46'
+    });
+    return {
+      link,
+      controlling: on,
+      toggleControl: () => { if (!lost) this.setState({ control: !s.control }); },
+      tab1: tab(1),
+      tab2: tab(2),
+      statusOpen: s.status,
+      statusBtnBg: s.status ? '#E4E4E7' : 'transparent',
+      toggleStatus: () => this.setState({ status: !s.status }),
+      hudOpen: s.hud,
+      hudBtnBg: s.hud ? '#E4E4E7' : 'transparent',
+      toggleHud: () => this.setState({ hud: !s.hud })
+    };
+  }
+}
+</script>
+</body>
+</html>

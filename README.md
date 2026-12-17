@@ -1,0 +1,163 @@
+# DeskPane
+
+DeskPane brings another computer's display into a native macOS desktop window with low-latency keyboard/mouse control and bidirectional plain-text clipboard sync.
+
+First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swift / AppKit / AVFoundation)** with HDMI UVC capture video (up to 4K60 8-bit NV12) and TCP + TLS IP control over LAN or Tailscale. See [protocol/schema.md](protocol/schema.md) for the wire protocol.
+
+## Repository Structure
+
+- [Roadmap](docs/roadmap.md) — Existing features and plans for several sessions, remote applications, local MCP, file transfer and virtual desktops
+- [Glossary](CONTEXT.md) and architecture decisions — [graphical input control](docs/adr/0001-concurrent-host-sessions.md), [one connection per session](docs/adr/0002-connection-per-session.md)
+- [Windows unified client](docs/windows-client.md) — One application controls other devices and manages control of this computer: run modes, privilege boundaries, building and verification
+- [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: permission, usage, reconnecting and security boundaries
+- `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`)
+- `host/` — Rust workspace:
+  - `crates/deskpane-protocol` — Wire messages, 4-byte length-prefixed framing, multi-monitor virtual desktop coordinate mapping, bounded prioritized outbound queue
+  - `crates/deskpane-host` — Host core and Windows user-session helper (TLS self-signed identity & SHA-256 fingerprint, one-time pairing & approval, device revocation, heartbeat & stuck-key release ledger, independent terminals, bidirectional clipboard coordinator, Win32 `SendInput` / `EnumDisplayMonitors` / `WM_CLIPBOARDUPDATE` backend + mock backend for cross-platform tests). Linux supports headless independent terminals and experimental opt-in KDE Wayland sharing. See [Linux Host](docs/linux-host.md).
+- `client-macos/` — Swift Package (`macOS 13+`):
+  - `DeskPaneCore` — Protocol codec, `VideoSource` abstraction, AVFoundation UVC capture source (4K60 NV12 + hot-plug), synthetic NV12 test pattern source, viewport letterbox layout, `InputSessionController` (`⌘C`/`⌘V` mapping + focus/signal gating), `ClipboardSyncManager` (`NSPasteboard.changeCount` + echo suppression + sync-before-paste), and Network.framework TLS fingerprint-pinned `HostConnection`
+  - `DeskPaneApp` — Native AppKit preview window (`AVSampleBufferDisplayLayer` zero-copy NV12 rendering, separate video/Host status indicators, pairing sheet, device & display pickers)
+  - `DeskPaneCLI` — Headless CLI for device enumeration and end-to-end TLS smoke verification
+- `scripts/package-macos.sh` — Packages the legacy AppKit client `dist/DeskPane.app` with `Info.plist` (`NSCameraUsageDescription`)
+- `scripts/package-macos-gpui.sh` — Packages the current macOS client `dist/DeskPaneGPUI.app` (arm64)
+- `scripts/package-linux.sh` — Packages the Linux Host `deskpane-host` (x86_64, glibc 2.31 or later)
+- `scripts/package-windows.ps1` — Packages the Windows service/tray installer `deskpane.exe`, standalone `deskpane-host.exe` and usage notes
+- [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory, launch `deskpane.exe` and click **install and start service** (安装并启动服务). Approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
+
+The interface is currently in Simplified Chinese. The documentation gives the original interface text in parentheses.
+
+## License
+
+DeskPane is source-available, not open source. It is licensed under the [PolyForm Shield License 1.0.0](LICENSE).
+
+- **Allowed**: use it for any purpose, including at work, read and change the source, and share copies or modified versions together with the license terms and the [required notice](NOTICE).
+- **Not allowed**: use it to provide a product that competes with DeskPane, even free of charge.
+
+This is only a summary. The [license text](LICENSE) applies. Third-party components keep their own licenses, see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+## Quick Start
+
+### 1. Build & Test Rust Host + Protocol
+
+```bash
+cd host
+cargo test
+cargo clippy --all-targets -- -D warnings
+
+# Cross-check Windows target (requires x86_64-pc-windows-msvc rustup target)
+cargo check --target x86_64-pc-windows-msvc
+```
+
+#### Linux / SteamOS
+
+The Linux Host runs as an ordinary user and supports headless independent terminals with per-device grants, pairing, TLS, iroh, discovery and reconnect. Experimental KDE Wayland sharing requires a locally selected paired iroh device and portal consent. Audio and input are separate opt-ins. Only synthetic media and a private test portal have been verified. See [Linux Host](docs/linux-host.md) for the build, loopback tests, and SteamOS Desktop Mode limits.
+
+```bash
+cd host
+cargo build -p deskpane-host --locked
+./target/debug/deskpane-host capabilities
+```
+
+Run the Windows Host helper on Windows (or with `--mock-desktop` for explicit simulated-desktop protocol testing):
+
+```bash
+cd host
+cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450 --open-pairing
+```
+
+Interactive console commands while serving:
+`ticket` | `pair` | `approve` | `deny` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `terminal allow|deny <id>` | `quit`
+
+#### GPUI pairing over iroh or TLS
+
+The Windows Host also runs an iroh listener by default. In DeskPaneGPUI, click **+** to add a Host. Choose **automatic discovery** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **paste Ticket** (粘贴 Ticket) to paste an `endpoint…` string received through a trusted channel, or **manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
+
+For managed Windows Hosts on a directly connected private IPv4 LAN, selecting a discovered Host sends a pairing request. Compare the two groups of four hex digits on both devices. Only approve on Windows if they match and you intend to trust this device for remote control across users, including login and elevated desktops. The request expires after 30 seconds. Relay routes are excluded from this flow.
+
+For manual addresses and tickets, run `pair` on the Host, enter the six digits on the Mac and approve the request on the Host. The code is consumed on a match, even if approval is denied. Five wrong attempts close the window. Reopen it with `pair`. Existing TLS pairings stay valid and have separate device entries from iroh pairings.
+
+Run `ticket` for fresh routes. Copy just the `ticket` value, never the ready JSON containing the pairing code. The ticket includes the public EndpointId and network addresses, which can reveal LAN addresses. For remote access check that `relay_url` is populated. The Host may still be joining a relay when it first prints the banner. The default QUIC UDP port follows the TCP listen port (normally 39450). An explicit `bind_port` in the Host configuration overrides it. Zero selects an ephemeral port. A conflict on the fixed UDP port also falls back to an ephemeral port. Permit UDP traffic on the intended private network.
+
+**Discovery and reconnect.** Both ends use `_deskpane-v2._udp` DNS-SD on available IPv4 and IPv6 interfaces. They also support the original `_deskpane._udp` announcements. Only IP hints are accepted from multicast. Automatic announcements exclude the 198.18.0.0/15 benchmark range used by some proxies. Manual routes and trusted VPN addresses remain usable.
+
+Entering the desktop starts one connection for the paired identity. It tries the saved addresses and known relays while LAN discovery runs. QUIC prefers direct paths. Closing the session cancels the dial. Successful authentication refreshes the saved routes using the working direct address and, with upgraded Hosts, an optional Ticket in `Welcome`. This can add a relay for later remote use. If the saved Ticket lacks a relay and the Host is unreachable on all other paths, obtain a current Ticket through a trusted channel. The client never guesses a relay from the public pool.
+
+Configure iroh separately by placing `iroh.json` next to `host_state.json` in the Host state directory (normally `%APPDATA%\DeskPane`) and restarting the Host.
+
+| File content | Effect |
+| --- | --- |
+| No file or `{}` | Enable iroh, mDNS and the default public relay pool |
+| `{"relay_url":"off"}` | Use direct UDP without relay access |
+| `{"relay_url":"https://relay.example.org"}` | Use the specified iroh relay |
+| `{"enabled":false}` | Disable iroh and mDNS, keep TLS/TCP |
+
+The private keys are `host_iroh.key` in the Host state directory and `~/.deskpane/client_iroh.key` on macOS. Keep them private. Windows uses current-account DPAPI, so run the Host under the same account across restarts. Changing or losing a key requires pairing again. Old `client_hosts.json` files load without migration.
+
+To test GPUI, run `cargo test --locked` in `client-gpui` with its pinned toolchain. Use `bash scripts/package-macos-gpui.sh` from the repository root to build and ad-hoc sign `dist/DeskPaneGPUI.app`. For opt-in multicast and public relay smoke tests, run `cargo test --test iroh -- --ignored` in `host`. These tests create local temporary endpoints. For a LAN-only check, run `cargo test --locked -p deskpane-iroh dns_sd_without_legacy_announcements -- --ignored` in `host` and `cargo test --locked --test multipath -- --include-ignored --test-threads=1` in `client-gpui`. The latter uses a local relay and needs an IPv4 multicast-capable interface for the stale-address test.
+
+#### Windows Host Elevation (UIPI), Per-Monitor DPI & Firewall
+
+On Windows, **User Interface Privilege Isolation (UIPI)** prevents standard (Medium integrity) processes from injecting keyboard/mouse input (`SendInput`) into Administrator (High integrity) windows such as Task Manager, elevated PowerShell/Terminal windows, installers, or games running as Administrator.
+
+- **Default Administrator auto-elevation**: Running `deskpane-host.exe` or `deskpane-host.exe serve` from a standard Windows session automatically prompts once via Windows UAC (`ShellExecuteW("runas")`) and relaunches in an elevated Administrator window. The startup banner reports the active privilege level (`Elevation:   Administrator (High integrity)`).
+- **Already elevated terminal**: If launched from an Administrator PowerShell/Terminal or a highest-privilege Scheduled Task, `deskpane-host.exe serve` runs inline in the same terminal without popping a new window or UAC prompt.
+- **Non-elevated / CI mode**: Subcommands such as `--version`, `--help`, `displays`, `devices`, and `revoke` never trigger UAC (the embedded application manifest uses `asInvoker` + `PerMonitorV2` DPI awareness). To explicitly run `serve` without elevation (e.g., automated tests or standard-user troubleshooting), pass `--no-elevate`:
+  ```powershell
+  .\deskpane-host.exe serve --listen 0.0.0.0:39450 --no-elevate
+  ```
+  When running non-elevated, DeskPane Host logs rate-limited `WARN` diagnostics if the foreground window belongs to an elevated/protected process blocked by UIPI.
+- **Foreground mode only**. To manually open TCP `39450` for this executable on Private networks, run in an Administrator PowerShell in its folder. The service installer manages its own program-specific Private rule.
+  ```powershell
+  New-NetFirewallRule -DisplayName "DeskPane Foreground (TCP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol TCP -LocalPort 39450 -Action Allow -Profile Private
+  ```
+
+### 2. Build & Test macOS Client
+
+```bash
+cd client-macos
+swift test --disable-xctest
+swift build
+```
+
+Launch the macOS AppKit preview window:
+
+```bash
+cd client-macos
+swift run DeskPaneApp
+```
+
+Or package a standalone macOS `.app` bundle (recommended so macOS grants UVC capture permissions cleanly via `NSCameraUsageDescription`):
+
+```bash
+chmod +x scripts/package-macos.sh
+./scripts/package-macos.sh
+open dist/DeskPane.app
+```
+
+### 3. End-to-End Local TLS Smoke Test (Rust Host <-> Swift Client)
+
+Terminal 1 (start Rust Host in mock desktop mode on localhost):
+```bash
+cd host
+cargo run -p deskpane-host -- --mock-desktop serve --listen 127.0.0.1:39450 --open-pairing --pairing-code 482913 --auto-approve-pairing --print-ready-json
+```
+
+Terminal 2 (pair, connect over TLS with SHA-256 certificate pinning, test ping/input/release/clipboard):
+```bash
+cd client-macos
+swift run DeskPaneCLI smoke --host 127.0.0.1 --port 39450 --fingerprint <cert_fingerprint_from_json> --code 482913
+```
+
+## Releasing
+
+Releases are built by GitHub Actions on GitHub-hosted macOS, Windows and Linux runners.
+
+1. Open **Actions → Cut Release → Run workflow** and keep the branch on `main`.
+2. Enter the version, for example `0.2.0`. A version with a suffix such as `0.2.0-beta.1` is always a pre-release.
+3. Tick **Dry run** to build and check the packages without a tag or release. They are attached to the run for 7 days. Dry runs also work on other branches.
+
+The version comes from this input and is compiled into the packages, so no version commit is needed. `0.1.0` in the Cargo files only labels development builds. An existing tag or release is never overwritten. The tag, which points at the built commit, and the public release appear only after every platform succeeded. If the publish job is killed, delete the leftover draft on the Releases page, and the `v…` tag if it exists, before trying again.
+
+The macOS app is ad-hoc signed and not notarized. The Windows programs are unsigned.
+
+Every package contains `LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.txt`. After changing a dependency, install [cargo-about](https://github.com/EmbarkStudios/cargo-about) 0.9.3 and run `scripts/third-party-notices.py`. CI fails if the file is out of date.

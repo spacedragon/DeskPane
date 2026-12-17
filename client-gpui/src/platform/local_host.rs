@@ -1,0 +1,189 @@
+//! Reaches the Host on this computer, wherever it runs.
+//!
+//! With the Windows service installed, the application is only its front end:
+//! it speaks to the agent over authenticated pipes and leaves every grant to
+//! the UAC helper. Without the service it can run a Host itself, limited to
+//! the user's own rights and to its own lifetime.
+//!
+//! All methods block. Call them from a background thread.
+
+use std::io;
+
+use deskpane_host::local::{ForegroundHost, Request, Snapshot};
+use parking_lot::Mutex;
+
+use crate::model::local_host::{HostOwner, Route, route};
+
+/// Replaces desktop, video and audio with synthetic ones, so that a run can be
+/// verified without showing or controlling the user's real desktop.
+pub const MOCK_VAR: &str = "DESKPANE_MOCK_DESKTOP";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceTask {
+    Install,
+    Uninstall,
+    Start,
+    Stop,
+}
+
+#[derive(Clone)]
+pub struct Status {
+    pub owner: HostOwner,
+    pub snapshot: Option<Snapshot>,
+}
+
+#[derive(Default)]
+pub struct LocalHostControl {
+    application: Mutex<Option<ForegroundHost>>,
+}
+
+impl LocalHostControl {
+    /// A run with its own profile must never see or disturb the real service.
+    fn isolated() -> bool {
+        std::env::var_os(super::PROFILE_VAR).is_some()
+    }
+
+    fn owner(&self) -> HostOwner {
+        if self.application.lock().is_some() {
+            return HostOwner::Application(true);
+        }
+        #[cfg(windows)]
+        if !Self::isolated()
+            && let Ok(Some(running)) = deskpane_host::local::windows::service_running()
+        {
+            return HostOwner::Service(running);
+        }
+        if cfg!(windows) || (Self::isolated() && mock()) {
+            HostOwner::Application(false)
+        } else {
+            HostOwner::Unsupported
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        let owner = self.owner();
+        let snapshot = matches!(
+            owner,
+            HostOwner::Application(true) | HostOwner::Service(true)
+        )
+        .then(|| self.direct(owner, Request::Status {}).ok())
+        .flatten();
+        Status { owner, snapshot }
+    }
+
+    /// Carries out a decision of the local user. A grant to the service opens
+    /// the UAC helper and returns when that helper has closed.
+    pub fn request(&self, request: Request) -> io::Result<()> {
+        let owner = self.owner();
+        match route(owner, &request) {
+            Route::Direct => self.direct(owner, request).map(drop),
+            Route::Elevate(role) => elevate(&role),
+            Route::Refuse => Err(io::Error::other("本机被控功能没有运行")),
+        }
+    }
+
+    fn direct(&self, owner: HostOwner, request: Request) -> io::Result<Snapshot> {
+        match owner {
+            HostOwner::Application(_) => self
+                .application
+                .lock()
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .call(request),
+            #[cfg(windows)]
+            HostOwner::Service(_) => deskpane_host::local::windows::call(request),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    pub fn service(&self, task: ServiceTask) -> io::Result<()> {
+        if Self::isolated() {
+            return Err(io::Error::other("隔离运行时不能管理系统服务"));
+        }
+        // Both would answer for this computer under different identities.
+        if matches!(task, ServiceTask::Install | ServiceTask::Start) {
+            self.stop_application();
+        }
+        elevate(match task {
+            ServiceTask::Install => "--install",
+            ServiceTask::Uninstall => "--uninstall",
+            ServiceTask::Start => "--start",
+            ServiceTask::Stop => "--stop",
+        })
+    }
+
+    /// Makes this computer reachable while the application runs.
+    pub fn start_application(&self) -> io::Result<()> {
+        match self.owner() {
+            HostOwner::Application(false) => {
+                let host = open()?;
+                *self.application.lock() = Some(host);
+                Ok(())
+            }
+            HostOwner::Application(true) => Ok(()),
+            HostOwner::Service(_) => Err(io::Error::other("本机已安装系统服务，请使用该服务")),
+            HostOwner::Unsupported => Err(io::Error::other("此系统暂不支持被控")),
+        }
+    }
+
+    pub fn stop_application(&self) {
+        // Ending every session can take a second. Do not hold the lock.
+        let host = self.application.lock().take();
+        drop(host);
+    }
+}
+
+pub(crate) fn mock() -> bool {
+    std::env::var_os(MOCK_VAR).is_some_and(|value| value == "1")
+}
+
+#[cfg(windows)]
+fn elevate(role: &str) -> io::Result<()> {
+    let installer = std::env::current_exe()?.with_file_name("deskpane.exe");
+    if role == "--install" && !installer.is_file() {
+        return Err(io::Error::other("应用目录中没有服务程序 deskpane.exe"));
+    }
+    deskpane_host::local::windows::elevate(std::ptr::null_mut(), role, &installer)
+}
+#[cfg(not(windows))]
+fn elevate(_role: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn open() -> io::Result<ForegroundHost> {
+    use deskpane_host::local::ForegroundOptions;
+    let listen = if deskpane_iroh::loopback_only() {
+        ([127, 0, 0, 1], 0).into()
+    } else {
+        ([0, 0, 0, 0], deskpane_iroh::DEFAULT_QUIC_PORT).into()
+    };
+    let dir = super::profile_dir().join("Host");
+    if mock() {
+        return ForegroundHost::start(ForegroundOptions {
+            dir,
+            listen,
+            desktop: std::sync::Arc::new(
+                deskpane_host::desktop::mock::MockDesktopBackend::default(),
+            ),
+            input_error: Box::new(|| None),
+            ordinary: || true,
+            configure: Box::new(super::mock_media::install),
+        });
+    }
+    #[cfg(windows)]
+    {
+        let desktop =
+            std::sync::Arc::new(deskpane_host::desktop::windows::WindowsDesktopBackend::new());
+        let errors = desktop.clone();
+        ForegroundHost::start(ForegroundOptions {
+            dir,
+            listen,
+            desktop,
+            input_error: Box::new(move || errors.input_error()),
+            ordinary: deskpane_host::local::windows::ordinary,
+            configure: Box::new(|_| ()),
+        })
+    }
+    #[cfg(not(windows))]
+    Err(io::ErrorKind::Unsupported.into())
+}

@@ -1,0 +1,1113 @@
+use super::*;
+mod bar;
+pub(super) mod review;
+use deskpane_host::local::tray::{self, IconLook};
+use std::cell::RefCell;
+use windows_sys::Win32::{
+    Graphics::Gdi::*,
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Registry::*},
+    UI::{Controls::*, HiDpi::*},
+};
+
+const CLASS: &str = "DeskPane.Host.Main.v1";
+const TRAY: u32 = WM_APP + 7;
+const DONE: u32 = WM_APP + 8;
+// 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
+const OPEN: usize = 12;
+const GENERATE: usize = 13;
+const DISCONNECT: usize = 14;
+const COLLAPSE: usize = 15;
+const CLIPBOARD: usize = 16;
+const COPY_CODE: usize = 17;
+const COMPACT: usize = 18;
+const TERMINALS: usize = 19;
+/// One menu command per entry of `Snapshot::devices`.
+const DEVICE: usize = 100;
+const PREFS: &str = r"Software\DeskPane\Tray";
+const COMPACT_VALUE: &str = "CompactOnConnect";
+const COPY: usize = 3;
+const ADDRESS: usize = 4;
+const TOGGLE: usize = 5;
+const START: usize = 6;
+const REMOVE: usize = 7;
+const DENY: usize = 8;
+const APPROVE: usize = 9;
+const EXIT: usize = 10;
+const TICKET: usize = 11;
+const INK: u32 = 0x18181b;
+const MUTED: u32 = 0x52525b;
+const BLUE: u32 = 0x2563eb;
+const WHITE: u32 = 0xffffff;
+const BORDER: u32 = 0xe4e4e7;
+const RED: u32 = 0xb91c1c;
+
+#[derive(Default, Clone)]
+struct View {
+    bar: HWND,
+    installed_ui: bool,
+    status: Option<bool>,
+    snapshot: Option<Snapshot>,
+    compact: bool,
+    error: bool,
+    busy: bool,
+    added: bool,
+    taskbar: u32,
+    dpi: i32,
+}
+thread_local! {static VIEW:RefCell<View>=RefCell::new(View::default());}
+fn view() -> View {
+    VIEW.with_borrow(Clone::clone)
+}
+
+impl View {
+    fn elapsed(&self) -> String {
+        let secs = self.snapshot.as_ref().map_or(0, |s| s.elapsed);
+        format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    }
+    fn active(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.controller.is_some())
+    }
+    fn terminals(&self) -> usize {
+        self.snapshot.as_ref().map_or(0, |s| s.terminals)
+    }
+    fn connected(&self) -> bool {
+        self.active() || self.terminals() != 0
+    }
+    fn enabled(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.enabled)
+    }
+    fn status(&self) -> &'static str {
+        match self.status {
+            _ if self.error => "无法查询服务",
+            None => "服务未安装",
+            Some(false) => "服务已停止",
+            Some(true) if self.snapshot.is_none() => "等待桌面代理",
+            _ if !self.enabled() => "远程控制已暂停",
+            _ if self.active() => "本机被控中",
+            _ if self.terminals() != 0 => "远程终端使用中",
+            _ => "服务运行中 · 等待连接",
+        }
+    }
+    fn scale(&self, v: i32) -> i32 {
+        (v * self.dpi + 48) / 96
+    }
+    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: self.scale(x),
+            top: self.scale(y),
+            right: self.scale(x + w),
+            bottom: self.scale(y + h),
+        }
+    }
+    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 14] {
+        let s = self.snapshot.as_ref();
+        let can_pair = self.enabled();
+        let pending = s.is_some_and(|s| s.pending.is_some());
+        let code = s.is_some_and(|s| s.code.is_some());
+        [
+            (
+                GENERATE,
+                if code {
+                    "重新生成"
+                } else {
+                    "生成配对码"
+                },
+                self.rect(44, 300, 128, 36),
+                can_pair,
+            ),
+            (COPY, "复制配对信息", self.rect(184, 300, 160, 36), code),
+            (
+                ADDRESS,
+                "复制地址",
+                self.rect(348, 348, 104, 32),
+                s.is_some_and(|s| s.addresses.lan.is_some()),
+            ),
+            (
+                TICKET,
+                "复制 Ticket",
+                self.rect(348, 390, 104, 32),
+                s.is_some_and(|s| s.addresses.ticket.is_some()),
+            ),
+            (
+                TOGGLE,
+                if can_pair {
+                    "断开并暂停控制"
+                } else {
+                    "允许远程控制"
+                },
+                self.rect(646, if self.connected() { 132 } else { 110 }, 170, 40),
+                s.is_some(),
+            ),
+            (
+                COLLAPSE,
+                "收起为悬浮条",
+                self.rect(500, 84, 134, 40),
+                self.active(),
+            ),
+            (
+                DISCONNECT,
+                "立即断开",
+                self.rect(646, 84, 170, 40),
+                self.connected(),
+            ),
+            (
+                CLIPBOARD,
+                if s.is_some_and(|s| s.clipboard_allowed) {
+                    "关闭剪贴板同步"
+                } else {
+                    "允许剪贴板同步"
+                },
+                self.rect(520, 470, 170, 36),
+                s.is_some(),
+            ),
+            (
+                START,
+                match self.status {
+                    None => "安装并启动服务",
+                    Some(true) => "停止服务",
+                    Some(false) => "启动服务",
+                },
+                self.rect(520, 300, 170, 36),
+                !self.error,
+            ),
+            (
+                REMOVE,
+                "卸载服务",
+                self.rect(702, 300, 114, 36),
+                self.status.is_some(),
+            ),
+            (DENY, "拒绝", self.rect(520, 458, 122, 36), pending),
+            (APPROVE, "查看申请", self.rect(654, 458, 162, 36), pending),
+            (
+                COMPACT,
+                if self.compact {
+                    "✓ 被控时默认收起为悬浮条"
+                } else {
+                    "被控时默认收起为悬浮条"
+                },
+                self.rect(520, 425, 296, 34),
+                s.is_some(),
+            ),
+            (
+                TERMINALS,
+                "终端权限",
+                self.rect(730, 389, 86, 32),
+                s.is_some_and(|s| !s.devices.is_empty()),
+            ),
+        ]
+    }
+}
+
+unsafe fn layout(hwnd: HWND, v: &View) {
+    for (id, name, rect, enabled) in v.buttons() {
+        let b = GetDlgItem(hwnd, id as _);
+        SetWindowTextW(b, wide(name).as_ptr());
+        MoveWindow(
+            b,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            1,
+        );
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+            b,
+            (enabled && (!v.busy || matches!(id, TOGGLE | DISCONNECT | COLLAPSE))) as _,
+        );
+        let hidden = (!enabled
+            && matches!(
+                id,
+                APPROVE | DENY | TICKET | REMOVE | DISCONNECT | COLLAPSE | CLIPBOARD | COMPACT
+                    | TERMINALS
+            ))
+            || (matches!(id, CLIPBOARD | COMPACT | TERMINALS)
+                && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()))
+            || (id == TOGGLE && v.snapshot.is_none());
+        ShowWindow(b, if hidden { SW_HIDE } else { SW_SHOWNA });
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn refresh(hwnd: HWND) {
+    let old = view();
+    let status = service_running();
+    if old.installed_ui && matches!(status, Ok(None)) && !old.busy {
+        DestroyWindow(hwnd);
+        return;
+    }
+    let snapshot = if matches!(status, Ok(Some(true))) {
+        call(Request::Status {}).ok()
+    } else {
+        None
+    };
+    let mut v = View {
+        snapshot,
+        error: status.is_err(),
+        status: status.ok().flatten(),
+        ..old.clone()
+    };
+    let pending = |v: &View| v.snapshot.as_ref().and_then(|s| s.pending.clone());
+    let controller = |v: &View| v.snapshot.as_ref().and_then(|s| s.controller.clone());
+    let changed = controller(&v) != controller(&old);
+    let notify = v.active() && changed && !v.compact;
+    if old.status() != v.status() || !old.added || changed {
+        v.added = notify_icon(hwnd, &v, if old.added { NIM_MODIFY } else { NIM_ADD });
+    }
+    if v.installed_ui && pending(&v) != pending(&old) {
+        let request = pending(&v);
+        if v.added {
+            pairing_notice(hwnd, request.is_some());
+        }
+        if let Some((id, _)) = request {
+            review::open(id);
+        }
+    }
+    VIEW.with_borrow_mut(|state| *state = v.clone());
+    layout(hwnd, &v);
+    bar::update(&v);
+    if notify && open_application(&v) {
+        return;
+    }
+    if notify || !v.added {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        FlashWindow(hwnd, 1);
+    }
+}
+
+// The notification contains no peer-provided text or comparison words.
+// Clearing szInfo removes a pending notice on cancellation or expiry.
+unsafe fn pairing_notice(hwnd: HWND, pending: bool) {
+    let mut icon: NOTIFYICONDATAW = zeroed();
+    icon.cbSize = size_of_val(&icon) as _;
+    icon.hWnd = hwnd;
+    icon.uID = 1;
+    icon.uFlags = NIF_INFO;
+    if pending {
+        icon.dwInfoFlags = NIIF_INFO;
+        let title = wide("DeskPane · 配对请求");
+        let body = wide("请打开「查看申请」核对两端标识。仅在确认设备后允许配对。");
+        icon.szInfoTitle[..title.len()].copy_from_slice(&title);
+        icon.szInfo[..body.len()].copy_from_slice(&body);
+    }
+    Shell_NotifyIconW(NIM_MODIFY, &icon);
+}
+
+unsafe fn notify_icon(hwnd: HWND, v: &View, action: u32) -> bool {
+    let look = IconLook {
+        enabled: v.enabled(),
+        active: v.active(),
+        warning: v.error || (v.status == Some(true) && v.snapshot.is_none()),
+    };
+    let tip = format!(
+        "DeskPane · {} {}",
+        v.status(),
+        v.snapshot
+            .as_ref()
+            .and_then(|s| s.controller.as_deref())
+            .unwrap_or("")
+    );
+    tray::notify_icon(hwnd, action, TRAY, look, &tip)
+}
+
+/// The DeskPane application, where it is installed next to the service. It
+/// replaces this window, so that the computer has one interface. A second
+/// start only brings the running one to the front.
+fn open_application(v: &View) -> bool {
+    let start = || -> Result<bool> {
+        let path = application()?;
+        if !v.installed_ui || !path.is_file() {
+            return Ok(false);
+        }
+        std::process::Command::new(path).spawn()?;
+        Ok(true)
+    };
+    start().unwrap_or(false)
+}
+
+/// Paired devices, checked when they may open independent terminals.
+unsafe fn device_menu(v: &View) -> HMENU {
+    let menu = CreatePopupMenu();
+    for (i, device) in v.snapshot.iter().flat_map(|s| &s.devices).enumerate() {
+        // Device names come from the peer. "&" would otherwise be an accelerator.
+        let name = format!(
+            "{} · {}",
+            device.name.replace('&', "&&"),
+            device.short_id()
+        );
+        AppendMenuW(
+            menu,
+            if device.terminal { MF_CHECKED } else { 0 },
+            DEVICE + i,
+            wide(name).as_ptr(),
+        );
+    }
+    menu
+}
+
+unsafe fn popup(hwnd: HWND, menu: HMENU) {
+    let mut pt = zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+unsafe fn menu(hwnd: HWND) {
+    let v = view();
+    let menu = CreatePopupMenu();
+    let item = |id, label: &str, flags| AppendMenuW(menu, flags, id, wide(label).as_ptr());
+    item(0, TITLE, MF_GRAYED);
+    item(0, v.status(), MF_GRAYED);
+    if let Some(iroh) = v.snapshot.as_ref().and_then(|s| s.iroh.as_ref()) {
+        item(
+            0,
+            &format!("网络连接 · {}", format_iroh_summary(iroh)),
+            MF_GRAYED,
+        );
+    }
+    item(0, "", MF_SEPARATOR);
+    if v.installed_ui && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()) {
+        item(APPROVE, "查看申请…", 0);
+    }
+    item(OPEN, "打开 DeskPane", 0);
+    SetMenuDefaultItem(menu, OPEN as _, 0);
+    if v.snapshot.as_ref().is_some_and(|s| s.code.is_some()) {
+        item(COPY_CODE, "复制配对码", 0);
+    }
+    for (id, name, _, enabled) in v.buttons() {
+        if matches!(id, DENY | APPROVE | COLLAPSE | COMPACT | TERMINALS)
+            || (!enabled && matches!(id, REMOVE | TICKET | ADDRESS | COPY))
+            || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.code.is_some()))
+        {
+            continue;
+        }
+        if id == TOGGLE || id == START {
+            item(0, "", MF_SEPARATOR);
+        }
+        item(
+            id,
+            match id {
+                TOGGLE => "允许远程控制",
+                DISCONNECT => "断开所有连接",
+                CLIPBOARD => "允许剪贴板同步",
+                _ => name,
+            },
+            if !enabled {
+                MF_GRAYED
+            } else if (id == TOGGLE && v.enabled())
+                || (id == CLIPBOARD && v.snapshot.as_ref().is_some_and(|s| s.clipboard_allowed))
+            {
+                MF_CHECKED
+            } else {
+                0
+            },
+        );
+    }
+    if v.snapshot.as_ref().is_some_and(|s| !s.devices.is_empty()) {
+        AppendMenuW(
+            menu,
+            MF_POPUP,
+            device_menu(&v) as usize,
+            wide("独立终端权限").as_ptr(),
+        );
+    }
+    item(
+        COMPACT,
+        "被控时默认收起为悬浮条",
+        if v.compact { MF_CHECKED } else { 0 },
+    );
+    item(0, "", MF_SEPARATOR);
+    item(EXIT, "退出托盘", 0);
+    popup(hwnd, menu);
+}
+
+pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
+    let data = wide(text);
+    checked(OpenClipboard(hwnd))?;
+    let result = (|| {
+        if !ordinary() {
+            return Err(denied());
+        }
+        checked(EmptyClipboard())?;
+        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+        if mem.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = GlobalLock(mem);
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast(), data.len());
+            GlobalUnlock(mem);
+            if !SetClipboardData(13, mem).is_null() {
+                return Ok(());
+            }
+        }
+        let err = io::Error::last_os_error();
+        GlobalFree(mem);
+        Err(err)
+    })();
+    CloseClipboard();
+    result
+}
+
+unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
+    let v = view();
+    let grant;
+    let s = v.snapshot.clone().unwrap_or_default();
+    let role = match id {
+        TERMINALS => {
+            popup(hwnd, device_menu(&v));
+            return Ok(());
+        }
+        _ if id >= DEVICE => {
+            let device = s.devices.get(id - DEVICE).ok_or_else(denied)?;
+            if device.terminal {
+                if confirm(&format!(
+                    "取消设备「{}」的终端权限？它已打开的终端会立即关闭。",
+                    device.name
+                )) {
+                    call(Request::DenyTerminal {
+                        id: device.id.clone(),
+                    })?;
+                }
+                return Ok(());
+            }
+            grant = format!("{ALLOW_TERMINAL}{}", device.id);
+            grant.as_str()
+        }
+        OPEN => {
+            if open_application(&v) {
+                return Ok(());
+            }
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            return Ok(());
+        }
+        EXIT => {
+            if confirm(
+                "退出托盘将停止剪贴板同步和被控提示。已安装的服务会继续运行，当前连接将断开。",
+            ) {
+                if s.controller.is_some() || s.terminals != 0 {
+                    call(Request::Disconnect {})?;
+                }
+                DestroyWindow(hwnd);
+            }
+            return Ok(());
+        }
+        GENERATE => {
+            call(Request::Generate {})?;
+            return Ok(());
+        }
+        COLLAPSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            return Ok(());
+        }
+        DISCONNECT => {
+            call(Request::Disconnect {})?;
+            return Ok(());
+        }
+        COMPACT => {
+            // Cosmetic preference only. Neither privileged process reads HKCU.
+            let compact = u32::from(!v.compact);
+            let code = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                wide(PREFS).as_ptr(),
+                wide(COMPACT_VALUE).as_ptr(),
+                REG_DWORD,
+                std::ptr::from_ref(&compact).cast(),
+                4,
+            );
+            if code != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(code as _));
+            }
+            VIEW.with_borrow_mut(|state| state.compact = !v.compact);
+            return Ok(());
+        }
+        CLIPBOARD => {
+            call(Request::SetClipboard {
+                allowed: !s.clipboard_allowed,
+            })?;
+            return Ok(());
+        }
+        COPY_CODE => return copy(hwnd, s.code.ok_or_else(denied)?),
+        COPY => {
+            let mut lines = vec![s.code.ok_or_else(denied)?];
+            if let Some(lan) = s.addresses.lan {
+                lines.push(lan);
+            }
+            if let Some(ticket) = s.addresses.ticket {
+                lines.push(ticket);
+            }
+            lines.push(format!("SHA256 {}", s.fingerprint));
+            return copy(hwnd, lines.join("\r\n"));
+        }
+        ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?),
+        TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?),
+        TOGGLE if s.enabled => {
+            if confirm("立即断开所有远控并暂停？恢复时需要管理员授权。") {
+                call(Request::Pause {})?;
+            }
+            return Ok(());
+        }
+        TOGGLE => "--resume",
+        START => match v.status {
+            None => "--install",
+            Some(false) => "--start",
+            Some(true) if confirm("停止服务并断开所有远控？下次开机将自动启动。") => {
+                "--stop"
+            }
+            _ => return Ok(()),
+        },
+        REMOVE if confirm("卸载服务并删除本机服务证书和所有配对？") => {
+            "--uninstall"
+        }
+        DENY => {
+            call(Request::Deny {
+                id: s.pending.ok_or_else(denied)?.0,
+            })?;
+            return Ok(());
+        }
+        APPROVE => {
+            if v.installed_ui {
+                review::open(s.pending.ok_or_else(denied)?.0);
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    if !v.busy {
+        VIEW.with_borrow_mut(|v| v.busy = true);
+        let target = hwnd as usize;
+        let role = role.to_owned();
+        std::thread::spawn(move || {
+            if let Err(err) = launch_helper(target as HWND, &role) {
+                if err.raw_os_error() != Some(ERROR_CANCELLED as _) {
+                    error(&err.to_string());
+                }
+            }
+            PostMessageW(target as HWND, DONE, 0, 0);
+        });
+    }
+    Ok(())
+}
+
+fn format_iroh_summary(iroh: &deskpane_host::iroh_server::IrohStatus) -> String {
+    let route = if iroh.relay_url.is_some() && iroh.mdns {
+        "局域网·中继"
+    } else if iroh.relay_url.is_some() {
+        "中继就绪"
+    } else if iroh.mdns {
+        "局域网"
+    } else if iroh.ticket.is_some() {
+        "直连"
+    } else {
+        "等待路由"
+    };
+    format!("{} · {route}", short_hex(&iroh.endpoint_id))
+}
+
+fn rgb(value: u32) -> u32 {
+    value.swap_bytes() >> 8
+}
+unsafe fn card(dc: HDC, r: RECT, fill: u32, edge: u32, radius: i32) {
+    let brush = CreateSolidBrush(rgb(fill));
+    let pen = CreatePen(PS_SOLID, 1, rgb(edge));
+    let old_brush = SelectObject(dc, brush);
+    let old_pen = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+unsafe fn text(dc: HDC, mut r: RECT, s: &str, size: i32, color: u32, style: u32) {
+    let face = wide(if style & 4 != 0 {
+        "Consolas"
+    } else {
+        "Microsoft YaHei UI"
+    });
+    let font = CreateFontW(
+        -size,
+        0,
+        0,
+        0,
+        if style & 1 != 0 { 600 } else { 400 },
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as _,
+        0,
+        0,
+        CLEARTYPE_QUALITY as _,
+        0,
+        face.as_ptr(),
+    );
+    let old = SelectObject(dc, font);
+    SetTextColor(dc, rgb(color));
+    SetBkMode(dc, TRANSPARENT as _);
+    DrawTextW(
+        dc,
+        wide(s).as_ptr(),
+        -1,
+        &mut r,
+        DT_VCENTER
+            | DT_SINGLELINE
+            | DT_NOPREFIX
+            | DT_END_ELLIPSIS
+            | if style & 2 != 0 { DT_CENTER } else { 0 },
+    );
+    SelectObject(dc, old);
+    DeleteObject(font);
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let v = view();
+    let s = v.snapshot.clone().unwrap_or_default();
+    let mut ps = zeroed();
+    let front = BeginPaint(hwnd, &mut ps);
+    let mut r = zeroed();
+    GetClientRect(hwnd, &mut r);
+    let dc = CreateCompatibleDC(front);
+    let bitmap = CreateCompatibleBitmap(front, r.right, r.bottom);
+    let old = SelectObject(dc, bitmap);
+    let rect = |x, y, w, h| v.rect(x, y, w, h);
+    let label = |x, y, w, h, t: &str, size, color, style| {
+        text(dc, rect(x, y, w, h), t, v.scale(size), color, style)
+    };
+    let block = |x, y, w, h, bg, border, diameter| {
+        card(dc, rect(x, y, w, h), bg, border, v.scale(diameter))
+    };
+    block(0, 0, 860, 548, 0xfafafa, 0xfafafa, 0);
+    block(22, 21, 24, 18, BLUE, BLUE, 6);
+    block(30, 28, 24, 18, INK, INK, 6);
+    label(66, 14, 180, 40, "DeskPane", 20, INK, 1);
+    label(242, 16, 150, 36, "本机 Host", 15, MUTED, 1);
+    let (bg, fg) = if v.enabled() {
+        (0xdcfce7, 0x166534)
+    } else {
+        (0xf4f4f5, MUTED)
+    };
+    block(616, 16, 222, 36, bg, bg, 30);
+    label(618, 16, 218, 36, v.status(), 14, fg, 3);
+    let (bg, fg, secondary) = if v.active() {
+        (BLUE, WHITE, 0xeff6ff)
+    } else {
+        (0xeff6ff, INK, MUTED)
+    };
+    block(
+        22,
+        68,
+        816,
+        120,
+        bg,
+        if v.active() { BLUE } else { 0xbfdbfe },
+        24,
+    );
+    let title = if v.active() {
+        format!("本机被控中   {}", v.elapsed())
+    } else {
+        v.status().to_owned()
+    };
+    label(44, 85, 440, 44, &title, 27, fg, 1);
+    let detail = if let Some(error) = &s.input_error {
+        format!("输入受限 · {error}")
+    } else if let Some(peer) = &s.controller {
+        format!(
+            "{}   ·   {}   ·   {}",
+            peer,
+            s.host,
+            if s.clipboard_active {
+                "键鼠与剪贴板"
+            } else {
+                "键鼠控制"
+            }
+        )
+    } else if v.terminals() != 0 {
+        format!("{}   ·   {} 个独立终端正在运行", s.host, s.terminals)
+    } else if v.enabled() {
+        format!("{}   ·   已配对设备可远程控制本机", s.host)
+    } else if v.status == Some(true) && v.snapshot.is_none() {
+        format!("请检查当前控制台会话及 TCP {SERVICE_PORT} 端口占用")
+    } else {
+        "启动服务并允许控制后，使用配对码连接本机".into()
+    };
+    label(44, 132, 585, 34, &detail, 14, secondary, 0);
+    block(22, 208, 452, 316, WHITE, BORDER, 24);
+    label(44, 221, 184, 34, "配对新设备", 16, INK, 1);
+    if s.code.is_some() {
+        label(
+            294,
+            222,
+            160,
+            30,
+            &format!("{}:{:02} 后失效", s.seconds / 60, s.seconds % 60),
+            13,
+            MUTED,
+            2,
+        );
+    }
+    block(44, 256, 408, 38, 0xf4f4f5, 0xf4f4f5, 12);
+    label(
+        44,
+        256,
+        408,
+        38,
+        s.code.as_deref().unwrap_or("------"),
+        28,
+        INK,
+        7,
+    );
+    label(44, 348, 72, 32, "局域网", 14, MUTED, 0);
+    label(
+        118,
+        348,
+        222,
+        32,
+        s.addresses.lan.as_deref().unwrap_or("暂无地址"),
+        14,
+        INK,
+        4,
+    );
+    label(44, 390, 72, 32, "网络连接", 14, MUTED, 0);
+    let iroh_line = if let Some(iroh) = &s.iroh {
+        format_iroh_summary(iroh)
+    } else if s.addresses.ticket.is_some() {
+        "已就绪".to_owned()
+    } else if v.snapshot.is_some() {
+        "未启用".to_owned()
+    } else {
+        "—".to_owned()
+    };
+    label(118, 390, 222, 32, &iroh_line, 13, INK, 4);
+    label(44, 432, 72, 28, "证书指纹", 14, MUTED, 0);
+    let fp = if s.fingerprint.len() == 64 {
+        format!("{}…{}", &s.fingerprint[..10], &s.fingerprint[54..])
+    } else {
+        "—".to_owned()
+    };
+    label(118, 432, 334, 28, &fp, 13, INK, 4);
+    label(
+        44,
+        474,
+        405,
+        32,
+        "请通过可信渠道分享配对信息，核对后再批准。",
+        13,
+        MUTED,
+        0,
+    );
+    block(498, 208, 340, 150, WHITE, BORDER, 24);
+    label(520, 221, 292, 34, "Windows 服务", 16, INK, 1);
+    label(
+        520,
+        254,
+        292,
+        32,
+        if v.busy {
+            "正在等待管理员操作…"
+        } else {
+            "开机自启  ·  管理操作需要 UAC 授权"
+        },
+        13,
+        MUTED,
+        0,
+    );
+    if let Some((_, peer)) = &s.pending {
+        block(498, 378, 340, 146, 0xfffbeb, 0xfde68a, 24);
+        label(
+            520,
+            390,
+            296,
+            30,
+            &format!("配对请求 · {peer}"),
+            15,
+            0x92400e,
+            1,
+        );
+        label(
+            520,
+            419,
+            296,
+            29,
+            &format!("剩余 {} 秒 · 超时后申请失效", s.approval_seconds),
+            13,
+            0x92400e,
+            0,
+        );
+    } else {
+        block(498, 378, 340, 146, WHITE, BORDER, 24);
+        label(520, 390, 100, 30, "访问策略", 16, INK, 1);
+        label(592, 390, 134, 30, "新设备需管理员批准", 13, MUTED, 0);
+        if v.snapshot.is_some() {
+            label(
+                700,
+                470,
+                120,
+                36,
+                if s.clipboard_active {
+                    "同步中"
+                } else if s.clipboard_allowed {
+                    "等待设备启用"
+                } else {
+                    "已禁用"
+                },
+                13,
+                MUTED,
+                0,
+            );
+        } else {
+            label(
+                520,
+                470,
+                296,
+                36,
+                "关闭窗口后可从系统托盘打开",
+                14,
+                MUTED,
+                0,
+            );
+        }
+    }
+    BitBlt(front, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn button(d: &DRAWITEMSTRUCT) {
+    let v = view();
+    let id = d.CtlID as usize;
+    let Some((_, name, _, _)) = v.buttons().into_iter().find(|b| b.0 == id) else {
+        return;
+    };
+    let (bg, fg, edge) = if d.itemState & ODS_DISABLED != 0 {
+        (0xf4f4f5, 0x71717a, BORDER)
+    } else if matches!(id, REMOVE | DISCONNECT) || (id == TOGGLE && v.enabled()) {
+        (WHITE, RED, 0xfecaca)
+    } else if matches!(id, START | COPY | APPROVE) {
+        (INK, WHITE, INK)
+    } else {
+        (WHITE, INK, BORDER)
+    };
+    card(
+        d.hDC,
+        d.rcItem,
+        if d.itemState & ODS_SELECTED != 0 {
+            BLUE
+        } else {
+            bg
+        },
+        edge,
+        v.scale(12),
+    );
+    text(
+        d.hDC,
+        d.rcItem,
+        name,
+        v.scale(14),
+        if d.itemState & ODS_SELECTED != 0 {
+            WHITE
+        } else {
+            fg
+        },
+        3,
+    );
+    if d.itemState & ODS_FOCUS != 0 {
+        DrawFocusRect(d.hDC, &d.rcItem);
+    }
+}
+
+unsafe fn resize(hwnd: HWND, dpi: u32) {
+    VIEW.with_borrow_mut(|v| v.dpi = dpi as i32);
+    let mut r = view().rect(0, 0, 860, 548);
+    AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi);
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        0,
+        0,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+    );
+    layout(hwnd, &view());
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => refresh(hwnd),
+        WM_PAINT => paint(hwnd),
+        WM_DRAWITEM if l != 0 => {
+            button(&*(l as *const DRAWITEMSTRUCT));
+            return 1;
+        }
+        WM_DPICHANGED => resize(hwnd, (w & 0xffff) as _),
+        WM_COMMAND if w & 0xffff == IDCANCEL as usize => {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        WM_COMMAND => {
+            if let Err(e) = command(hwnd, w & 0xffff) {
+                error(&e.to_string());
+            }
+            if IsWindow(hwnd) != 0 {
+                refresh(hwnd);
+            }
+        }
+        DONE => {
+            VIEW.with_borrow_mut(|v| v.busy = false);
+            refresh(hwnd);
+        }
+        TRAY => match l as u32 {
+            NIN_BALLOONUSERCLICK => {
+                let _ = command(hwnd, APPROVE);
+            }
+            WM_LBUTTONUP => {
+                let _ = command(hwnd, OPEN);
+            }
+            WM_RBUTTONUP => menu(hwnd),
+            _ => (),
+        },
+        WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        WM_DESTROY => {
+            let bar = view().bar;
+            if !bar.is_null() {
+                DestroyWindow(bar);
+            }
+            notify_icon(hwnd, &view(), NIM_DELETE);
+            PostQuitMessage(0);
+        }
+        _ if msg != 0 && msg == VIEW.with_borrow(|v| v.taskbar) => {
+            VIEW.with_borrow_mut(|v| v.added = false);
+            refresh(hwnd);
+        }
+        _ => return DefWindowProcW(hwnd, msg, w, l),
+    }
+    0
+}
+
+const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+pub fn run(show: bool) -> Result<()> {
+    unsafe {
+        let _instance = Handle::new(CreateMutexW(
+            null(),
+            0,
+            wide(TRAY_MUTEX).as_ptr(),
+        ))?;
+        let class = wide(CLASS);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(class.as_ptr(), null());
+            if show && !existing.is_null() {
+                PostMessageW(existing, WM_COMMAND, OPEN, 0);
+            }
+            return Ok(());
+        }
+        let module = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            lpszClassName: class.as_ptr(),
+            hInstance: module,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..zeroed()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide(TITLE).as_ptr(),
+            STYLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            860,
+            548,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let installed_ui = std::env::current_exe()? == installed()?;
+        let bar = bar::create(hwnd)?;
+        let mut compact = 0u32;
+        let mut len = 4;
+        let read = RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(PREFS).as_ptr(),
+            wide(COMPACT_VALUE).as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            std::ptr::from_mut(&mut compact).cast(),
+            &mut len,
+        );
+        VIEW.with_borrow_mut(|v| {
+            v.compact = read == ERROR_SUCCESS && compact == 1;
+            v.bar = bar;
+            v.installed_ui = installed_ui;
+            v.dpi = GetDpiForWindow(hwnd) as _;
+            v.taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        });
+        for (id, name, _, _) in view().buttons() {
+            let b = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(name).as_ptr(),
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                id as _,
+                module,
+                null(),
+            );
+            if b.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        resize(hwnd, GetDpiForWindow(hwnd));
+        let mut screen: RECT = zeroed();
+        let mut window: RECT = zeroed();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            std::ptr::from_mut(&mut screen).cast(),
+            0,
+        ) != 0
+            && GetWindowRect(hwnd, &mut window) != 0
+        {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                screen.left + (screen.right - screen.left - window.right + window.left).max(0) / 2,
+                screen.top + (screen.bottom - screen.top - window.bottom + window.top).max(0) / 2,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        clipboard::start(hwnd);
+        refresh(hwnd);
+        if show && !open_application(&view()) {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        SetTimer(hwnd, 1, 1000, None);
+        let mut msg = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    Ok(())
+}

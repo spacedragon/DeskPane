@@ -1,0 +1,317 @@
+"""Check portal messages on a private bus with a fake desktop and no media devices."""
+from pathlib import Path
+import json
+import os
+import runpy
+import struct
+import subprocess
+import tempfile
+import threading
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from gi.repository import Gio, GLib
+
+helper = Path(__file__).resolve().parents[1] / 'src/linux/portal.py'
+module = runpy.run_path(str(helper))
+Portal, V, ROOT, BUS, CAST, REMOTE = [module[k] for k in ('Portal', 'V', 'ROOT', 'BUS', 'CAST', 'REMOTE')]
+
+
+def method(name, args, reply='o'):
+    inputs = ''.join(f'<arg type="{i}" direction="in"/>' for i in args)
+    output = f'<arg type="{reply}" direction="out"/>' if reply else ''
+    return f'<method name="{name}">{inputs}{output}</method>'
+
+
+def check(home):
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    owner = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                          'RequestName', V('(su)', (BUS, 4)), None, Gio.DBusCallFlags.NONE, 2000, None)
+    assert owner.unpack() == (1,)
+    calls = []
+    reply_devices = 3
+    response_code = 0
+    geometry = {'size': V('(ii)', (1280, 800))}
+    properties = dict(geometry, source_type=V('u', 1))
+    node = 42
+    stream_count = 1
+    versions = {CAST: 4, REMOTE: 2}
+    replacement = None
+
+    def call(connection, sender, path, interface, name, params, invocation):
+        args = params.unpack()
+        calls.append((name, args))
+        if name.startswith('Notify'):
+            invocation.return_value(None)
+            return
+        if name == 'OpenPipeWireRemote':
+            fds = Gio.UnixFDList.new()
+            with open(os.devnull, 'rb') as f:
+                index = fds.append(f.fileno())
+            invocation.return_value_with_unix_fd_list(V('(h)', (index,)), fds)
+            return
+        token = args[-1]['handle_token']
+        handle = ROOT + '/request/' + sender[1:].replace('.', '_') + '/' + token
+        invocation.return_value(V('(o)', (handle,)))
+        results = {}
+        if name == 'CreateSession':
+            results['session_handle'] = V('s', ROOT + '/session/fixture')
+        if name == 'Start':
+            if replacement is not None:
+                results['restore_token'] = replacement
+            if response_code is None:
+                connection.emit_signal(sender, args[0], 'org.freedesktop.portal.Session',
+                                       'Closed', V('(a{sv})', ({},)))
+                return
+            if stream_count is not None:
+                results['streams'] = V('a(ua{sv})', [(node, properties)] * stream_count)
+            if reply_devices is not None:
+                results['devices'] = V('u', reply_devices)
+        connection.emit_signal(sender, handle, 'org.freedesktop.portal.Request', 'Response',
+                               V('(ua{sv})', (response_code if name == 'Start' else 0, results)))
+
+    common = '<property name="version" type="u" access="read"/>' + method('CreateSession', ['a{sv}']) + method('Start', ['o', 's', 'a{sv}'])
+    select = ['o', 'a{sv}']
+    screen = common + method('SelectSources', select) + method('OpenPipeWireRemote', select, 'h')
+    remote = common + method('SelectDevices', select)
+    for op, types in [('KeyboardKeycode', 'iu'), ('PointerButton', 'iu'),
+                      ('PointerMotionAbsolute', 'udd'), ('PointerAxis', 'dd')]:
+        remote += method('Notify' + op, select + list(types), '')
+    xml = f'<node><interface name="{CAST}">{screen}</interface><interface name="{REMOTE}">{remote}</interface></node>'
+    info = Gio.DBusNodeInfo.new_for_xml(xml)
+    # The fake service must dispatch even while the client is in call_sync.
+    context = GLib.MainContext.new()
+    context.push_thread_default()
+    for interface in info.interfaces:
+        bus.register_object(ROOT, interface, call,
+                            lambda conn, sender, path, iface, name: V('u', versions[iface]), None)
+    context.pop_thread_default()
+    loop = GLib.MainLoop.new(context, False)
+    thread = threading.Thread(target=loop.run, daemon=True)
+    thread.start()
+    try:
+        grant = Portal(True)
+        assert grant.size == (1280, 800) and grant.input
+        assert [name for name, _ in calls] == ['CreateSession', 'SelectDevices', 'SelectSources', 'Start']
+        assert calls[1][1][-1]['types'] == 3 and calls[2][1][-1]['types'] == 1
+        assert calls[2][1][-1]['multiple'] is False
+        os.close(grant.pipewire_fd())
+        grant.notify('key', [module['KEYS']['key_a'], 1])
+        grant.notify('key', [30, 0])
+        grant.notify('move', [10, 20])
+        grant.notify('button', [272, 1])
+        grant.notify('wheel', [0., -10.])
+        assert calls[-3][1][2:] == (42, 10., 20.)
+        assert calls[-4][1][2:] == (30, 0)
+        assert all('persist_mode' not in args[-1] for name, args in calls if name.startswith('Select'))
+        replacement = V('s', 'fresh')
+        for ask, interface in [(False, CAST), (True, REMOTE)]:
+            for old in (None, 'previous'):
+                calls.clear()
+                grant = Portal(ask, True, old)
+                assert grant.replacement == 'fresh'
+                selections = [args[-1] for name, args in calls if name.startswith('Select')]
+                assert len(selections) == 1 + int(ask)
+                assert selections[0]['persist_mode'] == 2
+                assert selections[0].get('restore_token') == old
+                if ask:
+                    assert 'persist_mode' not in selections[1] and 'restore_token' not in selections[1]
+            versions[interface] -= 1
+            calls.clear()
+            assert Portal(ask, True, 'previous').replacement is None
+            assert all('restore_token' not in args[-1] and 'persist_mode' not in args[-1]
+                       for name, args in calls if name.startswith('Select'))
+            versions[interface] += 1
+        reply_devices = 1
+        assert Portal(True, True).replacement is None
+        reply_devices = 3
+        replacement = V('s', 'previous')
+        assert Portal(False, True, 'previous').replacement == 'previous'
+        for replacement in (None, V('u', 1), V('s', '')):
+            assert Portal(False, True, 'previous').replacement is None
+        replacement = None
+        for ask, reply_devices in [(True, None), (True, 1), (True, 2), (False, 3)]:
+            limited = Portal(ask)
+            assert not limited.input
+            try:
+                limited.notify('key', [30, 1])
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError('input without full consent')
+        # Run the exact helper over a private bus, including its binary first packet.
+        def first_packet(source_trace=None, ask=True, encoding=None):
+            env = {'PATH': '/usr/bin:/bin', 'HOME': home,
+                   'DBUS_SESSION_BUS_ADDRESS': os.environ['DBUS_SESSION_BUS_ADDRESS'],
+                   'DESKPANE_PORTAL_DIAGNOSTICS': '1'}
+            child = subprocess.run(['/usr/bin/python3', '-I', '-c', helper.read_text()] + (['input'] if ask else []),
+                                   input=b'', capture_output=True, timeout=5, env=env)
+            kind, generation, length = struct.unpack('!cII', child.stdout[:9])
+            assert generation == 0 and length == len(child.stdout) - 9
+            assert (child.returncode == 0) == (kind == b'H')
+            if response_code is None:
+                assert b'deskpane-portal session closed' in child.stderr
+                assert b'deskpane-portal Start ' not in child.stderr
+            else:
+                assert f'deskpane-portal Start {response_code}'.encode() in child.stderr
+            assert b'fixture' not in child.stderr and b'Traceback' not in child.stderr
+            if source_trace:
+                assert f'deskpane-portal source {source_trace}\n'.encode() in child.stderr
+            if encoding:
+                assert f'deskpane-portal source_encoding {encoding}\n'.encode() in child.stderr
+            return kind, child.stdout[9:]
+
+        # A stale credential is consumed exactly once. Never retry a denial
+        # or print the credential. A fresh click starts without it.
+        calls.clear()
+        response_code = 1
+        child = subprocess.run(['/usr/bin/python3', '-I', '-c', helper.read_text(), 'resume'],
+                               input=b'"sensitive-fixture"\n', capture_output=True, timeout=5,
+                               env=dict(os.environ, DESKPANE_PORTAL_DIAGNOSTICS='1'))
+        assert child.stdout[9:] == b'cancelled' and b'sensitive' not in child.stderr + child.stdout
+        assert [name for name, _ in calls] == ['CreateSession', 'SelectSources', 'Start']
+        assert calls[1][1][-1]['restore_token'] == 'sensitive-fixture'
+        reply_devices = 3
+        for response_code, category in [(1, b'cancelled'), (2, b'ended'), (None, b'closed')]:
+            assert first_packet() == (b'E', category)
+        response_code = 0
+        for stream_count, reason in [(None, b'missing_streams'), (0, b'stream_count'), (2, b'stream_count')]:
+            assert first_packet() == (b'E', reason)
+        stream_count = 1
+        for node in (0, 0xffffffff):
+            assert first_packet() == (b'E', b'stream')
+        node = 42
+        for source, encoding in [(V('u', 1), 'uint32'), (V('i', 1), 'other_integer'),
+                                 (V('v', V('u', 1)), 'nested_variant'), (V('t', 1), 'other_integer')]:
+            properties = dict(geometry, source_type=source)
+            kind, payload = first_packet('monitor', encoding=encoding)
+            assert kind == b'H' and json.loads(payload)[-1] is True
+        for source, category in [(V('u', 2), 'window'), (V('u', 4), 'virtual'),
+                                 (V('u', 3), 'unknown'), (V('u', 8), 'unknown'),
+                                 (V('i', -1), 'unknown'), (V('h', 1), 'invalid_type'),
+                                 (V('b', True), 'invalid_type'), (V('d', 1.), 'invalid_type'),
+                                 (V('s', 'fixture'), 'invalid_type')]:
+            properties = dict(geometry, source_type=source)
+            assert first_packet(category) == (b'E', b'source_type')
+        for properties, category in [(geometry, 'missing_video_only'),
+                                     (dict(geometry, source_type=V('u', 0)), 'unspecified_video_only')]:
+            for ask in (True, False):
+                kind, payload = first_packet(category, ask)
+                assert kind == b'H' and json.loads(payload) == [1280, 800, 1280, 800, False]
+            assert not Portal(True).input
+        properties = {'source_type': V('u', 1), 'size': V('ai', [1280, 800])}
+        assert first_packet() == (b'E', b'geometry')
+        for size in [(0, 800), (1, 800), (1280, 1), (2, 16384), (16384, 2), (16385, 800)]:
+            properties = {'size': V('(ii)', size), 'source_type': V('u', 1)}
+            assert first_packet() == (b'E', b'geometry')
+        for size, encoded in [((1279, 799), [1278, 798]), ((1921, 1081), [1280, 720])]:
+            properties = {'size': V('(ii)', size), 'source_type': V('u', 1)}
+            kind, payload = first_packet()
+            assert kind == b'H' and json.loads(payload) == [*encoded, *size, True]
+        for properties in ({'source_type': V('u', 1)}, {}):
+            kind, payload = first_packet()
+            assert kind == b'H' and json.loads(payload) == [1280, 800, 1280, 800, False]
+            assert not Portal(True).input
+
+        # A successful grant does not imply a working PipeWire connection.
+        # Never connect pipewiresrc to a dummy FD. Simulate a pipeline failure
+        # after the real D-Bus FD transfer and check cleanup before any frame.
+        module['Gst'].init(None)
+        media = module['Media'](Portal(False), False)
+        with patch.object(media, 'play', side_effect=RuntimeError('fixture')):
+            try:
+                media.pending.acquire()
+                media.command(b'["video",1,30,"bt709"]')
+                assert media.failed and media.remote_fd is not None
+                os.fstat(media.remote_fd)
+            finally:
+                media.stop(b'V')
+        assert media.remote_fd is None and media.first_video
+
+        # Excess pictures must be refused before encoding, at most 30 per second.
+        module['Gst'].init(None)
+        media = module['Media'](None, False)
+        ok, drop = module['Gst'].PadProbeReturn.OK, module['Gst'].PadProbeReturn.DROP
+        clock = {'now': 100.}
+        none = module['Gst'].CLOCK_TIME_NONE
+        picture = SimpleNamespace(pts=0, offset=0)
+        info = SimpleNamespace(get_buffer=lambda: picture)
+
+        def admit(step, new=True):
+            clock['now'] += step
+            picture.offset += new
+            picture.pts = clock['now'] if new else none
+            return media.admit(None, info, 30)
+
+        with patch.object(module['time'], 'monotonic', side_effect=lambda: clock['now']):
+            media.generation = 7
+            assert [admit(s) for s in (0, .001, .016, .016)] == [ok, ok, drop, ok]
+            assert admit(1) == drop
+            media.encoding, media.unsent = 1, 2
+            assert admit(1) == drop
+            media.sent(6)  # A stale stream cannot return credit.
+            assert admit(1) == drop
+            media.sent(7)
+            assert admit(1) == ok and admit(1) == drop
+            # Idle time is not saved up beyond one late picture.
+            media.encoding = media.unsent = 0
+            assert [admit(s) for s in (60, .002, .002)] == [ok, ok, drop]
+
+            def rate(steps, new=True):
+                count = 0
+                for step in steps:
+                    media.encoding = 0
+                    count += admit(step, new) == ok
+                return count
+            # KWin delivers 30 fps content on a 60 Hz grid. Restarting the
+            # period at each late picture settled at exactly half the rate.
+            assert rate([.05, .0167] * 45) >= 89
+            # A faster source still averages 30 fps.
+            assert 89 <= rate([.0167] * 180) <= 92
+            # Repeats of a static picture flush it, then only keep it alive.
+            # Every gap stays well inside the 1 s capture lease.
+            rate([.05] * 12, False)
+            assert 4 <= rate([.05] * 40, False) <= 5
+            # A changed picture never waits for the slow repeat interval.
+            assert rate([.034]) == 1 and rate([.05] * 8, False) == 8
+            # Nor does one that was refused for lack of credit.
+            rate([.05] * 12, False)
+            media.encoding = 3
+            assert admit(.034) == drop
+            media.encoding = 0
+            assert admit(.05, False) == ok
+            # Unnumbered pictures are never mistaken for repeats.
+            picture.offset = module['Gst'].BUFFER_OFFSET_NONE
+            assert rate([.05] * 30, False) == 30
+            media.encoding = media.unsent = 0
+            for _ in range(5):
+                media.sent(7)
+            assert media.unsent == 0
+            # Credit can return while an IDR restart has no encoder.
+            with patch.object(module['subprocess'], 'Popen', side_effect=RuntimeError('fixture')):
+                for generation, left in [(7, 2), (8, 0)]:
+                    media.encoding, media.unsent = 1, 3
+                    try:
+                        media.video(generation, 30, 'bt709')
+                    except RuntimeError:
+                        pass
+                    media.sent(7)
+                    assert (media.encoding, media.unsent) == (0, left)
+    finally:
+        loop.quit()
+        thread.join(timeout=2)
+
+
+if __name__ == '__main__':
+    with subprocess.Popen(['/usr/bin/dbus-daemon', '--session', '--nofork', '--print-address'],
+                          stdout=subprocess.PIPE, text=True) as daemon:
+        try:
+            address = daemon.stdout.readline().strip()
+            assert address.startswith('unix:')
+            os.environ['DBUS_SESSION_BUS_ADDRESS'] = address
+            with tempfile.TemporaryDirectory() as home:
+                os.environ['HOME'] = home
+                check(home)
+            print('Private portal test passed')
+        finally:
+            daemon.terminate()

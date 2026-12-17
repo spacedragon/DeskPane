@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+*.swp
+*.swo
+
+# Rust
+target/
+host/target/
+**/*.rs.bk
+
+# Swift / Xcode
+client-macos/.build/
+client-macos/.swiftpm/
+client-gpui/swift-bridge/.build/
+client-gpui/swift-bridge/.swiftpm/
+*.xcodeproj/xcuserdata/
+DerivedData/
+
+# Packaging / local build outputs
+dist/
+*.app/
+*.dmg
+
+# Local runtime state / certs / pairing secrets
+.deskpane/
+*.pem
+*.key

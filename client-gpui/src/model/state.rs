@@ -1,0 +1,869 @@
+use std::time::Instant;
+
+use deskpane_protocol::DisplayInfo;
+use serde::{Deserialize, Serialize};
+
+/// Canonical pseudo-device ID for the primary iroh network video stream (`stream_id = 0`).
+pub const NETWORK_VIDEO_DEVICE_ID: &str = "network-stream-0";
+
+/// High-level device availability status (independent from VideoSignal and HostLink).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceStatus {
+    Online,
+    Offline,
+    Connecting,
+}
+
+/// Network transport kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Lan,
+    Tailscale,
+    Iroh,
+}
+
+impl TransportKind {
+    pub fn infer_from_address(addr: &str) -> Self {
+        let trimmed = addr.trim();
+        if trimmed.starts_with(deskpane_iroh::PREFIX) {
+            return Self::Iroh;
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+            let octets = ip.octets();
+            // Tailscale CGNAT range: 100.64.0.0/10
+            if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
+                return Self::Tailscale;
+            }
+        }
+        Self::Lan
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Lan => "局域网",
+            Self::Tailscale => "Tailscale",
+            Self::Iroh => "直连",
+        }
+    }
+}
+
+/// Video signal dimension — kept strictly separate from HostLink per UI design spec §5.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VideoSignal {
+    NoDevice,
+    NoSignal {
+        device_name: Option<String>,
+        reason: Option<String>,
+    },
+    Signal {
+        device_name: String,
+        width: u32,
+        height: u32,
+        fps: f64,
+        pixel_format: String,
+    },
+    Error(String),
+}
+
+impl VideoSignal {
+    pub fn has_signal(&self) -> bool {
+        matches!(self, Self::Signal { .. })
+    }
+
+    pub fn short_tag_zh(&self) -> String {
+        match self {
+            Self::NoDevice => "视频 · 无采集卡".to_string(),
+            Self::NoSignal { .. } => "视频 · 无信号".to_string(),
+            Self::Signal { device_name, .. } => format!("视频 · {device_name} 有信号"),
+            Self::Error(_) => "视频 · 异常".to_string(),
+        }
+    }
+}
+
+/// Host control link dimension — kept strictly separate from VideoSignal per UI design spec §5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostLink {
+    Disconnected,
+    Connecting,
+    Connected {
+        rtt_ms: Option<u64>,
+        transport: TransportKind,
+    },
+    Error(String),
+}
+
+impl HostLink {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        matches!(self, Self::Connecting)
+    }
+
+    pub fn short_tag_zh(&self) -> String {
+        match self {
+            Self::Disconnected => "Host 未连接".to_string(),
+            Self::Connecting => "Host 连接中…".to_string(),
+            Self::Connected { transport, .. } => {
+                format!("Host · {} 已连接", transport.label_zh())
+            }
+            Self::Error(_) => "Host 连接失败".to_string(),
+        }
+    }
+
+    pub fn device_status(&self) -> DeviceStatus {
+        match self {
+            Self::Connected { .. } => DeviceStatus::Online,
+            Self::Connecting => DeviceStatus::Connecting,
+            Self::Disconnected | Self::Error(_) => DeviceStatus::Offline,
+        }
+    }
+}
+
+/// Control state dimension per UI design spec §5.
+/// Invariant: `Controlling` is only active when `VideoSignal::Signal && HostLink::Connected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlState {
+    ViewOnly,
+    Controlling,
+    Paused,
+}
+
+impl ControlState {
+    pub fn effective(
+        desired: Self,
+        video_has_signal: bool,
+        host_connected: bool,
+        host_control_enabled: bool,
+    ) -> Self {
+        match desired {
+            Self::ViewOnly => Self::ViewOnly,
+            Self::Paused => Self::Paused,
+            Self::Controlling => {
+                if video_has_signal && host_connected && host_control_enabled {
+                    Self::Controlling
+                } else {
+                    Self::Paused
+                }
+            }
+        }
+    }
+}
+
+/// Clipboard sync state per UI design spec §5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardSyncState {
+    Off,
+    On { last_synced_at: Option<Instant> },
+}
+
+impl ClipboardSyncState {
+    pub fn is_on(&self) -> bool {
+        matches!(self, Self::On { .. })
+    }
+}
+
+/// Picture scale mode in the session HUD (UI design spec §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleMode {
+    FitWindow,
+    Original1to1,
+}
+
+/// Local cursor presentation strategy (Plan 1 `.remoteOnly` + Plan 2 `.localSynced` reservation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorMode {
+    /// Plan 1: hide local macOS cursor inside active `videoDisplayRect` while controlling.
+    RemoteOnly,
+    /// Plan 2 (reserved): render synced remote cursor shape locally.
+    LocalSynced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalCursorAppearance {
+    SystemDefault,
+    Hidden,
+}
+
+/// Deterministic state machine ensuring the local macOS cursor is NEVER stuck invisible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorPresentationState {
+    pub mode: CursorMode,
+    pub hide_local_cursor_enabled: bool,
+    pub host_connected: bool,
+    pub control_active: bool,
+    pub window_focused: bool,
+    pub pointer_in_video_rect: bool,
+    pub pointer_over_hud: bool,
+}
+
+impl Default for CursorPresentationState {
+    fn default() -> Self {
+        Self {
+            mode: CursorMode::RemoteOnly,
+            hide_local_cursor_enabled: true,
+            host_connected: false,
+            control_active: false,
+            window_focused: false,
+            pointer_in_video_rect: false,
+            pointer_over_hud: false,
+        }
+    }
+}
+
+impl CursorPresentationState {
+    pub fn appearance(&self) -> LocalCursorAppearance {
+        if !self.host_connected
+            || !self.control_active
+            || !self.window_focused
+            || !self.pointer_in_video_rect
+            || self.pointer_over_hud
+        {
+            return LocalCursorAppearance::SystemDefault;
+        }
+        match self.mode {
+            CursorMode::RemoteOnly => {
+                if self.hide_local_cursor_enabled {
+                    LocalCursorAppearance::Hidden
+                } else {
+                    LocalCursorAppearance::SystemDefault
+                }
+            }
+            CursorMode::LocalSynced => LocalCursorAppearance::SystemDefault,
+        }
+    }
+}
+
+/// Fullscreen chrome state machine (mirrors DeskPaneCore.WindowChromeState).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FullscreenChromeState {
+    pub is_fullscreen: bool,
+    pub controls_visible_in_fullscreen: bool,
+}
+
+impl FullscreenChromeState {
+    pub fn titlebar_visible(&self) -> bool {
+        !self.is_fullscreen || self.controls_visible_in_fullscreen
+    }
+
+    pub fn on_enter_fullscreen(&mut self) {
+        self.is_fullscreen = true;
+        self.controls_visible_in_fullscreen = false;
+    }
+
+    pub fn on_exit_fullscreen(&mut self) {
+        self.is_fullscreen = false;
+        self.controls_visible_in_fullscreen = false;
+    }
+
+    pub fn toggle_fullscreen_controls(&mut self) {
+        if self.is_fullscreen {
+            self.controls_visible_in_fullscreen = !self.controls_visible_in_fullscreen;
+        }
+    }
+}
+
+/// Side-effect command emitted by `SessionLifecycle` transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCommand {
+    /// Initiate a Host connection for the given paired host ID.
+    ConnectHost(String),
+    /// Cleanly disconnect the active Host session and release remote input/cursor hooks.
+    DisconnectHost { reason: &'static str },
+    /// Prompt the user to pair a Windows Host before entering desktop control.
+    PromptPairing,
+}
+
+/// Pure, deterministic state machine binding Host connection lifecycle strictly to
+/// the Remote Desktop Session lifecycle:
+/// - App launch / main window standby: never auto-connects.
+/// - Enter Desktop (`Controlling`): auto-connects selected paired Host (or prompts pairing).
+/// - View Only (`ViewOnly`): watches capture card without forcing Host connection;
+///   upgrading to `Controlling` inside the session auto-connects Host on demand.
+/// - Exit Desktop (return to main window / close session window / quit): cleanly disconnects Host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLifecycle {
+    pub session_open: bool,
+    pub host_link: HostLink,
+    pub active_host_id: Option<String>,
+    pub desired_control_state: ControlState,
+}
+
+impl Default for SessionLifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionLifecycle {
+    pub fn new() -> Self {
+        Self {
+            session_open: false,
+            host_link: HostLink::Disconnected,
+            active_host_id: None,
+            desired_control_state: ControlState::ViewOnly,
+        }
+    }
+
+    pub fn is_host_connected_for(&self, host_id: &str) -> bool {
+        self.host_link.is_connected() && self.active_host_id.as_deref() == Some(host_id)
+    }
+
+    pub fn is_host_connecting_for(&self, host_id: &str) -> bool {
+        self.host_link.is_connecting() && self.active_host_id.as_deref() == Some(host_id)
+    }
+
+    pub fn is_host_error_for(&self, host_id: &str) -> bool {
+        matches!(self.host_link, HostLink::Error(_))
+            && self.active_host_id.as_deref() == Some(host_id)
+    }
+
+    pub fn host_link_for(&self, host_id: Option<&str>) -> HostLink {
+        if host_id.is_some() && self.active_host_id.as_deref() == host_id {
+            self.host_link.clone()
+        } else {
+            HostLink::Disconnected
+        }
+    }
+
+    /// Pairing a new Host in standby never preemptively establishes a long-lived session.
+    pub fn on_host_paired(&mut self, _host_id: &str) -> Option<SessionCommand> {
+        None
+    }
+
+    /// User clicked the button that enters the desktop. Requires a paired Host and auto-connects it.
+    pub fn enter_desktop(&mut self, selected_host_id: Option<&str>) -> Option<SessionCommand> {
+        let Some(host_id) = selected_host_id else {
+            return Some(SessionCommand::PromptPairing);
+        };
+        self.session_open = true;
+        self.desired_control_state = ControlState::Controlling;
+        if self.is_host_connected_for(host_id) || self.is_host_connecting_for(host_id) {
+            return None;
+        }
+        self.active_host_id = Some(host_id.to_string());
+        self.host_link = HostLink::Connecting;
+        Some(SessionCommand::ConnectHost(host_id.to_string()))
+    }
+
+    /// User clicked the view-only button. Opens capture-card viewing without forcing a Host connection.
+    pub fn enter_view_only(&mut self) -> Option<SessionCommand> {
+        self.enter_view_only_with_host(None, false)
+    }
+
+    /// Opens a ViewOnly session; when `connect_host` is true (e.g. user selected iroh network
+    /// video in standby), initiates the Host connection so network video/audio can stream while
+    /// keeping keyboard/mouse control disabled (`ViewOnly`).
+    pub fn enter_view_only_with_host(
+        &mut self,
+        selected_host_id: Option<&str>,
+        connect_host: bool,
+    ) -> Option<SessionCommand> {
+        self.session_open = true;
+        self.desired_control_state = ControlState::ViewOnly;
+        if connect_host {
+            return self.connect_in_open_session(selected_host_id);
+        }
+        None
+    }
+
+    /// Initiates a Host connection inside an already-open session without changing `desired_control_state`
+    /// (used when switching from local capture card to iroh network video while in ViewOnly).
+    pub fn connect_in_open_session(
+        &mut self,
+        selected_host_id: Option<&str>,
+    ) -> Option<SessionCommand> {
+        if !self.session_open {
+            return None;
+        }
+        let host_id = selected_host_id?;
+        if self.is_host_connected_for(host_id) || self.is_host_connecting_for(host_id) {
+            return None;
+        }
+        self.active_host_id = Some(host_id.to_string());
+        self.host_link = HostLink::Connecting;
+        Some(SessionCommand::ConnectHost(host_id.to_string()))
+    }
+
+    /// User toggled control state inside a session.
+    /// Enabling `Controlling` inside a `ViewOnly` session auto-connects the selected Host on demand.
+    pub fn set_control_state(
+        &mut self,
+        desired: ControlState,
+        selected_host_id: Option<&str>,
+    ) -> Option<SessionCommand> {
+        match desired {
+            ControlState::Controlling => {
+                let Some(host_id) = selected_host_id else {
+                    self.desired_control_state = ControlState::ViewOnly;
+                    return Some(SessionCommand::PromptPairing);
+                };
+                self.desired_control_state = ControlState::Controlling;
+                if self.session_open
+                    && !self.is_host_connected_for(host_id)
+                    && !self.is_host_connecting_for(host_id)
+                {
+                    self.active_host_id = Some(host_id.to_string());
+                    self.host_link = HostLink::Connecting;
+                    return Some(SessionCommand::ConnectHost(host_id.to_string()));
+                }
+                None
+            }
+            ControlState::ViewOnly | ControlState::Paused => {
+                self.desired_control_state = desired;
+                None
+            }
+        }
+    }
+
+    /// User explicitly clicked retry inside an open session after a connection failure.
+    pub fn retry_connect(&mut self, selected_host_id: Option<&str>) -> Option<SessionCommand> {
+        if !self.session_open {
+            return None;
+        }
+        let host_id = selected_host_id?;
+        self.active_host_id = Some(host_id.to_string());
+        self.host_link = HostLink::Connecting;
+        Some(SessionCommand::ConnectHost(host_id.to_string()))
+    }
+
+    /// User exited desktop (returned to main window, closed session window, or quit app).
+    /// Idempotently resets session state and commands a clean Host disconnect if needed.
+    pub fn exit_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
+        let had_link = self.active_host_id.is_some()
+            || !matches!(self.host_link, HostLink::Disconnected);
+        self.session_open = false;
+        self.desired_control_state = ControlState::ViewOnly;
+        self.host_link = HostLink::Disconnected;
+        self.active_host_id = None;
+        if had_link {
+            Some(SessionCommand::DisconnectHost { reason })
+        } else {
+            None
+        }
+    }
+
+    /// Handles an asynchronous `HostClientEvent::Connecting` notification.
+    /// Ignored if the session was already closed while connecting.
+    pub fn on_host_connecting(&mut self, host_id: &str) -> bool {
+        if !self.session_open {
+            return false;
+        }
+        self.active_host_id = Some(host_id.to_string());
+        self.host_link = HostLink::Connecting;
+        true
+    }
+
+    /// Handles an asynchronous `HostClientEvent::Connected` notification.
+    /// If the user already exited desktop before the handshake finished, requests an immediate disconnect.
+    pub fn on_host_connected(
+        &mut self,
+        host_id: &str,
+        transport: TransportKind,
+    ) -> Option<SessionCommand> {
+        if !self.session_open {
+            self.host_link = HostLink::Disconnected;
+            self.active_host_id = None;
+            return Some(SessionCommand::DisconnectHost {
+                reason: "stale_connect_after_exit",
+            });
+        }
+        self.active_host_id = Some(host_id.to_string());
+        self.host_link = HostLink::Connected {
+            rtt_ms: None,
+            transport,
+        };
+        None
+    }
+
+    /// Handles an unexpected disconnect or connection error.
+    /// Returns `true` if the session is still open and should surface the error to the user.
+    pub fn on_host_disconnected(&mut self, reason: String) -> bool {
+        if !self.session_open {
+            self.host_link = HostLink::Disconnected;
+            self.active_host_id = None;
+            return false;
+        }
+        self.host_link = HostLink::Error(reason);
+        true
+    }
+
+    /// Auto-reconnect only applies inside an open session that wants Control and hit a link error.
+    pub fn should_auto_reconnect(&self, auto_reconnect_enabled: bool) -> bool {
+        auto_reconnect_enabled
+            && self.session_open
+            && self.desired_control_state == ControlState::Controlling
+            && matches!(self.host_link, HostLink::Error(_))
+    }
+}
+
+/// Resolves which display should be active upon connecting to a Host, honoring any locally saved
+/// `selected_display_id` if present in the Host's current display list.
+///
+/// Returns `(effective_display_id, display_id_to_send_to_host)`.
+pub fn resolve_display_selection_on_connect(
+    saved_display_id: Option<&str>,
+    welcome_selected_id: Option<&str>,
+    displays: &[DisplayInfo],
+) -> (Option<String>, Option<String>) {
+    if let Some(saved) = saved_display_id {
+        if displays.iter().any(|d| d.id == saved) {
+            let needs_send = welcome_selected_id != Some(saved);
+            return (
+                Some(saved.to_string()),
+                if needs_send {
+                    Some(saved.to_string())
+                } else {
+                    None
+                },
+            );
+        }
+    }
+    let fallback = welcome_selected_id
+        .map(ToString::to_string)
+        .or_else(|| displays.first().map(|d| d.id.clone()));
+    (fallback, None)
+}
+
+/// User's selected video source preference, persisted independently from live connection
+/// and capture-card hotplug state so a manual choice is never silently overwritten.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VideoSourcePreference {
+    /// Automatic default: prefer external capture card when connected, otherwise
+    /// auto-use iroh network video on connect.
+    #[default]
+    Auto,
+    /// Explicitly selected iroh network video (+ 5ms network audio).
+    /// Even when a USB capture card (e.g. LCC5046B) is attached, entering desktop
+    /// always starts iroh 4K60 video + negotiated audio and never falls back to capture card.
+    NetworkIroh,
+    /// Explicitly selected local video capture device (AVFoundation uniqueID or test pattern).
+    LocalDevice { device_id: String },
+}
+
+/// Describes whether iroh network video can currently be selected in the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkVideoAvailability {
+    /// Selected Host is currently connected via iroh and supports network video streaming.
+    ReadyConnected { host_name: String },
+    /// Selected paired Host uses iroh transport; selecting Network Video arms it for
+    /// automatic start upon entering desktop / connecting (entering the desktop connects automatically).
+    ReadyOnConnect { host_name: String },
+    /// Network video cannot be used right now, with an actionable Chinese reason.
+    Unavailable { reason: String },
+}
+
+impl NetworkVideoAvailability {
+    pub fn is_selectable(&self) -> bool {
+        matches!(self, Self::ReadyConnected { .. } | Self::ReadyOnConnect { .. })
+    }
+
+    pub fn is_connected_ready(&self) -> bool {
+        matches!(self, Self::ReadyConnected { .. })
+    }
+
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+pub fn resolve_network_video_availability(
+    selected_host_name: Option<&str>,
+    selected_host_transport: Option<TransportKind>,
+    selected_host_link: &HostLink,
+    host_supports_video_stream: bool,
+) -> NetworkVideoAvailability {
+    let Some(host_name) = selected_host_name else {
+        return NetworkVideoAvailability::Unavailable {
+            reason: "需先配对 Host".to_string(),
+        };
+    };
+    let transport = selected_host_transport.unwrap_or(TransportKind::Lan);
+    if transport != TransportKind::Iroh {
+        return NetworkVideoAvailability::Unavailable {
+            reason: "当前设备为传统 TLS 连接，需通过自动发现或连接码（Ticket）重新配对以启用网络视频".to_string(),
+        };
+    }
+    if matches!(
+        selected_host_link,
+        HostLink::Connected {
+            transport: TransportKind::Iroh,
+            ..
+        }
+    ) {
+        if host_supports_video_stream {
+            NetworkVideoAvailability::ReadyConnected {
+                host_name: host_name.to_string(),
+            }
+        } else {
+            NetworkVideoAvailability::Unavailable {
+                reason: "当前 Host 未启用网络视频串流".to_string(),
+            }
+        }
+    } else {
+        NetworkVideoAvailability::ReadyOnConnect {
+            host_name: host_name.to_string(),
+        }
+    }
+}
+
+/// Decides whether connecting to a video-capable `iroh` Host should automatically start
+/// LAN/iroh network video streaming (+ network audio).
+pub fn should_auto_select_network_video(
+    preference: &VideoSourcePreference,
+    source_override: Option<&str>,
+    external_capture_card_count: usize,
+    already_network_active: bool,
+) -> bool {
+    if already_network_active {
+        return false;
+    }
+    match source_override {
+        Some("network" | "iroh") => return true,
+        Some("test" | "test4k" | "capture" | "card") => return false,
+        _ => {}
+    }
+    match preference {
+        VideoSourcePreference::NetworkIroh => true,
+        VideoSourcePreference::LocalDevice { .. } => false,
+        VideoSourcePreference::Auto => external_capture_card_count == 0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkSelectAction {
+    /// Host is already connected via iroh and supports streaming — start video (+ audio) now.
+    StartStreamNow { start_audio: bool },
+    /// Host is paired via iroh but not connected yet — pause local capture preview & arm network video.
+    /// When `connect_host` is true (e.g. inside an open ViewOnly session), initiate Host connection.
+    ArmStandby { connect_host: bool },
+    /// Selection rejected because no iroh-capable Host is available.
+    Rejected { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalSelectAction {
+    ActivateLocal {
+        device_id: String,
+        stop_network_stream: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostConnectedVideoAction {
+    StartNetworkStream { start_audio: bool },
+    WarnHostUnsupported,
+    KeepLocal,
+}
+
+/// Deterministic state machine governing Capture Card <-> iroh Network Video switching,
+/// standby arming, hotplug resilience, and reconnect persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoSourceRouter {
+    pub preference: VideoSourcePreference,
+    pub source_override: Option<String>,
+    pub active_video_device_id: Option<String>,
+    pub network_video_active: bool,
+    pub network_audio_active: bool,
+}
+
+impl VideoSourceRouter {
+    /// Initializes video source selection from persisted preference, CLI override,
+    /// paired Host transport, and discovered local devices `(id, is_external, is_test_pattern)`.
+    pub fn new(
+        saved_preference: VideoSourcePreference,
+        source_override: Option<String>,
+        selected_host_is_iroh: bool,
+        devices: &[(&str, bool, bool)],
+    ) -> Self {
+        let pick_external_or_first = || -> Option<String> {
+            devices
+                .iter()
+                .find(|(_, is_ext, _)| *is_ext)
+                .or_else(|| devices.first())
+                .map(|(id, _, _)| (*id).to_string())
+        };
+        let pick_test_or_first = || -> Option<String> {
+            devices
+                .iter()
+                .find(|(_, _, is_test)| *is_test)
+                .or_else(|| devices.first())
+                .map(|(id, _, _)| (*id).to_string())
+        };
+
+        let (preference, active_video_device_id) = match source_override.as_deref() {
+            Some("network" | "iroh") => (
+                VideoSourcePreference::NetworkIroh,
+                Some(NETWORK_VIDEO_DEVICE_ID.to_string()),
+            ),
+            Some("test" | "test4k") => (VideoSourcePreference::Auto, pick_test_or_first()),
+            Some("capture" | "card") => (VideoSourcePreference::Auto, pick_external_or_first()),
+            _ => match &saved_preference {
+                VideoSourcePreference::NetworkIroh if selected_host_is_iroh => (
+                    VideoSourcePreference::NetworkIroh,
+                    Some(NETWORK_VIDEO_DEVICE_ID.to_string()),
+                ),
+                VideoSourcePreference::NetworkIroh => {
+                    // Persisted NetworkIroh, but no iroh Host is currently selected; stay safe on local preview.
+                    (VideoSourcePreference::Auto, pick_external_or_first())
+                }
+                VideoSourcePreference::LocalDevice { device_id } => {
+                    if devices.iter().any(|(id, _, _)| id == &device_id.as_str()) {
+                        (saved_preference.clone(), Some(device_id.clone()))
+                    } else {
+                        (saved_preference.clone(), None)
+                    }
+                }
+                VideoSourcePreference::Auto => (VideoSourcePreference::Auto, pick_external_or_first()),
+            },
+        };
+
+        Self {
+            preference,
+            source_override,
+            active_video_device_id,
+            network_video_active: false,
+            network_audio_active: false,
+        }
+    }
+
+    /// True whenever iroh network video is either actively streaming OR explicitly armed for the
+    /// currently selected iroh Host (pre-connection standby or connecting).
+    pub fn is_network_selected(&self, availability: &NetworkVideoAvailability) -> bool {
+        self.network_video_active
+            || (self.preference == VideoSourcePreference::NetworkIroh
+                && availability.is_selectable())
+    }
+
+    /// True when the user explicitly armed iroh network video in standby / before stream startup.
+    pub fn is_armed_network_standby(&self, availability: &NetworkVideoAvailability) -> bool {
+        !self.network_video_active
+            && self.preference == VideoSourcePreference::NetworkIroh
+            && availability.is_selectable()
+    }
+
+    pub fn select_network_video(
+        &mut self,
+        availability: &NetworkVideoAvailability,
+        session_open: bool,
+        host_connecting: bool,
+        host_supports_audio: bool,
+    ) -> NetworkSelectAction {
+        match availability {
+            NetworkVideoAvailability::Unavailable { reason } => NetworkSelectAction::Rejected {
+                reason: reason.clone(),
+            },
+            NetworkVideoAvailability::ReadyConnected { .. } => {
+                self.preference = VideoSourcePreference::NetworkIroh;
+                self.source_override = None;
+                self.network_video_active = true;
+                self.active_video_device_id = Some(NETWORK_VIDEO_DEVICE_ID.to_string());
+                NetworkSelectAction::StartStreamNow {
+                    start_audio: host_supports_audio && !self.network_audio_active,
+                }
+            }
+            NetworkVideoAvailability::ReadyOnConnect { .. } => {
+                self.preference = VideoSourcePreference::NetworkIroh;
+                self.source_override = None;
+                self.network_video_active = false;
+                self.network_audio_active = false;
+                self.active_video_device_id = Some(NETWORK_VIDEO_DEVICE_ID.to_string());
+                NetworkSelectAction::ArmStandby {
+                    connect_host: session_open && !host_connecting,
+                }
+            }
+        }
+    }
+
+    pub fn select_local_device(&mut self, device_id: &str) -> LocalSelectAction {
+        let stop_network_stream = self.network_video_active || self.network_audio_active;
+        self.preference = VideoSourcePreference::LocalDevice {
+            device_id: device_id.to_string(),
+        };
+        self.source_override = None;
+        self.network_video_active = false;
+        self.network_audio_active = false;
+        self.active_video_device_id = Some(device_id.to_string());
+        LocalSelectAction::ActivateLocal {
+            device_id: device_id.to_string(),
+            stop_network_stream,
+        }
+    }
+
+    pub fn on_host_connected(
+        &mut self,
+        transport: TransportKind,
+        host_supports_video: bool,
+        host_supports_audio: bool,
+        external_capture_card_count: usize,
+    ) -> HostConnectedVideoAction {
+        if self.network_video_active {
+            return HostConnectedVideoAction::KeepLocal;
+        }
+        let wants_network = should_auto_select_network_video(
+            &self.preference,
+            self.source_override.as_deref(),
+            external_capture_card_count,
+            false,
+        );
+        if !wants_network {
+            return HostConnectedVideoAction::KeepLocal;
+        }
+        if transport == TransportKind::Iroh && host_supports_video {
+            self.network_video_active = true;
+            self.active_video_device_id = Some(NETWORK_VIDEO_DEVICE_ID.to_string());
+            HostConnectedVideoAction::StartNetworkStream {
+                start_audio: host_supports_audio && !self.network_audio_active,
+            }
+        } else if self.preference == VideoSourcePreference::NetworkIroh {
+            HostConnectedVideoAction::WarnHostUnsupported
+        } else {
+            HostConnectedVideoAction::KeepLocal
+        }
+    }
+
+    /// Handles Host disconnect or session exit. Stops live network flags while preserving
+    /// the user's explicit `VideoSourcePreference::NetworkIroh` choice for next session.
+    /// Returns `(was_video_active, was_audio_active)`.
+    pub fn on_host_disconnected(&mut self) -> (bool, bool) {
+        let was_video = self.network_video_active;
+        let was_audio = self.network_audio_active;
+        self.network_video_active = false;
+        self.network_audio_active = false;
+        if self.preference == VideoSourcePreference::NetworkIroh {
+            self.active_video_device_id = Some(NETWORK_VIDEO_DEVICE_ID.to_string());
+        } else if self.active_video_device_id.as_deref() == Some(NETWORK_VIDEO_DEVICE_ID) {
+            self.active_video_device_id = None;
+        }
+        (was_video, was_audio)
+    }
+
+    /// Reconciles local device hot-plug list updates without ever clobbering an active
+    /// or standby-armed `NetworkIroh` selection.
+    pub fn on_video_devices_updated(&mut self, device_ids: &[&str]) {
+        if self.network_video_active || self.preference == VideoSourcePreference::NetworkIroh {
+            return;
+        }
+        if let VideoSourcePreference::LocalDevice { device_id } = &self.preference {
+            self.active_video_device_id = device_ids.contains(&device_id.as_str()).then(|| device_id.clone());
+        } else if !self.active_video_device_id.as_deref().is_some_and(|id| device_ids.contains(&id)) {
+            self.active_video_device_id = device_ids.first().map(|s| (*s).to_string());
+        }
+    }
+
+    /// Returns true if an asynchronous bridge video signal/frame event from a local capture
+    /// device should be ignored because NetworkIroh is currently armed or actively streaming.
+    pub fn should_ignore_bridge_video_event(&self, snap_device_id: Option<&str>) -> bool {
+        if self.network_video_active {
+            return snap_device_id.is_some_and(|id| id != NETWORK_VIDEO_DEVICE_ID);
+        }
+        self.active_video_device_id.is_none()
+            || self.active_video_device_id.as_deref() == Some(NETWORK_VIDEO_DEVICE_ID)
+            || snap_device_id.is_some_and(|id| Some(id) != self.active_video_device_id.as_deref())
+    }
+}

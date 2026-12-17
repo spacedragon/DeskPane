@@ -1,0 +1,366 @@
+name: Cut Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, for example 0.2.0 or 0.2.0-beta.1'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release (always on for versions with a suffix such as -beta.1)'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Dry run: build and check the packages, do not create a tag or release'
+        type: boolean
+        default: false
+
+permissions: {}
+
+# One release at a time. A second run waits for the first.
+concurrency:
+  group: cut-release
+  cancel-in-progress: false
+
+# Packages are built from scratch. A cache could carry files from another run.
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  prepare:
+    name: Check version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - name: Validate inputs and refuse existing versions
+        id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        with:
+          script: |
+            const version = process.env.VERSION.trim().replace(/^v/, '');
+            if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/.test(version)) {
+              throw new Error('Version must look like 0.2.0 or 0.2.0-beta.1');
+            }
+            const branch = context.payload.repository.default_branch;
+            if (process.env.DRY_RUN !== 'true' && context.ref !== `refs/heads/${branch}`) {
+              throw new Error(`Releases are cut from ${branch}. Use a dry run on other branches.`);
+            }
+            const tag = `v${version}`;
+            const exists = async (request) => {
+              try {
+                await request;
+                return true;
+              } catch (error) {
+                if (error.status === 404) return false;
+                throw error;
+              }
+            };
+            if (await exists(github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` }))) {
+              throw new Error(`Tag ${tag} already exists`);
+            }
+            if (await exists(github.rest.repos.getReleaseByTag({ ...context.repo, tag }))) {
+              throw new Error(`Release ${tag} already exists`);
+            }
+            core.setOutput('tag', tag);
+            core.setOutput('version', version);
+            core.setOutput('prerelease', String(process.env.PRERELEASE === 'true' || version.includes('-')));
+            core.info(`${tag} from ${context.sha}`);
+
+  macos:
+    name: Package macOS
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Build and package
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./scripts/package-macos-gpui.sh
+
+      - name: Check and archive the app
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          app=DeskPaneGPUI.app
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "$VERSION" ]]
+          for binary in "$app/Contents/MacOS/DeskPaneGPUI" "$app/Contents/Frameworks/libDeskPaneMacBridge.dylib"; do
+            [[ "$(lipo -archs "$binary")" == arm64 ]]
+          done
+          zip="DeskPane-$TAG-macos-arm64.zip"
+          ditto -c -k --norsrc --keepParent "$app" "$zip"
+          shasum -a 256 "$zip" > "$zip.sha256"
+          # The signature must survive packing.
+          ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/unpacked/$app"
+          codesign -dv "$RUNNER_TEMP/unpacked/$app"
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-macos
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Package Windows
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      # Reads TAG and checks that the built program reports the same version.
+      - name: Build and package
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-windows
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Package Linux
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      ZIG_VERSION: 0.15.2
+      ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+      ZIGBUILD_VERSION: 0.25.0
+      ZIGBUILD_SHA256: f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Prepare pinned Zig toolchain
+        run: |
+          set -euo pipefail
+          fetch() { # name, url, sha256
+            curl -fsSL --retry 3 "$2" -o "$RUNNER_TEMP/$1.tar.xz"
+            echo "$3  $RUNNER_TEMP/$1.tar.xz" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/tools/$1"
+            tar -xJf "$RUNNER_TEMP/$1.tar.xz" -C "$RUNNER_TEMP/tools/$1" --strip-components=1
+            echo "$RUNNER_TEMP/tools/$1" >> "$GITHUB_PATH"
+          }
+          fetch zig "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz" "$ZIG_SHA256"
+          fetch zigbuild "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$ZIGBUILD_VERSION/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" "$ZIGBUILD_SHA256"
+
+      - name: Build and package
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./scripts/package-linux.sh
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: Verify packages
+    needs: [prepare, macos, windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout history for the release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/assets
+
+      - name: Verify checksums and write release notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          prev="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          {
+            cat .github/release-notes.md
+            printf '\n## Commits%s\n\n' "${prev:+ since $prev}"
+            git log --no-merges -n 200 --format='- %s (%h)' "${prev:+$prev..}HEAD"
+          } > "$RUNNER_TEMP/assets/notes.md"
+
+          cd "$RUNNER_TEMP/assets"
+          for platform in macos windows linux; do
+            compgen -G "*-$TAG-$platform-*.sha256" > /dev/null || { echo "Missing $platform package" >&2; exit 1; }
+          done
+          cat ./*.sha256 | tr -d '\r' | LC_ALL=C sort -k 2 > SHA256SUMS.txt
+          rm ./*.sha256
+          shasum -a 256 -c SHA256SUMS.txt
+          for f in *.zip *.tar.gz; do
+            grep -q "  $f\$" SHA256SUMS.txt
+            case "$f" in
+              *.zip) unzip -tq "$f"; files="$(unzip -Z1 "$f")" ;;
+              *) files="$(tar -tzf "$f")" ;;
+            esac
+            for notice in LICENSE NOTICE THIRD-PARTY-NOTICES.txt; do
+              grep -qE "(^|/)$notice\$" <<< "$files" || { echo "$f has no $notice" >&2; exit 1; }
+            done
+          done
+          {
+            echo "### DeskPane $TAG"
+            echo '```'
+            wc -c ./*.zip ./*.tar.gz
+            cat SHA256SUMS.txt
+            echo '```'
+            cat notes.md
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: [prepare, verify]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+
+      # Everything is uploaded to a draft first. The tag and the public release
+      # appear only after that succeeded.
+      - name: Create tag and release
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          ASSETS: ${{ runner.temp }}/assets
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const repo = context.repo;
+            const { TAG: tag, ASSETS: dir } = process.env;
+            const prerelease = process.env.PRERELEASE === 'true';
+            const names = fs.readdirSync(dir).filter((name) => name !== 'notes.md');
+
+            // Only a token with write access can see drafts.
+            const releases = await github.paginate(github.rest.repos.listReleases, { ...repo, per_page: 100 });
+            if (releases.some((release) => release.tag_name === tag)) {
+              throw new Error(`A release or draft for ${tag} already exists`);
+            }
+
+            let release;
+            let tagged = false;
+            try {
+              ({ data: release } = await github.rest.repos.createRelease({
+                ...repo,
+                tag_name: tag,
+                target_commitish: context.sha,
+                name: `DeskPane ${tag}`,
+                body: fs.readFileSync(path.join(dir, 'notes.md'), 'utf8'),
+                generate_release_notes: true,
+                draft: true,
+                prerelease,
+              }));
+              for (const name of names) {
+                const data = fs.readFileSync(path.join(dir, name));
+                const { data: asset } = await github.rest.repos.uploadReleaseAsset({
+                  ...repo,
+                  release_id: release.id,
+                  name,
+                  data,
+                  headers: { 'content-type': 'application/octet-stream', 'content-length': data.length },
+                });
+                if (asset.name !== name || asset.size !== data.length || asset.state !== 'uploaded') {
+                  throw new Error(`Upload of ${name} is incomplete`);
+                }
+              }
+              // Fails if the tag exists, so a tag is never moved.
+              await github.rest.git.createRef({ ...repo, ref: `refs/tags/${tag}`, sha: context.sha });
+              tagged = true;
+              const { data: published } = await github.rest.repos.updateRelease({
+                ...repo,
+                release_id: release.id,
+                draft: false,
+                prerelease,
+                make_latest: prerelease ? 'false' : 'true',
+              });
+              core.notice(`Published ${published.html_url}`);
+            } catch (error) {
+              if (release) {
+                const { data: current } = await github.rest.repos.getRelease({ ...repo, release_id: release.id });
+                if (current.draft) {
+                  await github.rest.repos.deleteRelease({ ...repo, release_id: release.id });
+                  if (tagged) await github.rest.git.deleteRef({ ...repo, ref: `tags/${tag}` });
+                  core.info('Removed the unpublished draft');
+                } else {
+                  core.warning(`${tag} was published before the error: ${current.html_url}`);
+                }
+              }
+              throw error;
+            }

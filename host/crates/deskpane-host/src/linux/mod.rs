@@ -1,0 +1,597 @@
+//! Optional KDE Wayland share. No desktop runtime is linked into the
+//! headless Host. The portal's D-Bus connection and PipeWire FD stay in one child.
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use deskpane_media_win::{
+    AudioCaptureConfig, AudioPipelineEvent, ColorMatrix, EncodedAudioFrame, EncodedVideoFrame,
+    EncoderTier, StreamPipelineConfig, StreamPipelineEvent,
+};
+use deskpane_protocol::{
+    AudioCaptureMode, AudioCodec, CaptureTarget, DisplayInfo, KeyCode, MouseButton, VideoCodec,
+    VirtualPoint,
+};
+use serde_json::json;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdout, Command};
+use tokio::sync::{broadcast, mpsc, watch};
+
+use crate::audio_stream::{AudioStreamProducerHandle, AudioStreamProvider};
+use crate::desktop::DesktopBackend;
+use crate::session::HostRuntime;
+use crate::video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider};
+
+mod resume;
+pub(crate) use resume::OnDemand;
+
+const DISPLAY: &str = "portal-monitor";
+const CLOSED: &str = "Linux portal share ended. A new local grant is required";
+
+#[derive(Clone)]
+pub(crate) struct Portal {
+    client: String,
+    input: bool,
+    pub(crate) audio: bool,
+    size: (u32, u32),
+    logical: (u32, u32),
+    commands: mpsc::Sender<String>,
+    closed: watch::Sender<bool>,
+    routes: Arc<Mutex<Routes>>,
+    clipboard: broadcast::Sender<String>,
+}
+
+#[derive(Default)]
+struct Routes {
+    generation: u32,
+    pending_video: Option<StreamPipelineEvent>,
+    pending_audio: Option<AudioPipelineEvent>,
+    video: Option<(u32, VideoSink)>,
+    audio: Option<(u32, u16, mpsc::Sender<AudioPipelineEvent>)>,
+}
+
+impl HostRuntime {
+    /// Local UI/CLI only. Requires exclusive access before accepting connections.
+    pub async fn share_linux_desktop(
+        &mut self,
+        client: &str,
+        input: bool,
+        audio: bool,
+    ) -> Result<(), String> {
+        self.check_share(client)?;
+        let mut command = helper();
+        if input {
+            command.arg("input");
+        }
+        if audio {
+            command.arg("audio");
+        }
+        let portal = Arc::new(Portal::start(command, client, input, audio).await?);
+        self.install_share(portal);
+        Ok(())
+    }
+
+    pub fn enable_on_demand(
+        &mut self,
+        client: &str,
+        input: bool,
+        audio: bool,
+    ) -> Result<(), String> {
+        self.check_share(client)?;
+        self.on_demand = Some(OnDemand::new(
+            &self.store,
+            self.state.get_mut(),
+            client,
+            input,
+            audio,
+        )?);
+        Ok(())
+    }
+
+    fn check_share(&mut self, client: &str) -> Result<(), String> {
+        let state = self.state.get_mut();
+        if !client.starts_with(deskpane_iroh::PREFIX)
+            || !state.control_enabled
+            || !state.paired_clients.iter().any(|p| p.client_id == client)
+        {
+            return Err(
+                "select an already paired iroh device and enable remote control first".into(),
+            );
+        }
+        if self.on_demand.is_some()
+            || self.desktop.simulated()
+            || self.linux_share.is_some()
+            || unsafe { libc::geteuid() } == 0
+        {
+            return Err("portal sharing requires a fresh, non-simulated ordinary-user Host".into());
+        }
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+        if !desktop_mode(
+            &desktop,
+            &wayland,
+            &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+            std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some(),
+        ) {
+            return Err("sharing requires a KDE Wayland Desktop Mode session. Gaming Mode and headless sessions are unsupported".into());
+        }
+        Ok(())
+    }
+
+    fn install_share(&mut self, portal: Arc<Portal>) {
+        self.desktop = portal.clone();
+        self.video_stream_provider = Some(portal.clone());
+        self.audio_stream_provider = portal
+            .audio
+            .then(|| portal.clone() as Arc<dyn AudioStreamProvider>);
+        self.linux_share = Some(portal);
+    }
+
+    pub(crate) fn end_linux_share(&self, client: Option<&str>) {
+        if let Some(policy) = &self.on_demand {
+            policy.stop(client);
+        }
+        if let Some(share) = &self.linux_share {
+            if client.is_none_or(|id| id == share.client) {
+                share.close();
+            }
+        }
+    }
+}
+
+fn desktop_mode(desktop: &str, wayland: &str, session: &str, gamescope: bool) -> bool {
+    desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE"))
+        && !desktop.to_ascii_lowercase().contains("gamescope")
+        && session == "wayland"
+        && wayland.starts_with("wayland-")
+        && !gamescope
+}
+
+fn helper() -> Command {
+    let mut cmd = Command::new("/usr/bin/python3");
+    cmd.env_remove("G_DBUS_DEBUG");
+    cmd.args(["-I", "-c", include_str!("portal.py")]);
+    cmd
+}
+
+async fn packet(reader: &mut ChildStdout) -> std::io::Result<(u8, u32, Vec<u8>)> {
+    let kind = reader.read_u8().await?;
+    let generation = reader.read_u32().await?;
+    let len = reader.read_u32().await? as usize;
+    if len == 0 || len > 2_000_000 {
+        return Err(std::io::Error::other("invalid media packet size"));
+    }
+    let mut data = vec![0; len];
+    reader.read_exact(&mut data).await?;
+    Ok((kind, generation, data))
+}
+
+// Startup is a small, separate protocol. Never interpolate untrusted bytes,
+// geometry, JSON errors or portal responses into the user-visible error.
+async fn handshake(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> Result<(u32, u32, u32, u32, bool), &'static str> {
+    let kind = reader.read_u8().await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => "portal_helper_no_packet",
+        _ => "portal_helper_read_failed",
+    })?;
+    let mut header = [0; 8];
+    reader
+        .read_exact(&mut header)
+        .await
+        .map_err(|_| "portal_header_truncated")?;
+    let len = u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
+    if !matches!(kind, b'H' | b'E') || header[..4] != [0; 4] || !(1..=256).contains(&len) {
+        return Err("portal_header_invalid");
+    }
+    let mut payload = [0; 256];
+    let data = &mut payload[..len];
+    reader
+        .read_exact(data)
+        .await
+        .map_err(|_| "portal_payload_truncated")?;
+    if kind == b'E' {
+        return Err(match &*data {
+            b"cancelled" => "portal_cancelled",
+            b"closed" => "portal_session_closed",
+            b"ended" => "portal_request_ended",
+            b"request" => "portal_request_failed",
+            b"stream" => "portal_stream_invalid",
+            b"missing_streams" => "portal_streams_missing",
+            b"stream_count" => "portal_stream_count_invalid",
+            b"source_type" => "portal_source_type_invalid",
+            b"geometry" => "portal_geometry_invalid",
+            b"preflight" => "portal_media_preflight_failed",
+            _ => "portal_helper_failed",
+        });
+    }
+    let (w, h, x, y, granted): (u32, u32, u32, u32, bool) =
+        serde_json::from_slice(data).map_err(|_| "portal_payload_invalid")?;
+    if !(2..=1280).contains(&w)
+        || !(2..=800).contains(&h)
+        || w & 1 != 0
+        || h & 1 != 0
+        || !(w..=16384).contains(&x)
+        || !(h..=16384).contains(&y)
+    {
+        return Err("portal_geometry_invalid");
+    }
+    Ok((w, h, x, y, granted))
+}
+
+enum Consent<'a> {
+    Once,
+    Remember(Option<&'a str>),
+}
+
+impl Portal {
+    async fn start(cmd: Command, client: &str, input: bool, audio: bool) -> Result<Self, String> {
+        Ok(Self::launch(cmd, client, input, audio, Consent::Once)
+            .await?
+            .0)
+    }
+
+    async fn launch(
+        mut cmd: Command,
+        client: &str,
+        input: bool,
+        audio: bool,
+        consent: Consent<'_>,
+    ) -> Result<(Self, Option<String>), String> {
+        use std::process::Stdio;
+        // Do not leave a pending consent dialog behind if the Host terminates.
+        let parent = std::process::id();
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            });
+        }
+        if matches!(consent, Consent::Remember(_)) {
+            cmd.arg("resume");
+        }
+        let mut child = cmd
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| "portal_helper_spawn_failed")?;
+        let mut reader = child.stdout.take().unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        let startup = async {
+            if let Consent::Remember(token) = consent {
+                writer
+                    .write_all(format!("{}\n", json!(token)).as_bytes())
+                    .await
+                    .map_err(|_| "portal_pipe_failed")?;
+            }
+            let geometry = handshake(&mut reader).await?;
+            let token = if matches!(consent, Consent::Remember(_)) {
+                let (b'R', 0, bytes) = packet(&mut reader)
+                    .await
+                    .map_err(|_| "portal_pipe_failed")?
+                else {
+                    return Err("portal_pipe_failed");
+                };
+                serde_json::from_slice::<Option<String>>(&bytes)
+                    .map_err(|_| "portal_pipe_failed")?
+            } else {
+                None
+            };
+            Ok((geometry, token))
+        };
+        let ((w, h, x, y, granted), replacement) =
+            tokio::time::timeout(Duration::from_secs(90), startup)
+                .await
+                .map_err(|_| "portal_handshake_timeout")
+                .and_then(|result| result)
+                .inspect_err(|category| {
+                    if std::env::var("DESKPANE_PORTAL_DIAGNOSTICS").as_deref() == Ok("1") {
+                        eprintln!("deskpane-portal handshake {category}");
+                    }
+                })?;
+        let (commands, mut rx) = mpsc::channel::<String>(128);
+        let (closed, mut stop) = watch::channel(false);
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let share = Self {
+            client: client.into(),
+            input: input && granted,
+            audio,
+            size: (w, h),
+            logical: (x, y),
+            commands,
+            closed: closed.clone(),
+            routes: routes.clone(),
+            clipboard: broadcast::channel(1).0,
+        };
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let receive = async {
+                while let Ok((kind, generation, bytes)) = packet(&mut reader).await {
+                    let ts = started.elapsed().as_micros() as u64;
+                    routes
+                        .lock()
+                        .unwrap()
+                        .deliver(kind, generation, bytes, (w, h), ts);
+                }
+            };
+            let send = async {
+                while let Some(line) = rx.recv().await {
+                    if writer.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = stop.changed() => (),
+                _ = receive => (),
+                _ = send => (),
+            }
+            closed.send_replace(true);
+            let _ = child.kill().await;
+        });
+        Ok((share, replacement))
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        !*self.closed.borrow()
+    }
+    pub(crate) fn active_streams(&self) -> (bool, bool) {
+        let routes = self.routes.lock().unwrap();
+        (
+            routes.video.is_some() && routes.pending_video.is_none(),
+            routes.audio.is_some() && routes.pending_audio.is_none(),
+        )
+    }
+
+    pub(crate) fn allows(&self, id: &str) -> bool {
+        self.client == id && self.live()
+    }
+    fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    fn send(&self, command: serde_json::Value) -> Result<(), String> {
+        if !self.live() {
+            return Err(CLOSED.into());
+        }
+        // A lost button-up or stop command is not recoverable. Revoke the whole share.
+        self.commands.try_send(format!("{command}\n")).map_err(|_| {
+            self.close();
+            CLOSED.into()
+        })
+    }
+
+    fn input(&self, event: serde_json::Value) -> Result<(), String> {
+        if !self.input || !self.active_streams().0 {
+            return Err("input requires a local device grant and active video".into());
+        }
+        self.send(event)
+    }
+}
+
+impl Routes {
+    fn deliver(&mut self, kind: u8, generation: u32, bytes: Vec<u8>, size: (u32, u32), ts: u64) {
+        // Replaced producers can still have packets buffered in the pipe.
+        match kind {
+            b'I' | b'V' => {
+                let Some((id, sink)) = &self.video else {
+                    return;
+                };
+                if *id != generation {
+                    return;
+                }
+                if let Some(started) = self.pending_video.take() {
+                    sink.push(started);
+                }
+                sink.push(StreamPipelineEvent::Capture {
+                    acquire: Default::default(),
+                    polled_at: Instant::now(),
+                    desktop_id: 1,
+                    idle: false,
+                    reused: false,
+                    wait_us: 0,
+                    convert_us: 0,
+                    encode_us: 0,
+                    target_bps: 3_500_000,
+                    rate: (false, None),
+                });
+                sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+                    recovery: Default::default(),
+                    codec: VideoCodec::H264,
+                    is_idr: kind == b'I',
+                    capture_ts_us: ts,
+                    width: size.0,
+                    height: size.1,
+                    annex_b: bytes,
+                }));
+            }
+            b'A' => {
+                let Some((id, stream_id, tx)) = &self.audio else {
+                    return;
+                };
+                if *id != generation {
+                    return;
+                }
+                if let Some(started) = self.pending_audio.take() {
+                    let _ = tx.try_send(started);
+                }
+                let _ = tx.try_send(AudioPipelineEvent::Frame(EncodedAudioFrame {
+                    stream_id: *stream_id,
+                    codec: AudioCodec::Opus,
+                    capture_ts_us: ts,
+                    sample_rate: 48000,
+                    channels: 2,
+                    frame_samples_per_channel: 240,
+                    payload: bytes,
+                    input_peak_linear: 0.0,
+                }));
+            }
+            _ => (),
+        }
+    }
+}
+
+struct Producer(Portal, u32);
+impl VideoStreamProducerHandle for Producer {
+    fn request_idr(&self) {
+        let _ = self.0.send(json!(["idr"]));
+    }
+    fn stop(&self) {
+        let mut routes = self.0.routes.lock().unwrap();
+        if routes.video.as_ref().is_some_and(|v| v.0 == self.1) {
+            routes.video = None;
+            routes.pending_video = None;
+            let _ = self.0.send(json!(["stop_video"]));
+        }
+    }
+}
+impl AudioStreamProducerHandle for Producer {
+    fn stop(&self) {
+        let mut routes = self.0.routes.lock().unwrap();
+        if routes.audio.as_ref().is_some_and(|v| v.0 == self.1) {
+            routes.audio = None;
+            routes.pending_audio = None;
+            let _ = self.0.send(json!(["stop_audio"]));
+        }
+    }
+}
+
+impl VideoStreamProvider for Portal {
+    fn start_stream(
+        &self,
+        config: StreamPipelineConfig,
+        mut sink: VideoSink,
+    ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+        if !matches!(&config.target, CaptureTarget::Display {display_id} if display_id == DISPLAY)
+            || (!config.codec_prefs.is_empty() && !config.codec_prefs.contains(&VideoCodec::H264))
+        {
+            return Err("Linux portal supports H.264 on the selected monitor only".into());
+        }
+        let fps = config.max_fps.clamp(15, 30);
+        let matrix = match config.color_matrix {
+            ColorMatrix::Bt601FullRange => "smpte170m",
+            ColorMatrix::Bt709FullRange => "bt709",
+        };
+        let mut routes = self.routes.lock().unwrap();
+        routes.generation = routes.generation.wrapping_add(1);
+        let id = routes.generation;
+        // Return capture credit as frames leave the send queue. At most three
+        // are outstanding, so this cannot fill the command channel by itself.
+        let (commands, closed) = (self.commands.clone(), self.closed.clone());
+        let sent = format!("{}\n", json!(["sent", id]));
+        sink.on_release(move || {
+            if commands.try_send(sent.clone()).is_err() {
+                closed.send_replace(true);
+            }
+        });
+        self.send(json!(["video", id, fps, matrix]))?;
+        // Only report Running once the encoder delivers a packet.
+        routes.pending_video = Some(StreamPipelineEvent::Started {
+            stream_id: config.stream_id,
+            codec: VideoCodec::H264,
+            tier: EncoderTier::X264,
+            width: self.size.0,
+            height: self.size.1,
+            fps,
+        });
+        routes.video = Some((id, sink));
+        Ok(Box::new(Producer(self.clone(), id)))
+    }
+}
+
+impl AudioStreamProvider for Portal {
+    fn start_stream(
+        &self,
+        config: AudioCaptureConfig,
+        tx: mpsc::Sender<AudioPipelineEvent>,
+    ) -> Result<Box<dyn AudioStreamProducerHandle>, String> {
+        if !self.audio
+            || config.capture_mode != AudioCaptureMode::SystemAll
+            || (
+                config.sample_rate,
+                config.channels,
+                config.frame_duration_ms,
+            ) != (48000, 2, 5)
+        {
+            return Err("requires local system audio consent and 48 kHz stereo, 5 ms Opus".into());
+        }
+        let mut routes = self.routes.lock().unwrap();
+        routes.generation = routes.generation.wrapping_add(1);
+        let id = routes.generation;
+        self.send(json!(["audio", id, config.bitrate_bps]))?;
+        routes.pending_audio = Some(AudioPipelineEvent::Started {
+            stream_id: config.stream_id,
+            codec: AudioCodec::Opus,
+            sample_rate: 48000,
+            channels: 2,
+            frame_duration_ms: 5,
+            bitrate_bps: config.bitrate_bps,
+            device_name: "Authorized output monitor".into(),
+        });
+        routes.audio = Some((id, config.stream_id, tx));
+        Ok(Box::new(Producer(self.clone(), id)))
+    }
+}
+
+impl DesktopBackend for Portal {
+    fn desktop_control_supported(&self) -> bool {
+        self.input && self.live()
+    }
+    fn clipboard_supported(&self) -> bool {
+        false
+    }
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        if !self.live() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![DisplayInfo {
+            id: DISPLAY.into(),
+            name: "Shared monitor".into(),
+            x: 0,
+            y: 0,
+            width: self.logical.0,
+            height: self.logical.1,
+            dpi_scale: 1.0,
+            is_primary: true,
+        }])
+    }
+    fn inject_key(&self, key: KeyCode, pressed: bool, _repeat: bool) -> Result<(), String> {
+        self.input(json!(["key", key, u8::from(pressed)]))
+    }
+    fn inject_mouse_move(&self, point: VirtualPoint) -> Result<(), String> {
+        let x = point.desktop_x.clamp(0, self.logical.0 as i32 - 1);
+        let y = point.desktop_y.clamp(0, self.logical.1 as i32 - 1);
+        self.input(json!(["move", x, y]))
+    }
+    fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {
+        let code = match button {
+            MouseButton::Left => 272,
+            MouseButton::Right => 273,
+            MouseButton::Middle => 274,
+            MouseButton::X1 => 275,
+            MouseButton::X2 => 276,
+        };
+        self.input(json!(["button", code, u8::from(pressed)]))
+    }
+    fn inject_mouse_wheel(&self, dx: i32, dy: i32) -> Result<(), String> {
+        self.input(json!(["wheel", dx as f64 / 12., -(dy as f64) / 12.]))
+    }
+    fn set_clipboard_text(&self, _: &str) -> Result<(), String> {
+        Err("Linux clipboard unavailable".into())
+    }
+    fn get_clipboard_text(&self) -> Result<Option<String>, String> {
+        Err("Linux clipboard unavailable".into())
+    }
+    fn subscribe_clipboard_changes(&self) -> broadcast::Receiver<String> {
+        self.clipboard.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests;

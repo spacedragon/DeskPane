@@ -1,0 +1,1166 @@
+//! Standalone terminal window for one paired Host. Each tab owns a connection
+//! and a shell, and none of them touches the graphical session.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::bridge::NativeBridge;
+use crate::model::store::PairedHostRecord;
+use crate::model::terminal::{
+    CellPosition, CellRun, DEFAULT_BG, DEFAULT_FG, TerminalEmulator, TerminalModifiers,
+    describe_refusal, encode_paste, encode_terminal_key, refusal_ends_shell,
+};
+use crate::transport::{
+    HostTransport, InputRejected, TerminalClientEvent, TerminalConnection, TerminalEvent,
+    TerminalResumeState,
+};
+use crate::ui::theme::tokens;
+
+const KEY_CONTEXT: &str = "DeskPaneTerminal";
+const FONT_FAMILY: &str = crate::ui::chrome::MONOSPACE;
+const DEFAULT_FONT_SIZE: f32 = 13.0;
+const TAB_BAR_HEIGHT: f32 = 42.0;
+const TOOLBAR_HEIGHT: f32 = 38.0;
+const STATUS_HEIGHT: f32 = 25.0;
+const PADDING_X: f32 = 12.0;
+const PADDING_Y: f32 = 10.0;
+/// Until the window has been laid out once.
+const INITIAL_SIZE: (u16, u16) = (100, 30);
+/// A window being dragged changes size many times, and every change makes a
+/// Windows console repaint its whole screen.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+
+/// The window framework uses Tab to move focus and Copy for selected labels.
+/// In a terminal those keys belong to the shell. Call once at startup.
+pub fn bind_terminal_keys(cx: &mut App) {
+    cx.bind_keys(
+        ["tab", "shift-tab", "cmd-c", "ctrl-c"]
+            .map(|key| KeyBinding::new(key, NoAction {}, Some(KEY_CONTEXT))),
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalStatus {
+    Connecting,
+    Online,
+    Reconnecting,
+    Exited,
+    Error,
+}
+
+impl TerminalStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "连接中",
+            Self::Online => "已连接",
+            Self::Reconnecting => "断线恢复中",
+            Self::Exited => "已退出",
+            Self::Error => "已断开",
+        }
+    }
+
+    fn color(self) -> u32 {
+        match self {
+            Self::Connecting | Self::Reconnecting => tokens::WARNING_BRIGHT,
+            Self::Online => tokens::SUCCESS_BRIGHT,
+            Self::Exited => 0xA1A1AA,
+            Self::Error => 0xF87171,
+        }
+    }
+}
+
+struct TerminalTab {
+    used: Instant,
+    id: u64,
+    title: String,
+    connection: TerminalConnection,
+    emulator: TerminalEmulator,
+    status: TerminalStatus,
+    detail: String,
+    /// Present while the Host may still have this tab's shell.
+    session_id: Option<String>,
+    last_output_seq: u64,
+    retention: Duration,
+    lost_at: Option<Instant>,
+    attempts: u32,
+    /// (anchor, head), both included. Head is None until the mouse moves.
+    selection: Option<(CellPosition, Option<CellPosition>)>,
+    reconnect: Option<Task<()>>,
+    resize: Option<Task<()>>,
+    _events: Task<()>,
+}
+
+impl TerminalTab {
+    fn selected(&self) -> Option<(CellPosition, CellPosition)> {
+        let (anchor, head) = self.selection?;
+        let head = head?;
+        Some((anchor.min(head), anchor.max(head)))
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selected()?;
+        Some(self.emulator.selection_text(start, end))
+    }
+
+    /// Resumes the shell if there is one, otherwise starts a new one.
+    fn connect(&mut self) {
+        self.reconnect = None;
+        let resume = self
+            .session_id
+            .clone()
+            .map(|session_id| TerminalResumeState {
+                session_id,
+                after_output_seq: self.last_output_seq,
+            });
+        self.connection.connect(self.emulator.size(), resume);
+    }
+}
+
+pub struct TerminalWorkspaceView {
+    host: PairedHostRecord,
+    client_id: String,
+    client_name: String,
+    transport: Arc<dyn HostTransport>,
+    tabs: Vec<TerminalTab>,
+    active_tab: usize,
+    next_tab_id: u64,
+    focus_handle: FocusHandle,
+    font_size: f32,
+    /// Text an input method is still composing. It has not been sent.
+    marked_text: Option<String>,
+    notice: Option<String>,
+    grid: Option<Grid>,
+    selecting: bool,
+    scroll_remainder: f32,
+}
+
+/// Where the cells were last painted.
+#[derive(Clone, Copy, PartialEq)]
+struct Grid {
+    bounds: Bounds<Pixels>,
+    cell: Size<Pixels>,
+}
+
+impl Grid {
+    fn size(&self) -> (u16, u16) {
+        let cells = |length: Pixels, cell: Pixels, min: f32, max: f32| {
+            (length / cell).floor().clamp(min, max) as u16
+        };
+        // The limits are those of the protocol, or tighter.
+        (
+            cells(self.bounds.size.width, self.cell.width, 20.0, 500.0),
+            cells(self.bounds.size.height, self.cell.height, 5.0, 200.0),
+        )
+    }
+
+    fn origin(&self, (row, col): CellPosition) -> Point<Pixels> {
+        point(
+            self.bounds.origin.x + self.cell.width * f32::from(col),
+            self.bounds.origin.y + self.cell.height * f32::from(row),
+        )
+    }
+
+    fn span(&self, at: CellPosition, width: u16) -> Bounds<Pixels> {
+        Bounds {
+            origin: self.origin(at),
+            size: size(self.cell.width * f32::from(width), self.cell.height),
+        }
+    }
+
+    fn cell_at(&self, position: Point<Pixels>) -> CellPosition {
+        let (cols, rows) = self.size();
+        let offset = position - self.bounds.origin;
+        let index = |offset: Pixels, cell: Pixels, count: u16| {
+            (offset / cell).floor().clamp(0.0, f32::from(count - 1)) as u16
+        };
+        (
+            index(offset.y, self.cell.height, rows),
+            index(offset.x, self.cell.width, cols),
+        )
+    }
+}
+
+/// Everything one frame paints, read from the emulator in one go.
+struct Frame {
+    grid: Grid,
+    font_size: Pixels,
+    rows: Vec<Vec<CellRun>>,
+    selection: Option<(CellPosition, CellPosition)>,
+    cursor: Option<CellPosition>,
+    focused: bool,
+    marked: Option<(CellPosition, String)>,
+}
+
+fn terminal_font() -> Font {
+    font(FONT_FAMILY)
+}
+
+impl TerminalWorkspaceView {
+    pub fn new(
+        host: PairedHostRecord,
+        client_id: String,
+        client_name: String,
+        transport: Arc<dyn HostTransport>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let mut view = Self {
+            host,
+            client_id,
+            client_name,
+            transport,
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab_id: 1,
+            focus_handle,
+            font_size: DEFAULT_FONT_SIZE,
+            marked_text: None,
+            notice: None,
+            grid: None,
+            selecting: false,
+            scroll_remainder: 0.0,
+        };
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && let Some(tab) = this.active_tab_mut() {
+                tab.used = Instant::now();
+                cx.notify();
+            }
+        }).detach();
+        view.add_tab(cx);
+        view
+    }
+
+    fn add_tab(&mut self, cx: &mut Context<Self>) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let (connection, events) = TerminalConnection::new(
+            self.host.clone(),
+            self.client_id.clone(),
+            self.client_name.clone(),
+            self.transport.clone(),
+        );
+        let events = cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let alive = this
+                    .update(cx, |view, cx| view.handle_event(id, event, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+        let (cols, rows) = self.grid.map_or(INITIAL_SIZE, |grid| grid.size());
+        let mut tab = TerminalTab {
+            used: Instant::now(),
+            id,
+            title: format!("终端 {id}"),
+            connection,
+            emulator: TerminalEmulator::new(cols, rows),
+            status: TerminalStatus::Connecting,
+            detail: "正在建立独立加密连接".into(),
+            session_id: None,
+            last_output_seq: 0,
+            retention: Duration::ZERO,
+            lost_at: None,
+            attempts: 0,
+            selection: None,
+            reconnect: None,
+            resize: None,
+            _events: events,
+        };
+        tab.connect();
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, cx);
+    }
+
+    // The macOS Dock menu is the only caller of these two.
+    #[cfg(target_os = "macos")]
+    pub(super) fn recent_online(&self) -> Option<(&PairedHostRecord, u64, Instant)> {
+        let tab = self.tabs.iter().filter(|t| t.status == TerminalStatus::Online).max_by_key(|t| t.used)?;
+        Some((&self.host, tab.id, tab.used))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn select_online(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id && t.status == TerminalStatus::Online) else { return false };
+        if index == self.active_tab {
+            self.tabs[index].used = Instant::now();
+            cx.notify();
+            return true;
+        }
+        self.activate(index, cx);
+        true
+    }
+
+    fn active_tab(&self) -> Option<&TerminalTab> {
+        self.tabs.get(self.active_tab)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut TerminalTab> {
+        self.tabs.get_mut(self.active_tab)
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut TerminalTab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.tabs.len() {
+            self.active_tab = index;
+            self.tabs[index].used = Instant::now();
+            self.marked_text = None;
+            self.notice = None;
+            self.selecting = false;
+            self.scroll_remainder = 0.0;
+            cx.notify();
+        }
+    }
+
+    fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        // Dropping the connection ends the remote shell.
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            window.remove_window();
+            return;
+        }
+        if index < self.active_tab {
+            self.active_tab -= 1;
+            cx.notify();
+        } else if index == self.active_tab {
+            self.activate(index.min(self.tabs.len() - 1), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn handle_event(&mut self, id: u64, event: TerminalEvent, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab_mut(id) else {
+            return;
+        };
+        if !tab.connection.is_current(event.generation) {
+            return;
+        }
+        match event.event {
+            TerminalClientEvent::Connecting => {
+                if tab.lost_at.is_none() {
+                    tab.status = TerminalStatus::Connecting;
+                    tab.detail = "正在建立独立加密连接".into();
+                }
+            }
+            TerminalClientEvent::Ready(welcome) => {
+                if !welcome.resumed {
+                    tab.emulator.reset();
+                    tab.selection = None;
+                    tab.last_output_seq = 0;
+                }
+                tab.session_id = Some(welcome.session_id);
+                tab.retention = Duration::from_millis(welcome.retention_ms);
+                tab.lost_at = None;
+                tab.attempts = 0;
+                tab.status = TerminalStatus::Online;
+                tab.detail = if welcome.resumed {
+                    "已重新认证并恢复原终端".into()
+                } else {
+                    "独立加密连接，普通用户权限".into()
+                };
+                // The window may have changed size during the handshake.
+                let (cols, rows) = tab.emulator.size();
+                if (cols, rows) != (welcome.cols, welcome.rows) {
+                    tab.connection.resize(cols, rows);
+                }
+            }
+            TerminalClientEvent::Output {
+                seq,
+                bytes,
+                truncated,
+            } => {
+                if seq <= tab.last_output_seq {
+                    return;
+                }
+                tab.last_output_seq = seq;
+                let selected = tab.selected_text();
+                if truncated {
+                    tab.emulator.reset();
+                    tab.detail = "断线期间输出超过缓冲上限，仅保留最近部分".into();
+                }
+                let replies = tab.emulator.process(&bytes);
+                if !replies.is_empty() {
+                    let _ = tab.connection.send_input(&replies);
+                }
+                // A selection names cells. Drop it once they show other text.
+                if selected.is_some() && tab.selected_text() != selected {
+                    tab.selection = None;
+                }
+                // Nothing of a background tab's screen is visible.
+                if self.active_tab().is_some_and(|tab| tab.id != id) {
+                    return;
+                }
+            }
+            TerminalClientEvent::Exit(exit) => {
+                tab.status = TerminalStatus::Exited;
+                tab.detail = match exit.exit_code {
+                    Some(code) => format!("Shell 已结束（退出代码 {code}）"),
+                    None => format!("Shell 已结束：{}", exit.reason),
+                };
+                tab.session_id = None;
+                tab.lost_at = None;
+            }
+            TerminalClientEvent::Disconnected {
+                reason,
+                code,
+                retryable,
+            } => {
+                let lost_at = *tab.lost_at.get_or_insert_with(Instant::now);
+                let delay = Duration::from_secs(1 << tab.attempts.min(3)).min(MAX_RECONNECT_DELAY);
+                let in_time = lost_at.elapsed() + delay < tab.retention;
+                if retryable && tab.session_id.is_some() && in_time {
+                    tab.attempts += 1;
+                    tab.status = TerminalStatus::Reconnecting;
+                    tab.detail = format!(
+                        "{reason}，{} 秒后自动恢复；断线期间的输入不会发送",
+                        delay.as_secs()
+                    );
+                    tab.reconnect = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(tab) = view.tab_mut(id) {
+                                tab.detail = "正在使用已配对身份重新认证".into();
+                                tab.connect();
+                                cx.notify();
+                            }
+                        });
+                    }));
+                } else {
+                    tab.status = TerminalStatus::Error;
+                    tab.detail = match code {
+                        Some(code) => {
+                            if refusal_ends_shell(code) {
+                                tab.session_id = None;
+                            }
+                            describe_refusal(code, &reason)
+                        }
+                        None => reason,
+                    };
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn reconnect_active(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.status = TerminalStatus::Connecting;
+            tab.detail = if tab.session_id.is_some() {
+                "正在恢复原终端".into()
+            } else {
+                "正在启动新的 Shell".into()
+            };
+            // Counts as a new loss, so automatic recovery starts over.
+            tab.lost_at = None;
+            tab.attempts = 0;
+            tab.connect();
+        }
+        cx.notify();
+    }
+
+    /// Called while laying out, so the first frame after a window change
+    /// already has the new number of rows and columns.
+    fn layout(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) -> Frame {
+        let font_size = px(self.font_size);
+        let text = window.text_system();
+        let font_id = text.resolve_font(&terminal_font());
+        let cell = size(
+            text.ch_advance(font_id, font_size)
+                .unwrap_or(font_size * 0.6),
+            (text.ascent(font_id, font_size) + text.descent(font_id, font_size).abs()).ceil(),
+        );
+        let grid = Grid { bounds, cell };
+        self.grid = Some(grid);
+        let focused = self.focus_handle.is_focused(window) && window.is_window_active();
+        let marked = self.marked_text.clone();
+        let mut frame = Frame {
+            grid,
+            font_size,
+            rows: Vec::new(),
+            selection: None,
+            cursor: None,
+            focused,
+            marked: None,
+        };
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return frame;
+        };
+        let (cols, rows) = grid.size();
+        if tab.emulator.size() != (cols, rows) {
+            tab.emulator.resize(cols, rows);
+            tab.selection = None;
+            let id = tab.id;
+            tab.resize = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(RESIZE_DEBOUNCE).await;
+                let _ = this.update(cx, |view, _| {
+                    if let Some(tab) = view.tab_mut(id) {
+                        let (cols, rows) = tab.emulator.size();
+                        tab.connection.resize(cols, rows);
+                    }
+                });
+            }));
+        }
+        frame.rows = (0..rows).map(|row| tab.emulator.row_runs(row)).collect();
+        frame.selection = tab.selected();
+        frame.cursor = tab
+            .emulator
+            .cursor()
+            .filter(|_| tab.status == TerminalStatus::Online);
+        frame.marked = marked.map(|text| (tab.emulator.cursor_position(), text));
+        frame
+    }
+
+    fn send(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let result = tab.connection.send_input(bytes);
+        if result.is_ok() {
+            tab.emulator.scroll_to_bottom();
+            tab.selection = None;
+        }
+        self.notice = match result {
+            Ok(()) => None,
+            Err(InputRejected::NotConnected) => Some("终端未连接，输入没有发送".into()),
+            Err(InputRejected::TooLarge) => {
+                Some("待发送内容超过 1 MiB，本次输入没有发送，请分批粘贴".into())
+            }
+        };
+        cx.notify();
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = NativeBridge::clipboard_read_string() else {
+            self.notice = Some("剪贴板中没有文字".into());
+            cx.notify();
+            return;
+        };
+        let bracketed = self
+            .active_tab()
+            .is_some_and(|tab| tab.emulator.bracketed_paste());
+        self.send(&encode_paste(&text, bracketed), cx);
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let text = self.active_tab().and_then(TerminalTab::selected_text);
+        self.notice = Some(match text.filter(|text| !text.is_empty()) {
+            Some(text) => {
+                NativeBridge::clipboard_write_string(&text);
+                "已复制选中内容".into()
+            }
+            None => "请先拖动鼠标选择要复制的内容".into(),
+        });
+        cx.notify();
+    }
+
+    fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.font_size = size.clamp(9.0, 24.0);
+        cx.notify();
+    }
+
+    /// Returns false for shortcuts that belong to the app or to macOS.
+    fn handle_shortcut(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !super::chrome::is_terminal_shortcut(keystroke) {
+            return false;
+        }
+        let count = self.tabs.len();
+        match keystroke.key.as_str() {
+            "t" => self.add_tab(cx),
+            "w" => {
+                if let Some(id) = self.active_tab().map(|tab| tab.id) {
+                    self.close_tab(id, window, cx);
+                }
+            }
+            "v" => self.paste(cx),
+            "c" => self.copy(cx),
+            "[" | "{" if keystroke.modifiers.shift || keystroke.key == "{" => {
+                self.activate((self.active_tab + count - 1) % count, cx);
+            }
+            "]" | "}" if keystroke.modifiers.shift || keystroke.key == "}" => {
+                self.activate((self.active_tab + 1) % count, cx);
+            }
+            "tab" if keystroke.modifiers.shift => {
+                self.activate((self.active_tab + count - 1) % count, cx);
+            }
+            "tab" => self.activate((self.active_tab + 1) % count, cx),
+            "+" | "=" => self.set_font_size(self.font_size + 1.0, cx),
+            "-" => self.set_font_size(self.font_size - 1.0, cx),
+            "0" => self.set_font_size(DEFAULT_FONT_SIZE, cx),
+            key => match key.parse::<usize>() {
+                Ok(number @ 1..=9) => self.activate(number - 1, cx),
+                _ => return false,
+            },
+        }
+        true
+    }
+
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if self.handle_shortcut(keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.modifiers.platform {
+            return;
+        }
+        // Enter, Escape and the arrows drive the input method's candidates.
+        if self.marked_text.is_some() {
+            return;
+        }
+        // AltGr characters arrive as text.
+        if event.prefer_character_input {
+            return;
+        }
+        let modifiers = TerminalModifiers {
+            control: keystroke.modifiers.control,
+            alt: keystroke.modifiers.alt,
+            shift: keystroke.modifiers.shift,
+            platform: false,
+        };
+        let application_cursor = self
+            .active_tab()
+            .is_some_and(|tab| tab.emulator.application_cursor());
+        if let Some(bytes) = encode_terminal_key(&keystroke.key, modifiers, application_cursor) {
+            self.send(&bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let Some(grid) = self.grid else {
+            return;
+        };
+        self.scroll_remainder += event.delta.pixel_delta(grid.cell.height).y / grid.cell.height;
+        let lines = self.scroll_remainder.trunc();
+        self.scroll_remainder -= lines;
+        let lines = lines as i32;
+        let Some(tab) = self.active_tab_mut().filter(|_| lines != 0) else {
+            return;
+        };
+        if tab.emulator.alternate_screen() {
+            // Full-screen programs have no history here. Let them scroll.
+            let key = if lines > 0 { "up" } else { "down" };
+            let arrow = encode_terminal_key(
+                key,
+                TerminalModifiers::default(),
+                tab.emulator.application_cursor(),
+            )
+            .unwrap_or_default();
+            let _ = tab
+                .connection
+                .send_input(&arrow.repeat(lines.unsigned_abs().min(20) as usize));
+        } else {
+            tab.emulator.scroll(lines);
+            tab.selection = None;
+            cx.notify();
+        }
+    }
+
+    fn render_tab(&self, index: usize, tab: &TerminalTab, cx: &Context<Self>) -> impl IntoElement {
+        let active = index == self.active_tab;
+        let id = tab.id;
+        div()
+            .id(("terminal-tab", id))
+            .h_full()
+            .flex_1()
+            .min_w(px(92.0))
+            .max_w(px(210.0))
+            .px(px(11.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .border_r_1()
+            .border_color(rgb(0x27272A))
+            .bg(rgb(if active { 0x18181B } else { 0x111113 }))
+            .text_color(rgb(if active { 0xF4F4F5 } else { 0xA1A1AA }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
+                    this.activate(index, cx);
+                }
+            }))
+            .child(status_dot(tab.status.color()))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(12.0))
+                    .truncate()
+                    .child(tab.title.clone()),
+            )
+            .child(
+                div()
+                    .id(("terminal-tab-close", id))
+                    .flex_none()
+                    .size(px(18.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.0))
+                    .hover(|style| style.bg(rgb(0x3F3F46)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(id, window, cx);
+                    }))
+                    .child("×"),
+            )
+    }
+
+    fn render_grid(&self, cx: &Context<Self>) -> impl IntoElement {
+        let focus = self.focus_handle.clone();
+        let layout_view = cx.entity();
+        let input_view = layout_view.clone();
+        div()
+            .id("terminal-grid")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .px(px(PADDING_X))
+            .py(px(PADDING_Y))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    let cell = this.grid.map(|grid| grid.cell_at(event.position));
+                    this.selecting = cell.is_some();
+                    if let Some(tab) = this.active_tab_mut() {
+                        tab.selection = cell.map(|cell| (cell, None));
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if !this.selecting {
+                    return;
+                }
+                if !event.dragging() {
+                    // The button was released outside the window.
+                    this.selecting = false;
+                    return;
+                }
+                let cell = this.grid.map(|grid| grid.cell_at(event.position));
+                if let Some(tab) = this.active_tab_mut()
+                    && let Some((anchor, head)) = tab.selection.as_mut()
+                    && let Some(cell) = cell
+                    && (head.is_some() || *anchor != cell)
+                    && *head != Some(cell)
+                {
+                    *head = Some(cell);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.selecting = false),
+            )
+            .on_scroll(
+                cx.listener(|this, event: &ScrollEvent, _, cx| this.handle_scroll(event, cx)),
+            )
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        layout_view.update(cx, |view, cx| view.layout(bounds, window, cx))
+                    },
+                    move |bounds, frame, window, cx| {
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, input_view),
+                            cx,
+                        );
+                        frame.paint(window, cx);
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+impl Frame {
+    fn paint(self, window: &mut Window, cx: &mut App) {
+        let grid = self.grid;
+        for (row, runs) in (0u16..).zip(&self.rows) {
+            for run in runs {
+                if let Some(bg) = run.style.bg {
+                    window.paint_quad(fill(grid.span((row, run.col), run.width), rgb(bg)));
+                }
+            }
+        }
+        if let Some((start, end)) = self.selection {
+            let cols = grid.size().0;
+            for row in start.0..=end.0 {
+                let from = if row == start.0 { start.1 } else { 0 };
+                let to = if row == end.0 { end.1 + 1 } else { cols };
+                window.paint_quad(fill(
+                    grid.span((row, from), to.saturating_sub(from)),
+                    rgb(0x264F78),
+                ));
+            }
+        }
+        if let Some(cursor) = self.cursor {
+            let bounds = grid.span(cursor, 1);
+            window.paint_quad(if self.focused {
+                fill(bounds, rgb(0x71717A))
+            } else {
+                outline(bounds, rgb(0x71717A), BorderStyle::Solid)
+            });
+        }
+        for (row, runs) in (0u16..).zip(&self.rows) {
+            for run in runs {
+                let line = shape(run, self.font_size, grid.cell.width, window);
+                let _ = line.paint(
+                    grid.origin((row, run.col)),
+                    grid.cell.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+        if let Some(((row, col), text)) = self.marked {
+            let run = TextRun {
+                len: text.len(),
+                font: terminal_font(),
+                color: rgb(0xFDE68A).into(),
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    ..Default::default()
+                }),
+                strikethrough: None,
+            };
+            let line = window
+                .text_system()
+                .shape_line(text.into(), self.font_size, &[run], None);
+            let mut origin = grid.origin((row, col));
+            // Keep the composition in view near the right edge.
+            origin.x = origin
+                .x
+                .min(grid.bounds.right() - line.width)
+                .max(grid.bounds.left());
+            window.paint_quad(fill(
+                Bounds {
+                    origin,
+                    size: size(line.width, grid.cell.height),
+                },
+                rgb(0x27272A),
+            ));
+            let _ = line.paint(origin, grid.cell.height, TextAlign::Left, None, window, cx);
+        }
+    }
+}
+
+fn shape(run: &CellRun, font_size: Pixels, cell_width: Pixels, window: &Window) -> ShapedLine {
+    let mut font = terminal_font();
+    if run.style.bold {
+        font.weight = FontWeight::BOLD;
+    }
+    if run.style.italic {
+        font.style = FontStyle::Italic;
+    }
+    let text_run = TextRun {
+        len: run.text.len(),
+        font,
+        color: rgb(run.style.fg).into(),
+        background_color: None,
+        underline: run.style.underline.then(|| UnderlineStyle {
+            thickness: px(1.0),
+            ..Default::default()
+        }),
+        strikethrough: None,
+    };
+    // Other characters stand alone and may be two cells wide.
+    let force_width = run.text.is_ascii().then_some(cell_width);
+    window
+        .text_system()
+        .shape_line(run.text.clone().into(), font_size, &[text_run], force_width)
+}
+
+fn status_dot(color: u32) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(px(6.0))
+        .rounded(px(3.0))
+        .bg(rgb(color))
+}
+
+fn toolbar_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(9.0))
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .text_size(px(12.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x27272A)))
+        .child(label)
+}
+
+impl Focusable for TerminalWorkspaceView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for TerminalWorkspaceView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text: Vec<u16> = self.marked_text.as_ref()?.encode_utf16().collect();
+        let range = range.start.min(text.len())..range.end.min(text.len());
+        let part = String::from_utf16_lossy(text.get(range.clone())?);
+        *adjusted_range = Some(range);
+        Some(part)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self
+            .marked_text
+            .as_ref()
+            .map_or(0, |text| text.encode_utf16().count());
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let text = self.marked_text.as_ref()?;
+        Some(0..text.encode_utf16().count())
+    }
+
+    /// Committed text arrives through `replace_text_in_range`, so this is a
+    /// composition that was abandoned.
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_text = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = None;
+        self.send(text.replace('\n', "\r").as_bytes(), cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Deleting the whole composition ends it.
+        self.marked_text = (!new_text.is_empty()).then(|| new_text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let cursor = self.active_tab()?.emulator.cursor_position();
+        Some(self.grid?.span(cursor, 1))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        true
+    }
+}
+
+impl Render for TerminalWorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_window_title(&format!("DeskPane 终端 · {}", self.host.host_name));
+        let (status, detail, resumable) = self
+            .active_tab()
+            .map(|tab| (tab.status, tab.detail.clone(), tab.session_id.is_some()))
+            .unwrap_or((TerminalStatus::Exited, String::new(), false));
+        let action = match status {
+            TerminalStatus::Connecting | TerminalStatus::Online => None,
+            TerminalStatus::Reconnecting => Some("立即重连"),
+            TerminalStatus::Error if resumable => Some("重新连接"),
+            TerminalStatus::Error | TerminalStatus::Exited => Some("新建 Shell"),
+        };
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| self.render_tab(index, tab, cx))
+            .collect();
+
+        div()
+            .track_focus(&self.focus_handle)
+            .key_context(KEY_CONTEXT)
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(DEFAULT_BG))
+            .text_color(rgb(DEFAULT_FG))
+            .on_key_down(cx.listener(Self::handle_key))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(TAB_BAR_HEIGHT))
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .bg(rgb(0x111113))
+                    .border_b_1()
+                    .border_color(rgb(0x27272A))
+                    .child(
+                        div()
+                            .id("terminal-tabs")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .children(tabs)
+                            .child(
+                                div()
+                                    .id("terminal-new-tab")
+                                    .flex_none()
+                                    .w(px(42.0))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(18.0))
+                                    .hover(|style| style.bg(rgb(0x27272A)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.add_tab(cx)))
+                                    .child("+"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xA1A1AA))
+                            .child(self.host.host_name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(TOOLBAR_HEIGHT))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_b_1()
+                    .border_color(rgb(0x1F1F23))
+                    .child(
+                        toolbar_button("terminal-copy", "复制")
+                            .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                    )
+                    .child(
+                        toolbar_button("terminal-paste", "粘贴")
+                            .on_click(cx.listener(|this, _, _, cx| this.paste(cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(rgb(tokens::WARNING_BRIGHT))
+                            .children(self.notice.clone()),
+                    )
+                    .when_some(action, |bar, label| {
+                        bar.child(
+                            toolbar_button("terminal-reconnect", label)
+                                .bg(rgb(tokens::PRIMARY_HOVER))
+                                .on_click(cx.listener(|this, _, _, cx| this.reconnect_active(cx))),
+                        )
+                    }),
+            )
+            .child(self.render_grid(cx))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(STATUS_HEIGHT))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_t_1()
+                    .border_color(rgb(0x1F1F23))
+                    .bg(rgb(0x111113))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xA1A1AA))
+                    .child(status_dot(status.color()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{} · {detail}", status.label())),
+                    )
+                    // An error needs the room more.
+                    .when(status == TerminalStatus::Online, |bar| {
+                        bar.child(div().flex_none().child(super::chrome::TERMINAL_KEYS))
+                    }),
+            )
+    }
+}

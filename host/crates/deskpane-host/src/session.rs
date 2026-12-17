@@ -1,0 +1,1670 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use deskpane_protocol::{
+    read_message, write_message, AudioCaptureMode, AudioStreamState, AudioStreamStatus,
+    Capabilities, CaptureTarget, ControlState, DisplayInfo, DisplayState, ErrorCode, ErrorMessage,
+    MessageBody, Pong, PrioritizedOutboundQueue, VideoStreamState, VideoStreamStatus, Welcome,
+    WireMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_TIMEOUT_MS,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{broadcast, mpsc, Mutex};
+use uuid::Uuid;
+
+use crate::audio_stream::{default_audio_stream_provider, ActiveAudioStream, AudioStreamProvider};
+use crate::clipboard::ClipboardCoordinator;
+use crate::config::{now_unix_secs, HostState, HostStore, PairedClient};
+use crate::desktop::DesktopBackend;
+use crate::input_state::InputStateTracker;
+use crate::pairing::Decision;
+use crate::pairing::{
+    constant_time_eq, generate_auth_token, ActivePairingWindow, PendingPairingApproval,
+};
+use crate::video_stream::{default_video_stream_provider, ActiveVideoStream, VideoStreamProvider};
+
+#[derive(Debug, Clone)]
+pub enum HostControlCommand {
+    SetControlEnabled(bool),
+    SelectDisplay(String),
+    RevokeClient(String),
+    SetClipboardEnabled {
+        client_id: String,
+        enabled: bool,
+    },
+    RefreshDisplays,
+    /// Saved terminal permissions changed. Open terminals check them again.
+    TerminalAccessChanged,
+}
+
+/// Public connection hints only. Never publish authentication tokens here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostAddresses {
+    pub lan: Option<String>,
+    pub ticket: Option<String>,
+}
+
+pub struct HostRuntime {
+    lan_prompts: std::sync::Mutex<std::collections::VecDeque<Instant>>,
+    lan_slot: tokio::sync::Semaphore,
+    pub store: HostStore,
+    pub state: Mutex<HostState>,
+    pub desktop: Arc<dyn DesktopBackend>,
+    pub active_pairing: Mutex<Option<ActivePairingWindow>>,
+    pub auto_approve_pairing: bool,
+    pub approval_tx: Option<mpsc::Sender<PendingPairingApproval>>,
+    pub active_session_client_id: Mutex<Option<String>>,
+    pub active_session_started: std::sync::Mutex<Instant>,
+    /// Whether the graphical session sends input or only watches.
+    pub active_session_controls: std::sync::atomic::AtomicBool,
+    pub control_tx: broadcast::Sender<HostControlCommand>,
+    pub heartbeat_timeout: Duration,
+    /// Service only. Changing the generation cancels even a blocked read/write.
+    pub service_gate: Option<tokio::sync::watch::Sender<bool>>,
+    pub service_clipboard: Option<crate::service_clipboard::ServiceClipboard>,
+    pub addresses: tokio::sync::watch::Sender<HostAddresses>,
+    pub video_stream_provider: Option<Arc<dyn VideoStreamProvider>>,
+    pub scene_source: Option<fn() -> Result<crate::scene::Source, String>>,
+    pub audio_stream_provider: Option<Arc<dyn AudioStreamProvider>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_share: Option<Arc<crate::linux::Portal>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) on_demand: Option<crate::linux::OnDemand>,
+    #[cfg(target_os = "linux")]
+    pub(crate) pairing_lock: Option<std::fs::File>,
+    pub terminals: crate::terminal::TerminalRegistry,
+}
+
+impl HostRuntime {
+    pub fn new(
+        store: HostStore,
+        state: HostState,
+        desktop: Arc<dyn DesktopBackend>,
+        auto_approve_pairing: bool,
+        approval_tx: Option<mpsc::Sender<PendingPairingApproval>>,
+    ) -> Self {
+        let (control_tx, _) = broadcast::channel(32);
+        Self {
+            store,
+            state: Mutex::new(state),
+            desktop,
+            active_pairing: Mutex::new(None),
+            lan_prompts: Default::default(),
+            lan_slot: tokio::sync::Semaphore::new(1),
+            auto_approve_pairing,
+            approval_tx,
+            active_session_client_id: Mutex::new(None),
+            active_session_started: std::sync::Mutex::new(Instant::now()),
+            active_session_controls: std::sync::atomic::AtomicBool::new(true),
+            control_tx,
+            heartbeat_timeout: Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS as u64),
+            service_gate: None,
+            service_clipboard: None,
+            addresses: tokio::sync::watch::channel(HostAddresses::default()).0,
+            video_stream_provider: default_video_stream_provider(),
+            #[cfg(windows)]
+            scene_source: Some(crate::scene::source),
+            #[cfg(not(windows))]
+            scene_source: None,
+            audio_stream_provider: default_audio_stream_provider(),
+            #[cfg(target_os = "linux")]
+            linux_share: None,
+            #[cfg(target_os = "linux")]
+            on_demand: None,
+            #[cfg(target_os = "linux")]
+            pairing_lock: None,
+            terminals: crate::terminal::TerminalRegistry::new(Duration::from_millis(
+                deskpane_protocol::TERMINAL_RETENTION_MS,
+            )),
+        }
+    }
+
+    pub async fn start_pairing_window(&self, code: Option<String>, ttl: Duration) -> String {
+        let window = match code {
+            Some(c) => ActivePairingWindow::new(c, ttl),
+            None => ActivePairingWindow::generate(ttl),
+        };
+        let code_out = window.code.clone();
+        *self.active_pairing.lock().await = Some(window);
+        code_out
+    }
+
+    pub async fn revoke_client(&self, client_id: &str) -> Result<bool, String> {
+        let mut st = self.state.lock().await;
+        let before = st.paired_clients.len();
+        st.paired_clients.retain(|c| c.client_id != client_id);
+        if st.paired_clients.len() == before {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        let lock = self.lock_pairings();
+        #[cfg(target_os = "linux")]
+        let forgotten = match &lock {
+            Ok(_) => self.disable_linux_share(Some(client_id), true),
+            Err(_) => Ok(()),
+        };
+        // Fail closed in memory even if the state directory became unwritable.
+        self.terminals.close_client(client_id);
+        let _ = self
+            .control_tx
+            .send(HostControlCommand::RevokeClient(client_id.to_string()));
+        #[cfg(target_os = "linux")]
+        let _lock = lock?;
+        self.store.save_state(&st).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        forgotten?;
+        Ok(true)
+    }
+
+    /// Terminal permission is granted per paired device on the Host, and is
+    /// separate from pairing. Returns whether the device is paired.
+    pub async fn set_terminal_enabled(
+        &self,
+        client_id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let saved;
+        {
+            let mut st = self.state.lock().await;
+            let Some(index) = st
+                .paired_clients
+                .iter()
+                .position(|c| c.client_id == client_id)
+            else {
+                return Ok(false);
+            };
+            let previous =
+                std::mem::replace(&mut st.paired_clients[index].terminal_enabled, enabled);
+            saved = self.store.save_state(&st).map_err(|e| e.to_string());
+            if enabled && saved.is_err() {
+                // A grant that was not saved must not take effect. A failed
+                // withdrawal still applies until the Host restarts.
+                st.paired_clients[index].terminal_enabled = previous;
+                return saved.map(|()| true);
+            }
+        }
+        if !enabled {
+            self.terminals.close_client(client_id);
+        }
+        let _ = self
+            .control_tx
+            .send(HostControlCommand::TerminalAccessChanged);
+        saved.map(|()| true)
+    }
+
+    /// Checked when a terminal opens or resumes and again whenever pairing,
+    /// permission or the remote control switch changes.
+    pub(crate) async fn authorize_terminal(
+        &self,
+        hello: &deskpane_protocol::Hello,
+    ) -> Result<(), crate::terminal::Rejection> {
+        let st = self.state.lock().await;
+        let client = st
+            .paired_clients
+            .iter()
+            .find(|c| c.client_id == hello.client_id)
+            .filter(|c| constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()))
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Unauthorized,
+                    "client not paired or token invalid".to_string(),
+                )
+            })?;
+        if !st.control_enabled {
+            return Err((
+                ErrorCode::ControlDisabled,
+                "remote control is paused on this Host".into(),
+            ));
+        }
+        if !client.terminal_enabled {
+            return Err((
+                ErrorCode::TerminalPermissionDenied,
+                "terminal permission has not been granted to this device on the Host".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn set_control_enabled(&self, enabled: bool) -> Result<(), String> {
+        let mut st = self.state.lock().await;
+        let previous = std::mem::replace(&mut st.control_enabled, enabled);
+        let saved = self.store.save_state(&st).map_err(|e| e.to_string());
+        if enabled && saved.is_err() {
+            st.control_enabled = previous;
+            return saved;
+        }
+        if !enabled {
+            #[cfg(target_os = "linux")]
+            let _ = self.disable_linux_share(None, false);
+            self.terminals.close_all();
+        }
+        let _ = self
+            .control_tx
+            .send(HostControlCommand::SetControlEnabled(enabled));
+        saved
+    }
+
+    pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, String> {
+        #[cfg(target_os = "linux")]
+        let displays = self.current_desktop().list_displays()?;
+        #[cfg(not(target_os = "linux"))]
+        let displays = self.desktop.list_displays()?;
+        let found = displays
+            .into_iter()
+            .find(|d| d.id == display_id)
+            .ok_or_else(|| format!("display '{display_id}' not found"))?;
+        let mut st = self.state.lock().await;
+        st.selected_display_id = Some(found.id.clone());
+        self.store.save_state(&st).map_err(|e| e.to_string())?;
+        let _ = self
+            .control_tx
+            .send(HostControlCommand::SelectDisplay(found.id.clone()));
+        Ok(found)
+    }
+}
+
+pub async fn handle_connection<S>(stream: S, runtime: Arc<HostRuntime>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_peer(stream, runtime, None, None).await;
+}
+
+// Reserve a separate client namespace for QUIC. Neither a TLS client nor a
+// holder of another endpoint key can pair over or use an existing binding.
+fn matches_peer(peer: Option<deskpane_iroh::EndpointId>, claimed: &str) -> bool {
+    match peer {
+        Some(id) => claimed == deskpane_iroh::device_id(id),
+        None => !claimed.starts_with(deskpane_iroh::PREFIX),
+    }
+}
+
+pub(crate) async fn handle_peer<S>(
+    mut stream: S,
+    runtime: Arc<HostRuntime>,
+    iroh_conn: Option<deskpane_iroh::Connection>,
+    route_ticket: Option<String>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(gate) = &runtime.service_gate {
+        let mut permit = gate.subscribe();
+        if *permit.borrow() {
+            tokio::select! {
+                biased;
+                _ = permit.changed() => (),
+                _ = dispatch(&mut stream, runtime, iroh_conn, route_ticket) => (),
+            }
+        }
+    } else {
+        dispatch(&mut stream, runtime, iroh_conn, route_ticket).await;
+    }
+}
+
+async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    runtime: Arc<HostRuntime>,
+    iroh_conn: Option<deskpane_iroh::Connection>,
+    route_ticket: Option<String>,
+) {
+    if let Some(conn) = iroh_conn
+        .as_ref()
+        .filter(|c| c.alpn() == deskpane_iroh::approval::ALPN)
+    {
+        handle_lan(&mut stream, &runtime, conn).await;
+        return;
+    }
+    // First message must be either PairRequest or Hello.
+    let first_msg =
+        match tokio::time::timeout(Duration::from_secs(10), read_message(&mut stream)).await {
+            Ok(Ok(Some(msg))) => msg,
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => {
+                tracing::warn!("invalid initial message: {e}");
+                let _ = write_message(
+                    &mut stream,
+                    &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                        code: ErrorCode::InvalidMessage,
+                        message: e.to_string(),
+                        fatal: true,
+                    })),
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("initial handshake timed out");
+                return;
+            }
+        };
+
+    let peer = iroh_conn.as_ref().map(|conn| conn.remote_id());
+    let identity_ok = match &first_msg.body {
+        MessageBody::PairRequest(req) => matches_peer(peer, &req.client_id),
+        MessageBody::Hello(hello) => matches_peer(peer, &hello.client_id),
+        _ => true,
+    };
+    if !identity_ok {
+        let _ = write_message(
+            &mut stream,
+            &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                code: ErrorCode::Unauthorized,
+                message: "client identity mismatch".into(),
+                fatal: true,
+            })),
+        )
+        .await;
+        return;
+    }
+
+    match first_msg.body {
+        MessageBody::PairRequest(req) => {
+            handle_pairing(&mut stream, runtime, req).await;
+        }
+        MessageBody::Hello(hello) => {
+            handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket).await;
+        }
+        _ => {
+            let _ = write_message(
+                &mut stream,
+                &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                    code: ErrorCode::InvalidMessage,
+                    message: "expected pair_request or hello as first message".to_string(),
+                    fatal: true,
+                })),
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_pairing<S>(
+    stream: &mut S,
+    runtime: Arc<HostRuntime>,
+    req: deskpane_protocol::PairRequest,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let code_valid = {
+        let mut guard = runtime.active_pairing.lock().await;
+        match guard.as_mut() {
+            Some(win) if win.is_valid(&req.pairing_code) => {
+                // One-time credential: consume immediately once matched.
+                *guard = None;
+                true
+            }
+            Some(win) => {
+                win.attempts_left -= 1;
+                if win.attempts_left == 0 {
+                    *guard = None;
+                }
+                false
+            }
+            None => false,
+        }
+    };
+
+    let (host_id, host_name) = {
+        let st = runtime.state.lock().await;
+        (st.host_id.clone(), st.host_name.clone())
+    };
+
+    if !code_valid {
+        let _ = write_message(
+            stream,
+            &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+                approved: false,
+                host_id,
+                host_name,
+                auth_token: None,
+                reason: Some("pairing_code_invalid_or_expired".to_string()),
+            })),
+        )
+        .await;
+        return;
+    }
+
+    let decision = if runtime.auto_approve_pairing {
+        Decision::Allow
+    } else {
+        ask(&runtime, &req.client_id, &req.client_name, None).await
+    };
+    complete_pairing(
+        stream,
+        &runtime,
+        req.client_id,
+        req.client_name,
+        decision,
+        None,
+    )
+    .await;
+}
+
+async fn ask(runtime: &HostRuntime, id: &str, name: &str, comparison: Option<String>) -> Decision {
+    let Some(tx) = runtime.approval_tx.as_ref() else {
+        return Decision::Unavailable;
+    };
+    let (responder, answer) = tokio::sync::oneshot::channel();
+    let request = PendingPairingApproval {
+        client_id: id.into(),
+        client_name: name.into(),
+        comparison,
+        responder,
+    };
+    if let Err(err) = tx.try_send(request) {
+        return match err {
+            mpsc::error::TrySendError::Full(_) => Decision::Busy,
+            mpsc::error::TrySendError::Closed(_) => Decision::Unavailable,
+        };
+    }
+    match tokio::time::timeout(Duration::from_secs(60), answer).await {
+        Ok(Ok(d)) => d,
+        Ok(Err(_)) => Decision::Unavailable,
+        Err(_) => Decision::Expired,
+    }
+}
+
+fn allow_prompt(history: &mut std::collections::VecDeque<Instant>, now: Instant) -> bool {
+    while history
+        .front()
+        .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+    {
+        history.pop_front();
+    }
+    if history.len() >= 3
+        || history
+            .back()
+            .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(8))
+    {
+        return false;
+    }
+    history.push_back(now);
+    true
+}
+
+// Fail closed without disclosing host identity or credentials on an unverified path.
+async fn reject_lan<S: AsyncWrite + Unpin>(stream: &mut S, reason: &'static str) {
+    tracing::warn!(reason, "LAN pairing stopped");
+    let _ = write_message(
+        stream,
+        &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+            approved: false,
+            host_id: String::new(),
+            host_name: String::new(),
+            auth_token: None,
+            reason: Some(reason.into()),
+        })),
+    )
+    .await;
+}
+
+async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    rt: &HostRuntime,
+    conn: &deskpane_iroh::Connection,
+) {
+    use deskpane_iroh::approval;
+    use tokio::io::AsyncReadExt;
+    if rt.auto_approve_pairing
+        || rt.approval_tx.is_none()
+        || !rt.service_gate.as_ref().is_some_and(|s| *s.borrow())
+    {
+        return;
+    }
+    let addr = match approval::wait_direct(conn).await {
+        Ok(addr) if approval::nearby(addr.ip()) => addr,
+        Ok(_) => return reject_lan(stream, approval::ROUTE_INVALID).await,
+        Err(reason) => return reject_lan(stream, reason).await,
+    };
+    let lost = approval::path_lost(conn, addr);
+    tokio::pin!(lost);
+    let (name, tag) = tokio::select! {
+        biased;
+        _ = &mut lost => return reject_lan(stream, approval::ROUTE_CHANGED).await,
+        result = tokio::time::timeout(Duration::from_secs(5), approval::receive(stream, conn)) => {
+            match result {
+                Ok(Some(request)) => request,
+                _ => return reject_lan(stream, approval::REQUEST_INVALID).await,
+            }
+        }
+    };
+    let id = deskpane_iroh::device_id(conn.remote_id());
+    let slot = rt.lan_slot.try_acquire();
+    let decision = if slot.is_err()
+        || rt.active_session_client_id.lock().await.is_some()
+        || rt
+            .active_pairing
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|w| w.remaining_secs() > 0)
+        || rt
+            .state
+            .lock()
+            .await
+            .paired_clients
+            .iter()
+            .any(|p| p.client_id == id)
+        || !allow_prompt(&mut rt.lan_prompts.lock().unwrap(), Instant::now())
+    {
+        Decision::Busy
+    } else {
+        let pending = ask(rt, &id, &name, Some(tag));
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = conn.closed() => return,
+            _ = stream.read_u8() => return,
+            _ = &mut lost => return reject_lan(stream, approval::ROUTE_CHANGED).await,
+            result = &mut pending => result,
+        }
+    };
+    if approval::direct(conn) != Some(addr) || conn.close_reason().is_some() {
+        return reject_lan(stream, approval::ROUTE_CHANGED).await;
+    }
+    complete_pairing(stream, rt, id, name, decision, Some((conn, addr))).await
+}
+
+async fn complete_pairing<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    runtime: &HostRuntime,
+    client_id: String,
+    client_name: String,
+    decision: Decision,
+    lan: Option<(&deskpane_iroh::Connection, std::net::SocketAddr)>,
+) {
+    let (host_id, host_name) = {
+        let st = runtime.state.lock().await;
+        (st.host_id.clone(), st.host_name.clone())
+    };
+    if let Some(reason) = decision.reason() {
+        let _ = write_message(
+            stream,
+            &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+                approved: false,
+                host_id,
+                host_name,
+                auth_token: None,
+                reason: Some(reason.into()),
+            })),
+        )
+        .await;
+        return;
+    }
+
+    let token = generate_auth_token();
+    let saved = {
+        let mut current = runtime.state.lock().await;
+        if let Some((conn, addr)) = lan {
+            if conn.close_reason().is_some()
+                || deskpane_iroh::approval::direct(conn) != Some(addr)
+                || !deskpane_iroh::approval::nearby(addr.ip())
+            {
+                drop(current);
+                return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
+            }
+            if current
+                .paired_clients
+                .iter()
+                .any(|p| p.client_id == client_id)
+                || !runtime.service_gate.as_ref().is_some_and(|s| *s.borrow())
+            {
+                return;
+            }
+        }
+        let mut st = current.clone();
+        st.paired_clients.retain(|c| c.client_id != client_id);
+        st.paired_clients.push(PairedClient {
+            client_id: client_id.clone(),
+            client_name: client_name.clone(),
+            auth_token: token.clone(),
+            clipboard_enabled: false,
+            terminal_enabled: false,
+            paired_at_unix: now_unix_secs(),
+        });
+        if let Err(e) = runtime.store.save_state(&st) {
+            tracing::error!("failed to save paired client: {e}");
+            false
+        } else {
+            if current
+                .paired_clients
+                .iter()
+                .any(|c| c.client_id == client_id)
+            {
+                #[cfg(target_os = "linux")]
+                if runtime.disable_linux_share(Some(&client_id), true).is_err() {
+                    tracing::warn!("previous portal consent could not be removed");
+                }
+                runtime.terminals.close_client(&client_id);
+                let _ = runtime
+                    .control_tx
+                    .send(HostControlCommand::RevokeClient(client_id.clone()));
+            }
+            *current = st;
+            true
+        }
+    };
+    if !saved {
+        let _ = write_message(
+            stream,
+            &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+                approved: false,
+                host_id,
+                host_name,
+                auth_token: None,
+                reason: Some("pairing_save_failed".into()),
+            })),
+        )
+        .await;
+        return;
+    }
+
+    tracing::info!(
+        client_id = %client_id,
+        client_name = %client_name,
+        "approved pairing request"
+    );
+
+    let _ = write_message(
+        stream,
+        &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+            approved: true,
+            host_id,
+            host_name,
+            auth_token: Some(token),
+            reason: None,
+        })),
+    )
+    .await;
+}
+
+async fn handle_control_session<S>(
+    stream: &mut S,
+    runtime: Arc<HostRuntime>,
+    hello: deskpane_protocol::Hello,
+    iroh_conn: Option<deskpane_iroh::Connection>,
+    route_ticket: Option<String>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut control_rx = runtime.control_tx.subscribe();
+    // 1. Verify paired client identity & token.
+    let (host_id, host_name, mut host_control_enabled, mut clipboard_enabled, preferred_display_id) = {
+        let st = runtime.state.lock().await;
+        let client = st
+            .paired_clients
+            .iter()
+            .find(|c| c.client_id == hello.client_id);
+        match client {
+            Some(c) if constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()) => (
+                st.host_id.clone(),
+                st.host_name.clone(),
+                st.control_enabled,
+                c.clipboard_enabled,
+                st.selected_display_id.clone(),
+            ),
+            _ => {
+                drop(st);
+                let _ = write_message(
+                    stream,
+                    &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                        code: ErrorCode::Unauthorized,
+                        message: "client not paired or token invalid".to_string(),
+                        fatal: true,
+                    })),
+                )
+                .await;
+                return;
+            }
+        }
+    };
+
+    // Terminal connections never take the desktop control slot or initialize
+    // displays, capture, audio, input injection, or clipboard bridging.
+    if let Some(deskpane_protocol::SessionRequest::Terminal { cols, rows, resume }) =
+        hello.session.clone()
+    {
+        crate::terminal::handle_terminal_session(
+            stream,
+            runtime,
+            hello,
+            crate::terminal::TerminalOpen { cols, rows, resume },
+            control_rx,
+        )
+        .await;
+        return;
+    }
+
+    // Local portal policy is scoped to one paired iroh identity.
+    // Independent PTYs have already branched off under their own policy.
+    #[cfg(target_os = "linux")]
+    if (runtime.linux_share.is_some() || runtime.on_demand.is_some())
+        && (!host_control_enabled
+            || iroh_conn.is_none()
+            || runtime
+                .linux_share
+                .as_ref()
+                .is_some_and(|p| !p.allows(&hello.client_id))
+            || runtime
+                .on_demand
+                .as_ref()
+                .is_some_and(|p| !p.allows(&hello)))
+    {
+        let _ = write_message(
+            stream,
+            &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                code: ErrorCode::Unauthorized,
+                message:
+                    "请确认 Host 已对此设备启用共享，然后手动点击“进入桌面”".into(),
+                fatal: true,
+            })),
+        )
+        .await;
+        return;
+    }
+
+    // 2. Enforce single active control session for v1.
+    {
+        let mut active = runtime.active_session_client_id.lock().await;
+        if active.is_some() {
+            drop(active);
+            let _ = write_message(
+                stream,
+                &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                    code: ErrorCode::SessionBusy,
+                    message: "another active control session is already connected".to_string(),
+                    fatal: true,
+                })),
+            )
+            .await;
+            return;
+        }
+        *active = Some(hello.client_id.clone());
+        *runtime.active_session_started.lock().unwrap() = Instant::now();
+    }
+
+    // Guard to always clear active session slot and stop video/audio streaming on exit.
+    struct SessionSlotGuard {
+        runtime: Arc<HostRuntime>,
+        desktop: Arc<dyn DesktopBackend>,
+        held: InputStateTracker,
+        active_video: Option<ActiveVideoStream>,
+        active_audio: Option<ActiveAudioStream>,
+    }
+    impl Drop for SessionSlotGuard {
+        fn drop(&mut self) {
+            if let Some(video) = self.active_video.take() {
+                video.stop();
+            }
+            if let Some(audio) = self.active_audio.take() {
+                audio.stop();
+            }
+            if let Some(bridge) = &self.runtime.service_clipboard {
+                bridge.requested(false);
+            }
+            self.held.release_all(self.desktop.as_ref());
+            #[cfg(target_os = "linux")]
+            self.runtime.end_linux_share(None);
+            let rt = self.runtime.clone();
+            tokio::spawn(async move {
+                *rt.active_session_client_id.lock().await = None;
+            });
+        }
+    }
+    let mut slot_guard = SessionSlotGuard {
+        runtime: runtime.clone(),
+        desktop: runtime.desktop.clone(),
+        held: InputStateTracker::default(),
+        active_video: None,
+        active_audio: None,
+    };
+
+    let providers = (
+        runtime.video_stream_provider.clone(),
+        runtime.audio_stream_provider.clone(),
+    );
+    #[cfg(target_os = "linux")]
+    let (providers, linux_share) = if let Some(policy) = &runtime.on_demand {
+        // No pipelining before Welcome. EOF cancels even an open consent
+        // dialog. A sparse Ping keeps QUIC alive during human interaction.
+        use tokio::io::AsyncReadExt;
+        let pending = policy.request(&runtime, &hello);
+        tokio::pin!(pending);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(3));
+        heartbeat.tick().await;
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = stream.read_u8() => return,
+                result = &mut pending => break result,
+                _ = heartbeat.tick() => {
+                    let ping = WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {seq: 0, sent_at_ms: 0}));
+                    if write_message(stream, &ping).await.is_err() { return; }
+                }
+            }
+        };
+        let Ok(portal) = result else {
+            let _ = write_message(
+                stream,
+                &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                    code: ErrorCode::Unauthorized,
+                    message: "KDE 未批准共享或会话已结束，请检查 Host 后手动重新进入桌面".into(),
+                    fatal: true,
+                })),
+            )
+            .await;
+            return;
+        };
+        slot_guard.desktop = portal.clone();
+        let video = Some(portal.clone() as Arc<dyn VideoStreamProvider>);
+        let audio = portal
+            .audio
+            .then(|| portal.clone() as Arc<dyn AudioStreamProvider>);
+        ((video, audio), Some(portal))
+    } else {
+        (providers, runtime.linux_share.clone())
+    };
+    let (video_provider, audio_provider) = providers;
+    let desktop = &slot_guard.desktop;
+    let mut displays = desktop.list_displays().unwrap_or_default();
+    let mut selected_display_id =
+        resolve_selected_display_id(&displays, preferred_display_id.as_deref());
+    let mut layout_revision: u64 = 1;
+
+    let session_id = Uuid::new_v4().to_string();
+    let bridge = runtime.service_clipboard.as_ref();
+    let supports_desktop_input = desktop.desktop_control_supported();
+    let supports_clipboard = desktop.clipboard_supported()
+        && (runtime.service_gate.is_none()
+            || (hello.capabilities.clipboard_text && bridge.is_some()));
+    let supports_video_stream = iroh_conn.is_some() && video_provider.is_some();
+    let supports_audio_stream = iroh_conn.is_some() && audio_provider.is_some();
+    let supports_hevc_recovery = hello.capabilities.hevc_recovery;
+    #[cfg(target_os = "linux")]
+    let supports_hevc_recovery = supports_hevc_recovery && linux_share.is_none();
+    let visibility = hello.capabilities.video_visibility && supports_video_stream;
+    let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
+    let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    let pcm =
+        hello.capabilities.pcm_s16le && hello.capabilities.audio_stream && supports_audio_stream;
+    let host_scene =
+        hello.capabilities.host_scene && video_policy && runtime.scene_source.is_some();
+    let mut preferences = (host_scene && hello.capabilities.app_scene)
+        .then(|| crate::scene::Preferences::load(&runtime.store, &hello.client_id))
+        .and_then(|loaded| {
+            loaded
+                .inspect_err(|e| tracing::warn!("scene preferences are unavailable: {e}"))
+                .ok()
+        });
+    let mut last_app = None;
+    let negotiated_caps = Capabilities {
+        app_scene: preferences.is_some(),
+        host_scene,
+        pcm_s16le: pcm,
+        video_policy,
+        keyboard: hello.capabilities.keyboard && supports_desktop_input,
+        mouse_absolute: hello.capabilities.mouse_absolute && supports_desktop_input,
+        mouse_relative: false,
+        clipboard_text: hello.capabilities.clipboard_text && supports_clipboard,
+        video_stream: hello.capabilities.video_stream && supports_video_stream,
+        audio_stream: hello.capabilities.audio_stream && supports_audio_stream,
+        video_visibility: visibility,
+        hevc_recovery: supports_hevc_recovery && independent,
+        desktop_input: independent,
+        gpui_bt601_surface: hello.capabilities.gpui_bt601_surface && supports_video_stream,
+        terminal: false,
+    };
+
+    clipboard_enabled &= supports_clipboard;
+    if let Some(bridge) = bridge {
+        bridge.requested(clipboard_enabled);
+    }
+    let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
+        session_id: session_id.clone(),
+        host_id: host_id.clone(),
+        host_name,
+        capabilities: negotiated_caps,
+        route_ticket,
+        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+        heartbeat_timeout_ms: runtime.heartbeat_timeout.as_millis() as u32,
+        control_enabled: host_control_enabled,
+        clipboard_enabled: clipboard_enabled && bridge.is_none_or(|b| b.generation() != 0),
+        selected_display: selected_display_id
+            .as_deref()
+            .and_then(|id| displays.iter().find(|d| d.id == id).cloned()),
+        displays: displays.clone(),
+        terminal: None,
+    }));
+
+    if write_message(stream, &welcome).await.is_err() {
+        return;
+    }
+
+    tracing::info!(
+        session_id = %session_id,
+        client_id = %hello.client_id,
+        client_name = %hello.client_name,
+        "control session established"
+    );
+
+    let mut clipboard = ClipboardCoordinator::default();
+    clipboard.reset_for_new_session();
+    let mut outbound = PrioritizedOutboundQueue::default();
+    let (video_status_tx, mut video_status_rx) = mpsc::unbounded_channel();
+    let mut pcm_address = None;
+    let mut route_rx = iroh_conn
+        .clone()
+        .filter(|_| pcm)
+        .map(deskpane_iroh::pcm::monitor)
+        .unwrap_or_else(|| tokio::sync::watch::channel(None).1);
+    let mut detector = crate::scene::Detector::default();
+    let mut scene_read: Option<crate::scene::Source> = None;
+    let mut scene_retry = Instant::now();
+    let mut scene_tick = tokio::time::interval(Duration::from_millis(100));
+    scene_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cadence = crate::scene::Cadence::default();
+    let mut reported = None;
+    let mut network_selected = false;
+    let mut last_input = None;
+    let (audio_status_tx, mut audio_status_rx) = mpsc::unbounded_channel::<AudioStreamStatus>();
+
+    let mut client_control_active = true;
+    let publish_control = |active| {
+        runtime
+            .active_session_controls
+            .store(active, std::sync::atomic::Ordering::SeqCst)
+    };
+    publish_control(true);
+    let mut control_paused_for_display_change = false;
+    let mut last_activity = Instant::now();
+
+    let mut clipboard_rx = desktop.subscribe_clipboard_changes();
+    let mut managed_rx = bridge.map(|b| b.subscribe());
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut display_poll = tokio::time::interval(Duration::from_secs(2));
+
+    let (reader, mut writer) = tokio::io::split(stream);
+    let next = deskpane_protocol::framing::read_next(reader);
+    tokio::pin!(next);
+
+    loop {
+        // Drain prioritized outbound messages first.
+        while let Some(msg) = outbound.pop() {
+            if let Err(e) = write_message(&mut writer, &msg).await {
+                tracing::info!("session write failed: {e}");
+                slot_guard.held.release_all(desktop.as_ref());
+                return;
+            }
+        }
+
+        tokio::select! {
+            (reader, incoming) = &mut next => {
+                next.set(deskpane_protocol::framing::read_next(reader));
+                match incoming {
+                    Ok(Some(msg)) => {
+                        last_activity = Instant::now();
+                        match msg.body {
+                            MessageBody::Ping(ping) => {
+                                outbound.push(WireMessage::v1(MessageBody::Pong(Pong {
+                                    seq: ping.seq,
+                                    sent_at_ms: ping.sent_at_ms,
+                                })));
+                            }
+                            MessageBody::Pong(_) => {}
+                            MessageBody::SelectDisplay(sel) => {
+                                if let Some(found) = displays.iter().find(|d| d.id == sel.display_id) {
+                                    selected_display_id = Some(found.id.clone());
+                                    layout_revision += 1;
+                                    slot_guard.held.release_all(desktop.as_ref());
+                                    control_paused_for_display_change = false;
+                                    {
+                                        let mut st = runtime.state.lock().await;
+                                        st.selected_display_id = selected_display_id.clone();
+                                        let _ = runtime.store.save_state(&st);
+                                    }
+                                    outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
+                                        displays: displays.clone(),
+                                        selected_display_id: selected_display_id.clone(),
+                                        layout_revision,
+                                    })));
+                                }
+                            }
+                            MessageBody::ControlState(state) => {
+                                client_control_active = state.active;
+                                publish_control(state.active);
+                                if state.active {
+                                    control_paused_for_display_change = false;
+                                } else {
+                                    let released = slot_guard.held.release_all(desktop.as_ref());
+                                    if released > 0 {
+                                        tracing::debug!(released, reason = %state.reason, "released held inputs on control pause");
+                                    }
+                                }
+                            }
+                            MessageBody::ReleaseAllInput(rel) => {
+                                let released = slot_guard.held.release_all(desktop.as_ref());
+                                tracing::debug!(released, reason = %rel.reason, "processed release_all_input");
+                            }
+                            MessageBody::VideoPresented(ack) if visibility => {
+                                if let Some(video) = &slot_guard.active_video { video.ack(ack); }
+                            }
+                            MessageBody::InputEvent(ev) => {
+                                if last_input.is_some_and(|last| ev.seq <= last) { continue; }
+                                last_input = Some(ev.seq);
+                                let accepted = if network_selected {
+                                    visibility && slot_guard.active_video.as_ref().is_some_and(|video| video.permits(ev.video_epoch, independent))
+                                } else {
+                                    ev.video_epoch.is_none()
+                                };
+                                if !accepted {
+                                    if !independent { slot_guard.held.release_all(desktop.as_ref()); }
+                                    continue;
+                                }
+                                if host_control_enabled && client_control_active && !control_paused_for_display_change {
+                                    let began = Instant::now();
+                                    let target = selected_display_id
+                                        .as_deref()
+                                        .and_then(|id| displays.iter().find(|d| d.id == id));
+                                    let result = {
+                                        #[cfg(windows)]
+                                        let Ok(_scope) = slot_guard.active_video.as_ref()
+                                            .map(|video| video.input_scope(ev.video_epoch, independent)).transpose() else {
+                                                slot_guard.held.release_all(desktop.as_ref());
+                                                continue;
+                                            };
+                                        if host_scene { detector.input(&ev.event); }
+                                        slot_guard.held.apply_event(
+                                            &ev.event, target, &displays, desktop.as_ref(),
+                                        )
+                                    };
+                                    if let Err(e) = result {
+                                        slot_guard.held.release_all(desktop.as_ref());
+                                        tracing::warn!("input injection error: {e}");
+                                    }
+                                    if let Some(video) = &slot_guard.active_video { video.record_input(began.elapsed()); }
+                                }
+                            }
+                            MessageBody::ClipboardToggle(toggle) if supports_clipboard => {
+                                clipboard_enabled = toggle.enabled;
+                                if let Some(bridge) = bridge {
+                                    bridge.requested(clipboard_enabled);
+                                }
+                                let mut st = runtime.state.lock().await;
+                                if let Some(c) = st.paired_clients.iter_mut().find(|c| c.client_id == hello.client_id) {
+                                    c.clipboard_enabled = clipboard_enabled;
+                                    let _ = runtime.store.save_state(&st);
+                                }
+                            }
+                            MessageBody::ClipboardUpdate(update) => {
+                                let (mut ack, should_write) = clipboard.handle_remote_update(&update, clipboard_enabled);
+                                if should_write {
+                                    let result = match bridge {
+                                        Some(bridge) => bridge.write(&update.text).await,
+                                        None => desktop.set_clipboard_text(&update.text),
+                                    };
+                                    if let Err(e) = result {
+                                        ack.applied = false;
+                                        ack.reason = Some(e);
+                                    }
+                                }
+                                outbound.push(WireMessage::v1(MessageBody::ClipboardAck(ack)));
+                            }
+                            MessageBody::ClipboardAck(_) => {}
+                            MessageBody::SetAppScene(request) if preferences.is_some() => {
+                                let display = slot_guard.active_video.as_ref().and_then(|video| displays.iter().find(|d| d.id == video.display_id));
+                                let sample = scene_read.as_ref().map(|read| read()).unwrap_or_default();
+                                let sample = crate::scene::visible(sample,display);
+                                if let Some(prefs)=preferences.as_mut() {
+                                    if !host_control_enabled || !client_control_active || control_paused_for_display_change
+                                        || slot_guard.active_video.is_none() || prefs.update(request,sample).is_err() {
+                                        outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage{
+                                            code: ErrorCode::InvalidMessage, fatal:false,
+                                            message:"应用偏好未更改，请确认控制已启用且前台应用未切换".into()
+                                        })));
+                                    }
+                                    last_app=None;
+                                }
+                            }
+                            MessageBody::SceneLock(mode) if host_scene => {
+                                detector.set_manual(mode);
+                                reported = None;
+                            }
+                            MessageBody::SetVideoPolicy(mut policy) => {
+                                if host_scene {
+                                    policy.game = detector.current == deskpane_protocol::Scene::Game;
+                                }
+                                if video_policy && policy.valid() {
+                                    if let Some(video) = slot_guard.active_video.as_ref() {
+                                        video.set_policy(policy);
+                                    }
+                                }
+                            }
+                            MessageBody::StartStream(mut req) => {
+                                if !video_policy { req.policy = None; }
+                                if matches!(req.target, CaptureTarget::Window { .. }) {
+                                    outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
+                                        VideoStreamStatus {
+                                            stream_id: req.stream_id,
+                                            state: VideoStreamState::Unsupported,
+                                            codec: None,
+                                            encoder_name: None,
+                                            width: None,
+                                            height: None,
+                                            fps: None,
+                                            reason: Some(
+                                                "CaptureTarget::Window is reserved for M4 and unsupported in M1".into(),
+                                            ),
+                                        },
+                                    )));
+                                    outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
+                                        code: ErrorCode::Unsupported,
+                                        message: "single-window capture is reserved for M4 and unsupported in M1".into(),
+                                        fatal: false,
+                                    })));
+                                } else if let (Some(conn), Some(provider)) =
+                                    (iroh_conn.as_ref(), video_provider.as_deref())
+                                {
+                                    if host_scene {
+                                        let policy = req.policy.get_or_insert_with(Default::default);
+                                        policy.game = detector.current == deskpane_protocol::Scene::Game;
+                                    }
+                                    network_selected = true;
+                                    slot_guard.held.release_all(desktop.as_ref());
+                                    if let Some(prev) = slot_guard.active_video.take() {
+                                        prev.stop();
+                                    }
+                                    outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
+                                        VideoStreamStatus {
+                                            stream_id: req.stream_id,
+                                            state: VideoStreamState::Starting,
+                                            codec: None,
+                                            encoder_name: None,
+                                            width: None,
+                                            height: None,
+                                            fps: None,
+                                            reason: None,
+                                        },
+                                    )));
+                                    match ActiveVideoStream::start(
+                                        provider,
+                                        &req,
+                                        selected_display_id.as_deref(),
+                                        hello.capabilities.gpui_bt601_surface,
+                                        conn.clone(),
+                                        video_status_tx.clone(),
+                                        (visibility,independent && supports_hevc_recovery),
+                                    ) {
+                                        Ok(active) => {
+                                            if host_scene {
+                                                if scene_read.is_none() { scene_read = open_scene_source(&runtime); }
+                                                scene_retry = Instant::now() + Duration::from_secs(1);
+                                                cadence = crate::scene::Cadence::default();
+                                                if let Some(prefs) = preferences.as_mut() {
+                                                    prefs.focus(Default::default());
+                                                }
+                                                last_app = None;
+                                                reported = None;
+                                            }
+                                            slot_guard.active_video = Some(active);
+                                        }
+                                        Err(reason) => {
+                                            tracing::warn!(
+                                                stream_id = req.stream_id,
+                                                "failed to start video stream: {reason}"
+                                            );
+                                            outbound.push(WireMessage::v1(
+                                                MessageBody::VideoStreamStatus(VideoStreamStatus {
+                                                    stream_id: req.stream_id,
+                                                    state: VideoStreamState::Error,
+                                                    codec: None,
+                                                    encoder_name: None,
+                                                    width: None,
+                                                    height: None,
+                                                    fps: None,
+                                                    reason: Some(reason),
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    let reason = if iroh_conn.is_none() {
+                                        "video streaming requires an iroh QUIC connection"
+                                    } else if cfg!(target_os = "linux") {
+                                        "Linux video requires a local KDE Wayland portal share for this device"
+                                    } else {
+                                        "hardware video streaming is unavailable on this host"
+                                    };
+                                    outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
+                                        VideoStreamStatus {
+                                            stream_id: req.stream_id,
+                                            state: VideoStreamState::Unsupported,
+                                            codec: None,
+                                            encoder_name: None,
+                                            width: None,
+                                            height: None,
+                                            fps: None,
+                                            reason: Some(reason.into()),
+                                        },
+                                    )));
+                                }
+                            }
+                            MessageBody::StopStream(stop) => {
+                                if stop.stream_id == 0 {
+                                    network_selected = false;
+                                    scene_read = None;
+                                    detector.reset();
+                                    if let Some(prefs)=preferences.as_mut() {prefs.focus(Default::default());}
+                                    last_app=None;
+                                    slot_guard.held.release_all(desktop.as_ref());
+                                }
+                                if let Some(active) = slot_guard.active_video.take() {
+                                    if active.stream_id == stop.stream_id {
+                                        active.stop();
+                                    } else {
+                                        slot_guard.active_video = Some(active);
+                                    }
+                                }
+                                outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
+                                    VideoStreamStatus {
+                                        stream_id: stop.stream_id,
+                                        state: VideoStreamState::Stopped,
+                                        codec: None,
+                                        encoder_name: None,
+                                        width: None,
+                                        height: None,
+                                        fps: None,
+                                        reason: Some("stopped_by_client".into()),
+                                    },
+                                )));
+                            }
+                            MessageBody::RequestIdr(idr) => {
+                                if let Some(active) = slot_guard.active_video.as_ref() {
+                                    if active.stream_id == idr.stream_id {
+                                        tracing::debug!(
+                                            stream_id = idr.stream_id,
+                                            reason = %idr.reason,
+                                            "forcing immediate IDR frame"
+                                        );
+                                        if visibility {
+                                            if active.resync(&idr) && !independent { slot_guard.held.release_all(desktop.as_ref()); }
+                                        } else { active.request_idr(); }
+                                    }
+                                }
+                            }
+                            MessageBody::AudioCaptureMode(mode) => {
+                                if !matches!(mode, AudioCaptureMode::SystemAll) {
+                                    tracing::debug!(?mode, "received M4 AudioCaptureMode reservation");
+                                    outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
+                                        code: ErrorCode::Unsupported,
+                                        message: "per-process audio loopback is reserved for M4; M2 uses SystemAll".into(),
+                                        fatal: false,
+                                    })));
+                                }
+                            }
+                            MessageBody::StartAudioStream(mut req) => {
+                                if req.codec == deskpane_protocol::AudioCodec::PcmS16le {
+                                    if pcm_address.is_none() || *route_rx.borrow() != pcm_address || iroh_conn.as_ref().and_then(deskpane_iroh::pcm::candidate) != pcm_address {
+                                        req.codec = deskpane_protocol::AudioCodec::Opus;
+                                        if pcm { outbound.push(WireMessage::v1(MessageBody::PcmAvailable(false))); }
+                                        pcm_address = None;
+                                    }
+                                    req.sample_rate = 48_000;
+                                    req.channels = 2;
+                                    req.frame_duration_ms = 5;
+                                    req.bitrate_bps = if req.codec == deskpane_protocol::AudioCodec::Opus { 128_000 } else { 1_536_000 };
+                                }
+                                if !matches!(req.capture_mode, AudioCaptureMode::SystemAll) {
+                                    outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
+                                        AudioStreamStatus {
+                                            stream_id: req.stream_id,
+                                            state: AudioStreamState::Unsupported,
+                                            codec: None,
+                                            sample_rate: None,
+                                            channels: None,
+                                            frame_duration_ms: None,
+                                            bitrate_bps: None,
+                                            device_name: None,
+                                            reason: Some(
+                                                "per-process audio loopback is reserved for M4 and unsupported in M2".into(),
+                                            ),
+                                        },
+                                    )));
+                                } else if let (Some(conn), Some(provider)) =
+                                    (iroh_conn.as_ref(), audio_provider.as_deref())
+                                {
+                                    if let Some(prev) = slot_guard.active_audio.take() {
+                                        prev.stop();
+                                    }
+                                    outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
+                                        AudioStreamStatus {
+                                            stream_id: req.stream_id,
+                                            state: AudioStreamState::Starting,
+                                            codec: Some(req.codec),
+                                            sample_rate: Some(req.sample_rate),
+                                            channels: Some(req.channels),
+                                            frame_duration_ms: Some(req.frame_duration_ms),
+                                            bitrate_bps: Some(req.bitrate_bps),
+                                            device_name: None,
+                                            reason: None,
+                                        },
+                                    )));
+                                    match ActiveAudioStream::start(
+                                        provider,
+                                        &req,
+                                        conn.clone(),
+                                        audio_status_tx.clone(),
+                                        pcm_address,
+                                        route_rx.clone(),
+                                    ) {
+                                        Ok(active) => {
+                                            slot_guard.active_audio = Some(active);
+                                        }
+                                        Err(reason) => {
+                                            tracing::warn!(
+                                                stream_id = req.stream_id,
+                                                "failed to start audio stream: {reason}"
+                                            );
+                                            outbound.push(WireMessage::v1(
+                                                MessageBody::AudioStreamStatus(AudioStreamStatus {
+                                                    stream_id: req.stream_id,
+                                                    state: AudioStreamState::Error,
+                                                    codec: None,
+                                                    sample_rate: None,
+                                                    channels: None,
+                                                    frame_duration_ms: None,
+                                                    bitrate_bps: None,
+                                                    device_name: None,
+                                                    reason: Some(reason),
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    let reason = if iroh_conn.is_none() {
+                                        "audio streaming requires an iroh QUIC connection"
+                                    } else if cfg!(target_os = "linux") {
+                                        "Linux system audio requires separate local consent for this portal share"
+                                    } else {
+                                        "network audio capture is unavailable on this host"
+                                    };
+                                    outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
+                                        AudioStreamStatus {
+                                            stream_id: req.stream_id,
+                                            state: AudioStreamState::Unsupported,
+                                            codec: None,
+                                            sample_rate: None,
+                                            channels: None,
+                                            frame_duration_ms: None,
+                                            bitrate_bps: None,
+                                            device_name: None,
+                                            reason: Some(reason.into()),
+                                        },
+                                    )));
+                                }
+                            }
+                            MessageBody::StopAudioStream(stop) => {
+                                if let Some(active) = slot_guard.active_audio.take() {
+                                    if active.stream_id == stop.stream_id {
+                                        active.stop();
+                                    } else {
+                                        slot_guard.active_audio = Some(active);
+                                    }
+                                }
+                                outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
+                                    AudioStreamStatus {
+                                        stream_id: stop.stream_id,
+                                        state: AudioStreamState::Stopped,
+                                        codec: None,
+                                        sample_rate: None,
+                                        channels: None,
+                                        frame_duration_ms: None,
+                                        bitrate_bps: None,
+                                        device_name: None,
+                                        reason: Some("stopped_by_client".into()),
+                                    },
+                                )));
+                            }
+                            other => {
+                                tracing::debug!("ignoring unexpected session message: {:?}", other);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::info!(session_id = %session_id, "client disconnected cleanly");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(session_id = %session_id, "read error: {e}");
+                        break;
+                    }
+                }
+            }
+            Some((token, status)) = video_status_rx.recv() => {
+                let Some(video) = &slot_guard.active_video else {continue};
+                if video.token != token {continue;}
+                let health = video.health(independent);
+                if (independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running) {
+                    slot_guard.held.release_all(desktop.as_ref());
+                }
+                if visibility {
+                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(health)));
+                }
+                outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
+            }
+            Some(status) = audio_status_rx.recv() => {
+                if slot_guard.active_audio.as_ref().is_some_and(|a| a.stream_id == status.stream_id) {
+                    outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(status)));
+                }
+            }
+            local_clip = async {
+                if let (Some(rx), Some(bridge)) = (&mut managed_rx, bridge) {
+                    let (generation, text) = rx.recv().await.ok()?;
+                    (generation == bridge.generation()).then_some(text)
+                } else {
+                    clipboard_rx.recv().await.ok()
+                }
+            } => {
+                if let Some(text) = local_clip {
+                    if let Some(update) = clipboard.handle_local_change(&host_id, text, clipboard_enabled) {
+                        outbound.push(WireMessage::v1(MessageBody::ClipboardUpdate(update)));
+                    }
+                }
+            }
+            cmd = control_rx.recv() => {
+                // If commands were lost we cannot rule out revocation.
+                if let Ok(cmd) = cmd {
+                    match cmd {
+                        HostControlCommand::SetControlEnabled(enabled) => {
+                            host_control_enabled = enabled;
+                            if !enabled {
+                                slot_guard.held.release_all(desktop.as_ref());
+                            }
+                            outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                                active: enabled,
+                                reason: if enabled { "ready".to_string() } else { "host_paused".to_string() },
+                            })));
+                        }
+                        HostControlCommand::SelectDisplay(disp_id) => {
+                            selected_display_id = Some(disp_id);
+                            layout_revision += 1;
+                            slot_guard.held.release_all(desktop.as_ref());
+                            outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
+                                displays: displays.clone(),
+                                selected_display_id: selected_display_id.clone(),
+                                layout_revision,
+                            })));
+                        }
+                        HostControlCommand::RevokeClient(revoked_id) if revoked_id == hello.client_id => {
+                            let _ = write_message(
+                                &mut writer,
+                                &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                                    code: ErrorCode::Unauthorized,
+                                    message: "device revoked by host".to_string(),
+                                    fatal: true,
+                                })),
+                            ).await;
+                            break;
+                        }
+                        HostControlCommand::SetClipboardEnabled { client_id, enabled } if client_id == hello.client_id => {
+                            clipboard_enabled = enabled;
+                        }
+                        HostControlCommand::RefreshDisplays => {
+                            if let Ok(latest) = desktop.list_displays() {
+                                if latest != displays {
+                                    displays = latest;
+                                    selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
+                                    layout_revision += 1;
+                                    control_paused_for_display_change = true;
+                                    slot_guard.held.release_all(desktop.as_ref());
+                                    outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                                        active: false,
+                                        reason: "display_changed".to_string(),
+                                    })));
+                                    outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
+                                        displays: displays.clone(),
+                                        selected_display_id: selected_display_id.clone(),
+                                        layout_revision,
+                                    })));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    break;
+                }
+            }
+            _ = display_poll.tick() => {
+                if let Ok(latest) = desktop.list_displays() {
+                    if latest != displays {
+                        displays = latest;
+                        selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
+                        layout_revision += 1;
+                        control_paused_for_display_change = true;
+                        slot_guard.held.release_all(desktop.as_ref());
+                        outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                            active: false,
+                            reason: "display_changed".to_string(),
+                        })));
+                        outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
+                            displays: displays.clone(),
+                            selected_display_id: selected_display_id.clone(),
+                            layout_revision,
+                        })));
+                    }
+                }
+            }
+            _ = scene_tick.tick(), if host_scene && slot_guard.active_video.is_some() => {
+                if let Some(video) = slot_guard.active_video.as_ref() {
+                    let now = Instant::now();
+                    if scene_read.is_none() && now >= scene_retry {
+                        scene_retry = now + Duration::from_secs(1);
+                        scene_read = open_scene_source(&runtime);
+                    }
+                    let sample = scene_read.as_ref().map(|read|read()).unwrap_or_default();
+                    let display = displays.iter().find(|d| d.id == video.display_id);
+                    let motion = cadence.observe(now, video.scene_frames());
+                    let sample = crate::scene::visible(sample, display);
+                    if let Some(prefs)=preferences.as_mut() {
+                        let app=prefs.focus(sample);
+                        if last_app!=Some(app) {
+                            detector.remembered=app.mode;
+                            outbound.push(WireMessage::v1(MessageBody::AppScene(app)));
+                            last_app=Some(app);
+                        }
+                    }
+                    let next = detector.tick(now, sample, motion);
+                    if reported != Some(next) {
+                        video.set_scene(next);
+                        outbound.push(WireMessage::v1(MessageBody::SceneChanged(next)));
+                        reported = Some(next);
+                    }
+                }
+            }
+            Ok(()) = route_rx.changed(), if pcm => {
+                let next = *route_rx.borrow_and_update();
+                if pcm_address == next { continue; }
+                if pcm_address.is_some() {
+                    outbound.push(WireMessage::v1(MessageBody::PcmAvailable(false)));
+                }
+                pcm_address = next;
+                if next.is_some() {
+                    outbound.push(WireMessage::v1(MessageBody::PcmAvailable(true)));
+                }
+            }
+            _ = tick.tick() => {
+                #[cfg(target_os = "linux")]
+                if linux_share.as_ref().is_some_and(|share| !share.live()) {
+                    break;
+                }
+                if slot_guard.held.release_pending() { slot_guard.held.release_all(desktop.as_ref()); }
+                if let Some(video) = &slot_guard.active_video {
+                    let health = video.health(independent);
+                    let token = if independent { health.input_epoch } else { Some(health.epoch) };
+                    if !video.permits(token, independent) {
+                        slot_guard.held.release_all(desktop.as_ref());
+                    }
+                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(health))); }
+                    if independent && supports_hevc_recovery {
+                        if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}
+                    }
+                }
+                if last_activity.elapsed() > runtime.heartbeat_timeout {
+                    tracing::warn!(session_id = %session_id, "heartbeat timeout; releasing inputs and closing session");
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(video) = slot_guard.active_video.take() {
+        video.stop();
+    }
+    let released = slot_guard.held.release_all(desktop.as_ref());
+    if released > 0 {
+        tracing::info!(session_id = %session_id, released, "released all held inputs on session end");
+    }
+}
+
+/// The user session may not be ready yet, so the caller tries again later.
+fn open_scene_source(runtime: &HostRuntime) -> Option<crate::scene::Source> {
+    runtime.scene_source?()
+        .inspect_err(|e| tracing::warn!("scene detection is not ready: {e}"))
+        .ok()
+}
+
+fn resolve_selected_display_id(
+    displays: &[DisplayInfo],
+    preferred: Option<&str>,
+) -> Option<String> {
+    if let Some(pref) = preferred {
+        if displays.iter().any(|d| d.id == pref) {
+            return Some(pref.to_string());
+        }
+    }
+    displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .map(|d| d.id.clone())
+}
+
+#[test]
+fn approval_rate_is_global_across_names_and_clients() {
+    let mut attempts = std::collections::VecDeque::new();
+    let now = Instant::now();
+    for (t, expected) in [
+        (0, true),
+        (1, false),
+        (7, false),
+        (8, true),
+        (17, true),
+        (59, false),
+        (60, true),
+    ] {
+        assert_eq!(
+            allow_prompt(&mut attempts, now + Duration::from_secs(t)),
+            expected
+        );
+    }
+}

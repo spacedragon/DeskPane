@@ -1,0 +1,15 @@
+name: Set up Rust
+description: Installs the toolchain pinned in client-gpui/rust-toolchain.toml and uses it for the whole job
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: client-gpui
+      run: |
+        set -euo pipefail
+        rustup toolchain install --profile minimal
+        rustup component add clippy
+        echo "RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)" >> "$GITHUB_ENV"
+        rustc --version
+        cargo clippy --version

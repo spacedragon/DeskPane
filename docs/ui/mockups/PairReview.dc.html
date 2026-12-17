@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DeskPane: Windows, pairing request</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#2563EB}a:hover{color:#1D4ED8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 464px; height: 360px; overflow: hidden; background: #FFFFFF; font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif; color: #18181B">
+  <div style="height: 32px; display: flex; align-items: center; background: #FFFFFF; border-bottom: 1px solid #E4E4E7; font-size: 12px">
+    <span style="flex: 1; display: flex; align-items: center; gap: 8px; padding: 0 12px"><svg width="16" height="16" viewBox="0 0 1024 1024" aria-hidden="true" style="flex-shrink: 0"><rect x="0" y="0" width="1024" height="1024" rx="208" fill="#2563EB"></rect><path fill-rule="evenodd" fill="#FFFFFF" d="M284 192H512A320 320 0 0 1 512 832H284A72 72 0 0 1 212 760V264A72 72 0 0 1 284 192ZM370.38 400.15Q360 372 388.15 382.38L651.85 479.62Q680 490 652.57 502.15L540 552L490.15 664.57Q478 692 467.62 663.85Z"></path></svg>DeskPane · 配对请求</span>
+    <button aria-label="关闭" style="width: 46px; height: 32px; padding: 0; border: 0; background: transparent; color: #3F3F46"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor"></path></svg></button>
+  </div>
+  <div style="position: relative; width: 464px; height: 328px">
+    <h1 style="position: absolute; left: 24px; top: 16px; width: 416px; height: 32px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 20px; font-weight: 600; color: #18181B; white-space: nowrap">允许这台设备远程控制电脑吗？</h1>
+    <span style="position: absolute; left: 24px; top: 56px; width: 416px; height: 26px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 16px; font-weight: 600; color: #18181B; white-space: nowrap">申请设备 &nbsp; studio-mini</span>
+    <span style="position: absolute; left: 24px; top: 84px; width: 416px; height: 22px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 13px; font-weight: 400; color: #52525B; white-space: nowrap">设备标识 &nbsp; 3c7e91ab…d04f6e</span>
+    <span style="position: absolute; left: 24px; top: 110px; width: 416px; height: 42px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 23px; font-weight: 600; color: #2563EB; white-space: nowrap">核对标识 &nbsp; ABCD 1234</span>
+    <span style="position: absolute; left: 24px; top: 151px; width: 416px; height: 23px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 400; color: #18181B; white-space: nowrap">请与发起端核对。不一致或不认识的申请请拒绝。</span>
+    <span style="position: absolute; left: 24px; top: 181px; width: 416px; height: 24px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 400; color: #B91C1C; white-space: nowrap">允许后，该设备可远控所有用户、登录屏幕和管理员桌面。</span>
+    <span style="position: absolute; left: 24px; top: 205px; width: 416px; height: 22px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 14px; font-weight: 400; color: #52525B; white-space: nowrap">设备将被记住，以后连接无需再次批准。</span>
+    <span style="position: absolute; left: 24px; top: 229px; width: 416px; height: 22px; box-sizing: border-box; margin: 0; display: flex; align-items: center; font-size: 13px; font-weight: 400; color: #52525B; white-space: nowrap">还剩 26 秒 · 超时自动失效</span>
+    <button style="position: absolute; left: 24px; top: 262px; width: 154px; height: 44px; box-sizing: border-box; padding: 0; border: 1px solid #E4E4E7; border-radius: 6px; background: #FFFFFF; color: #B91C1C; font-size: 16px; font-weight: 600; white-space: nowrap">拒绝</button>
+    <button style="position: absolute; left: 190px; top: 262px; width: 250px; height: 44px; box-sizing: border-box; padding: 0; border: 1px solid #E4E4E7; border-radius: 6px; background: #2563EB; color: #FFFFFF; font-size: 16px; font-weight: 600; white-space: nowrap">以管理员身份审核…</button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":464,"height":360}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

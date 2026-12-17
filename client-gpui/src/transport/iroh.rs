@@ -1,0 +1,272 @@
+use std::{
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+
+use deskpane_iroh::{
+    ALPN, ALPN_V2, Connection, Endpoint, PREFIX, RelayMode, device_id, iroh::endpoint::presets,
+    load_secret, mdns, media_transport_config, parse_ticket,
+};
+
+use super::{
+    BoxFuture, ConnectedTransport, HostTransport, TlsTcpTransport, TransportError, TransportTarget,
+};
+use crate::model::state::TransportKind;
+
+/// Every session gets its own QUIC connection, but connections that are open at
+/// the same time share one endpoint. Two endpoints using the same key would
+/// compete for this device's single slot on a relay and cut each other off.
+pub struct IrohTransport {
+    key_path: PathBuf,
+    shared: tokio::sync::Mutex<Vec<(Vec<String>, Weak<SharedEndpoint>)>>,
+}
+
+impl IrohTransport {
+    pub fn new(key_path: PathBuf) -> Self {
+        Self {
+            key_path,
+            shared: Default::default(),
+        }
+    }
+
+    async fn dial(&self, target: &TransportTarget) -> Result<ConnectedTransport, String> {
+        let mut addr = parse_ticket(
+            target
+                .address
+                .strip_prefix(PREFIX)
+                .ok_or("缺少连接码（Ticket）")?,
+        )?;
+        // Serialized tickets cannot retain the receiving interface index. The live
+        // resolver supplies scoped link-local candidates for this machine instead.
+        addr.addrs.retain(|a| {
+            !matches!(a, deskpane_iroh::iroh::TransportAddr::Ip(
+            std::net::SocketAddr::V6(v)
+        ) if v.ip().is_unicast_link_local() && v.scope_id() == 0)
+        });
+        let host_id = addr.id;
+        if target.lan_approval {
+            if target.expected_fingerprint.is_none() {
+                return Err("请重新选择已发现的设备".into());
+            }
+            addr.addrs.retain(|a| {
+                matches!(a, deskpane_iroh::iroh::TransportAddr::Ip(sa)
+                if deskpane_iroh::approval::nearby(sa.ip()))
+            });
+            if addr.addrs.is_empty() {
+                return Err("仅支持同一局域网直连，请检查网络或改用连接码和配对码".into());
+            }
+        }
+        if let Some(pin) = &target.expected_fingerprint
+            && *pin != host_id.to_string()
+        {
+            return Err("Host 设备身份与配对记录不符".into());
+        }
+        // LAN tickets contain only IP routes. Don't wait for WAN connectivity.
+        let relays: Vec<String> = addr.relay_urls().map(ToString::to_string).collect();
+        let endpoint = if target.lan_approval {
+            Arc::new(SharedEndpoint(self.bind(RelayMode::Disabled, false).await?))
+        } else {
+            let mut shared = self.shared.lock().await;
+            shared.retain(|(_, endpoint)| endpoint.strong_count() != 0);
+            let current = shared
+                .iter()
+                .find(|(key, _)| *key == relays)
+                .and_then(|(_, endpoint)| endpoint.upgrade());
+            match current {
+                Some(endpoint) => endpoint,
+                None => {
+                    let mode = if relays.is_empty() {
+                        RelayMode::Disabled
+                    } else {
+                        RelayMode::custom(addr.relay_urls().cloned())
+                    };
+                    let endpoint = Arc::new(SharedEndpoint(self.bind(mode, true).await?));
+                    shared.push((relays, Arc::downgrade(&endpoint)));
+                    endpoint
+                }
+            }
+        };
+        // Prefer ALPN v2 (control + media Uni-Streams), falling back transparently to v1 hosts.
+        let conn = if target.lan_approval {
+            let c = endpoint
+                .0
+                .connect(addr.clone(), deskpane_iroh::approval::ALPN)
+                .await
+                .map_err(|_| "对方不支持直接配对或暂不可达，请更新 Host 或改用连接码和配对码")?;
+            if !deskpane_iroh::approval::wait_direct(&c)
+                .await
+                .is_ok_and(|sa| addr.ip_addrs().any(|a| *a == sa))
+            {
+                return Err("无法验证局域网直连，请重新发现设备".into());
+            }
+            c
+        } else if let Some(c) = dial_lan_first(&endpoint.0, &addr).await {
+            c
+        } else {
+            match endpoint.0.connect(addr.clone(), ALPN_V2).await {
+                Ok(c) => c,
+                Err(_) => endpoint
+                    .0
+                    .connect(addr, ALPN)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            }
+        };
+        let guard = EndpointGuard {
+            endpoint,
+            connection: conn.clone(),
+        };
+        if conn.remote_id() != host_id {
+            return Err("Host 设备身份验证失败".into());
+        }
+        let (send, recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        let _ = send.set_priority(deskpane_iroh::CONTROL_STREAM_PRIORITY);
+        Ok(ConnectedTransport {
+            stream: Box::new(tokio::io::join(recv, send)),
+            transport_kind: TransportKind::Iroh,
+            peer_fingerprint: conn.remote_id().to_string(),
+            endpoint: Some(guard),
+            iroh_connection: Some(conn),
+        })
+    }
+
+    async fn bind(&self, mode: RelayMode, discover: bool) -> Result<Endpoint, String> {
+        let secret =
+            load_secret(&self.key_path).map_err(|e| format!("读取本机安全密钥失败: {e}"))?;
+        let builder = Endpoint::builder(presets::Minimal)
+            .transport_config(media_transport_config())
+            .secret_key(secret);
+        let endpoint = deskpane_iroh::confine(builder, mode, 0)
+            .bind()
+            .await
+            .map_err(|e| e.to_string())?;
+        // The endpoint sends initial packets to known paths immediately, while this resolver
+        // contributes IP hints to the same remote state. Only one connection gets a Hello.
+        if discover && let Ok(service) = mdns(endpoint.id(), false) {
+            endpoint
+                .address_lookup()
+                .map_err(|e| e.to_string())?
+                .add(service);
+        }
+        Ok(endpoint)
+    }
+}
+
+/// A ticket may list VPN or routed addresses next to the LAN one, and the first to
+/// answer would carry the session. Give the LAN address a short head start.
+async fn dial_lan_first(endpoint: &Endpoint, addr: &deskpane_iroh::EndpointAddr) -> Option<Connection> {
+    let lan = tokio::time::timeout(
+        Duration::from_millis(150),
+        deskpane_iroh::pcm::preferred(addr.clone()),
+    )
+    .await
+    .ok()??;
+    tokio::time::timeout(Duration::from_millis(350), async {
+        let c = endpoint.connect(lan, ALPN_V2).await.ok()?;
+        if deskpane_iroh::approval::wait_direct(&c).await.is_ok() {
+            return Some(c);
+        }
+        // Only the relay answered. Dial every address instead.
+        c.close(0u32.into(), b"lan unavailable");
+        None
+    })
+    .await
+    .ok()?
+}
+
+impl HostTransport for IrohTransport {
+    fn name(&self) -> &'static str {
+        "QUIC"
+    }
+
+    fn connect<'a>(
+        &'a self,
+        target: &'a TransportTarget,
+    ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+        Box::pin(async move {
+            let wait = target.connect_timeout.max(Duration::from_secs(12));
+            tokio::time::timeout(wait, self.dial(target))
+                .await
+                .map_err(|_| TransportError::Timeout {
+                    endpoint: "远程 Host".into(),
+                    timeout_secs: wait.as_secs(),
+                })?
+                .map_err(TransportError::Iroh)
+        })
+    }
+}
+
+pub struct DeskPaneTransport(pub IrohTransport);
+
+impl HostTransport for DeskPaneTransport {
+    fn name(&self) -> &'static str {
+        "DeskPane"
+    }
+
+    fn connect<'a>(
+        &'a self,
+        target: &'a TransportTarget,
+    ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+        if target.address.starts_with(PREFIX) {
+            self.0.connect(target)
+        } else {
+            TlsTcpTransport.connect(target)
+        }
+    }
+}
+
+/// Ends this session's connection when dropped, and only this one.
+pub struct EndpointGuard {
+    endpoint: Arc<SharedEndpoint>,
+    connection: Connection,
+}
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        self.connection.close(0u32.into(), b"session ended");
+    }
+}
+
+/// Let QUIC deliver the connection close before releasing the UDP sockets.
+/// Otherwise the Host can keep the session busy until its heartbeat expires.
+struct SharedEndpoint(Endpoint);
+
+impl Drop for SharedEndpoint {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let endpoint = self.0.clone();
+            runtime.spawn(async move { endpoint.close().await });
+        }
+    }
+}
+
+impl ConnectedTransport {
+    pub fn client_id(&self, legacy: String) -> String {
+        self.endpoint
+            .as_ref()
+            .map(|ep| device_id(ep.endpoint.0.id()))
+            .unwrap_or(legacy)
+    }
+}
+
+pub type DiscoveryUpdate =
+    Result<(deskpane_iroh::EndpointId, Option<deskpane_iroh::LanHost>), String>;
+
+/// The multicast browser runs only while the pairing sheet holds the receiver.
+pub fn discover() -> async_channel::Receiver<DiscoveryUpdate> {
+    let (tx, rx) = async_channel::bounded(128);
+    super::client::shared_runtime().spawn(async move {
+        tokio::select! {
+            _ = tx.closed() => {}
+            result = deskpane_iroh::browse(|id, host| {
+                let _ = tx.try_send(Ok((id, host)));
+            }) => {
+                if let Err(e) = result {
+                    let _ = tx.try_send(Err(e));
+                }
+            }
+        }
+    });
+    rx
+}
