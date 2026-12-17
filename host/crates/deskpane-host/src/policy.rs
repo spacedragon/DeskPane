@@ -1,11 +1,16 @@
 //! Keeps the policy of a running Host in step with the state file, which other
 //! Host processes and one-shot commands change too.
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use crate::config::{HostState, PairedClient};
 use crate::session::{HostControlCommand, HostRuntime};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// The lock may be held for as long as another Host shares on demand.
+#[cfg(target_os = "linux")]
+const SWEEP_RETRY: Duration = Duration::from_secs(60);
 
 /// A permission taken away on this Host. It applies at once, whatever the state
 /// file says, and until it has been saved by `persist`. Device entries name the
@@ -287,14 +292,17 @@ impl HostRuntime {
     pub(crate) async fn watch_state(&self) {
         let mut failing = false;
         #[cfg(target_os = "linux")]
-        let mut swept = false;
+        let mut sweep_at = Some(Instant::now());
         loop {
             tokio::time::sleep(WATCH_INTERVAL).await;
             let mut state = self.state.lock().await;
             let result = self.synchronize(&mut state);
             #[cfg(target_os = "linux")]
-            if !swept && result.is_ok() {
-                swept = self.sweep_consent(&state).is_ok();
+            if result.is_ok() && sweep_at.is_some_and(|at| at <= Instant::now()) {
+                sweep_at = self.sweep_consent().err().map(|e| {
+                    tracing::debug!("portal consent is not cleaned up yet: {e}");
+                    Instant::now() + SWEEP_RETRY
+                });
             }
             drop(state);
             if let (Err(e), false) = (&result, failing) {

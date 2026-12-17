@@ -200,6 +200,13 @@ impl HostStore {
         Ok((state, result))
     }
 
+    /// Never creates the state, unlike `load_state`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_current(&self) -> Result<HostState, ConfigError> {
+        let _lock = self.lock_state()?;
+        self.read_state()
+    }
+
     fn read_state(&self) -> Result<HostState, ConfigError> {
         Ok(serde_json::from_str(&fs::read_to_string(
             self.state_path(),

@@ -65,47 +65,62 @@ fn host_key(store: &HostStore) -> io::Result<String> {
     Ok(key.public().to_string())
 }
 
-/// Removes every saved consent that no current pairing can use. The saved
+/// Reads one consent record. Anything else in its place is an error.
+fn record(path: &Path) -> io::Result<Saved> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || !private(&meta) || meta.nlink() != 1 || meta.len() > 8192 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(serde_json::from_reader(file.take(8192))?)
+}
+
+/// Removes every consent record that no saved pairing can use. The saved
 /// pairings are therefore the record of any cleanup that was not finished, also
-/// by a process that has exited. The caller holds the pairing lock.
-fn sweep(store: &HostStore, state: &HostState) -> io::Result<()> {
+/// by a process that has exited. The caller holds the pairing lock, so the
+/// pairings read here are current for every consent. Only verified records are
+/// removed. An uncertain one is kept and reported, so the caller can try again.
+fn sweep(store: &HostStore) -> io::Result<()> {
     let dir = store.dir().join("portal");
-    let mut current = None;
-    let mut removed = false;
-    let mut result = Ok(());
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || !private(&meta) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut records = Vec::new();
     for entry in fs::read_dir(&dir)? {
-        let path = entry?.path();
-        if current.is_none() {
-            let key = host_key(store)?;
-            let mut scopes = std::collections::HashSet::new();
-            for client in &state.paired_clients {
-                for (input, audio) in [(false, false), (true, false), (false, true), (true, true)] {
-                    let scope = scope(&key, &state.host_id, client, input, audio)?;
-                    scopes.insert((filename(store.dir(), &client.client_id), scope));
-                }
-            }
-            current = Some(scopes);
-        }
-        let saved = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            .ok()
-            .and_then(|f| serde_json::from_reader::<_, Saved>(f.take(8192)).ok());
-        let keep = saved.is_some_and(|s| {
-            let scopes = current.as_ref().unwrap();
-            scopes.contains(&(path.clone(), s.scope))
-        });
-        if !keep {
-            match fs::remove_file(&path) {
-                Ok(()) => removed = true,
-                Err(e) => result = Err(e),
-            }
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.len() == 64 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit) {
+            records.push(entry.path());
         }
     }
-    if removed {
-        File::open(&dir)?.sync_all()?;
+    if records.is_empty() {
+        return Ok(());
     }
+    let state = store.read_current().map_err(io::Error::other)?;
+    let key = host_key(store)?;
+    let mut current = std::collections::HashSet::new();
+    for client in &state.paired_clients {
+        for (input, audio) in [(false, false), (true, false), (false, true), (true, true)] {
+            current.insert((
+                filename(store.dir(), &client.client_id),
+                scope(&key, &state.host_id, client, input, audio)?,
+            ));
+        }
+    }
+    let mut result = Ok(());
+    for path in records {
+        let outdated = record(&path).map(|saved| !current.contains(&(path.clone(), saved.scope)));
+        match outdated {
+            Ok(true) => result = result.and(fs::remove_file(&path)),
+            Ok(false) => (),
+            Err(e) => result = Err(e),
+        }
+    }
+    File::open(&dir)?.sync_all()?;
     result
 }
 
@@ -238,7 +253,7 @@ impl OnDemand {
         }
         // Other devices may have changed too while this process had no lock.
         *state = saved;
-        if sweep(store, state).is_err() {
+        if sweep(store).is_err() {
             tracing::warn!("outdated portal consent could not be removed");
         }
         Ok(Self {
@@ -393,9 +408,24 @@ impl HostRuntime {
 
     /// Finishes consent cleanup that an earlier process could not. Newer consent
     /// is kept. The caller holds the state lock, so none is being saved.
-    pub(crate) fn sweep_consent(&self, saved: &HostState) -> Result<(), String> {
+    pub(crate) fn sweep_consent(&self) -> Result<(), String> {
         let _lock = self.lock_pairings()?;
-        sweep(&self.store, saved).map_err(|e| e.to_string())
+        sweep(&self.store).map_err(|e| e.to_string())
+    }
+
+    /// Finishes the cleanup for a device that is no longer paired. Another
+    /// process may have paired it again since the caller looked.
+    pub(crate) fn forget_unpaired(&self, client: &str) -> Result<(), String> {
+        match filename(self.store.dir(), client).symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => (),
+        }
+        let _lock = self.lock_pairings()?;
+        let saved = self.store.read_current().map_err(|e| e.to_string())?;
+        if saved.paired_clients.iter().any(|c| c.client_id == client) {
+            return Err("this device was paired again. Try again to revoke it".into());
+        }
+        self.forget_consent(client)
     }
 
     /// Removes the saved consent of one device. The caller holds the pairing lock.
@@ -733,6 +763,7 @@ mod tests {
         }
         rt.store.save_state(&state).unwrap();
         removable(true);
+        let outdated = fs::read(&b).unwrap();
         let a = consent("iroh:a", "newer");
         let next = host();
         let swept = async {
@@ -747,11 +778,73 @@ mod tests {
         assert!(a.exists());
 
         // On-demand startup recovers as well and keeps its own consent.
-        fs::write(&b, "outdated").unwrap();
+        fs::write(&b, outdated).unwrap();
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o600)).unwrap();
         let mut state = rt.store.load_state().unwrap();
         let policy = OnDemand::new(&rt.store, &mut state, "iroh:a", true, false).unwrap();
         assert!(!b.exists());
         assert_eq!(policy.vault.take().unwrap().as_deref(), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn consent_cleanup_keeps_newer_and_uncertain_files() {
+        let (_dir, rt) = fixture();
+        let vault = |id: &str| {
+            let state = rt.store.load_state().unwrap();
+            Vault::open(&rt.store, &state, id, false, false).unwrap()
+        };
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Two revoked devices with consent left over.
+        for id in ["iroh:a", "iroh:b"] {
+            vault(id).save("outdated".into()).unwrap();
+        }
+        let path = |id: &str| filename(rt.store.dir(), id);
+        let mut state = rt.store.load_state().unwrap();
+        let devices = std::mem::take(&mut state.paired_clients);
+        rt.store.save_state(&state).unwrap();
+        rt.refresh_state(&mut *rt.state.lock().await).unwrap();
+
+        // Another process pairs one again and gets its consent, while this one
+        // still knows it as revoked. Neither cleanup may touch that.
+        state.paired_clients.push(PairedClient {
+            auth_token: "newer".into(),
+            ..devices[0].clone()
+        });
+        rt.store.save_state(&state).unwrap();
+        vault("iroh:a").save("newer".into()).unwrap();
+        assert!(rt.state.lock().await.paired_clients.is_empty());
+        assert!(rt.forget_unpaired("iroh:a").is_err());
+
+        // Not records of this application, or not certain to be.
+        let portal = rt.store.dir().join("portal");
+        let name = |c: &str| portal.join(c.repeat(64));
+        fs::write(portal.join("notes.txt"), "{}").unwrap();
+        fs::create_dir(name("c")).unwrap();
+        fs::write(name("d"), "unknown").unwrap();
+        mode(&name("d"), 0o600);
+        symlink(path("iroh:b"), name("e")).unwrap();
+        // A read error is not a reason to remove it, but to try again.
+        mode(&path("iroh:b"), 0o000);
+        assert!(rt.sweep_consent().is_err());
+        assert!(path("iroh:b").exists());
+        mode(&path("iroh:b"), 0o600);
+        assert!(rt.sweep_consent().is_err());
+        assert!(!path("iroh:b").exists());
+        for kept in [portal.join("notes.txt"), name("c"), name("d"), name("e")] {
+            assert!(kept.symlink_metadata().is_ok(), "{kept:?}");
+        }
+        let running = vault("iroh:a");
+        assert_eq!(running.take().unwrap().as_deref(), Some("newer"));
+
+        // A cleanup that has to wait for the lock says so.
+        fs::write(path("iroh:b"), "left over").unwrap();
+        assert!(rt.revoke_client("iroh:b").await.is_err());
+        assert!(!rt.revoke_client("iroh:unknown").await.unwrap());
+        drop(running);
+        assert!(!rt.revoke_client("iroh:b").await.unwrap());
+        assert!(!path("iroh:b").exists());
     }
 
     /// Pairs over a connection, as a device does. Returns the new credential.

@@ -144,9 +144,7 @@ impl HostRuntime {
             refreshed?;
             // Already revoked, but perhaps by a process that could not finish.
             #[cfg(target_os = "linux")]
-            if let Ok(_lock) = self.lock_pairings() {
-                self.forget_consent(client_id)?;
-            }
+            self.forget_unpaired(client_id)?;
             return Ok(false);
         }
         let mut result = Ok(true);
