@@ -355,8 +355,8 @@ impl Drop for ActiveAudioStream {
 mod tests {
     use super::*;
     use deskpane_iroh::{
-        confine, iroh::endpoint::presets, media_transport_config, pcm, read_media_datagram,
-        Endpoint, RelayMode, ALPN_V2,
+        iroh::endpoint::presets, media_transport_config, pcm, read_media_datagram, Endpoint,
+        RelayMode, ALPN_V2,
     };
     use deskpane_media_win::EncodedAudioFrame;
     use deskpane_protocol::AudioCodec;
@@ -406,11 +406,17 @@ mod tests {
 
     #[tokio::test]
     async fn pcm_started_during_a_detour_plays_once_the_route_returns() {
+        // One address per endpoint. With several, QUIC may move to a faster one just
+        // after the handshake. PCM then rightly stays off until the session verifies
+        // the new address, which this test does not do.
         let endpoint = || {
-            let builder = Endpoint::builder(presets::Minimal)
+            Endpoint::builder(presets::Minimal)
                 .transport_config(media_transport_config())
-                .alpns(vec![ALPN_V2.to_vec()]);
-            confine(builder, RelayMode::Disabled, 0)
+                .alpns(vec![ALPN_V2.to_vec()])
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
         };
         let (a, b) = (
             endpoint().bind().await.unwrap(),
