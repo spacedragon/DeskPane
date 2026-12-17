@@ -10,6 +10,7 @@ pub mod iroh_server;
 pub mod linux;
 pub mod local;
 pub mod pairing;
+mod policy;
 #[cfg(test)]
 mod lan_probe;
 pub mod scene;

@@ -515,6 +515,7 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
         paired_clients: vec![],
     };
     let desktop = Arc::new(MockDesktopBackend::default());
+    store.save_state(&state).unwrap();
     let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), true, None));
     let pairing_code = runtime
         .start_pairing_window(Some("123456".into()), Duration::from_secs(60))
@@ -631,6 +632,7 @@ async fn end_to_end_session_lifecycle_binds_tls_host_link_to_desktop_session() {
         paired_clients: vec![],
     };
     let desktop = Arc::new(MockDesktopBackend::default());
+    store.save_state(&state).unwrap();
     let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), true, None));
     let pairing_code = runtime
         .start_pairing_window(Some("654321".into()), Duration::from_secs(60))

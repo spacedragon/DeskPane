@@ -1,7 +1,7 @@
 //! One locally selected pairing. Never retain a PipeWire fd or an input grant
 //! across connections. Only the portal can decide whether to restore consent.
 use super::*;
-use crate::config::{sha256_hex, HostState, HostStore};
+use crate::config::{sha256_hex, FileLock, HostState, HostStore};
 use deskpane_protocol::{Hello, SessionRequest};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -21,7 +21,7 @@ pub(crate) struct OnDemand {
 }
 
 struct Vault {
-    directory: File,
+    directory: FileLock,
     path: PathBuf,
     scope: String,
 }
@@ -42,7 +42,7 @@ fn private(meta: &fs::Metadata) -> bool {
 
 /// Serializes on-demand startup with revocations from other processes. Always
 /// creates the directory, so neither side can miss the other's first lock.
-fn lock(state_dir: &Path) -> io::Result<File> {
+fn lock(state_dir: &Path) -> io::Result<FileLock> {
     let dir = state_dir.join("portal");
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => (),
@@ -53,8 +53,7 @@ fn lock(state_dir: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(&dir)?;
-    directory.try_lock().map_err(io::Error::from)?;
-    Ok(directory)
+    Ok(FileLock::try_new(directory)?)
 }
 
 impl Vault {
@@ -156,7 +155,7 @@ fn valid(token: &str) -> bool {
 impl OnDemand {
     pub(super) fn new(
         store: &HostStore,
-        state: &HostState,
+        state: &mut HostState,
         client: &str,
         input: bool,
         audio: bool,
@@ -178,6 +177,8 @@ impl OnDemand {
         {
             return Err("pairing changed during startup".into());
         }
+        // Other devices may have changed too while this process had no lock.
+        *state = saved;
         Ok(Self {
             client: client.into(),
             input,
@@ -246,8 +247,10 @@ impl OnDemand {
             _ = disabled.changed() => return Err(CLOSED.into()),
             result = Portal::launch(cmd, &self.client, self.input, self.audio, Consent::Remember(old.as_deref())) => result?,
         };
-        let state = runtime.state.lock().await;
-        if !state.control_enabled || !self.allows(hello) || !portal.live() {
+        let mut state = runtime.state.lock().await;
+        // Consent can take a while. A revocation saved meanwhile disables this.
+        let current = runtime.refresh_state(&mut state).is_ok();
+        if !current || !state.control_enabled || !self.allows(hello) || !portal.live() {
             portal.close();
             return Err(CLOSED.into());
         }
@@ -266,7 +269,7 @@ impl HostRuntime {
     /// Keep the result until the changed pairings are saved. An on-demand Host
     /// already holds the lock. Anyone else must not report a revocation that a
     /// running on-demand Host has not seen.
-    pub(crate) fn lock_pairings(&self) -> Result<Option<File>, String> {
+    pub(crate) fn lock_pairings(&self) -> Result<Option<FileLock>, String> {
         if self.on_demand.is_some() || self.pairing_lock.is_some() {
             return Ok(None);
         }
@@ -487,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn revocation_and_on_demand_startup_exclude_each_other() {
         // No portal directory exists yet in either order.
-        let (_dir, mut rt) = fixture();
+        let (_dir, rt) = fixture();
         let other = || {
             HostRuntime::new(
                 HostStore::new(rt.store.dir()).unwrap(),
@@ -503,7 +506,8 @@ mod tests {
         };
         let (blocked, mut winner) = (other(), other());
         let stale = rt.store.load_state().unwrap();
-        let running = OnDemand::new(&rt.store, &stale, "iroh:a", false, false).unwrap();
+        let start = || OnDemand::new(&rt.store, &mut stale.clone(), "iroh:a", false, false);
+        let running = start().unwrap();
         assert!(blocked.revoke_client("iroh:a").await.is_err());
         assert!(paired(), "a refused revocation must not look saved");
         drop(running);
@@ -511,12 +515,77 @@ mod tests {
         // Another process changes the pairings after this one has read them.
         assert!(other().revoke_client("iroh:b").await.unwrap());
         winner.lock_offline().unwrap();
-        assert!(OnDemand::new(&rt.store, &stale, "iroh:a", false, false).is_err());
+        assert!(start().is_err());
         assert!(winner.revoke_client("iroh:a").await.unwrap());
         assert!(rt.store.load_state().unwrap().paired_clients.is_empty());
         drop(winner);
-        assert!(OnDemand::new(&rt.store, &stale, "iroh:a", false, false).is_err());
-        rt.state.get_mut().paired_clients.clear();
+        assert!(start().is_err());
+    }
+
+    #[tokio::test]
+    async fn on_demand_startup_adopts_changes_to_other_devices() {
+        let (_dir, mut rt) = fixture();
+        assert!(rt.set_terminal_enabled("iroh:b", true).await.unwrap());
+        // Another process revokes the other device after this one has read the
+        // pairings, and is gone before this one takes the lock.
+        let other = HostRuntime::new(
+            HostStore::new(rt.store.dir()).unwrap(),
+            rt.store.load_state().unwrap(),
+            crate::desktop::create_default_backend(false),
+            false,
+            None,
+        );
+        assert!(other.revoke_client("iroh:b").await.unwrap());
+        drop(other);
+        let mut policy =
+            OnDemand::new(&rt.store, rt.state.get_mut(), "iroh:a", false, false).unwrap();
+        // A consented view-only share without a desktop.
+        policy.helper = || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r"printf 'H\0\0\0\0\0\0\0\031[1280,800,1280,800,false]'
+                  printf 'R\0\0\0\0\0\0\0\004null'
+                  exec sleep 60",
+            ]);
+            cmd
+        };
+        rt.on_demand = Some(policy);
+        let terminal = Hello {
+            client_id: "iroh:b".into(),
+            client_name: String::new(),
+            auth_token: "test".into(),
+            capabilities: deskpane_protocol::Capabilities {
+                terminal: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::Terminal {
+                cols: 80,
+                rows: 24,
+                resume: None,
+            }),
+        };
+        let refused = |result: Result<(), crate::terminal::Rejection>| {
+            assert_eq!(
+                result.unwrap_err().0,
+                deskpane_protocol::ErrorCode::Unauthorized
+            )
+        };
+        refused(rt.authorize_terminal(&terminal).await);
+        assert!(!rt.set_terminal_enabled("iroh:b", true).await.unwrap());
+
+        let mut desktop = terminal.clone();
+        desktop.client_id = "iroh:a".into();
+        desktop.capabilities.video_stream = true;
+        desktop.session = Some(SessionRequest::Desktop);
+        let policy = rt.on_demand.as_ref().unwrap();
+        policy.request(&rt, &desktop).await.unwrap();
+        rt.select_display(DISPLAY).await.unwrap();
+        let saved = rt.store.load_state().unwrap();
+        assert_eq!(saved.selected_display_id.as_deref(), Some(DISPLAY));
+        assert_eq!(saved.paired_clients.len(), 1);
+        assert_eq!(saved.paired_clients[0].client_id, "iroh:a");
+        refused(rt.authorize_terminal(&terminal).await);
     }
 
     #[tokio::test]

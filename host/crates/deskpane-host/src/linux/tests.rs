@@ -89,6 +89,7 @@ fn fixture(id: &str) -> (tempfile::TempDir, HostRuntime) {
         clipboard_enabled: false,
         terminal_enabled: false,
     });
+    store.save_state(&state).unwrap();
     (
         dir,
         HostRuntime::new(store, state, create_default_backend(false), false, None),

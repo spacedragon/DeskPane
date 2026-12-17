@@ -207,6 +207,7 @@ async fn stale_ticket_recovers_through_discovery_and_refreshes_after_authenticat
         clipboard_enabled: false,
         paired_at_unix: 0,
     });
+    store.save_state(&state).unwrap();
     let runtime = Arc::new(HostRuntime::new(
         store,
         state,

@@ -20,6 +20,7 @@ use crate::pairing::Decision;
 use crate::pairing::{
     constant_time_eq, generate_auth_token, ActivePairingWindow, PendingPairingApproval,
 };
+use crate::policy::Withdrawal;
 use crate::video_stream::{default_video_stream_provider, ActiveVideoStream, VideoStreamProvider};
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,7 @@ pub struct HostRuntime {
     lan_slot: tokio::sync::Semaphore,
     pub store: HostStore,
     pub state: Mutex<HostState>,
+    pub(crate) unsaved: std::sync::Mutex<Vec<Withdrawal>>,
     pub desktop: Arc<dyn DesktopBackend>,
     pub active_pairing: Mutex<Option<ActivePairingWindow>>,
     pub auto_approve_pairing: bool,
@@ -71,7 +73,7 @@ pub struct HostRuntime {
     #[cfg(target_os = "linux")]
     pub(crate) on_demand: Option<crate::linux::OnDemand>,
     #[cfg(target_os = "linux")]
-    pub(crate) pairing_lock: Option<std::fs::File>,
+    pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,
 }
 
@@ -87,6 +89,7 @@ impl HostRuntime {
         Self {
             store,
             state: Mutex::new(state),
+            unsaved: Default::default(),
             desktop,
             active_pairing: Mutex::new(None),
             lan_prompts: Default::default(),
@@ -131,26 +134,26 @@ impl HostRuntime {
 
     pub async fn revoke_client(&self, client_id: &str) -> Result<bool, String> {
         let mut st = self.state.lock().await;
-        let before = st.paired_clients.len();
-        st.paired_clients.retain(|c| c.client_id != client_id);
-        if st.paired_clients.len() == before {
-            return Ok(false);
-        }
+        // The device may have been paired again by another process.
+        let refreshed = self.refresh_state(&mut st);
+        let Some(auth_token) = auth_token(&st, client_id) else {
+            return refreshed.map(|()| false);
+        };
         #[cfg(target_os = "linux")]
         let lock = self.lock_pairings();
-        #[cfg(target_os = "linux")]
-        let forgotten = match &lock {
-            Ok(_) => self.disable_linux_share(Some(client_id), true),
-            Err(_) => Ok(()),
-        };
         // Fail closed in memory even if the state directory became unwritable.
-        self.terminals.close_client(client_id);
-        let _ = self
-            .control_tx
-            .send(HostControlCommand::RevokeClient(client_id.to_string()));
+        self.withdraw(
+            &mut st,
+            Withdrawal::Pairing {
+                client_id: client_id.to_string(),
+                auth_token,
+            },
+        );
         #[cfg(target_os = "linux")]
         let _lock = lock?;
-        self.store.save_state(&st).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        let forgotten = self.disable_linux_share(Some(client_id), true);
+        self.save_withdrawals(&mut st)?;
         #[cfg(target_os = "linux")]
         forgotten?;
         Ok(true)
@@ -163,33 +166,31 @@ impl HostRuntime {
         client_id: &str,
         enabled: bool,
     ) -> Result<bool, String> {
-        let saved;
-        {
-            let mut st = self.state.lock().await;
-            let Some(index) = st
-                .paired_clients
-                .iter()
-                .position(|c| c.client_id == client_id)
-            else {
-                return Ok(false);
-            };
-            let previous =
-                std::mem::replace(&mut st.paired_clients[index].terminal_enabled, enabled);
-            saved = self.store.save_state(&st).map_err(|e| e.to_string());
-            if enabled && saved.is_err() {
-                // A grant that was not saved must not take effect. A failed
-                // withdrawal still applies until the Host restarts.
-                st.paired_clients[index].terminal_enabled = previous;
-                return saved.map(|()| true);
-            }
+        let mut st = self.state.lock().await;
+        if enabled {
+            // A grant that was not saved does not take effect.
+            let granted = self.change_state(&mut st, |latest| {
+                latest
+                    .paired_clients
+                    .iter_mut()
+                    .find(|c| c.client_id == client_id)
+                    .map(|c| c.terminal_enabled = true)
+            })?;
+            return Ok(granted.is_some());
         }
-        if !enabled {
-            self.terminals.close_client(client_id);
-        }
-        let _ = self
-            .control_tx
-            .send(HostControlCommand::TerminalAccessChanged);
-        saved.map(|()| true)
+        let refreshed = self.refresh_state(&mut st);
+        let Some(auth_token) = auth_token(&st, client_id) else {
+            return refreshed.map(|()| false);
+        };
+        self.withdraw(
+            &mut st,
+            Withdrawal::Terminal {
+                client_id: client_id.to_string(),
+                auth_token,
+            },
+        );
+        self.save_withdrawals(&mut st)?;
+        Ok(true)
     }
 
     /// Checked when a terminal opens or resumes and again whenever pairing,
@@ -227,21 +228,31 @@ impl HostRuntime {
 
     pub async fn set_control_enabled(&self, enabled: bool) -> Result<(), String> {
         let mut st = self.state.lock().await;
-        let previous = std::mem::replace(&mut st.control_enabled, enabled);
-        let saved = self.store.save_state(&st).map_err(|e| e.to_string());
-        if enabled && saved.is_err() {
-            st.control_enabled = previous;
-            return saved;
+        if enabled {
+            return self
+                .change_state(&mut st, |latest| {
+                    latest.control_enabled = true;
+                    Some(())
+                })
+                .map(|_| ());
         }
-        if !enabled {
-            #[cfg(target_os = "linux")]
-            let _ = self.disable_linux_share(None, false);
-            self.terminals.close_all();
+        self.withdraw(&mut st, Withdrawal::Control);
+        self.save_withdrawals(&mut st)
+    }
+
+    /// Service and foreground Host only: the local switch for every device.
+    pub(crate) async fn set_clipboard_allowed(&self, allowed: bool) -> Result<(), String> {
+        let mut st = self.state.lock().await;
+        if allowed {
+            return self
+                .change_state(&mut st, |latest| {
+                    latest.clipboard_blocked = false;
+                    Some(())
+                })
+                .map(|_| ());
         }
-        let _ = self
-            .control_tx
-            .send(HostControlCommand::SetControlEnabled(enabled));
-        saved
+        self.withdraw(&mut st, Withdrawal::Clipboard);
+        self.save_withdrawals(&mut st)
     }
 
     pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, String> {
@@ -254,13 +265,34 @@ impl HostRuntime {
             .find(|d| d.id == display_id)
             .ok_or_else(|| format!("display '{display_id}' not found"))?;
         let mut st = self.state.lock().await;
-        st.selected_display_id = Some(found.id.clone());
-        self.store.save_state(&st).map_err(|e| e.to_string())?;
+        self.change_state(&mut st, |latest| {
+            latest.selected_display_id = Some(found.id.clone());
+            Some(())
+        })?;
         let _ = self
             .control_tx
             .send(HostControlCommand::SelectDisplay(found.id.clone()));
         Ok(found)
     }
+}
+
+fn auth_token(state: &HostState, client_id: &str) -> Option<String> {
+    state
+        .paired_clients
+        .iter()
+        .find(|c| c.client_id == client_id)
+        .map(|c| c.auth_token.clone())
+}
+
+/// Whether the credential of this connection is still the paired one.
+fn paired<'a>(
+    state: &'a mut HostState,
+    hello: &deskpane_protocol::Hello,
+) -> Option<&'a mut PairedClient> {
+    state.paired_clients.iter_mut().find(|c| {
+        c.client_id == hello.client_id
+            && constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes())
+    })
 }
 
 pub async fn handle_connection<S>(stream: S, runtime: Arc<HostRuntime>)
@@ -603,45 +635,40 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
                 drop(current);
                 return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
             }
-            if current
-                .paired_clients
-                .iter()
-                .any(|p| p.client_id == client_id)
-                || !runtime.service_gate.as_ref().is_some_and(|s| *s.borrow())
-            {
+            if !runtime.service_gate.as_ref().is_some_and(|s| *s.borrow()) {
                 return;
             }
         }
-        let mut st = current.clone();
-        st.paired_clients.retain(|c| c.client_id != client_id);
-        st.paired_clients.push(PairedClient {
-            client_id: client_id.clone(),
-            client_name: client_name.clone(),
-            auth_token: token.clone(),
-            clipboard_enabled: false,
-            terminal_enabled: false,
-            paired_at_unix: now_unix_secs(),
+        let replaces = auth_token(&current, &client_id).is_some();
+        // Replacing a credential ends the sessions that used the old one.
+        let result = runtime.change_state(&mut current, |latest| {
+            if lan.is_some() && auth_token(latest, &client_id).is_some() {
+                return None;
+            }
+            latest.paired_clients.retain(|c| c.client_id != client_id);
+            latest.paired_clients.push(PairedClient {
+                client_id: client_id.clone(),
+                client_name: client_name.clone(),
+                auth_token: token.clone(),
+                clipboard_enabled: false,
+                terminal_enabled: false,
+                paired_at_unix: now_unix_secs(),
+            });
+            Some(())
         });
-        if let Err(e) = runtime.store.save_state(&st) {
-            tracing::error!("failed to save paired client: {e}");
-            false
-        } else {
-            if current
-                .paired_clients
-                .iter()
-                .any(|c| c.client_id == client_id)
-            {
+        match result {
+            Ok(None) => return,
+            Ok(Some(())) => {
                 #[cfg(target_os = "linux")]
-                if runtime.disable_linux_share(Some(&client_id), true).is_err() {
+                if replaces && runtime.disable_linux_share(Some(&client_id), true).is_err() {
                     tracing::warn!("previous portal consent could not be removed");
                 }
-                runtime.terminals.close_client(&client_id);
-                let _ = runtime
-                    .control_tx
-                    .send(HostControlCommand::RevokeClient(client_id.clone()));
+                true
             }
-            *current = st;
-            true
+            Err(e) => {
+                tracing::error!("failed to save paired client: {e}");
+                false
+            }
         }
     };
     if !saved {
@@ -687,35 +714,49 @@ async fn handle_control_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut control_rx = runtime.control_tx.subscribe();
-    // 1. Verify paired client identity & token.
-    let (host_id, host_name, mut host_control_enabled, mut clipboard_enabled, preferred_display_id) = {
-        let st = runtime.state.lock().await;
-        let client = st
-            .paired_clients
-            .iter()
-            .find(|c| c.client_id == hello.client_id);
-        match client {
-            Some(c) if constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()) => (
+    // 1. Verify paired client identity & token against the saved state, which
+    // another process may have changed. Subscribe under the same lock: every
+    // later revocation is seen, and none that led to this pairing.
+    let verified = {
+        let mut st = runtime.state.lock().await;
+        let refreshed = runtime.refresh_state(&mut st);
+        let clipboard_enabled = paired(&mut st, &hello).map(|c| c.clipboard_enabled);
+        match (refreshed, clipboard_enabled) {
+            (Err(e), _) => {
+                tracing::warn!("cannot read the saved pairings: {e}");
+                Err("the Host cannot verify its saved pairings")
+            }
+            (Ok(()), None) => Err("client not paired or token invalid"),
+            (Ok(()), Some(clipboard_enabled)) => Ok((
+                runtime.control_tx.subscribe(),
                 st.host_id.clone(),
                 st.host_name.clone(),
                 st.control_enabled,
-                c.clipboard_enabled,
+                clipboard_enabled,
                 st.selected_display_id.clone(),
-            ),
-            _ => {
-                drop(st);
-                let _ = write_message(
-                    stream,
-                    &WireMessage::v1(MessageBody::Error(ErrorMessage {
-                        code: ErrorCode::Unauthorized,
-                        message: "client not paired or token invalid".to_string(),
-                        fatal: true,
-                    })),
-                )
-                .await;
-                return;
-            }
+            )),
+        }
+    };
+    let (
+        mut control_rx,
+        host_id,
+        host_name,
+        mut host_control_enabled,
+        mut clipboard_enabled,
+        preferred_display_id,
+    ) = match verified {
+        Ok(verified) => verified,
+        Err(message) => {
+            let _ = write_message(
+                stream,
+                &WireMessage::v1(MessageBody::Error(ErrorMessage {
+                    code: ErrorCode::Unauthorized,
+                    message: message.to_string(),
+                    fatal: true,
+                })),
+            )
+            .await;
+            return;
         }
     };
 
@@ -1019,8 +1060,11 @@ async fn handle_control_session<S>(
                                     control_paused_for_display_change = false;
                                     {
                                         let mut st = runtime.state.lock().await;
-                                        st.selected_display_id = selected_display_id.clone();
-                                        let _ = runtime.store.save_state(&st);
+                                        let _ = runtime.change_state(&mut st, |latest| {
+                                            paired(latest, &hello)?;
+                                            latest.selected_display_id = selected_display_id.clone();
+                                            Some(())
+                                        });
                                     }
                                     outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
                                         displays: displays.clone(),
@@ -1090,10 +1134,10 @@ async fn handle_control_session<S>(
                                     bridge.requested(clipboard_enabled);
                                 }
                                 let mut st = runtime.state.lock().await;
-                                if let Some(c) = st.paired_clients.iter_mut().find(|c| c.client_id == hello.client_id) {
-                                    c.clipboard_enabled = clipboard_enabled;
-                                    let _ = runtime.store.save_state(&st);
-                                }
+                                let _ = runtime.change_state(&mut st, |latest| {
+                                    paired(latest, &hello)?.clipboard_enabled = clipboard_enabled;
+                                    Some(())
+                                });
                             }
                             MessageBody::ClipboardUpdate(update) => {
                                 let (mut ack, should_write) = clipboard.handle_remote_update(&update, clipboard_enabled);

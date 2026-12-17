@@ -95,8 +95,10 @@ async fn sender(conn: Connection) {
         paired_at_unix: 1,
         terminal_enabled: false,
     });
+    let store = HostStore::new(dir.path()).unwrap();
+    store.save_state(&state).unwrap();
     let mut rt = HostRuntime::new(
-        HostStore::new(dir.path()).unwrap(),
+        store,
         state,
         Arc::new(MockDesktopBackend::default()),
         false,

@@ -65,8 +65,11 @@ pub async fn start_tls_server(
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     let join_handle = tokio::spawn(async move {
+        let policy = runtime.watch_state();
+        tokio::pin!(policy);
         loop {
             tokio::select! {
+                () = &mut policy => unreachable!("runs until the server stops"),
                 _ = &mut shutdown_rx => {
                     tracing::info!("TLS server shutting down");
                     break;

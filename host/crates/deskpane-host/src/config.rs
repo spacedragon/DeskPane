@@ -1,6 +1,6 @@
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,31 @@ impl TlsIdentity {
     }
 }
 
+/// An exclusive advisory lock. Closing the file is not enough to release it: a
+/// child process being started shares the open file until it has called exec.
+#[derive(Debug)]
+pub(crate) struct FileLock(File);
+
+impl FileLock {
+    pub(crate) fn try_new(file: File) -> Result<Self, TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+impl std::ops::Deref for FileLock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HostStore {
     dir: PathBuf,
@@ -119,18 +144,69 @@ impl HostStore {
         self.dir.join("host_key.pem")
     }
 
-    pub fn load_state(&self) -> Result<HostState, ConfigError> {
-        let path = self.state_path();
-        if !path.exists() {
-            let state = HostState::default();
-            self.save_state(&state)?;
-            return Ok(state);
+    /// Excludes other processes while the state is read or replaced. The state
+    /// file itself is replaced on every save, so the lock has its own file.
+    /// Holders only do a few small file operations.
+    fn lock_state(&self) -> Result<FileLock, ConfigError> {
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(self.dir.join("host_state.lock"))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(FileLock(file)),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(std::io::Error::from(e).into()),
+            }
         }
-        let raw = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
     }
 
+    /// Creates the state on first use.
+    pub fn load_state(&self) -> Result<HostState, ConfigError> {
+        let _lock = self.lock_state()?;
+        if !self.state_path().exists() {
+            let state = HostState::default();
+            self.write_state(&state)?;
+            return Ok(state);
+        }
+        self.read_state()
+    }
+
+    /// Replaces the whole state. A running Host must go through
+    /// `HostRuntime::change_state` instead, or it would undo the changes of
+    /// other processes.
     pub fn save_state(&self, state: &HostState) -> Result<(), ConfigError> {
+        let _lock = self.lock_state()?;
+        self.write_state(state)
+    }
+
+    /// Reads the latest state, changes it and saves it under one lock. `None`
+    /// saves nothing. A missing file is an error here: creating a new identity
+    /// under a running Host would hide the loss.
+    pub(crate) fn update_state<T>(
+        &self,
+        change: impl FnOnce(&mut HostState) -> Option<T>,
+    ) -> Result<(HostState, Option<T>), ConfigError> {
+        let _lock = self.lock_state()?;
+        let mut state = self.read_state()?;
+        let result = change(&mut state);
+        if result.is_some() {
+            self.write_state(&state)?;
+        }
+        Ok((state, result))
+    }
+
+    fn read_state(&self) -> Result<HostState, ConfigError> {
+        Ok(serde_json::from_str(&fs::read_to_string(
+            self.state_path(),
+        )?)?)
+    }
+
+    fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
         let json = serde_json::to_string_pretty(state)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp, json.as_bytes())?;
@@ -225,4 +301,22 @@ fn parse_single_cert_der(pem: &str) -> Result<Vec<u8>, ConfigError> {
         .next()
         .map(|c| c.to_vec())
         .ok_or_else(|| ConfigError::Cert("no certificate found in PEM".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_released_lock_is_free_while_a_child_still_shares_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let lock = store.lock_state().unwrap();
+        // Shares the open file like a child between fork and exec.
+        let _inherited = lock.try_clone().unwrap();
+        let open = || File::open(dir.path().join("host_state.lock")).unwrap();
+        assert!(FileLock::try_new(open()).is_err());
+        drop(lock);
+        assert!(FileLock::try_new(open()).is_ok());
+    }
 }
