@@ -123,6 +123,29 @@ fn hud_choice(
         .child(label)
 }
 
+// Keep the platform shortcuts on their own line and reserve the switch's full hit area.
+fn system_shortcuts_row(keys: &'static str, switch: Switch) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(tr::forward_keys())
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xA1A1AA))
+                        .child(keys),
+                ),
+        )
+        .child(switch.flex_shrink_0().accessibility_label(tr::forward_keys()))
+}
+
 impl SessionWindowView {
     pub fn new(
         controller: Entity<AppController>,
@@ -496,9 +519,9 @@ impl SessionWindowView {
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(tokens::FG))
-                    .w(px(86.))
                     .flex_shrink_0()
-                    .truncate()
+                    .whitespace_nowrap()
+                    .when(host.is_some(), |name| name.w(px(86.)).truncate())
                     .child(host_name),
             )
             .child(
@@ -1498,42 +1521,22 @@ impl SessionWindowView {
                             .pb(px(4.0))
                             .child(tr::input()),
                     )
-                    .child(
-                        div()
-                            .h(px(32.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(tr::forward_keys())
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(0xA1A1AA))
-                                            .child(super::chrome::SYSTEM_KEYS),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("hud-sw-syskeys")
-                                    .accessibility_label(tr::forward_keys())
-                                    .checked(forward_sys)
-                                    .color(rgb(0x3B82F6))
-                                    .disabled(!host_connected || !ctrl.desktop_access.input)
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        let v = *checked;
-                                        this.controller.update(cx, |ctrl, cx| {
-                                            ctrl.edit_profile(Surface::Session, |p| {
-                                                p.forward_shortcuts = v
-                                            });
-                                            cx.notify();
-                                        });
-                                    })),
-                            ),
-                    )
+                    .child(system_shortcuts_row(
+                        super::chrome::SYSTEM_KEYS,
+                        Switch::new("hud-sw-syskeys")
+                            .checked(forward_sys)
+                            .color(rgb(0x3B82F6))
+                            .disabled(!host_connected || !ctrl.desktop_access.input)
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                let v = *checked;
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.edit_profile(Surface::Session, |p| {
+                                        p.forward_shortcuts = v
+                                    });
+                                    cx.notify();
+                                });
+                            })),
+                    ))
                     .child(
                         div()
                             .h(px(32.0))
