@@ -1,3 +1,10 @@
+## Desktop updates
+
+- Network video starts when you open the desktop. After a normal session exit, macOS can show a labeled still image in memory for up to 60 seconds. Hiding the main window or switching away clears it.
+- Connection warnings use repeated heartbeat measurements. Slow screen updates and video recovery no longer trigger warnings on their own. Connection details show video rates and local QUIC send losses when available.
+- On macOS, the app is now named `DeskPane.app` and uses the DeskPane icon. The new menus include About and Settings. Reopen the main window from the Window or Dock menu.
+- On Windows, a new controller triggers a brief notice without bringing the main window forward. Double-click the tray icon to restore DeskPane or use **Disconnect now** to end the incoming desktop visit while keeping independent terminals open.
+
 ## Installation
 
 - **macOS** (Apple silicon, macOS 13 or later): extract `DeskPane-…-macos-arm64.zip` and move `DeskPane.app` to Applications. The app is only ad-hoc signed and not notarized by Apple. If it is blocked when you first open it, go to System Settings → Privacy & Security and choose Open Anyway.

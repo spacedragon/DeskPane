@@ -26,6 +26,14 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 
 The desktop app supports English, Simplified Chinese and Traditional Chinese. It follows your preferred system languages and falls back to English. Open **Device settings → Language**, choose **Follow system**, **简体中文**, **繁體中文** or **English**, then restart DeskPane. See the [language guide and glossary](docs/languages.md).
 
+### Desktop previews and connection details
+
+Network video starts when you open a desktop. On macOS, leaving a healthy desktop session normally can show a thumbnail labeled **Last session · Not live** on the device page. DeskPane keeps it in memory for up to 60 seconds and clears it when the main window loses focus or is hidden. Without a matching thumbnail, including on Windows and Linux, the standby page explains how to start video.
+
+Click the signal icon in a session to inspect round-trip time, video rates and, where available, the client's QUIC send losses since the last probe. A still desktop or a picture being repaired does not lower the connection rating. Press Esc to close the details.
+
+On macOS, use **Window → Show Main Window** or the same command in the Dock menu to reopen the device list. **DeskPane → About DeskPane** shows the packaged version. On Windows, an incoming controller triggers a brief notice without taking focus. Double-click the tray icon to restore DeskPane.
+
 ## License
 
 DeskPane is source-available, not open source. It is licensed under the [PolyForm Shield License 1.0.0](LICENSE).
