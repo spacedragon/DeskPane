@@ -681,6 +681,32 @@ mod linux_tests {
     }
 
     #[test]
+    fn overlapping_letters_emit_exactly_one_event_per_transition() {
+        use KeyCode::*;
+        for (first, last) in [((38, KeyA), (56, KeyB)), ((56, KeyB), (38, KeyA))] {
+            let mut input = active();
+            for ((id, expected), down) in [
+                ((38, KeyA), true), ((56, KeyB), true), (first, false), (last, false),
+            ] {
+                let code = input.linux_keycode(id, Some(expected), down, false).unwrap();
+                let (repeat, _) = input.linux_transition(code, down, false);
+                let (messages, _) = input.handle_key(code, down, repeat);
+                assert_eq!(messages.len(), 1);
+                let MessageBody::InputEvent(event) = &messages[0].body else {
+                    panic!("expected a key event");
+                };
+                assert!(matches!(&event.event,
+                    InputEvent::Key { key, pressed, repeat: false }
+                    if *key == expected && *pressed == down));
+                if !down && id == first.0 {
+                    assert!(input.key_held(last.1));
+                }
+            }
+            assert!(input.held_keys.is_empty());
+        }
+    }
+
+    #[test]
     fn overlapping_printable_keys_pair_independently_across_modifier_changes() {
         use KeyCode::*;
         for (first, other) in [(38, 11), (11, 38)] {
