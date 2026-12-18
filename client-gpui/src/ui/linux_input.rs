@@ -113,13 +113,11 @@ impl AppController {
             }
         }
         if let Some((name, down, repeat)) = event {
-            let code = key(name);
-            // GPUI exposes only the current layout symbol. If it changed
-            // during the press, release all rather than strand the old key.
-            if !down && !code.is_some_and(|key| self.input_controller.key_held(key)) {
-                self.release_linux_input("unmatched_key_up");
-            } else if let Some(code) = code {
-                self.linux_key(code, down, repeat, cx);
+            for (code, pressed, repeated) in
+                self.input_controller
+                    .linux_keys(key(name), name.chars().count() == 1, down, repeat)
+            {
+                self.linux_key(code, pressed, repeated, cx);
             }
         }
     }

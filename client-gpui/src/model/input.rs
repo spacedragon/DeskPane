@@ -318,6 +318,8 @@ pub struct InputSessionController {
     seq: u64,
     #[cfg(target_os = "linux")]
     linux_chord: ReleaseChord,
+    #[cfg(target_os = "linux")]
+    linux_symbol: Option<KeyCode>,
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
     command_held_locally: bool,
@@ -326,6 +328,29 @@ pub struct InputSessionController {
 }
 
 impl InputSessionController {
+    // GPUI provides a layout symbol without a hardware key identifier.
+    // A new printable symbol may be an unflagged X11 repeat after a
+    // layout change. Retire just the previous symbol before forwarding it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_keys(
+        &mut self, code: Option<KeyCode>, printable: bool, down: bool, repeat: bool,
+    ) -> impl Iterator<Item = (KeyCode, bool, bool)> + use<> {
+        let mut release = None;
+        let mut current = code.map(|key| (key, down, repeat));
+        if printable {
+            if down {
+                if self.linux_symbol != code {
+                    release = self.linux_symbol.take().map(|key| (key, false, false));
+                    self.linux_symbol = code;
+                    current = code.map(|key| (key, true, false));
+                }
+            } else {
+                current = self.linux_symbol.take().map(|key| (key, false, false));
+            }
+        }
+        release.into_iter().chain(current)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn linux_transition(&mut self, key: KeyCode, down: bool, repeat: bool) -> (bool, ChordOutcome) {
         // X11 can coalesce the synthetic release and omit the repeat flag.
@@ -597,7 +622,10 @@ impl InputSessionController {
 
     fn clear_local_held_state(&mut self) {
         #[cfg(target_os = "linux")]
-        { self.linux_chord = ReleaseChord::default(); }
+        {
+            self.linux_chord = ReleaseChord::default();
+            self.linux_symbol = None;
+        }
         self.held_keys.clear();
         self.held_buttons.clear();
         self.command_held_locally = false;
@@ -634,19 +662,37 @@ mod linux_tests {
     }
 
     #[test]
-    fn blur_and_unmatched_symbol_clear_keys_and_navigation_buttons() {
-        for reason in ["session_root_blur", "unmatched_key_up"] {
-            for button in [MouseButton::X1, MouseButton::X2] {
-                let mut input = active();
-                input.handle_key(KeyCode::ShiftLeft, true, false);
-                input.handle_key(KeyCode::Digit2, true, false);
-                input.handle_key(KeyCode::ShiftLeft, false, false);
-                input.handle_mouse_button(button, true, Some((0.5, 0.5)));
-                assert!(!input.handle_mouse_button(button, false, None).is_empty());
-                assert!(!input.pointer_down());
-                assert_eq!(input.release_all(reason).len(), 1);
-                assert!(input.held_keys.is_empty());
+    fn changed_repeat_releases_both_symbols_and_preserves_drag() {
+        use KeyCode::*;
+        let mut input = active();
+        input.handle_mouse_button(MouseButton::Left, true, Some((0.5, 0.5)));
+        for (code, down) in [(Some(KeyA), true), (Some(KeyB), true), (Some(KeyB), false),
+                             (None, true), (None, false)] {
+            for (key, pressed, repeat) in input.linux_keys(code, code.is_some(), down, false) {
+                let (repeat, _) = input.linux_transition(key, pressed, repeat);
+                input.handle_key(key, pressed, repeat);
             }
+        }
+        assert!(input.held_keys.is_empty());
+        assert!(input.pointer_down());
+        input.linux_transition(ControlLeft, true, false);
+        input.linux_transition(AltLeft, true, false);
+        assert_eq!(input.linux_transition(AltLeft, false, false).1, ChordOutcome::Release);
+    }
+
+    #[test]
+    fn blur_clears_keys_and_navigation_buttons() {
+        let reason = "session_root_blur";
+        for button in [MouseButton::X1, MouseButton::X2] {
+            let mut input = active();
+            input.handle_key(KeyCode::ShiftLeft, true, false);
+            input.handle_key(KeyCode::Digit2, true, false);
+            input.handle_key(KeyCode::ShiftLeft, false, false);
+            input.handle_mouse_button(button, true, Some((0.5, 0.5)));
+            assert!(!input.handle_mouse_button(button, false, None).is_empty());
+            assert!(!input.pointer_down());
+            assert_eq!(input.release_all(reason).len(), 1);
+            assert!(input.held_keys.is_empty());
         }
     }
 }
