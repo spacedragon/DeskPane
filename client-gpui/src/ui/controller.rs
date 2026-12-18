@@ -1251,7 +1251,7 @@ impl AppController {
 
     // MARK: - Bridge Event Handling
 
-    fn handle_bridge_event(&mut self, ev: BridgeEvent, _cx: &mut Context<Self>) {
+    pub(super) fn handle_bridge_event(&mut self, ev: BridgeEvent, _cx: &mut Context<Self>) {
         match ev {
             BridgeEvent::VideoSignal(snap) => {
                 self.apply_video_signal_snapshot(snap);

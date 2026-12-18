@@ -316,6 +316,8 @@ pub struct InputSessionController {
     pub forward_meta: bool,
 
     seq: u64,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_chord: ReleaseChord,
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
     command_held_locally: bool,
@@ -324,6 +326,11 @@ pub struct InputSessionController {
 }
 
 impl InputSessionController {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn key_held(&self, key: KeyCode) -> bool {
+        self.held_keys.contains(&key)
+    }
+
     /// Translates shortcuts only where the local keyboard has a Command key.
     pub fn native() -> Self {
         Self {
@@ -579,6 +586,8 @@ impl InputSessionController {
     }
 
     fn clear_local_held_state(&mut self) {
+        #[cfg(target_os = "linux")]
+        { self.linux_chord = ReleaseChord::default(); }
         self.held_keys.clear();
         self.held_buttons.clear();
         self.command_held_locally = false;

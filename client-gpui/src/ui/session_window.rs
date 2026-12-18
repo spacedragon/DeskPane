@@ -1816,7 +1816,26 @@ impl Render for SessionWindowView {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(tokens::VIDEO_BLACK))
+            .map(|root| {
+                #[cfg(target_os = "linux")]
+                let root = root
+                    .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                        if window.is_window_active() && this.focus_handle.is_focused(window) {
+                            this.controller.update(cx, |ctrl, cx| ctrl.linux_input(ev.modifiers, None, cx));
+                        }
+                    }))
+                    .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, cx| {
+                        if window.is_window_active() && this.focus_handle.is_focused(window) {
+                            this.controller.update(cx, |ctrl, cx| ctrl.linux_input(window.modifiers(), Some((&ev.keystroke.key, false, false)), cx));
+                        }
+                    }));
+                root
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                #[cfg(target_os = "linux")]
+                if window.is_window_active() && this.focus_handle.is_focused(window) {
+                    this.controller.update(cx, |ctrl, cx| ctrl.linux_input(window.modifiers(), Some((&ev.keystroke.key, true, ev.is_held)), cx));
+                }
                 if ev.keystroke.key == "escape" && this.controller.read(cx).status_open {
                     this.dismiss_status(cx);
                     window.focus(&this.focus_handle, cx);
@@ -1939,6 +1958,17 @@ impl Render for SessionWindowView {
                                 MouseButton::Middle,
                                 cx.listener(Self::handle_canvas_mouse_up),
                             )
+                            .map(|canvas| {
+                                #[cfg(target_os = "linux")]
+                                let canvas = [NavigationDirection::Back, NavigationDirection::Forward]
+                                    .into_iter().fold(canvas, |canvas, direction| {
+                                        let button = MouseButton::Navigate(direction);
+                                        canvas
+                                            .on_mouse_down(button, cx.listener(Self::handle_canvas_mouse_down))
+                                            .on_mouse_up(button, cx.listener(Self::handle_canvas_mouse_up))
+                                    });
+                                canvas
+                            })
                             .on_scroll(cx.listener(Self::handle_canvas_scroll)),
                     )
                     .when(holding, |canvas| {
