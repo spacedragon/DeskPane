@@ -791,6 +791,9 @@ impl SessionWindowView {
             .left(px(254.))
             .top(px(50.))
             .w(px(392.))
+            // Leave room below the title bar for wrapped metrics and peer errors.
+            .max_h(px((self.canvas_size.height - HUD_MARGIN).max(0.) as f32))
+            .overflow_y_scroll()
             .occlude()
             .bg(rgb(tokens::BG))
             .text_color(rgb(tokens::FG))
