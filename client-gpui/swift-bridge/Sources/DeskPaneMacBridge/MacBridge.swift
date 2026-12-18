@@ -389,7 +389,7 @@ private final class MacBridgeController {
 
     func openNetworkVideo(streamId: UInt16, codecByte: UInt8, label: String?) -> Int32 {
         let codec = NetworkVideoCodec(rawValue: codecByte) ?? .hevc
-        let displayName = (label?.isEmpty == false) ? label! : "网络视频"
+        let displayName = (label?.isEmpty == false) ? label! : "Network video"
         let descriptor = NetworkVideoSource.descriptor(streamId: streamId, name: displayName)
 
         lock.lock()
@@ -688,18 +688,14 @@ private final class MacBridgeController {
             let outDev = networkAudioPlayer.activeOutputDevice ?? activeOut
             let outputIsMonitor = (outDev?.transportType == .displayPort || outDev?.transportType == .hdmi)
             let outName = outDev?.name
-            let inName = "网络音频 \(Int((netTel.sampleRate / 1000.0).rounded()))kHz"
+            // Rust formats these states in the user's language.
             let stateKind: String
-            let statusDesc: String
             if netRunning {
                 stateKind = "running"
-                statusDesc = effectiveMuted ? "Muted (\(inName) → \(outName ?? "Output"))" : "\(inName) → \(outName ?? "Output")"
-            } else if let err = networkAudioPlayer.lastError {
+            } else if networkAudioPlayer.lastError != nil {
                 stateKind = "error"
-                statusDesc = "Error: \(err)"
             } else {
                 stateKind = "waiting_output"
-                statusDesc = "Waiting Output"
             }
 
             let telemetryDTO = netTel.engineTelemetry.map { t in
@@ -737,11 +733,11 @@ private final class MacBridgeController {
             let dto = AudioSnapshotDTO(
                 sourceKind: networkAudioPlayer.isPCM ? "network_pcm" : "network_opus",
                 stateKind: stateKind,
-                statusDescription: statusDesc,
+                statusDescription: "",
                 isRunning: netRunning,
                 isPermissionDenied: false,
                 effectiveMuted: effectiveMuted,
-                inputDeviceName: inName,
+                inputDeviceName: nil,
                 outputDeviceName: outName,
                 activeOutputIsMonitor: outputIsMonitor,
                 isMutedPref: prefs.isMuted,
@@ -771,8 +767,8 @@ private final class MacBridgeController {
         case .pausedForNonCaptureSource: stateKind = "paused_non_capture"
         case .awaitingPermission: stateKind = "awaiting_permission"
         case .permissionDenied: stateKind = "permission_denied"
-        case .waitingForInputDevice: stateKind = "waiting_input"
-        case .waitingForOutputDevice: stateKind = "waiting_output"
+        case let .waitingForInputDevice(device): stateKind = "waiting_input"; inputName = device
+        case let .waitingForOutputDevice(device): stateKind = "waiting_output"; outputName = device
         case let .running(inN, outN, _):
             stateKind = "running"
             inputName = inN
@@ -804,7 +800,7 @@ private final class MacBridgeController {
         let dto = AudioSnapshotDTO(
             sourceKind: "capture_card",
             stateKind: stateKind,
-            statusDescription: state.statusDescription,
+            statusDescription: "",
             isRunning: state.isRunning,
             isPermissionDenied: state.isPermissionDenied,
             effectiveMuted: effectiveMuted,

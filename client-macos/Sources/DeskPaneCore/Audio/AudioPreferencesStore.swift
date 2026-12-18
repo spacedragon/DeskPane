@@ -32,6 +32,9 @@ public final class AudioPreferencesStore {
     }
 
     public static func defaultFileURL() -> URL {
+        if let path = ProcessInfo.processInfo.environment["DESKPANE_PROFILE_DIR"], !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent("audio_preferences.json")
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home.appendingPathComponent(".deskpane/audio_preferences.json")
     }

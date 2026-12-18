@@ -84,6 +84,7 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
         });
     let error = result.err().expect("closed panel admitted a Host");
     assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-    assert_eq!(error.to_string(), "Host panel closed during startup");
+    // Distinguish panel cancellation from a dropped startup channel (also BrokenPipe).
+    assert_eq!(error.to_string(), deskpane_i18n::panel_closed());
     assert_eq!(host.status().owner, HostOwner::Application(false));
 }

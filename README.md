@@ -22,9 +22,9 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - `scripts/package-macos-gpui.sh` — Packages the current macOS client `dist/DeskPaneGPUI.app` (arm64)
 - `scripts/package-linux.sh` — Packages one Linux executable for the GUI and headless Host (x86_64, glibc 2.31 or later)
 - `scripts/package-windows.ps1` — Packages the single Windows program `deskpane.exe` (application, service, agent, tray and installer) and usage notes
-- [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory and launch `deskpane.exe`. To install the system service, open “being controlled” (本机被控) and click **install as system service** (安装为系统服务), then approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
+- [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory and launch `deskpane.exe`. To install the system service, open “Remote access” (本机被控) and click **Install as system service** (安装为系统服务), then approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
 
-The interface is currently in Simplified Chinese. The documentation gives the original interface text in parentheses.
+The desktop app supports English, Simplified Chinese and Traditional Chinese. It follows your preferred system languages and falls back to English. Open **Device settings → Language**, choose **Follow system**, **简体中文**, **繁體中文** or **English**, then restart DeskPane. See the [language guide and glossary](docs/languages.md).
 
 ## License
 
@@ -72,7 +72,7 @@ Interactive console commands while serving:
 
 #### GPUI pairing over iroh or TLS
 
-The Windows Host also runs an iroh listener by default. In DeskPaneGPUI, click **+** to add a Host. Choose **automatic discovery** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **paste Ticket** (粘贴 Ticket) to paste an `endpoint…` string received through a trusted channel, or **manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
+The Windows Host also runs an iroh listener by default. In DeskPaneGPUI, click **+** to add a Host. Choose **Discover** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **Connection code** (连接码) to paste an `endpoint…` string received through a trusted channel, or **Manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
 
 For managed Windows Hosts on a directly connected private IPv4 LAN, selecting a discovered Host sends a pairing request. Compare the two groups of four hex digits on both devices. Only approve on Windows if they match and you intend to trust this device for remote control across users, including login and elevated desktops. The request expires after 30 seconds. Relay routes are excluded from this flow.
 

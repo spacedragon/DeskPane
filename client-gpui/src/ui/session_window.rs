@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use super::preferences::{self, Surface};
 use deskpane_protocol::{MouseButton as WireMouseButton, Scene};
 use gpui_kit::assets::IconName as LucideIcon;
@@ -120,6 +121,29 @@ fn hud_choice(
         .bg(rgba(if selected { 0xFFFFFF40 } else { 0xFFFFFF14 }))
         .hover(|s| s.bg(rgba(0xFFFFFF33)))
         .child(label)
+}
+
+// Keep the platform shortcuts on their own line and reserve the switch's full hit area.
+fn system_shortcuts_row(keys: &'static str, switch: Switch) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(tr::forward_keys())
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xA1A1AA))
+                        .child(keys),
+                ),
+        )
+        .child(switch.flex_shrink_0().accessibility_label(tr::forward_keys()))
 }
 
 impl SessionWindowView {
@@ -453,7 +477,7 @@ impl SessionWindowView {
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ctrl = self.controller.read(cx);
         let host = ctrl.session_host();
-        let host_name = host.map_or_else(|| "本地预览".to_string(), |h| h.host_name.clone());
+        let host_name = host.map_or_else(|| tr::local_preview().to_string(), |h| h.host_name.clone());
         let displays = host.map_or(&[][..], |host| ctrl.displays_for(host));
         let selected_disp_id = host.and_then(|host| ctrl.display_id_for(host));
         let fallback_disp_label = host.map(|h| ctrl.display_label_for(h)).unwrap_or_default();
@@ -477,10 +501,10 @@ impl SessionWindowView {
             .child(
                 Button::new("sess-btn-exit-desktop")
                     .icon(Icon::new(LucideIcon::ArrowLeft).size(px(14.0)))
-                    .label("返回")
+                    .label(tr::back())
                     .ghost()
                     .small()
-                    .tooltip("退出桌面并断开主机")
+                    .tooltip(tr::exit_disconnect())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.controller.update(cx, |ctrl, cx| {
                             ctrl.exit_desktop_session("return_to_main", cx);
@@ -495,18 +519,18 @@ impl SessionWindowView {
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(tokens::FG))
-                    .w(px(86.))
                     .flex_shrink_0()
-                    .truncate()
+                    .whitespace_nowrap()
+                    .when(host.is_some(), |name| name.w(px(86.)).truncate())
                     .child(host_name),
             )
             .child(
                 div()
                     .id("session-signal")
                     .role(Role::Button)
-                    .aria_label(format!("连接状态，{signal}"))
+                    .aria_label(tr::status_aria(signal))
                     .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(format!("连接状态 · {signal}"))
+                        gpui_kit::component::tooltip::Tooltip::new(tr::status_tooltip(signal))
                             .build(window, cx)
                     })
                     .aria_expanded(ctrl.status_open)
@@ -581,7 +605,7 @@ impl SessionWindowView {
                             let is_active = selected_disp_id == Some(disp.id.as_str())
                                 || (selected_disp_id.is_none() && i == 0);
                             let disp_id = disp.id.clone();
-                            let label = format!("显示器 {}", i + 1);
+                            let label = tr::display_number(i + 1);
                             div()
                                 .id(SharedString::from(format!("sess-tab-disp-{i}")))
                                 .role(Role::Button)
@@ -623,11 +647,11 @@ impl SessionWindowView {
             // Fullscreen quick button (⌃⌘F)
             .child(
                 Button::new("sess-btn-fullscreen")
-                    .accessibility_label("切换全屏")
+                    .accessibility_label(tr::fullscreen())
                     .icon(Icon::new(LucideIcon::Maximize2).size(px(14.0)))
                     .ghost()
                     .small()
-                    .tooltip(format!("切换全屏 ({})", super::chrome::FULLSCREEN.label))
+                    .tooltip(tr::fullscreen_hint(super::chrome::FULLSCREEN.label))
                     .on_click(cx.listener(|_, _, window, _| {
                         corner::toggle(window);
                     })),
@@ -635,11 +659,11 @@ impl SessionWindowView {
             // Control Center HUD toggle button (spec §8)
             .child(
                 Button::new("sess-btn-hud-toggle")
-                    .accessibility_label("控制中心")
+                    .accessibility_label(tr::controls())
                     .icon(Icon::new(LucideIcon::SlidersHorizontal).size(px(16.)))
                     .ghost()
                     .small()
-                    .tooltip(format!("控制中心 ({})", super::chrome::CONTROLS.label))
+                    .tooltip(tr::controls_hint(super::chrome::CONTROLS.label))
                     .when(hud_open, |b| b.bg(rgb(tokens::BORDER)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.controller.update(cx, |ctrl, cx| {
@@ -665,15 +689,15 @@ impl SessionWindowView {
         let network = c.is_network_video_selected();
         let source = if network {
             c.network_video_codec.map_or_else(
-                || "网络视频".into(),
-                |codec| format!("网络视频 · {}", codec.label()),
+                || tr::network_video().into(),
+                |codec| tr::network_video_from(codec.label()),
             )
         } else {
             c.active_video_device()
-                .map_or_else(|| "无信号".into(), |d| d.name.clone())
+                .map_or_else(|| tr::no_signal().into(), |d| d.display_name().to_owned())
         };
         let video = c.current_frame.as_ref().map_or_else(
-            || format!("{source} · 等待画面"),
+            || tr::waiting_video(&source),
             |f| format!("{source} · {} × {}", f.width, f.height),
         );
         let fps = if network {
@@ -690,28 +714,28 @@ impl SessionWindowView {
             HostLink::Connected { rtt_ms, transport } => (
                 format!(
                     "{} · {}",
-                    transport.label_zh(),
+                    transport.label(),
                     host.map_or_else(String::new, |h| h.route_label())
                 ),
-                rtt_ms.map_or_else(|| "已连接".into(), |v| format!("{v} ms")),
+                rtt_ms.map_or_else(|| tr::connected().into(), |v| format!("{v} ms")),
             ),
-            HostLink::Connecting => ("正在连接".into(), String::new()),
-            HostLink::Disconnected => ("未连接".into(), String::new()),
-            HostLink::Error(_) => ("连接失败".into(), String::new()),
+            HostLink::Connecting => (tr::connecting_now().into(), String::new()),
+            HostLink::Disconnected => (tr::not_connected().into(), String::new()),
+            HostLink::Error(_) => (tr::connection_failed().into(), String::new()),
         };
         let action = if matches!(c.host_link(), HostLink::Error(_)) {
-            "重试连接"
+            tr::retry_connection()
         } else if c.desired_control_state() == ControlState::Controlling {
-            "切到仅观看"
+            tr::switch_view()
         } else {
-            "开启控制"
+            tr::start_control()
         };
         let input_unavailable = c.host_link().is_connected() && !c.desktop_access.input;
         let input = match c.effective_control_state() {
-            _ if input_unavailable => "Host 未开放键鼠",
-            ControlState::Controlling => "键鼠控制中",
-            ControlState::ViewOnly => "仅观看",
-            ControlState::Paused => "控制暂停",
+            _ if input_unavailable => tr::no_input(),
+            ControlState::Controlling => tr::controlling(),
+            ControlState::ViewOnly => tr::view_only(),
+            ControlState::Paused => tr::control_on_hold(),
         };
         let row = |title: &'static str, description: String, metric: String| {
             div()
@@ -769,12 +793,12 @@ impl SessionWindowView {
                     .items_center()
                     .justify_between()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("连接状态")
+                    .child(tr::connection_status())
                     .child(div().text_color(rgb(color)).child(label)),
             )
-            .child(row("视频", video, rate))
-            .child(row("音频", c.session_audio_summary_zh(), audio_delay))
-            .child(row("主机", link, rtt))
+            .child(row(tr::video(), video, rate))
+            .child(row(tr::audio(), c.session_audio_summary(), audio_delay))
+            .child(row(tr::host(), link, rtt))
             .when_some(
                 if let HostLink::Error(err) = c.host_link() {
                     Some(err.clone())
@@ -791,7 +815,7 @@ impl SessionWindowView {
                 },
             )
             .child(
-                row("键鼠", input.into(), String::new()).when(host.is_some() && !input_unavailable, |r| {
+                row(tr::input_devices(), input.into(), String::new()).when(host.is_some() && !input_unavailable, |r| {
                     r.child(
                         Button::new("session-control")
                             .label(action)
@@ -820,8 +844,8 @@ impl SessionWindowView {
                 }),
             )
             .child(row(
-                "会话时长",
-                host.map_or("本地预览", |h| &h.host_name).into(),
+                tr::duration(),
+                host.map_or(tr::local_preview(), |h| &h.host_name).into(),
                 format_duration_hms(c.session_elapsed_secs()),
             ));
         let close = |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -855,22 +879,22 @@ impl SessionWindowView {
         let network_status_note = ctrl.network_video_status_note.clone();
 
         let audio = ctrl.audio_snapshot.clone();
-        let audio_detail = ctrl.session_audio_detail_zh();
+        let audio_detail = ctrl.session_audio_detail();
         let quality = ctrl.audio_quality();
         let actual_audio = ctrl
             .actual_audio
             .clone()
-            .unwrap_or_else(|| "等待音频".into());
+            .unwrap_or_else(|| tr::waiting_audio().into());
         let limit = ctrl.video_policy().max_mbps;
-        let limit_label = limit.map_or_else(|| "自动".to_owned(), |v| format!("{v} Mbps"));
+        let limit_label = limit.map_or_else(|| tr::auto().to_owned(), |v| format!("{v} Mbps"));
         let limit_hint = if network_active && !ctrl.host_video_policy {
-            "主机版本不支持限速，设置仅保存到本机"
+            tr::limit_unsupported()
         } else if ctrl.video_policy().game {
-            "游戏优先保帧率，带宽不足时降低画质"
+            tr::game_priority()
         } else if ctrl.sync_snapshot.effective_mode == EffectiveSyncMode::Office {
-            "办公优先保文字清晰，带宽不足时降低帧率"
+            tr::office_priority()
         } else {
-            "影音优先保画质，带宽不足时降低帧率"
+            tr::media_priority()
         };
         let app_scene = ctrl
             .app_scene
@@ -878,25 +902,25 @@ impl SessionWindowView {
         let sync_snap = ctrl.sync_snapshot;
         let sync_policy = sync_snap.policy;
         let sync_status_right = match (sync_snap.validity.is_valid(), sync_snap.offset_ms) {
-            (true, Some(off)) => format!("时差 {off:+.1} ms"),
-            _ => sync_snap.validity.label_zh().to_string(),
+            (true, Some(off)) => tr::offset(off),
+            _ => sync_snap.validity.label().to_string(),
         };
-        let sync_hint_zh = match (sync_policy, sync_snap.effective_mode) {
+        let sync_hint = match (sync_policy, sync_snap.effective_mode) {
             (SyncModePolicy::Auto, EffectiveSyncMode::Office) => {
-                "自动 · 当前办公（清晰优先，无额外画面缓冲）"
+                tr::auto_office()
             }
             (SyncModePolicy::Auto, EffectiveSyncMode::Game) if ctrl.host_scene => {
-                "自动 · 主机识别为游戏（低延迟）"
+                tr::auto_game()
             }
-            (SyncModePolicy::Auto, EffectiveSyncMode::Game) => "自动 · 当前游戏低延迟（相对鼠标）",
+            (SyncModePolicy::Auto, EffectiveSyncMode::Game) => tr::auto_relative(),
             (SyncModePolicy::Auto, EffectiveSyncMode::Media) if ctrl.host_scene => {
-                "自动 · 主机识别为影音（平滑音画对齐）"
+                tr::auto_media()
             }
             (SyncModePolicy::Auto, EffectiveSyncMode::Media) => {
-                "自动 · 当前影音同步（平滑音画对齐）"
+                tr::auto_sync()
             }
-            (SyncModePolicy::Game, _) => "已锁定游戏模式（零额外画面缓冲）",
-            (SyncModePolicy::Media, _) => "已锁定影音模式（有上限平滑缓冲）",
+            (SyncModePolicy::Game, _) => tr::locked_game(),
+            (SyncModePolicy::Media, _) => tr::locked_media(),
         };
         div()
             .w_full()
@@ -917,7 +941,7 @@ impl SessionWindowView {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(0xA1A1AA))
-                                    .child("显示器"),
+                                    .child(tr::display()),
                             )
                             .child(preferences::displays(
                                 &self.controller,
@@ -932,9 +956,9 @@ impl SessionWindowView {
                             .items_center()
                             .justify_between()
                             .child(if host_connected && !ctrl.desktop_access.clipboard {
-                                "Host 不支持剪贴板同步"
+                                tr::no_clipboard()
                             } else {
-                                "剪贴板同步"
+                                tr::sync_clipboard()
                             })
                             .child(preferences::clipboard(
                                 &self.controller,
@@ -954,7 +978,7 @@ impl SessionWindowView {
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb(0xA1A1AA))
-                            .child("视频源"),
+                            .child(tr::video_source()),
                     )
                     .child(preferences::video_sources(
                         &self.controller,
@@ -975,20 +999,20 @@ impl SessionWindowView {
                                 } else if let Some(note) = network_status_note {
                                     note
                                 } else if network_active {
-                                    "硬件解码视频 · 低延迟网络音频".to_string()
+                                    tr::hardware_decode().to_string()
                                 } else if network_selected {
                                     if host_connecting {
-                                        "正在连接视频和音频…".to_string()
+                                        tr::connecting_av().to_string()
                                     } else {
-                                        "已选网络视频，连接主机后自动开始 4K60 串流".to_string()
+                                        tr::start_connected().to_string()
                                     }
                                 } else {
                                     match &network_avail {
                                         NetworkVideoAvailability::ReadyConnected { .. } => {
-                                            "已连接主机，可随时在采集卡与网络视频间切换".to_string()
+                                            tr::switch_source().to_string()
                                         }
                                         NetworkVideoAvailability::ReadyOnConnect { .. } => {
-                                            "点击「网络视频」将自动连接并开始 4K60 串流".to_string()
+                                            tr::click_video().to_string()
                                         }
                                         NetworkVideoAvailability::Unavailable { reason } => {
                                             reason.clone()
@@ -1008,7 +1032,7 @@ impl SessionWindowView {
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb(0xA1A1AA))
-                            .child("画面"),
+                            .child(tr::picture()),
                     )
                     .child(
                         div()
@@ -1021,7 +1045,7 @@ impl SessionWindowView {
                                 div()
                                     .id("hud-scale-fit")
                                     .role(Role::Button)
-                                    .aria_label("适应窗口")
+                                    .aria_label(tr::fit())
                                     .tab_index(0)
                                     .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                     .flex_1()
@@ -1047,13 +1071,13 @@ impl SessionWindowView {
                                             cx.notify();
                                         });
                                     }))
-                                    .child("适应窗口"),
+                                    .child(tr::fit()),
                             )
                             .child(
                                 div()
                                     .id("hud-scale-1to1")
                                     .role(Role::Button)
-                                    .aria_label("原始像素")
+                                    .aria_label(tr::actual_pixels())
                                     .tab_index(0)
                                     .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                     .flex_1()
@@ -1079,7 +1103,7 @@ impl SessionWindowView {
                                             cx.notify();
                                         });
                                     }))
-                                    .child("1 : 1 原始像素"),
+                                    .child(tr::one_to_one()),
                             ),
                     )
                     .child(
@@ -1087,12 +1111,12 @@ impl SessionWindowView {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .child(div().w(px(38.0)).text_color(rgb(0xD4D4D8)).child("亮度"))
+                            .child(div().flex_none().text_color(rgb(0xD4D4D8)).child(tr::brightness()))
                             .child(
                                 div().flex_1().child(
                                     Slider::new(&self.brightness_slider)
                                         .bg(rgb(0x93c5fd))
-                                        .accessibility_label("亮度"),
+                                        .accessibility_label(tr::brightness()),
                                 ),
                             )
                             .child(
@@ -1118,9 +1142,9 @@ impl SessionWindowView {
                             .justify_between()
                             .child(div().text_size(px(12.0)).text_color(rgb(0xA1A1AA)).child(
                                 if audio.is_network_audio() || network_selected {
-                                    "网络音频"
+                                    tr::network_audio()
                                 } else {
-                                    "音频直通"
+                                    tr::passthrough()
                                 },
                             ))
                             .child(
@@ -1141,7 +1165,7 @@ impl SessionWindowView {
                                 div()
                                     .id("hud-audio-mute")
                                     .role(Role::Button)
-                                    .aria_label("切换静音")
+                                    .aria_label(tr::toggle_mute())
                                     .tab_index(0)
                                     .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                     .h(px(28.0))
@@ -1175,7 +1199,7 @@ impl SessionWindowView {
                                 div().flex_1().child(
                                     Slider::new(&self.audio_volume_slider)
                                         .bg(rgb(0x93c5fd))
-                                        .accessibility_label("音量"),
+                                        .accessibility_label(tr::volume()),
                                 ),
                             )
                             .child(
@@ -1210,7 +1234,7 @@ impl SessionWindowView {
             .when(network_selected, |hud| {
                 use crate::model::store::NetworkAudioQuality as Quality;
                 let choices = [
-                    ("自动", Quality::Auto),
+                    (tr::auto(), Quality::Auto),
                     ("PCM", Quality::Pcm),
                     ("Opus 128", Quality::Opus),
                     ("Opus 256", Quality::OpusHigh),
@@ -1229,7 +1253,7 @@ impl SessionWindowView {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(rgb(0xA1A1AA))
-                                        .child("音质"),
+                                        .child(tr::quality()),
                                 )
                                 .child(div().text_size(px(11.0)).child(actual_audio)),
                         )
@@ -1237,7 +1261,7 @@ impl SessionWindowView {
                             choices.into_iter().enumerate().map(|(index, (label, value))| {
                                 hud_choice(
                                     ("audio-quality", index),
-                                    format!("音质 {label}"),
+                                    tr::quality_label(label),
                                     label,
                                     quality == value,
                                 )
@@ -1254,7 +1278,7 @@ impl SessionWindowView {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xA1A1AA))
-                                .child("按主机保存 · 仅在确认局域网直连时使用无损 PCM"),
+                                .child(tr::pcm_hint()),
                         ),
                 )
             })
@@ -1274,7 +1298,7 @@ impl SessionWindowView {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(rgb(0xA1A1AA))
-                                        .child("同步模式"),
+                                        .child(tr::sync_mode()),
                                 )
                                 .child(
                                     div()
@@ -1299,7 +1323,7 @@ impl SessionWindowView {
                                     div()
                                         .id("hud-sync-auto")
                                         .role(Role::Button)
-                                        .aria_label("自动同步")
+                                        .aria_label(tr::auto_sync_label())
                                         .tab_index(0)
                                         .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                         .flex_1()
@@ -1322,13 +1346,13 @@ impl SessionWindowView {
                                                 ctrl.set_sync_mode_policy(SyncModePolicy::Auto, cx);
                                             });
                                         }))
-                                        .child("自动"),
+                                        .child(tr::auto()),
                                 )
                                 .child(
                                     div()
                                         .id("hud-sync-game")
                                         .role(Role::Button)
-                                        .aria_label("游戏模式")
+                                        .aria_label(tr::game_mode())
                                         .tab_index(0)
                                         .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                         .flex_1()
@@ -1351,13 +1375,13 @@ impl SessionWindowView {
                                                 ctrl.set_sync_mode_policy(SyncModePolicy::Game, cx);
                                             });
                                         }))
-                                        .child("游戏"),
+                                        .child(tr::scene_game()),
                                 )
                                 .child(
                                     div()
                                         .id("hud-sync-media")
                                         .role(Role::Button)
-                                        .aria_label("影音模式")
+                                        .aria_label(tr::media_mode())
                                         .tab_index(0)
                                         .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                         .flex_1()
@@ -1383,33 +1407,33 @@ impl SessionWindowView {
                                                 );
                                             });
                                         }))
-                                        .child("影音"),
+                                        .child(tr::scene_media()),
                                 ),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xA1A1AA))
-                                .child(sync_hint_zh),
+                                .child(sync_hint),
                         )
                         .when_some(app_scene, |col, app| {
                             let choices = [
-                                ("办公", Some(Scene::Office)),
-                                ("游戏", Some(Scene::Game)),
-                                ("影音", Some(Scene::Media)),
-                                ("取消记忆", None),
+                                (tr::scene_office(), Some(Scene::Office)),
+                                (tr::scene_game(), Some(Scene::Game)),
+                                (tr::scene_media(), Some(Scene::Media)),
+                                (tr::forget(), None),
                             ];
                             col.child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(rgb(0xA1A1AA))
-                                    .child("记住当前应用 · 仅在自动模式下生效"),
+                                    .child(tr::remember_app()),
                             )
                             .child(div().flex().gap(px(4.0)).children(
                                 choices.into_iter().enumerate().map(|(index, (label, mode))| {
                                     hud_choice(
                                         ("app-scene", index),
-                                        format!("当前应用 {label}"),
+                                        tr::current_app(label),
                                         label,
                                         mode.is_some() && app.mode == mode,
                                     )
@@ -1425,13 +1449,13 @@ impl SessionWindowView {
                                 .items_center()
                                 .justify_between()
                                 .pt(px(6.0))
-                                .child("最大视频码率")
+                                .child(tr::bitrate())
                                 .child(div().text_size(px(12.0)).child(limit_label)),
                         )
                         .child(
                             div().flex().gap(px(4.0)).children(
                                 [
-                                    ("自动", None),
+                                    (tr::auto(), None),
                                     ("6", Some(6)),
                                     ("12", Some(12)),
                                     ("25", Some(25)),
@@ -1445,7 +1469,7 @@ impl SessionWindowView {
                                     div()
                                         .id(("video-limit", index))
                                         .role(Role::Button)
-                                        .aria_label(format!("最大视频码率 {label}"))
+                                        .aria_label(tr::bitrate_label(label))
                                         .tab_index(0)
                                         .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                         .flex_1()
@@ -1474,7 +1498,7 @@ impl SessionWindowView {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xA1A1AA))
-                                .child("按主机保存 · 2–45 Mbps · 可用带宽低时自动下调"),
+                                .child(tr::bitrate_hint()),
                         )
                         .child(
                             div()
@@ -1495,54 +1519,34 @@ impl SessionWindowView {
                             .text_size(px(12.0))
                             .text_color(rgb(0xA1A1AA))
                             .pb(px(4.0))
-                            .child("输入"),
+                            .child(tr::input()),
                     )
+                    .child(system_shortcuts_row(
+                        super::chrome::SYSTEM_KEYS,
+                        Switch::new("hud-sw-syskeys")
+                            .checked(forward_sys)
+                            .color(rgb(0x3B82F6))
+                            .disabled(!host_connected || !ctrl.desktop_access.input)
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                let v = *checked;
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.edit_profile(Surface::Session, |p| {
+                                        p.forward_shortcuts = v
+                                    });
+                                    cx.notify();
+                                });
+                            })),
+                    ))
                     .child(
                         div()
                             .h(px(32.0))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child("转发系统快捷键")
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(0xA1A1AA))
-                                            .child(super::chrome::SYSTEM_KEYS),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("hud-sw-syskeys")
-                                    .accessibility_label("转发系统快捷键")
-                                    .checked(forward_sys)
-                                    .color(rgb(0x3B82F6))
-                                    .disabled(!host_connected || !ctrl.desktop_access.input)
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        let v = *checked;
-                                        this.controller.update(cx, |ctrl, cx| {
-                                            ctrl.edit_profile(Surface::Session, |p| {
-                                                p.forward_shortcuts = v
-                                            });
-                                            cx.notify();
-                                        });
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(32.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child("隐藏本地光标（远端光标）")
+                            .child(tr::hide_local())
                             .child(
                                 Switch::new("hud-sw-hidecursor")
-                                    .accessibility_label("隐藏本地光标")
+                                    .accessibility_label(tr::hide_pointer())
                                     .checked(hide_cursor)
                                     .color(rgb(0x3B82F6))
                                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -1562,10 +1566,10 @@ impl SessionWindowView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child("相对鼠标（游戏）")
+                            .child(tr::relative_game())
                             .child(
                                 Switch::new("hud-sw-relmouse")
-                                    .accessibility_label("相对鼠标")
+                                    .accessibility_label(tr::relative_mouse())
                                     .checked(rel_mouse)
                                     .color(rgb(0x3B82F6))
                                     .disabled(!host_connected || !ctrl.desktop_access.input)
@@ -1585,10 +1589,10 @@ impl SessionWindowView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child("显示性能统计")
+                        .child(tr::show_stats())
                         .child(
                             Switch::new("hud-stats")
-                                .accessibility_label("显示性能统计")
+                                .accessibility_label(tr::show_stats())
                                 .checked(ctrl.show_stats)
                                 .color(rgb(0x3B82F6))
                                 .on_change(cx.listener(|this, checked, _, cx| {
@@ -1645,11 +1649,11 @@ impl SessionWindowView {
                             .w_full()
                             .outline()
                             .label(if retry {
-                                "重试连接"
+                                tr::retry_connection()
                             } else if controlling {
-                                "切到仅观看"
+                                tr::switch_view()
                             } else {
-                                "开启控制"
+                                tr::start_control()
                             })
                             .disabled(host_connecting)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1684,9 +1688,9 @@ impl SessionWindowView {
                     .id("hud-btn-exit-desktop")
                     .role(Role::Button)
                     .aria_label(if connected {
-                        "退出桌面并断开主机"
+                        tr::exit_disconnect()
                     } else {
-                        "退出桌面"
+                        tr::exit_desktop()
                     })
                     .tab_index(0)
                     .tab_stop(true)
@@ -1704,9 +1708,9 @@ impl SessionWindowView {
                     .hover(|s| s.bg(rgb(tokens::DANGER_FG)))
                     .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                     .child(if connected {
-                        "退出桌面并断开主机"
+                        tr::exit_disconnect()
                     } else {
-                        "退出桌面"
+                        tr::exit_desktop()
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.controller.update(cx, |ctrl, cx| {
@@ -1721,15 +1725,15 @@ impl SessionWindowView {
 
 fn link_summary(c: &AppController) -> (&'static str, u32, usize) {
     match c.host_link() {
-        HostLink::Error(_) => ("已断开", tokens::DANGER_FG, 1),
-        HostLink::Connecting => ("连接中", tokens::WARNING_FG, 2),
+        HostLink::Error(_) => (tr::disconnected(), tokens::DANGER_FG, 1),
+        HostLink::Connecting => (tr::connecting(), tokens::WARNING_FG, 2),
         HostLink::Disconnected
             if c.desired_control_state() == ControlState::ViewOnly
                 && !c.is_network_video_selected() =>
         {
-            ("本地观看", tokens::SECONDARY_FG, 2)
+            (tr::local_view(), tokens::SECONDARY_FG, 2)
         }
-        HostLink::Disconnected => ("已断开", tokens::DANGER_FG, 1),
+        HostLink::Disconnected => (tr::disconnected(), tokens::DANGER_FG, 1),
         HostLink::Connected { rtt_ms, .. }
             if rtt_ms.is_some_and(|ms| ms >= 150)
                 || (c.network_video_active()
@@ -1739,12 +1743,12 @@ fn link_summary(c: &AppController) -> (&'static str, u32, usize) {
                 || (c.network_video_bitrate_mbps >= 1.0
                     && c.stream.output_fps > 0.0 && c.stream.output_fps < 15.0))) =>
         {
-            ("不稳定", tokens::WARNING_FG, 2)
+            (tr::unstable(), tokens::WARNING_FG, 2)
         }
         HostLink::Connected { .. } if !c.video_signal.has_signal() => {
-            ("等待画面", tokens::WARNING_FG, 2)
+            (tr::awaiting_picture(), tokens::WARNING_FG, 2)
         }
-        HostLink::Connected { .. } => ("良好", 0x15803d, 3),
+        HostLink::Connected { .. } => (tr::good(), 0x15803d, 3),
     }
 }
 
@@ -1795,28 +1799,28 @@ impl Render for SessionWindowView {
         }
         let no_desktop = ctrl.host_link().is_connected() && !ctrl.desktop_access.available;
         let signal_desc = if no_desktop {
-            "已连接 Host，当前未共享桌面".into()
+            tr::connected_no_desktop().into()
         } else if let Some(missing) = ctrl.missing_source(Surface::Session) {
             missing
         } else if network_selected {
             if host_connecting {
-                format!("正在连接 {host_name} 并启动 4K60 网络视频…")
+                tr::starting_video(&host_name)
             } else if network_active {
                 ctrl.network_video_status_note
                     .clone()
-                    .unwrap_or_else(|| "正在等待主机画面…".into())
+                    .unwrap_or_else(|| tr::waiting_host().into())
             } else {
-                "已选网络视频，等待连接主机".to_string()
+                tr::video_selected().to_string()
             }
         } else {
-            ctrl.video_signal.short_tag_zh()
+            ctrl.video_signal.short_tag()
         };
         let empty_hint = if no_desktop {
-            "请在 Host 端开启共享，或返回主窗口打开独立终端（需另行授权）"
+            tr::share_or_terminal()
         } else if network_selected {
-            "可在控制中心切换视频源"
+            tr::switch_controls()
         } else {
-            "可在控制中心或设备设置切换视频源"
+            tr::switch_settings()
         };
 
         let vp = window.viewport_size();
@@ -2003,7 +2007,7 @@ impl Render for SessionWindowView {
                                 .px(px(12.))
                                 .py(px(6.))
                                 .text_size(px(13.))
-                                .child("画面暂时停滞，正在恢复…"),
+                                .child(tr::picture_stalled()),
                         )
                     })
                     // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)
@@ -2030,7 +2034,7 @@ impl Render for SessionWindowView {
                                         .items_center()
                                         .gap(px(10.0))
                                         .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
-                                        .child(format!("正在连接 {host_name}…")),
+                                        .child(tr::connecting_name(&host_name)),
                                 ),
                         )
                     })
@@ -2082,7 +2086,7 @@ impl Render for SessionWindowView {
                                                             cx.notify();
                                                         });
                                                     }))
-                                                    .child("重试"),
+                                                    .child(tr::retry()),
                                             )
                                         })
                                         .child(
@@ -2139,9 +2143,9 @@ impl Render for SessionWindowView {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .child("按")
+                                        .child(tr::press())
                                         .children(super::chrome::RELEASE_KEYS.map(Kbd::label))
-                                        .child(format!("把鼠标键盘交还给{}{}", if cfg!(target_os = "macos") { " " } else { "" }, super::chrome::THIS_COMPUTER)),
+                                        .child(tr::release_hint(if cfg!(target_os = "macos") { " " } else { "" }, super::chrome::this_computer())),
                                 ),
                         )
                     })
@@ -2184,12 +2188,12 @@ impl Render for SessionWindowView {
                                     .text_color(rgb(0xfafafa))
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("控制中心")
+                                    .child(tr::controls())
                                     .child(
                                         div()
                                             .id("close-controls")
                                             .role(Role::Button)
-                                            .aria_label("关闭控制中心")
+                                            .aria_label(tr::close_controls())
                                             .tab_index(0)
                                             .size(px(26.))
                                             .flex()
@@ -2222,12 +2226,12 @@ impl Render for SessionWindowView {
                                     .text_color(rgb(0xfafafa))
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("控制中心")
+                                    .child(tr::controls())
                                     .child(
                                         div()
                                             .id("exit-fullscreen")
                                             .role(Role::Button)
-                                            .aria_label("退出全屏")
+                                            .aria_label(tr::exit_fullscreen())
                                             .tab_index(0)
                                             .focus_visible(|s| {
                                                 s.border_2().border_color(rgb(0x60a5fa))
@@ -2250,7 +2254,7 @@ impl Render for SessionWindowView {
                                                 }
                                             }))
                                             .child(Icon::new(LucideIcon::Minimize2).size(px(14.)))
-                                            .child("退出全屏"),
+                                            .child(tr::exit_fullscreen()),
                                     ),
                             )
                         })

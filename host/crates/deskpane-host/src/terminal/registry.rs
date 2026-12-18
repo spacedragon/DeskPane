@@ -520,7 +520,7 @@ async fn collect_output(
     .await;
     if instance.finish(ExitSnapshot {
         exit_code: exit_code.ok().flatten(),
-        reason: "process exited".into(),
+        reason: "deskpane:process_exited".into(),
     }) {
         registry.schedule_expiry(&instance.id);
     }

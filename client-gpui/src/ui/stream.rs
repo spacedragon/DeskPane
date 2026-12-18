@@ -1,4 +1,5 @@
 //! Local monotonic timings only. Metal times are differenced only against Metal times.
+use deskpane_i18n as tr;
 use crate::bridge::NativeBridge;
 use crate::sync::{AvSyncEngine, AvSyncSnapshot};
 use crate::transport::NetworkVideoMetrics;
@@ -174,11 +175,11 @@ impl Rebuild {
     pub fn message(self) -> &'static str {
         match self {
             Self::AccessDenied | Self::DesktopAccess | Self::DesktopChangedOrUnavailable => {
-                "主机桌面已切换或无法访问。请在电脑前查看系统提示。"
+                tr::desktop_changed()
             }
-            Self::FirstImageTimeout => "正在等待主机的第一张画面。请确认所选屏幕已亮起。",
-            Self::KeyframeTimeout | Self::EncoderOutputTimeout => "主机编码超时。正在重新获取画面…",
-            _ => "主机正在重新获取画面…",
+            Self::FirstImageTimeout => tr::first_frame(),
+            Self::KeyframeTimeout | Self::EncoderOutputTimeout => tr::encode_timeout(),
+            _ => tr::restoring_video(),
         }
     }
 }
@@ -633,34 +634,29 @@ impl Stream {
         self.counters = (decoded, overwritten, vt.0);
         let target = self
             .target
-            .map(|(fps, bps)| format!("目标 {} 帧/秒  {} Mbps", fps, bps / 1_000_000))
-            .unwrap_or_else(|| "等待主机统计".into());
+            .map(|(fps, bps)| tr::target_rate(fps, bps / 1_000_000))
+            .unwrap_or_else(|| tr::waiting_stats().into());
         let ping = rtt
             .map(|n| format!("{n} ms"))
-            .unwrap_or_else(|| "待测".into());
+            .unwrap_or_else(|| tr::pending().into());
         let tx = host
             .zip(send)
             .map(|(w, mbps)| {
-                format!(
-                    "发送 {mbps:.1} Mbps    峰值 {:.1} Mbps    编码前跳过 {}    编码后丢弃 {}",
-                    w.peak_100ms_bytes as f64 * 0.00008,
-                    w.budget_skips + w.hold_skips + w.pressure_skips,
-                    w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed
-                )
+                tr::send_stats(mbps, w.peak_100ms_bytes as f64 * 0.00008, w.budget_skips + w.hold_skips + w.pressure_skips, w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed)
             })
-            .unwrap_or_else(|| "等待主机采样".into());
-        let sync_line = av_sync.overlay_line_zh();
-        self.overlay = format!(
-            "{target}    {}   往返 {ping}\n{tx}\n接收 {:.1} Mbps    解码 {:.1}    提交 {:.1}    显示 {:.1} 帧/秒\n最长间隔 {:.1} ms    长间隔 {}    解码丢帧 {}    缺口累计 {}\n{sync_line}",
-            rx.path,
-            rx.bitrate_mbps,
-            delta as f64 / seconds,
-            submitted as f64 / seconds,
-            fps,
-            d.max_ms,
-            d.long,
-            vt_drops,
-            rx.sequence_gaps
+            .unwrap_or_else(|| tr::waiting_sample().into());
+        let sync_line = av_sync.overlay_line();
+        let path = match rx.path {
+            "direct_ipv4" => tr::route_direct_v4(),
+            "direct_ipv6" => tr::route_direct_v6(),
+            "relay" => tr::route_relay(),
+            "other" => tr::route_other(),
+            _ => tr::unknown(),
+        };
+        self.overlay = tr::video_stats(
+            target, path, ping, tx, rx.bitrate_mbps, delta as f64 / seconds,
+            submitted as f64 / seconds, fps, d.max_ms, d.long, vt_drops,
+            rx.sequence_gaps, sync_line,
         );
         if let Some(log) = &self.log {
             let since_request = |at: Option<Instant>| {

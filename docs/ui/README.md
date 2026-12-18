@@ -4,7 +4,7 @@ Updated 2026-12-16
 
 This document is the basis for implementing the DeskPane desktop interface. It is written for engineers and code agents who build the UI. For current features and plans see [../roadmap.md](../roadmap.md), for the protocol see [../../protocol/schema.md](../../protocol/schema.md), for the Windows Host see [../windows-host.md](../windows-host.md) and for terminal behavior see [../terminal.md](../terminal.md).
 
-The interface is currently in Simplified Chinese. Where this document refers to interface text, the original is given in parentheses.
+See the [language guide](../languages.md) for the current labels in English, Simplified Chinese and Traditional Chinese. Parentheses below retain the Simplified Chinese wording from the mockups.
 
 - **Mockup sources**: [mockups/](mockups/), one artboard per `.dc.html`. They are only a **reference for layout, sizes, colors and wording**, not code to port. Pixel values can be read from the inline `style` attributes, and interaction states are in the script at the end of each file. The Windows desktop in the pictures is a placeholder. Device names, addresses and metrics are sample data.
 - **UI stack**: the client uses Rust + GPUI + `gpui-kit` (`client-gpui/`). The Windows Host uses native Win32 / GDI (`host/crates/deskpane-host/src/bin/windows/`).
@@ -357,7 +357,7 @@ The icon must not be the only sign of a state. The tooltip has to spell out the 
 
 ## 11. Wording
 
-- Use Simplified Chinese. The client calls the other side the Host (主机), and the title of the Windows panel stays “local Host” (本机 Host). Technical terms such as Ticket and TLS stay in their original form.
+- Use all three translations in the shared catalog. The client calls the other side the Host (主机), and the title of the Windows panel stays “local Host” (本机 Host). Technical terms such as Ticket and TLS stay in their original form.
 - Buttons use verbs and state the consequence, for example “leave the desktop and disconnect the Host” (退出桌面并断开主机) or “disconnect and pause control” (断开并暂停控制).
 - Session timers use `HH:MM:SS`. Durations in lists use “1 hour 12 minutes” (1 小时 12 分), times use “today 13:48” (今天 13:48) and “yesterday 22:05” (昨天 22:05).
 - Write addresses as `IP:port · transport`, for example `192.168.1.20:39450 · LAN` (局域网).

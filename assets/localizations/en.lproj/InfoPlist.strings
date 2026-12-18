@@ -1,0 +1,3 @@
+"NSCameraUsageDescription" = "DeskPane uses your capture card to show the remote screen.";
+"NSMicrophoneUsageDescription" = "DeskPane uses your capture card’s audio input to play remote sound.";
+"NSLocalNetworkUsageDescription" = "DeskPane finds nearby Hosts and connects to paired devices.";

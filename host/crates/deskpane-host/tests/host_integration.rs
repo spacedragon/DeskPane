@@ -110,12 +110,15 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
     let gate = tokio::sync::watch::channel(true).0;
     rt.service_gate = Some(gate.clone());
     let host = Arc::new(rt);
-    let hello = |token: &str| {
+    let hello = |token: &str, diagnostic_ids| {
         WireMessage::v1(MessageBody::Hello(Hello {
             client_id: "test".into(),
             client_name: "VM".into(),
             auth_token: token.into(),
-            capabilities: Capabilities::default(),
+            capabilities: Capabilities {
+                diagnostic_ids,
+                ..Default::default()
+            },
             session: None,
         }))
     };
@@ -126,17 +129,32 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
             tokio::spawn(handle_connection(server, host.clone())),
         )
     };
-    let (mut bad, rejected) = connect();
-    write_message(&mut bad, &hello("wrong")).await.unwrap();
-    assert!(
-        matches!(read_message(&mut bad).await.unwrap().unwrap().body,
-        MessageBody::Error(e) if e.code == ErrorCode::Unauthorized)
-    );
-    rejected.await.unwrap();
+    // A legacy Hello omits the capability. Only clients that opt in can
+    // resolve a diagnostic ID instead of displaying the message verbatim.
+    for diagnostic_ids in [false, true] {
+        let (mut bad, rejected) = connect();
+        write_message(&mut bad, &hello("wrong", diagnostic_ids))
+            .await
+            .unwrap();
+        let MessageBody::Error(error) = read_message(&mut bad).await.unwrap().unwrap().body else {
+            panic!("invalid token accepted")
+        };
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        if diagnostic_ids {
+            assert_eq!(error.message, "deskpane:invalid_token");
+            assert_eq!(
+                deskpane_i18n::peer_message(&error.message),
+                deskpane_i18n::invalid_token()
+            );
+        } else {
+            assert_eq!(error.message, deskpane_i18n::invalid_token());
+        }
+        rejected.await.unwrap();
+    }
     assert!(desktop.recorded_inputs().is_empty());
 
     let (mut client, running) = connect();
-    write_message(&mut client, &hello("token")).await.unwrap();
+    write_message(&mut client, &hello("token", false)).await.unwrap();
     assert!(
         matches!(read_message(&mut client).await.unwrap().unwrap().body,
         MessageBody::Welcome(w) if !w.clipboard_enabled && !w.capabilities.clipboard_text)
@@ -184,7 +202,7 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
     );
     tokio::task::yield_now().await;
     let (mut reconnected, running) = connect();
-    write_message(&mut reconnected, &hello("token")).await.unwrap();
+    write_message(&mut reconnected, &hello("token", false)).await.unwrap();
     assert!(matches!(
         read_message(&mut reconnected).await.unwrap().unwrap().body,
         MessageBody::Welcome(_)

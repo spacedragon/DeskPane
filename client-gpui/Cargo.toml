@@ -10,6 +10,7 @@ name = "deskpane-gpui"
 path = "src/main.rs"
 
 [dependencies]
+deskpane-i18n = { path = "../host/crates/deskpane-i18n" }
 tempfile = "3"
 deskpane-iroh = { path = "../host/crates/deskpane-iroh" }
 deskpane-host = { path = "../host/crates/deskpane-host" }

@@ -216,7 +216,7 @@ impl LocalHost {
                     .iter()
                     .find(|c| c.client_id == id)
                     .map(|c| label(&c.client_name))
-                    .unwrap_or_else(|| "已配对设备".into())
+                    .unwrap_or_default()
             });
             let devices = st
                 .paired_clients

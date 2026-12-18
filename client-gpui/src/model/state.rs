@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use std::time::Instant;
 
 use deskpane_protocol::DisplayInfo;
@@ -38,11 +39,11 @@ impl TransportKind {
         Self::Lan
     }
 
-    pub fn label_zh(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Lan => "局域网",
+            Self::Lan => tr::lan(),
             Self::Tailscale => "Tailscale",
-            Self::Iroh => "直连",
+            Self::Iroh => tr::route_direct(),
         }
     }
 }
@@ -70,12 +71,12 @@ impl VideoSignal {
         matches!(self, Self::Signal { .. })
     }
 
-    pub fn short_tag_zh(&self) -> String {
+    pub fn short_tag(&self) -> String {
         match self {
-            Self::NoDevice => "视频 · 无采集卡".to_string(),
-            Self::NoSignal { .. } => "视频 · 无信号".to_string(),
-            Self::Signal { device_name, .. } => format!("视频 · {device_name} 有信号"),
-            Self::Error(_) => "视频 · 异常".to_string(),
+            Self::NoDevice => tr::video_no_card().to_string(),
+            Self::NoSignal { .. } => tr::video_no_signal().to_string(),
+            Self::Signal { device_name, .. } => tr::video_signal(device_name),
+            Self::Error(_) => tr::video_fault().to_string(),
         }
     }
 }
@@ -101,14 +102,14 @@ impl HostLink {
         matches!(self, Self::Connecting)
     }
 
-    pub fn short_tag_zh(&self) -> String {
+    pub fn short_tag(&self) -> String {
         match self {
-            Self::Disconnected => "Host 未连接".to_string(),
-            Self::Connecting => "Host 连接中…".to_string(),
+            Self::Disconnected => tr::host_not_connected().to_string(),
+            Self::Connecting => tr::host_connecting().to_string(),
             Self::Connected { transport, .. } => {
-                format!("Host · {} 已连接", transport.label_zh())
+                tr::host_connected_by(transport.label())
             }
-            Self::Error(_) => "Host 连接失败".to_string(),
+            Self::Error(_) => tr::host_connect_failed().to_string(),
         }
     }
 
@@ -580,13 +581,13 @@ pub fn resolve_network_video_availability(
 ) -> NetworkVideoAvailability {
     let Some(host_name) = selected_host_name else {
         return NetworkVideoAvailability::Unavailable {
-            reason: "需先配对 Host".to_string(),
+            reason: tr::pair_host_first().to_string(),
         };
     };
     let transport = selected_host_transport.unwrap_or(TransportKind::Lan);
     if transport != TransportKind::Iroh {
         return NetworkVideoAvailability::Unavailable {
-            reason: "当前设备为传统 TLS 连接，需通过自动发现或连接码（Ticket）重新配对以启用网络视频".to_string(),
+            reason: tr::network_video_needs_repair().to_string(),
         };
     }
     if matches!(
@@ -602,7 +603,7 @@ pub fn resolve_network_video_availability(
             }
         } else {
             NetworkVideoAvailability::Unavailable {
-                reason: "当前 Host 未启用网络视频串流".to_string(),
+                reason: tr::network_video_not_enabled().to_string(),
             }
         }
     } else {

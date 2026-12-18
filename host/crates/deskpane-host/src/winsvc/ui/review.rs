@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 // A separate, per-request window. Never use the tray's mutable selection or
 // command-line arguments as authority to grant a pairing.
 use super::*;
@@ -7,8 +8,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 const CLASS_NAME: &str = "DeskPane.Host.PairReview.v1";
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 const EXT: u32 = WS_EX_TOPMOST | WS_EX_APPWINDOW;
-const WIDTH: i32 = 464;
+const WIDTH: i32 = 512;
 const HEIGHT: i32 = 328;
+const MARGIN: i32 = 24;
+const DENY_RIGHT: i32 = 178;
+const APPROVE_LEFT: i32 = 190;
+const BUTTON_HEIGHT: i32 = 44;
+const BUTTON_BOTTOM: i32 = 22;
 struct Review {
     id: String,
     snapshot: Snapshot,
@@ -148,13 +154,29 @@ unsafe fn layout(hwnd: HWND, dpi: u32) {
     AdjustWindowRectExForDpi(&mut border, STYLE, 0, EXT, dpi);
     let bw = border.right - border.left;
     let bh = border.bottom - border.top;
-    let scale = (dpi as i32)
+    let available = a.bottom - a.top - bh;
+    let mut scale = (dpi as i32)
         .min((a.right - a.left - bw) * 96 / WIDTH)
-        .min((a.bottom - a.top - bh) * 96 / HEIGHT)
+        .min(available * 96 / HEIGHT)
         .max(1);
-    CURRENT.with_borrow_mut(|v| v.as_mut().unwrap().scale = scale);
+    // Measure with the same fonts and wrapping as WM_PAINT. A wrapped warning
+    // pushes the buttons down, even if Windows substitutes a different font.
+    let dc = GetDC(hwnd);
+    let (buttons, height) = CURRENT.with_borrow_mut(|v| {
+        let v = v.as_mut().unwrap();
+        loop {
+            let buttons = content(dc, &v.snapshot, scale, false);
+            let height = buttons + (BUTTON_HEIGHT + BUTTON_BOTTOM) * scale / 96;
+            if height <= available || scale == 1 {
+                v.scale = scale;
+                break (buttons, height);
+            }
+            scale = (scale * available / height).clamp(1, scale - 1);
+        }
+    });
+    ReleaseDC(hwnd, dc);
     let px = |n: i32| n * scale / 96;
-    let (w, h) = (px(WIDTH) + bw, px(HEIGHT) + bh);
+    let (w, h) = (px(WIDTH) + bw, height + bh);
     SetWindowPos(
         hwnd,
         HWND_TOPMOST,
@@ -164,103 +186,127 @@ unsafe fn layout(hwnd: HWND, dpi: u32) {
         h,
         SWP_NOACTIVATE,
     );
-    for (id, x, width) in [(DENY, 24, 154), (APPROVE, 190, 250)] {
+    for (id, x, right) in [
+        (DENY, MARGIN, DENY_RIGHT),
+        (APPROVE, APPROVE_LEFT, WIDTH - MARGIN),
+    ] {
         MoveWindow(
             GetDlgItem(hwnd, id as _),
             px(x),
-            px(262),
-            px(width),
-            px(44),
+            buttons,
+            px(right) - px(x),
+            px(BUTTON_HEIGHT),
             1,
         );
     }
     InvalidateRect(hwnd, null(), 1);
 }
 
+unsafe fn review_font(size: i32, bold: bool) -> HFONT {
+    let face = match tr::current() {
+        tr::Language::Traditional => "Microsoft JhengHei UI",
+        tr::Language::Simplified => "Microsoft YaHei UI",
+        tr::Language::English => "Segoe UI",
+    };
+    CreateFontW(
+        -size,
+        0,
+        0,
+        0,
+        if bold { 600 } else { 400 },
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as _,
+        0,
+        0,
+        CLEARTYPE_QUALITY as _,
+        0,
+        wide(face).as_ptr(),
+    )
+}
+
+unsafe fn paragraph(
+    dc: HDC,
+    mut r: RECT,
+    value: &str,
+    size: i32,
+    color: u32,
+    bold: bool,
+    draw: bool,
+) -> i32 {
+    let font = review_font(size, bold);
+    let old = SelectObject(dc, font);
+    let value = wide(value);
+    let flags = DT_WORDBREAK | DT_NOPREFIX;
+    let mut measured = r;
+    DrawTextW(dc, value.as_ptr(), -1, &mut measured, flags | DT_CALCRECT);
+    r.bottom = r.bottom.max(measured.bottom);
+    if draw {
+        r.top += (r.bottom - measured.bottom) / 2;
+        SetTextColor(dc, rgb(color));
+        SetBkMode(dc, TRANSPARENT as _);
+        DrawTextW(dc, value.as_ptr(), -1, &mut r, flags);
+    }
+    SelectObject(dc, old);
+    DeleteObject(font);
+    r.bottom
+}
+
+// Keep trusted text complete. Only the remote device name may be ellipsized.
+unsafe fn content(dc: HDC, s: &Snapshot, scale: i32, draw: bool) -> i32 {
+    let px = |n: i32| n * scale / 96;
+    let bounds = |top, height| RECT {
+        left: px(MARGIN),
+        top,
+        right: px(WIDTH - MARGIN),
+        bottom: top + px(height),
+    };
+    let row = |top, height, value: &str, size, color, bold| {
+        paragraph(dc, bounds(top, height), value, px(size), color, bold, draw)
+    };
+    let mut y = row(px(16), 32, tr::review_title(), 20, INK, true) + px(8);
+    if draw {
+        if let Some((_, name)) = &s.pending {
+            text(dc, bounds(y, 26), &tr::request_device(name), px(16), INK, 1);
+        }
+    }
+    y = row(
+        y + px(28),
+        22,
+        &tr::device_id(s.peer_key.as_deref().unwrap_or(tr::legacy_code())),
+        13,
+        MUTED,
+        false,
+    ) + px(4);
+    y = if let Some(tag) = &s.comparison {
+        let end = row(y, 42, &tr::verification_code(tag), 23, BLUE, true);
+        row(end, 23, tr::verify_warning(), 14, INK, false)
+    } else {
+        row(y, 65, tr::verified_code(), 15, BLUE, true)
+    };
+    y = row(y + px(6), 24, tr::all_users(), 14, RED, false);
+    y = row(y, 22, tr::remember_device(), 14, MUTED, false);
+    y = row(
+        y + px(2),
+        22,
+        &tr::expires_auto(s.approval_seconds),
+        13,
+        MUTED,
+        false,
+    );
+    y + px(11)
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps = zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
+    let mut area = zeroed();
+    GetClientRect(hwnd, &mut area);
+    FillRect(dc, &area, GetSysColorBrush(COLOR_WINDOW));
     CURRENT.with_borrow(|v| {
         let v = v.as_ref().unwrap();
-        let s = &v.snapshot;
-        let px = |n: i32| n * v.scale / 96;
-        let mut area = zeroed();
-        GetClientRect(hwnd, &mut area);
-        FillRect(dc, &area, GetSysColorBrush(COLOR_WINDOW));
-        let line = |y, h, string: &str, size, color, style| {
-            text(
-                dc,
-                RECT {
-                    left: px(24),
-                    top: px(y),
-                    right: px(440),
-                    bottom: px(y + h),
-                },
-                string,
-                px(size),
-                color,
-                style,
-            )
-        };
-        line(16, 32, "允许这台设备远程控制电脑吗？", 20, INK, 1);
-        if let Some((_, name)) = &s.pending {
-            line(56, 26, &format!("申请设备   {name}"), 16, INK, 1);
-        }
-        line(
-            84,
-            22,
-            &format!(
-                "设备标识   {}",
-                s.peer_key.as_deref().unwrap_or("旧版配对码申请")
-            ),
-            13,
-            MUTED,
-            0,
-        );
-        if let Some(tag) = &s.comparison {
-            line(110, 42, &format!("核对标识   {tag}"), 23, BLUE, 1);
-            line(
-                151,
-                23,
-                "请与发起端核对。不一致或不认识的申请请拒绝。",
-                14,
-                INK,
-                0,
-            );
-        } else {
-            line(
-                115,
-                48,
-                "已验证一次性配对码。请确认是你发起的申请。",
-                15,
-                BLUE,
-                1,
-            );
-        }
-        line(
-            181,
-            24,
-            "允许后，该设备可远控所有用户、登录屏幕和管理员桌面。",
-            14,
-            RED,
-            0,
-        );
-        line(
-            205,
-            22,
-            "设备将被记住，以后连接无需再次批准。",
-            14,
-            MUTED,
-            0,
-        );
-        line(
-            229,
-            22,
-            &format!("还剩 {} 秒 · 超时自动失效", s.approval_seconds),
-            13,
-            MUTED,
-            0,
-        );
+        content(dc, &v.snapshot, v.scale, true);
     });
     EndPaint(hwnd, &ps);
 }
@@ -290,11 +336,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             };
             card(d.hDC, d.rcItem, bg, BORDER, scale / 8);
             let name = if !allow {
-                "拒绝"
+                tr::deny()
             } else if elevated {
-                "允许配对"
+                tr::allow_pairing()
             } else {
-                "以管理员身份审核…"
+                tr::review_admin()
             };
             text(d.hDC, d.rcItem, name, 16 * scale / 96, fg, 3);
             return 1;
@@ -395,7 +441,7 @@ unsafe fn create() -> Result<HWND> {
     let hwnd = CreateWindowExW(
         EXT,
         class.as_ptr(),
-        wide("DeskPane · 配对请求").as_ptr(),
+        wide(tr::pair_request_title()).as_ptr(),
         STYLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -411,13 +457,13 @@ unsafe fn create() -> Result<HWND> {
     }
     let elevated = CURRENT.with_borrow(|v| v.as_ref().unwrap().admin);
     for (id, name) in [
-        (DENY, "拒绝"),
+        (DENY, tr::deny()),
         (
             APPROVE,
             if elevated {
-                "允许配对"
+                tr::allow_pairing()
             } else {
-                "以管理员身份审核…"
+                tr::review_admin()
             },
         ),
     ] {
@@ -494,11 +540,86 @@ pub(in crate::winsvc) fn show(id: String, elevated: bool) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn localized_review_text_fits() {
+        // The UI language is process-wide. Do not change it for unrelated tests.
+        const LANG: &str = "DESKPANE_TEST_REVIEW_LANGUAGE";
+        let Ok(language) = std::env::var(LANG) else {
+            for tag in ["en", "zh-Hans", "zh-Hant"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("winsvc::ui::review::tests::localized_review_text_fits")
+                    .args(["--exact", "--nocapture"])
+                    .env(LANG, tag)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{tag}");
+            }
+            return;
+        };
+        tr::initialize(&language);
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            for dpi in [96, 120, 144, 192] {
+                let px = |n: i32| n * dpi / 96;
+                let body = WIDTH - 2 * MARGIN;
+                let deny = DENY_RIGHT - MARGIN - 16;
+                let allow = WIDTH - MARGIN - APPROVE_LEFT - 16;
+                for (label, size, bold, width, height) in [
+                    (tr::review_title(), 20, true, body, 32),
+                    (tr::all_users(), 14, false, body, 24),
+                    (tr::verified_code(), 15, true, body, 65),
+                    (tr::verify_warning(), 14, false, body, 23),
+                    (tr::remember_device(), 14, false, body, 22),
+                    (tr::deny(), 16, true, deny, BUTTON_HEIGHT),
+                    (tr::review_admin(), 16, true, allow, BUTTON_HEIGHT),
+                    (tr::allow_pairing(), 16, true, allow, BUTTON_HEIGHT),
+                ] {
+                    let font = review_font(px(size), bold);
+                    assert!(!font.is_null());
+                    let old = SelectObject(dc, font);
+                    let mut r: RECT = zeroed();
+                    DrawTextW(
+                        dc,
+                        wide(label).as_ptr(),
+                        -1,
+                        &mut r,
+                        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    SelectObject(dc, old);
+                    DeleteObject(font);
+                    assert!(
+                        r.right > 0 && r.right <= px(width) && r.bottom <= px(height),
+                        "{language} {dpi} DPI: {label} {}x{} exceeds {}x{}",
+                        r.right,
+                        r.bottom,
+                        px(width),
+                        px(height)
+                    );
+                }
+                // A warning that needs more than one line must grow its row.
+                let narrow = RECT {
+                    left: px(MARGIN),
+                    top: px(16),
+                    right: px(240),
+                    bottom: px(40),
+                };
+                let bottom = paragraph(dc, narrow, tr::all_users(), px(14), RED, false, false);
+                assert!(bottom > narrow.bottom, "{language} {dpi} DPI");
+                assert_eq!(
+                    bottom,
+                    paragraph(dc, narrow, tr::all_users(), px(14), RED, false, true)
+                );
+            }
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
     fn hidden_review_geometry_and_stale_requests() {
         let s = Snapshot {
             enabled: true,
             approval_seconds: 30,
-            pending: Some(("fake".into(), "模拟设备".repeat(12))),
+            pending: Some(("fake".into(), "Sample device".repeat(12))),
             comparison: Some("ABCD 1234".into()),
             ..Snapshot::default()
         };

@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use iroh::Watcher;
 // Opt-in ALPN, no fallback to the code protocol. The comparison words and
 // proof are disjoint parts of a TLS exporter on this authenticated connection.
@@ -110,15 +111,15 @@ pub async fn send<W: AsyncWrite + Unpin>(
     c: &Connection,
     name: &str,
 ) -> Result<String, &'static str> {
-    let (proof, tag) = binding(c).ok_or("配对协议不匹配")?;
+    let (proof, tag) = binding(c).ok_or(tr::pair_protocol())?;
     let name: String = name.chars().filter(|v| !v.is_control()).take(48).collect();
     if name.trim().is_empty() {
-        return Err("设备名称为空");
+        return Err(tr::empty_device_name());
     }
     let mut frame = Vec::from(proof);
     frame.push(name.len() as u8);
     frame.extend_from_slice(name.as_bytes());
-    w.write_all(&frame).await.map_err(|_| "无法发送配对申请")?;
+    w.write_all(&frame).await.map_err(|_| tr::request_failed())?;
     Ok(tag)
 }
 pub async fn receive<R: AsyncRead + Unpin>(r: &mut R, c: &Connection) -> Option<(String, String)> {

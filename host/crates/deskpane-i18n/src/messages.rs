@@ -1,0 +1,2815 @@
+//! Each entry is English, Simplified Chinese, Traditional Chinese.
+//! Explicit named arguments make missing or extra placeholders a compile error.
+use super::{current, Language};
+use std::fmt::{Debug, Display};
+
+macro_rules! message {
+    ($key:ident, $en:literal, $cn:literal, $tw:literal) => {
+        pub fn $key() -> &'static str {
+            current().$key()
+        }
+
+        impl Language {
+            pub(super) fn $key(self) -> &'static str {
+                match self {
+                    Language::English => $en,
+                    Language::Simplified => $cn,
+                    Language::Traditional => $tw,
+                }
+            }
+        }
+    };
+    ($key:ident($($arg:ident: $bound:ident),+), $en:literal, $cn:literal, $tw:literal) => {
+        #[allow(clippy::too_many_arguments)]
+        pub fn $key($($arg: impl $bound),+) -> String {
+            match current() {
+                Language::English => format!($en, $($arg = $arg),+),
+                Language::Simplified => format!($cn, $($arg = $arg),+),
+                Language::Traditional => format!($tw, $($arg = $arg),+),
+            }
+        }
+    };
+}
+
+message!(audio_unsupported_platform,
+    "Sound is not supported on this platform yet",
+    "此平台暂不支持声音",
+    "此平台尚不支援聲音");
+message!(network_video,
+    "Network video",
+    "网络视频",
+    "網路視訊");
+message!(cannot_decode(codec: Debug),
+    "This platform cannot decode {codec:?}",
+    "此平台无法解码 {codec:?}",
+    "此平台無法解碼 {codec:?}");
+message!(network_audio_error(detail: Display),
+    "Network audio: {detail}",
+    "网络音频{detail}",
+    "網路音訊{detail}");
+message!(network_audio_detail(detail: Display),
+    "Network audio {detail}",
+    "网络音频 {detail}",
+    "網路音訊 {detail}");
+message!(audio_off,
+    "Audio is off",
+    "音频已关闭",
+    "音訊已關閉");
+message!(audio_paused_other_source,
+    "Paused · No capture card",
+    "已暂停（非采集卡源）",
+    "已暫停（來源不是擷取卡）");
+message!(audio_awaiting_permission,
+    "Waiting for microphone permission…",
+    "等待麦克风权限…",
+    "正在等待麥克風權限…");
+message!(audio_permission_denied,
+    "Microphone permission is missing",
+    "缺少麦克风权限",
+    "缺少麥克風權限");
+message!(audio_waiting_input(device: Display),
+    "Waiting for input device ({device})",
+    "等待输入设备 ({device})",
+    "正在等待輸入裝置（{device}）");
+message!(audio_waiting_output(device: Display),
+    "Waiting for output device ({device})",
+    "等待输出设备 ({device})",
+    "正在等待輸出裝置（{device}）");
+message!(audio_idle,
+    "Audio is idle",
+    "音频空闲",
+    "音訊閒置");
+message!(capture_card,
+    "Capture card",
+    "采集卡",
+    "擷取卡");
+message!(output,
+    "Output",
+    "输出",
+    "輸出");
+message!(monitor_tag,
+    " [display]",
+    " [显示器]",
+    " [顯示器]");
+message!(audio_muted_route(in_name: Display, out_name: Display, monitor_tag: Display),
+    "Muted ({in_name} → {out_name}{monitor_tag})",
+    "已静音 ({in_name} → {out_name}{monitor_tag})",
+    "已靜音（{in_name} → {out_name}{monitor_tag}）");
+message!(audio_hdmi_silent(in_name: Display, db: Display, out_name: Display, monitor_tag: Display),
+    "{in_name} (HDMI silent {db} dB) → {out_name}{monitor_tag}",
+    "{in_name} (HDMI 静音 {db} dB) → {out_name}{monitor_tag}",
+    "{in_name}（HDMI 靜音 {db} dB）→ {out_name}{monitor_tag}");
+message!(codec_waiting_output(codec: Display),
+    "{codec} 48kHz · Waiting for output device",
+    "{codec} 48kHz · 等待输出设备",
+    "{codec} 48kHz · 正在等待輸出裝置");
+message!(audio_fault(detail: Display),
+    "Error ({detail})",
+    "异常 ({detail})",
+    "異常（{detail}）");
+message!(codec_starting(codec: Display),
+    "{codec} 48kHz · Starting…",
+    "{codec} 48kHz · 启动中…",
+    "{codec} 48kHz · 啟動中…");
+message!(codec_muted(codec: Display),
+    "{codec} 48kHz · Muted",
+    "{codec} 48kHz · 已静音",
+    "{codec} 48kHz · 已靜音");
+message!(codec_ready(codec: Display),
+    "{codec} 48kHz · Ready",
+    "{codec} 48kHz · 已就绪",
+    "{codec} 48kHz · 已就緒");
+message!(hdmi_silence_warning,
+    "The capture card input is silent (<-60 dBFS). Check that sound on the remote Windows computer goes to the HDMI capture card",
+    "采集卡当前输入静音（<-60 dBFS），请检查远端 Windows 声音输出是否指向 HDMI 采集卡",
+    "擷取卡目前的輸入為靜音（<-60 dBFS），請檢查遠端 Windows 的聲音輸出是否指向 HDMI 擷取卡");
+message!(monitor_output_warning,
+    "The output is a DP/HDMI display. If you hear nothing, switch to the MacBook Pro speakers or headphones",
+    "当前输出为 DP/HDMI 显示器，若无声请切换到 MacBook Pro 扬声器或耳机",
+    "目前的輸出為 DP/HDMI 顯示器，若沒有聲音請切換到 MacBook Pro 喇叭或耳機");
+message!(playing,
+    "Playing",
+    "正在播放",
+    "正在播放");
+message!(waiting_output_device,
+    "Waiting for output device",
+    "等待输出设备",
+    "正在等待輸出裝置");
+message!(network_audio_48k,
+    "Network audio 48kHz",
+    "网络音频 48kHz",
+    "網路音訊 48kHz");
+message!(video_decoding_unavailable(error: Display),
+    "Video decoding is unavailable: {error}",
+    "视频解码不可用：{error}",
+    "無法解碼視訊：{error}");
+message!(terminals_in_use,
+    "Terminal in use",
+    "终端使用中",
+    "終端機使用中");
+message!(being_viewed,
+    "Being viewed",
+    "正在被观看",
+    "正在被觀看");
+message!(being_controlled,
+    "Controlled",
+    "被控中",
+    "受控中");
+message!(lan,
+    "LAN",
+    "局域网",
+    "區域網路");
+message!(route_direct,
+    "Direct",
+    "直连",
+    "直接連線");
+message!(video_no_card,
+    "Video · No capture card",
+    "视频 · 无采集卡",
+    "視訊 · 沒有擷取卡");
+message!(video_no_signal,
+    "Video · No signal",
+    "视频 · 无信号",
+    "視訊 · 沒有訊號");
+message!(video_signal(device_name: Display),
+    "Video · Signal from {device_name}",
+    "视频 · {device_name} 有信号",
+    "視訊 · {device_name} 有訊號");
+message!(video_fault,
+    "Video · Error",
+    "视频 · 异常",
+    "視訊 · 異常");
+message!(host_not_connected,
+    "Host not connected",
+    "主机未连接",
+    "主機未連線");
+message!(host_connecting,
+    "Connecting to Host…",
+    "主机连接中…",
+    "主機連線中…");
+message!(host_connected_by(route: Display),
+    "Host · Connected ({route})",
+    "主机 · {route} 已连接",
+    "主機 · 已連線（{route}）");
+message!(host_connect_failed,
+    "Connection to Host failed",
+    "主机连接失败",
+    "主機連線失敗");
+message!(pair_host_first,
+    "Pair a Host first",
+    "需先配对主机",
+    "需要先配對主機");
+message!(network_video_needs_repair,
+    "This device uses the older TLS connection. Pair it again with automatic discovery or a connection code (Ticket) to use network video",
+    "当前设备为传统 TLS 连接，需通过自动发现或连接码（Ticket）重新配对以启用网络视频",
+    "目前的裝置使用傳統 TLS 連線，需要透過自動探索或連線碼（Ticket）重新配對才能使用網路視訊");
+message!(network_video_not_enabled,
+    "This Host does not have network video enabled",
+    "当前主机未启用网络视频串流",
+    "目前的主機未啟用網路視訊串流");
+message!(auto_relay,
+    "Automatic relay",
+    "自动中继",
+    "自動中繼");
+message!(auto_relay_id(short_id: Display),
+    "Automatic relay · {short_id}",
+    "自动中继 · {short_id}",
+    "自動中繼 · {short_id}");
+message!(discovered_node,
+    "Discovered device",
+    "自动发现节点",
+    "自動探索的裝置");
+message!(lan_node(short_id: Display),
+    "LAN device · {short_id}",
+    "局域网节点 · {short_id}",
+    "區域網路裝置 · {short_id}");
+message!(auto_route,
+    "Automatic route",
+    "自动选路",
+    "自動選擇路徑");
+message!(terminal_unauthorized,
+    "The pairing is invalid or was revoked. Pair this device again",
+    "配对已失效或已被撤销，请重新配对此设备",
+    "配對已失效或已被撤銷，請重新配對此裝置");
+message!(terminal_not_permitted,
+    "This device has no terminal permission yet. Allow it for this device on the Host",
+    "此设备尚未获得终端权限，请在主机上为此设备单独授权",
+    "此裝置尚未取得終端機權限，請在主機上為此裝置單獨授權");
+message!(terminal_control_paused,
+    "The Host has paused remote control",
+    "主机已暂停远程控制",
+    "主機已暫停遠端控制");
+message!(terminal_expired,
+    "The previous terminal has expired or was closed and cannot be resumed",
+    "原终端已过期或已关闭，无法恢复",
+    "原有的終端機已過期或已關閉，無法恢復");
+message!(terminal_taken_over,
+    "Another connection has taken over this terminal",
+    "此终端已由另一个连接接管",
+    "此終端機已由另一個連線接手");
+message!(terminal_refused_or_failed(message: Display),
+    "The Host refused or could not start the terminal: {message}",
+    "主机拒绝或无法启动终端：{message}",
+    "主機拒絕或無法啟動終端機：{message}");
+message!(terminal_refused(message: Display),
+    "The Host refused the terminal request: {message}",
+    "主机拒绝了终端请求：{message}",
+    "主機拒絕了終端機要求：{message}");
+message!(local_host_not_running,
+    "Remote access to this computer is not running",
+    "本机被控功能没有运行",
+    "本機受控功能沒有執行");
+message!(isolated_no_service,
+    "The system service cannot be managed with a separate profile",
+    "隔离运行时不能管理系统服务",
+    "使用獨立設定檔執行時無法管理系統服務");
+message!(service_already_installed,
+    "The system service is installed on this computer. Use it instead",
+    "本机已安装系统服务，请使用该服务",
+    "本機已安裝系統服務，請使用該服務");
+message!(host_unsupported,
+    "Remote access to this system is not supported yet",
+    "此系统暂不支持被控",
+    "此系統尚不支援受控");
+message!(auto,
+    "Auto",
+    "自动",
+    "自動");
+message!(scene_game,
+    "Game",
+    "游戏",
+    "遊戲");
+message!(scene_media,
+    "Media",
+    "影音",
+    "影音");
+message!(scene_office,
+    "Office",
+    "办公",
+    "辦公");
+message!(sync_locked,
+    "Active",
+    "有效",
+    "有效");
+message!(sync_measuring,
+    "Measuring",
+    "校准中",
+    "校準中");
+message!(sync_no_audio,
+    "No audio",
+    "无音频",
+    "沒有音訊");
+message!(sync_no_video,
+    "No picture",
+    "无画面",
+    "沒有畫面");
+message!(sync_static,
+    "Still picture",
+    "静态画面",
+    "靜態畫面");
+message!(muted,
+    "Muted",
+    "已静音",
+    "已靜音");
+message!(sync_audio_stale,
+    "Waiting for audio",
+    "音频等待",
+    "等待音訊");
+message!(sync_switching,
+    "Switching device",
+    "设备切换",
+    "切換裝置");
+message!(sync_protected,
+    "Protected desktop",
+    "受保护桌面",
+    "受保護的桌面");
+message!(sync_hidden,
+    "Window hidden",
+    "窗口隐藏",
+    "視窗已隱藏");
+message!(not_connected,
+    "Not connected",
+    "未连接",
+    "未連線");
+message!(mode_auto(mode: Display),
+    "Auto ({mode})",
+    "自动（{mode}）",
+    "自動（{mode}）");
+message!(mode_manual_game,
+    "Manual (Game)",
+    "手动（游戏）",
+    "手動（遊戲）");
+message!(mode_manual_media,
+    "Manual (Media)",
+    "手动（影音）",
+    "手動（影音）");
+message!(stats_buffer(video: Display, audio: Display),
+    "    Buffer video {video:.0} ms / audio {audio:.0} ms",
+    "    缓冲 画面 {video:.0} ms / 音频 {audio:.0} ms",
+    "    緩衝 畫面 {video:.0} ms / 音訊 {audio:.0} ms");
+message!(stats_sync(mode: Display, off: Display, unc: Display, state: Display, extra: Display),
+    "A/V sync {mode}    Offset {off:+.1} ms (±{unc:.0} ms)    State {state}{extra}",
+    "音画同步 {mode}    时差 {off:+.1} ms (±{unc:.0} ms)    状态 {state}{extra}",
+    "影音同步 {mode}    時差 {off:+.1} ms (±{unc:.0} ms)    狀態 {state}{extra}");
+message!(stats_sync_unknown(mode: Display, state: Display),
+    "A/V sync {mode}    Offset —    State {state}",
+    "音画同步 {mode}    时差 —    状态 {state}",
+    "影音同步 {mode}    時差 —    狀態 {state}");
+message!(host_identity_changed,
+    "The Host identity does not match the saved pairing. Pair again",
+    "主机身份与配对记录不符，请重新配对",
+    "主機身分與配對記錄不符，請重新配對");
+message!(hello_send_failed(e: Display),
+    "Could not send the connection request: {e}",
+    "发送 Hello 失败: {e}",
+    "傳送連線要求失敗：{e}");
+message!(host_refused(message: Display),
+    "The Host refused the connection: {message}",
+    "主机拒绝连接：{message}",
+    "主機拒絕連線：{message}");
+message!(handshake_unexpected(other: Display),
+    "Unexpected reply while connecting: {other}",
+    "握手响应异常: {other}",
+    "連線時收到異常回應：{other}");
+message!(host_closed_handshake,
+    "The Host closed the connection while connecting",
+    "主机在握手期间关闭了连接",
+    "主機在建立連線期間關閉了連線");
+message!(handshake_read_failed(e: Display),
+    "Could not read the Host response: {e}",
+    "读取握手响应失败: {e}",
+    "讀取主機的回應失敗：{e}");
+message!(welcome_timeout,
+    "The Host did not answer in time",
+    "等待主机响应超时",
+    "等待主機回應逾時");
+message!(send_failed(e: Display),
+    "Sending failed: {e}",
+    "发送失败: {e}",
+    "傳送失敗：{e}");
+message!(heartbeat_timeout,
+    "The Host stopped responding. The connection was closed",
+    "主机心跳超时，连接已断开",
+    "主機沒有回應，連線已中斷");
+message!(host_error(message: Display),
+    "Host error: {message}",
+    "主机错误：{message}",
+    "主機錯誤：{message}");
+message!(host_closed_connection,
+    "The Host closed the connection",
+    "主机已关闭连接",
+    "主機已關閉連線");
+message!(connection_lost(e: Display),
+    "Connection lost: {e}",
+    "连接中断: {e}",
+    "連線中斷：{e}");
+message!(reselect_lan_device,
+    "Choose the LAN device again",
+    "请重新选择局域网设备",
+    "請重新選擇區域網路裝置");
+message!(lan_unverifiable,
+    "Could not verify the LAN connection",
+    "无法核对局域网连接",
+    "無法核對區域網路連線");
+message!(lan_identity_changed,
+    "The Host identity does not match. Search again",
+    "主机身份不符，请重新发现",
+    "主機身分不符，請重新探索");
+message!(lan_direct_lost,
+    "The direct LAN connection was lost. Search for the device again",
+    "局域网直连已中断，请重新发现设备",
+    "區域網路直接連線已中斷，請重新探索裝置");
+message!(rediscover_device,
+    "Search for the device again",
+    "请重新发现设备",
+    "請重新探索裝置");
+message!(lan_address_mismatch,
+    "The direct LAN address does not match. Search for the device again",
+    "局域网直连地址不符，请重新发现设备",
+    "區域網路直接連線位址不符，請重新探索裝置");
+message!(pairing_cancelled_here,
+    "Pairing was cancelled",
+    "已取消配对",
+    "已取消配對");
+message!(enter_six_digits,
+    "Enter the 6-digit pairing code",
+    "请输入 6 位数字配对码",
+    "請輸入 6 位數配對碼");
+message!(pair_send_failed(e: Display),
+    "Could not send the pairing request: {e}",
+    "发送配对请求失败: {e}",
+    "傳送配對要求失敗：{e}");
+message!(lan_path_lost,
+    "The direct LAN connection was lost or changed before the pairing result arrived. Check the Host and the network, then search again",
+    "局域网直连已中断或变化，未收到配对结果，请检查主机和网络后重新发现",
+    "區域網路直接連線已中斷或變更，未收到配對結果，請檢查主機和網路後重新探索");
+message!(pair_confirm_timeout,
+    "The Host did not confirm the pairing in time",
+    "等待主机确认配对超时",
+    "等待主機確認配對逾時");
+message!(pair_read_failed(e: Display),
+    "Could not read the pairing reply: {e}",
+    "读取配对响应失败: {e}",
+    "讀取配對回應失敗：{e}");
+message!(lan_pair_closed_early,
+    "The LAN pairing connection closed before a decision arrived. Check the Host and the direct network, then search again",
+    "局域网配对连接提前关闭，未收到审批结果，请检查主机服务和直连网络后重新发现",
+    "區域網路配對連線提前關閉，未收到審核結果，請檢查主機服務和網路後重新探索");
+message!(host_closed_before_paired,
+    "The Host closed the connection before pairing finished",
+    "主机在配对完成前关闭了连接",
+    "主機在配對完成前關閉了連線");
+message!(tls_identity_invalid,
+    "The TLS identity of the Host is invalid",
+    "主机的 TLS 身份无效",
+    "主機的 TLS 身分無效");
+message!(pair_reply_unexpected,
+    "Unexpected pairing reply. Check the Host version",
+    "收到异常配对响应，请检查主机版本",
+    "收到異常的配對回應，請檢查主機版本");
+message!(display_number(number: Display),
+    "Display {number}",
+    "显示器 {number}",
+    "顯示器 {number}");
+message!(display_number_name(number: Display, clean_name: Display),
+    "Display {number} ({clean_name})",
+    "显示器 {number} ({clean_name})",
+    "顯示器 {number}（{clean_name}）");
+message!(ticket_missing,
+    "The connection code (Ticket) is missing",
+    "缺少连接码（Ticket）",
+    "缺少連線碼（Ticket）");
+message!(reselect_discovered,
+    "Choose the discovered device again",
+    "请重新选择已发现的设备",
+    "請重新選擇已探索到的裝置");
+message!(lan_only,
+    "This works only on the same LAN. Check the network, or use a connection code and a pairing code",
+    "仅支持同一局域网直连，请检查网络或改用连接码和配对码",
+    "僅支援同一區域網路內的直接連線，請檢查網路，或改用連線碼和配對碼");
+message!(host_device_identity_changed,
+    "The device identity of the Host does not match the saved pairing",
+    "主机的设备身份与配对记录不符",
+    "主機的裝置身分與配對記錄不符");
+message!(direct_pairing_unavailable,
+    "The other device does not support direct pairing or cannot be reached. Update the Host, or use a connection code and a pairing code",
+    "对方不支持直接配对或暂不可达，请更新主机或改用连接码和配对码",
+    "對方不支援直接配對或暫時無法連線，請更新主機，或改用連線碼和配對碼");
+message!(lan_direct_unverifiable,
+    "Could not verify the direct LAN connection. Search for the device again",
+    "无法验证局域网直连，请重新发现设备",
+    "無法驗證區域網路直接連線，請重新探索裝置");
+message!(host_identity_unverified,
+    "Could not verify the device identity of the Host",
+    "主机的设备身份验证失败",
+    "主機的裝置身分驗證失敗");
+message!(local_key_read_failed(e: Display),
+    "Could not read the security key of this device: {e}",
+    "读取本机安全密钥失败: {e}",
+    "讀取本機安全金鑰失敗：{e}");
+message!(remote_host,
+    "remote Host",
+    "远程主机",
+    "遠端主機");
+message!(route_direct_v4,
+    "Direct IPv4",
+    "直连 IPv4",
+    "直接連線 IPv4");
+message!(route_direct_v6,
+    "Direct IPv6",
+    "直连 IPv6",
+    "直接連線 IPv6");
+message!(route_relay,
+    "Relay",
+    "中继",
+    "中繼");
+message!(route_other,
+    "Other",
+    "其他",
+    "其他");
+message!(unknown,
+    "Unknown",
+    "未知",
+    "未知");
+message!(connect_timeout(timeout_secs: Display, endpoint: Display),
+    "No answer from {endpoint} after {timeout_secs} s. Check that the Host is running and the network works",
+    "连接超时（{timeout_secs}s）：无法连接到 {endpoint}，请检查主机是否运行及网络连通性",
+    "連線逾時（{timeout_secs} 秒）：無法連線到 {endpoint}，請檢查主機是否正在執行以及網路是否正常");
+message!(tcp_connect_failed(endpoint: Display, source: Display),
+    "TCP connection failed ({endpoint}): {source}",
+    "TCP 连接失败 ({endpoint}): {source}",
+    "TCP 連線失敗（{endpoint}）：{source}");
+message!(fingerprint_mismatch(expected: Display, actual: Display),
+    "The TLS certificate fingerprint does not match: expected {expected}, got {actual}",
+    "TLS 证书指纹不匹配：期望 {expected}，实际 {actual}",
+    "TLS 憑證指紋不符：預期 {expected}，實際 {actual}");
+message!(tls_handshake_failed(detail: Display),
+    "TLS handshake failed: {detail}",
+    "TLS 握手失败: {detail}",
+    "TLS 交握失敗：{detail}");
+message!(quic_connect_failed(detail: Display),
+    "QUIC connection failed: {detail}",
+    "QUIC 连接失败: {detail}",
+    "QUIC 連線失敗：{detail}");
+message!(configuration_error(detail: Display),
+    "Configuration error: {detail}",
+    "配置错误: {detail}",
+    "設定錯誤：{detail}");
+message!(terminal_identity_changed,
+    "The Host identity does not match the saved pairing. The terminal connection was refused",
+    "主机身份与配对记录不符，已拒绝终端连接",
+    "主機身分與配對記錄不符，已拒絕終端機連線");
+message!(terminal_reply_timeout,
+    "The Host did not answer the terminal request in time",
+    "等待主机响应终端请求超时",
+    "等待主機回應終端機要求逾時");
+message!(terminal_heartbeat_timeout,
+    "The terminal connection stopped responding",
+    "终端心跳超时",
+    "終端機連線沒有回應");
+message!(terminal_request_failed(error: Display),
+    "Could not send the terminal request: {error}",
+    "发送终端请求失败: {error}",
+    "傳送終端機要求失敗：{error}");
+message!(terminal_needs_upgrade,
+    "This Host version does not support independent terminals. Update the Host",
+    "此主机版本不支持独立终端，请升级主机",
+    "此主機版本不支援獨立終端機，請更新主機");
+message!(terminal_closed_handshake,
+    "The Host closed the connection while connecting",
+    "主机在握手期间关闭了连接",
+    "主機在建立連線期間關閉了連線");
+message!(terminal_read_failed(error: Display),
+    "Could not read the Host response: {error}",
+    "读取主机响应失败：{error}",
+    "讀取主機回應失敗：{error}");
+message!(terminal_closed_by_host,
+    "The Host closed the terminal connection",
+    "主机已关闭终端连接",
+    "主機已關閉終端機連線");
+message!(terminal_connection_lost(error: Display),
+    "Terminal connection lost: {error}",
+    "终端连接中断: {error}",
+    "終端機連線中斷：{error}");
+message!(terminal_send_failed(error: Display),
+    "The terminal could not send: {error}",
+    "终端发送失败: {error}",
+    "終端機傳送失敗：{error}");
+message!(system_keys_note_mac,
+    "While controlling, physical keys bypass the Chinese input method. The Mac keeps ⌃⌥, ⌃⌘F, ⌥⌘T and ⇧⌘M",
+    "远控激活时绕过中文 IME 直传物理 CGKeyCode，本机保留 ⌃⌥/⌃⌘F/⌥⌘T/⇧⌘M",
+    "遠端控制時略過中文輸入法直接傳送實體按鍵，本機保留 ⌃⌥/⌃⌘F/⌥⌘T/⇧⌘M");
+message!(system_keys_note,
+    "While controlling, physical keys bypass the Chinese input method. Press Ctrl+Alt to release before using local shortcuts",
+    "远控激活时绕过中文 IME 直传物理按键。先按 Ctrl+Alt 释放，再使用本机快捷键",
+    "遠端控制時略過中文輸入法直接傳送實體按鍵。請先按 Ctrl+Alt 釋放，再使用本機快速鍵");
+message!(terminal_keys_mac,
+    "Ctrl+C interrupt · ⌘C copy · ⌘V paste · ⌘T new tab · ⌘W close",
+    "Ctrl+C 中断 · ⌘C 复制 · ⌘V 粘贴 · ⌘T 新标签 · ⌘W 关闭",
+    "Ctrl+C 中斷 · ⌘C 複製 · ⌘V 貼上 · ⌘T 新分頁 · ⌘W 關閉");
+message!(terminal_keys,
+    "Ctrl+C interrupt · Ctrl+Shift+C copy · Ctrl+Shift+V paste · Ctrl+Shift+T new tab · Ctrl+Shift+W close",
+    "Ctrl+C 中断 · Ctrl+Shift+C 复制 · Ctrl+Shift+V 粘贴 · Ctrl+Shift+T 新标签 · Ctrl+Shift+W 关闭",
+    "Ctrl+C 中斷 · Ctrl+Shift+C 複製 · Ctrl+Shift+V 貼上 · Ctrl+Shift+T 新分頁 · Ctrl+Shift+W 關閉");
+message!(this_computer,
+    "This computer",
+    "本机",
+    "本機");
+message!(no_shared_desktop_reconnect,
+    "The Host is not sharing a desktop. Turn on sharing on the Host, then connect again",
+    "主机未共享桌面。请在主机上开启共享后重新连接",
+    "主機未分享桌面。請在主機上開啟分享後重新連線");
+message!(no_shared_desktop_pair,
+    "The Host is not sharing a desktop. Pair with a connection code (Ticket) and turn on sharing on the Host",
+    "主机未共享桌面。请用连接码（Ticket）配对，并在主机上开启共享",
+    "主機未分享桌面。請用連線碼（Ticket）配對，並在主機上開啟分享");
+message!(net_audio_starting_main,
+    "Network audio 48 kHz · Starting…",
+    "网络音频 48 kHz · 正在启动…",
+    "網路音訊 48 kHz · 正在啟動…");
+message!(net_audio_on_open,
+    "Network audio 48 kHz · Starts with the desktop",
+    "网络音频 48 kHz · 进入桌面自动启用",
+    "網路音訊 48 kHz · 開啟桌面時自動啟用");
+message!(audio_starting_main,
+    "48 kHz · Starting…",
+    "48 kHz · 正在启动…",
+    "48 kHz · 正在啟動…");
+message!(audio_on_open,
+    "48 kHz · Starts with the desktop",
+    "48 kHz · 进入桌面自动启用",
+    "48 kHz · 開啟桌面時自動啟用");
+message!(net_audio_starting,
+    "Network audio 48 kHz · Starting…",
+    "网络音频 48 kHz · 启动中…",
+    "網路音訊 48 kHz · 啟動中…");
+message!(net_audio_on_connect,
+    "Network audio 48 kHz · Starts when connected",
+    "网络音频 48 kHz · 连接后启用",
+    "網路音訊 48 kHz · 連線後啟用");
+message!(audio_starting,
+    "48 kHz · Starting…",
+    "48 kHz · 启动中…",
+    "48 kHz · 啟動中…");
+message!(audio_on_connect,
+    "48 kHz · Starts when connected",
+    "48 kHz · 连接后启用",
+    "48 kHz · 連線後啟用");
+message!(network_video_armed,
+    "Network video is selected. The 4K60 stream starts when you open the desktop",
+    "已选网络视频，进入桌面后开始 4K60 串流",
+    "已選擇網路視訊，開啟桌面後開始 4K60 串流");
+message!(no_shared_display,
+    "No shared display",
+    "未共享显示器",
+    "未分享顯示器");
+message!(default_display,
+    "Default display",
+    "默认显示器",
+    "預設顯示器");
+message!(display_id(id: Display),
+    "Display ({id})",
+    "显示器 ({id})",
+    "顯示器（{id}）");
+message!(network_video_from(name: Display),
+    "Network video · {name}",
+    "网络视频 · {name}",
+    "網路視訊 · {name}");
+message!(picture_stalled,
+    "The picture has stopped. Recovering…",
+    "画面暂时停滞，正在恢复…",
+    "畫面暫時停住，正在恢復…");
+message!(input_released(keys: Display),
+    "Keyboard and mouse released with {keys}. Click the picture to take control again",
+    "已通过 {keys} 释放键鼠控制，点击画面可重新进入控制",
+    "已透過 {keys} 釋放鍵盤與滑鼠，按一下畫面可重新控制");
+message!(connecting_to_host(address: Display),
+    "Connecting to Host {address}…",
+    "正在连接主机 {address}…",
+    "正在連線到主機 {address}…");
+message!(no_shared_desktop_terminal,
+    "The Host is not sharing a desktop. You can open a terminal if the Host allows it",
+    "主机未共享桌面。可单独打开终端，需主机授权",
+    "主機未分享桌面。可單獨開啟終端機，需要主機授權");
+message!(connected_to(name: Display, path_label: Display),
+    "Connected to {name} ({path_label})",
+    "已连接到 {name} ({path_label})",
+    "已連線到 {name}（{path_label}）");
+message!(connected_no_network_video,
+    "Connected, but this Host does not have network video enabled",
+    "已连接主机，但主机未启用网络视频串流",
+    "已連線到主機，但主機未啟用網路視訊串流");
+message!(remote_paused_input(reason: Display),
+    "The remote side paused keyboard and mouse control ({reason})",
+    "远端暂停了键鼠控制 ({reason})",
+    "遠端暫停了鍵盤與滑鼠控制（{reason}）");
+message!(update_host_for_control,
+    "Update the Host before using control with network video",
+    "请更新主机端后再使用网络画面控制",
+    "請先更新主機，再使用網路畫面控制");
+message!(video_mode_unsupported,
+    "The Host does not support this video mode",
+    "主机不支持当前视频流模式",
+    "主機不支援目前的視訊串流模式");
+message!(video_encoder_fault,
+    "The network video encoder failed",
+    "网络视频编码器异常",
+    "網路視訊編碼器異常");
+message!(stereo,
+    "stereo",
+    "双声道",
+    "立體聲");
+message!(mono,
+    "mono",
+    "单声道",
+    "單聲道");
+message!(network_audio_unsupported,
+    "The Host does not support network audio",
+    "主机不支持网络音频流",
+    "主機不支援網路音訊串流");
+message!(network_audio_fault,
+    "The remote side could not capture audio",
+    "远端网络音频采集异常",
+    "遠端網路音訊擷取異常");
+message!(connect_failed_to(host_name: Display, reason: Display),
+    "Could not connect to {host_name}: {reason}",
+    "连接 {host_name} 失败：{reason}",
+    "連線到 {host_name} 失敗：{reason}");
+message!(compare_tag(tag: Display),
+    "Verification code  {tag}  ·  Compare it in the Host window, or under “Review request” in the tray. Allow only if they match",
+    "核对标识  {tag}  ·  请在主机弹窗或托盘「查看申请」核对，标识一致再允许",
+    "核對碼  {tag}  ·  請在主機視窗或系統匣的「檢視要求」中核對，一致時再允許");
+message!(route_pending,
+    "The direct connection is not ready and the request was not sent. Search for the device again later",
+    "直连路径尚未就绪，申请未送审，请稍后重新发现设备",
+    "直接連線尚未就緒，要求未送審，請稍後重新探索裝置");
+message!(route_invalid,
+    "Could not verify a direct connection on the same network. The request was not sent. Check the network of both devices",
+    "无法验证同网段直连，申请未送审，请检查两台设备的网络",
+    "無法驗證同網段直接連線，要求未送審，請檢查兩台裝置的網路");
+message!(route_changed,
+    "The direct address changed and pairing was cancelled. Search for the device again",
+    "直连地址已变化，配对已取消，请重新发现设备",
+    "直接連線位址已變更，配對已取消，請重新探索裝置");
+message!(request_invalid,
+    "The Host did not receive a valid pairing request. Check the network and try again",
+    "主机未收到有效的配对申请，请检查网络后重新申请",
+    "主機未收到有效的配對要求，請檢查網路後重試");
+message!(pairing_rejected,
+    "The other side declined the pairing request. Contact them first",
+    "对方拒绝了配对申请，请先联系对方",
+    "對方拒絕了配對要求，請先聯絡對方");
+message!(approval_timeout,
+    "Nobody approved the request in time. Try again and check it within 30 seconds in the Host window, or under “Review request” in the tray",
+    "等待批准超时，请重新申请并在 30 秒内通过主机弹窗或托盘「查看申请」核对",
+    "等待核准逾時，請重新提出要求，並在 30 秒內透過主機視窗或系統匣的「檢視要求」核對");
+message!(approval_unavailable,
+    "Windows cannot show the request now. Make sure that someone is signed in and the DeskPane tray is running",
+    "Windows 暂时无法审核，请确认已登录且 DeskPane 托盘正在运行",
+    "Windows 暫時無法審核，請確認已登入且 DeskPane 系統匣程式正在執行");
+message!(request_cancelled,
+    "The request was cancelled. Start pairing again",
+    "申请已取消，请重新发起配对",
+    "要求已取消，請重新配對");
+message!(pairing_busy,
+    "The Host is busy, already trusts this device, or received too many requests. Check its device list and try again later",
+    "主机忙、已信任此设备或申请过于频繁，请先检查设备列表，稍后再试",
+    "主機忙碌中、已信任此裝置或要求過於頻繁，請先檢查裝置清單，稍後再試");
+message!(pairing_save_failed,
+    "The Host could not save the pairing. Check the Host and try again",
+    "主机未能保存配对，请检查主机状态后重试",
+    "主機未能儲存配對，請檢查主機狀態後重試");
+message!(pairing_code_invalid,
+    "The pairing code is wrong or has expired. Get a new one",
+    "配对码错误或已失效，请重新获取",
+    "配對碼錯誤或已失效，請重新取得");
+message!(pairing_incomplete,
+    "Pairing did not finish. Check the message on the Host",
+    "配对未完成，请核对主机的提示",
+    "配對未完成，請查看主機的提示");
+message!(no_auth_token,
+    "The Host returned no authorization token",
+    "主机未返回授权令牌",
+    "主機未傳回授權權杖");
+message!(pairing_request_stale,
+    "The pairing request is no longer valid",
+    "配对请求已失效",
+    "配對要求已失效");
+message!(paired_open_desktop(name: Display),
+    "Paired with {name}. Click “Open desktop” to connect",
+    "已成功配对 {name}，点击「进入桌面」即可自动连接",
+    "已成功配對 {name}，按一下「開啟桌面」即可自動連線");
+message!(paired_new_device(name: Display),
+    "Paired with {name} (connects when you open the desktop)",
+    "已配对新设备 {name}（进入桌面时自动连接）",
+    "已配對新裝置 {name}（開啟桌面時自動連線）");
+message!(pairing_store_failed(e: Display),
+    "Could not save the pairing: {e}",
+    "保存配对信息失败: {e}",
+    "儲存配對資訊失敗：{e}");
+message!(left_desktop,
+    "Closed the desktop and disconnected from the Host",
+    "已退出桌面并断开与主机的连接",
+    "已結束桌面並中斷與主機的連線");
+message!(pair_before_terminal,
+    "Pair a Host before opening a terminal",
+    "请先配对一台主机，再打开独立终端",
+    "請先配對一台主機，再開啟獨立終端機");
+message!(terminal_window_title(name: Display),
+    "DeskPane Terminal · {name}",
+    "DeskPane 终端 · {name}",
+    "DeskPane 終端機 · {name}");
+message!(unpaired_device,
+    "The device was unpaired",
+    "已取消配对该设备",
+    "已取消配對該裝置");
+message!(network_video_chosen,
+    "Network video is selected. The 4K60 stream and network audio start when you open the desktop",
+    "已选择网络视频，进入桌面后自动开始 4K60 串流与网络音频",
+    "已選擇網路視訊，開啟桌面後自動開始 4K60 串流與網路音訊");
+message!(host_input_disabled,
+    "This Host does not allow keyboard and mouse control",
+    "当前主机未开放键鼠控制",
+    "目前的主機未開放鍵盤與滑鼠控制");
+message!(pair_before_control,
+    "No Host is paired yet. Pair one in the main window before turning on control",
+    "尚未配对主机，请先在主窗口配对后再开启键鼠控制",
+    "尚未配對主機，請先在主視窗配對，再開啟鍵盤與滑鼠控制");
+message!(sent_ctrl_alt_del,
+    "Sent Ctrl + Alt + Del",
+    "已发送 Ctrl + Alt + Del",
+    "已傳送 Ctrl + Alt + Del");
+message!(input_control,
+    "Control",
+    "键鼠控制",
+    "鍵盤與滑鼠控制");
+message!(view_only,
+    "View only",
+    "仅观看",
+    "僅觀看");
+message!(leave_session_first,
+    "End the current session before opening another device",
+    "请先退出当前会话，再进入另一台设备",
+    "請先結束目前的工作階段，再開啟另一台裝置");
+message!(pair_or_view,
+    "Pair a Host first, or click “View only” to preview the capture card",
+    "请先配对一台主机，或点击「仅观看」预览采集卡画面",
+    "請先配對一台主機，或按一下「僅觀看」預覽擷取卡畫面");
+message!(session_window_title,
+    "DeskPane Remote Session",
+    "DeskPane 远程会话",
+    "DeskPane 遠端工作階段");
+message!(card_missing(name: Display),
+    "“{name}” was not found. It resumes when you plug it in again",
+    "未检测到「{name}」，重新接入后自动恢复",
+    "未偵測到「{name}」，重新接上後自動恢復");
+message!(waiting_video_signal,
+    "Waiting for video signal…",
+    "等待视频信号…",
+    "正在等待視訊訊號…");
+message!(tip_controlled(name: Display),
+    "DeskPane · Controlled by {name}",
+    "DeskPane · 本机被控中 {name}",
+    "DeskPane · {name} 正在控制本機");
+message!(tip_viewed(name: Display),
+    "DeskPane · {name} is viewing this computer",
+    "DeskPane · {name} 正在观看本机",
+    "DeskPane · {name} 正在觀看本機");
+message!(tip_terminals,
+    "DeskPane · Remote terminal in use",
+    "DeskPane · 远程终端使用中",
+    "DeskPane · 遠端終端機使用中");
+message!(tip_waiting,
+    "DeskPane · Waiting for connections",
+    "DeskPane · 等待连接",
+    "DeskPane · 等待連線");
+message!(tip_paused,
+    "DeskPane · Remote control is paused",
+    "DeskPane · 远程控制已暂停",
+    "DeskPane · 遠端控制已暫停");
+message!(unsupported_here,
+    "Not supported on this system",
+    "此系统暂不支持",
+    "此系統尚不支援");
+message!(service_stopped,
+    "Service stopped",
+    "服务已停止",
+    "服務已停止");
+message!(turned_off,
+    "Off",
+    "未开启",
+    "未開啟");
+message!(connecting_dots,
+    "Connecting…",
+    "正在连接…",
+    "正在連線…");
+message!(paused,
+    "Paused",
+    "已暂停",
+    "已暫停");
+message!(service_running,
+    "Service running",
+    "服务运行中",
+    "服務執行中");
+message!(running_with_app,
+    "Running with the app",
+    "随应用运行中",
+    "隨應用程式執行中");
+message!(unsupported_detail,
+    "This system cannot share its screen or accept input yet. You can only control other devices.",
+    "此系统还没有画面采集和输入支持，只能控制其他设备。",
+    "此系統尚不支援畫面擷取和輸入，只能控制其他裝置。");
+message!(service_detail,
+    "System service · Starts with Windows · Windows asks an administrator to approve new devices and terminals",
+    "系统服务 · 开机自启 · 授权新设备和终端时由 Windows 请求管理员确认",
+    "系統服務 · 開機自動啟動 · 授權新裝置和終端機時由 Windows 要求系統管理員確認");
+message!(foreground_detail,
+    "Runs with your user rights · Cannot operate administrator windows, the lock screen or the sign-in screen · Stops when you quit",
+    "以当前用户权限运行 · 不能操作管理员窗口、锁屏和登录界面 · 退出应用即停止",
+    "以目前使用者權限執行 · 無法操作系統管理員視窗、鎖定畫面和登入畫面 · 結束應用程式即停止");
+message!(remote_access,
+    "Remote access",
+    "本机被控",
+    "本機受控");
+message!(allow_remote_control,
+    "Allow remote control",
+    "允许远程控制",
+    "允許遠端控制");
+message!(pause_question,
+    "Pause remote control?",
+    "暂停远程控制？",
+    "暫停遠端控制？");
+message!(pause_detail,
+    "All control, viewing and terminals end at once, and new connections are refused.",
+    "所有正在进行的控制、观看和终端会立即断开，并拒绝新的连接。",
+    "所有進行中的控制、觀看和終端機會立即中斷，並拒絕新的連線。");
+message!(disconnect_and_pause,
+    "Disconnect and pause",
+    "断开并暂停",
+    "中斷並暫停");
+message!(wants_to_pair(name: Display),
+    "“{name}” wants to pair with this computer",
+    "「{name}」请求与本机配对",
+    "「{name}」要求與本機配對");
+message!(compare_code(code: Display),
+    "Verification code {code}. Make sure the other side shows the same",
+    "核对码 {code}，请确认与对方显示的一致",
+    "核對碼 {code}，請確認與對方顯示的一致");
+message!(device_key(key: Display),
+    "Device key {key}",
+    "设备密钥 {key}",
+    "裝置金鑰 {key}");
+message!(cancels_in(seconds: Display),
+    "Cancels in {seconds} s",
+    "{seconds} 秒后自动取消",
+    "{seconds} 秒後自動取消");
+message!(deny,
+    "Decline",
+    "拒绝",
+    "拒絕");
+message!(review_and_approve,
+    "Review and approve",
+    "查看并批准",
+    "檢視並核准");
+message!(allow_pairing,
+    "Allow pairing",
+    "允许配对",
+    "允許配對");
+message!(generate_again,
+    "New code",
+    "重新生成",
+    "重新產生");
+message!(generate_code,
+    "Create pairing code",
+    "生成配对码",
+    "產生配對碼");
+message!(pair_new_device,
+    "Pair a new device",
+    "配对新设备",
+    "配對新裝置");
+message!(expires_in(minutes: Display, seconds: Display),
+    "Expires in {minutes}:{seconds:02}",
+    "{minutes}:{seconds:02} 后失效",
+    "{minutes}:{seconds:02} 後失效");
+message!(pair_hint,
+    "Create a one-time pairing code, or choose this computer in the LAN list of the other device and approve it here.",
+    "生成一次性配对码，或在另一台设备的局域网列表中选择本机后在此批准。",
+    "產生一次性配對碼，或在另一台裝置的區域網路清單中選擇本機，然後在此核准。");
+message!(copy_pairing_info,
+    "Copy pairing info",
+    "复制配对信息",
+    "複製配對資訊");
+message!(copy_ticket,
+    "Copy connection code",
+    "复制连接码",
+    "複製連線碼");
+message!(lan_address,
+    "LAN address",
+    "局域网地址",
+    "區域網路位址");
+message!(computer_name,
+    "Computer name",
+    "本机名称",
+    "本機名稱");
+message!(certificate_fingerprint,
+    "Certificate fingerprint",
+    "证书指纹",
+    "憑證指紋");
+message!(permissions_and_devices,
+    "Permissions and paired devices",
+    "权限与已配对设备",
+    "權限與已配對裝置");
+message!(allow_clipboard,
+    "Allow clipboard sync",
+    "允许剪贴板同步",
+    "允許同步剪貼簿");
+message!(clipboard_hint,
+    "Plain text only, and only while the other side has control",
+    "仅纯文本，且只在对方控制期间同步",
+    "僅純文字，且只在對方控制期間同步");
+message!(no_paired_devices,
+    "No paired devices yet",
+    "还没有配对的设备",
+    "尚無已配對的裝置");
+message!(can_open_terminal,
+    "May open terminals",
+    "可打开终端",
+    "可開啟終端機");
+message!(deny_terminal,
+    "Remove terminal permission",
+    "取消终端权限",
+    "取消終端機權限");
+message!(allow_terminal,
+    "Allow terminal",
+    "允许终端",
+    "允許終端機");
+message!(allow_terminal_question(name: Display, id: Display),
+    "Allow “{name}” ({id}) to open terminals?",
+    "允许「{name}」（{id}）打开终端？",
+    "允許「{name}」（{id}）開啟終端機？");
+message!(allow_terminal_detail,
+    "The device can run commands with your user rights at any time, without opening the desktop.",
+    "该设备可随时以当前用户的权限运行命令，不需要打开桌面。",
+    "該裝置可隨時以目前使用者的權限執行命令，不需要開啟桌面。");
+message!(revoke_pairing,
+    "Unpair",
+    "撤销配对",
+    "撤銷配對");
+message!(revoke_question(name: Display, id: Display),
+    "Unpair “{name}” ({id})?",
+    "撤销「{name}」（{id}）的配对？",
+    "撤銷「{name}」（{id}）的配對？");
+message!(revoke_detail,
+    "Its session and terminals end at once. It must pair again to reconnect.",
+    "它的会话和终端会立即断开，再次连接需要重新配对。",
+    "它的工作階段和終端機會立即中斷，再次連線需要重新配對。");
+message!(update_service,
+    "Update service",
+    "更新服务",
+    "更新服務");
+message!(update_service_question,
+    "Update the system service with this program?",
+    "用本程序更新系统服务？",
+    "用本程式更新系統服務？");
+message!(update_service_detail,
+    "The installed service differs from this program. Updating keeps pairings and settings. Remote control stops briefly, and older trays and apps that run from the installation folder are closed. A stopped service stays stopped.",
+    "已安装的服务程序与本程序不同。更新会保留配对和设置，远控会短暂断开，从安装目录运行的旧版托盘和应用会被关闭。已停止的服务更新后仍保持停止。",
+    "已安裝的服務程式與本程式不同。更新會保留配對和設定，遠端控制會短暫中斷，從安裝目錄執行的舊版系統匣程式和應用程式會被關閉。已停止的服務更新後仍保持停止。");
+message!(stop_service,
+    "Stop service",
+    "停止服务",
+    "停止服務");
+message!(stop_service_question,
+    "Stop the system service?",
+    "停止系统服务？",
+    "停止系統服務？");
+message!(stop_service_detail,
+    "All remote control ends. The service starts again with Windows.",
+    "所有远控会断开。下次开机时服务会自动启动。",
+    "所有遠端控制會中斷。下次開機時服務會自動啟動。");
+message!(start_service,
+    "Start service",
+    "启动服务",
+    "啟動服務");
+message!(uninstall_service,
+    "Uninstall service",
+    "卸载服务",
+    "解除安裝服務");
+message!(uninstall_service_question,
+    "Uninstall the system service?",
+    "卸载系统服务？",
+    "解除安裝系統服務？");
+message!(uninstall_service_detail,
+    "This deletes the service certificate of this computer and the pairings of all visiting devices. Devices you saved for outgoing connections stay.",
+    "会删除本机的服务证书和所有来访设备的配对。已保存的外连设备不受影响。",
+    "會刪除本機的服務憑證和所有來訪裝置的配對。已儲存的外連裝置不受影響。");
+message!(install_service,
+    "Install as system service",
+    "安装为系统服务",
+    "安裝為系統服務");
+message!(stop_local_host,
+    "Stop remote access",
+    "停止本机被控",
+    "停止本機受控");
+message!(how_it_runs,
+    "How it runs",
+    "运行方式",
+    "執行方式");
+message!(run_mode_service,
+    "A separate system service provides remote access. Closing this app does not affect it.",
+    "由独立的系统服务提供。关闭本应用不影响服务。",
+    "由獨立的系統服務提供。關閉本應用程式不影響服務。");
+message!(run_mode_app,
+    "A system service can start with Windows and also covers the lock screen and administrator windows. Installing and starting it needs an administrator. This app always runs with normal rights.",
+    "系统服务可以开机自启，并支持锁屏和管理员窗口。安装和启动需要管理员确认，本应用始终以普通权限运行。",
+    "系統服務可以開機自動啟動，並支援鎖定畫面和系統管理員視窗。安裝和啟動需要系統管理員確認，本應用程式始終以一般權限執行。");
+message!(paired_device,
+    "Paired device",
+    "已配对设备",
+    "已配對裝置");
+message!(now_viewed,
+    "This computer is being viewed",
+    "本机正在被观看",
+    "本機正在被觀看");
+message!(now_controlled,
+    "This computer is being controlled",
+    "本机被控中",
+    "本機受控中");
+message!(visitor_connected(name: Display, host: Display),
+    "“{name}” is connected to {host}",
+    "「{name}」已连接到 {host}",
+    "「{name}」已連線到 {host}");
+message!(disconnect_now,
+    "Disconnect now",
+    "立即断开",
+    "立即中斷");
+message!(current_session,
+    "Current session",
+    "当前会话",
+    "目前工作階段");
+message!(device,
+    "Device",
+    "设备",
+    "裝置");
+message!(permission,
+    "Permission",
+    "权限",
+    "權限");
+message!(view_and_control,
+    "View the screen, control keyboard and mouse",
+    "查看画面并控制键鼠",
+    "查看畫面並控制鍵盤與滑鼠");
+message!(clipboard,
+    "Clipboard",
+    "剪贴板",
+    "剪貼簿");
+message!(not_allowed,
+    "Not allowed",
+    "已禁止",
+    "已禁止");
+message!(syncing_text,
+    "Syncing text",
+    "正在同步文本",
+    "正在同步文字");
+message!(not_used,
+    "Not used",
+    "未使用",
+    "未使用");
+message!(terminal,
+    "Terminal",
+    "终端",
+    "終端機");
+message!(running_count(count: Display),
+    "{count} running",
+    "{count} 个正在运行",
+    "{count} 個執行中");
+message!(input_limited,
+    "Input limited",
+    "输入受限",
+    "輸入受限");
+message!(back_to_client_hint,
+    "Going back does not disconnect the other side or affect devices you control from here.",
+    "返回客户端不会断开对方，也不影响本机正在控制的其他设备。",
+    "返回用戶端不會中斷對方連線，也不影響本機正在控制的其他裝置。");
+message!(disconnect_and_pause_control,
+    "Disconnect and pause remote control",
+    "断开并暂停远程控制",
+    "中斷並暫停遠端控制");
+message!(back_to_client,
+    "Back to my devices",
+    "返回客户端",
+    "返回用戶端");
+message!(pairing_banner(name: Display),
+    "“{name}” wants to pair with this computer. Open “Remote access” to answer",
+    "「{name}」请求与本机配对，请到「本机被控」处理",
+    "「{name}」要求與本機配對，請到「本機受控」處理");
+message!(controlled_banner(name: Display, time: Display),
+    "Under remote control · {name} · {time}",
+    "本机被控中 · {name} · {time}",
+    "本機受控中 · {name} · {time}");
+message!(viewed_banner(name: Display, time: Display),
+    "{name} is viewing this computer · {time}",
+    "{name} 正在观看本机 · {time}",
+    "{name} 正在觀看本機 · {time}");
+message!(terminals_banner(count: Display),
+    "Remote terminals running on this computer: {count}",
+    "有 {count} 个远程终端正在本机运行",
+    "有 {count} 個遠端終端機正在本機執行");
+message!(show,
+    "Show",
+    "查看",
+    "檢視");
+message!(disconnect,
+    "Disconnect",
+    "断开",
+    "中斷");
+message!(cancel,
+    "Cancel",
+    "取消",
+    "取消");
+message!(view_only_hint,
+    "View without sending keyboard or mouse input",
+    "观看画面，不转发键鼠输入",
+    "觀看畫面，不轉送鍵盤與滑鼠輸入");
+message!(terminal_hint,
+    "Open a tabbed terminal on this device",
+    "打开此设备的独立多标签终端",
+    "開啟此裝置的獨立多分頁終端機");
+message!(file_transfer,
+    "File transfer",
+    "文件传输",
+    "檔案傳輸");
+message!(coming_soon,
+    "Coming soon",
+    "即将推出",
+    "即將推出");
+message!(device_settings,
+    "Device settings",
+    "设备设置",
+    "裝置設定");
+message!(settings_hint,
+    "Video source, display, audio, clipboard and control",
+    "视频源、显示器、音频、剪贴板和远程控制",
+    "視訊來源、顯示器、音訊、剪貼簿和遠端控制");
+message!(missing_switch(missing: Display),
+    "{missing}. You can switch to network video",
+    "{missing}，也可切换到网络视频",
+    "{missing}，也可切換到網路視訊");
+message!(video_unavailable(reason: Display),
+    "Network video unavailable · {reason}",
+    "网络视频不可用 · {reason}",
+    "無法使用網路視訊 · {reason}");
+message!(remembered_card(name: Display),
+    "The desktop opens with network video and audio · Saved capture card “{name}”",
+    "进入桌面时使用网络音视频 · 已记住采集卡「{name}」",
+    "開啟桌面時使用網路影音 · 已記住擷取卡「{name}」");
+message!(auto_av,
+    "Connect video and audio when opening the desktop",
+    "进入桌面时自动连接视频和音频",
+    "開啟桌面時自動連線視訊和音訊");
+message!(search_devices,
+    "Search devices",
+    "搜索设备",
+    "搜尋裝置");
+message!(paste_ticket,
+    "Paste the Host connection code",
+    "粘贴主机的连接码",
+    "貼上主機的連線碼");
+message!(address_hint,
+    "e.g. 192.168.1.20 or 100.64.0.20",
+    "例如 192.168.1.20 或 100.64.0.20",
+    "例如 192.168.1.20 或 100.64.0.20");
+message!(pairing_code_hint,
+    "6-digit pairing code",
+    "6 位配对码（如 123456）",
+    "6 位配對碼（如 123456）");
+message!(fingerprint_hint,
+    "Optional fingerprint (saved on pairing if blank)",
+    "可选：SHA-256 证书指纹（留空则配对时固定）",
+    "選填：SHA-256 憑證指紋（留空則配對時固定）");
+message!(control_started(name: Display),
+    "“{name}” started controlling this computer",
+    "「{name}」开始控制本机",
+    "「{name}」開始控制本機");
+message!(choose_lan,
+    "Choose a Host on the local network",
+    "请选择局域网中的主机",
+    "請選擇區域網路中的主機");
+message!(invalid_ticket,
+    "Invalid connection code. Copy it from the Host again",
+    "无法识别连接码，请从主机重新复制",
+    "無法辨識連線碼，請從主機重新複製");
+message!(invalid_address,
+    "Enter a valid Host address and port",
+    "请填写有效的主机地址与端口",
+    "請填寫有效的主機位址與連線埠");
+message!(my_devices,
+    "My devices",
+    "我的设备",
+    "我的裝置");
+message!(no_devices,
+    "Click + to pair a device",
+    "暂无已配对设备，点击 + 配对",
+    "目前沒有配對的裝置，按一下 + 配對");
+message!(standby,
+    "Standby",
+    "待机",
+    "待機");
+message!(connect,
+    "Connect",
+    "连接",
+    "連線");
+message!(by_address,
+    "Connect by address",
+    "通过地址连接",
+    "透過位址連線");
+message!(no_source,
+    "No video source selected",
+    "未选择视频源",
+    "未選擇視訊來源");
+message!(audio_on_link,
+    "48 kHz · Starts on connection",
+    "连接后启用 · 48 kHz",
+    "連線後啟用 · 48 kHz");
+message!(on_open,
+    "Starts with the desktop",
+    "进入桌面后启用",
+    "開啟桌面後啟用");
+message!(unpaired,
+    "Unpaired",
+    "未配对",
+    "未配對");
+message!(online,
+    "Online",
+    "在线",
+    "線上");
+message!(connecting,
+    "Connecting",
+    "连接中",
+    "連線中");
+message!(connection_failed,
+    "Connection failed",
+    "连接失败",
+    "連線失敗");
+message!(local_preview,
+    "Local preview",
+    "本地预览",
+    "本機預覽");
+message!(exit_other(source: Display),
+    "{source} · Close the other session first",
+    "{source} · 请先退出另一台设备的会话",
+    "{source} · 請先結束另一台裝置的工作階段");
+message!(checking_desktop,
+    "Checking desktop sharing…",
+    "正在确认主机是否共享桌面…",
+    "正在確認主機是否分享桌面…");
+message!(terminal_only,
+    "No shared desktop · Terminal requires Host permission",
+    "主机未共享桌面 · 可单独打开终端，需主机授权",
+    "主機未分享桌面 · 可單獨開啟終端機，需主機授權");
+message!(pair_for_desktop,
+    "Pair to use the desktop or terminal. Capture card preview works without pairing",
+    "进入桌面或使用终端前需配对设备，采集卡可直接观看",
+    "開啟桌面或使用終端機前需配對裝置，擷取卡可直接觀看");
+message!(check_online,
+    "Connection failed. Check that the Host is online and try again",
+    "连接失败，请确认主机在线后重试",
+    "連線失敗，請確認主機在線上後重試");
+message!(waiting_signal(source: Display),
+    "{source} · Waiting for video",
+    "{source} · 等待视频信号",
+    "{source} · 等待視訊訊號");
+message!(device_actions,
+    "Device actions",
+    "设备操作",
+    "裝置操作");
+message!(cancel_connection,
+    "Cancel connection",
+    "取消连接",
+    "取消連線");
+message!(return_session,
+    "Resume session",
+    "返回会话",
+    "返回工作階段");
+message!(notifications,
+    "Notifications",
+    "通知",
+    "通知");
+message!(count_notifications(notices_count: Display),
+    "Notifications ({notices_count})",
+    "通知 ({notices_count})",
+    "通知 ({notices_count})");
+message!(open_desktop,
+    "Open desktop",
+    "进入桌面",
+    "開啟桌面");
+message!(preview_card,
+    "Pair a Host or click “View only” to preview the capture card",
+    "请先配对主机，或点击「仅观看」预览采集卡画面",
+    "請先配對主機，或按一下「僅觀看」預覽擷取卡畫面");
+message!(network_audio,
+    "Network audio",
+    "网络音频",
+    "網路音訊");
+message!(passthrough,
+    "Audio passthrough",
+    "音频直通",
+    "音訊直通");
+message!(latency_suffix(ms: Display),
+    " · {ms} ms latency",
+    " · 延迟 {ms} ms",
+    " · 延遲 {ms} ms");
+message!(connected_suffix,
+    " · Connected",
+    " · 已连接",
+    " · 已連線");
+message!(connecting_suffix,
+    " · Connecting…",
+    " · 连接中…",
+    " · 連線中…");
+message!(failed_suffix,
+    " · Failed",
+    " · 连接失败",
+    " · 連線失敗");
+message!(standby_suffix,
+    " · Standby",
+    " · 待机",
+    " · 待機");
+message!(unpaired_label,
+    "Unpaired device",
+    "未配对设备",
+    "未配對裝置");
+message!(protocol_v1,
+    "v1 · QUIC or TLS / TCP",
+    "v1 · QUIC 或 TLS / TCP",
+    "v1 · QUIC 或 TLS / TCP");
+message!(connection_info,
+    "Connection details",
+    "连接信息",
+    "連線資訊");
+message!(address,
+    "Address",
+    "地址",
+    "位址");
+message!(identity,
+    "Host identity",
+    "主机身份",
+    "主機身分");
+message!(protocol,
+    "Protocol",
+    "协议",
+    "通訊協定");
+message!(last_failure(err_msg: Display),
+    "Last connection failed: {err_msg}",
+    "上次连接失败：{err_msg}",
+    "上次連線失敗：{err_msg}");
+message!(recent_sessions,
+    "Recent sessions",
+    "最近会话",
+    "最近工作階段");
+message!(local_history,
+    "Local history",
+    "本机记录",
+    "本機記錄");
+message!(empty_history,
+    "Click “Open desktop” to start your first session",
+    "暂无会话记录，点击“进入桌面”开始远程会话",
+    "目前沒有工作階段記錄，按一下「開啟桌面」開始遠端工作階段");
+message!(next_use,
+    "Applies next time you use this device",
+    "下次使用这台设备时生效",
+    "下次使用這台裝置時生效");
+message!(capture_title(name: Display),
+    "{name} · Capture and audio",
+    "{name} · 采集与音频详情",
+    "{name} · 擷取與音訊詳情");
+message!(back_settings,
+    "Back to settings",
+    "返回设备设置",
+    "返回裝置設定");
+message!(refresh_devices,
+    "Refresh devices",
+    "刷新设备",
+    "重新整理裝置");
+message!(video_source,
+    "Video source",
+    "视频源",
+    "視訊來源");
+message!(waiting_frame,
+    "Waiting for first frame",
+    "等待首帧",
+    "等待第一個影格");
+message!(audio,
+    "Audio",
+    "音频",
+    "音訊");
+message!(audio_delay(audio_summary: Display, lat_ms: Display),
+    "{audio_summary} · {lat_ms:.1} ms latency",
+    "{audio_summary} · 延迟 {lat_ms:.1} ms",
+    "{audio_summary} · 延遲 {lat_ms:.1} ms");
+message!(input_peak(in_db: Display),
+    "Input peak: {in_db:.1} dBFS",
+    "输入峰值: {in_db:.1} dBFS",
+    "輸入峰值： {in_db:.1} dBFS");
+message!(output_peak(out_db: Display),
+    "Output peak: {out_db:.1} dBFS",
+    "输出峰值: {out_db:.1} dBFS",
+    "輸出峰值： {out_db:.1} dBFS");
+message!(card_input,
+    "Capture card audio input",
+    "采集卡音频输入",
+    "擷取卡音訊輸入");
+message!(follow_card,
+    "Follow capture card",
+    "自动跟随采集卡",
+    "自動跟隨擷取卡");
+message!(off,
+    "Off",
+    "关闭",
+    "關閉");
+message!(audio_output,
+    "Audio output",
+    "音频输出",
+    "音訊輸出");
+message!(system_default,
+    "System default",
+    "系统默认",
+    "系統預設");
+message!(mic_required,
+    "Allow microphone access in System Settings to capture USB audio, then try again.",
+    "缺少麦克风权限，无法采集 USB 音频。请在系统设置授权后点击重试。",
+    "缺少麥克風權限，無法擷取 USB 音訊。請在系統設定授權後按一下重試。");
+message!(retry_permission,
+    "Try again",
+    "重试权限",
+    "重新要求權限");
+message!(unmute,
+    "Unmute",
+    "取消静音",
+    "取消靜音");
+message!(mute,
+    "Mute",
+    "静音",
+    "靜音");
+message!(volume_value(value: Display),
+    "Volume {value}%",
+    "音量 {value}%",
+    "音量 {value}%");
+message!(volume,
+    "Volume",
+    "音量",
+    "音量");
+message!(mute_unfocused,
+    "Mute when window loses focus",
+    "窗口失焦静音",
+    "視窗失焦靜音");
+message!(settings_title(name: Display),
+    "{name} · Device settings",
+    "{name} · 设备设置",
+    "{name} · 裝置設定");
+message!(back_home,
+    "Home",
+    "返回主页",
+    "返回首頁");
+message!(display_clipboard,
+    "Display and clipboard",
+    "显示与剪贴板",
+    "顯示與剪貼簿");
+message!(saved_device,
+    "Saved for this device only. Current session unchanged",
+    "仅保存到此设备，不影响当前会话",
+    "僅儲存到此裝置，不影響目前工作階段");
+message!(pair_for_display,
+    "Pair to choose a display and sync the clipboard for each device",
+    "配对后可为每台设备选择显示器并设置剪贴板同步",
+    "配對後可為每台裝置選擇顯示器並設定剪貼簿同步");
+message!(display,
+    "Display",
+    "显示器",
+    "顯示器");
+message!(sync_clipboard,
+    "Clipboard sync",
+    "剪贴板同步",
+    "剪貼簿同步");
+message!(no_clipboard,
+    "Host does not support clipboard sync",
+    "主机不支持剪贴板同步",
+    "主機不支援剪貼簿同步");
+message!(sync_text,
+    "Sync text between devices",
+    "同步本机和远程设备间的文本",
+    "同步本機和遠端裝置間的文字");
+message!(next_connection,
+    "Applies on next connection",
+    "下次连接这台设备时生效",
+    "下次連線這台裝置時生效");
+message!(video_audio,
+    "Video and audio",
+    "视频与音频",
+    "視訊與音訊");
+message!(capture_details,
+    "Capture and audio",
+    "采集与音频详情",
+    "擷取與音訊詳情");
+message!(remote_control,
+    "Remote control",
+    "远程控制",
+    "遠端控制");
+message!(hide_cursor_control,
+    "Hide local pointer during control",
+    "远控时隐藏本地光标",
+    "遠端控制時隱藏本機遊標");
+message!(restore_cursor,
+    "Restored when you leave the picture, open controls or switch windows",
+    "移出画面、打开控制中心或切换窗口时恢复",
+    "移出畫面、開啟控制中心或切換視窗時還原");
+message!(forward_keys_hint(keys: Display),
+    "Forward system shortcuts ({keys})",
+    "转发系统快捷键（{keys}）",
+    "轉送系統快速鍵（{keys}）");
+message!(forward_keys,
+    "Forward system shortcuts",
+    "转发系统快捷键",
+    "轉送系統快速鍵");
+message!(auto_reconnect,
+    "Reconnect automatically",
+    "断线自动重连",
+    "斷線自動重新連線");
+message!(reconnect_hint,
+    "Retry every 4 seconds after an unexpected disconnect",
+    "会话意外断开后，每 4 秒重试一次",
+    "工作階段意外中斷後，每 4 秒重試一次");
+message!(about_client,
+    "About this client",
+    "关于此客户端",
+    "關於此用戶端");
+message!(client_identity(client_name: Display, client_id: Display),
+    "Name: {client_name} · Client ID: {client_id}",
+    "本机名称：{client_name} · Client ID：{client_id}",
+    "本機名稱：{client_name} · Client ID：{client_id}");
+message!(network_path,
+    "Direct connection or automatic relay",
+    "网络传输 · 直连或自动中继",
+    "網路傳輸 · 直接連線或自動中繼");
+message!(config_path,
+    "Settings file: ~/.deskpane/client_hosts.json",
+    "配置文件路径：~/.deskpane/client_hosts.json",
+    "設定檔路徑：~/.deskpane/client_hosts.json");
+message!(copy_address,
+    "Copy address",
+    "复制地址",
+    "複製位址");
+message!(copy_success(copy_label: Display),
+    "{copy_label} · Done",
+    "{copy_label}成功",
+    "{copy_label}成功");
+message!(unpair,
+    "Unpair…",
+    "取消配对…",
+    "取消配對…");
+message!(recent_notifications,
+    "Recent notifications",
+    "最近通知",
+    "最近通知");
+message!(empty_notifications,
+    "No notifications",
+    "暂无通知",
+    "目前沒有通知");
+message!(pair_host,
+    "Pair a new Host",
+    "配对新主机",
+    "配對新主機");
+message!(discover,
+    "Discover",
+    "自动发现",
+    "自動探索");
+message!(connection_code,
+    "Connection code",
+    "连接码",
+    "連線碼");
+message!(manual_ip,
+    "Manual IP",
+    "手动 IP",
+    "手動 IP");
+message!(discover_hint,
+    "Choose a device and verify the code on the Host. For a command-line Host, use a connection code (Ticket) and a one-time pairing code.",
+    "点选设备后请在主机上核对标识。若主机从命令行启动，请用「连接码（Ticket）」和一次性配对码。",
+    "按一下裝置後請在主機上核對識別碼。若主機從命令列啟動，請用「連線碼（Ticket）」和一次性配對碼。");
+message!(discovering,
+    "Looking for devices… Check local network access or use a connection code if none appear",
+    "正在自动发现局域网设备… 若未发现，请检查本地网络权限或使用连接码",
+    "自動探索中… 找不到區域網路裝置？請檢查本機網路權限或用連線碼");
+message!(host_address,
+    "Host IP or address",
+    "主机 IP / 地址",
+    "主機 IP / 位址");
+message!(port,
+    "Port",
+    "端口",
+    "連線埠");
+message!(one_time_code,
+    "6-digit one-time pairing code",
+    "6 位一次性配对码",
+    "6 位一次性配對碼");
+message!(optional_fingerprint,
+    "TLS 1.3 certificate SHA-256 fingerprint (optional)",
+    "TLS 1.3 证书 SHA-256 指纹（可选校验）",
+    "TLS 1.3 憑證 SHA-256 指紋（選擇性驗證）");
+message!(cancel_request,
+    "Cancel request",
+    "取消申请",
+    "取消要求");
+message!(pairing,
+    "Pairing…",
+    "配对中…",
+    "配對中…");
+message!(pair,
+    "Pair",
+    "开始配对",
+    "開始配對");
+message!(confirm_unpair(host_name: Display),
+    "Unpair {host_name}?",
+    "取消配对 {host_name}？",
+    "取消配對 {host_name}？");
+message!(unpair_warning,
+    "This removes the saved token and disconnects now. You will need to pair again to connect.",
+    "取消配对将删除本地保存的授权令牌并立即断开当前连接，下次连接前需要重新配对。",
+    "取消配對將刪除本機儲存的授權權杖並立即中斷目前連線，下次連線前需要重新配對。");
+message!(do_unpair,
+    "Unpair",
+    "确认取消配对",
+    "確認取消配對");
+message!(enable_sharing,
+    "No display shared · Turn on sharing on the Host",
+    "未共享显示器 · 请在主机上开启桌面共享",
+    "未分享顯示器 · 請在主機上開啟桌面分享");
+message!(display_on_connect(display: Display),
+    "{display} · List available after connection",
+    "{display} · 连接后获取列表",
+    "{display} · 連線後取得清單");
+message!(test_pattern,
+    "4K test pattern",
+    "4K 测试图",
+    "4K 測試圖");
+message!(card_name(name: Display),
+    "Capture card · {name}",
+    "采集卡 · {name}",
+    "擷取卡 · {name}");
+message!(desktop_changed,
+    "The Host desktop changed or is unavailable. Check for prompts on the Host.",
+    "主机桌面已切换或无法访问。请在电脑前查看系统提示。",
+    "主機桌面已切換或無法存取。請在電腦前檢視系統提示。");
+message!(first_frame,
+    "Waiting for the first frame. Check that the selected display is on.",
+    "正在等待主机的第一张画面。请确认所选屏幕已亮起。",
+    "正在等待主機的第一個影格。請確認所選螢幕已亮起。");
+message!(encode_timeout,
+    "Video encoding timed out. Restoring video…",
+    "主机编码超时。正在重新获取画面…",
+    "主機編碼逾時。正在重新取得畫面…");
+message!(restoring_video,
+    "Restoring video…",
+    "主机正在重新获取画面…",
+    "主機正在重新取得畫面…");
+message!(target_rate(fps: Display, rate: Display),
+    "Target {fps} fps  {rate} Mbps",
+    "目标 {fps} 帧/秒  {rate} Mbps",
+    "目標 {fps} 影格/秒  {rate} Mbps");
+message!(waiting_stats,
+    "Waiting for Host stats",
+    "等待主机统计",
+    "等待主機統計");
+message!(pending,
+    "Pending",
+    "待测",
+    "待測");
+message!(send_stats(mbps: Display, peak: Display, skips: Display, drops: Display),
+    "Sent {mbps:.1} Mbps    Peak {peak:.1} Mbps    Skipped {skips}    Dropped {drops}",
+    "发送 {mbps:.1} Mbps    峰值 {peak:.1} Mbps    编码前跳过 {skips}    编码后丢弃 {drops}",
+    "傳送 {mbps:.1} Mbps    峰值 {peak:.1} Mbps    編碼前跳過 {skips}    編碼後捨棄 {drops}");
+message!(waiting_sample,
+    "Waiting for Host sample",
+    "等待主机采样",
+    "等待主機取樣");
+message!(video_stats(target: Display, path: Display, ping: Display, tx: Display, rate: Display, decoded: Display, submitted: Display, fps: Display, max: Display, long: Display, drops: Display, gaps: Display, sync_line: Display),
+    "{target}    {path}   RTT {ping}\n{tx}\nReceived {rate:.1} Mbps    Decoded {decoded:.1}    Submitted {submitted:.1}    Displayed {fps:.1} fps\nLongest gap {max:.1} ms    Long gaps {long}    Decoder drops {drops}    Total gaps {gaps}\n{sync_line}",
+    "{target}    {path}   往返 {ping}\n{tx}\n接收 {rate:.1} Mbps    解码 {decoded:.1}    提交 {submitted:.1}    显示 {fps:.1} 帧/秒\n最长间隔 {max:.1} ms    长间隔 {long}    解码丢帧 {drops}    缺口累计 {gaps}\n{sync_line}",
+    "{target}    {path}   往返 {ping}\n{tx}\n接收 {rate:.1} Mbps    解碼 {decoded:.1}    提交 {submitted:.1}    顯示 {fps:.1} 影格/秒\n最長間隔 {max:.1} ms    長間隔 {long}    解碼掉格 {drops}    缺口累計 {gaps}\n{sync_line}");
+message!(connected,
+    "Connected",
+    "已连接",
+    "已連線");
+message!(recovering,
+    "Reconnecting",
+    "断线恢复中",
+    "正在重新連線");
+message!(exited,
+    "Exited",
+    "已退出",
+    "已結束");
+message!(disconnected,
+    "Disconnected",
+    "已断开",
+    "已中斷");
+message!(terminal_tab(id: Display),
+    "Terminal {id}",
+    "终端 {id}",
+    "終端機 {id}");
+message!(terminal_connecting,
+    "Opening a separate encrypted connection",
+    "正在建立独立加密连接",
+    "正在建立獨立加密連線");
+message!(terminal_resumed,
+    "Signed in again and restored the terminal",
+    "已重新认证并恢复原终端",
+    "已重新認證並還原原有的終端機");
+message!(terminal_secure,
+    "Encrypted · Standard user",
+    "独立加密连接，普通用户权限",
+    "獨立加密連線，標準使用者權限");
+message!(terminal_overflow,
+    "Output exceeded the buffer while disconnected. Only recent output is available",
+    "断线期间输出超过缓冲上限，仅保留最近部分",
+    "斷線期間輸出超過緩衝上限，僅保留最近部分");
+message!(shell_exit(code: Display),
+    "Shell exited (code {code})",
+    "Shell 已结束（退出代码 {code}）",
+    "Shell 已結束（結束程式碼 {code}）");
+message!(shell_ended(reason: Display),
+    "Shell exited: {reason}",
+    "Shell 已结束：{reason}",
+    "Shell 已結束：{reason}");
+message!(resume_after(reason: Display, seconds: Display),
+    "{reason}. Retrying in {seconds} s. Input while disconnected will be discarded",
+    "{reason}，{seconds} 秒后自动恢复；断线期间的输入不会发送",
+    "{reason}，{seconds} 秒後自動還原；斷線期間的輸入不會傳送");
+message!(auth_again,
+    "Signing in with the paired identity",
+    "正在使用已配对身份重新认证",
+    "正在使用已配對身分重新認證");
+message!(resuming,
+    "Restoring terminal",
+    "正在恢复原终端",
+    "正在還原原有的終端機");
+message!(starting_shell,
+    "Starting a new shell",
+    "正在启动新的 Shell",
+    "正在啟動新的 Shell");
+message!(input_offline,
+    "Terminal disconnected. Input was not sent",
+    "终端未连接，输入没有发送",
+    "終端機未連線，輸入沒有傳送");
+message!(input_large,
+    "Input exceeds 1 MiB. Paste in smaller parts",
+    "待发送内容超过 1 MiB，本次输入没有发送，请分批粘贴",
+    "待傳送內容超過 1 MiB，本次輸入沒有傳送，請分批貼上");
+message!(clipboard_empty,
+    "No text on the clipboard",
+    "剪贴板中没有文字",
+    "剪貼簿中沒有文字");
+message!(copied,
+    "Selection copied",
+    "已复制选中内容",
+    "已複製選取的內容");
+message!(select_first,
+    "Drag to select text first",
+    "请先拖动鼠标选择要复制的内容",
+    "請先拖曳滑鼠選擇要複製的內容");
+message!(reconnect_now,
+    "Retry now",
+    "立即重连",
+    "立即重新連線");
+message!(reconnect,
+    "Reconnect",
+    "重新连接",
+    "重新連線");
+message!(new_shell,
+    "New shell",
+    "新建 Shell",
+    "新增 Shell");
+message!(copy,
+    "Copy",
+    "复制",
+    "複製");
+message!(paste,
+    "Paste",
+    "粘贴",
+    "貼上");
+message!(seconds(seconds: Display),
+    "{seconds} s",
+    "{seconds} 秒",
+    "{seconds} 秒");
+message!(hours_minutes(hours: Display, rem_mins: Display),
+    "{hours} h {rem_mins} min",
+    "{hours} 小时 {rem_mins} 分",
+    "{hours} 小時 {rem_mins} 分");
+message!(hours(hours: Display),
+    "{hours} h",
+    "{hours} 小时",
+    "{hours} 小時");
+message!(minutes(rem_mins: Display),
+    "{rem_mins} min",
+    "{rem_mins} 分",
+    "{rem_mins} 分");
+message!(just_now,
+    "Just now",
+    "刚刚",
+    "剛剛");
+message!(today(time: Display),
+    "Today {time}",
+    "今天 {time}",
+    "今天 {time}");
+message!(yesterday(time: Display),
+    "Yesterday {time}",
+    "昨天 {time}",
+    "昨天 {time}");
+message!(local_start_failed,
+    "Could not start remote access",
+    "本机被控功能未能启动",
+    "本機被控功能未能啟動");
+message!(open_app,
+    "Open DeskPane",
+    "打开 DeskPane",
+    "開啟 DeskPane");
+message!(disconnect_visitors,
+    "Disconnect visitors",
+    "断开来访设备",
+    "中斷來訪裝置");
+message!(quit_app,
+    "Quit DeskPane",
+    "退出 DeskPane",
+    "結束 DeskPane");
+message!(sharing_required,
+    "Check that the Host allows sharing with this device, then click “Open desktop” again",
+    "请确认主机已对此设备启用共享，然后手动点击“进入桌面”",
+    "請確認主機已對此裝置啟用分享，然後手動按一下「開啟桌面」");
+message!(kde_denied,
+    "KDE did not approve sharing or the session ended. Check the Host and reopen the desktop",
+    "KDE 未批准共享或会话已结束，请检查主机后手动重新进入桌面",
+    "KDE 未核准分享或工作階段已結束，請檢查主機後手動重新開啟桌面");
+message!(scene_failed,
+    "App preference unchanged. Check that control is on and the same app is in front",
+    "应用偏好未更改，请确认控制已启用且前台应用未切换",
+    "應用程式偏好未更改，請確認控制已啟用且前景應用程式未切換");
+message!(move_failed(path: Display, e: Display),
+    "No service found. Could not move existing installation folder {path}: {e}\nClose any programs using this folder and try again.",
+    "安装目录 {path} 已存在，但没有对应的服务，且无法移开：{e}\n请确认没有程序正在使用该目录，然后重试。",
+    "安裝目錄 {path} 已存在，但沒有對應的服務，且無法移開：{e}\n請確認沒有程式正在使用該目錄，然後重試。");
+message!(restore_failed(path: Display, e: Display, backup: Display),
+    "Could not restore the previous installation to {path}: {e}\nIt is still at {backup}",
+    "无法把原有的安装目录移回 {path}：{e}\n它仍保存在：{backup}",
+    "無法把原有的安裝目錄移回 {path}：{e}\n它仍儲存在：{backup}");
+message!(other_user(id: Display),
+    "DeskPane is running for another user (process {id}). Ask them to quit DeskPane and try again.",
+    "另一个用户会话中正在运行 DeskPane（进程 {id}）。请让该用户先退出 DeskPane，然后重试。",
+    "另一個使用者工作階段中正在執行 DeskPane（處理程序 {id}）。請讓該使用者先結束 DeskPane，然後重試。");
+message!(quit_failed(id: Display),
+    "Could not close DeskPane (process {id}). Quit DeskPane and try again.",
+    "无法关闭正在运行的 DeskPane（进程 {id}）。请先退出 DeskPane，然后重试。",
+    "無法關閉正在執行的 DeskPane（處理程序 {id}）。請先結束 DeskPane，然後重試。");
+message!(process_running(id: Display),
+    "Service stopped but process {id} is still running",
+    "服务已停止，但它的进程 {id} 仍在运行",
+    "服務已停止，但它的處理程序 {id} 仍在執行");
+message!(app_running(id: Display),
+    "DeskPane (process {id}) did not exit",
+    "正在运行的 DeskPane（进程 {id}）没有退出",
+    "正在執行的 DeskPane（處理程序 {id}）沒有結束");
+message!(programs_left(files: Display),
+    "Could not restore previous programs. They remain in the installation folder:\n{files}",
+    "无法恢复之前的程序，它们仍在安装目录中：\n{files}",
+    "無法還原之前的程式，它們仍在安裝目錄中：\n{files}");
+message!(service_busy,
+    "Wait for the service to finish starting or stopping before updating.",
+    "服务正在启动或停止，请等它完成后再更新。",
+    "服務正在啟動或停止，請等它完成後再更新。");
+message!(files_moved(path: Display),
+    "Other files in the installation folder were moved to:\n{path}\nYou can delete them when no longer needed.",
+    "安装目录中有不是 DeskPane 放入的文件，已原样移到：\n{path}\n确认不再需要后可以手动删除。",
+    "安裝目錄中有不是 DeskPane 放入的檔案，已原樣移到：\n{path}\n確認不再需要後可以手動刪除。");
+message!(firewall_failed,
+    "Could not update Windows Firewall rules",
+    "Windows 防火墙规则操作失败",
+    "Windows 防火牆規則操作失敗");
+message!(management_busy,
+    "Another service operation is in progress",
+    "另一个服务管理操作正在进行",
+    "另一個服務管理操作正在進行");
+message!(already_removed,
+    "Service already removed. No changes made.",
+    "系统服务已不存在，没有做任何更改。",
+    "系統服務已不存在，沒有做任何更改。");
+message!(already_unpaired,
+    "This device has been unpaired",
+    "该设备已取消配对",
+    "該裝置已取消配對");
+message!(terminal_question(name: Display, id: Display),
+    "Allow “{name}” to open independent terminals?\nIt can run commands at any time as the signed-in user without opening the desktop.\nDevice ID {id}",
+    "允许设备「{name}」打开独立终端？\n该设备可随时以当前登录用户的普通权限运行命令，无需打开桌面。\n设备标识 {id}",
+    "允許裝置「{name}」開啟獨立終端機？\n該裝置可隨時以目前登入使用者的一般權限執行命令，無需開啟桌面。\n裝置識別碼 {id}");
+message!(query_failed,
+    "Cannot check service",
+    "无法查询服务",
+    "無法查詢服務");
+message!(service_missing,
+    "Service not installed",
+    "服务未安装",
+    "服務未安裝");
+message!(waiting_agent,
+    "Waiting for desktop agent",
+    "等待桌面代理",
+    "等待桌面代理");
+message!(control_paused,
+    "Remote control paused",
+    "远程控制已暂停",
+    "遠端控制已暫停");
+message!(terminal_active,
+    "Remote terminal active",
+    "远程终端使用中",
+    "遠端終端機使用中");
+message!(service_waiting,
+    "Service running · Waiting",
+    "服务运行中 · 等待连接",
+    "服務執行中 · 等待連線");
+message!(copy_ticket_tray,
+    "Copy code",
+    "复制 Ticket",
+    "複製 Ticket");
+message!(disconnect_pause,
+    "Disconnect and pause",
+    "断开并暂停控制",
+    "中斷並暫停控制");
+message!(collapse_bar,
+    "Minimize to bar",
+    "收起为悬浮条",
+    "收起為懸浮條");
+message!(disable_clipboard,
+    "Disable clipboard sync",
+    "关闭剪贴板同步",
+    "關閉剪貼簿同步");
+message!(install_start,
+    "Install and start service",
+    "安装并启动服务",
+    "安裝並啟動服務");
+message!(review_request,
+    "Review request",
+    "查看申请",
+    "檢視要求");
+message!(auto_bar_checked,
+    "✓ Minimize to bar during control",
+    "✓ 被控时默认收起为悬浮条",
+    "✓ 被控時預設收起為懸浮條");
+message!(auto_bar,
+    "Minimize to bar during control",
+    "被控时默认收起为悬浮条",
+    "被控時預設收起為懸浮條");
+message!(terminal_permission,
+    "Terminal access",
+    "终端权限",
+    "終端機權限");
+message!(pair_request_title,
+    "DeskPane · Pairing request",
+    "DeskPane · 配对请求",
+    "DeskPane · 配對要求");
+message!(pair_request_hint,
+    "Open “Review request” to compare codes. Only allow devices you recognize.",
+    "请打开「查看申请」核对两端标识。仅在确认设备后允许配对。",
+    "請開啟「檢視要求」核對兩端識別碼。僅在確認裝置後允許配對。");
+message!(network_summary(summary: Display),
+    "Network · {summary}",
+    "网络连接 · {summary}",
+    "網路連線 · {summary}");
+message!(review_action,
+    "Review request…",
+    "查看申请…",
+    "檢視要求…");
+message!(copy_code,
+    "Copy pairing code",
+    "复制配对码",
+    "複製配對碼");
+message!(disconnect_all,
+    "Disconnect all",
+    "断开所有连接",
+    "中斷所有連線");
+message!(independent_terminal_access,
+    "Terminal permissions",
+    "独立终端权限",
+    "獨立終端機權限");
+message!(quit_tray,
+    "Quit tray",
+    "退出托盘",
+    "結束系統匣");
+message!(revoke_terminal(name: Display),
+    "Revoke terminal access for “{name}”? Open terminals will close immediately.",
+    "取消设备「{name}」的终端权限？它已打开的终端会立即关闭。",
+    "取消裝置「{name}」的終端機權限？它已開啟的終端機會立即關閉。");
+message!(quit_tray_warning,
+    "Quitting the tray stops clipboard sync and control alerts. The service stays on. Current connections will close.",
+    "退出托盘将停止剪贴板同步和被控提示。已安装的服务会继续运行，当前连接将断开。",
+    "結束系統匣將停止剪貼簿同步和被控提示。已安裝的服務會繼續執行，目前連線將中斷。");
+message!(pause_warning,
+    "Disconnect everyone and pause control? Resuming requires administrator approval.",
+    "立即断开所有远控并暂停？恢复时需要管理员授权。",
+    "立即中斷所有遠端控制並暫停？還原時需要系統管理員授權。");
+message!(stop_warning,
+    "Stop the service and disconnect everyone? The service will start at next boot.",
+    "停止服务并断开所有远控？下次开机将自动启动。",
+    "停止服務並中斷所有遠端控制？下次開機將自動啟動。");
+message!(remove_warning,
+    "Remove the service, its certificate and all pairings?",
+    "卸载服务并删除本机服务证书和所有配对？",
+    "解除安裝服務並刪除本機服務憑證和所有配對？");
+message!(lan_relay,
+    "LAN · Relay",
+    "局域网·中继",
+    "區域網路·中繼");
+message!(relay_ready,
+    "Relay ready",
+    "中继就绪",
+    "中繼就緒");
+message!(waiting_route,
+    "Finding route",
+    "等待路由",
+    "等待路由");
+message!(local_host,
+    "Local Host",
+    "本机 Host",
+    "本機 Host");
+message!(control_time(time: Display),
+    "Under control   {time}",
+    "本机被控中   {time}",
+    "本機被控中   {time}");
+message!(input_error(error: Display),
+    "Input restricted · {error}",
+    "输入受限 · {error}",
+    "輸入受限 · {error}");
+message!(input_clipboard,
+    "Input and clipboard",
+    "键鼠与剪贴板",
+    "鍵盤、滑鼠和剪貼簿");
+message!(terminal_count(host: Display, count: Display),
+    "{host}   ·   Active terminals: {count}",
+    "{host}   ·   {count} 个独立终端正在运行",
+    "{host}   ·   {count} 個獨立終端機正在執行");
+message!(paired_allowed(host: Display),
+    "{host}   ·   Paired devices can control this computer",
+    "{host}   ·   已配对设备可远程控制本机",
+    "{host}   ·   已配對裝置可遠端控制本機");
+message!(check_port(port: Display),
+    "Check the console session and TCP port {port}",
+    "请检查当前控制台会话及 TCP {port} 端口占用",
+    "請檢查目前主控台工作階段及 TCP {port} 連線埠佔用");
+message!(start_to_pair,
+    "Start the service and allow control to pair using a code",
+    "启动服务并允许控制后，使用配对码连接本机",
+    "啟動服務並允許控制後，使用配對碼連線本機");
+message!(no_address,
+    "No address",
+    "暂无地址",
+    "目前沒有位址");
+message!(network,
+    "Network",
+    "网络连接",
+    "網路連線");
+message!(ready,
+    "Ready",
+    "已就绪",
+    "已就緒");
+message!(not_enabled,
+    "Off",
+    "未启用",
+    "未啟用");
+message!(share_securely,
+    "Share pairing details privately. Verify before approving.",
+    "请通过可信渠道分享配对信息，核对后再批准。",
+    "請透過可信任的管道分享配對資訊，核對後再核准。");
+message!(windows_service,
+    "Windows service",
+    "Windows 服务",
+    "Windows 服務");
+message!(waiting_admin,
+    "Waiting for administrator…",
+    "正在等待管理员操作…",
+    "正在等待系統管理員操作…");
+message!(autostart,
+    "Starts at boot · Management requires UAC approval",
+    "开机自启  ·  管理操作需要 UAC 授权",
+    "開機自動啟動  ·  管理操作需要 UAC 授權");
+message!(peer_request(peer: Display),
+    "Pairing request · {peer}",
+    "配对请求 · {peer}",
+    "配對要求 · {peer}");
+message!(expires_seconds(seconds: Display),
+    "Expires in {seconds} s",
+    "剩余 {seconds} 秒 · 超时后申请失效",
+    "剩餘 {seconds} 秒 · 逾時後要求失效");
+message!(access_policy,
+    "Access policy",
+    "访问策略",
+    "存取原則");
+message!(admin_required,
+    "Admin approval",
+    "新设备需管理员批准",
+    "新裝置需系統管理員核准");
+message!(syncing,
+    "Syncing",
+    "同步中",
+    "同步中");
+message!(waiting_device,
+    "Waiting for device",
+    "等待设备启用",
+    "等待裝置啟用");
+message!(disabled,
+    "Disabled",
+    "已禁用",
+    "已停用");
+message!(tray_hint,
+    "Reopen from the system tray",
+    "关闭窗口后可从系统托盘打开",
+    "關閉視窗後可從系統匣開啟");
+message!(controlled_title,
+    "DeskPane · Under remote control",
+    "DeskPane · 本机被控中",
+    "DeskPane · 本機被控中");
+message!(review_title,
+    "Allow this device to control your computer?",
+    "允许这台设备远程控制电脑吗？",
+    "允許這台裝置遠端控制電腦嗎？");
+message!(request_device(name: Display),
+    "Device   {name}",
+    "申请设备   {name}",
+    "要求裝置   {name}");
+message!(device_id(id: Display),
+    "Device ID   {id}",
+    "设备标识   {id}",
+    "裝置識別碼   {id}");
+message!(legacy_code,
+    "Legacy pairing code",
+    "旧版配对码申请",
+    "舊版配對碼要求");
+message!(verification_code(tag: Display),
+    "Verification code   {tag}",
+    "核对标识   {tag}",
+    "核對識別碼   {tag}");
+message!(verify_warning,
+    "Compare codes. Deny unknown requests or mismatches.",
+    "请与发起端核对。不一致或不认识的申请请拒绝。",
+    "請與發起端核對。不一致或不認識的要求請拒絕。");
+message!(verified_code,
+    "One-time code verified. Check that you made this request.",
+    "已验证一次性配对码。请确认是你发起的申请。",
+    "已驗證一次性配對碼。請確認是你發起的要求。");
+message!(all_users,
+    "This allows control of all users, sign-in and administrator screens.",
+    "允许后，该设备可远控所有用户、登录屏幕和管理员桌面。",
+    "允許後，該裝置可遠端控制所有使用者、登入螢幕和系統管理員桌面。");
+message!(remember_device,
+    "This device will not need approval next time.",
+    "设备将被记住，以后连接无需再次批准。",
+    "裝置將被記住，以後連線無需再次核准。");
+message!(expires_auto(seconds: Display),
+    "Expires in {seconds} s",
+    "还剩 {seconds} 秒 · 超时自动失效",
+    "還剩 {seconds} 秒 · 逾時自動失效");
+message!(review_admin,
+    "Admin review…",
+    "以管理员身份审核…",
+    "以系統管理員身分審核…");
+message!(pair_protocol,
+    "Pairing protocols do not match",
+    "配对协议不匹配",
+    "配對通訊協定不符");
+message!(empty_device_name,
+    "Device name is empty",
+    "设备名称为空",
+    "裝置名稱為空");
+message!(request_failed,
+    "Could not send pairing request",
+    "无法发送配对申请",
+    "無法傳送配對要求");
+message!(discovery_failed,
+    "Local network discovery unavailable",
+    "局域网发现不可用",
+    "區域網路探索不可用");
+message!(back,
+    "Back",
+    "返回",
+    "返回");
+message!(exit_disconnect,
+    "Exit desktop and disconnect",
+    "退出桌面并断开主机",
+    "結束桌面並中斷主機");
+message!(status_aria(signal: Display),
+    "Connection status, {signal}",
+    "连接状态，{signal}",
+    "連線狀態，{signal}");
+message!(status_tooltip(signal: Display),
+    "Connection status · {signal}",
+    "连接状态 · {signal}",
+    "連線狀態 · {signal}");
+message!(fullscreen,
+    "Toggle full screen",
+    "切换全屏",
+    "切換全螢幕");
+message!(fullscreen_hint(key: Display),
+    "Toggle full screen ({key})",
+    "切换全屏 ({key})",
+    "切換全螢幕 ({key})");
+message!(controls,
+    "Controls",
+    "控制中心",
+    "控制中心");
+message!(controls_hint(key: Display),
+    "Controls ({key})",
+    "控制中心 ({key})",
+    "控制中心 ({key})");
+message!(no_signal,
+    "No signal",
+    "无信号",
+    "無訊號");
+message!(waiting_video(source: Display),
+    "{source} · Waiting for video",
+    "{source} · 等待画面",
+    "{source} · 等待畫面");
+message!(connecting_now,
+    "Connecting",
+    "正在连接",
+    "正在連線");
+message!(retry_connection,
+    "Retry connection",
+    "重试连接",
+    "重試連線");
+message!(switch_view,
+    "View only",
+    "切到仅观看",
+    "切到僅觀看");
+message!(start_control,
+    "Take control",
+    "开启控制",
+    "開啟控制");
+message!(no_input,
+    "Input unavailable",
+    "主机未开放键鼠",
+    "主機未開放鍵盤與滑鼠");
+message!(controlling,
+    "In control",
+    "键鼠控制中",
+    "鍵盤與滑鼠控制中");
+message!(control_on_hold,
+    "Control paused",
+    "控制暂停",
+    "控制暫停");
+message!(connection_status,
+    "Connection status",
+    "连接状态",
+    "連線狀態");
+message!(video,
+    "Video",
+    "视频",
+    "視訊");
+message!(host,
+    "Host",
+    "主机",
+    "主機");
+message!(input_devices,
+    "Input",
+    "键鼠",
+    "鍵盤與滑鼠");
+message!(duration,
+    "Duration",
+    "会话时长",
+    "工作階段時長");
+message!(waiting_audio,
+    "Waiting for audio",
+    "等待音频",
+    "等待音訊");
+message!(limit_unsupported,
+    "Host cannot limit bandwidth. Saved locally",
+    "主机版本不支持限速，设置仅保存到本机",
+    "主機版本不支援限速，設定僅儲存到本機");
+message!(game_priority,
+    "Game favors frame rate over image quality",
+    "游戏优先保帧率，带宽不足时降低画质",
+    "遊戲優先保影格速率，頻寬不足時降低畫質");
+message!(office_priority,
+    "Office favors clear text over frame rate",
+    "办公优先保文字清晰，带宽不足时降低帧率",
+    "辦公優先保文字清晰，頻寬不足時降低影格速率");
+message!(media_priority,
+    "Media favors quality over frame rate",
+    "影音优先保画质，带宽不足时降低帧率",
+    "影音優先保畫質，頻寬不足時降低影格速率");
+message!(offset(off: Display),
+    "Offset {off:+.1} ms",
+    "时差 {off:+.1} ms",
+    "時差 {off:+.1} ms");
+message!(auto_office,
+    "Auto · Office (clear text, no extra buffer)",
+    "自动 · 当前办公（清晰优先，无额外画面缓冲）",
+    "自動 · 目前辦公（清晰優先，無額外畫面緩衝）");
+message!(auto_game,
+    "Auto · Game detected (low latency)",
+    "自动 · 主机识别为游戏（低延迟）",
+    "自動 · 主機辨識為遊戲（低延遲）");
+message!(auto_relative,
+    "Auto · Game (relative mouse)",
+    "自动 · 当前游戏低延迟（相对鼠标）",
+    "自動 · 目前遊戲低延遲（相對滑鼠）");
+message!(auto_media,
+    "Auto · Media detected (smooth sync)",
+    "自动 · 主机识别为影音（平滑音画对齐）",
+    "自動 · 主機辨識為影音（平滑音畫對齊）");
+message!(auto_sync,
+    "Auto · Media (smooth sync)",
+    "自动 · 当前影音同步（平滑音画对齐）",
+    "自動 · 目前影音同步（平滑音畫對齊）");
+message!(locked_game,
+    "Game (no extra video buffer)",
+    "已锁定游戏模式（零额外画面缓冲）",
+    "已鎖定遊戲模式（零額外畫面緩衝）");
+message!(locked_media,
+    "Media (limited buffer)",
+    "已锁定影音模式（有上限平滑缓冲）",
+    "已鎖定影音模式（有上限平滑緩衝）");
+message!(hardware_decode,
+    "Hardware decoding · Low-latency audio",
+    "硬件解码视频 · 低延迟网络音频",
+    "硬體解碼視訊 · 低延遲網路音訊");
+message!(connecting_av,
+    "Connecting video and audio…",
+    "正在连接视频和音频…",
+    "正在連線視訊和音訊…");
+message!(start_connected,
+    "Network video · 4K60 starts on connection",
+    "已选网络视频，连接主机后自动开始 4K60 串流",
+    "已選網路視訊，連線主機後自動開始 4K60 串流");
+message!(switch_source,
+    "Connected · Switch video sources anytime",
+    "已连接主机，可随时在采集卡与网络视频间切换",
+    "已連線主機，可隨時在擷取卡與網路視訊間切換");
+message!(click_video,
+    "Choose “Network video” to start 4K60",
+    "点击「网络视频」将自动连接并开始 4K60 串流",
+    "按一下「網路視訊」將自動連線並開始 4K60 串流");
+message!(picture,
+    "Picture",
+    "画面",
+    "畫面");
+message!(fit,
+    "Fit window",
+    "适应窗口",
+    "符合視窗大小");
+message!(actual_pixels,
+    "Actual pixels",
+    "原始像素",
+    "原始像素");
+message!(one_to_one,
+    "1 : 1 Actual pixels",
+    "1 : 1 原始像素",
+    "1 : 1 原始像素");
+message!(brightness,
+    "Brightness",
+    "亮度",
+    "亮度");
+message!(toggle_mute,
+    "Toggle mute",
+    "切换静音",
+    "切換靜音");
+message!(quality,
+    "Quality",
+    "音质",
+    "音質");
+message!(quality_label(label: Display),
+    "Quality {label}",
+    "音质 {label}",
+    "音質 {label}");
+message!(pcm_hint,
+    "Saved per Host · Lossless PCM on direct LAN only",
+    "按主机保存 · 仅在确认局域网直连时使用无损 PCM",
+    "依主機儲存 · 僅在確認區域網路直接連線時使用無損 PCM");
+message!(sync_mode,
+    "Sync mode",
+    "同步模式",
+    "同步模式");
+message!(auto_sync_label,
+    "Auto sync",
+    "自动同步",
+    "自動同步");
+message!(game_mode,
+    "Game mode",
+    "游戏模式",
+    "遊戲模式");
+message!(media_mode,
+    "Media mode",
+    "影音模式",
+    "影音模式");
+message!(forget,
+    "Forget",
+    "取消记忆",
+    "取消記憶");
+message!(remember_app,
+    "Remember scene for this app · Auto only",
+    "记住当前应用 · 仅在自动模式下生效",
+    "記住目前應用程式 · 僅在自動模式下生效");
+message!(current_app(label: Display),
+    "Current app {label}",
+    "当前应用 {label}",
+    "目前應用程式 {label}");
+message!(bitrate,
+    "Max video bitrate",
+    "最大视频码率",
+    "最大視訊位元率");
+message!(bitrate_label(label: Display),
+    "Max video bitrate {label}",
+    "最大视频码率 {label}",
+    "最大視訊位元率 {label}");
+message!(bitrate_hint,
+    "Per Host · 2–45 Mbps · Adapts to bandwidth",
+    "按主机保存 · 2–45 Mbps · 可用带宽低时自动下调",
+    "依主機儲存 · 2–45 Mbps · 可用頻寬低時自動下調");
+message!(input,
+    "Input",
+    "输入",
+    "輸入");
+message!(hide_local,
+    "Hide local pointer (use remote)",
+    "隐藏本地光标（远端光标）",
+    "隱藏本機遊標（遠端遊標）");
+message!(hide_pointer,
+    "Hide local pointer",
+    "隐藏本地光标",
+    "隱藏本機遊標");
+message!(relative_game,
+    "Relative mouse (game)",
+    "相对鼠标（游戏）",
+    "相對滑鼠（遊戲）");
+message!(relative_mouse,
+    "Relative mouse",
+    "相对鼠标",
+    "相對滑鼠");
+message!(show_stats,
+    "Show performance stats",
+    "显示性能统计",
+    "顯示效能統計");
+message!(exit_desktop,
+    "Exit desktop",
+    "退出桌面",
+    "結束桌面");
+message!(local_view,
+    "Local",
+    "本地观看",
+    "本機觀看");
+message!(unstable,
+    "Unstable",
+    "不稳定",
+    "不穩定");
+message!(awaiting_picture,
+    "Waiting for video",
+    "等待画面",
+    "等待畫面");
+message!(good,
+    "Good",
+    "良好",
+    "良好");
+message!(connected_no_desktop,
+    "Connected · No shared desktop",
+    "已连接主机，当前未共享桌面",
+    "已連線到主機，目前未分享桌面");
+message!(starting_video(host_name: Display),
+    "Connecting to {host_name} and starting 4K60 network video…",
+    "正在连接 {host_name} 并启动 4K60 网络视频…",
+    "正在連線 {host_name} 並啟動 4K60 網路視訊…");
+message!(waiting_host,
+    "Waiting for Host video…",
+    "正在等待主机画面…",
+    "正在等待主機畫面…");
+message!(video_selected,
+    "Network video selected · Waiting for Host",
+    "已选网络视频，等待连接主机",
+    "已選網路視訊，等待連線主機");
+message!(share_or_terminal,
+    "Enable sharing on the Host or open a terminal from Home (separate permission required)",
+    "请在主机上开启共享，或返回主窗口打开独立终端（需另行授权）",
+    "請在主機上開啟分享，或返回主視窗開啟獨立終端機（需另行授權）");
+message!(switch_controls,
+    "Change video source in Controls",
+    "可在控制中心切换视频源",
+    "可在控制中心切換視訊來源");
+message!(switch_settings,
+    "Change video source in Controls or device settings",
+    "可在控制中心或设备设置切换视频源",
+    "可在控制中心或裝置設定切換視訊來源");
+message!(connecting_name(host_name: Display),
+    "Connecting to {host_name}…",
+    "正在连接 {host_name}…",
+    "正在連線 {host_name}…");
+message!(retry,
+    "Retry",
+    "重试",
+    "重試");
+message!(press,
+    "Press",
+    "按",
+    "按");
+message!(release_hint(space: Display, computer: Display),
+    "to return control to {space}{computer}",
+    "把鼠标键盘交还给{space}{computer}",
+    "把滑鼠與鍵盤交還給{space}{computer}");
+message!(close_controls,
+    "Close controls",
+    "关闭控制中心",
+    "關閉控制中心");
+message!(exit_fullscreen,
+    "Exit full screen",
+    "退出全屏",
+    "離開全螢幕");
+message!(language,
+    "Language",
+    "语言",
+    "語言");
+message!(system_language,
+    "Follow system",
+    "跟随系统",
+    "跟隨系統");
+message!(simplified,
+    "简体中文",
+    "简体中文",
+    "简体中文");
+message!(traditional,
+    "繁體中文",
+    "繁體中文",
+    "繁體中文");
+message!(language_save_failed,
+    "Couldn’t save the language setting",
+    "无法保存语言设置",
+    "無法儲存語言設定");
+message!(restart,
+    "Restart DeskPane to apply",
+    "重启 DeskPane 后生效",
+    "重新啟動 DeskPane 後生效");
+message!(terminal_only_host,
+    "Terminal access only. Desktop sharing requires the Host CLI.",
+    "仅提供终端。请通过主机的命令行界面共享桌面。",
+    "僅提供終端機。請透過主機的命令列介面分享桌面。");
+message!(foreground_host,
+    "Foreground Host",
+    "前台主机",
+    "前景主機");
+message!(close_ends_sessions,
+    "Closing DeskPane ends all sessions and terminals.",
+    "关闭 DeskPane 将结束所有会话和终端。",
+    "關閉 DeskPane 將結束所有工作階段和終端機。");
+message!(stop_host,
+    "Stop Host",
+    "停止前台主机",
+    "停止前景主機");
+message!(capture_audio_failed,
+    "Cannot capture audio. Check your input device",
+    "无法采集音频，请检查输入设备",
+    "無法擷取音訊，請檢查輸入裝置");
+message!(playback_failed,
+    "Cannot play audio. Check your output device",
+    "无法播放音频，请检查输出设备",
+    "無法播放音訊，請檢查輸出裝置");
+message!(service_changed,
+    "Another user changed the service state. Their change was kept",
+    "其他用户更改了服务状态，已保留该更改",
+    "其他使用者已變更服務狀態，已保留該變更");
+message!(agent_stopped,
+    "Service stopped while starting the desktop agent",
+    "服务在桌面代理启动时停止",
+    "桌面代理啟動時服務已停止");
+message!(agent_not_verified,
+    "Previous service restarted but its desktop agent could not be verified",
+    "旧版服务已重启，但无法验证桌面代理",
+    "舊版服務已重新啟動，但無法驗證桌面代理");
+message!(agent_not_ready,
+    "The service could not confirm that the desktop agent is ready",
+    "服务无法确认桌面代理已就绪",
+    "服務無法確認桌面代理已就緒");
+message!(image_not_verified,
+    "Could not verify the previous service executable",
+    "无法验证原服务程序",
+    "無法驗證原服務程式");
+message!(update_failed(details: Display),
+    "Service update failed:\n{details}",
+    "服务更新失败：\n{details}",
+    "服務更新失敗：\n{details}");
+message!(identity_invalid,
+    "Client identity does not match",
+    "客户端身份不符",
+    "用戶端身分不符");
+message!(invalid_request,
+    "Unexpected connection request",
+    "连接请求异常",
+    "連線要求異常");
+message!(pairing_verification_failed,
+    "The Host cannot verify saved pairings",
+    "主机无法验证保存的配对",
+    "主機無法驗證已儲存的配對");
+message!(invalid_token,
+    "Pair this device again. Its pairing has expired or was removed",
+    "配对已失效或已删除，请重新配对",
+    "配對已失效或已刪除，請重新配對");
+message!(only_terminals,
+    "This Host only accepts terminals",
+    "此主机仅允许终端连接",
+    "此主機僅允許終端機連線");
+message!(control_busy,
+    "Another device has control",
+    "其他设备正在控制",
+    "其他裝置正在控制");
+message!(single_window_unsupported,
+    "This Host cannot share a single window",
+    "此主机不支持单窗口共享",
+    "此主機不支援單一視窗分享");
+message!(app_audio_unsupported,
+    "This Host cannot share audio from a single app",
+    "此主机不支持单独分享应用音频",
+    "此主機不支援單獨分享應用程式音訊");
+message!(revoked,
+    "The Host unpaired this device",
+    "主机已撤销配对",
+    "主機已撤銷配對");
+message!(input_unavailable,
+    "Windows cannot send input to the current desktop",
+    "Windows 无法向当前桌面发送输入",
+    "Windows 無法向目前桌面傳送輸入");
+message!(network_error,
+    "Check the network and try again",
+    "请检查网络后重试",
+    "請檢查網路後重試");
+message!(panel_closed,
+    "The Host panel closed during startup",
+    "主机面板在启动时已关闭",
+    "主機面板在啟動時已關閉");
+message!(process_exited,
+    "Process exited",
+    "进程已退出",
+    "處理程序已結束");
+message!(close,
+    "Close",
+    "关闭",
+    "關閉");
+message!(frame_details(width: Display, height: Display, format: Display, delay: Display),
+    "{width}×{height} · {format} · Transfer {delay} µs",
+    "{width}×{height} · {format} · 传递 {delay} µs",
+    "{width}×{height} · {format} · 傳遞 {delay} µs");
+message!(frame_stats(frame: Display, shown: Display, captured: Display, received: Display, displayed: Display, dropped: Display),
+    "{frame} · {shown:.1}/{captured:.1} fps · Received {received} · Shown {displayed} · Dropped {dropped}",
+    "{frame} · {shown:.1}/{captured:.1} 帧/秒 · 收到 {received} · 显示 {displayed} · 丢帧 {dropped}",
+    "{frame} · {shown:.1}/{captured:.1} 影格/秒 · 收到 {received} · 顯示 {displayed} · 掉格 {dropped}");
+message!(fingerprint_short,
+    "Fingerprint",
+    "证书指纹",
+    "憑證指紋");
+
+message!(network_video_required,
+    "Pair again with a connection code to use network video",
+    "请用连接码重新配对以使用网络视频",
+    "請使用連線碼重新配對以使用網路視訊");
+message!(network_audio_required,
+    "Pair again with a connection code to use network audio",
+    "请用连接码重新配对以使用网络音频",
+    "請使用連線碼重新配對以使用網路音訊");
+message!(portal_video,
+    "Allow screen sharing for this device on the KDE desktop",
+    "请在 KDE 桌面允许向此设备共享屏幕",
+    "請在 KDE 桌面允許與此裝置分享螢幕");
+message!(portal_audio,
+    "Allow audio sharing separately on the Linux Host",
+    "请在 Linux 主机上单独允许音频共享",
+    "請在 Linux 主機上另外允許分享音訊");
+message!(video_unavailable_host,
+    "This Host cannot stream video",
+    "此主机不支持网络视频",
+    "此主機不支援網路視訊");
+
+// Earlier versions persisted these two literal values instead of mode IDs.
+// Recognize them only when rendering history, leaving the stored record intact.
+pub fn history_mode(value: &str) -> &str {
+    current().history_mode(value)
+}
+
+impl Language {
+    fn history_mode(self, value: &str) -> &str {
+        match value {
+            "control" | "键鼠控制" => self.input_control(),
+            "view_only" | "仅观看" => self.view_only(),
+            _ => value,
+        }
+    }
+}
+
+#[test]
+fn history_recognizes_legacy_modes_in_each_language() {
+    for language in [Language::English, Language::Simplified, Language::Traditional] {
+        for value in ["control", "键鼠控制"] {
+            assert_eq!(language.history_mode(value), language.input_control());
+        }
+        for value in ["view_only", "仅观看"] {
+            assert_eq!(language.history_mode(value), language.view_only());
+        }
+        assert_eq!(language.history_mode("未知模式"), "未知模式");
+    }
+}

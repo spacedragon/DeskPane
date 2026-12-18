@@ -3,6 +3,7 @@
 //! The shared UI, discovery, pairing and terminals work. Video, audio and
 //! keyboard capture report that they are unsupported instead of pretending.
 
+use deskpane_i18n as tr;
 use std::{sync::Arc, time::Instant};
 
 use async_channel::Receiver;
@@ -107,7 +108,7 @@ impl NativeBridge {
     pub fn audio_snapshot(&self) -> AudioSnapshot {
         AudioSnapshot {
             state_kind: "error".into(),
-            status_description: "此平台暂不支持声音".into(),
+            status_description: tr::audio_unsupported_platform().into(),
             ..Default::default()
         }
     }

@@ -288,6 +288,7 @@ impl ActiveAudioStream {
                         }
                     }
                     AudioPipelineEvent::Error { stream_id, message } => {
+                        tracing::warn!(stream_id, "audio stream failed: {message}");
                         let _ = status_tx.send(AudioStreamStatus {
                             stream_id,
                             state: AudioStreamState::Error,
@@ -297,7 +298,7 @@ impl ActiveAudioStream {
                             frame_duration_ms: None,
                             bitrate_bps: None,
                             device_name: None,
-                            reason: Some(message),
+                            reason: None,
                         });
                         break;
                     }

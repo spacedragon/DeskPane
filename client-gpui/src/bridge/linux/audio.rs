@@ -33,7 +33,7 @@ impl playout::Backend for Pulse {
         let device = AudioDeviceInfo {
             id: 1,
             uid: DEFAULT.into(),
-            name: "System default output".into(),
+            name: deskpane_i18n::system_default().into(),
             output_channels: 2,
             nominal_sample_rate: RATE.into(),
             ..Default::default()

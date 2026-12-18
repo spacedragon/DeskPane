@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,35 +46,35 @@ impl PairedHostRecord {
                 }
                 if addr.relay_urls().next().is_some() {
                     return if short_id.is_empty() {
-                        "自动中继".to_string()
+                        tr::auto_relay().to_string()
                     } else {
-                        format!("自动中继 · {short_id}")
+                        tr::auto_relay_id(&short_id)
                     };
                 }
             }
             return if short_id.is_empty() {
-                "自动发现节点".to_string()
+                tr::discovered_node().to_string()
             } else {
-                format!("局域网节点 · {short_id}")
+                tr::lan_node(&short_id)
             };
         }
         format!("{}:{}", self.address, self.port)
     }
 
-    pub fn connection_path_label_zh(&self) -> &'static str {
+    pub fn connection_path_label(&self) -> &'static str {
         if let Some(ticket) = self.address.strip_prefix(deskpane_iroh::PREFIX) {
             if let Ok(addr) = deskpane_iroh::parse_ticket(ticket) {
                 // A saved relay is a fallback, not evidence that the current path uses it.
                 if addr.relay_urls().next().is_some() {
-                    return "自动选路";
+                    return tr::auto_route();
                 }
                 if addr.ip_addrs().next().is_some() {
-                    return "直连";
+                    return tr::route_direct();
                 }
             }
-            return "直连";
+            return tr::route_direct();
         }
-        TransportKind::infer_from_address(&self.address).label_zh()
+        TransportKind::infer_from_address(&self.address).label()
     }
 }
 
@@ -190,7 +191,7 @@ pub struct SessionHistoryEntry {
     pub host_name: String,
     pub started_at_unix: i64,
     pub duration_secs: u64,
-    pub mode_label: String, // Localized label: full control or view only
+    pub mode_label: String, // Stable mode ID. Older records contain the original label.
 }
 
 pub struct SessionHistoryStore {
@@ -326,6 +327,33 @@ fn audio_requires_both_path_checks() {
 }
 
 #[test]
+fn failed_language_save_preserves_selection_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    let store = ClientPrefsStore::new(file.clone());
+    let mut prefs = store.load();
+    for (saved, requested) in [
+        ("", "zh-Hans"),
+        ("zh-Hans", "zh-Hant"),
+        ("zh-Hant", "en"),
+        ("en", ""),
+    ] {
+        store.save_language(&mut prefs, saved).unwrap();
+        // A file cannot be a parent directory, even for a privileged test user.
+        let blocked = ClientPrefsStore::new(file.join("blocked"));
+        assert!(blocked.save_language(&mut prefs, requested).is_err());
+        assert_eq!(prefs.language, saved);
+        assert_eq!(store.load().language, saved);
+        // A later, unrelated preferences write must not persist the rejected tag.
+        store.save(&prefs).unwrap();
+        prefs = ClientPrefsStore::new(file.clone()).load();
+        assert_eq!(prefs.language, saved);
+        store.save_language(&mut prefs, requested).unwrap();
+        assert_eq!(store.load().language, requested);
+    }
+}
+
+#[test]
 fn audio_quality_is_per_host_and_old_files_still_load() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("prefs.json");
@@ -336,6 +364,8 @@ fn audio_quality_is_per_host_and_old_files_still_load() {
     .unwrap();
     let store = ClientPrefsStore::new(file);
     let mut prefs = store.load();
+    assert!(prefs.language.is_empty());
+    prefs.language = "zh-Hant".into();
     assert_eq!(prefs.profile(Some("a")).audio_quality, NetworkAudioQuality::Auto);
     prefs.profile_mut(Some("a")).audio_quality = NetworkAudioQuality::OpusHigh;
     store.save(&prefs).unwrap();
@@ -382,6 +412,9 @@ impl Default for DeviceAudio {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientPrefsData {
+    /// Empty follows the system. Other values are BCP 47 tags.
+    #[serde(default)]
+    pub language: String,
     #[serde(default)]
     pub video_source_preference: VideoSourcePreference,
     #[serde(default)]
@@ -493,6 +526,15 @@ impl ClientPrefsStore {
             .ok()
             .and_then(|s| serde_json::from_str::<ClientPrefsData>(&s).ok())
             .unwrap_or_default()
+    }
+
+    pub fn save_language(&self, prefs: &mut ClientPrefsData, tag: &str) -> std::io::Result<()> {
+        // Publish the new selection only after the atomic replacement succeeds.
+        let mut next = prefs.clone();
+        next.language = tag.to_owned();
+        self.save(&next)?;
+        *prefs = next;
+        Ok(())
     }
 
     pub fn save(&self, data: &ClientPrefsData) -> std::io::Result<()> {

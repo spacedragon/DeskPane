@@ -512,15 +512,15 @@ fn chinese_ui_and_stats_labels_never_expose_underlying_library_names() {
         SyncValidity::Disconnected,
     ];
     for p in policies {
-        let lower = p.label_zh().to_ascii_lowercase();
+        let lower = p.label().to_ascii_lowercase();
         for bad in forbidden {
-            assert!(!lower.contains(bad), "policy label leaked '{bad}': {}", p.label_zh());
+            assert!(!lower.contains(bad), "policy label leaked '{bad}': {}", p.label());
         }
     }
     for v in validities {
-        let lower = v.label_zh().to_ascii_lowercase();
+        let lower = v.label().to_ascii_lowercase();
         for bad in forbidden {
-            assert!(!lower.contains(bad), "validity label leaked '{bad}': {}", v.label_zh());
+            assert!(!lower.contains(bad), "validity label leaked '{bad}': {}", v.label());
         }
         let mut snap = deskpane_gpui::sync::AvSyncSnapshot::default();
         snap.validity = v;
@@ -528,13 +528,13 @@ fn chinese_ui_and_stats_labels_never_expose_underlying_library_names() {
             snap.offset_ms = Some(3.5);
             snap.uncertainty_ms = Some(7.0);
         }
-        let line = snap.overlay_line_zh();
+        let line = snap.overlay_line();
         let line_low = line.to_ascii_lowercase();
         for bad in forbidden {
             assert!(!line_low.contains(bad), "overlay line leaked '{bad}': {line}");
         }
         if !v.is_valid() {
-            assert!(line.contains("时差 —"), "invalid state must never show 0 ms: {line}");
+            assert!(line.contains("Offset —"), "invalid state must never show 0 ms: {line}");
         }
     }
 }

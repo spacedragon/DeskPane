@@ -4,8 +4,8 @@
 
 ## Two Roles
 
-- When idle it shows the device home page. “Being controlled” (本机被控) in the sidebar is for pairing, granting terminals, revoking devices, the clipboard switch and managing the service.
-- When a visiting device **actually obtains keyboard and mouse control**, the main window switches to “this computer is being controlled” (本机被控中). It does not switch when the service is merely running or someone only watches or only uses a terminal. In those cases only a visitor banner is shown.
+- When idle it shows the device home page. “Remote access” (本机被控) in the sidebar is for pairing, granting terminals, revoking devices, the clipboard switch and managing the service.
+- When a visiting device **actually obtains keyboard and mouse control**, the main window switches to “This computer is being controlled” (本机被控中). It does not switch when the service is merely running or someone only watches or only uses a terminal. In those cases only a visitor banner is shown.
 - You can return to the client or look at the controlled page again at any time. After the session ends, the previous page comes back. The controlled page is only an overlay, so the client state is not rebuilt.
 - Disconnecting a visitor does not affect other devices that this computer is controlling. If there is already an outgoing session window, a visit only shows a notice and does not take focus.
 

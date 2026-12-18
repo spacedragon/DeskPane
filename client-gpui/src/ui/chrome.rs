@@ -1,6 +1,7 @@
 //! Window frames, shortcuts and wording that differ between platforms. Every
 //! view is shared; only what the desktop itself dictates belongs here.
 
+use deskpane_i18n as tr;
 use gpui_kit::*;
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -115,17 +116,17 @@ pub const SYSTEM_KEYS: &str = if MAC {
 } else {
     "Win · Alt+Tab · Ctrl+Esc"
 };
-pub const SYSTEM_KEYS_NOTE: &str = if MAC {
-    "远控激活时绕过中文 IME 直传物理 CGKeyCode，本机保留 ⌃⌥/⌃⌘F/⌥⌘T/⇧⌘M"
+pub fn system_keys_note() -> &'static str { if MAC {
+    tr::system_keys_note_mac()
 } else {
-    "远控激活时绕过中文 IME 直传物理按键。先按 Ctrl+Alt 释放，再使用本机快捷键"
-};
-pub const TERMINAL_KEYS: &str = if MAC {
-    "Ctrl+C 中断 · ⌘C 复制 · ⌘V 粘贴 · ⌘T 新标签 · ⌘W 关闭"
+    tr::system_keys_note()
+} }
+pub fn terminal_keys() -> &'static str { if MAC {
+    tr::terminal_keys_mac()
 } else {
-    "Ctrl+C 中断 · Ctrl+Shift+C 复制 · Ctrl+Shift+V 粘贴 · Ctrl+Shift+T 新标签 · Ctrl+Shift+W 关闭"
-};
-pub const THIS_COMPUTER: &str = if MAC { "Mac" } else { "本机" };
+    tr::terminal_keys()
+} }
+pub fn this_computer() -> &'static str { if MAC { "Mac" } else { tr::this_computer() } }
 
 /// The modifier of the application's own shortcuts. In a terminal on Windows
 /// and Linux plain Ctrl belongs to the shell, apart from the zoom keys.

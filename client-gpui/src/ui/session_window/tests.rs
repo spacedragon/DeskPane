@@ -60,6 +60,52 @@ fn session(_: &mut Window, cx: &mut Context<SessionProbe>) -> SessionProbe {
 }
 
 #[test]
+fn long_system_shortcuts_leave_both_ends_of_the_switch_clickable() {
+    struct Probe(bool);
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let row = super::system_shortcuts_row(
+                "Win · Alt+Tab · Ctrl+Esc",
+                super::Switch::new("shortcuts")
+                    .checked(self.0)
+                    .on_change(cx.listener(|probe, checked, _, cx| {
+                        probe.0 = *checked;
+                        cx.notify();
+                    })),
+            );
+            div().size_full().child(hud_layer(
+                div()
+                    .id("panel")
+                    .border_1()
+                    .p(px(16.))
+                    .text_size(px(13.))
+                    .child(row.debug_selector(|| "shortcuts-row".into())),
+                None,
+                true,
+                cx,
+                |_, _| panic!("click escaped the panel"),
+            ))
+        }
+    }
+
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| Probe(false));
+    for (width, height) in [(800., 520.), (1100., 780.)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let row = cx.debug_bounds("shortcuts-row").unwrap();
+        assert_eq!(row.right(), px(width - super::HUD_MARGIN as f32 - 17.));
+        for (inset, expected) in [(33., true), (3., false)] {
+            let position = point(row.right() - px(inset), row.center().y);
+            cx.simulate_click(position, Modifiers::none());
+            assert_eq!(view.read_with(cx, |probe, _| probe.0), expected);
+            cx.update(|window, cx| assert!(window.focused(cx).is_some()));
+        }
+    }
+}
+
+#[test]
 fn outside_click_only_dismisses_then_next_click_reaches_underlying_control() {
     let mut app = TestAppContext::single();
     app.update(gpui_kit::init);

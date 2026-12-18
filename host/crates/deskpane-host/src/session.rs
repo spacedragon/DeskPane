@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use deskpane_i18n::session_diagnostic;
 use deskpane_protocol::{
     read_message, write_message, AudioCaptureMode, AudioStreamState, AudioStreamStatus,
     Capabilities, CaptureTarget, ControlState, DisplayInfo, DisplayState, ErrorCode, ErrorMessage,
@@ -222,7 +223,7 @@ impl HostRuntime {
             .ok_or_else(|| {
                 (
                     ErrorCode::Unauthorized,
-                    "client not paired or token invalid".to_string(),
+                    session_diagnostic("deskpane:invalid_token", hello.capabilities.diagnostic_ids).into(),
                 )
             })?;
         if !st.control_enabled {
@@ -388,6 +389,8 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
         };
 
     let peer = iroh_conn.as_ref().map(|conn| conn.remote_id());
+    let diagnostic_ids = matches!(&first_msg.body,
+        MessageBody::Hello(hello) if hello.capabilities.diagnostic_ids);
     let identity_ok = match &first_msg.body {
         MessageBody::PairRequest(req) => matches_peer(peer, &req.client_id),
         MessageBody::Hello(hello) => matches_peer(peer, &hello.client_id),
@@ -398,7 +401,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
             &mut stream,
             &WireMessage::v1(MessageBody::Error(ErrorMessage {
                 code: ErrorCode::Unauthorized,
-                message: "client identity mismatch".into(),
+                message: session_diagnostic("deskpane:identity_invalid", diagnostic_ids).into(),
                 fatal: true,
             })),
         )
@@ -418,7 +421,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 &mut stream,
                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
                     code: ErrorCode::InvalidMessage,
-                    message: "expected pair_request or hello as first message".to_string(),
+                    message: session_diagnostic("deskpane:invalid_request", false).into(),
                     fatal: true,
                 })),
             )
@@ -717,6 +720,8 @@ async fn handle_control_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let diagnostic_ids = hello.capabilities.diagnostic_ids;
+    let diagnostic = |id| session_diagnostic(id, diagnostic_ids).to_owned();
     // 1. Verify paired client identity & token against the saved state, which
     // another process may have changed. Subscribe under the same lock: every
     // later revocation is seen, and none that led to this pairing.
@@ -727,9 +732,9 @@ async fn handle_control_session<S>(
         match (refreshed, clipboard_enabled) {
             (Err(e), _) => {
                 tracing::warn!("cannot read the saved pairings: {e}");
-                Err("the Host cannot verify its saved pairings")
+                Err("deskpane:pairing_verification_failed")
             }
-            (Ok(()), None) => Err("client not paired or token invalid"),
+            (Ok(()), None) => Err("deskpane:invalid_token"),
             (Ok(()), Some(clipboard_enabled)) => Ok((
                 runtime.control_tx.subscribe(),
                 st.host_id.clone(),
@@ -754,7 +759,7 @@ async fn handle_control_session<S>(
                 stream,
                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
                     code: ErrorCode::Unauthorized,
-                    message: message.to_string(),
+                    message: diagnostic(message),
                     fatal: true,
                 })),
             )
@@ -782,7 +787,7 @@ async fn handle_control_session<S>(
     if runtime.terminal_only {
         let _ = write_message(stream, &WireMessage::v1(MessageBody::Error(ErrorMessage {
             code: ErrorCode::Unauthorized,
-            message: "This Host accepts independent terminals only".into(),
+            message: diagnostic("deskpane:only_terminals"),
             fatal: true,
         }))).await;
         return;
@@ -807,8 +812,7 @@ async fn handle_control_session<S>(
             stream,
             &WireMessage::v1(MessageBody::Error(ErrorMessage {
                 code: ErrorCode::Unauthorized,
-                message:
-                    "请确认 Host 已对此设备启用共享，然后手动点击“进入桌面”".into(),
+                message: diagnostic("deskpane:sharing_required"),
                 fatal: true,
             })),
         )
@@ -825,7 +829,7 @@ async fn handle_control_session<S>(
                 stream,
                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
                     code: ErrorCode::SessionBusy,
-                    message: "another active control session is already connected".to_string(),
+                    message: diagnostic("deskpane:control_busy"),
                     fatal: true,
                 })),
             )
@@ -901,7 +905,7 @@ async fn handle_control_session<S>(
                 stream,
                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
                     code: ErrorCode::Unauthorized,
-                    message: "KDE 未批准共享或会话已结束，请检查 Host 后手动重新进入桌面".into(),
+                    message: diagnostic("deskpane:kde_denied"),
                     fatal: true,
                 })),
             )
@@ -966,6 +970,7 @@ async fn handle_control_session<S>(
         desktop_input: independent,
         gpui_bt601_surface: hello.capabilities.gpui_bt601_surface && supports_video_stream,
         terminal: false,
+        diagnostic_ids,
     };
 
     clipboard_enabled &= supports_clipboard;
@@ -1177,7 +1182,7 @@ async fn handle_control_session<S>(
                                         || slot_guard.active_video.is_none() || prefs.update(request,sample).is_err() {
                                         outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage{
                                             code: ErrorCode::InvalidMessage, fatal:false,
-                                            message:"应用偏好未更改，请确认控制已启用且前台应用未切换".into()
+                                            message: diagnostic("deskpane:scene_failed")
                                         })));
                                     }
                                     last_app=None;
@@ -1210,13 +1215,13 @@ async fn handle_control_session<S>(
                                             height: None,
                                             fps: None,
                                             reason: Some(
-                                                "CaptureTarget::Window is reserved for M4 and unsupported in M1".into(),
+                                                diagnostic("deskpane:single_window_unsupported"),
                                             ),
                                         },
                                     )));
                                     outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
                                         code: ErrorCode::Unsupported,
-                                        message: "single-window capture is reserved for M4 and unsupported in M1".into(),
+                                        message: diagnostic("deskpane:single_window_unsupported"),
                                         fatal: false,
                                     })));
                                 } else if let (Some(conn), Some(provider)) =
@@ -1279,18 +1284,18 @@ async fn handle_control_session<S>(
                                                     width: None,
                                                     height: None,
                                                     fps: None,
-                                                    reason: Some(reason),
+                                                    reason: None,
                                                 }),
                                             ));
                                         }
                                     }
                                 } else {
                                     let reason = if iroh_conn.is_none() {
-                                        "video streaming requires an iroh QUIC connection"
+                                        "deskpane:network_video_required"
                                     } else if cfg!(target_os = "linux") {
-                                        "Linux video requires a local KDE Wayland portal share for this device"
+                                        "deskpane:portal_video"
                                     } else {
-                                        "hardware video streaming is unavailable on this host"
+                                        "deskpane:video_unavailable_host"
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
@@ -1301,7 +1306,7 @@ async fn handle_control_session<S>(
                                             width: None,
                                             height: None,
                                             fps: None,
-                                            reason: Some(reason.into()),
+                                            reason: Some(diagnostic(reason)),
                                         },
                                     )));
                                 }
@@ -1354,7 +1359,7 @@ async fn handle_control_session<S>(
                                     tracing::debug!(?mode, "received M4 AudioCaptureMode reservation");
                                     outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
                                         code: ErrorCode::Unsupported,
-                                        message: "per-process audio loopback is reserved for M4; M2 uses SystemAll".into(),
+                                        message: diagnostic("deskpane:app_audio_unsupported"),
                                         fatal: false,
                                     })));
                                 }
@@ -1383,7 +1388,7 @@ async fn handle_control_session<S>(
                                             bitrate_bps: None,
                                             device_name: None,
                                             reason: Some(
-                                                "per-process audio loopback is reserved for M4 and unsupported in M2".into(),
+                                                diagnostic("deskpane:app_audio_unsupported"),
                                             ),
                                         },
                                     )));
@@ -1432,18 +1437,18 @@ async fn handle_control_session<S>(
                                                     frame_duration_ms: None,
                                                     bitrate_bps: None,
                                                     device_name: None,
-                                                    reason: Some(reason),
+                                                    reason: None,
                                                 }),
                                             ));
                                         }
                                     }
                                 } else {
                                     let reason = if iroh_conn.is_none() {
-                                        "audio streaming requires an iroh QUIC connection"
+                                        "deskpane:network_audio_required"
                                     } else if cfg!(target_os = "linux") {
-                                        "Linux system audio requires separate local consent for this portal share"
+                                        "deskpane:portal_audio"
                                     } else {
-                                        "network audio capture is unavailable on this host"
+                                        "deskpane:network_audio_unsupported"
                                     };
                                     outbound.push(WireMessage::v1(MessageBody::AudioStreamStatus(
                                         AudioStreamStatus {
@@ -1455,7 +1460,7 @@ async fn handle_control_session<S>(
                                             frame_duration_ms: None,
                                             bitrate_bps: None,
                                             device_name: None,
-                                            reason: Some(reason.into()),
+                                            reason: Some(diagnostic(reason)),
                                         },
                                     )));
                                 }
@@ -1557,7 +1562,7 @@ async fn handle_control_session<S>(
                                 &mut writer,
                                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
                                     code: ErrorCode::Unauthorized,
-                                    message: "device revoked by host".to_string(),
+                                    message: diagnostic("deskpane:revoked"),
                                     fatal: true,
                                 })),
                             ).await;

@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -142,7 +143,7 @@ impl Service {
             || thread::sleep(Duration::from_millis(150)),
             io::ErrorKind::TimedOut.into(),
             io::Error::other(
-                "Someone else started or stopped the service meanwhile; it is left as they set it",
+                tr::service_changed(),
             ),
             seen,
         )
@@ -173,7 +174,7 @@ impl Service {
             };
             if self.status()? != SERVICE_RUNNING {
                 return Err(io::Error::other(
-                    "Service stopped during agent initialization",
+                    tr::agent_stopped(),
                 ));
             }
             if confirmed {
@@ -183,9 +184,9 @@ impl Service {
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
             if restoring {
-                "Previous service restarted but its console agent could not be verified"
+                tr::agent_not_verified()
             } else {
-                "Service did not confirm a ready console agent"
+                tr::agent_not_ready()
             },
         ))
     }
@@ -338,10 +339,7 @@ fn set_aside(dir: &Path) -> Result<Option<PathBuf>> {
         Ok(_) => {
             let aside = leftover(dir);
             fs::rename(dir, &aside).map_err(|e| {
-                io::Error::other(format!(
-                    "安装目录 {} 已存在，但没有对应的服务，且无法移开：{e}\n请确认没有程序正在使用该目录，然后重试。",
-                    dir.display()
-                ))
+                io::Error::other(tr::move_failed(dir.display(), e))
             })?;
             Ok(Some(aside))
         }
@@ -405,11 +403,7 @@ fn unfiles(dir: &Path, placed: &mut Placement) -> Result<()> {
     match blocked.map_or_else(|| fs::rename(&aside, dir), Err) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let message = format!(
-                "无法把原有的安装目录移回 {}：{e}\n它仍保存在：{}",
-                dir.display(),
-                aside.display()
-            );
+            let message = tr::restore_failed(dir.display(), e, aside.display());
             placed.moved = Some(aside);
             Err(io::Error::other(message))
         }
@@ -537,14 +531,12 @@ fn running_programs() -> Result<Vec<(Running, Option<Handle>)>> {
 
 fn refusal(refusal: CloseRefusal) -> io::Error {
     io::Error::other(match refusal {
-        CloseRefusal::OtherSession(id) => format!(
-            "另一个用户会话中正在运行 DeskPane（进程 {id}）。请让该用户先退出 DeskPane，然后重试。"
-        ),
+        CloseRefusal::OtherSession(id) => tr::other_user(id),
         CloseRefusal::CannotEnd(id) => {
-            format!("无法关闭正在运行的 DeskPane（进程 {id}）。请先退出 DeskPane，然后重试。")
+            tr::quit_failed(id)
         }
         CloseRefusal::ServiceRunning(id) => {
-            format!("服务已停止，但它的进程 {id} 仍在运行")
+            tr::process_running(id)
         }
     })
 }
@@ -584,10 +576,7 @@ fn close_programs() -> Result<()> {
             .as_ref()
             .is_some_and(|end| unsafe { WaitForSingleObject(end.0, 5000) } == WAIT_OBJECT_0);
         if !exited {
-            return Err(io::Error::other(format!(
-                "正在运行的 DeskPane（进程 {}）没有退出",
-                running.id
-            )));
+            return Err(io::Error::other(tr::app_running(running.id)));
         }
     }
     Ok(())
@@ -724,17 +713,14 @@ impl UpgradeOps for Updater<'_> {
         if failed.is_empty() {
             Ok(())
         } else {
-            Err(io::Error::other(format!(
-                "无法恢复之前的程序，它们仍在安装目录中：\n{}",
-                failed.join("\n")
-            )))
+            Err(io::Error::other(tr::programs_left(failed.join("\n"))))
         }
     }
 
     fn verify_previous(&mut self) -> Result<()> {
         if image_digest(&installed()?)? != self.previous {
             return Err(io::Error::other(
-                "Previous service image could not be verified",
+                tr::image_not_verified(),
             ));
         }
         Ok(())
@@ -763,7 +749,7 @@ fn upgrade(service: &Service) -> Result<()> {
         || service.state(),
         || thread::sleep(Duration::from_millis(250)),
         120,
-        |_| io::Error::other("服务正在启动或停止，请等它完成后再更新。"),
+        |_| io::Error::other(tr::service_busy()),
     )?;
     if same_image(&mut source, &installed()?)? && !legacy_application()?.try_exists()? {
         return Ok(());
@@ -784,15 +770,12 @@ fn upgrade(service: &Service) -> Result<()> {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        io::Error::other(format!("Service update failed:\n{details}"))
+        io::Error::other(tr::update_failed(details))
     })
 }
 
 fn kept_notice(aside: &Path) {
-    notice(&format!(
-        "安装目录中有不是 DeskPane 放入的文件，已原样移到：\n{}\n确认不再需要后可以手动删除。",
-        aside.display()
-    ));
+    notice(&tr::files_moved(aside.display()));
 }
 
 fn firewall_rule(
@@ -826,7 +809,7 @@ fn firewall_rule(
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other("Windows 防火墙规则操作失败"))
+        Err(io::Error::other(tr::firewall_failed()))
     }
 }
 
@@ -862,7 +845,7 @@ pub fn manage(role: &Role) -> Result<()> {
         )
     })?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return Err(io::Error::other("另一个服务管理操作正在进行"));
+        return Err(io::Error::other(tr::management_busy()));
     }
     let cmd = wide(format!("\"{}\" --service", installed()?.display()));
     let manager = Service::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
@@ -875,7 +858,7 @@ pub fn manage(role: &Role) -> Result<()> {
         Setup::Existing | Setup::Create => {}
         Setup::Done => return Ok(()),
         Setup::Missing => {
-            return Err(io::Error::other("系统服务已不存在，没有做任何更改。"));
+            return Err(io::Error::other(tr::already_removed()));
         }
     }
     if let Some(ref service) = svc {

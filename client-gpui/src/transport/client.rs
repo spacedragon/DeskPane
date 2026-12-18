@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -265,7 +266,7 @@ impl HostSessionClient {
                 || (transport_kind != TransportKind::Iroh && record.host_id.starts_with(deskpane_iroh::PREFIX))
             {
                 emit(HostClientEvent::Disconnected {
-                    reason: "主机身份与配对记录不符，请重新配对".into(),
+                    reason: tr::host_identity_changed().into(),
                 })
                 .await;
                 return;
@@ -273,7 +274,7 @@ impl HostSessionClient {
             let iroh_conn = connected.iroh_connection.clone();
             let (mut reader, mut writer) = tokio::io::split(connected.stream);
 
-            let capabilities = if transport_kind == TransportKind::Iroh {
+            let mut capabilities = if transport_kind == TransportKind::Iroh {
                 Capabilities {
                     video_stream: true,
                     audio_stream: true,
@@ -290,6 +291,7 @@ impl HostSessionClient {
             } else {
                 Capabilities::default()
             };
+            capabilities.diagnostic_ids = true;
             let explicit_iroh = explicit && transport_kind == TransportKind::Iroh;
             let hello = WireMessage::v1(MessageBody::Hello(Hello {
                 client_id,
@@ -306,7 +308,7 @@ impl HostSessionClient {
             };
             if let Err(e) = write_res {
                 emit(HostClientEvent::Disconnected {
-                    reason: format!("发送 Hello 失败: {e}"),
+                    reason: tr::hello_send_failed(&e),
                 })
                 .await;
                 return;
@@ -321,19 +323,19 @@ impl HostSessionClient {
                     MessageBody::Welcome(w) => w,
                     MessageBody::Error(err) => {
                         emit(HostClientEvent::HostError {
-                            message: err.message.clone(),
+                            message: tr::peer_message(&err.message).to_owned(),
                             fatal: err.fatal,
                         })
                         .await;
                         emit(HostClientEvent::Disconnected {
-                            reason: format!("Host 拒绝连接: {}", err.message),
+                            reason: tr::host_refused(tr::peer_message(&err.message)),
                         })
                         .await;
                         return;
                     }
                     other => {
                         emit(HostClientEvent::Disconnected {
-                            reason: format!("握手响应异常: {other:?}"),
+                            reason: tr::handshake_unexpected(format!("{other:?}")),
                         })
                         .await;
                         return;
@@ -341,21 +343,21 @@ impl HostSessionClient {
                 },
                 Ok(Ok(None)) => {
                     emit(HostClientEvent::Disconnected {
-                        reason: "Host 在握手期间关闭连接".to_string(),
+                        reason: tr::host_closed_handshake().to_string(),
                     })
                     .await;
                     return;
                 }
                 Ok(Err(e)) => {
                     emit(HostClientEvent::Disconnected {
-                        reason: format!("读取握手响应失败: {e}"),
+                        reason: tr::handshake_read_failed(&e),
                     })
                     .await;
                     return;
                 }
                 Err(_) => {
                     emit(HostClientEvent::Disconnected {
-                        reason: "等待 Host Welcome 超时".to_string(),
+                        reason: tr::welcome_timeout().to_string(),
                     })
                     .await;
                     return;
@@ -450,7 +452,7 @@ impl HostSessionClient {
                             if let MessageBody::InputEvent(ev) = &msg.body { input_times.lock().sent(ev.seq); }
                             let video_start = matches!(msg.body, MessageBody::StartStream(_)).then(Instant::now);
                             if let Err(e) = write_message(&mut writer, &msg).await {
-                                disconnect_reason = format!("发送失败: {e}");
+                                disconnect_reason = tr::send_failed(&e);
                                 emit(HostClientEvent::Disconnected {
                                     reason: disconnect_reason,
                                 })
@@ -486,7 +488,7 @@ impl HostSessionClient {
                     }
                     _ = watchdog_timer.tick() => {
                         if last_rx.elapsed() > heartbeat_timeout {
-                            disconnect_reason = "Host 心跳超时，连接已断开".to_string();
+                            disconnect_reason = tr::heartbeat_timeout().to_string();
                             break;
                         }
                     }
@@ -540,13 +542,13 @@ impl HostSessionClient {
                                     }
                                     MessageBody::Error(err) => {
                                         let fatal = err.fatal;
-                                        let msg_text = err.message.clone();
+                                        let msg_text = tr::peer_message(&err.message).to_owned();
                                         emit(HostClientEvent::HostError {
-                                            message: err.message,
+                                            message: msg_text.clone(),
                                             fatal,
                                         }).await;
                                         if fatal {
-                                            disconnect_reason = format!("Host 错误: {msg_text}");
+                                            disconnect_reason = tr::host_error(&msg_text);
                                             break;
                                         }
                                     }
@@ -554,11 +556,11 @@ impl HostSessionClient {
                                 }
                             }
                             Ok(None) => {
-                                disconnect_reason = "Host 已关闭连接".to_string();
+                                disconnect_reason = tr::host_closed_connection().to_string();
                                 break;
                             }
                             Err(e) => {
-                                disconnect_reason = format!("连接中断: {e}");
+                                disconnect_reason = tr::connection_lost(&e);
                                 break;
                             }
                         }
@@ -697,7 +699,7 @@ async fn perform_pairing(
         && (!target.address.starts_with(deskpane_iroh::PREFIX)
             || target.expected_fingerprint.is_none())
     {
-        return Err("请重新选择局域网设备".into());
+        return Err(tr::reselect_lan_device().into());
     }
     let first = pair_once(&*transport, &target, &client_id, &client_name, &mode).await?;
     // Only a pinned peer's explicit pre-review failure is safe to redial.
@@ -764,31 +766,31 @@ async fn pair_once(
             let c = connected
                 .iroh_connection
                 .as_ref()
-                .ok_or("无法核对局域网连接")?;
+                .ok_or(tr::lan_unverifiable())?;
             if c.remote_id().to_string() != cert_fingerprint
                 || target.expected_fingerprint.as_ref() != Some(&cert_fingerprint)
             {
-                return Err("主机身份不符，请重新发现".into());
+                return Err(tr::lan_identity_changed().into());
             }
             let sa =
-                deskpane_iroh::approval::direct(c).ok_or("局域网直连已中断，请重新发现设备")?;
+                deskpane_iroh::approval::direct(c).ok_or(tr::lan_direct_lost())?;
             let addr = deskpane_iroh::parse_ticket(
                 target
                     .address
                     .strip_prefix(deskpane_iroh::PREFIX)
-                    .ok_or("请重新发现设备")?,
+                    .ok_or(tr::rediscover_device())?,
             )?;
             if addr.id != c.remote_id()
                 || !addr.ip_addrs().any(|a| *a == sa)
                 || !deskpane_iroh::approval::nearby(sa.ip())
             {
-                return Err("局域网直连地址不符，请重新发现设备".into());
+                return Err(tr::lan_address_mismatch().into());
             }
             lan_path = Some((c, sa));
             let tag = deskpane_iroh::approval::send(&mut connected.stream, c, client_name).await?;
             tx.send(HostClientEvent::PairWaiting(*generation, tag))
                 .await
-                .map_err(|_| "已取消配对")?;
+                .map_err(|_| tr::pairing_cancelled_here())?;
         }
         PairMode::Code(pairing_code) => {
             let clean_code: String = pairing_code
@@ -798,7 +800,7 @@ async fn pair_once(
                 .collect();
 
             if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("请输入 6 位数字配对码".into());
+                return Err(tr::enter_six_digits().into());
             }
             let req = WireMessage::v1(MessageBody::PairRequest(PairRequest {
                 client_id: connected.client_id(client_id.to_owned()),
@@ -807,7 +809,7 @@ async fn pair_once(
             }));
             write_message(&mut connected.stream, &req)
                 .await
-                .map_err(|e| format!("发送配对请求失败: {e}"))?;
+                .map_err(|e| tr::pair_send_failed(&e))?;
         }
     }
     let response =
@@ -815,18 +817,18 @@ async fn pair_once(
     let msg = if let Some((conn, addr)) = lan_path {
         tokio::select! {
             biased;
-            _ = deskpane_iroh::approval::path_lost(conn, addr) => return Err("局域网直连已中断或变化，未收到配对结果，请检查主机和网络后重新发现".into()),
+            _ = deskpane_iroh::approval::path_lost(conn, addr) => return Err(tr::lan_path_lost().into()),
             result = response => result,
         }
     } else {
         response.await
     }
-    .map_err(|_| "等待 Host 配对确认超时".to_string())?
-    .map_err(|e| format!("读取配对响应失败: {e}"))?
+    .map_err(|_| tr::pair_confirm_timeout().to_string())?
+    .map_err(|e| tr::pair_read_failed(&e))?
     .ok_or_else(|| if target.lan_approval {
-        "局域网配对连接提前关闭，未收到审批结果，请检查主机服务和直连网络后重新发现".to_string()
+        tr::lan_pair_closed_early().to_string()
     } else {
-        "Host 在配对完成前关闭了连接".to_string()
+        tr::host_closed_before_paired().to_string()
     })?;
 
     match msg.body {
@@ -835,7 +837,7 @@ async fn pair_once(
             host_id: if connected.transport_kind == TransportKind::Iroh {
                 format!("iroh:{cert_fingerprint}")
             } else if resp.host_id.starts_with(deskpane_iroh::PREFIX) {
-                return Err("TLS Host 身份无效".into());
+                return Err(tr::tls_identity_invalid().into());
             } else {
                 resp.host_id
             },
@@ -844,7 +846,7 @@ async fn pair_once(
             cert_fingerprint,
             reason: resp.reason,
         }),
-        _ => Err("收到异常配对响应，请检查 Host 版本".into()),
+        _ => Err(tr::pair_reply_unexpected().into()),
     }
 }
 
@@ -852,9 +854,9 @@ async fn pair_once(
 pub fn format_display_label(index: usize, disp: &DisplayInfo) -> String {
     let clean_name = disp.name.trim_start_matches("\\\\.\\");
     if clean_name.is_empty() {
-        format!("显示器 {}", index + 1)
+        tr::display_number(index + 1)
     } else {
-        format!("显示器 {} ({clean_name})", index + 1)
+        tr::display_number_name(index + 1, clean_name)
     }
 }
 

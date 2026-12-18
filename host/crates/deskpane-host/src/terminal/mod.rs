@@ -151,6 +151,7 @@ where
             mouse_relative: false,
             clipboard_text: false,
             terminal: true,
+            diagnostic_ids: hello.capabilities.diagnostic_ids,
             ..Default::default()
         },
         heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -351,7 +352,11 @@ async fn write_client<W: AsyncWrite + Unpin>(
             let message = WireMessage::v1(MessageBody::TerminalExit(TerminalExit {
                 session_id: instance.id.clone(),
                 exit_code: exit.exit_code,
-                reason: exit.reason,
+                reason: deskpane_i18n::session_diagnostic(
+                    &exit.reason,
+                    hello.capabilities.diagnostic_ids,
+                )
+                .into(),
             }));
             let _ = write_message(&mut writer, &message).await;
             return End::Exited;

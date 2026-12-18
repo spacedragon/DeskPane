@@ -1,0 +1,3 @@
+"NSCameraUsageDescription" = "DeskPane 需要存取擷取卡以顯示遠端螢幕。";
+"NSMicrophoneUsageDescription" = "DeskPane 需要存取擷取卡的音訊輸入以播放遠端聲音。";
+"NSLocalNetworkUsageDescription" = "DeskPane 需要探索附近的主機並連線到已配對的裝置。";

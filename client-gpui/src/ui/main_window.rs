@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use super::preferences::{self, Surface};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -16,7 +17,7 @@ use crate::model::store::{CaptureInput, PairedHostRecord, format_fingerprint_sho
 use crate::ui::controller::{AppController, NoticeLevel, transport_kind_for_host};
 use crate::ui::local_host::{LocalHostEvent, LocalHostPanel};
 use crate::ui::theme::{
-    deskpane_logo, format_duration_zh, format_relative_time_zh, status_dot, tokens,
+    deskpane_logo, format_duration, format_relative_time, status_dot, tokens,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,32 +163,32 @@ fn device_actions<V: 'static>(
         .items_center()
         .child(button(
             "qa-view-only",
-            "仅观看",
-            "观看画面，不转发键鼠输入",
+            tr::view_only(),
+            tr::view_only_hint(),
             LucideIcon::Eye,
             Some(DeviceAction::Watch),
         ))
         .child(divider())
         .child(button(
             "qa-terminal",
-            "终端",
-            "打开此设备的独立多标签终端",
+            tr::terminal(),
+            tr::terminal_hint(),
             LucideIcon::SquareTerminal,
             Some(DeviceAction::Terminal),
         ))
         .child(divider())
         .child(button(
             "qa-files",
-            "文件传输",
-            "即将推出",
+            tr::file_transfer(),
+            tr::coming_soon(),
             LucideIcon::ArrowUpDown,
             None,
         ))
         .child(divider())
         .child(button(
             "device-settings",
-            "设备设置",
-            "视频源、显示器、音频、剪贴板和远程控制",
+            tr::device_settings(),
+            tr::settings_hint(),
             LucideIcon::Settings,
             Some(DeviceAction::Settings),
         ))
@@ -231,7 +232,7 @@ fn network_hint(ctrl: &AppController) -> Option<String> {
     if let Some(missing) = ctrl.missing_source(Surface::Settings) {
         return Some(
             if ctrl.video_availability(Surface::Settings).is_selectable() {
-                format!("{missing}，也可切换到网络视频")
+                tr::missing_switch(&missing)
             } else {
                 missing
             },
@@ -239,7 +240,7 @@ fn network_hint(ctrl: &AppController) -> Option<String> {
     }
     match ctrl.video_availability(Surface::Settings) {
         NetworkVideoAvailability::Unavailable { reason } => {
-            Some(format!("网络视频不可用 · {reason}"))
+            Some(tr::video_unavailable(&reason))
         }
         NetworkVideoAvailability::ReadyOnConnect { .. }
             if ctrl.selected_router().active_video_device_id.as_deref()
@@ -247,9 +248,9 @@ fn network_hint(ctrl: &AppController) -> Option<String> {
         {
             let prefs = ctrl.profile(Surface::Settings);
             if let Some(name) = &prefs.capture_name {
-                Some(format!("进入桌面时使用网络音视频 · 已记住采集卡「{name}」"))
+                Some(tr::remembered_card(name))
             } else {
-                Some("进入桌面时自动连接视频和音频".into())
+                Some(tr::auto_av().into())
             }
         }
         _ => None,
@@ -263,20 +264,20 @@ impl MainWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设备"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::search_devices()));
         let pair_ticket_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴主机的连接码"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr::paste_ticket()));
         let pair_addr_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("例如 192.168.1.20 或 100.64.0.20"));
+            .new(|cx| InputState::new(window, cx).placeholder(tr::address_hint()));
         let pair_port_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("39450")
                 .default_value("39450")
         });
         let pair_code_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("6 位配对码（如 123456）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr::pairing_code_hint()));
         let pair_fp_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("可选：SHA-256 证书指纹（留空则配对时固定）")
+            InputState::new(window, cx).placeholder(tr::fingerprint_hint())
         });
 
         let (audio_volume_slider, ctrl_obs, vol_sub) =
@@ -308,7 +309,7 @@ impl MainWindowView {
             window,
             |this, _, LocalHostEvent::Controlled(name), window, cx| {
                 let outgoing = this.controller.update(cx, |ctrl, cx| {
-                    ctrl.push_session_toast(NoticeLevel::Warning, format!("「{name}」开始控制本机"));
+                    ctrl.push_session_toast(NoticeLevel::Warning, tr::control_started(name));
                     cx.notify();
                     ctrl.session_window.is_some()
                 });
@@ -438,12 +439,12 @@ impl MainWindowView {
                         .get(&id)
                         .map(|host| (format!("iroh:{}", host.ticket), 0, Some(id.to_string())))
                 })
-                .ok_or("请选择局域网中的主机"),
+                .ok_or(tr::choose_lan()),
             PairMethod::Ticket => {
                 let raw = self.pair_ticket_input.read(cx).value().trim().to_string();
                 deskpane_iroh::parse_ticket(&raw)
                     .map(|_| (format!("iroh:{raw}"), 0, None))
-                    .map_err(|_| "无法识别连接码，请从主机重新复制")
+                    .map_err(|_| tr::invalid_ticket())
             }
             PairMethod::Manual => {
                 let addr = self.pair_addr_input.read(cx).value().trim().to_string();
@@ -457,7 +458,7 @@ impl MainWindowView {
                     {
                         Ok((addr, port, (!fp.is_empty()).then_some(fp)))
                     }
-                    _ => Err("请填写有效的主机地址与端口"),
+                    _ => Err(tr::invalid_address()),
                 }
             }
         };
@@ -468,7 +469,7 @@ impl MainWindowView {
                     ctrl.start_pairing(addr, port, None, fp)
                 }
                 Ok(_) if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) => {
-                    ctrl.pairing_status = Some(Err("请输入 6 位数字配对码".into()));
+                    ctrl.pairing_status = Some(Err(tr::enter_six_digits().into()));
                 }
                 Ok((addr, port, fp)) => ctrl.start_pairing(addr, port, Some(code), fp),
             }
@@ -541,15 +542,15 @@ impl MainWindowView {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(tokens::MUTED_FG))
-                            .child("我的设备"),
+                            .child(tr::my_devices()),
                     )
                     .child(
                         Button::new("btn-pair-plus")
-                            .accessibility_label("配对新设备")
+                            .accessibility_label(tr::pair_new_device())
                             .icon(Icon::new(LucideIcon::Plus).size(px(14.0)))
                             .ghost()
                             .xsmall()
-                            .tooltip("配对新设备")
+                            .tooltip(tr::pair_new_device())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_pair_modal(cx);
                             })),
@@ -571,7 +572,7 @@ impl MainWindowView {
                                 .py(px(8.0))
                                 .text_size(px(12.0))
                                 .text_color(rgb(tokens::MUTED_FG))
-                                .child("暂无已配对设备，点击 + 配对"),
+                                .child(tr::no_devices()),
                         )
                     })
                     .children(hosts.into_iter().map(|host| {
@@ -641,7 +642,7 @@ impl MainWindowView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb(tokens::MUTED_FG))
-                                    .child("待机")
+                                    .child(tr::standby())
                                     .into_any_element()
                             })
                     })),
@@ -656,14 +657,14 @@ impl MainWindowView {
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(tokens::MUTED_FG))
-                    .child("连接"),
+                    .child(tr::connect()),
             )
             .child(
                 div().flex().flex_col().gap(px(2.0)).child(
                     div()
                         .id("nav-connect-by-addr")
                         .role(Role::Button)
-                        .aria_label("通过地址连接")
+                        .aria_label(tr::by_address())
                         .tab_index(0)
                         .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
                         .h(px(36.0))
@@ -683,7 +684,7 @@ impl MainWindowView {
                                 .size(px(16.0))
                                 .text_color(rgb(tokens::SECONDARY_FG)),
                         )
-                        .child("通过地址连接"),
+                        .child(tr::by_address()),
                 ),
             )
             .child(div().flex_1())
@@ -708,7 +709,7 @@ impl MainWindowView {
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(tokens::MUTED_FG))
-                        .child("本机"),
+                        .child(tr::this_computer()),
                 )
                 .child(
                     div()
@@ -735,7 +736,7 @@ impl MainWindowView {
                                 .size(px(16.0))
                                 .text_color(rgb(tokens::SECONDARY_FG)),
                         )
-                        .child(div().flex_1().child("本机被控"))
+                        .child(div().flex_1().child(tr::remote_access()))
                         .children(tag.map(|tag| {
                             div()
                                 .px(px(6.0))
@@ -773,17 +774,17 @@ impl MainWindowView {
             .find(|d| Some(&d.id) == router.active_video_device_id.as_ref());
         let active_video_name = active_video_dev
             .as_ref()
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "未选择视频源".to_string());
+            .map(|d| d.display_name().to_owned())
+            .unwrap_or_else(|| tr::no_source().to_string());
         let network_selected =
             router.is_network_selected(&ctrl.video_availability(Surface::Settings));
         let network_active = router.network_video_active;
         let audio_detail = if network_selected && !network_active && !host_link.is_connecting() {
-            "连接后启用 · 48 kHz".to_string()
+            tr::audio_on_link().to_string()
         } else if !ctrl.selected_is_live() {
-            "进入桌面后启用".into()
+            tr::on_open().into()
         } else {
-            ctrl.main_audio_detail_zh()
+            ctrl.main_audio_detail()
         };
         let notices_count = ctrl.notices.len();
         let session_open = ctrl.is_session_open();
@@ -791,50 +792,50 @@ impl MainWindowView {
 
         let (status_bg, status_fg, status_dot_hex, status_text) = match (&selected_host, &host_link)
         {
-            (None, _) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, "未配对"),
+            (None, _) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, tr::unpaired()),
             (Some(_), HostLink::Connected { .. }) => (
                 tokens::SUCCESS_TAG_BG,
                 tokens::SUCCESS_TAG_FG,
                 tokens::SUCCESS,
-                "在线",
+                tr::online(),
             ),
             (Some(_), HostLink::Connecting) => (
                 tokens::WARNING_BG,
                 tokens::WARNING_FG,
                 tokens::WARNING,
-                "连接中",
+                tr::connecting(),
             ),
             (Some(_), HostLink::Disconnected) if last_error.is_some() => {
-                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, "连接失败")
+                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, tr::connection_failed())
             }
-            (Some(_), HostLink::Disconnected) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, "待机"),
+            (Some(_), HostLink::Disconnected) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, tr::standby()),
             (Some(_), HostLink::Error(_)) => {
-                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, "连接失败")
+                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, tr::connection_failed())
             }
         };
 
         let host_title = selected_host
             .as_ref()
-            .map_or_else(|| "本地预览".to_string(), |h| h.host_name.clone());
+            .map_or_else(|| tr::local_preview().to_string(), |h| h.host_name.clone());
         let source = if network_selected {
-            "网络视频".to_string()
+            tr::network_video().to_string()
         } else {
             active_video_name
         };
         let video_spec_line = if !ctrl.selected_is_live() {
-            format!("{source} · 请先退出另一台设备的会话")
+            tr::exit_other(&source)
         } else if ctrl.awaiting_desktop {
-            "正在确认主机是否共享桌面…".into()
+            tr::checking_desktop().into()
         } else if selected_host.as_ref().is_some_and(|h| {
             ctrl.cached_displays_by_host.get(&h.host_id).is_some_and(Vec::is_empty)
         }) && last_error.is_none() {
-            "Host 未共享桌面 · 可单独打开终端，需 Host 授权".into()
+            tr::terminal_only().into()
         } else if let Some(missing) = ctrl.missing_source(Surface::Settings) {
             missing
         } else if selected_host.is_none() {
-            "进入桌面或使用终端前需配对设备，采集卡可直接观看".to_string()
+            tr::pair_for_desktop().to_string()
         } else if last_error.is_some() && !host_link.is_connected() && !host_link.is_connecting() {
-            "连接失败，请确认主机在线后重试".to_string()
+            tr::check_online().to_string()
         } else if network_selected && !network_active {
             format!("{display_label} · {source}")
         } else if let VideoSignal::Signal {
@@ -843,7 +844,7 @@ impl MainWindowView {
         {
             format!("{source} · {width} × {height} · {fps:.0} Hz")
         } else {
-            format!("{source} · 等待视频信号")
+            tr::waiting_signal(&source)
         };
 
         let preview_pb = if !ctrl.selected_is_live()
@@ -908,11 +909,11 @@ impl MainWindowView {
                             .min_w_0().truncate().child(host_title),
                     )
                     .when(selected_host.is_some(), |row| row.child(
-                        Button::new("btn-device-more").accessibility_label("设备操作")
+                        Button::new("btn-device-more").accessibility_label(tr::device_actions())
                             .icon(Icon::new(LucideIcon::Ellipsis).size(px(16.0)))
                             .ghost()
                             .small()
-                            .tooltip("设备操作")
+                            .tooltip(tr::device_actions())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_popover(OpenPopover::DeviceMore, cx);
                             }))),
@@ -921,7 +922,7 @@ impl MainWindowView {
                     .when(session_open, |row| row.child(
                         Button::new("btn-open-session-window")
                             .icon(Icon::new(LucideIcon::AppWindow).size(px(16.0)))
-                            .label(if ctrl.awaiting_desktop { "取消连接" } else { "返回会话" })
+                            .label(if ctrl.awaiting_desktop { tr::cancel_connection() } else { tr::return_session() })
                             .ghost()
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -935,11 +936,11 @@ impl MainWindowView {
                             })),
                     ))
                     .child(
-                        Button::new("btn-notifications").accessibility_label("通知")
+                        Button::new("btn-notifications").accessibility_label(tr::notifications())
                             .icon(Icon::new(LucideIcon::Bell).size(px(18.0)))
                             .ghost()
                             .small()
-                            .tooltip(format!("通知 ({notices_count})"))
+                            .tooltip(tr::count_notifications(notices_count))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_popover(OpenPopover::Notifications, cx);
                             })),
@@ -1004,7 +1005,7 @@ impl MainWindowView {
                                                 div()
                                                     .id("btn-enter-desktop")
                                                     .role(Role::Button)
-                                                    .aria_label("进入桌面")
+                                                    .aria_label(tr::open_desktop())
                                                     .tab_index(0)
                                                     .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
                                                     .h(px(48.0))
@@ -1030,7 +1031,7 @@ impl MainWindowView {
                                                             this.controller.update(cx, |ctrl, cx| {
                                                                 ctrl.push_notice(
                                                                     NoticeLevel::Info,
-                                                                    "请先配对主机，或点击「仅观看」预览采集卡画面"
+                                                                    tr::preview_card()
                                                                         .to_string(),
                                                                 );
                                                                 cx.notify();
@@ -1045,7 +1046,7 @@ impl MainWindowView {
                                                             );
                                                         });
                                                     }))
-                                                    .child("进入桌面")
+                                                    .child(tr::open_desktop())
                                                     .child(
                                                         Icon::new(LucideIcon::ArrowRight)
                                                             .size(px(18.0))
@@ -1077,9 +1078,9 @@ impl MainWindowView {
                                 &audio,
                                 (
                                     if network_selected || audio.is_network_audio() {
-                                        "网络音频"
+                                        tr::network_audio()
                                     } else {
-                                        "音频直通"
+                                        tr::passthrough()
                                     },
                                     audio_detail.as_str(),
                                 ),
@@ -1106,12 +1107,12 @@ impl MainWindowView {
                 let rtt_part = match link {
                     HostLink::Connected {
                         rtt_ms: Some(ms), ..
-                    } => format!(" · 延迟 {ms} ms"),
-                    HostLink::Connected { rtt_ms: None, .. } => " · 已连接".to_string(),
-                    HostLink::Connecting => " · 连接中…".to_string(),
-                    HostLink::Disconnected if last_error.is_some() => " · 连接失败".to_string(),
-                    HostLink::Disconnected => " · 待机".to_string(),
-                    HostLink::Error(_) => " · 连接失败".to_string(),
+                    } => tr::latency_suffix(ms),
+                    HostLink::Connected { rtt_ms: None, .. } => tr::connected_suffix().to_string(),
+                    HostLink::Connecting => tr::connecting_suffix().to_string(),
+                    HostLink::Disconnected if last_error.is_some() => tr::failed_suffix().to_string(),
+                    HostLink::Disconnected => tr::standby_suffix().to_string(),
+                    HostLink::Error(_) => tr::failed_suffix().to_string(),
                 };
                 if kind == crate::model::state::TransportKind::Iroh {
                     (
@@ -1121,16 +1122,16 @@ impl MainWindowView {
                     )
                 } else {
                     (
-                        format!("{} · {}", h.route_label(), kind.label_zh()),
+                        format!("{} · {}", h.route_label(), kind.label()),
                         format_fingerprint_short(&h.cert_fingerprint),
                         format!("v1 · TLS 1.3{rtt_part}"),
                     )
                 }
             }
             None => (
-                "未配对设备".to_string(),
+                tr::unpaired_label().to_string(),
                 "—".to_string(),
-                "v1 · QUIC 或 TLS / TCP".to_string(),
+                tr::protocol_v1().to_string(),
             ),
         };
         let last_err_owned = last_error.map(ToString::to_string);
@@ -1143,7 +1144,7 @@ impl MainWindowView {
                 .text_size(px(13.0))
                 .child(
                     div()
-                        .w(px(76.0))
+                        .w(px(96.0))
                         .flex_shrink_0()
                         .text_color(rgb(tokens::MUTED_FG))
                         .child(label),
@@ -1152,7 +1153,7 @@ impl MainWindowView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .when(mono, |el| el.truncate())
                         .text_color(rgb(tokens::FG))
                         .when(mono, |el| el.font_family(crate::ui::chrome::MONOSPACE).text_size(px(12.0)))
                         .child(value),
@@ -1175,17 +1176,17 @@ impl MainWindowView {
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(tokens::FG))
-                    .child("连接信息"),
+                    .child(tr::connection_info()),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(row("地址", addr_val, false))
-                    .child(row("主机身份", fp_val, true))
+                    .child(row(tr::address(), addr_val, false))
+                    .child(row(tr::identity(), fp_val, true))
                     .child(row(audio_row.0, audio_row.1.to_string(), false))
-                    .child(row("协议", proto_val, false)),
+                    .child(row(tr::protocol(), proto_val, false)),
             )
             .when_some(last_err_owned, |card, err_msg| {
                 card.child(
@@ -1207,7 +1208,7 @@ impl MainWindowView {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .child(format!("上次连接失败：{err_msg}")),
+                                .child(tr::last_failure(&err_msg)),
                         )
                         .child(
                             div()
@@ -1279,13 +1280,13 @@ impl MainWindowView {
                             .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(tokens::FG))
-                            .child("最近会话"),
+                            .child(tr::recent_sessions()),
                     )
                     .child(
                         div()
                             .text_size(px(13.0))
                             .text_color(rgb(tokens::PRIMARY))
-                            .child("本机记录"),
+                            .child(tr::local_history()),
                     ),
             )
             .child(
@@ -1298,7 +1299,7 @@ impl MainWindowView {
                         col.child(
                             div()
                                 .text_color(rgb(tokens::MUTED_FG))
-                                .child("暂无会话记录，点击“进入桌面”开始远程会话"),
+                                .child(tr::empty_history()),
                         )
                     })
                     .children(sessions.iter().map(|entry| {
@@ -1308,13 +1309,13 @@ impl MainWindowView {
                             .justify_between()
                             .child(div().text_color(rgb(tokens::FG)).child(format!(
                                 "{} · {}",
-                                format_relative_time_zh(entry.started_at_unix),
-                                entry.mode_label
+                                format_relative_time(entry.started_at_unix),
+                                tr::history_mode(&entry.mode_label)
                             )))
                             .child(
                                 div()
                                     .text_color(rgb(tokens::MUTED_FG))
-                                    .child(format_duration_zh(entry.duration_secs)),
+                                    .child(format_duration(entry.duration_secs)),
                             )
                     })),
             )
@@ -1324,9 +1325,9 @@ impl MainWindowView {
         let ctrl = self.controller.read(cx);
         let audio = ctrl.selected_audio();
         let audio_summary = if ctrl.selected_is_live() {
-            ctrl.main_audio_summary_zh()
+            ctrl.main_audio_summary()
         } else {
-            "下次使用这台设备时生效".into()
+            tr::next_use().into()
         };
         let recv = ctrl.received_frames;
         let pres = ctrl.presented_frames;
@@ -1334,8 +1335,7 @@ impl MainWindowView {
         let render_fps = ctrl.render_fps;
         let cap_fps = ctrl.capture_fps;
         let frame_info = ctrl.current_frame.as_ref().map(|f| {
-            format!(
-                "{}×{} · {} · handoff {} µs",
+            tr::frame_details(
                 f.width,
                 f.height,
                 crate::bridge::format_fourcc(f.pixel_format),
@@ -1375,12 +1375,12 @@ impl MainWindowView {
                         div()
                             .text_size(px(18.0))
                             .font_weight(FontWeight::BOLD)
-                            .truncate().child(format!("{} · 采集与音频详情", ctrl.selected_host().map_or("本地预览", |h| &h.host_name))),
+                            .truncate().child(tr::capture_title(ctrl.selected_host().map_or(tr::local_preview(), |h| &h.host_name))),
                     )
                     .child(div().flex_1())
                     .child(
                         Button::new("back-settings")
-                            .label("返回设备设置")
+                            .label(tr::back_settings())
                             .small()
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1390,7 +1390,7 @@ impl MainWindowView {
                     )
                     .child(
                         Button::new("btn-refresh-audio")
-                            .label("刷新设备")
+                            .label(tr::refresh_devices())
                             .small()
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1425,23 +1425,23 @@ impl MainWindowView {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
                                     .justify_between()
                                     .child(
                                         div()
                                             .text_size(px(15.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("视频源"),
+                                            .child(tr::video_source()),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.0))
                                             .font_family(crate::ui::chrome::MONOSPACE)
                                             .text_color(rgb(tokens::MUTED_FG))
-                                            .when(ctrl.selected_is_live(), |d| d.child(format!(
-                                                "{} | {:.1}/{:.1} fps | rx:{recv} show:{pres} drop:{drop_cnt}",
-                                                frame_info.unwrap_or_else(|| "等待首帧".to_string()),
-                                                render_fps,
-                                                cap_fps
+                                            .when(ctrl.selected_is_live(), |d| d.child(tr::frame_stats(
+                                                frame_info.unwrap_or_else(|| tr::waiting_frame().to_string()),
+                                                render_fps, cap_fps, recv, pres, drop_cnt
                                             ))),
                                     ),
                             )
@@ -1467,14 +1467,14 @@ impl MainWindowView {
                                         div()
                                             .text_size(px(15.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("音频"),
+                                            .child(tr::audio()),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(rgb(tokens::SECONDARY_FG))
                                             .child(if audio.is_running {
-                                                format!("{audio_summary} · 延迟 {lat_ms:.1} ms")
+                                                tr::audio_delay(&audio_summary, lat_ms)
                                             } else {
                                                 audio_summary
                                             }),
@@ -1496,7 +1496,7 @@ impl MainWindowView {
                                                     .text_size(px(12.0))
                                                     .font_family(crate::ui::chrome::MONOSPACE)
                                                     .text_color(rgb(tokens::MUTED_FG))
-                                                    .child(format!("输入峰值: {in_db:.1} dBFS")),
+                                                    .child(tr::input_peak(in_db)),
                                             )
                                             .child(
                                                 div()
@@ -1524,7 +1524,7 @@ impl MainWindowView {
                                                     .text_size(px(12.0))
                                                     .font_family(super::chrome::MONOSPACE)
                                                     .text_color(rgb(tokens::MUTED_FG))
-                                                    .child(format!("输出峰值: {out_db:.1} dBFS")),
+                                                    .child(tr::output_peak(out_db)),
                                             )
                                             .child(
                                                 div()
@@ -1553,7 +1553,7 @@ impl MainWindowView {
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(rgb(tokens::MUTED_FG))
-                                            .child("采集卡音频输入"),
+                                            .child(tr::card_input()),
                                     )
                                     .child(
                                         div()
@@ -1562,7 +1562,7 @@ impl MainWindowView {
                                             .gap(px(6.0))
                                             .child(
                                                 Button::new("ain-auto")
-                                                    .label("自动跟随采集卡")
+                                                    .label(tr::follow_card())
                                                     .xsmall()
                                                     .when(audio.input_selection_mode == "auto", |b| {
                                                         b.primary()
@@ -1579,7 +1579,7 @@ impl MainWindowView {
                                             )
                                             .child(
                                                 Button::new("ain-off")
-                                                    .label("关闭")
+                                                    .label(tr::off())
                                                     .xsmall()
                                                     .when(audio.input_selection_mode == "off", |b| {
                                                         b.primary()
@@ -1626,7 +1626,7 @@ impl MainWindowView {
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(rgb(tokens::MUTED_FG))
-                                            .child("音频输出"),
+                                            .child(tr::audio_output()),
                                     )
                                     .child(
                                         div()
@@ -1635,7 +1635,7 @@ impl MainWindowView {
                                             .gap(px(6.0))
                                             .child(
                                                 Button::new("aout-default")
-                                                    .label("系统默认")
+                                                    .label(tr::system_default())
                                                     .xsmall()
                                                     .when(
                                                         audio.output_selection_mode
@@ -1691,11 +1691,11 @@ impl MainWindowView {
                                             div()
                                                 .text_size(px(12.0))
                                                 .text_color(rgb(tokens::WARNING_FG))
-                                                .child("缺少麦克风权限，无法采集 USB 音频。请在系统设置授权后点击重试。"),
+                                                .child(tr::mic_required()),
                                         )
                                         .child(
                                             Button::new("btn-retry-mic")
-                                                .label("重试权限")
+                                                .label(tr::retry_permission())
                                                 .xsmall()
                                                 .primary()
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1746,7 +1746,7 @@ impl MainWindowView {
             .child(
                 Button::new("btn-audio-mute")
                     .label({
-                        let action = if audio.is_muted_pref { "取消静音" } else { "静音" };
+                        let action = if audio.is_muted_pref { tr::unmute() } else { tr::mute() };
                         if self.controller.read(cx).selected_is_live() {
                             format!("{action} ({})", super::chrome::MUTE.label)
                         } else {
@@ -1775,13 +1775,13 @@ impl MainWindowView {
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb(tokens::MUTED_FG))
-                            .child(format!("音量 {}%", (audio.volume * 100.0).round() as u32)),
+                            .child(tr::volume_value((audio.volume * 100.0).round() as u32)),
                     )
                     .child(
                         div().flex_1().child(
                             Slider::new(&self.audio_volume_slider)
                                 .bg(rgb(tokens::PRIMARY))
-                                .accessibility_label("音量"),
+                                .accessibility_label(tr::volume()),
                         ),
                     ),
             )
@@ -1794,12 +1794,12 @@ impl MainWindowView {
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb(tokens::SECONDARY_FG))
-                            .child("窗口失焦静音"),
+                            .child(tr::mute_unfocused()),
                     )
                     .child(
                         Switch::new("sw-mute-inactive")
                             .color(rgb(0x3b82f6))
-                            .accessibility_label("窗口失焦静音")
+                            .accessibility_label(tr::mute_unfocused())
                             .checked(audio.mute_when_window_inactive)
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 let v = *checked;
@@ -1845,15 +1845,12 @@ impl MainWindowView {
                             .text_size(px(18.0))
                             .font_weight(FontWeight::BOLD)
                             .truncate()
-                            .child(format!(
-                                "{} · 设备设置",
-                                ctrl.selected_host().map_or("本地预览", |h| &h.host_name)
-                            )),
+                            .child(tr::settings_title(ctrl.selected_host().map_or(tr::local_preview(), |h| &h.host_name))),
                     )
                     .child(div().flex_1())
                     .child(
                         Button::new("back-device")
-                            .label("返回主页")
+                            .label(tr::back_home())
                             .small()
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1875,17 +1872,44 @@ impl MainWindowView {
                     .gap(px(20.0))
                     .child(
                         settings_card()
+                            .child(section_title(LucideIcon::Settings, tr::language())
+                                .child(if ctrl.language_save_failed {
+                                    setting_hint(tr::language_save_failed()).text_color(rgb(tokens::DANGER_FG))
+                                } else {
+                                    setting_hint(tr::restart())
+                                }))
+                            .child(div().flex().flex_wrap().gap_2().children([
+                                ("", tr::system_language()),
+                                ("zh-Hans", tr::simplified()),
+                                ("zh-Hant", tr::traditional()),
+                                ("en", "English"),
+                            ].into_iter().enumerate().map(|(index, (tag, label))| {
+                                Button::new(("language", index))
+                                    .label(label)
+                                    .small()
+                                    .when(tag != ctrl.language(), |b| b.outline())
+                                    .when(tag == ctrl.language(), |b| b.primary())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.controller.update(cx, |c, cx| {
+                                            c.set_language(tag);
+                                            cx.notify();
+                                        });
+                                    }))
+                            }))),
+                    )
+                    .child(
+                        settings_card()
                             .child(
-                                section_title(LucideIcon::Monitor, "显示与剪贴板").when(
+                                section_title(LucideIcon::Monitor, tr::display_clipboard()).when(
                                     !ctrl.selected_is_live(),
                                     |title| {
-                                        title.child(setting_hint("仅保存到此设备，不影响当前会话"))
+                                        title.child(setting_hint(tr::saved_device()))
                                     },
                                 ),
                             )
                             .when(ctrl.selected_host().is_none(), |card| {
                                 card.child(setting_hint(
-                                    "配对后可为每台设备选择显示器并设置剪贴板同步",
+                                    tr::pair_for_display(),
                                 ))
                             })
                             .when_some(ctrl.selected_host(), |card, host| {
@@ -1894,7 +1918,7 @@ impl MainWindowView {
                                         .flex()
                                         .gap(px(16.))
                                         .items_center()
-                                        .child(div().w(px(100.)).flex_shrink_0().child("显示器"))
+                                        .child(div().w(px(100.)).flex_shrink_0().child(tr::display()))
                                         .child(preferences::displays(
                                             &self.controller,
                                             host,
@@ -1907,14 +1931,14 @@ impl MainWindowView {
                                         .flex()
                                         .items_center()
                                         .gap(px(16.))
-                                        .child(div().w(px(100.)).child("剪贴板同步"))
+                                        .child(div().w(px(100.)).child(tr::sync_clipboard()))
                                         .child(setting_hint(
                                             if ctrl.is_host_connected_for(&host.host_id) && !ctrl.desktop_access.clipboard {
-                                                "Host 不支持剪贴板同步"
+                                                tr::no_clipboard()
                                             } else if ctrl.is_host_connected_for(&host.host_id) {
-                                                "同步本机和远程设备间的文本"
+                                                tr::sync_text()
                                             } else {
-                                                "下次连接这台设备时生效"
+                                                tr::next_connection()
                                             },
                                         ))
                                         .child(div().flex_1())
@@ -1930,13 +1954,13 @@ impl MainWindowView {
                     .child(
                         settings_card()
                             .child(
-                                section_title(LucideIcon::Video, "视频与音频")
+                                section_title(LucideIcon::Video, tr::video_audio())
                                     .child(div().flex_1())
                                     .child(
                                         Button::new("capture-details")
                                             .small()
                                             .outline()
-                                            .label("采集与音频详情")
+                                            .label(tr::capture_details())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.nav = SidebarNav::CaptureCard;
                                                 cx.notify();
@@ -1948,7 +1972,7 @@ impl MainWindowView {
                                     .flex()
                                     .gap(px(16.))
                                     .items_center()
-                                    .child(div().w(px(100.)).flex_shrink_0().child("视频源"))
+                                    .child(div().w(px(100.)).flex_shrink_0().child(tr::video_source()))
                                     .child(
                                         div()
                                             .flex_1()
@@ -1983,7 +2007,7 @@ impl MainWindowView {
                                     .py(px(12.0))
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(section_title(LucideIcon::Mouse, "远程控制")),
+                                    .child(section_title(LucideIcon::Mouse, tr::remote_control())),
                             )
                             .child(
                                 div()
@@ -1998,20 +2022,20 @@ impl MainWindowView {
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
-                                            .child("远控时隐藏本地光标")
+                                            .child(tr::hide_cursor_control())
                                             .child(
                                                 div()
                                                     .text_size(px(12.0))
                                                     .text_color(rgb(tokens::MUTED_FG))
                                                     .child(
-                                                        "移出画面、打开控制中心或切换窗口时恢复",
+                                                        tr::restore_cursor(),
                                                     ),
                                             ),
                                     )
                                     .child(
                                         Switch::new("set-hide-cursor")
                                             .color(rgb(0x3b82f6))
-                                            .accessibility_label("远控时隐藏本地光标")
+                                            .accessibility_label(tr::hide_cursor_control())
                                             .checked(hide_cursor)
                                             .on_change(cx.listener(|this, checked, _, cx| {
                                                 let v = *checked;
@@ -2037,18 +2061,18 @@ impl MainWindowView {
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
-                                            .child(format!("转发系统快捷键（{}）", super::chrome::SYSTEM_KEYS))
+                                            .child(tr::forward_keys_hint(super::chrome::SYSTEM_KEYS))
                                             .child(
                                                 div()
                                                     .text_size(px(12.0))
                                                     .text_color(rgb(tokens::MUTED_FG))
-                                                    .child(super::chrome::SYSTEM_KEYS_NOTE),
+                                                    .child(super::chrome::system_keys_note()),
                                             ),
                                     )
                                     .child(
                                         Switch::new("set-fwd-sys")
                                             .color(rgb(0x3b82f6))
-                                            .accessibility_label("转发系统快捷键")
+                                            .accessibility_label(tr::forward_keys())
                                             .checked(forward_sys)
                                             .on_change(cx.listener(|this, checked, _, cx| {
                                                 let v = *checked;
@@ -2074,18 +2098,18 @@ impl MainWindowView {
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
-                                            .child("断线自动重连")
+                                            .child(tr::auto_reconnect())
                                             .child(
                                                 div()
                                                     .text_size(px(12.0))
                                                     .text_color(rgb(tokens::MUTED_FG))
-                                                    .child("会话意外断开后，每 4 秒重试一次"),
+                                                    .child(tr::reconnect_hint()),
                                             ),
                                     )
                                     .child(
                                         Switch::new("set-auto-reconn")
                                             .color(rgb(0x3b82f6))
-                                            .accessibility_label("断线自动重连")
+                                            .accessibility_label(tr::auto_reconnect())
                                             .checked(auto_reconn)
                                             .on_change(cx.listener(|this, checked, _, cx| {
                                                 let v = *checked;
@@ -2113,27 +2137,25 @@ impl MainWindowView {
                                 div()
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("关于此客户端"),
+                                    .child(tr::about_client()),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(rgb(tokens::SECONDARY_FG))
-                                    .child(format!(
-                                        "本机名称：{client_name} · Client ID：{client_id}"
-                                    )),
+                                    .child(tr::client_identity(&client_name, &client_id)),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(rgb(tokens::SECONDARY_FG))
-                                    .child("网络传输 · 直连或自动中继"),
+                                    .child(tr::network_path()),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb(tokens::MUTED_FG))
-                                    .child("配置文件路径：~/.deskpane/client_hosts.json"),
+                                    .child(tr::config_path()),
                             ),
                     ),
             )
@@ -2150,9 +2172,9 @@ impl MainWindowView {
                     .map(str::to_owned)
                     .unwrap_or_else(|| host.route_label());
                 let copy_label = if ticket.is_some() {
-                    "复制连接码"
+                    tr::copy_ticket()
                 } else {
-                    "复制地址"
+                    tr::copy_address()
                 };
                 let host_id = host.host_id.clone();
                 let host_name = host.host_name.clone();
@@ -2182,7 +2204,7 @@ impl MainWindowView {
                                     this.controller.update(cx, |c, cx| {
                                         c.push_notice(
                                             NoticeLevel::Info,
-                                            format!("{copy_label}成功"),
+                                            tr::copy_success(copy_label),
                                         );
                                         cx.notify();
                                     });
@@ -2191,7 +2213,7 @@ impl MainWindowView {
                         )
                         .child(
                             Button::new("pop-unpair")
-                                .label("取消配对…")
+                                .label(tr::unpair())
                                 .ghost()
                                 .small()
                                 .danger()
@@ -2231,7 +2253,7 @@ impl MainWindowView {
                                     div()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child("最近通知"),
+                                        .child(tr::recent_notifications()),
                                 )
                                 .child(
                                     Button::new("pop-close-notif")
@@ -2249,7 +2271,7 @@ impl MainWindowView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb(tokens::MUTED_FG))
-                                    .child("暂无通知"),
+                                    .child(tr::empty_notifications()),
                             )
                         })
                         .children(notices.into_iter().take(6).map(|n| {
@@ -2310,7 +2332,7 @@ impl MainWindowView {
                                     div()
                                         .text_size(px(16.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child("配对新主机"),
+                                        .child(tr::pair_host()),
                                 )
                                 .child(
                                     Button::new("btn-close-pair")
@@ -2326,9 +2348,9 @@ impl MainWindowView {
                                 ),
                         )
                         .child(div().flex().gap(px(8.0)).children([
-                            (PairMethod::Lan, "自动发现"),
-                            (PairMethod::Ticket, "连接码"),
-                            (PairMethod::Manual, "手动 IP"),
+                            (PairMethod::Lan, tr::discover()),
+                            (PairMethod::Ticket, tr::connection_code()),
+                            (PairMethod::Manual, tr::manual_ip()),
                         ].into_iter().map(|(method, label)| {
                             Button::new(label).label(label).small().disabled(in_progress)
                                 .when(method == self.pair_method, |b| b.primary())
@@ -2343,10 +2365,10 @@ impl MainWindowView {
                             modal.child(div().id("lan-hosts").flex().flex_col().gap(px(6.0))
                                 .max_h(px(135.0)).overflow_y_scroll()
                                 .text_size(px(12.0)).text_color(rgb(tokens::MUTED_FG))
-                                .child("点选设备后请在 Host 核对标识。命令行 Host 请用「连接码（Ticket）」和一次性配对码。")
+                                .child(tr::discover_hint())
                                 .when(self.lan_hosts.is_empty(), |list| {
                                     list.child(self.lan_error.clone().unwrap_or_else(||
-                                        "正在自动发现局域网设备… 若未发现，请检查本地网络权限或使用连接码".into()))
+                                        tr::discovering().into()))
                                 })
                                 .children(self.lan_hosts.iter().map(|(&id, host)| {
                                     let key = id.to_string();
@@ -2380,7 +2402,7 @@ impl MainWindowView {
                                             div()
                                                 .text_size(px(12.0))
                                                 .text_color(rgb(tokens::MUTED_FG))
-                                                .child("主机 IP / 地址"),
+                                                .child(tr::host_address()),
                                         )
                                         .child(Input::new(&self.pair_addr_input).small()),
                                 )
@@ -2394,7 +2416,7 @@ impl MainWindowView {
                                             div()
                                                 .text_size(px(12.0))
                                                 .text_color(rgb(tokens::MUTED_FG))
-                                                .child("端口"),
+                                                .child(tr::port()),
                                         )
                                         .child(Input::new(&self.pair_port_input).small()),
                                 ),
@@ -2409,7 +2431,7 @@ impl MainWindowView {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(rgb(tokens::MUTED_FG))
-                                        .child("6 位一次性配对码"),
+                                        .child(tr::one_time_code()),
                                 )
                                 .child(Input::new(&self.pair_code_input).small()),
                         ))
@@ -2423,7 +2445,7 @@ impl MainWindowView {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(rgb(tokens::MUTED_FG))
-                                        .child("TLS 1.3 证书 SHA-256 指纹（可选校验）"),
+                                        .child(tr::optional_fingerprint()),
                                 )
                                 .child(Input::new(&self.pair_fp_input).small()),
                         )
@@ -2452,7 +2474,7 @@ impl MainWindowView {
                                 .pt(px(4.0))
                                 .child(
                                     Button::new("btn-cancel-pair")
-                                        .label(if in_progress { "取消申请" } else { "关闭" })
+                                        .label(if in_progress { tr::cancel_request() } else { tr::close() })
                                         .outline()
                                         .small()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2464,7 +2486,7 @@ impl MainWindowView {
                                 )
                                 .when(self.pair_method != PairMethod::Lan, |buttons| buttons.child(
                                     Button::new("btn-submit-pair")
-                                        .label(if in_progress { "配对中…" } else { "开始配对" })
+                                        .label(if in_progress { tr::pairing() } else { tr::pair() })
                                         .primary()
                                         .small()
                                         .disabled(in_progress)
@@ -2504,13 +2526,13 @@ impl MainWindowView {
                             div()
                                 .text_size(px(16.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("取消配对 {host_name}？")),
+                                .child(tr::confirm_unpair(&host_name)),
                         )
                         .child(
                             div()
                                 .text_size(px(13.0))
                                 .text_color(rgb(tokens::MUTED_FG))
-                                .child("取消配对将删除本地保存的授权令牌并立即断开当前连接，下次连接前需要重新配对。"),
+                                .child(tr::unpair_warning()),
                         )
                         .child(
                             div()
@@ -2519,7 +2541,7 @@ impl MainWindowView {
                                 .gap(px(8.0))
                                 .child(
                                     Button::new("btn-cancel-unpair")
-                                        .label("取消")
+                                        .label(tr::cancel())
                                         .outline()
                                         .small()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2529,7 +2551,7 @@ impl MainWindowView {
                                 )
                                 .child(
                                     Button::new("btn-confirm-unpair")
-                                        .label("确认取消配对")
+                                        .label(tr::do_unpair())
                                         .danger()
                                         .small()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2555,7 +2577,8 @@ impl Render for MainWindowView {
             return div().size_full().child(self.local_host.clone());
         }
         let content: AnyElement = match self.nav {
-            SidebarNav::LocalHost => self.local_host.clone().into_any_element(),
+            SidebarNav::LocalHost => div().flex_1().min_w_0().h_full()
+                .child(self.local_host.clone()).into_any_element(),
             SidebarNav::DeviceDetail => self.render_device_detail(window, cx).into_any_element(),
             SidebarNav::CaptureCard => self.render_capture_and_audio_view(cx).into_any_element(),
             SidebarNav::Settings => self.render_settings_view(cx).into_any_element(),

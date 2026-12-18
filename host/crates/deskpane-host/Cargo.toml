@@ -6,6 +6,7 @@ license.workspace = true
 default-run = "deskpane-host"
 
 [dependencies]
+deskpane-i18n = { path = "../deskpane-i18n" }
 tempfile = "3"
 deskpane-iroh = { path = "../deskpane-iroh" }
 deskpane-media-win = { path = "../deskpane-media-win" }

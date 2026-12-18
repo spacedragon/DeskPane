@@ -952,8 +952,8 @@ fn network_video_availability_view_only_connect_and_prefs_persistence() {
 #[test]
 fn user_visible_labels_omit_iroh_and_redundant_network_audio_prefix() {
     // 1. Transport labels and unavailability reasons must never expose internal "iroh" library name.
-    assert_eq!(TransportKind::Iroh.label_zh(), "直连");
-    assert!(!TransportKind::Iroh.label_zh().to_ascii_lowercase().contains("iroh"));
+    assert_eq!(TransportKind::Iroh.label(), "Direct");
+    assert!(!TransportKind::Iroh.label().to_ascii_lowercase().contains("iroh"));
 
     for avail in [
         resolve_network_video_availability(None, None, &HostLink::Disconnected, false),
@@ -980,7 +980,7 @@ fn user_visible_labels_omit_iroh_and_redundant_network_audio_prefix() {
         );
     }
 
-    // 2. PairedHostRecord route_label & connection_path_label_zh hide "iroh" prefix.
+    // 2. PairedHostRecord route_label & connection_path_label hide "iroh" prefix.
     let node_record = PairedHostRecord {
         host_id: "iroh:0123456789ababcdef".into(),
         host_name: "DemoPC".into(),
@@ -991,11 +991,11 @@ fn user_visible_labels_omit_iroh_and_redundant_network_audio_prefix() {
         clipboard_enabled: true,
         selected_display_id: None,
     };
-    assert_eq!(node_record.route_label(), "局域网节点 · 0123456789ab");
+    assert_eq!(node_record.route_label(), "LAN device · 0123456789ab");
     assert!(!node_record.route_label().to_ascii_lowercase().contains("iroh"));
-    assert_eq!(node_record.connection_path_label_zh(), "直连");
+    assert_eq!(node_record.connection_path_label(), "Direct");
 
-    // 3. AudioSnapshot::detail_zh omits the redundant prefix in rows already labeled as network audio.
+    // 3. AudioSnapshot::detail omits the redundant prefix in rows already labeled as network audio.
     let net_audio = deskpane_gpui::bridge::AudioSnapshot {
         source_kind: "network_opus".into(),
         state_kind: "running".into(),
@@ -1003,14 +1003,14 @@ fn user_visible_labels_omit_iroh_and_redundant_network_audio_prefix() {
         effective_muted: false,
         ..Default::default()
     };
-    assert_eq!(net_audio.summary_zh(), "网络音频 Opus 48kHz · 已就绪");
-    assert_eq!(net_audio.detail_zh(), "Opus 48kHz · 已就绪");
-    assert!(!net_audio.detail_zh().starts_with("网络音频"));
+    assert_eq!(net_audio.summary(), "Network audio Opus 48kHz · Ready");
+    assert_eq!(net_audio.detail(), "Opus 48kHz · Ready");
+    assert!(!net_audio.detail().starts_with("Network audio"));
     let pcm = deskpane_gpui::bridge::AudioSnapshot {
         source_kind: "network_pcm".into(),
         ..net_audio
     };
-    assert_eq!(pcm.detail_zh(), "PCM 48kHz · 已就绪");
+    assert_eq!(pcm.detail(), "PCM 48kHz · Ready");
 }
 
 #[test]

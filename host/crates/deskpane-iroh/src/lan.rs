@@ -1,5 +1,6 @@
 //! LAN announcements are IP hints only. Never install the raw legacy resolver:
 //! it accepts relay URLs supplied by untrusted multicast peers.
+use deskpane_i18n as tr;
 use crate::{EndpointAddr, EndpointId, EndpointTicket, SecretKey, SERVICE};
 use iroh::{
     address_lookup::{AddrFilter, AddressLookup, DiscoveryEvent, Error, Item, MdnsAddressLookup},
@@ -278,7 +279,7 @@ fn changes(
                 None => None,
             };
             if dns.is_none() && legacy_events.is_none() {
-                Err("局域网发现不可用".to_string())?;
+                Err(tr::discovery_failed().to_string())?;
             }
             let mut hosts = Hosts::default();
             let mut last = SystemTime::now();

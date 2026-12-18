@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use chrono::{Local, TimeZone};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -132,35 +133,35 @@ pub fn format_duration_hms(total_secs: u64) -> String {
 }
 
 /// Formats session duration per spec §11: hours and minutes, minutes only, or less than one minute.
-pub fn format_duration_zh(total_secs: u64) -> String {
+pub fn format_duration(total_secs: u64) -> String {
     let mins = total_secs / 60;
     if mins == 0 {
-        return format!("{} 秒", total_secs.max(1));
+        return tr::seconds(total_secs.max(1));
     }
     let hours = mins / 60;
     let rem_mins = mins % 60;
     if hours > 0 {
         if rem_mins > 0 {
-            format!("{hours} 小时 {rem_mins} 分")
+            tr::hours_minutes(hours, rem_mins)
         } else {
-            format!("{hours} 小时")
+            tr::hours(hours)
         }
     } else {
-        format!("{rem_mins} 分")
+        tr::minutes(rem_mins)
     }
 }
 
 /// Formats relative timestamp per spec §11: today or yesterday with the time, otherwise `12-12 20:31`.
-pub fn format_relative_time_zh(unix_secs: i64) -> String {
+pub fn format_relative_time(unix_secs: i64) -> String {
     let Some(dt) = Local.timestamp_opt(unix_secs, 0).single() else {
-        return "刚刚".to_string();
+        return tr::just_now().to_string();
     };
     let now = Local::now();
     let days = (now.date_naive() - dt.date_naive()).num_days();
     if days == 0 {
-        format!("今天 {}", dt.format("%H:%M"))
+        tr::today(dt.format("%H:%M"))
     } else if days == 1 {
-        format!("昨天 {}", dt.format("%H:%M"))
+        tr::yesterday(dt.format("%H:%M"))
     } else {
         dt.format("%m-%d %H:%M").to_string()
     }

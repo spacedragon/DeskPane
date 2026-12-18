@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use std::num::NonZeroU16;
 
 use deskpane_protocol::ErrorCode;
@@ -426,18 +427,19 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
 
 /// What a refusal means and what to do about it.
 pub fn describe_refusal(code: ErrorCode, message: &str) -> String {
+    let message = tr::peer_message(message);
     match code {
-        ErrorCode::Unauthorized => "配对已失效或已被撤销，请重新配对此设备".into(),
+        ErrorCode::Unauthorized => tr::terminal_unauthorized().into(),
         ErrorCode::TerminalPermissionDenied => {
-            "此设备尚未获得终端权限，请在 Host 端为此设备单独授权".into()
+            tr::terminal_not_permitted().into()
         }
-        ErrorCode::ControlDisabled => "Host 已暂停远程控制".into(),
+        ErrorCode::ControlDisabled => tr::terminal_control_paused().into(),
         ErrorCode::TerminalSessionNotFound | ErrorCode::TerminalSessionExpired => {
-            "原终端已过期或已关闭，无法恢复".into()
+            tr::terminal_expired().into()
         }
-        ErrorCode::TerminalClosed => "此终端已由另一个连接接管".into(),
-        ErrorCode::TerminalUnavailable => format!("Host 拒绝或无法启动终端：{message}"),
-        _ => format!("Host 拒绝了终端请求：{message}"),
+        ErrorCode::TerminalClosed => tr::terminal_taken_over().into(),
+        ErrorCode::TerminalUnavailable => tr::terminal_refused_or_failed(message),
+        _ => tr::terminal_refused(message),
     }
 }
 
@@ -477,7 +479,7 @@ mod tests {
     #[test]
     fn terminal_refusal_identifies_the_grant_without_assuming_a_platform() {
         let reason = describe_refusal(ErrorCode::TerminalPermissionDenied, "");
-        assert!(reason.contains("终端权限") && reason.contains("单独授权"));
+        assert_eq!(reason, tr::terminal_not_permitted());
         assert!(!reason.contains("Windows"));
     }
 

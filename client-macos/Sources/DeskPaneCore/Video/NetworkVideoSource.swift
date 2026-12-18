@@ -39,7 +39,7 @@ public final class NetworkVideoSource: VideoSource {
 
     public static func descriptor(
         streamId: UInt16 = 0,
-        name: String = "网络视频"
+        name: String = "Network video"
     ) -> VideoDeviceDescriptor {
         VideoDeviceDescriptor(
             id: deviceId(for: streamId),
@@ -170,7 +170,7 @@ public final class NetworkVideoSource: VideoSource {
     public init(
         streamId: UInt16 = 0,
         codec: NetworkVideoCodec = .hevc,
-        sourceName: String = "网络视频"
+        sourceName: String = "Network video"
     ) {
         self.streamId = streamId
         self.codec = codec

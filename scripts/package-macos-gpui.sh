@@ -69,13 +69,16 @@ if ! otool -l "$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI" | grep -q "@executable_p
     "$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI"
 fi
 
+cp -R "$ROOT_DIR"/assets/localizations/*.lproj "$APP_BUNDLE/Contents/Resources/"
 cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleLocalizations</key>
+  <array><string>en</string><string>zh-Hans</string><string>zh-Hant</string></array>
   <key>CFBundleDevelopmentRegion</key>
-  <string>zh_CN</string>
+  <string>en</string>
   <key>CFBundleDisplayName</key>
   <string>DeskPane</string>
   <key>CFBundleExecutable</key>
