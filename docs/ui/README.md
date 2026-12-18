@@ -129,7 +129,7 @@ The following dimensions are independent of each other. **Do not merge them into
 
 ```text
 VideoSignal        = NoDevice | NoSignal | Signal { width, height, fps, … }
-HostLink           = Disconnected | Connecting | Connected { rtt_ms, transport } | Error
+HostLink           = Disconnected | Connecting | Connected { quality, transport } | Error
 ControlState       = ViewOnly | Controlling | Paused
 ClipboardSyncState = Off | On { last_synced_at }
 ```
@@ -145,7 +145,15 @@ ClipboardSyncState = Off | On { last_synced_at }
 
 “Standby” (待机) only means that there is no connection at the moment, not that the Host is offline. Do not write “offline” (离线).
 
-The signal icon of the session window summarizes these dimensions in three levels **for display only**. The underlying states are still kept separately and shown in separate rows of the popover:
+### Current connection indicator
+
+The session signal icon tracks the control connection. Opening the icon shows video, audio and Host measurements separately. A still desktop, a held frame during recovery and a missing video signal do not change the network rating. Reconnecting or switching Hosts clears the measurements.
+
+Each heartbeat supplies one observation. Three consecutive missed replies, round trips of at least 150 ms or intervals with at least three new QUIC send losses trigger a warning. Three consecutive changes in round-trip time of at least 50 ms also trigger it. Three healthy observations clear the warning. The client counts losses on its own QUIC sender since the previous observation. This count cannot measure incoming video loss or an end-to-end loss percentage.
+
+### Proposed media diagnostics
+
+The following mockup describes a future combined summary. It requires additional Host data. Keep these design targets separate from the current signal indicator.
 
 | Summary | Condition | Icon |
 | --- | --- | --- |
@@ -155,7 +163,7 @@ The signal icon of the session window summarizes these dimensions in three level
 
 Viewing only a capture card without ever having connected to a Host does not count as “disconnected”.
 
-### Criteria for “Unstable”
+#### Proposed criteria for “Unstable”
 
 Look at **loss and degradation**, not at latency or frame rate themselves. Any one of these makes the connection unstable:
 
@@ -268,7 +276,9 @@ The **title bar** (height 44) only holds navigation and display switching. It **
 3. Display tabs: all displays reported by the Host, switched by a click. There is no closing or adding.
 4. Right side: full screen (⌃⌘F) and control center, icons only.
 
-**Connection status popover**: width 320, white background, corner radius 10, left edge aligned with the signal icon. The summary state is on the right of the title. Below it follow:
+The current connection status popover is 392 pixels wide. It shows the measured receive bitrate, capture, decode and display rates, round-trip time, changes in round-trip time and local QUIC send losses when available.
+
+The original 320-pixel mockup proposes these rows, including two percentages that need more telemetry.
 
 | Row | Content |
 | --- | --- |
@@ -382,8 +392,8 @@ These are the differences between the mockups and the code. The mockups take pre
 - [ ] The session title bar only has back, device name, signal icon, display tabs, full screen and control center.
 - [ ] The signal icon and control center stay usable in a narrow window.
 - [ ] Video and Host status are shown in separate rows of the popover and do not influence each other. When either gets worse or disconnects, there is a visible hint without opening the popover.
-- [ ] When limited bandwidth causes dropped frames or lower quality, “unstable” (不稳定) and the reason are shown. After the bandwidth recovers, the state returns to “good” (良好) without a flickering icon.
-- [ ] “Unstable” (不稳定) is not shown for a still desktop, a manually limited bitrate or high latency alone.
+- [ ] Sustained poor heartbeat measurements trigger “Unstable”. Three healthy measurements restore “Good”.
+- [ ] A still desktop, a manually limited bitrate, video recovery and a single latency spike leave a healthy connection green.
 - [ ] View only and control can be switched in the popover. `⌃⌥` releases control.
 - [ ] Explanations of the main action row normally take no space and appear on hover and keyboard focus.
 - [ ] Changing the settings of one device does not affect other devices or the current session.
