@@ -112,10 +112,22 @@ impl AppController {
                 self.linux_key(code, down, false, cx);
             }
         }
-        if let Some((name, down, repeat)) = event
-            && let Some(code) = key(name)
-        {
-            self.linux_key(code, down, repeat, cx);
+        if let Some((name, down, repeat)) = event {
+            let code = key(name);
+            // GPUI exposes only the current layout symbol. If it changed
+            // during the press, release all rather than strand the old key.
+            if !down && !code.is_some_and(|key| self.input_controller.key_held(key)) {
+                self.release_linux_input("unmatched_key_up");
+            } else if let Some(code) = code {
+                self.linux_key(code, down, repeat, cx);
+            }
+        }
+    }
+
+    pub(super) fn release_linux_input(&mut self, reason: &str) {
+        if self.input_controller.is_forwarding_active() {
+            self.host_client
+                .send_batch(self.input_controller.release_all(reason));
         }
     }
 
@@ -125,8 +137,8 @@ impl AppController {
         {
             return;
         }
-        if !repeat && self.input_controller.linux_chord.on_key(code, down) == ChordOutcome::Release
-        {
+        let (repeat, chord) = self.input_controller.linux_transition(code, down, repeat);
+        if chord == ChordOutcome::Release {
             self.handle_bridge_event(BridgeEvent::LocalShortcut("release_control".into()), cx);
             return;
         }

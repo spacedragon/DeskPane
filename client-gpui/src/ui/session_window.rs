@@ -113,6 +113,11 @@ impl SessionWindowView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        #[cfg(target_os = "linux")]
+        let blur = cx.on_blur(&focus_handle, window, |this, _, cx| {
+            this.controller.update(cx, |ctrl, _| ctrl.release_linux_input("session_root_blur"));
+        });
+
         let init_brightness = (controller.read(cx).brightness * 100.0).clamp(20.0, 100.0);
         let brightness_slider = cx.new(|_| {
             SliderState::new()
@@ -217,6 +222,8 @@ impl SessionWindowView {
                 visibility_sub,
                 bounds_sub,
                 release_sub,
+                #[cfg(target_os = "linux")]
+                blur,
             ],
         }
     }
@@ -1966,6 +1973,7 @@ impl Render for SessionWindowView {
                                         canvas
                                             .on_mouse_down(button, cx.listener(Self::handle_canvas_mouse_down))
                                             .on_mouse_up(button, cx.listener(Self::handle_canvas_mouse_up))
+                                            .on_mouse_up_out(button, cx.listener(Self::handle_canvas_mouse_up))
                                     });
                                 canvas
                             })
