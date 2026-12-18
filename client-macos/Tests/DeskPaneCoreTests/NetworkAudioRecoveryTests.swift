@@ -158,6 +158,14 @@ struct NetworkAudioRecoveryTests {
             }
         }
 
+        /// The output keeps asking while nothing arrives and nothing is owed later.
+        mutating func pause(milliseconds: Int) {
+            for _ in 0..<milliseconds * 48 / frames {
+                _ = ring.readInterleavedStereo(&out, frameCount: frames)
+            }
+            underruns.append(Double(callback * frames) / 48_000)
+        }
+
         func medianLevel(last seconds: Int) -> Double {
             let count = seconds * 48_000 / frames
             return levels.suffix(count).sorted()[count / 2]
@@ -204,18 +212,27 @@ struct NetworkAudioRecoveryTests {
         #expect(link.medianLevel(last: 10) > base - 1)
     }
 
-    @Test("An outage does not raise the latency, and the reserve is bounded")
-    func outageAndBound() {
+    @Test("Outages and restarts on the same buffer neither raise the latency nor keep it raised")
+    func outagesAreNotLearned() {
         var link = Link(seed: 1)
-        link.play(seconds: 5, stallEvery: nil)
-        let before = link.medianLevel(last: 4)
-        // The Host sends nothing for 300 ms. Those packets never arrive.
-        var out = [Float](repeating: 0, count: 256)
-        for _ in 0..<112 { _ = link.ring.readInterleavedStereo(&out, frameCount: 128) }
-        #expect(link.ring.stats().underrunCount == 1)
-        link.play(seconds: 60, stallEvery: nil)
-        #expect(link.medianLevel(last: 30) < before + 7)
+        link.play(seconds: 60, stallEvery: 3)
+        link.play(seconds: 30, stallEvery: nil)
+        let before = link.medianLevel(last: 10)
+        #expect(before > 24 + 5)
+        // The Host sends nothing for 300 ms and those packets never arrive, as in a
+        // restart that keeps the output running.
+        for _ in 0..<6 {
+            link.pause(milliseconds: 300)
+            link.play(seconds: 30, stallEvery: nil)
+        }
+        #expect(link.medianLevel(last: 10) < before + 1)
+        // The next steady minutes still give latency back.
+        link.play(seconds: 150, stallEvery: nil)
+        #expect(link.medianLevel(last: 10) < before - 1)
+    }
 
+    @Test("The reserve is bounded")
+    func reserveIsBounded() {
         var bad = Link(seed: 1)
         bad.play(seconds: 60, stallEvery: 0.5, longest: 80)
         bad.play(seconds: 30, stallEvery: nil)

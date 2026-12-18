@@ -141,6 +141,9 @@ public final class SPSCAudioRingBuffer {
     private var silentFrames = 0
     private var lowestFill = Int.max
     private var lowestFillWindow = 0.0
+    /// `stallReserve` and `lowestFill` from before the current stall, in case it proves
+    /// to be an outage.
+    private var beforeStall = (reserve: 0, lowestFill: Int.max)
     private var isPrimed: Bool
     private var needsFadeIn: Bool
     private var fadeInProgress: Int = 0
@@ -403,6 +406,7 @@ public final class SPSCAudioRingBuffer {
         silentFrames = 0
         lowestFill = Int.max
         lowestFillWindow = 0.0
+        beforeStall = (0, Int.max)
         isPrimed = primingFrames == 0
         needsFadeIn = enableStartupFadeIn
         fadeInProgress = 0
@@ -767,14 +771,16 @@ public final class SPSCAudioRingBuffer {
         guard silentFrames > 0 else { return }
         let gained = Int(Double(silentFrames) * nominalRatio)
         silentFrames = 0
-        // A longer pause is an outage, which no acceptable latency could bridge.
         if networkRecovery && gained <= maxStallReserveFrames {
             let reserve = max(stallReserve, activeTargetFill - targetFillFrames)
             stallReserve = min(maxStallReserveFrames, reserve + gained)
+            lowestFill = Int.max
+            lowestFillWindow = 0.0
+        } else if stallShortfall > 0 {
+            // An outage, which no acceptable latency could bridge. Learn nothing from it.
+            (stallReserve, lowestFill) = beforeStall
         }
         stallShortfall = 0
-        lowestFill = Int.max
-        lowestFillWindow = 0.0
     }
 
     /// Raises the reserve when a stall leaves less than the margin, before it can cause an
@@ -783,6 +789,7 @@ public final class SPSCAudioRingBuffer {
     private func trackHeadroom(_ remaining: Int, activeReserve: Int, seconds: Double) {
         let shortfall = stallMarginFrames - remaining
         if shortfall > stallShortfall {
+            if stallShortfall == 0 { beforeStall = (stallReserve, lowestFill) }
             let reserve = activeReserve + shortfall - stallShortfall
             stallReserve = max(stallReserve, min(maxStallReserveFrames, reserve))
             stallShortfall = shortfall

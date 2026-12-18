@@ -241,7 +241,7 @@ pub fn spawn_iroh_media_receiver(
                             }
                             _ => {
                                 audio.invalid += 1;
-                                continue;
+                                None
                             }
                         }
                     }
