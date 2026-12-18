@@ -191,6 +191,41 @@ fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error, running: bool) -> Vec<O:
     errors
 }
 
+/// The state of the service as the SCM reports it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ServiceState {
+    Running,
+    Stopped,
+    /// A start, stop, pause or continue is in progress.
+    Pending,
+    /// Paused, which DeskPane never asks for.
+    Other,
+}
+
+/// Whether the service runs, once a transition in progress has settled. A
+/// stop in progress is the user's decision and ends stopped; an update must
+/// not undo it. Only a service seen running is started again. A state that
+/// does not settle within `ticks` stops the update before anything changes.
+pub fn settled_running<E>(
+    mut status: impl FnMut() -> Result<ServiceState, E>,
+    mut tick: impl FnMut(),
+    ticks: u32,
+    unsettled: impl FnOnce(ServiceState) -> E,
+) -> Result<bool, E> {
+    let mut left = ticks;
+    loop {
+        match status()? {
+            ServiceState::Running => return Ok(true),
+            ServiceState::Stopped => return Ok(false),
+            ServiceState::Pending if left > 0 => {
+                left -= 1;
+                tick();
+            }
+            state => return Err(unsettled(state)),
+        }
+    }
+}
+
 /// A pending SCM request can outlive the normal timeout. Give it a bounded
 /// grace period, then fail without touching files while the state is unknown.
 pub fn switch_service<E>(
@@ -679,6 +714,39 @@ mod tests {
         f.fail = vec!["ready", "close again"];
         assert_eq!(upgrade(&mut f, true), Err(vec!["ready", "close again"]));
         assert_eq!((f.installed, f.legacy, f.running), ("old", true, Some("old")));
+    }
+
+    #[test]
+    fn a_stop_in_progress_is_respected_on_success_and_rollback() {
+        use ServiceState::*;
+        let settle = |states: &[ServiceState]| {
+            let mut states = states.iter().copied();
+            settled_running(|| Ok(states.next().unwrap()), || (), 3, |s| s)
+        };
+        assert_eq!(settle(&[Pending, Pending, Stopped]), Ok(false));
+        assert_eq!(settle(&[Pending, Running]), Ok(true));
+        assert_eq!(settle(&[Running]), Ok(true));
+        // Never settles, or paused: nothing is changed.
+        assert_eq!(settle(&[Pending; 5]), Err(Pending));
+        assert_eq!(settle(&[Other]), Err(Other));
+
+        // A stop that settles to stopped stays stopped after the update...
+        let running = settle(&[Pending, Stopped]).unwrap();
+        let mut f = Fake {
+            running: None,
+            ..Fake::old()
+        };
+        assert_eq!(upgrade(&mut f, running), Ok(()));
+        assert_eq!((f.installed, f.running, f.tray), ("new", None, None));
+        // ...and after a rollback.
+        let mut f = Fake {
+            running: None,
+            ..Fake::old()
+        };
+        f.fail = vec!["swap"];
+        assert_eq!(upgrade(&mut f, running), Err(vec!["swap"]));
+        assert_eq!((f.installed, f.running, f.tray), ("old", None, None));
+        assert!(!f.checked_previous);
     }
 
     #[test]

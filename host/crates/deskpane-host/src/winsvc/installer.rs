@@ -669,9 +669,24 @@ impl UpgradeOps for Updater<'_> {
 /// again, see `crate::winsvc_model::upgrade`.
 fn upgrade(service: &Service) -> Result<()> {
     let mut source = source_image()?;
-    // Anything but stopped was asked to run. A stopped service stays
-    // stopped: an update never opens remote access the user closed.
-    let running = service.status()? != SERVICE_STOPPED;
+    // A stopped service stays stopped, including one that is stopping: an
+    // update never opens remote access the user closed.
+    let running = settled_running(
+        || {
+            Ok(match service.status()? {
+                SERVICE_RUNNING => ServiceState::Running,
+                SERVICE_STOPPED => ServiceState::Stopped,
+                SERVICE_START_PENDING
+                | SERVICE_STOP_PENDING
+                | SERVICE_CONTINUE_PENDING
+                | SERVICE_PAUSE_PENDING => ServiceState::Pending,
+                _ => ServiceState::Other,
+            })
+        },
+        || thread::sleep(Duration::from_millis(250)),
+        120,
+        |_| io::Error::other("服务正在启动或停止，请等它完成后再更新。"),
+    )?;
     if same_image(&mut source, &installed()?)? && !legacy_application()?.try_exists()? {
         return Ok(());
     }
