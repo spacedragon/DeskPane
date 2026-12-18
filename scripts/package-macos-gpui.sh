@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GPUI_DIR="$ROOT_DIR/client-gpui"
 SWIFT_BRIDGE_DIR="$GPUI_DIR/swift-bridge"
 DIST_DIR="${DESKPANE_DIST_DIR:-$ROOT_DIR/dist}"
-APP_BUNDLE="$DIST_DIR/DeskPaneGPUI.app"
+APP_BUNDLE="$DIST_DIR/DeskPane.app"
 APP_VERSION="${APP_VERSION:-0.1.0}"
 APP_VERSION="${APP_VERSION#v}"
 
@@ -33,7 +33,7 @@ if ! xcrun --sdk macosx metal --version >/dev/null 2>&1; then
 fi
 (
   cd "$GPUI_DIR"
-  cargo build "${CARGO_ARGS[@]}"
+  DESKPANE_VERSION="$APP_VERSION" cargo build "${CARGO_ARGS[@]}"
 )
 
 BIN_SRC="$GPUI_DIR/target/$TARGET/release/deskpane-gpui"
@@ -48,6 +48,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Frameworks" "$APP_BU
 
 cp "$GPUI_DIR/vendor/gpui-pre-apple/LICENSE-APACHE" "$APP_BUNDLE/Contents/Resources/gpui-pre-apple-LICENSE"
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE" "$ROOT_DIR/THIRD-PARTY-NOTICES.txt" "$APP_BUNDLE/Contents/Resources/"
+cp "$ROOT_DIR/assets/brand/DeskPane.icns" "$APP_BUNDLE/Contents/Resources/"
 cp "$BIN_SRC" "$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI"
 chmod +x "$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI"
 
@@ -83,6 +84,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>DeskPane</string>
   <key>CFBundleExecutable</key>
   <string>DeskPaneGPUI</string>
+  <key>CFBundleIconFile</key>
+  <string>DeskPane.icns</string>
   <key>CFBundleIdentifier</key>
   <string>com.deskpane.client</string>
   <key>CFBundleInfoDictionaryVersion</key>

@@ -105,17 +105,14 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          app=DeskPaneGPUI.app
+          app=DeskPane.app
           [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "$VERSION" ]]
-          for binary in "$app/Contents/MacOS/DeskPaneGPUI" "$app/Contents/Frameworks/libDeskPaneMacBridge.dylib"; do
-            [[ "$(lipo -archs "$binary")" == arm64 ]]
-          done
           zip="DeskPane-$TAG-macos-arm64.zip"
           ditto -c -k --norsrc --keepParent "$app" "$zip"
           shasum -a 256 "$zip" > "$zip.sha256"
-          # The signature must survive packing.
+          # Verify the app exactly as the user unpacks it.
           ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
-          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/unpacked/$app"
+          ../scripts/check-macos-app.sh "$RUNNER_TEMP/unpacked/$app"
           codesign -dv "$RUNNER_TEMP/unpacked/$app"
 
       - name: Upload package

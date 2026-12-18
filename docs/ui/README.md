@@ -94,7 +94,7 @@ The letter D is also a screen. The pointer cut out of its middle stands for oper
 
 | File | Use |
 | --- | --- |
-| `DeskPane.icns` | macOS application icon |
+| `DeskPane.icns` | macOS application icon at 16, 32, 128, 256 and 512 points, each at 1× and 2× |
 | `DeskPane.ico` | Icon of Windows programs, windows and the uninstall entry, 9 sizes from 16 to 256 |
 | `tray-idle.ico`, `tray-active.ico`, `tray-paused.ico`, `tray-warning.ico` | Tray states, see section 10 |
 | `deskpane-mark.svg` | Mark inside the interface, blue, without a tile |
@@ -104,6 +104,7 @@ The letter D is also a screen. The pointer cut out of its middle stands for oper
 - Leave at least 1/8 of the shape's width free on every side. Do not stretch, rotate or recolor the mark or add a shadow.
 - On dark backgrounds use the white monochrome mark or an icon with a tile, not the blue mark directly.
 - To change the shape, edit `assets/brand/build.py` and run `python3 assets/brand/build.py` to export everything again (macOS only). Do not edit exported files by hand.
+- Both macOS clients bundle `DeskPane.icns` in `Contents/Resources` and reference it with `CFBundleIconFile`. Run `./scripts/check-macos-app.sh dist/DeskPane.app` on Apple silicon to check the signed release bundle and all ten icon sizes.
 
 ## 4. Component Mapping
 
@@ -371,8 +372,7 @@ These are the differences between the mockups and the code. The mockups take pre
 3. Main action row (`ui/main_window.rs`): change the order to view only, terminal, file transfer, device settings. Add the unavailable “file transfer” (文件传输). Show the explanations on both hover and keyboard focus.
 
 4. Connection status: summarize as good, unstable and disconnected according to section 5. The Host reports QUIC packet loss and splits the reasons of `skipped`.
-5. Application icons, currently missing on both sides:
-   - macOS: the packaging scripts (`scripts/package-macos-gpui.sh`, `scripts/package-macos.sh`) copy `DeskPane.icns` to `Contents/Resources` and set `CFBundleIconFile` in `Info.plist`.
+5. Remaining application icon work:
    - Windows: `host/crates/deskpane-host/build.rs` compiles `DeskPane.ico` into the executable as a resource, and the window class uses the same icon.
    - Tray: `notify_icon` in `ui.rs` currently draws the icon pixel by pixel. Load `tray-*.ico` by state and DPI instead.
    - Mark inside the interface: replace `deskpane_logo` in `ui/theme.rs` and the two rectangles in `paint` of the Windows panel.
