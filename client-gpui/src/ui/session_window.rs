@@ -21,6 +21,24 @@ use crate::ui::theme::{format_duration_hms, status_dot, tokens};
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
+fn navigation_buttons<V: 'static>(
+    canvas: Stateful<Div>,
+    cx: &Context<V>,
+    down: fn(&mut V, &MouseDownEvent, &mut Window, &mut Context<V>),
+    up: fn(&mut V, &MouseUpEvent, &mut Window, &mut Context<V>),
+) -> Stateful<Div> {
+    [NavigationDirection::Back, NavigationDirection::Forward]
+        .into_iter()
+        .fold(canvas, |canvas, direction| {
+            let button = MouseButton::Navigate(direction);
+            canvas
+                .on_mouse_down(button, cx.listener(down))
+                .on_mouse_up(button, cx.listener(up))
+                .on_mouse_up_out(button, cx.listener(up))
+        })
+}
+
 const TITLEBAR_HEIGHT: f64 = 44.0;
 const HUD_WIDTH: f64 = 340.0;
 const HUD_MARGIN: f64 = 16.0;
@@ -1967,14 +1985,8 @@ impl Render for SessionWindowView {
                             )
                             .map(|canvas| {
                                 #[cfg(target_os = "linux")]
-                                let canvas = [NavigationDirection::Back, NavigationDirection::Forward]
-                                    .into_iter().fold(canvas, |canvas, direction| {
-                                        let button = MouseButton::Navigate(direction);
-                                        canvas
-                                            .on_mouse_down(button, cx.listener(Self::handle_canvas_mouse_down))
-                                            .on_mouse_up(button, cx.listener(Self::handle_canvas_mouse_up))
-                                            .on_mouse_up_out(button, cx.listener(Self::handle_canvas_mouse_up))
-                                    });
+                                let canvas = navigation_buttons(canvas, cx,
+                                    Self::handle_canvas_mouse_down, Self::handle_canvas_mouse_up);
                                 canvas
                             })
                             .on_scroll(cx.listener(Self::handle_canvas_scroll)),
