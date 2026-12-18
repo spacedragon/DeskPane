@@ -1315,6 +1315,14 @@ message!(standby,
     "Standby",
     "待机",
     "待機");
+message!(standby_video_hint,
+    "Open the desktop to start video",
+    "进入桌面后开始显示画面",
+    "開啟桌面後開始顯示畫面");
+message!(last_session_image,
+    "Last session · Not live",
+    "上次画面 · 非实时",
+    "上次畫面 · 非即時");
 message!(connect,
     "Connect",
     "连接",

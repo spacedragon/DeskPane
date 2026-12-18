@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn dp_mac_list_video_devices(handle: *mut c_void) -> *mut c_char;
     fn dp_mac_select_video_device(handle: *mut c_void, device_id: *const c_char) -> i32;
     fn dp_mac_stop_video(handle: *mut c_void);
+    fn dp_mac_standby_thumbnail(frame: *const CVPixelBuffer) -> *mut CVPixelBuffer;
     fn dp_mac_network_video_open(
         handle: *mut c_void,
         stream_id: u16,
@@ -252,6 +253,15 @@ unsafe impl Send for NativeBridge {}
 unsafe impl Sync for NativeBridge {}
 
 impl NativeBridge {
+    pub(crate) fn standby_thumbnail(frame: &PixelBuffer) -> Option<PixelBuffer> {
+        // Swift borrows the decoder surface only for this call. It transfers
+        // a +1 reference to an independent, downscaled CVPixelBuffer.
+        unsafe {
+            NonNull::new(dp_mac_standby_thumbnail(&**frame))
+                .map(|thumbnail| CFRetained::from_raw(thumbnail))
+        }
+    }
+
     pub fn new() -> (
         Self,
         Arc<SharedBridgeState>,

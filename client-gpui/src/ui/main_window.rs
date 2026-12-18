@@ -296,9 +296,21 @@ impl MainWindowView {
 
         let focus_sub = cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
-            this.controller.update(cx, |ctrl, _| {
+            this.controller.update(cx, |ctrl, cx| {
+                if !active {
+                    ctrl.clear_preview();
+                }
                 ctrl.bridge.set_window_active(active);
+                cx.notify();
             });
+        });
+        let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            if !visibility.is_visible() {
+                this.controller.update(cx, |ctrl, cx| {
+                    ctrl.clear_preview();
+                    cx.notify();
+                });
+            }
         });
 
         // Incoming control is a separate role. It never touches the outgoing
@@ -323,6 +335,7 @@ impl MainWindowView {
         let ctrl_release = controller.clone();
         let release_sub = cx.on_release(move |_, cx| {
             ctrl_release.update(cx, |ctrl, _| {
+                ctrl.clear_preview();
                 ctrl.main_window = None;
             });
         });
@@ -348,7 +361,7 @@ impl MainWindowView {
             confirm_unpair_host: None,
             audio_volume_slider,
             _subscriptions: vec![
-                ctrl_obs, search_sub, vol_sub, focus_sub, release_sub, host_obs, host_sub,
+                ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub,
             ],
         }
     }
@@ -852,13 +865,20 @@ impl MainWindowView {
             tr::waiting_signal(&source)
         };
 
-        let preview_pb = if !ctrl.selected_is_live()
-            || (network_selected && (!network_active || ctrl.is_session_open()))
-        {
+        let network_standby = network_selected && ctrl.network_preview_available();
+        let preview_pb = if network_selected {
+            if network_standby && window.is_visible() && window.is_window_active() {
+                ctrl.standby_image()
+            } else {
+                None
+            }
+        } else if !ctrl.selected_is_live() {
             None
         } else {
             ctrl.current_frame.as_ref().map(|f| f.pixel_buffer.clone())
         };
+        let last_picture = network_standby && preview_pb.is_some();
+        let awaiting_video = network_standby && !last_picture;
         let recent_sessions: Vec<_> = ctrl
             .session_history
             .iter()
@@ -981,7 +1001,7 @@ impl MainWindowView {
                                     .w_full()
                                     .bg(rgb(tokens::VIDEO_SURFACE))
                                     .overflow_hidden()
-                                    // Live zero-copy video frame thumbnail
+                                    // A local capture surface or an independent, static thumbnail.
                                     .when_some(preview_pb, |box_el, pb| {
                                         box_el.child(
                                             video_surface(pb)
@@ -994,8 +1014,15 @@ impl MainWindowView {
                                         div()
                                             .absolute()
                                             .inset_0()
-                                            .rounded_t(px(11.)).bg(tokens::hero_scrim()),
+                                            .rounded_t(px(11.)).bg(tokens::hero_scrim())
+                                            .when(awaiting_video, |el| el.bg(rgb(0x203453))),
                                     )
+                                    .when(last_picture, |el| el.child(
+                                        div().absolute().top(px(14.)).left(px(14.))
+                                            .rounded(px(6.)).px(px(10.)).py(px(5.))
+                                            .bg(tokens::hud_bg()).text_color(rgb(tokens::BG))
+                                            .text_size(px(13.)).child(tr::last_session_image()),
+                                    ))
                                     // Center CTA: enter the desktop + display/capture subtitle
                                     .child(
                                         div()
@@ -1006,6 +1033,13 @@ impl MainWindowView {
                                             .items_center()
                                             .justify_center()
                                             .gap(px(12.0))
+                                            .when(awaiting_video, |el| el.child(
+                                                div().flex().items_center().gap(px(8.))
+                                                    .text_color(rgb(tokens::CONTROL_TAG_BG))
+                                                    .text_size(px(14.))
+                                                    .child(Icon::new(LucideIcon::Monitor).size(px(20.)))
+                                                    .child(tr::standby_video_hint()),
+                                            ))
                                             .child(
                                                 div()
                                                     .id("btn-enter-desktop")
