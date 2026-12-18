@@ -153,6 +153,9 @@ pub struct Detector {
     direction: Option<Instant>,
     transitions: u64,
     evidence: Option<(u16, Scene)>,
+    // Page navigation keys held down, and the last change of one of them.
+    paging: u8,
+    last_page: Option<Instant>,
 }
 impl Detector {
     pub fn input(&mut self, event: &InputEvent) {
@@ -168,6 +171,9 @@ impl Detector {
         ) {
             self.direction = Some(Instant::now());
         }
+        if let InputEvent::Key { key, pressed, .. } = event {
+            self.page(*key, *pressed, Instant::now());
+        }
         match event {
             InputEvent::MouseWheel { .. } => self.last_scroll = Some(Instant::now()),
             InputEvent::Key { pressed: true, .. }
@@ -176,6 +182,27 @@ impl Detector {
             }
             _ => {}
         }
+    }
+
+    // Keyboard scrolling moves a page as much as the wheel does.
+    fn page(&mut self, key: deskpane_protocol::KeyCode, pressed: bool, at: Instant) {
+        use deskpane_protocol::KeyCode::*;
+        let bit = match key {
+            PageUp => 0,
+            PageDown => 1,
+            Home => 2,
+            End => 3,
+            ArrowUp => 4,
+            ArrowDown => 5,
+            Space => 6,
+            _ => return,
+        };
+        if pressed {
+            self.paging |= 1 << bit;
+        } else {
+            self.paging &= !(1 << bit);
+        }
+        self.last_page = Some(at);
     }
 
     pub fn tick(&mut self, now: Instant, s: Snapshot, motion: bool) -> Scene {
@@ -187,6 +214,8 @@ impl Detector {
             self.direction = None;
             self.last_action = None;
             self.last_scroll = None;
+            self.paging = 0;
+            self.last_page = None;
             if self.pending.is_some_and(|(m, _)| m != Office) {
                 self.pending = None;
             }
@@ -199,7 +228,9 @@ impl Detector {
         };
         let action = recent(self.last_action, 650);
         let pad = recent(self.last_pad, 1500);
-        let scroll = recent(self.last_scroll, 900);
+        // Arrows and Space also steer games and players, so keys count only in browsers.
+        let scroll = recent(self.last_scroll, 900)
+            || s.browser && (self.paging != 0 || recent(self.last_page, 900));
         let (desired, dwell) = if let Some(mode) = self.manual.or(self.remembered) {
             (mode, 0)
         } else if s.app == 0 || s.blocked {
@@ -576,10 +607,12 @@ mod tests {
             for n in 1..=100 {
                 assert_eq!(d.tick(after(t, expected + n * 100), s, motion), Media);
             }
-            assert_eq!(
-                transition(&mut d, after(t, 11_000), app("notes.exe"), true, Office),
-                2100
-            );
+            let office = Snapshot {
+                app: 2,
+                ..app("notes.exe")
+            };
+            let back = after(t, expected + 10_100);
+            assert_eq!(transition(&mut d, back, office, true, Office), 2100);
         }
     }
     #[test]
@@ -597,6 +630,38 @@ mod tests {
                 assert_eq!(d.tick(after(t, n * 100), s, n % 20 < 12), Office);
             }
         }
+    }
+    #[test]
+    fn keyboard_scrolling_beside_music_stays_office() {
+        use deskpane_protocol::KeyCode::PageDown;
+        let t = Instant::now();
+        let s = Snapshot {
+            playing: true,
+            music: true,
+            ..app("msedge.exe")
+        };
+        // Held down, then pressed repeatedly.
+        let mut d = Detector::default();
+        d.tick(t, s, false);
+        d.page(PageDown, true, t);
+        for n in 1..=50 {
+            assert_eq!(d.tick(after(t, n * 100), s, true), Office);
+        }
+        d.page(PageDown, false, after(t, 5000));
+        for n in 51..=100 {
+            let now = after(t, n * 100);
+            d.page(PageDown, n % 4 == 0, now);
+            assert_eq!(d.tick(now, s, true), Office);
+        }
+        // A player keeps the arrows for seeking, a game for steering.
+        let mut d = Detector::default();
+        let player = Snapshot {
+            app: 2,
+            ..app("potplayermini64.exe")
+        };
+        d.tick(t, player, false);
+        d.page(deskpane_protocol::KeyCode::ArrowUp, true, t);
+        assert_eq!(transition(&mut d, after(t, 100), player, true, Media), 500);
     }
     #[test]
     fn cadence_excludes_static_and_stale_windows() {
