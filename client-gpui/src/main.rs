@@ -89,6 +89,8 @@ fn main() {
             #[cfg(target_os = "linux")]
             connected();
             gpui_kit::init(cx);
+            #[cfg(target_os = "linux")]
+            deskpane_gpui::bridge::display::watch_windows(cx);
             apply_deskpane_theme(cx);
             deskpane_gpui::ui::terminal::bind_terminal_keys(cx);
 

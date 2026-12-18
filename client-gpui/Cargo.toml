@@ -67,6 +67,10 @@ windows = { version = "0.62", features = [
 # start without any window system libraries (see vendor/xkbcommon/DESKPANE.md).
 x11rb = { version = "0.13", default-features = false, features = ["dl-libxcb"] }
 libc = "0.2"
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
+# Software H.264 decoding, built from the bundled Cisco source.
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
+image = { version = "0.25", default-features = false }
 
 [dev-dependencies]
 gpui-pre = { version = "0.3.16", default-features = false, features = ["test-support"] }
@@ -78,3 +82,4 @@ iroh-relay = { version = "0.98", default-features = false, features = ["server"]
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-d3d11 = { path = "vendor/gpui-pre-d3d11" }
 xkbcommon = { path = "vendor/xkbcommon" }
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }

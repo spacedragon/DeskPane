@@ -40,12 +40,13 @@ impl VideoStreamProducerHandle for Stop {
     }
 }
 
-/// Encoded once with the platform's own encoder. Only Windows has one here.
+/// Encoded once with the platform's own encoder: Media Foundation on Windows,
+/// OpenH264 on Linux.
 fn picture(codec: VideoCodec, width: u32, height: u32) -> Result<Vec<u8>, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     return crate::bridge::NativeBridge::encode_synthetic_annex_b_for_test(codec, width, height)
         .map_err(|code| format!("encoder error {code:#x}"));
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     Err(format!("no encoder for {codec:?} {width}x{height}"))
 }
 
