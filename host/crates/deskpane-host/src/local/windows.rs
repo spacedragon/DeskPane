@@ -31,8 +31,7 @@ use windows_sys::Win32::{
 /// the service. Upgrades and uninstallation remove it.
 pub const LEGACY_APPLICATION: &str = "deskpane-gpui.exe";
 pub const SERVICE_NAME: &str = "DeskPaneHost";
-/// Elevated role, followed by the paired device identity.
-pub const ALLOW_TERMINAL: &str = "--allow-terminal=";
+pub use crate::role::ALLOW_TERMINAL;
 /// Held by whichever process shows the tray icon and relays the clipboard.
 pub const TRAY_MUTEX: &str = r"Local\DeskPane.Host.Tray.v1";
 type Result<T> = io::Result<T>;

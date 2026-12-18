@@ -11,8 +11,9 @@ mod ipc;
 mod service;
 mod ui;
 
-use crate::winsvc_model::*;
 use crate::local::windows::*;
+use crate::role::Role;
+use crate::winsvc_model::*;
 use std::{
     ffi::OsString,
     io,
@@ -56,6 +57,20 @@ pub fn error(msg: &str) {
     }
 }
 
+fn notice(msg: &str) {
+    if session().unwrap_or(0) == 0 {
+        return;
+    }
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(msg).as_ptr(),
+            wide(TITLE).as_ptr(),
+            MB_ICONINFORMATION,
+        );
+    }
+}
+
 fn confirm(msg: &str) -> bool {
     unsafe {
         MessageBoxW(
@@ -67,35 +82,11 @@ fn confirm(msg: &str) -> bool {
     }
 }
 
-/// Whether `arg`, the first command line argument, selects one of these roles
-/// instead of the application.
-pub fn is_role(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--service"
-            | "--agent"
-            | "--tray"
-            | "--audio-default"
-            | "--install"
-            | "--uninstall"
-            | "--start"
-            | "--stop"
-            | "--resume"
-    ) || arg.starts_with("--review=")
-        || arg.starts_with(ALLOW_TERMINAL)
-}
-
-/// Runs the role named on the command line and exits. Roles without a user
-/// to tell report nothing, the others show their error.
-pub fn main() -> ! {
-    if let Err(err) = run() {
-        if !matches!(
-            std::env::args_os()
-                .nth(1)
-                .as_deref()
-                .and_then(|s| s.to_str()),
-            Some("--service" | "--agent" | "--tray" | "--audio-default")
-        ) {
+/// Runs a role of the service and exits. Roles that nobody watches report
+/// nothing, the others show their error.
+pub fn main(role: Role) -> ! {
+    if let Err(err) = run(&role) {
+        if !role.unattended() {
             error(&err.to_string());
         }
         std::process::exit(1);
@@ -103,55 +94,45 @@ pub fn main() -> ! {
     std::process::exit(0);
 }
 
-fn run() -> Result<()> {
+fn run(role: &Role) -> Result<()> {
     // Do not hold a directory handle on the installation during uninstall,
     // including in the tray and the elevated helper itself.
     std::env::set_current_dir(root()?.parent().ok_or_else(denied)?)?;
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() > 1 {
+    // A role is the only argument.
+    if std::env::args_os().len() != 2 {
         return Err(denied());
     }
-    let role = match args.first() {
-        None => "",
-        Some(a) => a.to_str().ok_or_else(denied)?,
-    };
+    let installed_program = || -> Result<bool> { Ok(std::env::current_exe()? == installed()?) };
     match role {
-        "--tray" if !is_system()? => ui::run(false),
-        "--audio-default" if !is_system()? && std::env::current_exe()? == installed()? => {
-            audio::report_default()
-        }
-        "--service" | "--agent" if is_system()? && std::env::current_exe()? == installed()? => {
+        Role::Tray if !is_system()? => ui::run(false),
+        Role::AudioDefault if !is_system()? && installed_program()? => audio::report_default(),
+        Role::Service | Role::Agent if is_system()? && installed_program()? => {
             match (role, session()?) {
-                ("--service", 0) => service::dispatch(),
-                ("--agent", id) if id != 0 && id == unsafe { WTSGetActiveConsoleSessionId() } => {
+                (Role::Service, 0) => service::dispatch(),
+                (Role::Agent, id) if id != 0 && id == unsafe { WTSGetActiveConsoleSessionId() } => {
                     agent::run(id)
                 }
                 _ => Err(denied()),
             }
         }
-        "--install" | "--uninstall" | "--start" | "--stop" if admin() => installer::manage(role),
-        "--resume" if admin() && std::env::current_exe()? == installed()? => {
-            call(Request::Resume {}).map(drop)
+        Role::Install | Role::Uninstall | Role::Start | Role::Stop if admin() => {
+            installer::manage(role)
         }
-        _ if role.starts_with("--review=")
-            && admin()
-            && !is_system()?
-            && std::env::current_exe()? == installed()? =>
-        {
+        Role::Resume if admin() && installed_program()? => call(Request::Resume {}).map(drop),
+        Role::Review(id) if admin() && !is_system()? && installed_program()? => {
             // The argument only locates a live request. Only the elevated
             // window can send approval, after a click in that window.
-            let id = uuid::Uuid::parse_str(&role[9..]).map_err(|_| denied())?;
+            let id = uuid::Uuid::parse_str(id).map_err(|_| denied())?;
             ui::review::show(id.to_string(), true)
         }
-        _ if admin() && std::env::current_exe()? == installed()? => {
-            let id = role
-                .strip_prefix(ALLOW_TERMINAL)
-                .filter(|id| valid_device_id(id))
-                .ok_or_else(denied)?;
+        Role::AllowTerminal(id) if admin() && installed_program()? => {
+            if !valid_device_id(id) {
+                return Err(denied());
+            }
             let device = call(Request::Status {})?
                 .devices
                 .into_iter()
-                .find(|d| d.id == id)
+                .find(|d| d.id == *id)
                 .ok_or_else(|| io::Error::other("该设备已取消配对"))?;
             if confirm(&format!("允许设备「{}」打开独立终端？\n该设备可随时以当前登录用户的普通权限运行命令，无需打开桌面。\n设备标识 {}", device.name, device.id)) {
                 call(Request::AllowTerminal { id: device.id })?;

@@ -145,7 +145,7 @@ async fn observe(
             return Err(denied());
         }
         Probe {
-            process: service::launch(&user, "--audio-default", None)?,
+            process: service::launch(&user, &Role::AudioDefault.argument(), None)?,
             tx,
         }
     };

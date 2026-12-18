@@ -113,7 +113,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         if !tray_started && id != 0 && id != u32::MAX {
             let mut token = null_mut();
             if WTSQueryUserToken(id, &mut token) != 0 {
-                tray_started = launch(&Handle(token), "--tray", None).is_ok();
+                tray_started = launch(&Handle(token), &Role::Tray.argument(), None).is_ok();
             }
         }
         thread::sleep(Duration::from_millis(250));
@@ -177,7 +177,7 @@ impl Agent {
                 (&id as *const u32).cast(),
                 4,
             ))?;
-            let process = launch(&token, "--agent", Some(&job))?;
+            let process = launch(&token, &Role::Agent.argument(), Some(&job))?;
             Ok(Self {
                 id,
                 process,

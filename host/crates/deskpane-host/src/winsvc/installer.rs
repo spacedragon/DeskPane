@@ -202,32 +202,50 @@ fn retire(exe: &Path) -> Result<()> {
     }
 }
 
-fn files() -> Result<()> {
+fn reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Beside the installation, where Program Files protects it as well.
+fn leftover(dir: &Path) -> PathBuf {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    dir.with_file_name(format!("DeskPane Host.leftover-{}", &id[..8]))
+}
+
+/// Without a service nothing in an existing directory belongs to one. It is
+/// left by an uninstallation that could not finish, or by hand. It is never
+/// adopted and never deleted, but moved aside whole.
+fn set_aside(dir: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        // Removes the link only, never what it points to.
+        Ok(meta) if reparse_point(&meta) => fs::remove_dir(dir).map(|()| None),
+        Ok(_) => {
+            let aside = leftover(dir);
+            fs::rename(dir, &aside).map_err(|e| {
+                io::Error::other(format!(
+                    "安装目录 {} 已存在，但没有对应的服务，且无法移开：{e}\n请确认没有程序正在使用该目录，然后重试。",
+                    dir.display()
+                ))
+            })?;
+            Ok(Some(aside))
+        }
+    }
+}
+
+fn files(moved: &mut Option<PathBuf>) -> Result<()> {
+    // Check the source before anything on disk changes.
+    let mut source = source_image()?;
     let dir = root()?;
-    // Without a service nothing in the directory is in use by one. It is left
-    // by an uninstallation that could not finish, or by hand. Never adopt it.
-    remove_files().map_err(|e| {
-        io::Error::other(format!(
-            "无法清理上次留下的安装目录 {}：{e}\n请确认没有程序正在使用该目录，或手动删除后重试。",
-            dir.display()
-        ))
-    })?;
+    *moved = set_aside(&dir)?;
     // Require atomic creation. Don't inherit a pre-existing ACL, reparse
     // point, hard link, user-writable config, or the source executable's ACL.
-    let bin = Descriptor::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")?;
-    let state = Descriptor::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
-    let mut source = source_image()?;
-    unsafe {
-        checked(CreateDirectoryW(wide(&dir).as_ptr(), &bin.attributes())).map_err(|e| {
-            if e.raw_os_error() == Some(ERROR_ALREADY_EXISTS as _) {
-                io::Error::other(format!("安装目录 {} 已被重新创建，请重试。", dir.display()))
-            } else {
-                e
-            }
-        })?;
-    }
     let result = (|| {
+        let bin = Descriptor::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")?;
+        let state = Descriptor::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
         unsafe {
+            checked(CreateDirectoryW(wide(&dir).as_ptr(), &bin.attributes()))?;
             checked(CreateDirectoryW(
                 wide(dir.join("state")).as_ptr(),
                 &state.attributes(),
@@ -236,43 +254,81 @@ fn files() -> Result<()> {
         copy_image(&mut source, &installed()?)
     })();
     if result.is_err() {
-        remove_files()?;
+        unfiles(moved)?;
     }
     result
 }
 
-/// Removes the installation, including files that older versions or a hand
-/// left there. Links are removed, never followed.
-fn remove_files() -> Result<()> {
-    let dir = root()?;
-    match fs::symlink_metadata(&dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
-            return fs::remove_dir(dir);
-        }
-        Ok(_) => {}
+/// Undoes `files`, including moving a leftover directory back.
+fn unfiles(moved: &mut Option<PathBuf>) -> Result<()> {
+    remove_files()?;
+    match moved.take() {
+        Some(aside) => fs::rename(aside, root()?),
+        None => Ok(()),
     }
-    for exe in [legacy_application()?, installed()?] {
-        retire(&exe)?;
-    }
-    fs::remove_dir_all(dir)
 }
 
-/// Ends the trays and applications that run from the installation, in every
-/// session, so that the restarted service can start the new tray.
+/// Removes what DeskPane put into the installation: its programs, including
+/// ones kept aside by an update, and the service state with the pairings.
+/// Other files are kept. The directory then moves aside, and its new path is
+/// returned, so that a later installation starts clean.
+fn remove_files() -> Result<Option<PathBuf>> {
+    let dir = root()?;
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if reparse_point(&meta) => return fs::remove_dir(dir).map(|()| None),
+        Ok(_) => {}
+    }
+    let mut kept = false;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if !installed_file(&entry.file_name().to_string_lossy()) {
+            kept = true;
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if reparse_point(&meta) {
+            if meta.is_dir() {
+                fs::remove_dir(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        } else if meta.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            retire(&path)?;
+        }
+    }
+    if !kept {
+        return fs::remove_dir(dir).map(|()| None);
+    }
+    let aside = leftover(&dir);
+    fs::rename(&dir, &aside)?;
+    Ok(Some(aside))
+}
+
+/// Ends the trays and applications that run from the installation. They
+/// offer no request to quit from outside, and the service is stopped first,
+/// so no visitor is connected through them anymore. Programs in another
+/// user's session are not ended: the update stops instead.
 fn close_programs() -> Result<()> {
     let targets: Vec<Vec<u16>> = [installed()?, legacy_application()?]
         .iter()
         .map(|p| p.as_os_str().encode_wide().collect())
         .collect();
     let same = |a: &[u16], b: &[u16]| {
-        a.len() == b.len()
-            && a.iter().zip(b).all(|(x, y)| {
-                let lower = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
-                lower(*x) == lower(*y)
-            })
+        let lower = |c: u16| {
+            if (b'A' as u16..=b'Z' as u16).contains(&c) {
+                c + 32
+            } else {
+                c
+            }
+        };
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| lower(*x) == lower(*y))
     };
+    let own = session()?;
     let mut ids = vec![0u32; 4096];
     let mut bytes = 0;
     unsafe {
@@ -283,7 +339,7 @@ fn close_programs() -> Result<()> {
         ))?;
     }
     ids.truncate(bytes as usize / size_of::<u32>());
-    let mut ended = Vec::new();
+    let mut found = Vec::new();
     for id in ids {
         if id == 0 || id == std::process::id() {
             continue;
@@ -299,68 +355,106 @@ fn close_programs() -> Result<()> {
             };
             let mut name = vec![0u16; 32768];
             let mut len = name.len() as u32;
-            if QueryFullProcessImageNameW(process.0, 0, name.as_mut_ptr(), &mut len) == 0 {
+            if QueryFullProcessImageNameW(process.0, 0, name.as_mut_ptr(), &mut len) == 0
+                || !targets.iter().any(|t| same(&name[..len as usize], t))
+            {
                 continue;
             }
-            if targets.iter().any(|t| same(&name[..len as usize], t))
-                && TerminateProcess(process.0, 1) != 0
-            {
-                ended.push(process);
+            let mut sid = 0;
+            if ProcessIdToSessionId(id, &mut sid) == 0 || sid != own {
+                return Err(io::Error::other(
+                    "另一个用户会话中正在运行 DeskPane。请让该用户先退出 DeskPane，然后重试。",
+                ));
             }
+            found.push((id, process));
         }
     }
-    for process in ended {
-        unsafe { WaitForSingleObject(process.0, 5000) };
+    for (id, process) in &found {
+        if unsafe { TerminateProcess(process.0, 1) } == 0 {
+            return Err(io::Error::other(format!(
+                "无法关闭正在运行的 DeskPane（进程 {id}）：{}",
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    for (id, process) in &found {
+        if unsafe { WaitForSingleObject(process.0, 5000) } != WAIT_OBJECT_0 {
+            return Err(io::Error::other(format!(
+                "正在运行的 DeskPane（进程 {id}）没有退出"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Puts the staged program in place. The previous programs stay in the
+/// installation under another name until the update has succeeded.
+fn swap(staged: &Path, kept: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let result = (|| {
+        for program in [installed()?, legacy_application()?] {
+            if program.try_exists()? {
+                let name = program.file_name().ok_or_else(denied)?.to_string_lossy();
+                let aside = program.with_file_name(format!("{name}.{}.old", uuid::Uuid::new_v4()));
+                fs::rename(&program, &aside)?;
+                kept.push((program, aside));
+            }
+        }
+        fs::rename(staged, installed()?)
+    })();
+    if result.is_err() {
+        unswap(staged, kept)?;
+    }
+    result
+}
+
+fn unswap(staged: &Path, kept: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let target = installed()?;
+    if !staged.try_exists()? && kept.iter().any(|(program, _)| *program == target) {
+        fs::rename(&target, staged)?;
+    }
+    while let Some((program, aside)) = kept.pop() {
+        if let Err(e) = fs::rename(&aside, &program) {
+            kept.push((program, aside));
+            return Err(e);
+        }
     }
     Ok(())
 }
 
 /// Replaces the program of an installed service and keeps its state, so that
-/// paired devices stay paired. Programs of earlier versions that are still
-/// running are ended.
+/// paired devices stay paired. A failed update starts the previous program
+/// again, see `UpgradeStep`.
 fn upgrade(service: &Service) -> Result<()> {
     let mut source = source_image()?;
-    let target = installed()?;
-    let legacy = legacy_application()?;
-    if same_image(&mut source, &target)? && !legacy.try_exists()? {
+    if same_image(&mut source, &installed()?)? && !legacy_application()?.try_exists()? {
         return service.switch(true);
     }
-    service.switch(false)?;
-    let replaced = replace(&mut source, &target, &legacy);
-    // Whatever happened, the service runs again, with the old program if the
-    // new one could not be put in place.
-    let started = service.switch(true);
-    replaced?;
-    started?;
-    wait_for_agent()
-}
-
-fn replace(source: &mut fs::File, target: &Path, legacy: &Path) -> Result<()> {
-    close_programs()?;
-    retire(legacy)?;
-    let next = root()?.join(format!("deskpane.{}.new", uuid::Uuid::new_v4()));
-    if let Err(e) = copy_image(source, &next) {
-        let _ = fs::remove_file(&next);
-        return Err(e);
-    }
-    let previous = root()?.with_file_name(format!("DeskPane-{}.exe", uuid::Uuid::new_v4()));
-    if let Err(e) = fs::rename(target, &previous) {
-        let _ = fs::remove_file(&next);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&next, target) {
-        let _ = fs::rename(&previous, target);
-        let _ = fs::remove_file(&next);
-        return Err(e);
-    }
-    if fs::remove_file(&previous).is_err() {
-        unsafe {
-            checked(MoveFileExW(
-                wide(&previous).as_ptr(),
-                null(),
-                MOVEFILE_DELAY_UNTIL_REBOOT,
-            ))?;
-        }
+    let staged = root()?.join(format!("deskpane.exe.{}.new", uuid::Uuid::new_v4()));
+    let mut kept = Vec::new();
+    crate::winsvc_model::upgrade(|step, undo| match (step, undo) {
+        (UpgradeStep::Stage, false) => copy_image(&mut source, &staged).inspect_err(|_| {
+            let _ = fs::remove_file(&staged);
+        }),
+        (UpgradeStep::Stage, true) => remove_if_exists(&staged),
+        (UpgradeStep::Stop, false) | (UpgradeStep::Start, true) => service.switch(false),
+        (UpgradeStep::Stop, true) | (UpgradeStep::Start, false) => service.switch(true),
+        (UpgradeStep::Close, false) => close_programs(),
+        (UpgradeStep::Swap, false) => swap(&staged, &mut kept),
+        (UpgradeStep::Swap, true) => unswap(&staged, &mut kept),
+        (UpgradeStep::Ready, false) => wait_for_agent(),
+        (UpgradeStep::Close | UpgradeStep::Ready, true) => Ok(()),
+    })
+    .map_err(|e| io::Error::other(format!("更新服务失败：{e}")))?;
+    // The update succeeded. The previous programs are no longer needed.
+    for (_, aside) in kept {
+        let _ = retire(&aside);
     }
     Ok(())
 }
@@ -380,6 +474,13 @@ fn wait_for_agent() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn kept_notice(aside: &Path) {
+    notice(&format!(
+        "安装目录中有不是 DeskPane 放入的文件，已原样移到：\n{}\n确认不再需要后可以手动删除。",
+        aside.display()
+    ));
 }
 
 fn firewall_rule(
@@ -439,7 +540,7 @@ fn firewall(add: bool) -> Result<()> {
     }
 }
 
-pub fn manage(role: &str) -> Result<()> {
+pub fn manage(role: &Role) -> Result<()> {
     let descriptor = Descriptor::new("D:P(A;;GA;;;SY)(A;;GA;;;BA)")?;
     let _lock = Handle::new(unsafe {
         CreateMutexW(
@@ -459,30 +560,33 @@ pub fn manage(role: &str) -> Result<()> {
     if let Some(ref service) = svc {
         service.verify(&cmd)?;
         return match role {
-            "--stop" => service.switch(false),
-            "--uninstall" => {
+            Role::Stop => service.switch(false),
+            Role::Uninstall => {
                 service.switch(false)?;
                 let rule = firewall(false);
                 service.delete()?;
                 drop(svc);
-                remove_files()?;
+                if let Some(aside) = remove_files()? {
+                    kept_notice(&aside);
+                }
                 rule
             }
-            "--install" => upgrade(service),
-            "--start" => service.switch(true),
+            Role::Install => upgrade(service),
+            Role::Start => service.switch(true),
             _ => Err(denied()),
         };
     }
-    if role != "--install" {
-        return if role == "--uninstall" {
+    if *role != Role::Install {
+        return if *role == Role::Uninstall {
             Ok(())
         } else {
             Err(io::ErrorKind::NotFound.into())
         };
     }
+    let mut moved = None;
     crate::winsvc_model::install(|step, undo| match (step, undo) {
-        (Step::Files, false) => files(),
-        (Step::Files, true) => remove_files(),
+        (Step::Files, false) => files(&mut moved),
+        (Step::Files, true) => unfiles(&mut moved),
         (Step::Service, false) => {
             svc = Some(Service::new(unsafe {
                 CreateServiceW(
@@ -509,5 +613,9 @@ pub fn manage(role: &str) -> Result<()> {
             svc.as_ref().unwrap().switch(true)?;
             wait_for_agent()
         }
-    })
+    })?;
+    if let Some(aside) = moved {
+        kept_notice(&aside);
+    }
+    Ok(())
 }
