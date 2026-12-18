@@ -6,11 +6,11 @@ use crate::local::tray::{
     self, IconLook, DISCONNECT_ALL, DISCONNECT_DESKTOP, OPEN, SERVICE_CLASS as CLASS,
 };
 use crate::local::DisconnectTarget;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Registry::*},
-    UI::{Controls::*, HiDpi::*},
+    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::{GetCapture, VK_SPACE}},
 };
 
 const TRAY: u32 = WM_APP + 7;
@@ -52,7 +52,12 @@ struct View {
     taskbar: u32,
     dpi: i32,
 }
-thread_local! {static VIEW:RefCell<View>=RefCell::new(View::default());}
+thread_local! {
+    static VIEW:RefCell<View>=RefCell::new(View::default());
+    /// What the Disconnect button offered when it went down, while it is held.
+    static PRESS: RefCell<Option<Option<DisconnectTarget>>> = const { RefCell::new(None) };
+    static BUTTON: Cell<WNDPROC> = const { Cell::new(None) };
+}
 fn view() -> View {
     VIEW.with_borrow(Clone::clone)
 }
@@ -383,7 +388,8 @@ unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
         0 => (),
         DISCONNECT_DESKTOP | DISCONNECT_ALL => {
             // WM_TIMER may have changed VIEW while TrackPopupMenu was open.
-            if let Err(e) = disconnect(choice, original.snapshot.as_ref()) {
+            let offered = original.snapshot.as_ref().and_then(Snapshot::disconnect_target);
+            if let Err(e) = disconnect(choice, offered) {
                 error(&e.to_string());
             }
         }
@@ -393,8 +399,16 @@ unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
     }
 }
 
-fn disconnect(id: usize, original: Option<&Snapshot>) -> Result<()> {
-    let offered = original.and_then(Snapshot::disconnect_target);
+/// The visit a click refers to. WM_TIMER may have replaced the one that was
+/// shown when the button went down.
+fn clicked_target(id: usize) -> Option<DisconnectTarget> {
+    (id == DISCONNECT_DESKTOP)
+        .then(|| PRESS.take())
+        .flatten()
+        .unwrap_or_else(|| view().snapshot.as_ref().and_then(Snapshot::disconnect_target))
+}
+
+fn disconnect(id: usize, offered: Option<DisconnectTarget>) -> Result<()> {
     if let Some(target) = tray::selected_disconnect(id, offered) {
         dispatch_disconnect(target)?;
     }
@@ -555,7 +569,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
         }
-        DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, v.snapshot.as_ref()),
+        DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
         CLIPBOARD => {
             call(Request::SetClipboard {
                 allowed: !s.clipboard_allowed,
@@ -958,6 +972,59 @@ unsafe fn button(d: &DRAWITEMSTRUCT) {
     }
 }
 
+unsafe fn create_buttons(hwnd: HWND, module: HINSTANCE) -> Result<()> {
+    for (id, name, _, _) in view().buttons() {
+        let b = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(name).as_ptr(),
+            WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            id as _,
+            module,
+            null(),
+        );
+        if b.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if id == DISCONNECT_DESKTOP {
+            let original = GetWindowLongPtrW(b, GWLP_WNDPROC);
+            BUTTON.set(std::mem::transmute::<isize, WNDPROC>(original));
+            SetWindowLongPtrW(b, GWLP_WNDPROC, disconnect_button as *const () as isize);
+        }
+    }
+    Ok(())
+}
+
+/// Remembers the visit on screen when the button goes down. The standard
+/// button reports a click only on release, after any number of refreshes.
+unsafe extern "system" fn disconnect_button(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let space = w == VK_SPACE as usize;
+    // Bit 30 marks a repeat of a key that is already down.
+    let down = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+        || (msg == WM_KEYDOWN && space && l & (1 << 30) == 0);
+    if down && GetCapture() != hwnd {
+        let offered = view().snapshot.as_ref().and_then(Snapshot::disconnect_target);
+        PRESS.set(Some(offered));
+    }
+    let result = CallWindowProcW(BUTTON.get(), hwnd, msg, w, l);
+    // A click has reached the panel by now. Forget a press that ended elsewhere.
+    let up = msg == WM_LBUTTONUP || (msg == WM_KEYUP && space);
+    if up && GetCapture() != hwnd {
+        PRESS.set(None);
+    }
+    result
+}
+
 unsafe fn resize(hwnd: HWND, dpi: u32) {
     VIEW.with_borrow_mut(|v| v.dpi = dpi as i32);
     let mut r = view().rect(0, 0, 860, 548);
@@ -1097,25 +1164,7 @@ pub fn run(show: bool) -> Result<()> {
             v.dpi = GetDpiForWindow(hwnd) as _;
             v.taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         });
-        for (id, name, _, _) in view().buttons() {
-            let b = CreateWindowExW(
-                0,
-                wide("BUTTON").as_ptr(),
-                wide(name).as_ptr(),
-                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
-                0,
-                0,
-                0,
-                0,
-                hwnd,
-                id as _,
-                module,
-                null(),
-            );
-            if b.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        create_buttons(hwnd, module)?;
         resize(hwnd, GetDpiForWindow(hwnd));
         let mut screen: RECT = zeroed();
         let mut window: RECT = zeroed();
@@ -1152,4 +1201,121 @@ pub fn run(show: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::DesktopVisit;
+
+    thread_local! {
+        static CLICKS: RefCell<Vec<DisconnectTarget>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Resolves a click like the panel does, without calling the service.
+    unsafe extern "system" fn panel(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_COMMAND {
+            let id = w & 0xffff;
+            let target = tray::selected_disconnect(id, clicked_target(id));
+            CLICKS.with_borrow_mut(|clicks| clicks.extend(target));
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+
+    fn visit(id: &str) -> Snapshot {
+        Snapshot {
+            controller: Some("Same name".into()),
+            desktop: Some(DesktopVisit {
+                id: id.into(),
+                acquisition: 1,
+                control_seconds: Some(0),
+            }),
+            enabled: true,
+            ..Snapshot::default()
+        }
+    }
+
+    /// What a status refresh does to the panel.
+    unsafe fn show(hwnd: HWND, id: &str) {
+        VIEW.with_borrow_mut(|v| v.snapshot = Some(visit(id)));
+        layout(hwnd, &view());
+    }
+
+    #[test]
+    fn a_held_disconnect_button_keeps_the_visit_it_was_pressed_for() {
+        unsafe {
+            let class = wide("DeskPane.Test.Panel");
+            let module = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(panel),
+                lpszClassName: class.as_ptr(),
+                hInstance: module,
+                ..zeroed()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            // Real buttons on a window that is never shown.
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                860,
+                548,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            VIEW.with_borrow_mut(|v| {
+                v.dpi = 96;
+                v.status = Some(true);
+            });
+            create_buttons(hwnd, module).unwrap();
+            let button = GetDlgItem(hwnd, DISCONNECT_DESKTOP as _);
+            let inside = (10 << 16) | 10;
+            let mouse = [(WM_LBUTTONDOWN, 1, inside), (WM_LBUTTONUP, 0, inside)];
+            let space = VK_SPACE as usize;
+            let key = [(WM_KEYDOWN, space, 1), (WM_KEYUP, space, 0xc0000001)];
+            let desktop = |id: &str| DisconnectTarget::Desktop(id.into());
+
+            for [down, up] in [mouse, key] {
+                show(hwnd, "first");
+                SendMessageW(button, down.0, down.1, down.2);
+                show(hwnd, "second");
+                // Holding the key repeats it and must not select the new visit.
+                if down.0 == WM_KEYDOWN {
+                    SendMessageW(button, down.0, down.1, down.2 | (1 << 30));
+                }
+                SendMessageW(button, up.0, up.1, up.2);
+                let clicks = CLICKS.take();
+                assert_eq!(clicks, [desktop("first")]);
+                assert!(clicks[0].request(Some(&visit("second"))).is_none());
+
+                // The next press refers to what is shown now, also when the
+                // same visit is refreshed meanwhile.
+                SendMessageW(button, down.0, down.1, down.2);
+                show(hwnd, "second");
+                SendMessageW(button, up.0, up.1, up.2);
+                let clicks = CLICKS.take();
+                assert_eq!(clicks, [desktop("second")]);
+                assert!(clicks[0].request(Some(&visit("second"))).is_some());
+            }
+
+            // Released outside: no click, and nothing is left for a later one.
+            SendMessageW(button, WM_LBUTTONDOWN, 1, inside);
+            SendMessageW(button, WM_MOUSEMOVE, 1, (500 << 16) | 500);
+            SendMessageW(button, WM_LBUTTONUP, 0, (500 << 16) | 500);
+            assert!(CLICKS.take().is_empty());
+            show(hwnd, "third");
+            SendMessageW(hwnd, WM_COMMAND, DISCONNECT_DESKTOP, button as _);
+            assert_eq!(CLICKS.take(), [desktop("third")]);
+
+            DestroyWindow(hwnd);
+            UnregisterClassW(class.as_ptr(), module);
+        }
+    }
 }
