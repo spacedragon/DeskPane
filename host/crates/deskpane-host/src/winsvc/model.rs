@@ -173,6 +173,10 @@ fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error, running: bool) -> Vec<O:
         errors.push(stop);
         return errors;
     }
+    // A replacement that started may already have opened its tray, which
+    // outlives the service and would keep the single instance from the
+    // restored tray. Programs can still move if this fails.
+    errors.extend(ops.close().err());
     errors.extend(ops.unswap().err());
     // A legacy client rename can fail independently of the service image.
     // Never start an unverified image, or discard the files needed for repair.
@@ -403,6 +407,10 @@ mod tests {
         stops: u32,
         committed: bool,
         checked_previous: bool,
+        /// The tray a started service opened, until it is closed.
+        tray: Option<&'static str>,
+        tray_at_unswap: Option<&'static str>,
+        closes: u32,
         // (console session, child answered) on successive supervisor polls.
         startup: Vec<(u32, bool)>,
     }
@@ -425,6 +433,8 @@ mod tests {
             }
             self.step("start")?;
             self.running = Some(self.installed);
+            // The worst case: the tray opens before readiness is confirmed.
+            self.tray = Some(self.installed);
             Ok(())
         }
         fn settle(&mut self) {
@@ -469,7 +479,11 @@ mod tests {
             Ok(())
         }
         fn close(&mut self) -> Result<(), &'static str> {
-            self.step("close")
+            // "close again" fails a close requested by the recovery.
+            self.closes += 1;
+            self.step(if self.closes > 1 { "close again" } else { "close" })?;
+            self.tray = None;
+            Ok(())
         }
         fn swap(&mut self) -> Result<(), &'static str> {
             self.step("swap")?;
@@ -484,6 +498,7 @@ mod tests {
         }
         fn unswap(&mut self) -> Result<(), &'static str> {
             assert_eq!(self.running, None, "programs moved under a running service");
+            self.tray_at_unswap = self.tray;
             self.unswaps += 1;
             let mut result = Ok(());
             for program in std::mem::take(&mut self.aside) {
@@ -653,6 +668,20 @@ mod tests {
     }
 
     #[test]
+    fn the_tray_of_a_failed_replacement_is_closed_before_the_rollback() {
+        let mut f = Fake::old();
+        f.fail = vec!["ready"];
+        assert_eq!(upgrade(&mut f, true), Err(vec!["ready"]));
+        previous_service_runs(&f);
+        assert_eq!((f.tray_at_unswap, f.tray), (None, Some("old")));
+        // A tray that cannot be closed is reported, the programs still return.
+        let mut f = Fake::old();
+        f.fail = vec!["ready", "close again"];
+        assert_eq!(upgrade(&mut f, true), Err(vec!["ready", "close again"]));
+        assert_eq!((f.installed, f.legacy, f.running), ("old", true, Some("old")));
+    }
+
+    #[test]
     fn a_stopped_service_stays_stopped() {
         let stopped = || Fake {
             running: None,
@@ -668,6 +697,7 @@ mod tests {
         assert_eq!(upgrade(&mut f, false), Err(vec!["swap legacy"]));
         assert_eq!((f.installed, f.legacy, f.running), ("old", true, None));
         assert!(f.aside.is_empty() && !f.staged && !f.committed && !f.checked_previous);
+        assert_eq!(f.tray, None);
     }
 
     #[test]

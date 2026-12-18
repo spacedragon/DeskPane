@@ -156,7 +156,10 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
                 confirm = None;
             }
         }
-        if !tray_started && id != 0 && id != u32::MAX {
+        // While an installer still checks this start, the update may roll
+        // back. A tray opened now would outlive this service and keep the
+        // single instance from the restored one, so it waits for the check.
+        if !tray_started && confirm.is_none() && id != 0 && id != u32::MAX {
             let mut token = null_mut();
             if WTSQueryUserToken(id, &mut token) != 0 {
                 tray_started = launch(&Handle(token), &Role::Tray.argument(), None).is_ok();
