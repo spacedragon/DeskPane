@@ -67,6 +67,16 @@ impl RoleRouter {
     /// Applies one status sample. Returns whether a visitor just took control,
     /// which is when the window should come to the user's attention.
     pub fn observe(&mut self, snapshot: Option<&Snapshot>) -> bool {
+        self.sample(snapshot, true)
+    }
+
+    /// Windows has a separate, non-activating connection notice. Leave the
+    /// current page alone until the local user chooses to inspect the visit.
+    pub fn observe_quietly(&mut self, snapshot: Option<&Snapshot>) -> bool {
+        self.sample(snapshot, false)
+    }
+
+    fn sample(&mut self, snapshot: Option<&Snapshot>, take_over: bool) -> bool {
         let Some(snapshot) = snapshot else {
             self.misses = self.misses.saturating_add(1);
             if self.misses >= MAX_MISSES {
@@ -93,7 +103,7 @@ impl RoleRouter {
         let took_control =
             self.incoming == Incoming::Controlled && (another || before != Incoming::Controlled);
         // Only control takes over the window. A viewer gets a visible notice.
-        if took_control && !self.dismissed {
+        if take_over && took_control && !self.dismissed {
             self.open = true;
         }
         took_control
@@ -235,6 +245,31 @@ mod tests {
         // Control given back: stay until the visitor leaves or the user does.
         r.observe(Some(&session("a", 4, true)));
         assert!(r.shows_host());
+    }
+
+    #[test]
+    fn background_visits_never_replace_the_selected_page() {
+        let mut r = RoleRouter::default();
+        for (name, elapsed, viewing) in [
+            ("a", 0, false),
+            ("a", 1, true),
+            ("a", 2, false),
+            ("a", 0, false),
+            ("b", 0, false),
+        ] {
+            r.observe_quietly(Some(&session(name, elapsed, viewing)));
+            assert!(!r.shows_host());
+        }
+        r.reopen();
+        r.observe_quietly(Some(&session("b", 5, false)));
+        assert!(r.shows_host());
+        r.dismiss();
+        for _ in 0..MAX_MISSES {
+            r.observe_quietly(None);
+        }
+        r.observe_quietly(Some(&session("b", 8, false)));
+        assert!(!r.shows_host());
+        assert_eq!(r.incoming(), Incoming::Controlled);
     }
 
     #[test]

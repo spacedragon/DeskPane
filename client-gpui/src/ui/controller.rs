@@ -2153,7 +2153,7 @@ impl AppController {
         if let Some(handle) = self.main_window {
             let ok = handle
                 .update(cx, |_, window, _| {
-                    super::chrome::activate(window);
+                    super::chrome::restore_main(window);
                 })
                 .is_ok();
             if !ok {

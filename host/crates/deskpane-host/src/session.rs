@@ -63,6 +63,8 @@ pub struct HostRuntime {
     pub active_session_started: std::sync::Mutex<Instant>,
     /// Whether the graphical session sends input or only watches.
     pub active_session_controls: std::sync::atomic::AtomicBool,
+    /// Local emergency stop for graphical visitors, independent of the service gate.
+    pub(crate) disconnect_desktop: tokio::sync::watch::Sender<()>,
     pub control_tx: broadcast::Sender<HostControlCommand>,
     pub heartbeat_timeout: Duration,
     /// Service only. Changing the generation cancels even a blocked read/write.
@@ -105,6 +107,7 @@ impl HostRuntime {
             active_session_client_id: Mutex::new(None),
             active_session_started: std::sync::Mutex::new(Instant::now()),
             active_session_controls: std::sync::atomic::AtomicBool::new(true),
+            disconnect_desktop: tokio::sync::watch::channel(()).0,
             control_tx,
             heartbeat_timeout: Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS as u64),
             service_gate: None,
@@ -414,7 +417,18 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
             handle_pairing(&mut stream, runtime, req).await;
         }
         MessageBody::Hello(hello) => {
-            handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket).await;
+            let terminal = matches!(
+                hello.session,
+                Some(deskpane_protocol::SessionRequest::Terminal { .. })
+            );
+            let mut stop = runtime.disconnect_desktop.subscribe();
+            // Drop the whole session future, even during a blocked write. The
+            // slot guard releases held input and stops both media streams.
+            tokio::select! {
+                biased;
+                _ = stop.changed(), if !terminal => (),
+                _ = handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket) => (),
+            }
         }
         _ => {
             let _ = write_message(

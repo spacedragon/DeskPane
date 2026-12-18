@@ -128,7 +128,9 @@ impl LocalHost {
         let rt = &self.runtime;
         let gate = rt.service_gate.as_ref().expect("managed agent");
         let clipboard = rt.service_clipboard.as_ref().expect("managed clipboard");
-        if matches!(req, Request::Disconnect {}) {
+        if matches!(req, Request::DisconnectDesktop {}) {
+            rt.disconnect_desktop.send_replace(());
+        } else if matches!(req, Request::Disconnect {}) {
             // Cancel every stream from the current generation. Do not turn
             // the global permission on when a stale button is clicked.
             gate.send_modify(|_| {});
@@ -139,7 +141,7 @@ impl LocalHost {
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
         match req {
-            Request::Disconnect {} => (),
+            Request::Disconnect {} | Request::DisconnectDesktop {} => (),
             Request::SetClipboard { allowed } => {
                 rt.set_clipboard_allowed(allowed)
                     .await

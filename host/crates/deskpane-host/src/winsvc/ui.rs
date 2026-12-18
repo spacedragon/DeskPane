@@ -1,8 +1,8 @@
 use deskpane_i18n as tr;
 use super::*;
-mod bar;
+pub(crate) mod bar;
 pub(super) mod review;
-use crate::local::tray::{self, IconLook};
+use crate::local::tray::{self, IconLook, DISCONNECT, OPEN, SERVICE_CLASS as CLASS};
 use std::cell::RefCell;
 use windows_sys::Win32::{
     Graphics::Gdi::*,
@@ -10,22 +10,16 @@ use windows_sys::Win32::{
     UI::{Controls::*, HiDpi::*},
 };
 
-const CLASS: &str = "DeskPane.Host.Main.v1";
 const TRAY: u32 = WM_APP + 7;
 const DONE: u32 = WM_APP + 8;
 // 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
-const OPEN: usize = 12;
 const GENERATE: usize = 13;
-const DISCONNECT: usize = 14;
 const COLLAPSE: usize = 15;
 const CLIPBOARD: usize = 16;
 const COPY_CODE: usize = 17;
-const COMPACT: usize = 18;
 const TERMINALS: usize = 19;
 /// One menu command per entry of `Snapshot::devices`.
 const DEVICE: usize = 100;
-const PREFS: &str = r"Software\DeskPane\Tray";
-const COMPACT_VALUE: &str = "CompactOnConnect";
 const COPY: usize = 3;
 const ADDRESS: usize = 4;
 const TOGGLE: usize = 5;
@@ -48,10 +42,10 @@ struct View {
     installed_ui: bool,
     status: Option<bool>,
     snapshot: Option<Snapshot>,
-    compact: bool,
     error: bool,
     busy: bool,
     added: bool,
+    fallback: bool,
     taskbar: u32,
     dpi: i32,
 }
@@ -86,6 +80,9 @@ impl View {
             Some(false) => tr::service_stopped(),
             Some(true) if self.snapshot.is_none() => tr::waiting_agent(),
             _ if !self.enabled() => tr::control_paused(),
+            _ if self.active() && self.snapshot.as_ref().is_some_and(|s| s.viewing) => {
+                tr::now_viewed()
+            }
             _ if self.active() => tr::now_controlled(),
             _ if self.terminals() != 0 => tr::terminal_active(),
             _ => tr::service_waiting(),
@@ -102,7 +99,7 @@ impl View {
             bottom: self.scale(y + h),
         }
     }
-    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 14] {
+    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 13] {
         let s = self.snapshot.as_ref();
         let can_pair = self.enabled();
         let pending = s.is_some_and(|s| s.pending.is_some());
@@ -143,7 +140,7 @@ impl View {
             ),
             (
                 COLLAPSE,
-                tr::collapse_bar(),
+                tr::minimize_to_tray(),
                 self.rect(500, 84, 134, 40),
                 self.active(),
             ),
@@ -182,16 +179,6 @@ impl View {
             (DENY, tr::deny(), self.rect(520, 458, 122, 36), pending),
             (APPROVE, tr::review_request(), self.rect(654, 458, 162, 36), pending),
             (
-                COMPACT,
-                if self.compact {
-                    tr::auto_bar_checked()
-                } else {
-                    tr::auto_bar()
-                },
-                self.rect(520, 425, 296, 34),
-                s.is_some(),
-            ),
-            (
                 TERMINALS,
                 tr::terminal_permission(),
                 self.rect(730, 389, 86, 32),
@@ -220,10 +207,10 @@ unsafe fn layout(hwnd: HWND, v: &View) {
         let hidden = (!enabled
             && matches!(
                 id,
-                APPROVE | DENY | TICKET | REMOVE | DISCONNECT | COLLAPSE | CLIPBOARD | COMPACT
+                APPROVE | DENY | TICKET | REMOVE | DISCONNECT | COLLAPSE | CLIPBOARD
                     | TERMINALS
             ))
-            || (matches!(id, CLIPBOARD | COMPACT | TERMINALS)
+            || (matches!(id, CLIPBOARD | TERMINALS)
                 && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()))
             || (id == TOGGLE && v.snapshot.is_none());
         ShowWindow(b, if hidden { SW_HIDE } else { SW_SHOWNA });
@@ -252,10 +239,11 @@ unsafe fn refresh(hwnd: HWND) {
     let pending = |v: &View| v.snapshot.as_ref().and_then(|s| s.pending.clone());
     let controller = |v: &View| v.snapshot.as_ref().and_then(|s| s.controller.clone());
     let changed = controller(&v) != controller(&old);
-    let notify = v.active() && changed && !v.compact;
     if old.status() != v.status() || !old.added || changed {
-        v.added = notify_icon(hwnd, &v, if old.added { NIM_MODIFY } else { NIM_ADD });
+        v.added = notify_icon(hwnd, &v, if old.added { NIM_MODIFY } else { NIM_ADD })
+            || (!old.added && notify_icon(hwnd, &v, NIM_MODIFY));
     }
+    tray::publish_service_icon(hwnd, v.added && v.installed_ui);
     if v.installed_ui && pending(&v) != pending(&old) {
         let request = pending(&v);
         if v.added {
@@ -265,15 +253,29 @@ unsafe fn refresh(hwnd: HWND) {
             review::open(id);
         }
     }
+    // When the shell is down the GPUI client can provide its own taskbar
+    // button. Only fall back to the native panel if it is the sole UI.
+    let fallback = !v.added && FindWindowW(wide("DeskPane.Client.v1").as_ptr(), null()).is_null();
+    let recover = fallback && IsWindowVisible(hwnd) == 0;
+    let retire = !fallback && old.fallback && IsIconic(hwnd) != 0;
+    v.fallback = recover || (fallback && old.fallback && IsIconic(hwnd) != 0);
     VIEW.with_borrow_mut(|state| *state = v.clone());
     layout(hwnd, &v);
-    bar::update(&v);
-    if notify && open_application(&v) {
-        return;
+    let notice = v.snapshot.as_ref().and_then(|s| {
+        s.controller
+            .as_ref()
+            .filter(|_| !s.viewing)
+            .map(|name| (name.clone(), s.elapsed))
+    });
+    if v.snapshot.is_some() || v.status != Some(true) {
+        bar::update(v.bar, notice);
     }
-    if notify || !v.added {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        FlashWindow(hwnd, 1);
+    // A failed shell registration must leave a way back without opening a
+    // large window or taking focus on each poll.
+    if recover {
+        tray::recover_minimized(hwnd);
+    } else if retire {
+        tray::hide_minimized(hwnd);
     }
 }
 
@@ -380,7 +382,7 @@ unsafe fn menu(hwnd: HWND) {
         item(COPY_CODE, tr::copy_code(), 0);
     }
     for (id, name, _, enabled) in v.buttons() {
-        if matches!(id, DENY | APPROVE | COLLAPSE | COMPACT | TERMINALS)
+        if matches!(id, DENY | APPROVE | COLLAPSE | TERMINALS)
             || (!enabled && matches!(id, REMOVE | TICKET | ADDRESS | COPY))
             || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.code.is_some()))
         {
@@ -393,6 +395,7 @@ unsafe fn menu(hwnd: HWND) {
             id,
             match id {
                 TOGGLE => tr::allow_remote_control(),
+                DISCONNECT if v.active() => tr::disconnect_now(),
                 DISCONNECT => tr::disconnect_all(),
                 CLIPBOARD => tr::allow_clipboard(),
                 _ => name,
@@ -416,11 +419,6 @@ unsafe fn menu(hwnd: HWND) {
             wide(tr::independent_terminal_access()).as_ptr(),
         );
     }
-    item(
-        COMPACT,
-        tr::auto_bar(),
-        if v.compact { MF_CHECKED } else { 0 },
-    );
     item(0, "", MF_SEPARATOR);
     item(EXIT, tr::quit_tray(), 0);
     popup(hwnd, menu);
@@ -480,8 +478,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             if open_application(&v) {
                 return Ok(());
             }
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
+            tray::restore_main(hwnd);
             return Ok(());
         }
         EXIT => {
@@ -500,28 +497,15 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         COLLAPSE => {
-            ShowWindow(hwnd, SW_HIDE);
+            ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
         }
         DISCONNECT => {
-            call(Request::Disconnect {})?;
-            return Ok(());
-        }
-        COMPACT => {
-            // Cosmetic preference only. Neither privileged process reads HKCU.
-            let compact = u32::from(!v.compact);
-            let code = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                wide(PREFS).as_ptr(),
-                wide(COMPACT_VALUE).as_ptr(),
-                REG_DWORD,
-                std::ptr::from_ref(&compact).cast(),
-                4,
-            );
-            if code != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(code as _));
-            }
-            VIEW.with_borrow_mut(|state| state.compact = !v.compact);
+            call(if v.active() {
+                Request::DisconnectDesktop {}
+            } else {
+                Request::Disconnect {}
+            })?;
             return Ok(());
         }
         CLIPBOARD => {
@@ -950,7 +934,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_DPICHANGED => resize(hwnd, (w & 0xffff) as _),
         WM_COMMAND if w & 0xffff == IDCANCEL as usize => {
-            ShowWindow(hwnd, SW_HIDE);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         WM_COMMAND => {
             if let Err(e) = command(hwnd, w & 0xffff) {
@@ -968,16 +952,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             NIN_BALLOONUSERCLICK => {
                 let _ = command(hwnd, APPROVE);
             }
-            WM_LBUTTONUP => {
+            WM_LBUTTONDBLCLK => {
                 let _ = command(hwnd, OPEN);
             }
             WM_RBUTTONUP => menu(hwnd),
             _ => (),
         },
+        WM_SIZE if w == SIZE_MINIMIZED as usize && view().added && view().active() => {
+            tray::hide_minimized(hwnd);
+        }
         WM_CLOSE => {
-            ShowWindow(hwnd, SW_HIDE);
+            ShowWindow(
+                hwnd,
+                if view().added {
+                    SW_HIDE
+                } else {
+                    SW_SHOWMINNOACTIVE
+                },
+            );
         }
         WM_DESTROY => {
+            tray::publish_service_icon(hwnd, false);
             let bar = view().bar;
             if !bar.is_null() {
                 DestroyWindow(bar);
@@ -986,6 +981,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             PostQuitMessage(0);
         }
         _ if msg != 0 && msg == VIEW.with_borrow(|v| v.taskbar) => {
+            tray::publish_service_icon(hwnd, false);
             VIEW.with_borrow_mut(|v| v.added = false);
             refresh(hwnd);
         }
@@ -1040,19 +1036,7 @@ pub fn run(show: bool) -> Result<()> {
         }
         let installed_ui = std::env::current_exe()? == installed()?;
         let bar = bar::create(hwnd)?;
-        let mut compact = 0u32;
-        let mut len = 4;
-        let read = RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(PREFS).as_ptr(),
-            wide(COMPACT_VALUE).as_ptr(),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            std::ptr::from_mut(&mut compact).cast(),
-            &mut len,
-        );
         VIEW.with_borrow_mut(|v| {
-            v.compact = read == ERROR_SUCCESS && compact == 1;
             v.bar = bar;
             v.installed_ui = installed_ui;
             v.dpi = GetDpiForWindow(hwnd) as _;

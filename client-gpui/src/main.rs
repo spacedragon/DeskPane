@@ -150,11 +150,16 @@ fn main() {
                             TrayEvent::Open => {
                                 controller.update(cx, |c, cx| c.focus_main_window(cx));
                             }
-                            TrayEvent::Disconnect => {
+                            TrayEvent::Disconnect { desktop } => {
                                 let control = control.clone();
                                 cx.background_spawn(async move {
                                     use deskpane_host::local::Request;
-                                    if let Err(e) = control.request(Request::Disconnect {}) {
+                                    let request = if desktop {
+                                        Request::DisconnectDesktop {}
+                                    } else {
+                                        Request::Disconnect {}
+                                    };
+                                    if let Err(e) = control.request(request) {
                                         tracing::warn!("disconnect failed: {e}");
                                     }
                                 })
@@ -227,22 +232,13 @@ fn main() {
                     c.main_window = Some(main_handle);
                 });
                 #[cfg(windows)]
-                {
-                    let controller = ctrl_main.clone();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        // Visitors stay connected and the icon brings it back. A
-                        // session returns to this window when it ends.
-                        let keep = tray.as_ref().is_some_and(|tray| tray.shown())
-                            || controller
-                                .read(cx)
-                                .session_window
-                                .is_some_and(|session| cx.windows().contains(&session));
-                        if keep {
-                            chrome::hide(window);
-                        }
-                        !keep
-                    });
-                }
+                deskpane_gpui::platform::tray::bind_main_window(
+                    window,
+                    cx,
+                    local_host.clone(),
+                    ctrl_main.clone(),
+                    tray,
+                );
                 cx.new(|cx| MainWindowView::new(ctrl_main, local_host, window, cx))
             });
             #[cfg(not(target_os = "linux"))]

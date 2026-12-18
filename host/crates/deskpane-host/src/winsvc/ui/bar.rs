@@ -1,5 +1,5 @@
-use deskpane_i18n as tr;
 use super::*;
+use deskpane_i18n as tr;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 
 const WIDTH: i32 = 504;
@@ -11,9 +11,14 @@ struct Drag {
     left: i32,
     moved: bool,
 }
-thread_local! { static DRAG:RefCell<Option<Drag>>=const {RefCell::new(None)}; }
+thread_local! {
+    static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
+    // The two tray roles run separate message loops. Keep only the public
+    // notice text on the thread that owns the popup.
+    static NOTICE: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+}
 
-pub(super) unsafe fn create(main: HWND) -> Result<HWND> {
+pub(crate) unsafe fn create(main: HWND) -> Result<HWND> {
     let class = wide("DeskPane.Host.Controlled.v1");
     let module = GetModuleHandleW(null());
     let wc = WNDCLASSW {
@@ -23,7 +28,7 @@ pub(super) unsafe fn create(main: HWND) -> Result<HWND> {
         hCursor: LoadCursorW(null_mut(), IDC_HAND),
         ..zeroed()
     };
-    if RegisterClassW(&wc) == 0 {
+    if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
         return Err(io::Error::last_os_error());
     }
     // An owned popup would disappear when the user minimises the main window.
@@ -48,24 +53,39 @@ pub(super) unsafe fn create(main: HWND) -> Result<HWND> {
     Ok(hwnd)
 }
 
-pub(super) unsafe fn update(v: &View) {
-    let hwnd = v.bar;
-    if !show_control_notice(v.active(), v.snapshot.as_ref().map_or(0, |s| s.elapsed)) {
-        if GetCapture() == hwnd {
-            ReleaseCapture();
-            DRAG.set(None);
-        }
-        if IsWindowVisible(hwnd) != 0 {
-            ShowWindow(hwnd, SW_HIDE);
-        }
+pub(crate) unsafe fn update(hwnd: HWND, notice: Option<(String, u64)>) {
+    let notice = notice.filter(|(_, elapsed)| crate::local::show_control_notice(true, *elapsed));
+    let Some((peer, elapsed)) = notice else {
+        NOTICE.set(None);
+        hide(hwnd);
+        return;
+    };
+    // A shell retry may repeat a stale status sample after the timer fired.
+    let same = NOTICE.with_borrow(|old| {
+        old.as_ref()
+            .is_some_and(|(name, seconds)| *name == peer && *seconds <= elapsed)
+    });
+    NOTICE.set(Some((peer, elapsed)));
+    if same && IsWindowVisible(hwnd) == 0 {
         return;
     }
-    let mut metrics = v.clone();
-    metrics.dpi = GetDpiForWindow(hwnd) as _;
+    let metrics = View {
+        dpi: GetDpiForWindow(hwnd) as _,
+        ..View::default()
+    };
     let w = metrics.scale(WIDTH);
     let h = metrics.scale(HEIGHT);
     let mut rect = zeroed();
     GetWindowRect(hwnd, &mut rect);
+    if IsWindowVisible(hwnd) == 0 {
+        // Bound the lifetime even if the next status call stalls.
+        SetTimer(
+            hwnd,
+            1,
+            (crate::local::NOTICE_SECONDS - elapsed) as u32 * 1000,
+            None,
+        );
+    }
     if IsWindowVisible(hwnd) == 0 || rect.right - rect.left != w {
         let d = metrics.scale(18);
         let region = CreateRoundRectRgn(0, -d, w + 1, h + 1, d, d);
@@ -85,9 +105,23 @@ pub(super) unsafe fn update(v: &View) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+unsafe fn hide(hwnd: HWND) {
+    KillTimer(hwnd, 1);
+    if GetCapture() == hwnd {
+        ReleaseCapture();
+        DRAG.set(None);
+    }
+    if IsWindowVisible(hwnd) != 0 {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
-    let mut v = view();
-    v.dpi = GetDpiForWindow(hwnd) as _;
+    let v = View {
+        dpi: GetDpiForWindow(hwnd) as _,
+        ..View::default()
+    };
+    let (peer, elapsed) = NOTICE.with_borrow(Clone::clone).unwrap_or_default();
     let mut ps = zeroed();
     let front = BeginPaint(hwnd, &mut ps);
     let w = v.scale(WIDTH);
@@ -108,19 +142,26 @@ unsafe fn paint(hwnd: HWND) {
     text(
         dc,
         v.rect(164, 0, 84, HEIGHT),
-        &v.elapsed(),
+        &format!("00:00:{elapsed:02}"),
         v.scale(15),
         WHITE,
         4,
     );
-    let peer = v
-        .snapshot
-        .as_ref()
-        .and_then(|s| s.controller.as_deref())
-        .filter(|s| !s.is_empty()).unwrap_or(tr::paired_device());
+    let peer = if peer.is_empty() {
+        tr::paired_device()
+    } else {
+        &peer
+    };
     text(dc, v.rect(250, 0, 146, HEIGHT), peer, v.scale(13), WHITE, 0);
     card(dc, v.rect(ACTION, 6, 92, 28), WHITE, WHITE, v.scale(10));
-    text(dc, v.rect(ACTION, 6, 92, 28), tr::disconnect(), v.scale(14), BLUE, 3);
+    text(
+        dc,
+        v.rect(ACTION, 6, 92, 28),
+        tr::disconnect(),
+        v.scale(14),
+        BLUE,
+        3,
+    );
     BitBlt(front, 0, 0, w, h, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bitmap);
@@ -131,6 +172,7 @@ unsafe fn paint(hwnd: HWND) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => paint(hwnd),
+        WM_TIMER => hide(hwnd),
         WM_CLOSE => (),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as _,
         WM_LBUTTONDOWN => {

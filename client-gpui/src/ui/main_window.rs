@@ -314,7 +314,7 @@ impl MainWindowView {
                     ctrl.session_window.is_some()
                 });
                 // Taking the focus would interrupt typing in that session.
-                if !outgoing {
+                if !cfg!(windows) && !outgoing {
                     super::chrome::activate(window);
                 }
             },
