@@ -230,10 +230,30 @@ pub fn setup(role: &crate::role::Role, installed: bool) -> Setup {
 pub enum ServiceState {
     Running,
     Stopped,
-    /// A start, stop, pause or continue is in progress.
+    Starting,
+    Stopping,
+    /// A pause or continue is in progress.
     Pending,
     /// Paused, which DeskPane never asks for.
     Other,
+}
+
+impl ServiceState {
+    fn pending(self) -> bool {
+        matches!(self, Self::Starting | Self::Stopping | Self::Pending)
+    }
+}
+
+/// What one start or stop saw.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Transition {
+    /// The SCM accepted this call's request.
+    pub accepted: bool,
+    /// Someone else changed the state meanwhile: the request was refused
+    /// because of it, or a start or stop was in progress that this call did
+    /// not ask for. Polls can miss a short running state; this cannot,
+    /// unless nothing of it is left by the time this call looks.
+    pub external: bool,
 }
 
 /// Whether the service runs, once a transition in progress has settled. A
@@ -251,7 +271,7 @@ pub fn settled_running<E>(
         match status()? {
             ServiceState::Running => return Ok(true),
             ServiceState::Stopped => return Ok(false),
-            ServiceState::Pending if left > 0 => {
+            state if state.pending() && left > 0 => {
                 left -= 1;
                 tick();
             }
@@ -264,23 +284,36 @@ pub fn settled_running<E>(
 /// grace period, then fail without touching files while the state is unknown.
 ///
 /// `request` returns whether the SCM accepted it. One refused because
-/// someone else changed the state meanwhile is no error: the wait goes on
-/// and `accepted` stays false, so the result is theirs, not this call's.
+/// someone else changed the state meanwhile is no error: the wait goes on,
+/// and `seen` records that the result is theirs, not this call's.
 pub fn switch_service<E>(
-    mut status: impl FnMut() -> Result<(bool, bool), E>,
+    start: bool,
+    mut status: impl FnMut() -> Result<ServiceState, E>,
     mut request: impl FnMut() -> Result<bool, E>,
     mut tick: impl FnMut(),
     timeout: E,
-    accepted: &mut bool,
+    seen: &mut Transition,
 ) -> Result<(), E> {
+    use ServiceState::*;
     let mut sent = false;
     let mut remaining = 100; // 15 seconds at 150 ms per tick
     let mut grace = 200;
     loop {
-        let (at_target, pending) = status()?;
-        if at_target {
+        let state = status()?;
+        seen.external |= match (start, seen.accepted, state) {
+            // Before this start: someone else started it, or stops what they
+            // started.
+            (true, false, Running | Starting | Stopping) => true,
+            // After this start, or before or after this stop: a stop or start
+            // nobody here asked for.
+            (true, true, Stopping) | (false, _, Starting) => true,
+            (false, false, Stopping) => true,
+            _ => false,
+        };
+        if state == if start { Running } else { Stopped } {
             return Ok(());
         }
+        let pending = state.pending();
         if pending && grace > 0 {
             grace -= 1;
         } else if remaining == 0 {
@@ -289,7 +322,11 @@ pub fn switch_service<E>(
             remaining -= 1;
         }
         if !pending && !sent {
-            *accepted |= request()?;
+            if request()? {
+                seen.accepted = true;
+            } else {
+                seen.external = true;
+            }
             sent = true;
         }
         tick();
@@ -769,14 +806,20 @@ mod tests {
 
     #[test]
     fn pending_transitions_get_bounded_time_to_settle() {
+        use ServiceState::*;
         for (delay, result, requests) in [(175, Ok(()), 1), (400, Err("timeout"), 0)] {
             let mut polls = 0;
             let mut sent = 0;
-            let mut accepted = false;
+            let mut seen = Transition::default();
             let actual = switch_service(
+                false,
                 || {
                     polls += 1;
-                    Ok((polls > delay + 1, polls <= delay))
+                    Ok(match polls {
+                        p if p <= delay => Pending,
+                        p if p == delay + 1 => Running,
+                        _ => Stopped,
+                    })
                 },
                 || {
                     sent += 1;
@@ -784,31 +827,74 @@ mod tests {
                 },
                 || {},
                 "timeout",
-                &mut accepted,
+                &mut seen,
             );
             assert_eq!(actual, result);
             assert_eq!(sent, requests);
-            assert_eq!(accepted, requests == 1);
+            assert_eq!(seen.accepted, requests == 1);
         }
+    }
+
+    /// Runs one transition over the states the SCM reports, one per poll,
+    /// the last repeated. `answer` is how the SCM takes the request.
+    fn transition(
+        start: bool,
+        states: &[ServiceState],
+        answer: Result<bool, &'static str>,
+    ) -> (Result<(), &'static str>, Transition) {
+        let mut polls = 0;
+        let mut seen = Transition::default();
+        let result = switch_service(
+            start,
+            || {
+                polls += 1;
+                Ok(states[(polls - 1).min(states.len() - 1)])
+            },
+            || answer,
+            || {},
+            "timeout",
+            &mut seen,
+        );
+        (result, seen)
     }
 
     #[test]
     fn a_stop_by_someone_else_in_between_is_theirs() {
+        use ServiceState::*;
         // Seen running, but someone else's stop is in progress by the time
         // this request arrives: the SCM refuses it, and the service stops.
-        let mut polls = 0;
-        let mut accepted = false;
-        let actual = switch_service(
-            || {
-                polls += 1;
-                Ok((polls > 3, false))
-            },
-            || Ok(false),
-            || {},
-            "timeout",
-            &mut accepted,
-        );
-        assert_eq!((actual, accepted), (Ok(()), false));
+        let (result, seen) = transition(false, &[Running, Stopped], Ok(false));
+        assert_eq!((result, seen.accepted, seen.external), (Ok(()), false, true));
+        // A stop already in progress is theirs as well.
+        let (result, seen) = transition(false, &[Stopping, Stopped], Ok(true));
+        assert_eq!((result, seen.accepted, seen.external), (Ok(()), false, true));
+        // This call's own stop.
+        let (result, seen) = transition(false, &[Running, Stopping, Stopped], Ok(true));
+        assert_eq!((result, seen.accepted, seen.external), (Ok(()), true, false));
+    }
+
+    #[test]
+    fn a_missed_running_state_still_counts_as_someone_elses() {
+        use ServiceState::*;
+        // Someone else started the replacement and stopped it again between
+        // two polls: only the refused request is left of it.
+        let (result, seen) = transition(true, &[Stopped], Ok(false));
+        assert_eq!((result, seen.accepted, seen.external), (Err("timeout"), false, true));
+        // Their start or stop in progress, before this start.
+        for state in [Starting, Stopping] {
+            let (result, seen) = transition(true, &[state, Stopped], Ok(true));
+            assert_eq!(result, Err("timeout"));
+            assert!(seen.external, "{state:?}");
+        }
+        // A stop in progress after this start was accepted.
+        let (result, seen) = transition(true, &[Stopped, Starting, Stopping, Stopped], Ok(true));
+        assert_eq!((result, seen.accepted, seen.external), (Err("timeout"), true, true));
+        // This call's own start.
+        let (result, seen) = transition(true, &[Stopped, Starting, Running], Ok(true));
+        assert_eq!((result, seen.accepted, seen.external), (Ok(()), true, false));
+        // Never started: the request failed and nothing changed.
+        let (result, seen) = transition(true, &[Stopped], Err("refused"));
+        assert_eq!((result, seen), (Err("refused"), Transition::default()));
     }
 
     #[test]
@@ -832,8 +918,8 @@ mod tests {
             let mut states = states.iter().copied();
             settled_running(|| Ok(states.next().unwrap()), || (), 3, |s| s)
         };
-        assert_eq!(settle(&[Pending, Pending, Stopped]), Ok(false));
-        assert_eq!(settle(&[Pending, Running]), Ok(true));
+        assert_eq!(settle(&[Stopping, Stopping, Stopped]), Ok(false));
+        assert_eq!(settle(&[Starting, Running]), Ok(true));
         assert_eq!(settle(&[Running]), Ok(true));
         // Never settles, or paused: nothing is changed.
         assert_eq!(settle(&[Pending; 5]), Err(Pending));

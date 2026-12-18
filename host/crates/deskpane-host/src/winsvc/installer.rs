@@ -89,25 +89,27 @@ impl Service {
         Ok(())
     }
     fn switch(&self, running: bool) -> Result<()> {
-        self.transition(running, None, &mut false)
+        self.transition(running, None, &mut Transition::default())
     }
 
-    /// `accepted` is set once the SCM accepted this call's request. A stop
-    /// is only accepted while the service runs.
-    fn transition(&self, running: bool, token: Option<uuid::Uuid>, accepted: &mut bool) -> Result<()> {
-        let target = if running {
-            SERVICE_RUNNING
-        } else {
-            SERVICE_STOPPED
-        };
+    fn state(&self) -> Result<ServiceState> {
+        Ok(match self.status()? {
+            SERVICE_RUNNING => ServiceState::Running,
+            SERVICE_STOPPED => ServiceState::Stopped,
+            SERVICE_START_PENDING => ServiceState::Starting,
+            SERVICE_STOP_PENDING => ServiceState::Stopping,
+            SERVICE_CONTINUE_PENDING | SERVICE_PAUSE_PENDING => ServiceState::Pending,
+            _ => ServiceState::Other,
+        })
+    }
+
+    /// `seen` records whether the SCM accepted this call's request, and
+    /// whether someone else changed the state meanwhile. A stop is only
+    /// accepted while the service runs.
+    fn transition(&self, running: bool, token: Option<uuid::Uuid>, seen: &mut Transition) -> Result<()> {
         switch_service(
-            || {
-                let status = self.status()?;
-                Ok((
-                    status == target,
-                    matches!(status, SERVICE_START_PENDING | SERVICE_STOP_PENDING),
-                ))
-            },
+            running,
+            || self.state(),
             || {
                 let sent = unsafe {
                     if let Some(id) = token {
@@ -139,18 +141,20 @@ impl Service {
             },
             || thread::sleep(Duration::from_millis(150)),
             io::ErrorKind::TimedOut.into(),
-            accepted,
+            seen,
         )
     }
 
-    /// `started` is set once the SCM accepted the start request, or the
-    /// service was seen running, whoever started it.
+    /// `started` is set once the SCM accepted the start request, or there
+    /// is any sign that the service ran meanwhile, whoever started it.
     fn start_and_verify(&self, restoring: bool, started: &mut bool) -> Result<()> {
         let id = uuid::Uuid::new_v4();
         let event = start_event(id)?;
-        self.transition(true, Some(id), started)?;
+        let mut seen = Transition::default();
+        let result = self.transition(true, Some(id), &mut seen);
         // The transition only ends without error once the service runs.
-        *started = true;
+        *started = result.is_ok() || seen.accepted || seen.external;
+        result?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             // Older versions ignore SCM start arguments. Only recovery may
@@ -644,12 +648,17 @@ impl UpgradeOps for Updater<'_> {
     }
 
     fn stop(&mut self) -> Result<()> {
-        let mut accepted = false;
-        let result = self.service.transition(false, None, &mut accepted);
+        let mut seen = Transition::default();
+        let result = self.service.transition(false, None, &mut seen);
         // A replacement that stopped without this request either failed on
         // its own, with an exit code, or was stopped cleanly by someone else.
-        let failed = || self.replacement && self.service.exited_with_error().unwrap_or(false);
-        if accepted || failed() {
+        // Any sign of someone else's start or stop leaves it theirs.
+        let failed = || {
+            self.replacement
+                && !seen.external
+                && self.service.exited_with_error().unwrap_or(false)
+        };
+        if seen.accepted || failed() {
             self.stopped_running = true;
         }
         result
@@ -748,17 +757,7 @@ fn upgrade(service: &Service) -> Result<()> {
     // afterwards is decided by whether this update's stop request stopped
     // it, see `crate::winsvc_model::upgrade`.
     settled_running(
-        || {
-            Ok(match service.status()? {
-                SERVICE_RUNNING => ServiceState::Running,
-                SERVICE_STOPPED => ServiceState::Stopped,
-                SERVICE_START_PENDING
-                | SERVICE_STOP_PENDING
-                | SERVICE_CONTINUE_PENDING
-                | SERVICE_PAUSE_PENDING => ServiceState::Pending,
-                _ => ServiceState::Other,
-            })
-        },
+        || service.state(),
         || thread::sleep(Duration::from_millis(250)),
         120,
         |_| io::Error::other("服务正在启动或停止，请等它完成后再更新。"),
