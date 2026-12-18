@@ -219,7 +219,8 @@ pub(super) fn launch(token: &Handle, role: &str, job: Option<&Handle>) -> Result
             null(),
             null(),
             0,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+            // A debug build of the program is a console program. Roles show no console.
+            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
             env,
             dir.as_ptr(),
             &startup,

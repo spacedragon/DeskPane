@@ -447,7 +447,7 @@ unsafe fn create() -> Result<HWND> {
     Ok(hwnd)
 }
 
-pub(in crate::windows) fn show(id: String, elevated: bool) -> Result<()> {
+pub(in crate::winsvc) fn show(id: String, elevated: bool) -> Result<()> {
     let snapshot = call(Request::Status {})?;
     if !current(&snapshot, &id) {
         return Ok(());

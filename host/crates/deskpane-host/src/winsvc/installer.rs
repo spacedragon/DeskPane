@@ -1,7 +1,9 @@
 use super::*;
 use std::{
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
+    os::windows::ffi::OsStrExt,
+    path::Path,
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -14,7 +16,9 @@ use std::{
 use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{
-        LibraryLoader::GetModuleHandleW, ProcessStatus::K32GetMappedFileNameW, Services::*,
+        LibraryLoader::GetModuleHandleW,
+        ProcessStatus::{K32EnumProcesses, K32GetMappedFileNameW},
+        Services::*,
         SystemInformation::GetSystemDirectoryW,
     },
 };
@@ -148,33 +152,79 @@ fn source_image() -> Result<fs::File> {
     Ok(source)
 }
 
-/// The application beside the installer. It only ever runs with the user's
-/// rights, so a missing one is no reason to refuse the service.
-fn source_application() -> Result<Option<fs::File>> {
-    let path = std::env::current_exe()?.with_file_name(APPLICATION);
-    match fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-    {
-        Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
-        Ok(_) => Err(denied()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+fn copy_image(source: &mut fs::File, path: &Path) -> Result<()> {
+    source.seek(SeekFrom::Start(0))?;
+    // Never open an existing file. A new one inherits the protected ACL.
+    let mut dest = fs::File::create_new(path)?;
+    io::copy(source, &mut dest)?;
+    dest.flush()?;
+    dest.sync_all()
+}
+
+fn same_image(source: &mut fs::File, path: &Path) -> Result<bool> {
+    let mut installed = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if installed.metadata()?.len() != source.metadata()?.len() {
+        return Ok(false);
+    }
+    source.seek(SeekFrom::Start(0))?;
+    let (mut a, mut b) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let n = source.read(&mut a)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        installed.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// A mapped tray or application can outlive the SCM entry, so a program
+/// that cannot be deleted moves out of the installation. The unique name
+/// keeps a later installation safe from the deletion at the next restart.
+fn retire(exe: &Path) -> Result<()> {
+    if !exe.try_exists()? || fs::remove_file(exe).is_ok() {
+        return Ok(());
+    }
+    let retired = root()?.with_file_name(format!("DeskPane-{}.exe", uuid::Uuid::new_v4()));
+    fs::rename(exe, &retired)?;
+    unsafe {
+        checked(MoveFileExW(
+            wide(retired).as_ptr(),
+            null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        ))
     }
 }
 
 fn files() -> Result<()> {
     let dir = root()?;
+    // Without a service nothing in the directory is in use by one. It is left
+    // by an uninstallation that could not finish, or by hand. Never adopt it.
+    remove_files().map_err(|e| {
+        io::Error::other(format!(
+            "无法清理上次留下的安装目录 {}：{e}\n请确认没有程序正在使用该目录，或手动删除后重试。",
+            dir.display()
+        ))
+    })?;
     // Require atomic creation. Don't inherit a pre-existing ACL, reparse
     // point, hard link, user-writable config, or the source executable's ACL.
     let bin = Descriptor::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")?;
     let state = Descriptor::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
     let mut source = source_image()?;
-    let gui = source_application()?;
     unsafe {
-        checked(CreateDirectoryW(wide(&dir).as_ptr(), &bin.attributes()))?;
+        checked(CreateDirectoryW(wide(&dir).as_ptr(), &bin.attributes())).map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_ALREADY_EXISTS as _) {
+                io::Error::other(format!("安装目录 {} 已被重新创建，请重试。", dir.display()))
+            } else {
+                e
+            }
+        })?;
     }
     let result = (|| {
         unsafe {
@@ -183,16 +233,7 @@ fn files() -> Result<()> {
                 &state.attributes(),
             ))?;
         }
-        let copy = |source: &mut fs::File, path: PathBuf| {
-            let mut dest = fs::File::create_new(path)?;
-            io::copy(source, &mut dest)?;
-            dest.flush()?;
-            dest.sync_all()
-        };
-        if let Some(mut gui) = gui {
-            copy(&mut gui, application()?)?;
-        }
-        copy(&mut source, installed()?)
+        copy_image(&mut source, &installed()?)
     })();
     if result.is_err() {
         remove_files()?;
@@ -200,41 +241,145 @@ fn files() -> Result<()> {
     result
 }
 
+/// Removes the installation, including files that older versions or a hand
+/// left there. Links are removed, never followed.
 fn remove_files() -> Result<()> {
     let dir = root()?;
-    let state = dir.join("state");
-    for name in [
-        "host_cert.pem",
-        "host_key.pem",
-        "host_state.json",
-        "host_iroh.key",
-        "iroh.json",
-    ] {
-        let path = state.join(name);
-        if path.try_exists()? {
-            fs::remove_file(path)?;
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+            return fs::remove_dir(dir);
         }
+        Ok(_) => {}
     }
-    if state.try_exists()? {
-        fs::remove_dir(state)?;
+    for exe in [legacy_application()?, installed()?] {
+        retire(&exe)?;
     }
-    for exe in [application()?, installed()?] {
-        if !exe.try_exists()? || fs::remove_file(&exe).is_ok() {
+    fs::remove_dir_all(dir)
+}
+
+/// Ends the trays and applications that run from the installation, in every
+/// session, so that the restarted service can start the new tray.
+fn close_programs() -> Result<()> {
+    let targets: Vec<Vec<u16>> = [installed()?, legacy_application()?]
+        .iter()
+        .map(|p| p.as_os_str().encode_wide().collect())
+        .collect();
+    let same = |a: &[u16], b: &[u16]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                let lower = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
+                lower(*x) == lower(*y)
+            })
+    };
+    let mut ids = vec![0u32; 4096];
+    let mut bytes = 0;
+    unsafe {
+        checked(K32EnumProcesses(
+            ids.as_mut_ptr(),
+            (ids.len() * size_of::<u32>()) as _,
+            &mut bytes,
+        ))?;
+    }
+    ids.truncate(bytes as usize / size_of::<u32>());
+    let mut ended = Vec::new();
+    for id in ids {
+        if id == 0 || id == std::process::id() {
             continue;
         }
-        // A mapped tray or application can outlive the SCM entry. Use a unique
-        // tombstone so a subsequent install cannot be removed on reboot.
-        let retired = dir.with_file_name(format!("DeskPane-{}.exe", uuid::Uuid::new_v4()));
-        fs::rename(exe, &retired)?;
+        unsafe {
+            let process = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                0,
+                id,
+            );
+            let Ok(process) = Handle::new(process) else {
+                continue;
+            };
+            let mut name = vec![0u16; 32768];
+            let mut len = name.len() as u32;
+            if QueryFullProcessImageNameW(process.0, 0, name.as_mut_ptr(), &mut len) == 0 {
+                continue;
+            }
+            if targets.iter().any(|t| same(&name[..len as usize], t))
+                && TerminateProcess(process.0, 1) != 0
+            {
+                ended.push(process);
+            }
+        }
+    }
+    for process in ended {
+        unsafe { WaitForSingleObject(process.0, 5000) };
+    }
+    Ok(())
+}
+
+/// Replaces the program of an installed service and keeps its state, so that
+/// paired devices stay paired. Programs of earlier versions that are still
+/// running are ended.
+fn upgrade(service: &Service) -> Result<()> {
+    let mut source = source_image()?;
+    let target = installed()?;
+    let legacy = legacy_application()?;
+    if same_image(&mut source, &target)? && !legacy.try_exists()? {
+        return service.switch(true);
+    }
+    service.switch(false)?;
+    let replaced = replace(&mut source, &target, &legacy);
+    // Whatever happened, the service runs again, with the old program if the
+    // new one could not be put in place.
+    let started = service.switch(true);
+    replaced?;
+    started?;
+    wait_for_agent()
+}
+
+fn replace(source: &mut fs::File, target: &Path, legacy: &Path) -> Result<()> {
+    close_programs()?;
+    retire(legacy)?;
+    let next = root()?.join(format!("deskpane.{}.new", uuid::Uuid::new_v4()));
+    if let Err(e) = copy_image(source, &next) {
+        let _ = fs::remove_file(&next);
+        return Err(e);
+    }
+    let previous = root()?.with_file_name(format!("DeskPane-{}.exe", uuid::Uuid::new_v4()));
+    if let Err(e) = fs::rename(target, &previous) {
+        let _ = fs::remove_file(&next);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&next, target) {
+        let _ = fs::rename(&previous, target);
+        let _ = fs::remove_file(&next);
+        return Err(e);
+    }
+    if fs::remove_file(&previous).is_err() {
         unsafe {
             checked(MoveFileExW(
-                wide(retired).as_ptr(),
+                wide(&previous).as_ptr(),
                 null(),
                 MOVEFILE_DELAY_UNTIL_REBOOT,
             ))?;
         }
     }
-    fs::remove_dir(dir)
+    Ok(())
+}
+
+/// The agent of the console session answers once it listens.
+fn wait_for_agent() -> Result<()> {
+    let id = session()?;
+    if id != 0 && id == unsafe { WTSGetActiveConsoleSessionId() } {
+        let start = Instant::now();
+        while let Err(err) = call(Request::Status {}) {
+            if start.elapsed() > Duration::from_secs(12) {
+                return Err(io::Error::other(format!(
+                    "桌面代理状态检查超时（TCP {SERVICE_PORT}），最后一次本地通信错误 {err}"
+                )));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Ok(())
 }
 
 fn firewall_rule(
@@ -323,7 +468,8 @@ pub fn manage(role: &str) -> Result<()> {
                 remove_files()?;
                 rule
             }
-            "--start" | "--install" => service.switch(true),
+            "--install" => upgrade(service),
+            "--start" => service.switch(true),
             _ => Err(denied()),
         };
     }
@@ -334,7 +480,7 @@ pub fn manage(role: &str) -> Result<()> {
             Err(io::ErrorKind::NotFound.into())
         };
     }
-    crate::model::install(|step, undo| match (step, undo) {
+    crate::winsvc_model::install(|step, undo| match (step, undo) {
         (Step::Files, false) => files(),
         (Step::Files, true) => remove_files(),
         (Step::Service, false) => {
@@ -361,19 +507,7 @@ pub fn manage(role: &str) -> Result<()> {
         (Step::Firewall, _) => firewall(!undo),
         (Step::Start, _) => {
             svc.as_ref().unwrap().switch(true)?;
-            let id = session()?;
-            if id != 0 && id == unsafe { WTSGetActiveConsoleSessionId() } {
-                let start = Instant::now();
-                while let Err(err) = call(Request::Status {}) {
-                    if start.elapsed() > Duration::from_secs(12) {
-                        return Err(io::Error::other(
-                            format!("桌面代理状态检查超时（TCP {SERVICE_PORT}），最后一次本地通信错误 {err}"),
-                        ));
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-            }
-            Ok(())
+            wait_for_agent()
         }
     })
 }

@@ -100,6 +100,7 @@ impl LocalHostPanel {
             status: Status {
                 owner: HostOwner::Unsupported,
                 snapshot: None,
+                upgrade: false,
             },
             router: RoleRouter::default(),
             busy: false,
@@ -657,38 +658,59 @@ impl LocalHostPanel {
         };
         let buttons = match self.status.owner {
             HostOwner::Unsupported => return div().into_any_element(),
-            HostOwner::Service(running) => vec![
-                if running {
-                    self.button("local-stop", "停止服务", cx, |this, cx| {
+            HostOwner::Service(running) => {
+                let mut buttons = Vec::new();
+                if self.status.upgrade {
+                    buttons.push(
+                        self.button("local-upgrade", "更新服务", cx, |this, cx| {
+                            this.ask(
+                                Confirm {
+                                    title: "用本程序更新系统服务？".into(),
+                                    detail: "已安装的服务程序与本程序不同。更新会保留配对和设置，远控会短暂断开，从安装目录运行的旧版托盘和应用会被关闭。",
+                                    button: "更新服务",
+                                    danger: false,
+                                    action: Action::Service(ServiceTask::Upgrade),
+                                },
+                                cx,
+                            )
+                        })
+                        .disabled(self.busy),
+                    );
+                }
+                buttons.extend([
+                    if running {
+                        self.button("local-stop", "停止服务", cx, |this, cx| {
+                            this.ask(
+                                Confirm {
+                                    title: "停止系统服务？".into(),
+                                    detail: "所有远控会断开。下次开机时服务会自动启动。",
+                                    button: "停止服务",
+                                    danger: true,
+                                    action: Action::Service(ServiceTask::Stop),
+                                },
+                                cx,
+                            )
+                        })
+                        .disabled(self.busy)
+                    } else {
+                        service(self, "local-start", "启动服务", ServiceTask::Start, cx)
+                    },
+                    self.button("local-uninstall", "卸载服务", cx, |this, cx| {
                         this.ask(
                             Confirm {
-                                title: "停止系统服务？".into(),
-                                detail: "所有远控会断开。下次开机时服务会自动启动。",
-                                button: "停止服务",
+                                title: "卸载系统服务？".into(),
+                                detail: "会删除本机的服务证书和所有来访设备的配对。已保存的外连设备不受影响。",
+                                button: "卸载服务",
                                 danger: true,
-                                action: Action::Service(ServiceTask::Stop),
+                                action: Action::Service(ServiceTask::Uninstall),
                             },
                             cx,
                         )
                     })
-                    .disabled(self.busy)
-                } else {
-                    service(self, "local-start", "启动服务", ServiceTask::Start, cx)
-                },
-                self.button("local-uninstall", "卸载服务", cx, |this, cx| {
-                    this.ask(
-                        Confirm {
-                            title: "卸载系统服务？".into(),
-                            detail: "会删除本机的服务证书和所有来访设备的配对。已保存的外连设备不受影响。",
-                            button: "卸载服务",
-                            danger: true,
-                            action: Action::Service(ServiceTask::Uninstall),
-                        },
-                        cx,
-                    )
-                })
-                .disabled(self.busy),
-            ],
+                    .disabled(self.busy),
+                ]);
+                buttons
+            }
             HostOwner::Application(running) => {
                 let mut buttons = vec![service(
                     self,

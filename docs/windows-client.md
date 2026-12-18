@@ -19,7 +19,7 @@
 | Approving pairings, granting terminals, resuming control | Confirmed in the application | Confirmed each time through UAC by the protected program |
 | Tray icon | The application's own icon, hidden to the tray when the window is closed | The service's user tray, a click opens this application |
 
-The application never elevates itself. Operations that need an administrator are performed by `deskpane.exe` in the installation directory. Identities and pairings of the two modes are not shared. When the service is installed, the application does not run a second Host of its own. Both trays share one mutex, so two icons never appear at the same time. Each user runs only one instance of the application. Starting it again brings up the existing window.
+On Windows the application, the service, its agent and tray and the elevated helper are one program, `deskpane.exe`. The first argument picks the role (`--service`, `--agent`, `--tray`, `--install` and so on). Without one it is the application. The application never elevates itself. Installing and updating the service run the started program elevated, the other operations that need an administrator run the copy in the installation directory. Identities and pairings of the two modes are not shared. When the service is installed, the application does not run a second Host of its own. Both trays share one mutex, so two icons never appear at the same time. Each user runs only one instance of the application. Starting it again brings up the existing window.
 
 Graphical control, view only and the [terminal](terminal.md) are authorized separately. A device that is allowed to control cannot open a terminal by default.
 
@@ -48,7 +48,7 @@ While controlling from Windows, all keys are forwarded. Press and release Ctrl+A
 
 ## Building and Isolated Runs
 
-Run `cargo build --locked --bin deskpane-gpui` in `client-gpui`. Release packages are produced by `scripts\package-windows.ps1`.
+Run `cargo build --locked --bin deskpane-gpui` in `client-gpui`. Release packages are produced by `scripts\package-windows.ps1`, which ships this program as `deskpane.exe`. Debug builds are console programs so that logs are visible. The service starts its agent and tray without a console.
 
 The default tests make no sound. `cargo test --lib -- --ignored silence_on` plays 3 seconds of encoded silence on the real output device, muted, first as Opus and then as PCM, and checks the playback clock.
 

@@ -27,7 +27,9 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
-pub const APPLICATION: &str = "deskpane-gpui.exe";
+/// Releases up to 0.2 installed the application as a second program beside
+/// the service. Upgrades and uninstallation remove it.
+pub const LEGACY_APPLICATION: &str = "deskpane-gpui.exe";
 pub const SERVICE_NAME: &str = "DeskPaneHost";
 /// Elevated role, followed by the paired device identity.
 pub const ALLOW_TERMINAL: &str = "--allow-terminal=";
@@ -114,13 +116,15 @@ pub fn root() -> Result<PathBuf> {
         Ok(PathBuf::from(dir).join("DeskPane Host"))
     }
 }
+
+/// The one program of the installation. Started without a role it is the
+/// application, which the tray opens. The service never shows it itself.
 pub fn installed() -> Result<PathBuf> {
     Ok(root()?.join("deskpane.exe"))
 }
 
-/// The user interface, installed with the service but never run by it.
-pub fn application() -> Result<PathBuf> {
-    Ok(root()?.join(APPLICATION))
+pub fn legacy_application() -> Result<PathBuf> {
+    Ok(root()?.join(LEGACY_APPLICATION))
 }
 
 pub fn session() -> Result<u32> {

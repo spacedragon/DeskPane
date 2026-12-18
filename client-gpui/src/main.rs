@@ -1,4 +1,5 @@
-// A console would open next to the window.
+// A console would open next to the window. On Windows this is the single
+// DeskPane program: the service roles run from it too, see `system_role`.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use deskpane_gpui::model::state::ControlState;
@@ -54,7 +55,40 @@ impl CliOptions {
     }
 }
 
+/// Runs the role that the first argument names instead of the application:
+/// the version, or on Windows the service, its agent and tray, and the
+/// elevated helper. Roles take one argument and never return.
+fn system_role() {
+    let Some(arg) = std::env::args().nth(1) else {
+        return;
+    };
+    if arg == "--version" {
+        print_version();
+        std::process::exit(0);
+    }
+    #[cfg(windows)]
+    if deskpane_host::winsvc::is_role(&arg) {
+        deskpane_host::winsvc::main();
+    }
+}
+
+fn print_version() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        // A windows program has no console of its own. Print to the one it
+        // was started from, unless the output is already redirected.
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| h.is_invalid() || h.0.is_null()) {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+    println!("deskpane {}", deskpane_host::VERSION);
+}
+
 fn main() {
+    system_role();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

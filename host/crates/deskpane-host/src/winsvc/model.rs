@@ -1,7 +1,7 @@
 //! Service, session and installer decisions. The snapshot and the requests
-//! shared with the application live in `deskpane_host::local`.
+//! shared with the application live in `crate::local`.
 #[cfg(windows)]
-pub use deskpane_host::local::*;
+pub use crate::local::*;
 
 // Ignore only session zero and listener entries (which have no user).
 // A disconnected interactive session can still contribute to the mix.

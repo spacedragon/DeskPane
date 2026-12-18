@@ -83,7 +83,7 @@ async fn exchange(
     mut pipe: NamedPipeServer,
     id: u32,
     channel: Channel,
-    host: &deskpane_host::local::LocalHost,
+    host: &crate::local::LocalHost,
 ) -> Result<()> {
     let len = pipe.read_u16().await? as usize;
     if len > MAX_REQUEST {
@@ -113,7 +113,7 @@ async fn exchange(
 pub async fn serve(
     id: u32,
     channel: Channel,
-    host: &deskpane_host::local::LocalHost,
+    host: &crate::local::LocalHost,
 ) -> Result<()> {
     let mut pipe = listen(id, channel, true)?;
     loop {

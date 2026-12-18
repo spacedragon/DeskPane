@@ -1,5 +1,5 @@
 use super::*;
-use deskpane_host::{
+use crate::{
     config::HostStore,
     desktop::windows::WindowsDesktopBackend,
     local::{lan_route, start_iroh, LocalHost},
@@ -35,10 +35,10 @@ pub fn run(id: u32) -> Result<()> {
     let gate = watch::channel(state.control_enabled).0;
     let desktop = Arc::new(WindowsDesktopBackend::for_console(id));
     let relay =
-        deskpane_host::service_clipboard::ServiceClipboard::new(!state.clipboard_blocked, ordinary);
+        crate::service_clipboard::ServiceClipboard::new(!state.clipboard_blocked, ordinary);
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, Some(tx));
     rt.audio_stream_provider = Some(Arc::new(
-        deskpane_host::audio_stream::WindowsAudioStreamProvider(audio::source),
+        crate::audio_stream::WindowsAudioStreamProvider(audio::source),
     ));
     rt.scene_source = Some(audio::scene);
     rt.service_clipboard = Some(relay);
