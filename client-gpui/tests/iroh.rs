@@ -779,10 +779,9 @@ async fn live_vm_4k_stream_probe() {
     assert!(last_iosurface);
 }
 
-// Linux has no audio output yet.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 #[tokio::test]
-async fn end_to_end_iroh_datagram_opus_decodes_via_real_audiotoolbox() {
+async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
     use deskpane_gpui::bridge::NativeBridge;
     use deskpane_host::audio_stream::{AudioStreamProducerHandle, AudioStreamProvider};
     use deskpane_media_win::{
@@ -956,7 +955,7 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_real_audiotoolbox() {
             AUDIO_CHANNELS,
             AUDIO_FRAME_DURATION_MS,
         )
-        .expect("start macOS network audio");
+        .expect("start network audio");
     client.send(WireMessage::v1(MessageBody::StartAudioStream(
         StartAudioStream::default_low_latency(),
     )));
@@ -995,7 +994,7 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_real_audiotoolbox() {
 
     assert_eq!(snap.source_kind, "network_opus");
     let net = snap.network_audio.as_ref().expect("network_audio telemetry");
-    assert_eq!(net.decode_errors, 0, "expected zero AudioToolbox decode errors");
+    assert_eq!(net.decode_errors, 0, "expected zero audio decode errors");
     assert_eq!(net.lost_packets, 0, "expected zero lost datagrams on loopback");
     if let Some(t) = &snap.telemetry {
         assert!(
