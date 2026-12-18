@@ -3,9 +3,10 @@
 use deskpane_i18n as tr;
 use crate::{EndpointAddr, EndpointId, EndpointTicket, SecretKey, SERVICE};
 use iroh::{
-    address_lookup::{AddrFilter, AddressLookup, DiscoveryEvent, Error, Item, MdnsAddressLookup},
+    address_lookup::{AddrFilter, AddressLookup, Error, Item},
     TransportAddr,
 };
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use mdns_sd::{IfKind, IfPredicate, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use n0_future::{boxed::BoxStream, StreamExt};
 use std::{

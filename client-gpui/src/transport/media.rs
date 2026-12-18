@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use deskpane_iroh::{
     Connection,
-    iroh::{TransportAddr, Watcher},
+    iroh::TransportAddr,
 };
 use deskpane_protocol::{MediaDatagramHeader, MediaKind, VideoCodec};
 use tokio::task::JoinSet;
@@ -352,7 +352,7 @@ pub fn spawn_iroh_media_receiver(
                         if secs >= 0.4 {
                             order.metrics.rx_fps = count as f64 / secs;
                             order.metrics.bitrate_mbps = bytes as f64 * 8e-6 / secs;
-                            order.metrics.path = conn.paths().get().iter().find(|p|p.is_selected() && !p.is_closed())
+                            order.metrics.path = conn.paths().iter().find(|p|p.is_selected())
                                 .map(|p| match p.remote_addr(){
                                     TransportAddr::Ip(ip) if ip.is_ipv4() => "direct_ipv4",
                                     TransportAddr::Ip(_) => "direct_ipv6",
