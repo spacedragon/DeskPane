@@ -223,12 +223,17 @@ pub struct Detector {
     direction: Option<Instant>,
     transitions: u64,
     evidence: Option<(u16, Scene)>,
-    // Page navigation keys held down, and the last change of one of them.
-    paging: u8,
+    // A page navigation key is held down, and the last change of one.
+    paging: bool,
     last_page: Option<Instant>,
     window: [i32; 4],
     moved: Option<Instant>,
 }
+fn paging_key(key: deskpane_protocol::KeyCode) -> bool {
+    use deskpane_protocol::KeyCode::*;
+    matches!(key, PageUp | PageDown | Home | End | ArrowUp | ArrowDown | Space)
+}
+
 impl Detector {
     pub fn input(&mut self, event: &InputEvent) {
         // Retain only the time of a navigation pulse, no key history.
@@ -243,8 +248,8 @@ impl Detector {
         ) {
             self.direction = Some(Instant::now());
         }
-        if let InputEvent::Key { key, pressed, .. } = event {
-            self.page(*key, *pressed, Instant::now());
+        if let InputEvent::Key { key, .. } = event {
+            self.page(*key, Instant::now());
         }
         match event {
             InputEvent::MouseWheel { .. } => self.last_scroll = Some(Instant::now()),
@@ -257,24 +262,16 @@ impl Detector {
     }
 
     // Keyboard scrolling moves a page as much as the wheel does.
-    fn page(&mut self, key: deskpane_protocol::KeyCode, pressed: bool, at: Instant) {
-        use deskpane_protocol::KeyCode::*;
-        let bit = match key {
-            PageUp => 0,
-            PageDown => 1,
-            Home => 2,
-            End => 3,
-            ArrowUp => 4,
-            ArrowDown => 5,
-            Space => 6,
-            _ => return,
-        };
-        if pressed {
-            self.paging |= 1 << bit;
-        } else {
-            self.paging &= !(1 << bit);
+    fn page(&mut self, key: deskpane_protocol::KeyCode, at: Instant) {
+        if paging_key(key) {
+            self.last_page = Some(at);
         }
-        self.last_page = Some(at);
+    }
+
+    /// Keys the injector holds down right now. It forgets them on release,
+    /// pause and failed injection, so a lost key-up cannot stick.
+    pub fn held_keys(&mut self, keys: &[deskpane_protocol::KeyCode]) {
+        self.paging = keys.iter().copied().any(paging_key);
     }
 
     pub fn tick(&mut self, now: Instant, s: Snapshot, motion: impl Into<Motion>) -> Scene {
@@ -290,7 +287,6 @@ impl Detector {
             self.direction = None;
             self.last_action = None;
             self.last_scroll = None;
-            self.paging = 0;
             self.last_page = None;
             if self.pending.is_some_and(|(m, _)| m != Office) {
                 self.pending = None;
@@ -315,7 +311,7 @@ impl Detector {
         let pad = recent(self.last_pad, 1500);
         // Arrows and Space also steer games and players, so keys count only in browsers.
         let scroll = recent(self.last_scroll, 900)
-            || s.browser && (self.paging != 0 || recent(self.last_page, 900));
+            || s.browser && (self.paging || recent(self.last_page, 900));
         let (desired, dwell) = if let Some(mode) = self.manual.or(self.remembered) {
             (mode, 0)
         } else if s.app == 0 || s.blocked {
@@ -758,14 +754,18 @@ mod tests {
         // Held down, then pressed repeatedly.
         let mut d = Detector::default();
         d.tick(t, s, false);
-        d.page(PageDown, true, t);
+        d.page(PageDown, t);
+        d.held_keys(&[PageDown]);
         for n in 1..=50 {
             assert_eq!(d.tick(after(t, n * 100), s, true), Office);
         }
-        d.page(PageDown, false, after(t, 5000));
+        d.page(PageDown, after(t, 5000));
+        d.held_keys(&[]);
         for n in 51..=100 {
             let now = after(t, n * 100);
-            d.page(PageDown, n % 4 == 0, now);
+            let down = n % 4 == 0;
+            d.page(PageDown, now);
+            d.held_keys(if down { &[PageDown] } else { &[] });
             assert_eq!(d.tick(now, s, true), Office);
         }
         // A player keeps the arrows for seeking, a game for steering.
@@ -775,8 +775,48 @@ mod tests {
             ..app("potplayermini64.exe")
         };
         d.tick(t, player, false);
-        d.page(deskpane_protocol::KeyCode::ArrowUp, true, t);
+        d.page(deskpane_protocol::KeyCode::ArrowUp, t);
+        d.held_keys(&[deskpane_protocol::KeyCode::ArrowUp]);
         assert_eq!(transition(&mut d, after(t, 100), player, true, Media), 500);
+    }
+    #[test]
+    fn paging_ends_when_the_injector_lets_go() {
+        use crate::desktop::mock::MockDesktopBackend;
+        use crate::input_state::InputStateTracker;
+        use deskpane_protocol::KeyCode::PageDown;
+        let video = Snapshot {
+            playing: true,
+            music: true,
+            ..app("msedge.exe")
+        };
+        let press = InputEvent::Key {
+            key: PageDown,
+            pressed: true,
+            repeat: false,
+        };
+        let desktop = MockDesktopBackend::default();
+        // A bulk release and a control pause both release every held key
+        // without sending a key-up through the detector.
+        let mut held = InputStateTracker::default();
+        let mut d = Detector::default();
+        let t = Instant::now();
+        d.tick(t, video, false);
+        d.input(&press);
+        held.apply_event(&press, None, &[], &desktop).unwrap();
+        d.held_keys(held.pressed_keys());
+        for n in 1..=30 {
+            assert_eq!(d.tick(after(t, n * 100), video, true), Office);
+        }
+        held.release_all(&desktop);
+        d.held_keys(held.pressed_keys());
+        assert_eq!(transition(&mut d, after(t, 3100), video, true, Media), 1500);
+        // A key-down that failed to inject is never held.
+        let mut d = Detector::default();
+        let t = Instant::now();
+        d.tick(t, video, false);
+        d.input(&press);
+        d.held_keys(InputStateTracker::default().pressed_keys());
+        assert!(transition(&mut d, after(t, 100), video, true, Media) <= 2400);
     }
     #[test]
     fn video_beside_a_static_browser_page_stays_office() {

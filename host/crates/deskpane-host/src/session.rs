@@ -1871,6 +1871,7 @@ async fn handle_control_session<S>(
                             last_app=Some(app);
                         }
                     }
+                    detector.held_keys(slot_guard.held.pressed_keys());
                     let next = detector.tick(now, sample, motion);
                     if reported != Some(next) {
                         video.set_scene(next);
