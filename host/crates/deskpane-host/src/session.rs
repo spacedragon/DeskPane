@@ -55,6 +55,8 @@ pub struct HostRuntime {
     pub active_pairing: Mutex<Option<ActivePairingWindow>>,
     pub auto_approve_pairing: bool,
     pub terminal_only: bool,
+    /// Permanent revocation independent of the pause/resume service switch.
+    pub panel_closed: Option<tokio::sync::watch::Receiver<bool>>,
     pub approval_tx: Option<mpsc::Sender<PendingPairingApproval>>,
     pub active_session_client_id: Mutex<Option<String>>,
     pub active_session_started: std::sync::Mutex<Instant>,
@@ -97,6 +99,7 @@ impl HostRuntime {
             lan_slot: tokio::sync::Semaphore::new(1),
             auto_approve_pairing,
             terminal_only: false,
+            panel_closed: None,
             approval_tx,
             active_session_client_id: Mutex::new(None),
             active_session_started: std::sync::Mutex::new(Instant::now()),
@@ -208,6 +211,9 @@ impl HostRuntime {
         hello: &deskpane_protocol::Hello,
     ) -> Result<(), crate::terminal::Rejection> {
         let st = self.state.lock().await;
+        if self.panel_closed.as_ref().is_some_and(|closed| *closed.borrow()) {
+            return Err((ErrorCode::ControlDisabled, "Host panel closed".into()));
+        }
         let client = st
             .paired_clients
             .iter()
@@ -317,11 +323,24 @@ pub(crate) async fn handle_peer<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut closed = runtime.panel_closed.clone();
+    if let Some(closed) = &mut closed {
+        if *closed.borrow_and_update() {
+            return;
+        }
+    }
+    let cancelled = async {
+        match closed {
+            Some(mut closed) => { let _ = closed.changed().await; }
+            None => std::future::pending::<()>().await,
+        }
+    };
     if let Some(gate) = &runtime.service_gate {
         let mut permit = gate.subscribe();
         if *permit.borrow() {
             tokio::select! {
                 biased;
+                _ = cancelled => (),
                 _ = permit.changed() => (),
                 _ = dispatch(&mut stream, runtime, iroh_conn, route_ticket) => (),
             }

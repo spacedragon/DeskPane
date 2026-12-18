@@ -67,13 +67,23 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
         }
     });
     assert!(host.start_application().is_err());
-    let racing = LocalHostControl::default();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _ = racing.start_application();
+    // Deterministically close after the Host worker exists but before
+    // binding any listener. A generic startup error must not pass this test.
+    let (closed, receiver) = tokio::sync::watch::channel(false);
+    let result =
+        deskpane_host::local::ForegroundHost::start(deskpane_host::local::ForegroundOptions {
+            dir: profile.path().join("racing"),
+            listen: ([127, 0, 0, 1], 0).into(),
+            desktop: deskpane_host::desktop::create_default_backend(false),
+            input_error: Box::new(|| None),
+            ordinary: || true,
+            configure: Box::new(move |runtime| {
+                runtime.panel_closed = Some(receiver);
+                closed.send_replace(true);
+            }),
         });
-        racing.close_panel();
-    });
-    assert_eq!(racing.status().owner, HostOwner::Application(false));
+    let error = result.err().expect("closed panel admitted a Host");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(error.to_string(), "Host panel closed during startup");
     assert_eq!(host.status().owner, HostOwner::Application(false));
 }

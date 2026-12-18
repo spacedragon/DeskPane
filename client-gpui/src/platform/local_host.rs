@@ -32,10 +32,18 @@ pub struct Status {
     pub snapshot: Option<Snapshot>,
 }
 
-#[derive(Default)]
 pub struct LocalHostControl {
     application: Mutex<Option<ForegroundHost>>,
-    closed: std::sync::atomic::AtomicBool,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for LocalHostControl {
+    fn default() -> Self {
+        Self {
+            application: Mutex::new(None),
+            closed: tokio::sync::watch::channel(false).0,
+        }
+    }
 }
 
 impl LocalHostControl {
@@ -117,12 +125,12 @@ impl LocalHostControl {
     pub fn start_application(&self) -> io::Result<()> {
         match self.owner() {
             HostOwner::Application(false) => {
-                if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                if *self.closed.borrow() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
-                let host = open()?;
+                let host = open(self.closed.subscribe())?;
                 let mut slot = self.application.lock();
-                if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                if *self.closed.borrow() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 *slot = Some(host);
@@ -136,7 +144,7 @@ impl LocalHostControl {
 
     /// Retire this panel permanently, including starts already in progress.
     pub fn close_panel(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.closed.send_replace(true);
         self.stop_application();
     }
 
@@ -164,7 +172,7 @@ fn elevate(_role: &str) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-fn open() -> io::Result<ForegroundHost> {
+fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost> {
     use deskpane_host::local::ForegroundOptions;
     let listen = if deskpane_iroh::loopback_only() {
         ([127, 0, 0, 1], 0).into()
@@ -181,7 +189,10 @@ fn open() -> io::Result<ForegroundHost> {
             ),
             input_error: Box::new(|| None),
             ordinary: || true,
-            configure: Box::new(super::mock_media::install),
+            configure: Box::new(move |runtime| {
+                runtime.panel_closed = Some(closed);
+                super::mock_media::install(runtime);
+            }),
         });
     }
     #[cfg(windows)]
@@ -208,7 +219,10 @@ fn open() -> io::Result<ForegroundHost> {
             desktop: deskpane_host::desktop::create_default_backend(false),
             input_error: Box::new(|| None),
             ordinary: || true,
-            configure: Box::new(|runtime| runtime.terminal_only = true),
+            configure: Box::new(move |runtime| {
+                runtime.panel_closed = Some(closed);
+                runtime.terminal_only = true;
+            }),
         })
     }
     #[cfg(not(any(windows, target_os = "linux")))]

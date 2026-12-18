@@ -14,11 +14,11 @@ OpenH264 built from source is not covered by Cisco's patent licence, which appli
 
 ## Input
 
-The focused session forwards GPUI key events, absolute pointer motion, scrolling and mouse buttons while control is active. Press and release Ctrl+Alt alone to return to viewing. Desktop shortcuts reserved by the compositor cannot be intercepted. Modifiers use the left-hand protocol codes and shifted punctuation assumes a US layout. There is no global keyboard grab or relative pointer lock.
+The focused session forwards GPUI key events, absolute pointer motion, scrolling and mouse buttons while control is active. Press and release Ctrl+Alt alone to return to viewing. Desktop shortcuts reserved by the compositor cannot be intercepted. Modifiers use the left-hand protocol codes and shifted punctuation assumes a US layout. The Linux backend pairs presses, repeats and releases by XKB keycode so overlapping keys retain their original mappings across layout changes. There is no global keyboard grab or relative pointer lock.
 
 ## Audio
 
-Opus and PCM play through the system default output. PulseAudio or PipeWire with PulseAudio compatibility provides libpulse-simple.so.0 at runtime. Without it, the rest of the application still starts. Select the output in desktop settings.
+Opus and PCM play through the system default output. PulseAudio or PipeWire with PulseAudio compatibility provides libpulse.so.0 at runtime. Without it, the rest of the application still starts. Select the output in desktop settings.
 
 ## Window System Libraries
 

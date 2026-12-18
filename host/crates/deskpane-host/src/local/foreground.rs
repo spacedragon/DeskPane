@@ -108,6 +108,9 @@ async fn run(
         runtime.service_gate = Some(gate);
         runtime.service_clipboard = Some(relay);
         (options.configure)(&mut runtime);
+        if runtime.panel_closed.as_ref().is_some_and(|closed| *closed.borrow()) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Host panel closed during startup"));
+        }
         let runtime = Arc::new(runtime);
         let server = start_tls_server(&options.listen.to_string(), &identity, runtime.clone())
             .await
