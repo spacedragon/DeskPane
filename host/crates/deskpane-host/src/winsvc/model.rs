@@ -129,8 +129,10 @@ pub trait UpgradeOps {
     /// replacement while it is verified, is their decision.
     fn stopped_running(&self) -> bool;
     /// Start the replacement and wait for its own agent to confirm readiness.
-    /// Once the start request is accepted, `stopped_running` is about the
-    /// replacement, and starts out false.
+    /// Once the start request is accepted, or the replacement is seen
+    /// running because someone else started it, `stopped_running` is about
+    /// the replacement, and starts out false. A replacement that never
+    /// started leaves it as it was.
     fn start_and_verify(&mut self) -> Result<(), Self::Error>;
     /// Ends the trays and applications that run from the installation.
     fn close(&mut self) -> Result<(), Self::Error>;
@@ -489,6 +491,8 @@ mod tests {
         replacement: bool,
         /// Someone else stops the replacement while it is verified.
         stopped_while_verified: bool,
+        /// Someone else starts the replacement right after the swap.
+        started_meanwhile: bool,
         /// The replacement exits with an error while it is verified.
         crashes: bool,
         crashed: bool,
@@ -517,6 +521,10 @@ mod tests {
                 return Err("start timed out");
             }
             self.step("start")?;
+            if self.running.is_some() {
+                // Already running: the SCM refuses the request.
+                return Ok(());
+            }
             self.start_accepted = true;
             self.running = Some(self.installed);
             // The worst case: the tray opens before readiness is confirmed.
@@ -590,7 +598,11 @@ mod tests {
                 self.legacy = false;
                 self.aside.push("legacy");
             }
-            self.step("swap legacy")
+            self.step("swap legacy")?;
+            if self.started_meanwhile {
+                self.running = Some(self.installed);
+            }
+            Ok(())
         }
         fn unswap(&mut self) -> Result<(), &'static str> {
             assert_eq!(self.running, None, "programs moved under a running service");
@@ -626,7 +638,7 @@ mod tests {
         }
         fn start_and_verify(&mut self) -> Result<(), &'static str> {
             let started = self.start();
-            if std::mem::take(&mut self.start_accepted) {
+            if std::mem::take(&mut self.start_accepted) || self.running.is_some() {
                 self.stopped_running = false;
                 self.replacement = true;
             }
@@ -853,6 +865,18 @@ mod tests {
         };
         assert_eq!(upgrade(&mut f), Err(vec!["stopped while verified"]));
         // The previous program is back, and not started against that stop.
+        assert_eq!((f.installed, f.legacy, f.running), ("old", true, None));
+        assert!(f.aside.is_empty() && !f.staged && !f.checked_previous);
+    }
+
+    #[test]
+    fn a_replacement_started_and_stopped_by_someone_else_stays_stopped() {
+        let mut f = Fake {
+            started_meanwhile: true,
+            stopped_while_verified: true,
+            ..Fake::old()
+        };
+        assert_eq!(upgrade(&mut f), Err(vec!["stopped while verified"]));
         assert_eq!((f.installed, f.legacy, f.running), ("old", true, None));
         assert!(f.aside.is_empty() && !f.staged && !f.checked_previous);
     }

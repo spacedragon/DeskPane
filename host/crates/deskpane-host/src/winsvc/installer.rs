@@ -143,11 +143,14 @@ impl Service {
         )
     }
 
-    /// `accepted` is set once the SCM accepted the start request.
-    fn start_and_verify(&self, restoring: bool, accepted: &mut bool) -> Result<()> {
+    /// `started` is set once the SCM accepted the start request, or the
+    /// service was seen running, whoever started it.
+    fn start_and_verify(&self, restoring: bool, started: &mut bool) -> Result<()> {
         let id = uuid::Uuid::new_v4();
         let event = start_event(id)?;
-        self.transition(true, Some(id), accepted)?;
+        self.transition(true, Some(id), started)?;
+        // The transition only ends without error once the service runs.
+        *started = true;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             // Older versions ignore SCM start arguments. Only recovery may
@@ -619,7 +622,7 @@ struct Updater<'a> {
     /// This update stopped the instance that ran last, see
     /// `UpgradeOps::stopped_running`.
     stopped_running: bool,
-    /// The replacement's start request was accepted.
+    /// The replacement's start request was accepted, or it was seen running.
     replacement: bool,
 }
 
@@ -657,10 +660,11 @@ impl UpgradeOps for Updater<'_> {
     }
 
     fn start_and_verify(&mut self) -> Result<()> {
-        let mut accepted = false;
-        let result = self.service.start_and_verify(false, &mut accepted);
-        if accepted {
-            // From here on, a stop is about the replacement.
+        let mut started = false;
+        let result = self.service.start_and_verify(false, &mut started);
+        if started {
+            // From here on, a stop is about the replacement, also one that
+            // someone else started.
             self.stopped_running = false;
             self.replacement = true;
         }
