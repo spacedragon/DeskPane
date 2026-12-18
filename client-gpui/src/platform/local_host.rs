@@ -32,9 +32,18 @@ pub struct Status {
     pub snapshot: Option<Snapshot>,
 }
 
-#[derive(Default)]
 pub struct LocalHostControl {
     application: Mutex<Option<ForegroundHost>>,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for LocalHostControl {
+    fn default() -> Self {
+        Self {
+            application: Mutex::new(None),
+            closed: tokio::sync::watch::channel(false).0,
+        }
+    }
 }
 
 impl LocalHostControl {
@@ -53,7 +62,7 @@ impl LocalHostControl {
         {
             return HostOwner::Service(running);
         }
-        if cfg!(windows) || (Self::isolated() && mock()) {
+        if cfg!(any(windows, target_os = "linux")) || (Self::isolated() && mock()) {
             HostOwner::Application(false)
         } else {
             HostOwner::Unsupported
@@ -116,14 +125,27 @@ impl LocalHostControl {
     pub fn start_application(&self) -> io::Result<()> {
         match self.owner() {
             HostOwner::Application(false) => {
-                let host = open()?;
-                *self.application.lock() = Some(host);
+                if *self.closed.borrow() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                let host = open(self.closed.subscribe())?;
+                let mut slot = self.application.lock();
+                if *self.closed.borrow() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                *slot = Some(host);
                 Ok(())
             }
             HostOwner::Application(true) => Ok(()),
             HostOwner::Service(_) => Err(io::Error::other("本机已安装系统服务，请使用该服务")),
             HostOwner::Unsupported => Err(io::Error::other("此系统暂不支持被控")),
         }
+    }
+
+    /// Retire this panel permanently, including starts already in progress.
+    pub fn close_panel(&self) {
+        self.closed.send_replace(true);
+        self.stop_application();
     }
 
     pub fn stop_application(&self) {
@@ -150,7 +172,7 @@ fn elevate(_role: &str) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-fn open() -> io::Result<ForegroundHost> {
+fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost> {
     use deskpane_host::local::ForegroundOptions;
     let listen = if deskpane_iroh::loopback_only() {
         ([127, 0, 0, 1], 0).into()
@@ -167,7 +189,10 @@ fn open() -> io::Result<ForegroundHost> {
             ),
             input_error: Box::new(|| None),
             ordinary: || true,
-            configure: Box::new(super::mock_media::install),
+            configure: Box::new(move |runtime| {
+                runtime.panel_closed = Some(closed);
+                super::mock_media::install(runtime);
+            }),
         });
     }
     #[cfg(windows)]
@@ -184,6 +209,22 @@ fn open() -> io::Result<ForegroundHost> {
             configure: Box::new(|_| ()),
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Pairing and PTYs only. Desktop sharing still requires explicit
+        // per-device consent through the Host CLI and the desktop portal.
+        ForegroundHost::start(ForegroundOptions {
+            dir,
+            listen,
+            desktop: deskpane_host::desktop::create_default_backend(false),
+            input_error: Box::new(|| None),
+            ordinary: || true,
+            configure: Box::new(move |runtime| {
+                runtime.panel_closed = Some(closed);
+                runtime.terminal_only = true;
+            }),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     Err(io::ErrorKind::Unsupported.into())
 }

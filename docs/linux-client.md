@@ -2,7 +2,7 @@
 
 `client-gpui`, the application shared by macOS and Windows, also builds and runs on Linux. It uses GPUI's own Linux platform (`gpui-pre-linux` from the same Zed snapshot as the other backends) with Wayland or X11 and draws through wgpu, normally on Vulkan.
 
-The main window, device list, pairing, connection management, independent terminals remote video and audio work. The panel for the Host on this computer and the tray are not there yet: a session reports that the platform does not support them.
+The main window, device list, pairing, connection management, independent terminals remote video and audio work. The local Host panel starts an optional foreground Host for pairing and independent terminals. It keeps a separate identity under the client profile in Host/. Closing DeskPane stops the Host. Desktop sharing still requires explicit consent via the Host command line. There is no Linux tray.
 
 ## Video
 
