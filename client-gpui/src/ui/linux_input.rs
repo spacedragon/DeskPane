@@ -113,11 +113,12 @@ impl AppController {
             }
         }
         if let Some((name, down, repeat)) = event {
-            for (code, pressed, repeated) in
-                self.input_controller
-                    .linux_keys(key(name), name.chars().count() == 1, down, repeat)
+            if let Some(physical) = gpui_linux::current_keycode()
+                && let Some(code) =
+                    self.input_controller
+                        .linux_keycode(physical, key(name), down, repeat)
             {
-                self.linux_key(code, pressed, repeated, cx);
+                self.linux_key(code, down, repeat, cx);
             }
         }
     }

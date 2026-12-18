@@ -319,7 +319,7 @@ pub struct InputSessionController {
     #[cfg(target_os = "linux")]
     linux_chord: ReleaseChord,
     #[cfg(target_os = "linux")]
-    linux_symbol: Option<KeyCode>,
+    linux_keys: std::collections::HashMap<u32, KeyCode>,
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
     command_held_locally: bool,
@@ -328,27 +328,26 @@ pub struct InputSessionController {
 }
 
 impl InputSessionController {
-    // GPUI provides a layout symbol without a hardware key identifier.
-    // A new printable symbol may be an unflagged X11 repeat after a
-    // layout change. Retire just the previous symbol before forwarding it.
+    // Pair by hardware identity even if the layout changes during a press.
+    // Distinct physical keys can also map to the same protocol key.
     #[cfg(target_os = "linux")]
-    pub(crate) fn linux_keys(
-        &mut self, code: Option<KeyCode>, printable: bool, down: bool, repeat: bool,
-    ) -> impl Iterator<Item = (KeyCode, bool, bool)> + use<> {
-        let mut release = None;
-        let mut current = code.map(|key| (key, down, repeat));
-        if printable {
-            if down {
-                if self.linux_symbol != code {
-                    release = self.linux_symbol.take().map(|key| (key, false, false));
-                    self.linux_symbol = code;
-                    current = code.map(|key| (key, true, false));
-                }
-            } else {
-                current = self.linux_symbol.take().map(|key| (key, false, false));
+    pub(crate) fn linux_keycode(
+        &mut self, physical: u32, symbol: Option<KeyCode>, down: bool, repeat: bool,
+    ) -> Option<KeyCode> {
+        if down {
+            if let Some(&original) = self.linux_keys.get(&physical) {
+                return Some(original);
             }
+            if repeat {
+                return None;
+            }
+            let code = symbol?;
+            self.linux_keys.insert(physical, code);
+            Some(code)
+        } else {
+            let code = self.linux_keys.remove(&physical)?;
+            (!self.linux_keys.values().any(|held| *held == code)).then_some(code)
         }
-        release.into_iter().chain(current)
     }
 
     #[cfg(target_os = "linux")]
@@ -624,7 +623,7 @@ impl InputSessionController {
         #[cfg(target_os = "linux")]
         {
             self.linux_chord = ReleaseChord::default();
-            self.linux_symbol = None;
+            self.linux_keys.clear();
         }
         self.held_keys.clear();
         self.held_buttons.clear();
@@ -666,11 +665,12 @@ mod linux_tests {
         use KeyCode::*;
         let mut input = active();
         input.handle_mouse_button(MouseButton::Left, true, Some((0.5, 0.5)));
-        for (code, down) in [(Some(KeyA), true), (Some(KeyB), true), (Some(KeyB), false),
-                             (None, true), (None, false)] {
-            for (key, pressed, repeat) in input.linux_keys(code, code.is_some(), down, false) {
-                let (repeat, _) = input.linux_transition(key, pressed, repeat);
-                input.handle_key(key, pressed, repeat);
+        for (id, code, down) in [(38, Some(KeyA), true), (38, Some(KeyB), true),
+                                 (38, Some(KeyB), false), (99, None, true), (99, None, false)] {
+            if let Some(key) = input.linux_keycode(id, code, down, false) {
+                assert_eq!(key, KeyA);
+                let (repeat, _) = input.linux_transition(key, down, false);
+                input.handle_key(key, down, repeat);
             }
         }
         assert!(input.held_keys.is_empty());
@@ -678,6 +678,32 @@ mod linux_tests {
         input.linux_transition(ControlLeft, true, false);
         input.linux_transition(AltLeft, true, false);
         assert_eq!(input.linux_transition(AltLeft, false, false).1, ChordOutcome::Release);
+    }
+
+    #[test]
+    fn overlapping_printable_keys_pair_independently_across_modifier_changes() {
+        use KeyCode::*;
+        for (first, other) in [(38, 11), (11, 38)] {
+            let mut input = active();
+            for (id, code) in [(38, KeyA), (11, Digit2)] {
+                let key = input.linux_keycode(id, Some(code), true, false).unwrap();
+                input.handle_key(key, true, false);
+            }
+            assert!(input.key_held(KeyA) && input.key_held(Digit2));
+            assert_eq!(input.linux_keycode(55, None, false, false), None);
+            let released = input.linux_keycode(first, Some(Quote), false, false).unwrap();
+            assert_eq!(released, if first == 38 { KeyA } else { Digit2 });
+            input.handle_key(released, false, false);
+            assert_eq!(input.held_keys.len(), 1);
+            let last = input.linux_keycode(other, None, false, false).unwrap();
+            input.handle_key(last, false, false);
+            assert!(input.held_keys.is_empty());
+            input.linux_keycode(first, Some(KeyA), true, false);
+            input.handle_key(KeyA, true, false);
+            input.release_all("session_root_blur");
+            assert_eq!(input.linux_keycode(first, Some(KeyA), false, false), None);
+            assert_eq!(input.linux_keycode(first, Some(KeyA), true, true), None);
+        }
     }
 
     #[test]

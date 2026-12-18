@@ -138,7 +138,10 @@ fn panel_owns_inside_clicks_and_slider_drags_but_allows_outside_scroll() {
 #[test]
 fn navigation_drag_ends_on_the_titlebar_and_tab_focus_blurs_the_canvas() {
     use gpui_kit::{FocusHandle, NavigationDirection};
+    use crate::model::input::InputSessionController;
+    use deskpane_protocol::KeyCode;
     struct Probe {
+        input: InputSessionController,
         root: FocusHandle,
         tab: FocusHandle,
         held: bool,
@@ -164,9 +167,18 @@ fn navigation_drag_ends_on_the_titlebar_and_tab_focus_blurs_the_canvas() {
     let (view, cx) = app.add_window_view(|window, cx: &mut Context<Probe>| {
         let root = cx.focus_handle();
         window.focus(&root, cx);
-        cx.on_blur(&root, window, |view, _, _| view.blurred = true)
+        cx.on_blur(&root, window, |view, _, _| {
+            view.blurred = !view.input.release_all("session_root_blur").is_empty();
+        })
             .detach();
+        let mut input = InputSessionController::native();
+        input.window_focused = true;
+        input.user_control_enabled = true;
+        input.host_connected = true;
+        input.host_control_enabled = true;
+        input.video_signal_active = true;
         Probe {
+            input,
             root,
             tab: cx.focus_handle(),
             held: false,
@@ -190,9 +202,15 @@ fn navigation_drag_ends_on_the_titlebar_and_tab_focus_blurs_the_canvas() {
     }
     cx.update(|window, cx| {
         assert!(view.read(cx).root.is_focused(window));
+        view.update(cx, |probe, _| {
+            probe.blurred = false;
+            let code = probe.input.linux_keycode(38, Some(KeyCode::KeyA), true, false).unwrap();
+            assert!(!probe.input.handle_key(code, true, false).0.is_empty());
+            assert!(probe.input.key_held(code));
+        });
         window.focus(&view.read(cx).tab.clone(), cx);
         window.refresh();
     });
     cx.run_until_parked();
-    assert!(view.read_with(cx, |v, _| v.blurred));
+    assert!(view.read_with(cx, |v, _| v.blurred && !v.input.key_held(KeyCode::KeyA)));
 }
