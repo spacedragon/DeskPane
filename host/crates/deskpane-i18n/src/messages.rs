@@ -181,32 +181,32 @@ message!(video_fault,
     "視訊 · 異常");
 message!(host_not_connected,
     "Host not connected",
-    "Host 未连接",
-    "Host 未連線");
+    "主机未连接",
+    "主機未連線");
 message!(host_connecting,
     "Connecting to Host…",
-    "Host 连接中…",
-    "Host 連線中…");
+    "主机连接中…",
+    "主機連線中…");
 message!(host_connected_by(route: Display),
     "Host · Connected ({route})",
-    "Host · {route} 已连接",
-    "Host · 已連線（{route}）");
+    "主机 · {route} 已连接",
+    "主機 · 已連線（{route}）");
 message!(host_connect_failed,
     "Connection to Host failed",
-    "Host 连接失败",
-    "Host 連線失敗");
+    "主机连接失败",
+    "主機連線失敗");
 message!(pair_host_first,
     "Pair a Host first",
-    "需先配对 Host",
-    "需要先配對 Host");
+    "需先配对主机",
+    "需要先配對主機");
 message!(network_video_needs_repair,
     "This device uses the older TLS connection. Pair it again with automatic discovery or a connection code (Ticket) to use network video",
     "当前设备为传统 TLS 连接，需通过自动发现或连接码（Ticket）重新配对以启用网络视频",
     "目前的裝置使用傳統 TLS 連線，需要透過自動探索或連線碼（Ticket）重新配對才能使用網路視訊");
 message!(network_video_not_enabled,
     "This Host does not have network video enabled",
-    "当前 Host 未启用网络视频串流",
-    "目前的 Host 未啟用網路視訊串流");
+    "当前主机未启用网络视频串流",
+    "目前的主機未啟用網路視訊串流");
 message!(auto_relay,
     "Automatic relay",
     "自动中继",
@@ -233,12 +233,12 @@ message!(terminal_unauthorized,
     "配對已失效或已被撤銷，請重新配對此裝置");
 message!(terminal_not_permitted,
     "This device has no terminal permission yet. Allow it for this device on the Host",
-    "此设备尚未获得终端权限，请在 Host 端为此设备单独授权",
-    "此裝置尚未取得終端機權限，請在 Host 端為此裝置單獨授權");
+    "此设备尚未获得终端权限，请在主机上为此设备单独授权",
+    "此裝置尚未取得終端機權限，請在主機上為此裝置單獨授權");
 message!(terminal_control_paused,
     "The Host has paused remote control",
-    "Host 已暂停远程控制",
-    "Host 已暫停遠端控制");
+    "主机已暂停远程控制",
+    "主機已暫停遠端控制");
 message!(terminal_expired,
     "The previous terminal has expired or was closed and cannot be resumed",
     "原终端已过期或已关闭，无法恢复",
@@ -249,12 +249,12 @@ message!(terminal_taken_over,
     "此終端機已由另一個連線接手");
 message!(terminal_refused_or_failed(message: Display),
     "The Host refused or could not start the terminal: {message}",
-    "Host 拒绝或无法启动终端：{message}",
-    "Host 拒絕或無法啟動終端機：{message}");
+    "主机拒绝或无法启动终端：{message}",
+    "主機拒絕或無法啟動終端機：{message}");
 message!(terminal_refused(message: Display),
     "The Host refused the terminal request: {message}",
-    "Host 拒绝了终端请求：{message}",
-    "Host 拒絕了終端機要求：{message}");
+    "主机拒绝了终端请求：{message}",
+    "主機拒絕了終端機要求：{message}");
 message!(local_host_not_running,
     "Remote access to this computer is not running",
     "本机被控功能没有运行",
@@ -365,40 +365,40 @@ message!(hello_send_failed(e: Display),
     "傳送連線要求失敗：{e}");
 message!(host_refused(message: Display),
     "The Host refused the connection: {message}",
-    "Host 拒绝连接: {message}",
-    "Host 拒絕連線：{message}");
+    "主机拒绝连接：{message}",
+    "主機拒絕連線：{message}");
 message!(handshake_unexpected(other: Display),
     "Unexpected reply while connecting: {other}",
     "握手响应异常: {other}",
     "連線時收到異常回應：{other}");
 message!(host_closed_handshake,
     "The Host closed the connection while connecting",
-    "Host 在握手期间关闭连接",
-    "Host 在建立連線期間關閉了連線");
+    "主机在握手期间关闭了连接",
+    "主機在建立連線期間關閉了連線");
 message!(handshake_read_failed(e: Display),
     "Could not read the Host response: {e}",
     "读取握手响应失败: {e}",
-    "讀取 Host 的回應失敗：{e}");
+    "讀取主機的回應失敗：{e}");
 message!(welcome_timeout,
     "The Host did not answer in time",
-    "等待 Host Welcome 超时",
-    "等待 Host 回應逾時");
+    "等待主机响应超时",
+    "等待主機回應逾時");
 message!(send_failed(e: Display),
     "Sending failed: {e}",
     "发送失败: {e}",
     "傳送失敗：{e}");
 message!(heartbeat_timeout,
     "The Host stopped responding. The connection was closed",
-    "Host 心跳超时，连接已断开",
-    "Host 沒有回應，連線已中斷");
+    "主机心跳超时，连接已断开",
+    "主機沒有回應，連線已中斷");
 message!(host_error(message: Display),
     "Host error: {message}",
-    "Host 错误: {message}",
-    "Host 錯誤：{message}");
+    "主机错误：{message}",
+    "主機錯誤：{message}");
 message!(host_closed_connection,
     "The Host closed the connection",
-    "Host 已关闭连接",
-    "Host 已關閉連線");
+    "主机已关闭连接",
+    "主機已關閉連線");
 message!(connection_lost(e: Display),
     "Connection lost: {e}",
     "连接中断: {e}",
@@ -445,8 +445,8 @@ message!(lan_path_lost,
     "區域網路直接連線已中斷或變更，未收到配對結果，請檢查主機和網路後重新探索");
 message!(pair_confirm_timeout,
     "The Host did not confirm the pairing in time",
-    "等待 Host 配对确认超时",
-    "等待 Host 確認配對逾時");
+    "等待主机确认配对超时",
+    "等待主機確認配對逾時");
 message!(pair_read_failed(e: Display),
     "Could not read the pairing reply: {e}",
     "读取配对响应失败: {e}",
@@ -457,16 +457,16 @@ message!(lan_pair_closed_early,
     "區域網路配對連線提前關閉，未收到審核結果，請檢查主機服務和網路後重新探索");
 message!(host_closed_before_paired,
     "The Host closed the connection before pairing finished",
-    "Host 在配对完成前关闭了连接",
-    "Host 在配對完成前關閉了連線");
+    "主机在配对完成前关闭了连接",
+    "主機在配對完成前關閉了連線");
 message!(tls_identity_invalid,
     "The TLS identity of the Host is invalid",
-    "TLS Host 身份无效",
-    "Host 的 TLS 身分無效");
+    "主机的 TLS 身份无效",
+    "主機的 TLS 身分無效");
 message!(pair_reply_unexpected,
     "Unexpected pairing reply. Check the Host version",
-    "收到异常配对响应，请检查 Host 版本",
-    "收到異常的配對回應，請檢查 Host 版本");
+    "收到异常配对响应，请检查主机版本",
+    "收到異常的配對回應，請檢查主機版本");
 message!(display_number(number: Display),
     "Display {number}",
     "显示器 {number}",
@@ -489,28 +489,28 @@ message!(lan_only,
     "僅支援同一區域網路內的直接連線，請檢查網路，或改用連線碼和配對碼");
 message!(host_device_identity_changed,
     "The device identity of the Host does not match the saved pairing",
-    "Host 设备身份与配对记录不符",
-    "Host 裝置身分與配對記錄不符");
+    "主机的设备身份与配对记录不符",
+    "主機的裝置身分與配對記錄不符");
 message!(direct_pairing_unavailable,
     "The other device does not support direct pairing or cannot be reached. Update the Host, or use a connection code and a pairing code",
-    "对方不支持直接配对或暂不可达，请更新 Host 或改用连接码和配对码",
-    "對方不支援直接配對或暫時無法連線，請更新 Host，或改用連線碼和配對碼");
+    "对方不支持直接配对或暂不可达，请更新主机或改用连接码和配对码",
+    "對方不支援直接配對或暫時無法連線，請更新主機，或改用連線碼和配對碼");
 message!(lan_direct_unverifiable,
     "Could not verify the direct LAN connection. Search for the device again",
     "无法验证局域网直连，请重新发现设备",
     "無法驗證區域網路直接連線，請重新探索裝置");
 message!(host_identity_unverified,
     "Could not verify the device identity of the Host",
-    "Host 设备身份验证失败",
-    "Host 裝置身分驗證失敗");
+    "主机的设备身份验证失败",
+    "主機的裝置身分驗證失敗");
 message!(local_key_read_failed(e: Display),
     "Could not read the security key of this device: {e}",
     "读取本机安全密钥失败: {e}",
     "讀取本機安全金鑰失敗：{e}");
 message!(remote_host,
     "remote Host",
-    "远程 Host",
-    "遠端 Host");
+    "远程主机",
+    "遠端主機");
 message!(route_direct_v4,
     "Direct IPv4",
     "直连 IPv4",
@@ -533,8 +533,8 @@ message!(unknown,
     "未知");
 message!(connect_timeout(timeout_secs: Display, endpoint: Display),
     "No answer from {endpoint} after {timeout_secs} s. Check that the Host is running and the network works",
-    "连接超时（{timeout_secs}s）：无法连接到 {endpoint}，请检查 Host 是否运行及网络连通性",
-    "連線逾時（{timeout_secs} 秒）：無法連線到 {endpoint}，請檢查 Host 是否執行中以及網路是否正常");
+    "连接超时（{timeout_secs}s）：无法连接到 {endpoint}，请检查主机是否运行及网络连通性",
+    "連線逾時（{timeout_secs} 秒）：無法連線到 {endpoint}，請檢查主機是否正在執行以及網路是否正常");
 message!(tcp_connect_failed(endpoint: Display, source: Display),
     "TCP connection failed ({endpoint}): {source}",
     "TCP 连接失败 ({endpoint}): {source}",
@@ -561,8 +561,8 @@ message!(terminal_identity_changed,
     "主機身分與配對記錄不符，已拒絕終端機連線");
 message!(terminal_reply_timeout,
     "The Host did not answer the terminal request in time",
-    "等待 Host 响应终端请求超时",
-    "等待 Host 回應終端機要求逾時");
+    "等待主机响应终端请求超时",
+    "等待主機回應終端機要求逾時");
 message!(terminal_heartbeat_timeout,
     "The terminal connection stopped responding",
     "终端心跳超时",
@@ -573,20 +573,20 @@ message!(terminal_request_failed(error: Display),
     "傳送終端機要求失敗：{error}");
 message!(terminal_needs_upgrade,
     "This Host version does not support independent terminals. Update the Host",
-    "此 Host 版本不支持独立终端，请升级 Host",
-    "此 Host 版本不支援獨立終端機，請更新 Host");
+    "此主机版本不支持独立终端，请升级主机",
+    "此主機版本不支援獨立終端機，請更新主機");
 message!(terminal_closed_handshake,
     "The Host closed the connection while connecting",
-    "Host 在握手期间关闭了连接",
-    "Host 在建立連線期間關閉了連線 ");
+    "主机在握手期间关闭了连接",
+    "主機在建立連線期間關閉了連線");
 message!(terminal_read_failed(error: Display),
     "Could not read the Host response: {error}",
-    "读取 Host 响应失败: {error}",
-    "讀取 Host 回應失敗：{error}");
+    "读取主机响应失败：{error}",
+    "讀取主機回應失敗：{error}");
 message!(terminal_closed_by_host,
     "The Host closed the terminal connection",
-    "Host 已关闭终端连接",
-    "Host 已關閉終端機連線");
+    "主机已关闭终端连接",
+    "主機已關閉終端機連線");
 message!(terminal_connection_lost(error: Display),
     "Terminal connection lost: {error}",
     "终端连接中断: {error}",
@@ -617,12 +617,12 @@ message!(this_computer,
     "本機");
 message!(no_shared_desktop_reconnect,
     "The Host is not sharing a desktop. Turn on sharing on the Host, then connect again",
-    "Host 未共享桌面。请在 Host 开启共享后重新连接",
-    "Host 未分享桌面。請在 Host 開啟分享後重新連線");
+    "主机未共享桌面。请在主机上开启共享后重新连接",
+    "主機未分享桌面。請在主機上開啟分享後重新連線");
 message!(no_shared_desktop_pair,
     "The Host is not sharing a desktop. Pair with a connection code (Ticket) and turn on sharing on the Host",
-    "Host 未共享桌面。请用连接码（Ticket）配对，并在 Host 开启共享",
-    "Host 未分享桌面。請用連線碼（Ticket）配對，並在 Host 開啟分享");
+    "主机未共享桌面。请用连接码（Ticket）配对，并在主机上开启共享",
+    "主機未分享桌面。請用連線碼（Ticket）配對，並在主機上開啟分享");
 message!(net_audio_starting_main,
     "Network audio 48 kHz · Starting…",
     "网络音频 48 kHz · 正在启动…",
@@ -685,20 +685,20 @@ message!(input_released(keys: Display),
     "已透過 {keys} 釋放鍵盤與滑鼠，按一下畫面可重新控制");
 message!(connecting_to_host(address: Display),
     "Connecting to Host {address}…",
-    "正在连接 Host {address}…",
-    "正在連線到 Host {address}…");
+    "正在连接主机 {address}…",
+    "正在連線到主機 {address}…");
 message!(no_shared_desktop_terminal,
     "The Host is not sharing a desktop. You can open a terminal if the Host allows it",
-    "Host 未共享桌面。可单独打开终端，需 Host 授权",
-    "Host 未分享桌面。可單獨開啟終端機，需要 Host 授權");
+    "主机未共享桌面。可单独打开终端，需主机授权",
+    "主機未分享桌面。可單獨開啟終端機，需要主機授權");
 message!(connected_to(name: Display, path_label: Display),
     "Connected to {name} ({path_label})",
     "已连接到 {name} ({path_label})",
     "已連線到 {name}（{path_label}）");
 message!(connected_no_network_video,
     "Connected, but this Host does not have network video enabled",
-    "已连接 Host，但当前 Host 未启用网络视频串流能力",
-    "已連線到 Host，但目前的 Host 未啟用網路視訊串流");
+    "已连接主机，但主机未启用网络视频串流",
+    "已連線到主機，但主機未啟用網路視訊串流");
 message!(remote_paused_input(reason: Display),
     "The remote side paused keyboard and mouse control ({reason})",
     "远端暂停了键鼠控制 ({reason})",
@@ -706,11 +706,11 @@ message!(remote_paused_input(reason: Display),
 message!(update_host_for_control,
     "Update the Host before using control with network video",
     "请更新主机端后再使用网络画面控制",
-    "請先更新 Host，再使用網路畫面控制");
+    "請先更新主機，再使用網路畫面控制");
 message!(video_mode_unsupported,
     "The Host does not support this video mode",
-    "Host 不支持当前视频流模式",
-    "Host 不支援目前的視訊串流模式");
+    "主机不支持当前视频流模式",
+    "主機不支援目前的視訊串流模式");
 message!(video_encoder_fault,
     "The network video encoder failed",
     "网络视频编码器异常",
@@ -725,8 +725,8 @@ message!(mono,
     "單聲道");
 message!(network_audio_unsupported,
     "The Host does not support network audio",
-    "Host 不支持网络音频流",
-    "Host 不支援網路音訊串流");
+    "主机不支持网络音频流",
+    "主機不支援網路音訊串流");
 message!(network_audio_fault,
     "The remote side could not capture audio",
     "远端网络音频采集异常",
@@ -777,20 +777,20 @@ message!(pairing_busy,
     "主機忙碌中、已信任此裝置或要求過於頻繁，請先檢查裝置清單，稍後再試");
 message!(pairing_save_failed,
     "The Host could not save the pairing. Check the Host and try again",
-    "Host 未能保存配对，请检查主机后重试",
-    "Host 未能儲存配對，請檢查主機後重試");
+    "主机未能保存配对，请检查主机状态后重试",
+    "主機未能儲存配對，請檢查主機狀態後重試");
 message!(pairing_code_invalid,
     "The pairing code is wrong or has expired. Get a new one",
     "配对码错误或已失效，请重新获取",
     "配對碼錯誤或已失效，請重新取得");
 message!(pairing_incomplete,
     "Pairing did not finish. Check the message on the Host",
-    "配对未完成，请核对 Host 的提示",
-    "配對未完成，請查看 Host 的提示");
+    "配对未完成，请核对主机的提示",
+    "配對未完成，請查看主機的提示");
 message!(no_auth_token,
     "The Host returned no authorization token",
-    "Host 未返回授权令牌",
-    "Host 未傳回授權權杖");
+    "主机未返回授权令牌",
+    "主機未傳回授權權杖");
 message!(pairing_request_stale,
     "The pairing request is no longer valid",
     "配对请求已失效",
@@ -809,12 +809,12 @@ message!(pairing_store_failed(e: Display),
     "儲存配對資訊失敗：{e}");
 message!(left_desktop,
     "Closed the desktop and disconnected from the Host",
-    "已退出桌面并断开 Host 连接",
-    "已結束桌面並中斷 Host 連線");
+    "已退出桌面并断开与主机的连接",
+    "已結束桌面並中斷與主機的連線");
 message!(pair_before_terminal,
     "Pair a Host before opening a terminal",
-    "请先配对一台 Host，再打开独立终端",
-    "請先配對一台 Host，再開啟獨立終端機");
+    "请先配对一台主机，再打开独立终端",
+    "請先配對一台主機，再開啟獨立終端機");
 message!(terminal_window_title(name: Display),
     "DeskPane Terminal · {name}",
     "DeskPane 终端 · {name}",
@@ -829,12 +829,12 @@ message!(network_video_chosen,
     "已選擇網路視訊，開啟桌面後自動開始 4K60 串流與網路音訊");
 message!(host_input_disabled,
     "This Host does not allow keyboard and mouse control",
-    "当前 Host 未开放键鼠控制",
-    "目前的 Host 未開放鍵盤與滑鼠控制");
+    "当前主机未开放键鼠控制",
+    "目前的主機未開放鍵盤與滑鼠控制");
 message!(pair_before_control,
     "No Host is paired yet. Pair one in the main window before turning on control",
-    "尚未配对 Host，请先在主窗口配对后再开启键鼠控制",
-    "尚未配對 Host，請先在主視窗配對，再開啟鍵盤與滑鼠控制");
+    "尚未配对主机，请先在主窗口配对后再开启键鼠控制",
+    "尚未配對主機，請先在主視窗配對，再開啟鍵盤與滑鼠控制");
 message!(sent_ctrl_alt_del,
     "Sent Ctrl + Alt + Del",
     "已发送 Ctrl + Alt + Del",
@@ -853,8 +853,8 @@ message!(leave_session_first,
     "請先結束目前的工作階段，再開啟另一台裝置");
 message!(pair_or_view,
     "Pair a Host first, or click “View only” to preview the capture card",
-    "请先配对一台 Host，或点击「仅观看」预览采集卡画面",
-    "請先配對一台 Host，或按一下「僅觀看」預覽擷取卡畫面");
+    "请先配对一台主机，或点击「仅观看」预览采集卡画面",
+    "請先配對一台主機，或按一下「僅觀看」預覽擷取卡畫面");
 message!(session_window_title,
     "DeskPane Remote Session",
     "DeskPane 远程会话",
@@ -1365,8 +1365,8 @@ message!(checking_desktop,
     "正在確認主機是否分享桌面…");
 message!(terminal_only,
     "No shared desktop · Terminal requires Host permission",
-    "Host 未共享桌面 · 可单独打开终端，需 Host 授权",
-    "Host 未分享桌面 · 可單獨開啟終端機，需 Host 授權");
+    "主机未共享桌面 · 可单独打开终端，需主机授权",
+    "主機未分享桌面 · 可單獨開啟終端機，需主機授權");
 message!(pair_for_desktop,
     "Pair to use the desktop or terminal. Capture card preview works without pairing",
     "进入桌面或使用终端前需配对设备，采集卡可直接观看",
@@ -1593,8 +1593,8 @@ message!(sync_clipboard,
     "剪貼簿同步");
 message!(no_clipboard,
     "Host does not support clipboard sync",
-    "Host 不支持剪贴板同步",
-    "Host 不支援剪貼簿同步");
+    "主机不支持剪贴板同步",
+    "主機不支援剪貼簿同步");
 message!(sync_text,
     "Sync text between devices",
     "同步本机和远程设备间的文本",
@@ -1693,8 +1693,8 @@ message!(manual_ip,
     "手動 IP");
 message!(discover_hint,
     "Choose a device and verify the code on the Host. For a command-line Host, use a connection code (Ticket) and a one-time pairing code.",
-    "点选设备后请在 Host 核对标识。命令行 Host 请用「连接码（Ticket）」和一次性配对码。",
-    "按一下裝置後請在 Host 核對識別碼。命令列 Host 請用「連線碼（Ticket）」和一次性配對碼。");
+    "点选设备后请在主机上核对标识。若主机从命令行启动，请用「连接码（Ticket）」和一次性配对码。",
+    "按一下裝置後請在主機上核對識別碼。若主機從命令列啟動，請用「連線碼（Ticket）」和一次性配對碼。");
 message!(discovering,
     "Looking for devices… Check local network access or use a connection code if none appear",
     "正在自动发现局域网设备… 若未发现，请检查本地网络权限或使用连接码",
@@ -1741,8 +1741,8 @@ message!(do_unpair,
     "確認取消配對");
 message!(enable_sharing,
     "No display shared · Turn on sharing on the Host",
-    "未共享显示器 · 请在 Host 开启桌面共享",
-    "未分享顯示器 · 請在 Host 開啟桌面分享");
+    "未共享显示器 · 请在主机上开启桌面共享",
+    "未分享顯示器 · 請在主機上開啟桌面分享");
 message!(display_on_connect(display: Display),
     "{display} · List available after connection",
     "{display} · 连接后获取列表",
@@ -1941,12 +1941,12 @@ message!(quit_app,
     "結束 DeskPane");
 message!(sharing_required,
     "Check that the Host allows sharing with this device, then click “Open desktop” again",
-    "请确认 Host 已对此设备启用共享，然后手动点击“进入桌面”",
-    "請確認 Host 已對此裝置啟用分享，然後手動按一下「開啟桌面」");
+    "请确认主机已对此设备启用共享，然后手动点击“进入桌面”",
+    "請確認主機已對此裝置啟用分享，然後手動按一下「開啟桌面」");
 message!(kde_denied,
     "KDE did not approve sharing or the session ended. Check the Host and reopen the desktop",
-    "KDE 未批准共享或会话已结束，请检查 Host 后手动重新进入桌面",
-    "KDE 未核准分享或工作階段已結束，請檢查 Host 後手動重新開啟桌面");
+    "KDE 未批准共享或会话已结束，请检查主机后手动重新进入桌面",
+    "KDE 未核准分享或工作階段已結束，請檢查主機後手動重新開啟桌面");
 message!(scene_failed,
     "App preference unchanged. Check that control is on and the same app is in front",
     "应用偏好未更改，请确认控制已启用且前台应用未切换",
@@ -2349,8 +2349,8 @@ message!(start_control,
     "開啟控制");
 message!(no_input,
     "Input unavailable",
-    "Host 未开放键鼠",
-    "Host 未開放鍵盤與滑鼠");
+    "主机未开放键鼠",
+    "主機未開放鍵盤與滑鼠");
 message!(controlling,
     "In control",
     "键鼠控制中",
@@ -2573,8 +2573,8 @@ message!(good,
     "良好");
 message!(connected_no_desktop,
     "Connected · No shared desktop",
-    "已连接 Host，当前未共享桌面",
-    "已連線 Host，目前未分享桌面");
+    "已连接主机，当前未共享桌面",
+    "已連線到主機，目前未分享桌面");
 message!(starting_video(host_name: Display),
     "Connecting to {host_name} and starting 4K60 network video…",
     "正在连接 {host_name} 并启动 4K60 网络视频…",
@@ -2589,8 +2589,8 @@ message!(video_selected,
     "已選網路視訊，等待連線主機");
 message!(share_or_terminal,
     "Enable sharing on the Host or open a terminal from Home (separate permission required)",
-    "请在 Host 端开启共享，或返回主窗口打开独立终端（需另行授权）",
-    "請在 Host 端開啟分享，或返回主視窗開啟獨立終端機（需另行授權）");
+    "请在主机上开启共享，或返回主窗口打开独立终端（需另行授权）",
+    "請在主機上開啟分享，或返回主視窗開啟獨立終端機（需另行授權）");
 message!(switch_controls,
     "Change video source in Controls",
     "可在控制中心切换视频源",
@@ -2649,20 +2649,20 @@ message!(restart,
     "重新啟動 DeskPane 後生效");
 message!(terminal_only_host,
     "Terminal access only. Desktop sharing requires the Host CLI.",
-    "仅提供终端。请通过命令行 Host 共享桌面。",
-    "僅提供終端機。請透過命令列 Host 分享桌面。");
+    "仅提供终端。请通过主机的命令行界面共享桌面。",
+    "僅提供終端機。請透過主機的命令列介面分享桌面。");
 message!(foreground_host,
     "Foreground Host",
-    "前台 Host",
-    "前景 Host");
+    "前台主机",
+    "前景主機");
 message!(close_ends_sessions,
     "Closing DeskPane ends all sessions and terminals.",
     "关闭 DeskPane 将结束所有会话和终端。",
     "關閉 DeskPane 將結束所有工作階段和終端機。");
 message!(stop_host,
     "Stop Host",
-    "停止 Host",
-    "停止 Host");
+    "停止前台主机",
+    "停止前景主機");
 message!(capture_audio_failed,
     "Cannot capture audio. Check your input device",
     "无法采集音频，请检查输入设备",
@@ -2705,32 +2705,32 @@ message!(invalid_request,
     "連線要求異常");
 message!(pairing_verification_failed,
     "The Host cannot verify saved pairings",
-    "Host 无法验证保存的配对",
-    "Host 無法驗證已儲存的配對");
+    "主机无法验证保存的配对",
+    "主機無法驗證已儲存的配對");
 message!(invalid_token,
     "Pair this device again. Its pairing has expired or was removed",
     "配对已失效或已删除，请重新配对",
     "配對已失效或已刪除，請重新配對");
 message!(only_terminals,
     "This Host only accepts terminals",
-    "此 Host 仅允许终端连接",
-    "此 Host 僅允許終端機連線");
+    "此主机仅允许终端连接",
+    "此主機僅允許終端機連線");
 message!(control_busy,
     "Another device has control",
     "其他设备正在控制",
     "其他裝置正在控制");
 message!(single_window_unsupported,
     "This Host cannot share a single window",
-    "此 Host 不支持单窗口共享",
-    "此 Host 不支援單一視窗分享");
+    "此主机不支持单窗口共享",
+    "此主機不支援單一視窗分享");
 message!(app_audio_unsupported,
     "This Host cannot share audio from a single app",
-    "此 Host 不支持单独分享应用音频",
-    "此 Host 不支援單獨分享應用程式音訊");
+    "此主机不支持单独分享应用音频",
+    "此主機不支援單獨分享應用程式音訊");
 message!(revoked,
     "The Host unpaired this device",
-    "Host 已撤销配对",
-    "Host 已撤銷配對");
+    "主机已撤销配对",
+    "主機已撤銷配對");
 message!(input_unavailable,
     "Windows cannot send input to the current desktop",
     "Windows 无法向当前桌面发送输入",
@@ -2741,8 +2741,8 @@ message!(network_error,
     "請檢查網路後重試");
 message!(panel_closed,
     "The Host panel closed during startup",
-    "Host 面板在启动时已关闭",
-    "Host 面板在啟動時已關閉");
+    "主机面板在启动时已关闭",
+    "主機面板在啟動時已關閉");
 message!(process_exited,
     "Process exited",
     "进程已退出",
@@ -2778,12 +2778,12 @@ message!(portal_video,
     "請在 KDE 桌面允許與此裝置分享螢幕");
 message!(portal_audio,
     "Allow audio sharing separately on the Linux Host",
-    "请在 Linux Host 单独允许音频共享",
-    "請在 Linux Host 另外允許分享音訊");
+    "请在 Linux 主机上单独允许音频共享",
+    "請在 Linux 主機上另外允許分享音訊");
 message!(video_unavailable_host,
     "This Host cannot stream video",
-    "此 Host 不支持网络视频",
-    "此 Host 不支援網路視訊");
+    "此主机不支持网络视频",
+    "此主機不支援網路視訊");
 
 // Earlier versions persisted these two literal values instead of mode IDs.
 // Recognize them only when rendering history, leaving the stored record intact.

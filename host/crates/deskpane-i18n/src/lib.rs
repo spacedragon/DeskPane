@@ -222,6 +222,23 @@ mod tests {
     }
 
     #[test]
+    fn pairing_messages_use_the_localized_host_term() {
+        for language in [English, Simplified, Traditional] {
+            for message in [
+                language.pair_host_first(),
+                language.pairing_save_failed(),
+                language.discover_hint(),
+                language.panel_closed(),
+            ] {
+                assert!(message.contains(language.host()), "{language:?}: {message}");
+                if language != English {
+                    assert!(!message.contains(English.host()), "{language:?}: {message}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn preference_order_and_fallback() {
         assert_eq!(select("en", ["zh"]), English);
         assert_eq!(select("zh-Hans", ["zh-TW"]), Simplified);
