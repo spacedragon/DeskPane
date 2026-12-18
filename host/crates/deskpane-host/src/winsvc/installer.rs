@@ -141,6 +141,9 @@ impl Service {
             },
             || thread::sleep(Duration::from_millis(150)),
             io::ErrorKind::TimedOut.into(),
+            io::Error::other(
+                "Someone else started or stopped the service meanwhile; it is left as they set it",
+            ),
             seen,
         )
     }

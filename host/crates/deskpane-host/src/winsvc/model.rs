@@ -286,12 +286,16 @@ pub fn settled_running<E>(
 /// `request` returns whether the SCM accepted it. One refused because
 /// someone else changed the state meanwhile is no error: the wait goes on,
 /// and `seen` records that the result is theirs, not this call's.
+///
+/// A start never overrides someone else: once there is any sign of them, it
+/// ends with `theirs` instead of asking the SCM to start the service.
 pub fn switch_service<E>(
     start: bool,
     mut status: impl FnMut() -> Result<ServiceState, E>,
     mut request: impl FnMut() -> Result<bool, E>,
     mut tick: impl FnMut(),
     timeout: E,
+    theirs: E,
     seen: &mut Transition,
 ) -> Result<(), E> {
     use ServiceState::*;
@@ -312,6 +316,9 @@ pub fn switch_service<E>(
         };
         if state == if start { Running } else { Stopped } {
             return Ok(());
+        }
+        if start && seen.external {
+            return Err(theirs);
         }
         let pending = state.pending();
         if pending && grace > 0 {
@@ -530,6 +537,7 @@ mod tests {
         stopped_while_verified: bool,
         /// Someone else starts the replacement right after the swap.
         started_meanwhile: bool,
+        start_requests: u32,
         /// The replacement exits with an error while it is verified.
         crashes: bool,
         crashed: bool,
@@ -557,6 +565,7 @@ mod tests {
                 self.late = Some(Some(self.installed));
                 return Err("start timed out");
             }
+            self.start_requests += 1;
             self.step("start")?;
             if self.running.is_some() {
                 // Already running: the SCM refuses the request.
@@ -827,6 +836,7 @@ mod tests {
                 },
                 || {},
                 "timeout",
+                "theirs",
                 &mut seen,
             );
             assert_eq!(actual, result);
@@ -837,12 +847,14 @@ mod tests {
 
     /// Runs one transition over the states the SCM reports, one per poll,
     /// the last repeated. `answer` is how the SCM takes the request.
+    /// Also returns how many requests were sent.
     fn transition(
         start: bool,
         states: &[ServiceState],
         answer: Result<bool, &'static str>,
-    ) -> (Result<(), &'static str>, Transition) {
+    ) -> (Result<(), &'static str>, Transition, u32) {
         let mut polls = 0;
+        let mut requests = 0;
         let mut seen = Transition::default();
         let result = switch_service(
             start,
@@ -850,12 +862,16 @@ mod tests {
                 polls += 1;
                 Ok(states[(polls - 1).min(states.len() - 1)])
             },
-            || answer,
+            || {
+                requests += 1;
+                answer
+            },
             || {},
             "timeout",
+            "theirs",
             &mut seen,
         );
-        (result, seen)
+        (result, seen, requests)
     }
 
     #[test]
@@ -863,13 +879,13 @@ mod tests {
         use ServiceState::*;
         // Seen running, but someone else's stop is in progress by the time
         // this request arrives: the SCM refuses it, and the service stops.
-        let (result, seen) = transition(false, &[Running, Stopped], Ok(false));
+        let (result, seen, _) = transition(false, &[Running, Stopped], Ok(false));
         assert_eq!((result, seen.accepted, seen.external), (Ok(()), false, true));
         // A stop already in progress is theirs as well.
-        let (result, seen) = transition(false, &[Stopping, Stopped], Ok(true));
+        let (result, seen, _) = transition(false, &[Stopping, Stopped], Ok(true));
         assert_eq!((result, seen.accepted, seen.external), (Ok(()), false, true));
         // This call's own stop.
-        let (result, seen) = transition(false, &[Running, Stopping, Stopped], Ok(true));
+        let (result, seen, _) = transition(false, &[Running, Stopping, Stopped], Ok(true));
         assert_eq!((result, seen.accepted, seen.external), (Ok(()), true, false));
     }
 
@@ -878,22 +894,28 @@ mod tests {
         use ServiceState::*;
         // Someone else started the replacement and stopped it again between
         // two polls: only the refused request is left of it.
-        let (result, seen) = transition(true, &[Stopped], Ok(false));
-        assert_eq!((result, seen.accepted, seen.external), (Err("timeout"), false, true));
-        // Their start or stop in progress, before this start.
+        // The SCM refused the request, so nothing was started by this call,
+        // and it does not ask again.
+        let (result, seen, requests) = transition(true, &[Stopped], Ok(false));
+        assert_eq!((result, seen.accepted, seen.external), (Err("theirs"), false, true));
+        assert_eq!(requests, 1);
+        // Their start or stop in progress, before this start: no request at
+        // all, and the service stays stopped.
         for state in [Starting, Stopping] {
-            let (result, seen) = transition(true, &[state, Stopped], Ok(true));
-            assert_eq!(result, Err("timeout"));
-            assert!(seen.external, "{state:?}");
+            let (result, seen, requests) = transition(true, &[state, Stopped], Ok(true));
+            assert_eq!((result, seen.external, requests), (Err("theirs"), true, 0), "{state:?}");
         }
-        // A stop in progress after this start was accepted.
-        let (result, seen) = transition(true, &[Stopped, Starting, Stopping, Stopped], Ok(true));
-        assert_eq!((result, seen.accepted, seen.external), (Err("timeout"), true, true));
+        // A stop in progress after this start was accepted: never asked again.
+        let (result, seen, requests) =
+            transition(true, &[Stopped, Starting, Stopping, Stopped], Ok(true));
+        assert_eq!((result, seen.accepted, seen.external), (Err("theirs"), true, true));
+        assert_eq!(requests, 1);
         // This call's own start.
-        let (result, seen) = transition(true, &[Stopped, Starting, Running], Ok(true));
+        let (result, seen, _) = transition(true, &[Stopped, Starting, Running], Ok(true));
         assert_eq!((result, seen.accepted, seen.external), (Ok(()), true, false));
-        // Never started: the request failed and nothing changed.
-        let (result, seen) = transition(true, &[Stopped], Err("refused"));
+        // Never started, without anyone else: the request failed and nothing
+        // changed, so recovery still owns the decision.
+        let (result, seen, _) = transition(true, &[Stopped], Err("refused"));
         assert_eq!((result, seen), (Err("refused"), Transition::default()));
     }
 
@@ -950,8 +972,10 @@ mod tests {
             ..Fake::old()
         };
         assert_eq!(upgrade(&mut f), Err(vec!["stopped while verified"]));
-        // The previous program is back, and not started against that stop.
+        // The previous program is back, and not started against that stop:
+        // the replacement's own start is the only start request.
         assert_eq!((f.installed, f.legacy, f.running), ("old", true, None));
+        assert_eq!(f.start_requests, 1);
         assert!(f.aside.is_empty() && !f.staged && !f.checked_previous);
     }
 
