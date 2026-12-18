@@ -54,6 +54,7 @@ pub struct HostRuntime {
     pub desktop: Arc<dyn DesktopBackend>,
     pub active_pairing: Mutex<Option<ActivePairingWindow>>,
     pub auto_approve_pairing: bool,
+    pub terminal_only: bool,
     pub approval_tx: Option<mpsc::Sender<PendingPairingApproval>>,
     pub active_session_client_id: Mutex<Option<String>>,
     pub active_session_started: std::sync::Mutex<Instant>,
@@ -95,6 +96,7 @@ impl HostRuntime {
             lan_prompts: Default::default(),
             lan_slot: tokio::sync::Semaphore::new(1),
             auto_approve_pairing,
+            terminal_only: false,
             approval_tx,
             active_session_client_id: Mutex::new(None),
             active_session_started: std::sync::Mutex::new(Instant::now()),
@@ -755,6 +757,15 @@ async fn handle_control_session<S>(
             control_rx,
         )
         .await;
+        return;
+    }
+
+    if runtime.terminal_only {
+        let _ = write_message(stream, &WireMessage::v1(MessageBody::Error(ErrorMessage {
+            code: ErrorCode::Unauthorized,
+            message: "This Host accepts independent terminals only".into(),
+            fatal: true,
+        }))).await;
         return;
     }
 

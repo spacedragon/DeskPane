@@ -160,11 +160,13 @@ fn main() {
                 cx.quit();
             });
 
+            #[cfg(target_os = "linux")]
+            let panel_control = local_control.clone();
             let ctrl_app_quit = controller.clone();
             cx.on_app_quit(move |cx| {
                 ctrl_app_quit.update(cx, |c, _| c.shutdown());
                 // A Host inside this process ends with it, visitors included.
-                local_control.stop_application();
+                local_control.close_panel();
                 async {}
             })
             .detach();
@@ -202,6 +204,12 @@ fn main() {
             let ctrl_main = controller.clone();
             gpui_kit::open_window(main_options, cx, move |window, cx| {
                 let main_handle = window.window_handle();
+                #[cfg(target_os = "linux")]
+                cx.on_window_closed(move |_, id| {
+                    if id == main_handle.window_id() {
+                        panel_control.close_panel();
+                    }
+                }).detach();
                 ctrl_main.update(cx, |c, _| {
                     c.main_window = Some(main_handle);
                 });

@@ -35,6 +35,7 @@ pub struct Status {
 #[derive(Default)]
 pub struct LocalHostControl {
     application: Mutex<Option<ForegroundHost>>,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl LocalHostControl {
@@ -116,14 +117,27 @@ impl LocalHostControl {
     pub fn start_application(&self) -> io::Result<()> {
         match self.owner() {
             HostOwner::Application(false) => {
+                if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 let host = open()?;
-                *self.application.lock() = Some(host);
+                let mut slot = self.application.lock();
+                if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                *slot = Some(host);
                 Ok(())
             }
             HostOwner::Application(true) => Ok(()),
             HostOwner::Service(_) => Err(io::Error::other("本机已安装系统服务，请使用该服务")),
             HostOwner::Unsupported => Err(io::Error::other("此系统暂不支持被控")),
         }
+    }
+
+    /// Retire this panel permanently, including starts already in progress.
+    pub fn close_panel(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.stop_application();
     }
 
     pub fn stop_application(&self) {
@@ -194,7 +208,7 @@ fn open() -> io::Result<ForegroundHost> {
             desktop: deskpane_host::desktop::create_default_backend(false),
             input_error: Box::new(|| None),
             ordinary: || true,
-            configure: Box::new(|_| ()),
+            configure: Box::new(|runtime| runtime.terminal_only = true),
         })
     }
     #[cfg(not(any(windows, target_os = "linux")))]
