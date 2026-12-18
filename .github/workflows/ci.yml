@@ -94,13 +94,13 @@ jobs:
         working-directory: client-macos
         run: swift build
 
-      - name: Verify macOS app packaging script
+      - name: Package and check both macOS clients
         run: |
           rm -rf dist
+          ./scripts/package-macos-gpui.sh
           ./scripts/package-macos.sh
-          test -x dist/DeskPane.app/Contents/MacOS/DeskPane
-          test -f dist/DeskPane.app/Contents/Info.plist
-          file dist/DeskPane.app/Contents/MacOS/DeskPane
+          ./scripts/check-macos-app.sh dist/DeskPane.app
+          ./scripts/check-macos-app.sh dist/legacy/DeskPane.app --legacy
 
       - name: Cross-language TLS smoke test (Rust Host <-> Swift CLI)
         run: |

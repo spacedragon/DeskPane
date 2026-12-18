@@ -206,6 +206,9 @@ pub struct Capabilities {
     /// The client resolves stable diagnostic IDs in session errors and status reasons.
     #[serde(default, skip_serializing_if = "is_false")]
     pub diagnostic_ids: bool,
+    /// The client reports its mode after `welcome`, also when it only watches.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub control_state: bool,
 }
 
 impl Default for Capabilities {
@@ -227,6 +230,7 @@ impl Default for Capabilities {
             video_policy: false,
             terminal: false,
             diagnostic_ids: false,
+            control_state: false,
         }
     }
 }

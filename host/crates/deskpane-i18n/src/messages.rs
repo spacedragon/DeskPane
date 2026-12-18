@@ -1315,6 +1315,14 @@ message!(standby,
     "Standby",
     "待机",
     "待機");
+message!(standby_video_hint,
+    "Open the desktop to start video",
+    "进入桌面后开始显示画面",
+    "開啟桌面後開始顯示畫面");
+message!(last_session_image,
+    "Last session · Not live",
+    "上次画面 · 非实时",
+    "上次畫面 · 非即時");
 message!(connect,
     "Connect",
     "连接",
@@ -2039,10 +2047,10 @@ message!(disconnect_pause,
     "Disconnect and pause",
     "断开并暂停控制",
     "中斷並暫停控制");
-message!(collapse_bar,
-    "Minimize to bar",
-    "收起为悬浮条",
-    "收起為懸浮條");
+message!(minimize_to_tray,
+    "Hide in tray",
+    "收起到托盘",
+    "收起到系統匣");
 message!(disable_clipboard,
     "Disable clipboard sync",
     "关闭剪贴板同步",
@@ -2055,14 +2063,6 @@ message!(review_request,
     "Review request",
     "查看申请",
     "檢視要求");
-message!(auto_bar_checked,
-    "✓ Minimize to bar during control",
-    "✓ 被控时默认收起为悬浮条",
-    "✓ 被控時預設收起為懸浮條");
-message!(auto_bar,
-    "Minimize to bar during control",
-    "被控时默认收起为悬浮条",
-    "被控時預設收起為懸浮條");
 message!(terminal_permission,
     "Terminal access",
     "终端权限",
@@ -2563,10 +2563,22 @@ message!(unstable,
     "Unstable",
     "不稳定",
     "不穩定");
-message!(awaiting_picture,
-    "Waiting for video",
-    "等待画面",
-    "等待畫面");
+message!(video_receive_rate(rate: Display),
+    "Received {rate:.1} Mbps",
+    "接收 {rate:.1} Mbps",
+    "接收 {rate:.1} Mbps");
+message!(stream_frame_rates(capture: Display, decode: Display, display: Display),
+    "Capture {capture}  ·  Decode {decode:.1}  ·  Display {display} fps",
+    "采集 {capture}  ·  解码 {decode:.1}  ·  呈现 {display} 帧/秒",
+    "擷取 {capture}  ·  解碼 {decode:.1}  ·  顯示 {display} 影格/秒");
+message!(rtt_change(ms: Display),
+    "RTT change {ms} ms",
+    "往返波动 {ms} ms",
+    "往返波動 {ms} ms");
+message!(quic_tx_loss(count: Display),
+    "QUIC send losses since last probe {count}",
+    "上次探测以来 QUIC 发送丢包 {count}",
+    "上次探測以來 QUIC 傳送遺失封包 {count}");
 message!(good,
     "Good",
     "良好",
@@ -2813,3 +2825,64 @@ fn history_recognizes_legacy_modes_in_each_language() {
         assert_eq!(language.history_mode("未知模式"), "未知模式");
     }
 }
+
+message!(menu_about,
+    "About DeskPane…",
+    "关于 DeskPane…",
+    "關於 DeskPane…");
+message!(menu_settings,
+    "Settings…",
+    "设置…",
+    "設定…");
+message!(menu_hide,
+    "Hide DeskPane",
+    "隐藏 DeskPane",
+    "隱藏 DeskPane");
+message!(menu_hide_others,
+    "Hide Others",
+    "隐藏其他应用",
+    "隱藏其他程式");
+message!(menu_show_all,
+    "Show All",
+    "显示全部",
+    "顯示全部");
+message!(menu_edit,
+    "Edit",
+    "编辑",
+    "編輯");
+message!(menu_undo,
+    "Undo",
+    "撤销",
+    "還原");
+message!(menu_redo,
+    "Redo",
+    "重做",
+    "重做");
+message!(menu_cut,
+    "Cut",
+    "剪切",
+    "剪下");
+message!(menu_select_all,
+    "Select All",
+    "全选",
+    "全選");
+message!(menu_window,
+    "Window",
+    "窗口",
+    "視窗");
+message!(menu_minimize,
+    "Minimize",
+    "最小化",
+    "縮到最小");
+message!(menu_zoom,
+    "Zoom",
+    "缩放",
+    "縮放");
+message!(show_main_window,
+    "Show Main Window",
+    "显示主窗口",
+    "顯示主視窗");
+message!(development_build,
+    "Development build",
+    "开发版本",
+    "開發版本");

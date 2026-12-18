@@ -19,7 +19,7 @@ Foreground mode requests elevation by default, and an elevated Host refuses to o
 
 ## Usage
 
-Select a Host in DeskPaneGPUI and click the terminal button in the title bar of its details. There is one terminal window per Host. Every tab has its own connection and its own shell. Tabs do not affect each other and do not take up desktop control.
+Select a Host in DeskPane and click the terminal button in the title bar of its details. There is one terminal window per Host. Every tab has its own connection and its own shell. Tabs do not affect each other and do not take up desktop control.
 
 | Action | Keys |
 | --- | --- |

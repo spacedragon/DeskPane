@@ -1,31 +1,28 @@
 use deskpane_i18n as tr;
 use super::*;
-mod bar;
+pub(crate) mod bar;
 pub(super) mod review;
-use crate::local::tray::{self, IconLook};
-use std::cell::RefCell;
+use crate::local::tray::{
+    self, IconLook, DISCONNECT_ALL, DISCONNECT_DESKTOP, OPEN, SERVICE_CLASS as CLASS,
+};
+use crate::local::DisconnectTarget;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Registry::*},
-    UI::{Controls::*, HiDpi::*},
+    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::{GetCapture, VK_SPACE}},
 };
 
-const CLASS: &str = "DeskPane.Host.Main.v1";
 const TRAY: u32 = WM_APP + 7;
 const DONE: u32 = WM_APP + 8;
 // 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
-const OPEN: usize = 12;
 const GENERATE: usize = 13;
-const DISCONNECT: usize = 14;
 const COLLAPSE: usize = 15;
 const CLIPBOARD: usize = 16;
 const COPY_CODE: usize = 17;
-const COMPACT: usize = 18;
 const TERMINALS: usize = 19;
 /// One menu command per entry of `Snapshot::devices`.
 const DEVICE: usize = 100;
-const PREFS: &str = r"Software\DeskPane\Tray";
-const COMPACT_VALUE: &str = "CompactOnConnect";
 const COPY: usize = 3;
 const ADDRESS: usize = 4;
 const TOGGLE: usize = 5;
@@ -48,14 +45,19 @@ struct View {
     installed_ui: bool,
     status: Option<bool>,
     snapshot: Option<Snapshot>,
-    compact: bool,
     error: bool,
     busy: bool,
     added: bool,
+    fallback: bool,
     taskbar: u32,
     dpi: i32,
 }
-thread_local! {static VIEW:RefCell<View>=RefCell::new(View::default());}
+thread_local! {
+    static VIEW:RefCell<View>=RefCell::new(View::default());
+    /// What the Disconnect button offered when it went down, while it is held.
+    static PRESS: RefCell<Option<Option<DisconnectTarget>>> = const { RefCell::new(None) };
+    static BUTTON: Cell<WNDPROC> = const { Cell::new(None) };
+}
 fn view() -> View {
     VIEW.with_borrow(Clone::clone)
 }
@@ -86,6 +88,9 @@ impl View {
             Some(false) => tr::service_stopped(),
             Some(true) if self.snapshot.is_none() => tr::waiting_agent(),
             _ if !self.enabled() => tr::control_paused(),
+            _ if self.active() && self.snapshot.as_ref().is_some_and(|s| s.viewing) => {
+                tr::now_viewed()
+            }
             _ if self.active() => tr::now_controlled(),
             _ if self.terminals() != 0 => tr::terminal_active(),
             _ => tr::service_waiting(),
@@ -143,15 +148,21 @@ impl View {
             ),
             (
                 COLLAPSE,
-                tr::collapse_bar(),
+                tr::minimize_to_tray(),
                 self.rect(500, 84, 134, 40),
                 self.active(),
             ),
             (
-                DISCONNECT,
+                DISCONNECT_DESKTOP,
                 tr::disconnect_now(),
                 self.rect(646, 84, 170, 40),
-                self.connected(),
+                self.active(),
+            ),
+            (
+                DISCONNECT_ALL,
+                tr::disconnect_all(),
+                self.rect(646, 84, 170, 40),
+                !self.active() && self.terminals() > 0,
             ),
             (
                 CLIPBOARD,
@@ -182,16 +193,6 @@ impl View {
             (DENY, tr::deny(), self.rect(520, 458, 122, 36), pending),
             (APPROVE, tr::review_request(), self.rect(654, 458, 162, 36), pending),
             (
-                COMPACT,
-                if self.compact {
-                    tr::auto_bar_checked()
-                } else {
-                    tr::auto_bar()
-                },
-                self.rect(520, 425, 296, 34),
-                s.is_some(),
-            ),
-            (
                 TERMINALS,
                 tr::terminal_permission(),
                 self.rect(730, 389, 86, 32),
@@ -215,15 +216,25 @@ unsafe fn layout(hwnd: HWND, v: &View) {
         );
         windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
             b,
-            (enabled && (!v.busy || matches!(id, TOGGLE | DISCONNECT | COLLAPSE))) as _,
+            (enabled
+                && (!v.busy
+                    || matches!(id, TOGGLE | DISCONNECT_DESKTOP | DISCONNECT_ALL | COLLAPSE)))
+                as _,
         );
         let hidden = (!enabled
             && matches!(
                 id,
-                APPROVE | DENY | TICKET | REMOVE | DISCONNECT | COLLAPSE | CLIPBOARD | COMPACT
+                APPROVE
+                    | DENY
+                    | TICKET
+                    | REMOVE
+                    | DISCONNECT_DESKTOP
+                    | DISCONNECT_ALL
+                    | COLLAPSE
+                    | CLIPBOARD
                     | TERMINALS
             ))
-            || (matches!(id, CLIPBOARD | COMPACT | TERMINALS)
+            || (matches!(id, CLIPBOARD | TERMINALS)
                 && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()))
             || (id == TOGGLE && v.snapshot.is_none());
         ShowWindow(b, if hidden { SW_HIDE } else { SW_SHOWNA });
@@ -239,7 +250,7 @@ unsafe fn refresh(hwnd: HWND) {
         return;
     }
     let snapshot = if matches!(status, Ok(Some(true))) {
-        call(Request::Status {}).ok()
+        call(Request::TrayStatus {}).ok()
     } else {
         None
     };
@@ -252,10 +263,11 @@ unsafe fn refresh(hwnd: HWND) {
     let pending = |v: &View| v.snapshot.as_ref().and_then(|s| s.pending.clone());
     let controller = |v: &View| v.snapshot.as_ref().and_then(|s| s.controller.clone());
     let changed = controller(&v) != controller(&old);
-    let notify = v.active() && changed && !v.compact;
     if old.status() != v.status() || !old.added || changed {
-        v.added = notify_icon(hwnd, &v, if old.added { NIM_MODIFY } else { NIM_ADD });
+        v.added = notify_icon(hwnd, &v, if old.added { NIM_MODIFY } else { NIM_ADD })
+            || (!old.added && notify_icon(hwnd, &v, NIM_MODIFY));
     }
+    tray::publish_service_icon(hwnd, v.added && v.installed_ui);
     if v.installed_ui && pending(&v) != pending(&old) {
         let request = pending(&v);
         if v.added {
@@ -265,15 +277,24 @@ unsafe fn refresh(hwnd: HWND) {
             review::open(id);
         }
     }
+    // When the shell is down the GPUI client can provide its own taskbar
+    // button. Only fall back to the native panel if it is the sole UI.
+    let fallback = !v.added && FindWindowW(wide("DeskPane.Client.v1").as_ptr(), null()).is_null();
+    let recover = fallback && IsWindowVisible(hwnd) == 0;
+    let retire = !fallback && old.fallback && IsIconic(hwnd) != 0;
+    v.fallback = recover || (fallback && old.fallback && IsIconic(hwnd) != 0);
     VIEW.with_borrow_mut(|state| *state = v.clone());
     layout(hwnd, &v);
-    bar::update(&v);
-    if notify && open_application(&v) {
-        return;
+    let notice = v.snapshot.as_ref().and_then(Snapshot::control_notice);
+    if v.snapshot.is_some() || v.status != Some(true) {
+        bar::update(v.bar, notice);
     }
-    if notify || !v.added {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        FlashWindow(hwnd, 1);
+    // A failed shell registration must leave a way back without opening a
+    // large window or taking focus on each poll.
+    if recover {
+        tray::recover_minimized(hwnd);
+    } else if retire {
+        tray::hide_minimized(hwnd);
     }
 }
 
@@ -348,13 +369,61 @@ unsafe fn device_menu(v: &View) -> HMENU {
     menu
 }
 
-unsafe fn popup(hwnd: HWND, menu: HMENU) {
+unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
     let mut pt = zeroed();
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    let choice = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    ) as usize;
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    match choice {
+        0 => (),
+        DISCONNECT_DESKTOP | DISCONNECT_ALL => {
+            // WM_TIMER may have changed VIEW while TrackPopupMenu was open.
+            let offered = original.snapshot.as_ref().and_then(Snapshot::disconnect_target);
+            if let Err(e) = disconnect(choice, offered) {
+                error(&e.to_string());
+            }
+        }
+        _ => {
+            PostMessageW(hwnd, WM_COMMAND, choice, 0);
+        }
+    }
+}
+
+/// The visit a click refers to. WM_TIMER may have replaced the one that was
+/// shown when the button went down.
+fn clicked_target(id: usize) -> Option<DisconnectTarget> {
+    (id == DISCONNECT_DESKTOP)
+        .then(|| PRESS.take())
+        .flatten()
+        .unwrap_or_else(|| view().snapshot.as_ref().and_then(Snapshot::disconnect_target))
+}
+
+fn disconnect(id: usize, offered: Option<DisconnectTarget>) -> Result<()> {
+    if let Some(target) = tray::selected_disconnect(id, offered) {
+        dispatch_disconnect(target)?;
+    }
+    Ok(())
+}
+
+fn dispatch_disconnect(target: DisconnectTarget) -> Result<()> {
+    if target.request(view().snapshot.as_ref()).is_none() {
+        return Ok(());
+    }
+    let latest = call(Request::TrayStatus {}).ok();
+    if let Some(request) = target.request(latest.as_ref()) {
+        call(request)?;
+    }
+    Ok(())
 }
 
 unsafe fn menu(hwnd: HWND) {
@@ -380,8 +449,12 @@ unsafe fn menu(hwnd: HWND) {
         item(COPY_CODE, tr::copy_code(), 0);
     }
     for (id, name, _, enabled) in v.buttons() {
-        if matches!(id, DENY | APPROVE | COLLAPSE | COMPACT | TERMINALS)
-            || (!enabled && matches!(id, REMOVE | TICKET | ADDRESS | COPY))
+        if matches!(id, DENY | APPROVE | COLLAPSE | TERMINALS)
+            || (!enabled
+                && matches!(
+                    id,
+                    REMOVE | TICKET | ADDRESS | COPY | DISCONNECT_DESKTOP | DISCONNECT_ALL
+                ))
             || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.code.is_some()))
         {
             continue;
@@ -393,7 +466,6 @@ unsafe fn menu(hwnd: HWND) {
             id,
             match id {
                 TOGGLE => tr::allow_remote_control(),
-                DISCONNECT => tr::disconnect_all(),
                 CLIPBOARD => tr::allow_clipboard(),
                 _ => name,
             },
@@ -416,14 +488,9 @@ unsafe fn menu(hwnd: HWND) {
             wide(tr::independent_terminal_access()).as_ptr(),
         );
     }
-    item(
-        COMPACT,
-        tr::auto_bar(),
-        if v.compact { MF_CHECKED } else { 0 },
-    );
     item(0, "", MF_SEPARATOR);
     item(EXIT, tr::quit_tray(), 0);
-    popup(hwnd, menu);
+    popup(hwnd, menu, &v);
 }
 
 pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
@@ -460,7 +527,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
     let s = v.snapshot.clone().unwrap_or_default();
     let role = match id {
         TERMINALS => {
-            popup(hwnd, device_menu(&v));
+            popup(hwnd, device_menu(&v), &v);
             return Ok(());
         }
         _ if id >= DEVICE => {
@@ -480,8 +547,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             if open_application(&v) {
                 return Ok(());
             }
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
+            tray::restore_main(hwnd);
             return Ok(());
         }
         EXIT => {
@@ -500,30 +566,10 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         COLLAPSE => {
-            ShowWindow(hwnd, SW_HIDE);
+            ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
         }
-        DISCONNECT => {
-            call(Request::Disconnect {})?;
-            return Ok(());
-        }
-        COMPACT => {
-            // Cosmetic preference only. Neither privileged process reads HKCU.
-            let compact = u32::from(!v.compact);
-            let code = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                wide(PREFS).as_ptr(),
-                wide(COMPACT_VALUE).as_ptr(),
-                REG_DWORD,
-                std::ptr::from_ref(&compact).cast(),
-                4,
-            );
-            if code != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(code as _));
-            }
-            VIEW.with_borrow_mut(|state| state.compact = !v.compact);
-            return Ok(());
-        }
+        DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
         CLIPBOARD => {
             call(Request::SetClipboard {
                 allowed: !s.clipboard_allowed,
@@ -889,7 +935,9 @@ unsafe fn button(d: &DRAWITEMSTRUCT) {
     };
     let (bg, fg, edge) = if d.itemState & ODS_DISABLED != 0 {
         (0xf4f4f5, 0x71717a, BORDER)
-    } else if matches!(id, REMOVE | DISCONNECT) || (id == TOGGLE && v.enabled()) {
+    } else if matches!(id, REMOVE | DISCONNECT_DESKTOP | DISCONNECT_ALL)
+        || (id == TOGGLE && v.enabled())
+    {
         (WHITE, RED, 0xfecaca)
     } else if matches!(id, START | COPY | APPROVE) {
         (INK, WHITE, INK)
@@ -924,6 +972,59 @@ unsafe fn button(d: &DRAWITEMSTRUCT) {
     }
 }
 
+unsafe fn create_buttons(hwnd: HWND, module: HINSTANCE) -> Result<()> {
+    for (id, name, _, _) in view().buttons() {
+        let b = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(name).as_ptr(),
+            WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            id as _,
+            module,
+            null(),
+        );
+        if b.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if id == DISCONNECT_DESKTOP {
+            let original = GetWindowLongPtrW(b, GWLP_WNDPROC);
+            BUTTON.set(std::mem::transmute::<isize, WNDPROC>(original));
+            SetWindowLongPtrW(b, GWLP_WNDPROC, disconnect_button as *const () as isize);
+        }
+    }
+    Ok(())
+}
+
+/// Remembers the visit on screen when the button goes down. The standard
+/// button reports a click only on release, after any number of refreshes.
+unsafe extern "system" fn disconnect_button(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    let space = w == VK_SPACE as usize;
+    // Bit 30 marks a repeat of a key that is already down.
+    let down = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+        || (msg == WM_KEYDOWN && space && l & (1 << 30) == 0);
+    if down && GetCapture() != hwnd {
+        let offered = view().snapshot.as_ref().and_then(Snapshot::disconnect_target);
+        PRESS.set(Some(offered));
+    }
+    let result = CallWindowProcW(BUTTON.get(), hwnd, msg, w, l);
+    // A click has reached the panel by now. Forget a press that ended elsewhere.
+    let up = msg == WM_LBUTTONUP || (msg == WM_KEYUP && space);
+    if up && GetCapture() != hwnd {
+        PRESS.set(None);
+    }
+    result
+}
+
 unsafe fn resize(hwnd: HWND, dpi: u32) {
     VIEW.with_borrow_mut(|v| v.dpi = dpi as i32);
     let mut r = view().rect(0, 0, 860, 548);
@@ -950,10 +1051,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_DPICHANGED => resize(hwnd, (w & 0xffff) as _),
         WM_COMMAND if w & 0xffff == IDCANCEL as usize => {
-            ShowWindow(hwnd, SW_HIDE);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         WM_COMMAND => {
-            if let Err(e) = command(hwnd, w & 0xffff) {
+            let result = if w == DISCONNECT_DESKTOP && l == 0 {
+                bar::target().map_or(Ok(()), dispatch_disconnect)
+            } else {
+                command(hwnd, w & 0xffff)
+            };
+            if let Err(e) = result {
                 error(&e.to_string());
             }
             if IsWindow(hwnd) != 0 {
@@ -968,16 +1074,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             NIN_BALLOONUSERCLICK => {
                 let _ = command(hwnd, APPROVE);
             }
-            WM_LBUTTONUP => {
+            WM_LBUTTONDBLCLK => {
                 let _ = command(hwnd, OPEN);
             }
             WM_RBUTTONUP => menu(hwnd),
             _ => (),
         },
+        WM_SIZE if w == SIZE_MINIMIZED as usize && view().added && view().active() => {
+            tray::hide_minimized(hwnd);
+        }
         WM_CLOSE => {
-            ShowWindow(hwnd, SW_HIDE);
+            ShowWindow(
+                hwnd,
+                if view().added {
+                    SW_HIDE
+                } else {
+                    SW_SHOWMINNOACTIVE
+                },
+            );
         }
         WM_DESTROY => {
+            tray::publish_service_icon(hwnd, false);
             let bar = view().bar;
             if !bar.is_null() {
                 DestroyWindow(bar);
@@ -986,6 +1103,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             PostQuitMessage(0);
         }
         _ if msg != 0 && msg == VIEW.with_borrow(|v| v.taskbar) => {
+            tray::publish_service_icon(hwnd, false);
             VIEW.with_borrow_mut(|v| v.added = false);
             refresh(hwnd);
         }
@@ -1040,43 +1158,13 @@ pub fn run(show: bool) -> Result<()> {
         }
         let installed_ui = std::env::current_exe()? == installed()?;
         let bar = bar::create(hwnd)?;
-        let mut compact = 0u32;
-        let mut len = 4;
-        let read = RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(PREFS).as_ptr(),
-            wide(COMPACT_VALUE).as_ptr(),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            std::ptr::from_mut(&mut compact).cast(),
-            &mut len,
-        );
         VIEW.with_borrow_mut(|v| {
-            v.compact = read == ERROR_SUCCESS && compact == 1;
             v.bar = bar;
             v.installed_ui = installed_ui;
             v.dpi = GetDpiForWindow(hwnd) as _;
             v.taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         });
-        for (id, name, _, _) in view().buttons() {
-            let b = CreateWindowExW(
-                0,
-                wide("BUTTON").as_ptr(),
-                wide(name).as_ptr(),
-                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
-                0,
-                0,
-                0,
-                0,
-                hwnd,
-                id as _,
-                module,
-                null(),
-            );
-            if b.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        create_buttons(hwnd, module)?;
         resize(hwnd, GetDpiForWindow(hwnd));
         let mut screen: RECT = zeroed();
         let mut window: RECT = zeroed();
@@ -1113,4 +1201,121 @@ pub fn run(show: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::DesktopVisit;
+
+    thread_local! {
+        static CLICKS: RefCell<Vec<DisconnectTarget>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Resolves a click like the panel does, without calling the service.
+    unsafe extern "system" fn panel(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_COMMAND {
+            let id = w & 0xffff;
+            let target = tray::selected_disconnect(id, clicked_target(id));
+            CLICKS.with_borrow_mut(|clicks| clicks.extend(target));
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+
+    fn visit(id: &str) -> Snapshot {
+        Snapshot {
+            controller: Some("Same name".into()),
+            desktop: Some(DesktopVisit {
+                id: id.into(),
+                acquisition: 1,
+                control_seconds: Some(0),
+            }),
+            enabled: true,
+            ..Snapshot::default()
+        }
+    }
+
+    /// What a status refresh does to the panel.
+    unsafe fn show(hwnd: HWND, id: &str) {
+        VIEW.with_borrow_mut(|v| v.snapshot = Some(visit(id)));
+        layout(hwnd, &view());
+    }
+
+    #[test]
+    fn a_held_disconnect_button_keeps_the_visit_it_was_pressed_for() {
+        unsafe {
+            let class = wide("DeskPane.Test.Panel");
+            let module = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(panel),
+                lpszClassName: class.as_ptr(),
+                hInstance: module,
+                ..zeroed()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            // Real buttons on a window that is never shown.
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                860,
+                548,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            VIEW.with_borrow_mut(|v| {
+                v.dpi = 96;
+                v.status = Some(true);
+            });
+            create_buttons(hwnd, module).unwrap();
+            let button = GetDlgItem(hwnd, DISCONNECT_DESKTOP as _);
+            let inside = (10 << 16) | 10;
+            let mouse = [(WM_LBUTTONDOWN, 1, inside), (WM_LBUTTONUP, 0, inside)];
+            let space = VK_SPACE as usize;
+            let key = [(WM_KEYDOWN, space, 1), (WM_KEYUP, space, 0xc0000001)];
+            let desktop = |id: &str| DisconnectTarget::Desktop(id.into());
+
+            for [down, up] in [mouse, key] {
+                show(hwnd, "first");
+                SendMessageW(button, down.0, down.1, down.2);
+                show(hwnd, "second");
+                // Holding the key repeats it and must not select the new visit.
+                if down.0 == WM_KEYDOWN {
+                    SendMessageW(button, down.0, down.1, down.2 | (1 << 30));
+                }
+                SendMessageW(button, up.0, up.1, up.2);
+                let clicks = CLICKS.take();
+                assert_eq!(clicks, [desktop("first")]);
+                assert!(clicks[0].request(Some(&visit("second"))).is_none());
+
+                // The next press refers to what is shown now, also when the
+                // same visit is refreshed meanwhile.
+                SendMessageW(button, down.0, down.1, down.2);
+                show(hwnd, "second");
+                SendMessageW(button, up.0, up.1, up.2);
+                let clicks = CLICKS.take();
+                assert_eq!(clicks, [desktop("second")]);
+                assert!(clicks[0].request(Some(&visit("second"))).is_some());
+            }
+
+            // Released outside: no click, and nothing is left for a later one.
+            SendMessageW(button, WM_LBUTTONDOWN, 1, inside);
+            SendMessageW(button, WM_MOUSEMOVE, 1, (500 << 16) | 500);
+            SendMessageW(button, WM_LBUTTONUP, 0, (500 << 16) | 500);
+            assert!(CLICKS.take().is_empty());
+            show(hwnd, "third");
+            SendMessageW(hwnd, WM_COMMAND, DISCONNECT_DESKTOP, button as _);
+            assert_eq!(CLICKS.take(), [desktop("third")]);
+
+            DestroyWindow(hwnd);
+            UnregisterClassW(class.as_ptr(), module);
+        }
+    }
 }

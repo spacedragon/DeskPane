@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use deskpane_gpui::model::clipboard::ClipboardSyncController;
 use deskpane_gpui::model::input::{InputSessionController, map_mac_keycode};
+use deskpane_gpui::model::link::LinkQuality;
 use deskpane_gpui::model::state::{
     ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
     HostConnectedVideoAction, HostLink, LocalCursorAppearance, LocalSelectAction,
@@ -120,7 +121,7 @@ fn state_dimensions_and_control_invariants() {
         pixel_format: "420f".into(),
     };
     let link = HostLink::Connected {
-        rtt_ms: Some(4),
+        quality: LinkQuality { rtt_ms: Some(4), ..Default::default() },
         transport: TransportKind::Lan,
     };
     assert!(sig.has_signal());
@@ -584,6 +585,19 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
     }
     assert!(connected_ok, "did not receive Welcome from real deskpane-host");
 
+    // The first local TLS heartbeat has an RTT but no QUIC counters or prior RTT.
+    let first = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let HostClientEvent::RttUpdated { quality, .. } = event_rx.recv().await.unwrap() {
+                break quality;
+            }
+        }
+    }).await.expect("missing heartbeat");
+    assert!(first.rtt_ms.is_some());
+    assert_eq!(first.variation_ms, None);
+    assert_eq!(first.tx_lost, None);
+    assert!(!first.unstable);
+
     // Send input and display select.
     let mut input = InputSessionController::default();
     input.set_host_state(true, true);
@@ -874,7 +888,7 @@ fn network_video_availability_view_only_connect_and_prefs_persistence() {
             Some("OldIrohHost"),
             Some(TransportKind::Iroh),
             &HostLink::Connected {
-                rtt_ms: Some(2),
+                quality: LinkQuality { rtt_ms: Some(2), ..Default::default() },
                 transport: TransportKind::Iroh,
             },
             false
@@ -967,7 +981,7 @@ fn user_visible_labels_omit_iroh_and_redundant_network_audio_prefix() {
             Some("OldHost"),
             Some(TransportKind::Iroh),
             &HostLink::Connected {
-                rtt_ms: Some(3),
+                quality: LinkQuality { rtt_ms: Some(3), ..Default::default() },
                 transport: TransportKind::Iroh,
             },
             false,

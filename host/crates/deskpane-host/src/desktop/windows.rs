@@ -100,7 +100,11 @@ impl WindowsDesktopBackend {
     }
 
     pub fn input_error(&self) -> Option<String> {
-        self.input_failure.lock().unwrap().as_ref().map(|_| "deskpane:input_unavailable".into())
+        self.input_failure
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|_| deskpane_i18n::WINDOWS_INPUT_UNAVAILABLE.into())
     }
 
     fn warn_if_uipi_blocks_foreground(&self) {
@@ -590,4 +594,29 @@ unsafe extern "system" fn clipboard_wnd_proc(
         return 0;
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[test]
+fn service_input_error_is_readable_by_standalone_clients() {
+    use crate::local::Snapshot;
+
+    let desktop = WindowsDesktopBackend::for_console(1);
+    assert_eq!(desktop.input_error(), None);
+    *desktop.input_failure.lock().unwrap() = Some("console detached".into());
+    let snapshot = Snapshot {
+        input_error: desktop.input_error(),
+        ..Snapshot::default()
+    };
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    // v0.2.0 displays the raw string without looking up a diagnostic ID.
+    let legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        legacy["input_error"],
+        "Windows input is unavailable on the current desktop"
+    );
+    let decoded: Snapshot = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        deskpane_i18n::peer_message(decoded.input_error.as_deref().unwrap()),
+        deskpane_i18n::input_unavailable()
+    );
 }

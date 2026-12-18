@@ -145,6 +145,10 @@ fn preferred_languages() -> Vec<String> {
         .collect()
 }
 
+/// Stable IPC value, independent of the catalog. The v0.2.0 Windows client
+/// displays input_error verbatim and rejects extra snapshot fields.
+pub const WINDOWS_INPUT_UNAVAILABLE: &str = "Windows input is unavailable on the current desktop";
+
 // The existing free-form message field also carries stable diagnostic IDs.
 // Preserve unknown text verbatim, including messages from older Hosts.
 pub fn peer_message(message: &str) -> &str {
@@ -176,7 +180,7 @@ impl Language {
             "deskpane:single_window_unsupported" => self.single_window_unsupported(),
             "deskpane:app_audio_unsupported" => self.app_audio_unsupported(),
             "deskpane:revoked" => self.revoked(),
-            "deskpane:input_unavailable" => self.input_unavailable(),
+            WINDOWS_INPUT_UNAVAILABLE | "deskpane:input_unavailable" => self.input_unavailable(),
             "deskpane:process_exited" => self.process_exited(),
             "host_paused" => self.control_paused(),
             "display_changed" => self.desktop_changed(),
@@ -207,6 +211,20 @@ mod tests {
         let legacy = super::sharing_required();
         assert_eq!(super::peer_message(legacy), legacy);
         assert_eq!(super::peer_message("deskpane:future"), "deskpane:future");
+    }
+
+    #[test]
+    fn windows_input_diagnostics_use_the_viewers_language() {
+        for language in [English, Simplified, Traditional] {
+            for value in [
+                super::WINDOWS_INPUT_UNAVAILABLE,
+                "deskpane:input_unavailable",
+            ] {
+                assert_eq!(language.peer_message(value), language.input_unavailable());
+            }
+            let legacy = Simplified.input_unavailable();
+            assert_eq!(language.peer_message(legacy), legacy);
+        }
     }
 
     #[test]

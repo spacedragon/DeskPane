@@ -18,13 +18,21 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
   - `DeskPaneCore` — Protocol codec, `VideoSource` abstraction, AVFoundation UVC capture source (4K60 NV12 + hot-plug), synthetic NV12 test pattern source, viewport letterbox layout, `InputSessionController` (`⌘C`/`⌘V` mapping + focus/signal gating), `ClipboardSyncManager` (`NSPasteboard.changeCount` + echo suppression + sync-before-paste), and Network.framework TLS fingerprint-pinned `HostConnection`
   - `DeskPaneApp` — Native AppKit preview window (`AVSampleBufferDisplayLayer` zero-copy NV12 rendering, separate video/Host status indicators, pairing sheet, device & display pickers)
   - `DeskPaneCLI` — Headless CLI for device enumeration and end-to-end TLS smoke verification
-- `scripts/package-macos.sh` — Packages the legacy AppKit client `dist/DeskPane.app` with `Info.plist` (`NSCameraUsageDescription`)
-- `scripts/package-macos-gpui.sh` — Packages the current macOS client `dist/DeskPaneGPUI.app` (arm64)
+- `scripts/package-macos.sh` — Packages the legacy AppKit client `dist/legacy/DeskPane.app` with `Info.plist` (`NSCameraUsageDescription`)
+- `scripts/package-macos-gpui.sh` — Packages the current macOS client `dist/DeskPane.app` (arm64)
 - `scripts/package-linux.sh` — Packages one Linux executable for the GUI and headless Host (x86_64, glibc 2.31 or later)
 - `scripts/package-windows.ps1` — Packages the single Windows program `deskpane.exe` (application, service, agent, tray and installer) and usage notes
 - [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory and launch `deskpane.exe`. To install the system service, open “Remote access” (本机被控) and click **Install as system service** (安装为系统服务), then approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
 
 The desktop app supports English, Simplified Chinese and Traditional Chinese. It follows your preferred system languages and falls back to English. Open **Device settings → Language**, choose **Follow system**, **简体中文**, **繁體中文** or **English**, then restart DeskPane. See the [language guide and glossary](docs/languages.md).
+
+### Desktop previews and connection details
+
+Network video starts when you open a desktop. On macOS, leaving a healthy desktop session normally can show a thumbnail labeled **Last session · Not live** on the device page. DeskPane keeps it in memory for up to 60 seconds and clears it when the main window loses focus or is hidden. Without a matching thumbnail, including on Windows and Linux, the standby page explains how to start video.
+
+Click the signal icon in a session to inspect round-trip time, video rates and, where available, the client's QUIC send losses since the last probe. A still desktop or a picture being repaired does not lower the connection rating. Press Esc to close the details.
+
+On macOS, use **Window → Show Main Window** or the same command in the Dock menu to reopen the device list. **DeskPane → About DeskPane** shows the packaged version. On Windows, an incoming controller triggers a brief notice without taking focus. Double-click the tray icon to restore DeskPane.
 
 ## License
 
@@ -72,7 +80,7 @@ Interactive console commands while serving:
 
 #### GPUI pairing over iroh or TLS
 
-The Windows Host also runs an iroh listener by default. In DeskPaneGPUI, click **+** to add a Host. Choose **Discover** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **Connection code** (连接码) to paste an `endpoint…` string received through a trusted channel, or **Manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
+The Windows Host also runs an iroh listener by default. In DeskPane, click **+** to add a Host. Choose **Discover** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **Connection code** (连接码) to paste an `endpoint…` string received through a trusted channel, or **Manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
 
 For managed Windows Hosts on a directly connected private IPv4 LAN, selecting a discovered Host sends a pairing request. Compare the two groups of four hex digits on both devices. Only approve on Windows if they match and you intend to trust this device for remote control across users, including login and elevated desktops. The request expires after 30 seconds. Relay routes are excluded from this flow.
 
@@ -95,7 +103,7 @@ Configure iroh separately by placing `iroh.json` next to `host_state.json` in th
 
 The private keys are `host_iroh.key` in the Host state directory and `~/.deskpane/client_iroh.key` on macOS. Keep them private. Windows uses current-account DPAPI, so run the Host under the same account across restarts. Changing or losing a key requires pairing again. Old `client_hosts.json` files load without migration.
 
-To test GPUI, run `cargo test --locked` in `client-gpui` with its pinned toolchain. Use `bash scripts/package-macos-gpui.sh` from the repository root to build and ad-hoc sign `dist/DeskPaneGPUI.app`. For opt-in multicast and public relay smoke tests, run `cargo test --test iroh -- --ignored` in `host`. These tests create local temporary endpoints. For a LAN-only check, run `cargo test --locked -p deskpane-iroh dns_sd_without_legacy_announcements -- --ignored` in `host` and `cargo test --locked --test multipath -- --include-ignored --test-threads=1` in `client-gpui`. The latter uses a local relay and needs an IPv4 multicast-capable interface for the stale-address test.
+To test GPUI, run `cargo test --locked` in `client-gpui` with its pinned toolchain. Use `bash scripts/package-macos-gpui.sh` from the repository root to build and ad-hoc sign `dist/DeskPane.app`. For opt-in multicast and public relay smoke tests, run `cargo test --test iroh -- --ignored` in `host`. These tests create local temporary endpoints. For a LAN-only check, run `cargo test --locked -p deskpane-iroh dns_sd_without_legacy_announcements -- --ignored` in `host` and `cargo test --locked --test multipath -- --include-ignored --test-threads=1` in `client-gpui`. The latter uses a local relay and needs an IPv4 multicast-capable interface for the stale-address test.
 
 #### Windows Host Elevation (UIPI), Per-Monitor DPI & Firewall
 
@@ -115,7 +123,21 @@ On Windows, **User Interface Privilege Isolation (UIPI)** prevents standard (Med
   New-NetFirewallRule -DisplayName "DeskPane Foreground (TCP 39450)" -Program (Resolve-Path .\deskpane-host.exe).Path -Direction Inbound -Protocol TCP -LocalPort 39450 -Action Allow -Profile Private
   ```
 
-### 2. Build & Test macOS Client
+### 2. Build & Test the macOS Client
+
+On Apple silicon, run these commands from the repository root to build and check the current client:
+
+```bash
+./scripts/package-macos-gpui.sh
+./scripts/check-macos-app.sh dist/DeskPane.app
+open dist/DeskPane.app
+```
+
+The release ZIP contains the same `DeskPane.app`. Quit any earlier copy before opening it. The bundle identifier (`com.deskpane.client`), pairings and preferences stay the same.
+
+#### Legacy AppKit preview
+
+To test the Swift client separately:
 
 ```bash
 cd client-macos
@@ -133,9 +155,9 @@ swift run DeskPaneApp
 Or package a standalone macOS `.app` bundle (recommended so macOS grants UVC capture permissions cleanly via `NSCameraUsageDescription`):
 
 ```bash
-chmod +x scripts/package-macos.sh
 ./scripts/package-macos.sh
-open dist/DeskPane.app
+./scripts/check-macos-app.sh dist/legacy/DeskPane.app --legacy
+open dist/legacy/DeskPane.app
 ```
 
 ### 3. End-to-End Local TLS Smoke Test (Rust Host <-> Swift Client)

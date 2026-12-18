@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub elapsed: u64,
+    /// Only returned for TrayStatus. Legacy readers reject unknown fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopVisit>,
     pub clipboard_allowed: bool,
     pub clipboard_active: bool,
     pub input_error: Option<String>,
@@ -69,24 +72,69 @@ pub fn short_hex(id: &str) -> String {
 /// Keeps a snapshot within MAX_REPLY.
 pub const MAX_DEVICES: usize = 32;
 
-/// The agent's monotonic session clock restarts only on a new controller.
-/// Polling, reopening the tray or a missed IPC sample cannot extend this notice.
-pub fn show_control_notice(active: bool, elapsed_secs: u64) -> bool {
-    active && elapsed_secs < 3
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopVisit {
+    pub id: String,
+    pub acquisition: u64,
+    pub control_seconds: Option<u64>,
 }
 
-#[test]
-fn control_notice_expires_without_renewal_on_refresh() {
-    assert!(!show_control_notice(false, 0));
-    for t in [0, 0, 1, 2] {
-        assert!(show_control_notice(true, t));
-    }
-    for t in [3, 4, 12, 3600, u64::MAX] {
-        assert!(!show_control_notice(true, t));
-    }
-    assert!(!show_control_notice(false, 1));
-    assert!(show_control_notice(true, 0));
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlNotice {
+    pub id: String,
+    pub acquisition: u64,
+    pub name: String,
+    pub elapsed: u64,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisconnectTarget {
+    Desktop(String),
+    All,
+}
+
+impl Snapshot {
+    pub fn disconnect_target(&self) -> Option<DisconnectTarget> {
+        if self.controller.is_some() {
+            self.desktop
+                .as_ref()
+                .map(|d| DisconnectTarget::Desktop(d.id.clone()))
+        } else {
+            (self.terminals > 0).then_some(DisconnectTarget::All)
+        }
+    }
+
+    pub fn control_notice(&self) -> Option<ControlNotice> {
+        let desktop = self.desktop.as_ref()?;
+        let elapsed = desktop.control_seconds?;
+        if self.viewing || elapsed >= NOTICE_SECONDS {
+            return None;
+        }
+        Some(ControlNotice {
+            id: desktop.id.clone(),
+            acquisition: desktop.acquisition,
+            name: self.controller.clone()?,
+            elapsed,
+        })
+    }
+}
+
+impl DisconnectTarget {
+    /// The menu's original selection must still describe a live target.
+    pub fn request(&self, latest: Option<&Snapshot>) -> Option<Request> {
+        if latest?.disconnect_target().as_ref() != Some(self) {
+            return None;
+        }
+        Some(match self {
+            Self::Desktop(id) => Request::DisconnectDesktop { id: id.clone() },
+            Self::All => Request::Disconnect {},
+        })
+    }
+}
+
+/// Both trays use the agent's monotonic control clock, independent of session age.
+pub const NOTICE_SECONDS: u64 = 3;
 
 /// Device identities cross a command line and a pipe, so only the forms that
 /// pairing produces are accepted there.
@@ -114,6 +162,11 @@ pub enum Request {
         allowed: bool,
     },
     Disconnect {},
+    /// End the visitor's desktop without cancelling independent terminals.
+    DisconnectDesktop {
+        id: String,
+    },
+    TrayStatus {},
     Status {},
     Generate {},
     Pause {},
@@ -143,8 +196,10 @@ impl Request {
     pub fn channel(&self) -> Channel {
         match self {
             Self::Clipboard {} => Channel::Clipboard,
-            Self::SetClipboard { .. } | Self::Disconnect {} => Channel::Operator,
-            Self::Status {} => Channel::Status,
+            Self::SetClipboard { .. } | Self::Disconnect {} | Self::DisconnectDesktop { .. } => {
+                Channel::Operator
+            }
+            Self::Status {} | Self::TrayStatus {} => Channel::Status,
             Self::Review { .. }
             | Self::Generate {}
             | Self::Pause {}
@@ -274,10 +329,47 @@ mod tests {
     }
 
     #[test]
+    fn both_trays_time_control_independently_from_a_long_viewing_session() {
+        let mut snapshot = Snapshot {
+            controller: Some("Visitor".into()),
+            elapsed: 90,
+            viewing: true,
+            desktop: Some(DesktopVisit {
+                id: "same-session".into(),
+                acquisition: 0,
+                control_seconds: None,
+            }),
+            ..Snapshot::default()
+        };
+        assert!(snapshot.control_notice().is_none());
+        snapshot.viewing = false;
+        for acquisition in 1..=2 {
+            for seconds in [0, 1, 2, 3, 10] {
+                let visit = snapshot.desktop.as_mut().unwrap();
+                visit.acquisition = acquisition;
+                visit.control_seconds = Some(seconds);
+                let notice = snapshot.control_notice();
+                assert_eq!(notice.is_some(), seconds < NOTICE_SECONDS);
+                if let Some(notice) = notice {
+                    assert_eq!((notice.acquisition, notice.elapsed), (acquisition, seconds));
+                }
+            }
+        }
+        snapshot.desktop = None;
+        snapshot.terminals = 1;
+        assert!(snapshot.disconnect_target().is_none());
+        assert!(snapshot.control_notice().is_none());
+        let legacy = serde_json::to_string(&snapshot).unwrap();
+        assert!(!legacy.contains("\"desktop\""));
+    }
+
+    #[test]
     fn isolate_clipboard_and_disconnect_from_status_and_admin() {
         for request in [
             Request::Clipboard {},
+            Request::TrayStatus {},
             Request::Disconnect {},
+            Request::DisconnectDesktop { id: "visit".into() },
             Request::SetClipboard { allowed: false },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();

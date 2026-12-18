@@ -1261,6 +1261,13 @@ public func dp_mac_stop_video(_ handle: UnsafeMutableRawPointer?) {
     controller.stopVideo(streamId: 0)
 }
 
+@_cdecl("dp_mac_standby_thumbnail")
+public func dp_mac_standby_thumbnail(_ frame: UnsafeRawPointer) -> UnsafeMutableRawPointer? {
+    let source = Unmanaged<CVPixelBuffer>.fromOpaque(frame).takeUnretainedValue()
+    guard let thumbnail = standbyThumbnail(from: source) else { return nil }
+    return Unmanaged.passRetained(thumbnail).toOpaque()
+}
+
 @_cdecl("dp_mac_network_video_open")
 public func dp_mac_network_video_open(
     _ handle: UnsafeMutableRawPointer?,
@@ -1700,11 +1707,43 @@ public func dp_mac_toggle_key_window_fullscreen() {
     }
 }
 
-// GPUI supplies the machine list through applicationDockMenu:. Suppress
+// GPUI supplies the main window and machines through applicationDockMenu:. Suppress
 // duplicate automatic window rows, keeping the system Dock commands intact.
 @_cdecl("dp_mac_session_window")
 public func dp_mac_session_window(_ view: UnsafeMutableRawPointer?, _ restore: UInt8) {
     guard let view, let window = Unmanaged<NSView>.fromOpaque(view).takeUnretainedValue().window else { return }
     window.isExcludedFromWindowsMenu = true
     if restore != 0 && window.isMiniaturized { window.deminiaturize(nil) }
+}
+
+@_cdecl("dp_mac_window_menu")
+public func dp_mac_window_menu(
+    _ title: UnsafePointer<CChar>, _ minimize: UnsafePointer<CChar>, _ zoom: UnsafePointer<CChar>
+) {
+    guard let menu = NSApp.windowsMenu else { return }
+    menu.title = String(cString: title)
+    NSApp.mainMenu?.items.first { $0.submenu === menu }?.title = menu.title
+    // Use the responder chain so AppKit validates against the actual key window,
+    // including system panels. Leave Command-W to the session and terminal.
+    menu.insertItem(withTitle: String(cString: minimize), action: #selector(NSWindow.performMiniaturize(_:)),
+                    keyEquivalent: "m", at: 0)
+    menu.insertItem(withTitle: String(cString: zoom), action: #selector(NSWindow.performZoom(_:)),
+                    keyEquivalent: "", at: 1)
+    menu.insertItem(.separator(), at: 2)
+}
+
+@_cdecl("dp_mac_about")
+public func dp_mac_about(_ fallback: UnsafePointer<CChar>) {
+    let development = String(cString: fallback)
+    // Leave the GPUI action callback before AppKit changes key windows.
+    DispatchQueue.main.async {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? ""
+        let build = info?["CFBundleVersion"] as? String ?? ""
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "DeskPane",
+            .applicationVersion: version.isEmpty ? development : version,
+            .version: build == version ? "" : build,
+        ])
+    }
 }

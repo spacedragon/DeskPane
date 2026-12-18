@@ -7,7 +7,7 @@
 use deskpane_i18n as tr;
 use std::{sync::Arc, time::Duration};
 
-use deskpane_host::local::{Device, Request, Snapshot};
+use deskpane_host::local::{Device, DisconnectTarget, Request, Snapshot};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
@@ -29,6 +29,7 @@ const POLL: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 enum Action {
     Request(fn(String) -> Request, String),
+    Disconnect(DisconnectTarget),
     Service(ServiceTask),
     StartApplication,
     StopApplication,
@@ -42,6 +43,7 @@ impl Action {
     fn run(self, control: &LocalHostControl) -> std::io::Result<()> {
         match self {
             Self::Request(make, id) => control.request(make(id)),
+            Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
             Self::StartApplication => control.start_application(),
             Self::StopApplication => {
@@ -120,12 +122,17 @@ impl LocalHostPanel {
             HostOwner::Service(true) | HostOwner::Application(true)
         );
         let took_control = if running {
-            self.router.observe(status.snapshot.as_ref())
+            if cfg!(windows) {
+                self.router.observe_quietly(status.snapshot.as_ref())
+            } else {
+                self.router.observe(status.snapshot.as_ref())
+            }
         } else {
             self.router = RoleRouter::default();
             false
         };
-        if took_control {
+        // Windows already has a single notice owned by the active tray.
+        if took_control && !cfg!(windows) {
             let name = status.snapshot.as_ref().and_then(|s| s.controller.clone());
             cx.emit(LocalHostEvent::Controlled(name.unwrap_or_default()));
         }
@@ -141,6 +148,11 @@ impl LocalHostPanel {
 
     pub fn incoming(&self) -> Incoming {
         self.router.incoming()
+    }
+
+    #[cfg(windows)]
+    pub fn service_tray(&self) -> bool {
+        matches!(self.status.owner, HostOwner::Service(_))
     }
 
     /// The icon belongs to whoever answers visitors. With the service
@@ -169,7 +181,8 @@ impl LocalHostPanel {
                 Incoming::Idle if enabled => tr::tip_waiting().into(),
                 Incoming::Idle => tr::tip_paused().into(),
             },
-            connected: incoming != Incoming::Idle,
+            disconnect: snapshot.and_then(Snapshot::disconnect_target),
+            notice: snapshot.and_then(Snapshot::control_notice),
         }
     }
 
@@ -192,13 +205,30 @@ impl LocalHostPanel {
         self.status.snapshot.clone().unwrap_or_default()
     }
 
-    pub fn disconnect_all(&mut self, cx: &mut Context<Self>) {
-        self.run(Action::plain(|_| Request::Disconnect {}), cx);
+    // Capture what the user sees at render time. A refresh must never turn a
+    // desktop button into a general disconnect, even on an older service.
+    fn disconnect_action(snapshot: &Snapshot) -> Option<Action> {
+        if cfg!(windows) {
+            snapshot.disconnect_target().map(Action::Disconnect)
+        } else {
+            Some(Action::plain(|_| Request::Disconnect {}))
+        }
+    }
+
+    /// GPUI keeps a press by element ID and then runs the handler of the latest
+    /// frame. An ID per visit drops a press that began on another visit.
+    fn disconnect_button(id: &'static str, action: &Option<Action>) -> Button {
+        let visit = match action {
+            Some(Action::Disconnect(DisconnectTarget::Desktop(visit))) => visit.as_str(),
+            _ => "",
+        };
+        Button::new(SharedString::from(format!("{id}:{visit}"))).disabled(action.is_none())
     }
 
     fn run(&mut self, action: Action, cx: &mut Context<Self>) {
         // Ending a session must work even while a UAC prompt is open.
-        let urgent = matches!(&action, Action::Request(make, id)
+        let urgent = matches!(&action, Action::Disconnect(_))
+            || matches!(&action, Action::Request(make, id)
             if matches!(make(id.clone()), Request::Disconnect {} | Request::Pause {} | Request::Deny { .. }));
         if self.busy && !urgent {
             return;
@@ -761,6 +791,7 @@ impl LocalHostPanel {
     fn render_controlled(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.snapshot();
         let viewing = self.router.incoming() == Incoming::Viewing;
+        let disconnect = Self::disconnect_action(&s);
         let name = s.controller.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| tr::paired_device().into());
         div()
             .size_full()
@@ -806,9 +837,13 @@ impl LocalHostPanel {
                             .child(tr::visitor_connected(&name, &s.host)),
                     )
                     .child(
-                        Button::new("local-disconnect")
+                        Self::disconnect_button("local-disconnect", &disconnect)
                             .label(tr::disconnect_now())
-                            .on_click(cx.listener(|this, _, _, cx| this.disconnect_all(cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(action) = disconnect.clone() {
+                                    this.run(action, cx);
+                                }
+                            })),
                     ),
             )
             .child(
@@ -914,6 +949,7 @@ impl LocalHostPanel {
             _ => tr::terminals_banner(s.terminals),
         };
         let (show, stop) = (panel.clone(), panel.clone());
+        let disconnect = Self::disconnect_action(&s);
         Some(
             banner(tokens::PRIMARY, text)
                 .when(incoming >= Incoming::Viewing, |bar| {
@@ -922,11 +958,13 @@ impl LocalHostPanel {
                     ))
                 })
                 .child(
-                    Button::new("banner-disconnect")
+                    Self::disconnect_button("banner-disconnect", &disconnect)
                         .label(tr::disconnect())
                         .xsmall()
                         .on_click(move |_, _, cx| {
-                            stop.update(cx, |this, cx| this.disconnect_all(cx))
+                            if let Some(action) = disconnect.clone() {
+                                stop.update(cx, |this, cx| this.run(action, cx));
+                            }
                         }),
                 )
                 .into_any_element(),
@@ -1068,4 +1106,62 @@ fn banner(color: u32, text: String) -> Div {
         .gap(px(10.0))
         .child(status_dot(0xFFFFFF, 7.0))
         .child(div().flex_1().truncate().child(text))
+}
+
+#[cfg(test)]
+mod tests {
+    // `gpui_kit::*` would replace `#[test]`.
+    use super::{Action, DisconnectTarget, LocalHostPanel};
+    use gpui_kit::{
+        Context, IntoElement, Modifiers, MouseButton, Render, TestAppContext, Window, point, px,
+    };
+
+    struct Probe {
+        visit: &'static str,
+        ended: Vec<DisconnectTarget>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let target = DisconnectTarget::Desktop(self.visit.into());
+            let action = Some(Action::Disconnect(target.clone()));
+            LocalHostPanel::disconnect_button("disconnect", &action)
+                .label("Disconnect")
+                .on_click(cx.listener(move |this, _, _, _| this.ended.push(target.clone())))
+        }
+    }
+
+    #[test]
+    fn a_held_disconnect_button_is_cancelled_when_the_visit_is_replaced() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (view, cx) = app.add_window_view(|_, _| Probe {
+            visit: "first",
+            ended: Vec::new(),
+        });
+        let at = point(px(10.0), px(10.0));
+        for (next, expected) in [("first", vec!["first"]), ("second", vec!["first"])] {
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            // A status refresh redraws the button while it is held.
+            view.update(cx, |probe, cx| {
+                probe.visit = next;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|id: &str| DisconnectTarget::Desktop(id.into()))
+                .collect();
+            view.read_with(cx, |probe, _| assert_eq!(probe.ended, expected));
+        }
+        // The button still works for the new visit.
+        cx.simulate_click(at, Modifiers::none());
+        view.read_with(cx, |probe, _| {
+            assert_eq!(
+                probe.ended.last(),
+                Some(&DisconnectTarget::Desktop("second".into()))
+            );
+        });
+    }
 }

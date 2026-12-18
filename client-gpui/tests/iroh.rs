@@ -144,6 +144,16 @@ async fn ticket_pair_save_reconnect_and_control() {
             ),
             "{ev:?}"
         );
+        // A new connection must collect its own baselines before reporting deltas.
+        for second in [false, true] {
+            let HostClientEvent::RttUpdated { quality, .. } = receive().await else {
+                panic!("expected a heartbeat");
+            };
+            assert!(quality.rtt_ms.is_some());
+            assert_eq!(quality.variation_ms.is_some(), second);
+            assert_eq!(quality.tx_lost.is_some(), second);
+            assert!(!quality.unstable);
+        }
         desktop.clear_recorded_inputs();
         client.send(WireMessage::v1(MessageBody::InputEvent(
             InputEventMessage::display(seq, InputEvent::MouseMoveAbs { x: 0.25, y: 0.75 }),
@@ -738,8 +748,8 @@ async fn live_vm_4k_stream_probe() {
                     HostClientEvent::NetworkVideoMetrics { stream_id, metrics } => {
                         eprintln!("[probe] Metrics(s{stream_id}): {metrics:?}");
                     }
-                    HostClientEvent::RttUpdated { rtt_ms } => {
-                        eprintln!("[probe] RTT={rtt_ms}ms");
+                    HostClientEvent::RttUpdated { quality, .. } => {
+                        eprintln!("[probe] {quality:?}");
                     }
                     HostClientEvent::Disconnected { reason } => {
                         panic!("[probe] Disconnected: {reason}");

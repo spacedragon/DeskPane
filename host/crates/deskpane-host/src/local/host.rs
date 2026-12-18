@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     io,
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch, Mutex};
@@ -128,7 +128,13 @@ impl LocalHost {
         let rt = &self.runtime;
         let gate = rt.service_gate.as_ref().expect("managed agent");
         let clipboard = rt.service_clipboard.as_ref().expect("managed clipboard");
-        if matches!(req, Request::Disconnect {}) {
+        if let Request::DisconnectDesktop { id } = &req {
+            // Recheck at the authority even if the UI just read the same ID.
+            let visit = rt.desktop_session.lock().unwrap();
+            if let Some(current) = visit.as_ref().filter(|v| &v.id == id) {
+                current.stop.send_replace(());
+            }
+        } else if matches!(req, Request::Disconnect {}) {
             // Cancel every stream from the current generation. Do not turn
             // the global permission on when a stale button is clicked.
             gate.send_modify(|_| {});
@@ -138,8 +144,9 @@ impl LocalHost {
         }
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
+        let tray = matches!(req, Request::TrayStatus {});
         match req {
-            Request::Disconnect {} => (),
+            Request::Disconnect {} | Request::DisconnectDesktop { .. } => (),
             Request::SetClipboard { allowed } => {
                 rt.set_clipboard_allowed(allowed)
                     .await
@@ -204,11 +211,23 @@ impl LocalHost {
                     return Err(denied());
                 }
             }
-            Request::Status {} => (),
+            Request::Status {} | Request::TrayStatus {} => (),
             _ => return Err(denied()),
         }
-        let active = rt.active_session_client_id.lock().await.clone();
-        let viewing = active.is_some() && !rt.active_session_controls.load(Ordering::SeqCst);
+        let (active, elapsed, viewing, desktop) = {
+            // Claim and release take the same two locks in this order.
+            let active = rt.active_session_client_id.lock().await;
+            let slot = rt.desktop_session.lock().unwrap();
+            let visit = slot.as_ref();
+            let elapsed = visit.map_or(0, |v| v.started.elapsed().as_secs());
+            let viewing = visit.is_some_and(|v| v.controlled_since.is_none());
+            let desktop = visit.filter(|_| tray).map(|v| DesktopVisit {
+                id: v.id.clone(),
+                acquisition: v.acquisition,
+                control_seconds: v.controlled_since.map(|t| t.elapsed().as_secs()),
+            });
+            (active.clone(), elapsed, viewing, desktop)
+        };
         let (host, controller, devices) = {
             let st = rt.state.lock().await;
             let controller = active.map(|id| {
@@ -235,12 +254,8 @@ impl LocalHost {
         let win = pairing.as_ref().filter(|w| w.remaining_secs() > 0);
         let (addresses, iroh) = self.current_addresses();
         Ok(Snapshot {
-            elapsed: rt
-                .active_session_started
-                .lock()
-                .unwrap()
-                .elapsed()
-                .as_secs(),
+            elapsed,
+            desktop,
             clipboard_allowed: clipboard.allowed(),
             clipboard_active: clipboard.generation() != 0,
             input_error: (self.input_error)(),

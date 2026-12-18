@@ -94,7 +94,7 @@ The letter D is also a screen. The pointer cut out of its middle stands for oper
 
 | File | Use |
 | --- | --- |
-| `DeskPane.icns` | macOS application icon |
+| `DeskPane.icns` | macOS application icon at 16, 32, 128, 256 and 512 points, each at 1× and 2× |
 | `DeskPane.ico` | Icon of Windows programs, windows and the uninstall entry, 9 sizes from 16 to 256 |
 | `tray-idle.ico`, `tray-active.ico`, `tray-paused.ico`, `tray-warning.ico` | Tray states, see section 10 |
 | `deskpane-mark.svg` | Mark inside the interface, blue, without a tile |
@@ -104,6 +104,7 @@ The letter D is also a screen. The pointer cut out of its middle stands for oper
 - Leave at least 1/8 of the shape's width free on every side. Do not stretch, rotate or recolor the mark or add a shadow.
 - On dark backgrounds use the white monochrome mark or an icon with a tile, not the blue mark directly.
 - To change the shape, edit `assets/brand/build.py` and run `python3 assets/brand/build.py` to export everything again (macOS only). Do not edit exported files by hand.
+- Both macOS clients bundle `DeskPane.icns` in `Contents/Resources` and reference it with `CFBundleIconFile`. Run `./scripts/check-macos-app.sh dist/DeskPane.app` on Apple silicon to check the signed release bundle and all ten icon sizes.
 
 ## 4. Component Mapping
 
@@ -128,7 +129,7 @@ The following dimensions are independent of each other. **Do not merge them into
 
 ```text
 VideoSignal        = NoDevice | NoSignal | Signal { width, height, fps, … }
-HostLink           = Disconnected | Connecting | Connected { rtt_ms, transport } | Error
+HostLink           = Disconnected | Connecting | Connected { quality, transport } | Error
 ControlState       = ViewOnly | Controlling | Paused
 ClipboardSyncState = Off | On { last_synced_at }
 ```
@@ -144,7 +145,15 @@ ClipboardSyncState = Off | On { last_synced_at }
 
 “Standby” (待机) only means that there is no connection at the moment, not that the Host is offline. Do not write “offline” (离线).
 
-The signal icon of the session window summarizes these dimensions in three levels **for display only**. The underlying states are still kept separately and shown in separate rows of the popover:
+### Current connection indicator
+
+The session signal icon tracks the control connection. Opening the icon shows video, audio and Host measurements separately. A still desktop, a held frame during recovery and a missing video signal do not change the network rating. Reconnecting or switching Hosts clears the measurements.
+
+Each heartbeat supplies one observation. Three consecutive missed replies, round trips of at least 150 ms or intervals with at least three new QUIC send losses trigger a warning. Three consecutive changes in round-trip time of at least 50 ms also trigger it. Three healthy observations clear the warning. The client counts losses on its own QUIC sender since the previous observation. This count cannot measure incoming video loss or an end-to-end loss percentage.
+
+### Proposed media diagnostics
+
+The following mockup describes a future combined summary. It requires additional Host data. Keep these design targets separate from the current signal indicator.
 
 | Summary | Condition | Icon |
 | --- | --- | --- |
@@ -154,7 +163,7 @@ The signal icon of the session window summarizes these dimensions in three level
 
 Viewing only a capture card without ever having connected to a Host does not count as “disconnected”.
 
-### Criteria for “Unstable”
+#### Proposed criteria for “Unstable”
 
 Look at **loss and degradation**, not at latency or frame rate themselves. Any one of these makes the connection unstable:
 
@@ -248,7 +257,7 @@ Source: [Local.dc.html](mockups/Local.dc.html). A single window with a fixed siz
 - **Status strip** (height 120): light blue while waiting, with “service running · waiting for connections” (服务运行中 · 等待连接) and “disconnect and pause control” (断开并暂停控制). When paused, the button becomes “allow remote control” (允许远程控制).
 - **Pair a new device**: 6-digit pairing code and countdown, “regenerate” (重新生成), “copy pairing information” (复制配对信息), the LAN address, the network connection (copy Ticket) and the certificate fingerprint. Without a pairing code it shows `------` and “generate pairing code” (生成配对码), and “copy pairing information” is disabled.
 - **Windows service**: install, start or stop the service, uninstall the service.
-- **Access policy**: terminal permission, collapse to the floating bar while controlled, clipboard sync. While there is a pairing request, the request card replaces this card (see section 9).
+- **Access policy**: terminal permission and clipboard sync. While there is a pairing request, the request card replaces this card (see section 9).
 
 ### 7.1 Pairing Request Review
 
@@ -267,7 +276,9 @@ The **title bar** (height 44) only holds navigation and display switching. It **
 3. Display tabs: all displays reported by the Host, switched by a click. There is no closing or adding.
 4. Right side: full screen (⌃⌘F) and control center, icons only.
 
-**Connection status popover**: width 320, white background, corner radius 10, left edge aligned with the signal icon. The summary state is on the right of the title. Below it follow:
+The current connection status popover is 392 pixels wide. It shows the measured receive bitrate, capture, decode and display rates, round-trip time, changes in round-trip time and local QUIC send losses when available.
+
+The original 320-pixel mockup proposes these rows, including two percentages that need more telemetry.
 
 | Row | Content |
 | --- | --- |
@@ -308,14 +319,14 @@ If the content is taller than the window, only the middle part scrolls. Mouse ev
 Source: [Controlled.dc.html](mockups/Controlled.dc.html). The same window as in section 7. Only these areas change:
 
 - The status strip becomes white on blue: “this computer is being controlled” (本机被控中) with a timer, and on the next line “{device} · {this computer} · keyboard, mouse and clipboard” (键鼠与剪贴板).
-- On the right of the status strip are “collapse to floating bar” (收起为悬浮条), “disconnect now” (立即断开) and “disconnect and pause control” (断开并暂停控制). After “disconnect now” the device may reconnect. “Disconnect and pause control” rejects new connections until they are allowed again.
+- The status strip offers “Hide in tray”, “Disconnect now” and “Disconnect and pause”. “Disconnect now” ends the incoming desktop session and keeps independent terminals open. The device may reconnect. “Disconnect and pause” rejects new connections until they are allowed again.
 - While there is a pairing request, an amber card appears at the bottom right: requesting device, remaining seconds, “reject” (拒绝) and “view request” (查看申请).
 
 ## 10. Windows Tray and Floating Bar
 
 Source: [Tray.dc.html](mockups/Tray.dc.html)
 
-A left click on the tray icon opens the panel, a right click opens the native system menu. Windows decides how the menu looks. The mockup only defines content and order:
+Double-click the tray icon to open DeskPane or restore the existing window. Right-click to open the native system menu. Windows decides how the menu looks. The service tray offers these actions:
 
 ```text
 DeskPane                                             disabled
@@ -328,14 +339,13 @@ Copy pairing information / address / Ticket          hidden when unavailable
   (复制配对信息 / 复制地址 / 复制 Ticket)
 ──────────
 ✓ Allow remote control (允许远程控制)
-Disconnect all (断开所有连接)                          greyed out without a connection
+Disconnect now                                      Disconnect all for terminal-only visits
 ✓ Allow clipboard sync (允许剪贴板同步)
 ──────────
 Stop service (停止服务)                                depending on state: start service (启动服务) or
                                                      install and start service (安装并启动服务)
 Uninstall service (卸载服务)                           hidden when not installed
 Independent terminal permission › (独立终端权限 ›)      shown when there are paired devices
-✓ Collapse to the floating bar while controlled (被控时默认收起为悬浮条)
 ──────────
 Quit tray (退出托盘)
 ```
@@ -353,7 +363,7 @@ Quit tray (退出托盘)
 
 The icon must not be the only sign of a state. The tooltip has to spell out the current state.
 
-**Floating bar**: 420 × 40, centered at the top of the screen, rounded at the bottom, white on blue. It contains a white dot, “being controlled” (被控中), the timer, the device name and “disconnect” (断开). It stays on top without taking focus, can be dragged sideways, and a click on the text expands the panel.
+The 504 × 40 floating bar appears at the top of the screen for three seconds each time control begins, including when a visitor switches from viewing to control. It shows the device name, timer and a disconnect button without taking focus. Drag it sideways or click the text to open DeskPane. The tray icon and tooltip continue to show the visit after the bar disappears.
 
 ## 11. Wording
 
@@ -371,8 +381,7 @@ These are the differences between the mockups and the code. The mockups take pre
 3. Main action row (`ui/main_window.rs`): change the order to view only, terminal, file transfer, device settings. Add the unavailable “file transfer” (文件传输). Show the explanations on both hover and keyboard focus.
 
 4. Connection status: summarize as good, unstable and disconnected according to section 5. The Host reports QUIC packet loss and splits the reasons of `skipped`.
-5. Application icons, currently missing on both sides:
-   - macOS: the packaging scripts (`scripts/package-macos-gpui.sh`, `scripts/package-macos.sh`) copy `DeskPane.icns` to `Contents/Resources` and set `CFBundleIconFile` in `Info.plist`.
+5. Remaining application icon work:
    - Windows: `host/crates/deskpane-host/build.rs` compiles `DeskPane.ico` into the executable as a resource, and the window class uses the same icon.
    - Tray: `notify_icon` in `ui.rs` currently draws the icon pixel by pixel. Load `tray-*.ico` by state and DPI instead.
    - Mark inside the interface: replace `deskpane_logo` in `ui/theme.rs` and the two rectangles in `paint` of the Windows panel.
@@ -383,8 +392,8 @@ These are the differences between the mockups and the code. The mockups take pre
 - [ ] The session title bar only has back, device name, signal icon, display tabs, full screen and control center.
 - [ ] The signal icon and control center stay usable in a narrow window.
 - [ ] Video and Host status are shown in separate rows of the popover and do not influence each other. When either gets worse or disconnects, there is a visible hint without opening the popover.
-- [ ] When limited bandwidth causes dropped frames or lower quality, “unstable” (不稳定) and the reason are shown. After the bandwidth recovers, the state returns to “good” (良好) without a flickering icon.
-- [ ] “Unstable” (不稳定) is not shown for a still desktop, a manually limited bitrate or high latency alone.
+- [ ] Sustained poor heartbeat measurements trigger “Unstable”. Three healthy measurements restore “Good”.
+- [ ] A still desktop, a manually limited bitrate, video recovery and a single latency spike leave a healthy connection green.
 - [ ] View only and control can be switched in the popover. `⌃⌥` releases control.
 - [ ] Explanations of the main action row normally take no space and appear on hover and keyboard focus.
 - [ ] Changing the settings of one device does not affect other devices or the current session.

@@ -5,9 +5,10 @@
 ## Two Roles
 
 - When idle it shows the device home page. “Remote access” (本机被控) in the sidebar is for pairing, granting terminals, revoking devices, the clipboard switch and managing the service.
-- When a visiting device **actually obtains keyboard and mouse control**, the main window switches to “This computer is being controlled” (本机被控中). It does not switch when the service is merely running or someone only watches or only uses a terminal. In those cases only a visitor banner is shown.
-- You can return to the client or look at the controlled page again at any time. After the session ends, the previous page comes back. The controlled page is only an overlay, so the client state is not rebuilt.
-- Disconnecting a visitor does not affect other devices that this computer is controlling. If there is already an outgoing session window, a visit only shows a notice and does not take focus.
+- A visitor never launches, activates or replaces the main window on Windows. A strip at the top shows the controller for three seconds each time control begins, including after a period of viewing. It does not take focus. A desktop disconnect applies only to that visit and leaves independent terminals open. The tray badge and tooltip remain active. Open the visitor banner to inspect the visit or disconnect.
+- Minimize the main window during a desktop visit to hide its taskbar button. Double-click the tray icon or choose “Open DeskPane” to restore the same window. Outgoing sessions and terminal windows keep their own taskbar buttons. The main window stays minimized or hidden across status updates, changes of input mode and reconnections.
+- If the icon is unavailable, minimizing keeps a taskbar button. If Explorer loses the icon, DeskPane retries registration and returns a minimized window if necessary. Restarting the application also asks the running copy to open.
+- “Disconnect now” in the tray ends the incoming desktop session. It leaves the Host enabled, other computers being controlled and independent terminals alone. A terminal-only visit still has a separate disconnect action.
 
 ## Run Modes and Privileges
 
@@ -17,7 +18,7 @@
 | Lock screen, login screen, administrator windows | Not supported | Supported as far as system policy allows |
 | Start | Enabled by hand in the application, stops when it quits | Starts at boot |
 | Approving pairings, granting terminals, resuming control | Confirmed in the application | Confirmed each time through UAC by the protected program |
-| Tray icon | The application's own icon, hidden to the tray when the window is closed | The service's user tray, a click opens this application |
+| Tray icon | The application's own icon, hidden to the tray when the window is closed | The service's user tray, a double-click opens this application |
 
 On Windows the application, the service, its agent and tray and the elevated helper are one program, `deskpane.exe`. The first argument picks the role (`--service`, `--agent`, `--tray`, `--install`, `--upgrade` and so on). Without one it is the application. The application never elevates itself. Installing and updating the service run the started program elevated, the other operations that need an administrator run the copy in the installation directory. Identities and pairings of the two modes are not shared. When the service is installed, the application does not run a second Host of its own. Both trays share one mutex, so two icons never appear at the same time. Each user runs only one instance of the application. Starting it again brings up the existing window.
 

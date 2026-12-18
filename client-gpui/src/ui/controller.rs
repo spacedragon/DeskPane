@@ -1,5 +1,6 @@
 use deskpane_i18n as tr;
 mod device;
+mod preview;
 use super::preferences::Surface;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -129,6 +130,10 @@ pub struct AppController {
     pub video_devices: Vec<VideoDeviceInfo>,
     pub video_signal: VideoSignal,
     pub current_frame: Option<ActiveVideoFrame>,
+    standby_preview: preview::PreviewSlot<AnyWindowHandle, preview::StandbyPreview>,
+    // Set only by an explicit stream request. A desktop boundary invalidates
+    // the association, even if the Host later resumes under the same name.
+    preview_display: Option<String>,
     pub received_frames: u64,
     pub presented_frames: u64,
     pub dropped_frames: u64,
@@ -292,6 +297,8 @@ impl AppController {
             video_devices,
             video_signal: VideoSignal::NoDevice,
             current_frame: None,
+            standby_preview: preview::PreviewSlot::new(),
+            preview_display: None,
             received_frames: 0,
             presented_frames: 0,
             dropped_frames: 0,
@@ -445,6 +452,7 @@ impl AppController {
     }
 
     pub fn shutdown(&mut self) {
+        self.clear_preview();
         self.record_active_session_history();
         self.manual_disconnect = true;
         let _ = self.lifecycle.exit_session("app_quit");
@@ -1126,6 +1134,7 @@ impl AppController {
     }
 
     fn on_periodic_tick(&mut self, ticks: u64) {
+        self.expire_preview();
         if self.network_video_active() {
             if let Some(ack) = self.stream.receipt() {
                 self.host_client
@@ -1168,7 +1177,7 @@ impl AppController {
             self.apply_audio_extra_buffer_if_needed();
             if ticks.is_multiple_of(5) {
                 let rtt = match self.lifecycle.host_link {
-                    HostLink::Connected { rtt_ms, .. } => rtt_ms,
+                    HostLink::Connected { quality, .. } => quality.rtt_ms,
                     _ => None,
                 };
                 self.stream.sample(
@@ -1304,6 +1313,7 @@ impl AppController {
             },
             BridgeEvent::WindowEvent(kind) => match kind.as_str() {
                 "resign_active" => {
+                    self.clear_preview();
                     self.set_session_window_focused(false);
                 }
                 "become_active" => {
@@ -1559,16 +1569,17 @@ impl AppController {
                     self.show_session_window(cx);
                 }
             }
-            HostClientEvent::RttUpdated { rtt_ms } => {
-                if let HostLink::Connected {
-                    rtt_ms: ref mut slot,
-                    ..
-                } = self.lifecycle.host_link
+            HostClientEvent::RttUpdated { session_id, quality } => {
+                if self.host_client.is_current_session(session_id)
+                    && let HostLink::Connected { quality: slot, .. } = &mut self.lifecycle.host_link
                 {
-                    *slot = Some(rtt_ms);
+                    *slot = quality;
                 }
             }
             HostClientEvent::DisplayStateChanged(ds) => {
+                if self.selected_display_id != ds.selected_display_id {
+                    self.preview_display = None;
+                }
                 self.remote_displays = ds.displays.clone();
                 if let Some(host_id) = self.lifecycle.active_host_id.clone() {
                     self.cached_displays_by_host.insert(host_id, ds.displays);
@@ -1578,6 +1589,10 @@ impl AppController {
                 self.host_client.send_batch(msgs);
             }
             HostClientEvent::ControlStateChanged(cs) => {
+                if !cs.active {
+                    self.preview_display = None;
+                    self.clear_preview();
+                }
                 if !self.desktop_access.input || !self.host_link().is_connected() {
                     return;
                 }
@@ -1629,6 +1644,11 @@ impl AppController {
                     && !self.stream.legacy
                     && !self.stream.visibility.suspended()
                 {
+                    if self.stream.health.is_some_and(|(old, _)| {
+                        old.input_epoch.is_some() && old.input_epoch != h.input_epoch
+                    }) {
+                        self.preview_display = None;
+                    }
                     if self
                         .stream
                         .health
@@ -1700,6 +1720,7 @@ impl AppController {
                             self.network_video_status_note = None;
                         }
                         VideoStreamState::SecureDesktopProtected => {
+                            self.preview_display = None;
                             // The empty canvas owns this transient message. A session
                             // toast outlives the outage and used to obscure recovered video.
                             self.av_sync.lock().set_protected_desktop(true);
@@ -1801,6 +1822,9 @@ impl AppController {
                 }
             }
             HostClientEvent::HostError { message, fatal } => {
+                if fatal {
+                    self.clear_preview();
+                }
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
                 if fatal && self.lifecycle.session_open {
@@ -1816,6 +1840,9 @@ impl AppController {
                 }
             }
             HostClientEvent::Disconnected { reason } => {
+                if !self.manual_disconnect {
+                    self.clear_preview();
+                }
                 self.app_scene = None;
                 self.record_active_session_history();
                 self.last_disconnect_at = Some(Instant::now());
@@ -1961,6 +1988,8 @@ impl AppController {
             Ok(updated) => {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
+                self.preview_display = None;
+                self.clear_preview();
                 self.close_terminal_window(&record.host_id, cx);
                 if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
                     self.save_preferences();
@@ -2007,6 +2036,7 @@ impl AppController {
     }
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
+        self.clear_preview();
         self.manual_disconnect = false;
         self.session_toast = None;
         self.last_connect_error = None;
@@ -2101,6 +2131,7 @@ impl AppController {
             HostLink::Connecting | HostLink::Disconnected => {}
         }
 
+        let preview = self.returning_preview(reason);
         self.record_active_session_history();
         let cmd = self.lifecycle.exit_session(reason);
 
@@ -2146,6 +2177,8 @@ impl AppController {
 
         self.sync_selected_host_standby_prefs();
         self.reconcile_standby_preview_for_selected_host();
+        self.standby_preview
+            .finish(self.main_window, &cx.windows(), preview);
         cx.notify();
     }
 
@@ -2153,11 +2186,11 @@ impl AppController {
         if let Some(handle) = self.main_window {
             let ok = handle
                 .update(cx, |_, window, _| {
-                    super::chrome::activate(window);
+                    super::chrome::restore_main(window);
                 })
                 .is_ok();
             if !ok {
-                self.main_window = None;
+                self.release_main_window(handle);
             }
         }
     }
@@ -2281,6 +2314,7 @@ impl AppController {
     }
 
     pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        self.clear_preview();
         if self.media_host_id.as_deref() == Some(host_id) && self.is_session_open() {
             let handle = self.session_window;
             self.exit_desktop_session("unpair", cx);
@@ -2472,6 +2506,7 @@ impl AppController {
             .clone()
             .or_else(|| self.remote_displays.first().map(|d| d.id.clone()))
             .unwrap_or_else(|| "DISPLAY1".to_string());
+        self.preview_display = Some(display_id.clone());
         self.host_client
             .send(WireMessage::v1(MessageBody::StartStream(StartStream {
                 stream_id: 0,
@@ -2552,6 +2587,7 @@ impl AppController {
         if !self.displays_for(&host).iter().any(|d| d.id == display_id) {
             return;
         }
+        self.clear_preview();
         if self.is_host_connected_for(host_id) {
             self.selected_display_id = Some(display_id.clone());
             self.host_client
@@ -2821,6 +2857,9 @@ impl AppController {
         if self.host_link().is_connected() && !self.desktop_access.input {
             self.focus_session_window(cx);
             return;
+        }
+        if !self.is_session_open() {
+            self.standby_preview.begin(self.main_window);
         }
         let selected_id = self.selected_host_id.clone();
         self.resume_on_canvas_click = false;

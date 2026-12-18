@@ -191,6 +191,13 @@ pub(super) enum Request {
     Watchdog,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrameRates {
+    pub captured: Option<f64>,
+    pub decoded: f64,
+    pub presented: Option<f64>,
+}
+
 pub(super) struct Stream {
     pub visibility: Visibility,
     pub game_draw: crate::sync::game::GameDraw,
@@ -209,7 +216,8 @@ pub(super) struct Stream {
     pub hevc_recovery: bool,
     pub holding: bool,
     pub overlay: String,
-    pub output_fps: f64,
+    pub frame_rates: Option<FrameRates>,
+    metrics_at: Option<Instant>,
     pub requests: u64,
     pub handoff_us: u64,
     pub input_peak: u64,
@@ -252,7 +260,8 @@ impl Default for Stream {
             hevc_recovery: false,
             holding: false,
             overlay: String::new(),
-            output_fps: 0.,
+            frame_rates: None,
+            metrics_at: None,
             requests: 0,
             handoff_us: 0,
             input_peak: 0,
@@ -320,7 +329,16 @@ impl Stream {
         {
             self.first_key.get_or_insert(key);
         }
+        self.metrics_at = Some(Instant::now());
         self.metrics = metrics;
+    }
+
+    pub fn received_mbps(&self) -> Option<f64> {
+        // Receiver samples every 500 ms. Do not show its startup default or
+        // leave an old rate on screen when the receiver stops reporting.
+        self.metrics_at
+            .filter(|at| !self.visibility.suspended() && at.elapsed() < Duration::from_secs(2))
+            .map(|_| self.metrics.bitrate_mbps)
     }
 
     pub fn same_desktop(&self, active: Option<u32>, next: Option<u32>) -> bool {
@@ -362,6 +380,9 @@ impl Stream {
     }
 
     pub fn invalidate(&mut self) {
+        self.frame_rates = None;
+        self.metrics_at = None;
+        self.host = None;
         self.game_draw.clear();
         crate::bridge::display::trace_surface(None);
         self.behind = None;
@@ -483,6 +504,14 @@ impl Stream {
                 }
             }),
         )));
+    }
+
+    /// Only a live generation that actually reached this window qualifies.
+    /// A replacement frame can already be decoded while Metal presents its predecessor.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn can_preview(&mut self, sequence: u64) -> bool {
+        sequence >> 63 != 0 && !self.holding
+            && self.receipt().is_some_and(|shown| shown.epoch == (sequence >> 16) as u32)
     }
 
     /// Renew a static frame only if the producer still reports that same frame.
@@ -623,12 +652,19 @@ impl Stream {
         let shown = d.shown;
         let submitted = d.submits;
         let fps = shown as f64 / seconds;
-        self.output_fps = fps;
         let rx = self.metrics;
         let host = self.host.take();
         let send = host.map(|w| w.bytes as f64 * 0.008 / w.duration_ms.max(1) as f64);
         let (prev, slots, drops) = self.counters;
         let delta = decoded.saturating_sub(prev);
+        let decoded_fps = delta as f64 / seconds;
+        self.frame_rates = (!self.visibility.suspended()).then(|| FrameRates {
+            captured: host
+                .filter(|w| w.duration_ms > 0)
+                .map(|w| f64::from(w.captured) * 1000. / w.duration_ms as f64),
+            decoded: decoded_fps,
+            presented: (!self.legacy && d.first_presented.is_some()).then_some(fps),
+        });
         let slot_drops = overwritten.saturating_sub(slots);
         let vt_drops = vt.0.saturating_sub(drops);
         self.counters = (decoded, overwritten, vt.0);
@@ -654,7 +690,7 @@ impl Stream {
             _ => tr::unknown(),
         };
         self.overlay = tr::video_stats(
-            target, path, ping, tx, rx.bitrate_mbps, delta as f64 / seconds,
+            target, path, ping, tx, rx.bitrate_mbps, decoded_fps,
             submitted as f64 / seconds, fps, d.max_ms, d.long, vt_drops,
             rx.sequence_gaps, sync_line,
         );
@@ -822,6 +858,45 @@ mod tests {
             latest: Some(seq),
             window: None,
         }
+    }
+
+    #[test]
+    fn sparse_desktop_and_repair_only_affect_video_details() {
+        use crate::model::link::LinkQuality;
+        use crate::model::state::{HostLink, TransportKind};
+        use crate::ui::session_window::signal_bars;
+        let link = HostLink::Connected {
+            transport: TransportKind::Iroh,
+            quality: LinkQuality { rtt_ms: Some(1), ..Default::default() },
+        };
+        let mut s = Stream::default();
+        assert!(s.frame_rates.is_none());
+        assert!(s.received_mbps().is_none());
+        // A quiet desktop can exceed 1 Mbps at just seven updates per second.
+        s.update_metrics(NetworkVideoMetrics { bitrate_mbps: 1.8, ..Default::default() });
+        s.host = Some(HostWindow { captured: 9, duration_ms: 1250, ..Default::default() });
+        for seq in 1..=7 {
+            s.display.lock().presented(VideoPresented { epoch: 1, seq }, f64::from(seq));
+        }
+        s.window -= Duration::from_millis(1045);
+        s.sample(7, 0, (0, 0), Some(1), None, AvSyncSnapshot::default());
+        let rates = s.frame_rates.unwrap();
+        assert_eq!(s.received_mbps(), Some(1.8));
+        assert_eq!(rates.captured, Some(7.2));
+        assert_eq!(rates.presented, Some(rates.decoded));
+        assert!(rates.decoded > 0. && rates.decoded < 15.);
+        assert_eq!(signal_bars(&link, false).2, 3);
+
+        s.holding = true;
+        s.window -= Duration::from_secs(1);
+        s.sample(7, 0, (0, 0), Some(1), None, AvSyncSnapshot::default());
+        let rates = s.frame_rates.unwrap();
+        assert_eq!(rates.captured, None);
+        assert_eq!(rates.presented, Some(0.));
+        assert_eq!(signal_bars(&link, false).2, 3);
+        s.invalidate();
+        assert!(s.frame_rates.is_none());
+        assert!(s.received_mbps().is_none());
     }
 
     #[test]
@@ -1089,6 +1164,27 @@ mod tests {
         ] {
             assert_eq!(Rebuild::classify(reason), category);
         }
+    }
+
+    #[test]
+    fn standby_preview_requires_a_presented_network_generation() {
+        let mut s = Stream::default();
+        let tag = (1u64 << 63) | (9 << 16) | 10;
+        s.update(health(9, 10), Instant::now(), 0);
+        assert!(!s.can_preview(tag));
+        s.display.lock().presented(VideoPresented { epoch: 9, seq: 10 }, 1.);
+        assert!(s.can_preview(tag));
+        assert!(!s.can_preview((9 << 16) | 10)); // Local capture.
+        assert!(!s.can_preview(tag + (1 << 16)));
+        s.holding = true;
+        assert!(!s.can_preview(tag));
+        s.holding = false;
+        s.visibility.change(false, true);
+        assert!(!s.can_preview(tag));
+        s.visibility.change(true, true);
+        s.visibility.stopped();
+        s.unavailable("protected desktop");
+        assert!(!s.can_preview(tag));
     }
 
     #[test]

@@ -117,16 +117,11 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     });
     until("outgoing session", || remote_status().controller);
 
-    // 4. A visitor takes control of this computer.
+    // 4. A visitor watches first and is announced only on taking control.
     let visitor = visit(&runtime, dir.path(), "visitor", snapshot, |r| {
         control.request(r).unwrap();
     });
     until("incoming session", || snapshot().controller);
-    assert!(router.observe(Some(&snapshot())), "announced");
-    assert_eq!(router.incoming(), Incoming::Controlled);
-    assert!(router.shows_host());
-
-    // 5. The visitor only watches for a while. That is reported separately.
     let intent = |active| {
         visitor
             .client
@@ -138,10 +133,52 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
             (snapshot().viewing != active).then_some(())
         });
     };
+    // The client has not reported its mode yet, then reports that it watches.
+    for _ in 0..2 {
+        let sample = snapshot();
+        assert!(sample.viewing && sample.control_notice().is_none());
+        assert!(!router.observe(Some(&sample)));
+        assert_eq!(router.incoming(), Incoming::Viewing);
+        intent(false);
+    }
+    intent(true);
+    assert_eq!(snapshot().control_notice().unwrap().acquisition, 1);
+    assert!(router.observe(Some(&snapshot())), "announced");
+    assert_eq!(router.incoming(), Incoming::Controlled);
+    assert!(router.shows_host());
+    #[cfg(windows)]
+    let mut background = RoleRouter::default();
+    #[cfg(windows)]
+    {
+        assert!(background.observe_quietly(Some(&snapshot())));
+        assert!(!background.shows_host());
+        until("notice expired while both sessions stay connected", || {
+            let sample = snapshot();
+            assert!(sample.controller.is_some());
+            assert!(!visitor.left() && !outgoing.left());
+            assert!(!background.observe_quietly(Some(&sample)));
+            assert!(!background.shows_host());
+            (sample.elapsed >= deskpane_host::local::NOTICE_SECONDS
+                && sample.control_notice().is_none())
+            .then_some(())
+        });
+    }
+
+    // 5. The visitor only watches for a while. That is reported separately.
     intent(false);
     router.observe(Some(&snapshot()));
     assert_eq!(router.incoming(), Incoming::Viewing);
+    assert!(snapshot().control_notice().is_none());
     intent(true);
+    #[cfg(windows)]
+    {
+        let current = snapshot();
+        assert!(current.elapsed >= deskpane_host::local::NOTICE_SECONDS);
+        assert!(
+            current.control_notice().is_some(),
+            "late control needs a fresh notice"
+        );
+    }
 
     // 6. Back to the client without ending the visit.
     router.dismiss();
@@ -154,7 +191,11 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
 
     // 7. The local user ends it. The Host keeps running, and so does the
     // outgoing session.
-    control.request(Request::Disconnect {}).unwrap();
+    control
+        .request(Request::DisconnectDesktop {
+            id: snapshot().desktop.unwrap().id,
+        })
+        .unwrap();
     until("visitor gone", || visitor.left().then_some(()));
     until("slot free", || {
         snapshot().controller.is_none().then_some(())
@@ -171,6 +212,13 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     // 8. The saved pairing reconnects. Terminals need their own permission.
     visitor.connect("visitor");
     until("second visit", || snapshot().controller);
+    intent(true);
+    #[cfg(windows)]
+    {
+        background.observe_quietly(Some(&snapshot()));
+        assert_eq!(background.incoming(), Incoming::Controlled);
+        assert!(!background.shows_host());
+    }
     assert!(
         router.observe(Some(&snapshot())),
         "a new visit is announced"

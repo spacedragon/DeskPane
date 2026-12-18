@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLIENT_DIR="$ROOT_DIR/client-macos"
-DIST_DIR="$ROOT_DIR/dist"
+# Keep the AppKit preview separate from the shipping GPUI bundle.
+DIST_DIR="$ROOT_DIR/dist/legacy"
 APP_BUNDLE="$DIST_DIR/DeskPane.app"
 APP_VERSION="${APP_VERSION:-0.1.0}"
 APP_VERSION="${APP_VERSION#v}"
@@ -26,6 +27,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/DeskPane"
 chmod +x "$APP_BUNDLE/Contents/MacOS/DeskPane"
+cp "$ROOT_DIR/assets/brand/DeskPane.icns" "$APP_BUNDLE/Contents/Resources/"
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE" "$APP_BUNDLE/Contents/Resources/"
 
 cp -R "$ROOT_DIR"/assets/localizations/*.lproj "$APP_BUNDLE/Contents/Resources/"
@@ -40,6 +42,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>DeskPane</string>
+  <key>CFBundleIconFile</key>
+  <string>DeskPane.icns</string>
   <key>CFBundleIdentifier</key>
   <string>com.deskpane.client</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -63,5 +67,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+codesign --force --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
 echo "Packaged macOS app bundle at: $APP_BUNDLE"

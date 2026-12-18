@@ -5,6 +5,8 @@ use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{collections::HashMap, time::Instant};
 
+actions!(deskpane, [ShowMainWindow]);
+
 #[derive(Action, Clone, Debug, PartialEq)]
 #[action(no_json)]
 struct ShowMachine(String);
@@ -108,18 +110,27 @@ fn refresh(ctrl: &Entity<AppController>, cx: &mut App) {
     if menu == cx.global::<Dock>().last_menu {
         return;
     }
-    cx.set_dock_menu(
-        menu.iter()
-            .map(|(id, name, checked)| {
-                MenuItem::action(name.clone(), ShowMachine(id.clone())).checked(*checked)
-            })
-            .collect(),
-    );
+    cx.set_dock_menu(menu_items(&menu));
     cx.global_mut::<Dock>().last_menu = menu;
+}
+
+fn menu_items(machines: &[(String, String, bool)]) -> Vec<MenuItem> {
+    let mut items = vec![MenuItem::action(
+        deskpane_i18n::show_main_window(),
+        ShowMainWindow,
+    )];
+    if !machines.is_empty() {
+        items.push(MenuItem::separator());
+        items.extend(machines.iter().map(|(id, name, checked)| {
+            MenuItem::action(name.clone(), ShowMachine(id.clone())).checked(*checked)
+        }));
+    }
+    items
 }
 
 pub fn install(controller: &Entity<AppController>, cx: &mut App) {
     cx.set_global(Dock::default());
+    cx.set_dock_menu(menu_items(&[]));
     let ctrl = controller.clone();
     cx.on_action(move |action: &ShowMachine, cx| {
         let Some(machine) = entries(ctrl.read(cx), cx)
@@ -206,7 +217,7 @@ pub(super) fn register_terminal(
     .detach();
 }
 
-pub(super) fn native_window(window: &Window, restore: bool) {
+pub fn native_window(window: &Window, restore: bool) {
     unsafe extern "C" {
         fn dp_mac_session_window(view: *mut std::ffi::c_void, restore: u8);
     }
@@ -221,6 +232,24 @@ pub(super) fn native_window(window: &Window, restore: bool) {
 #[cfg(test)]
 mod tests {
     use super::{Entry, Instant, by_machine};
+    #[test]
+    fn main_window_survives_connect_and_disconnect() {
+        use super::{MenuItem, ShowMachine, ShowMainWindow, menu_items};
+        let connected = [("id".into(), "Example".into(), true)];
+        for machines in [&[][..], &connected[..], &[][..]] {
+            let items = menu_items(machines);
+            assert!(matches!(&items[0], MenuItem::Action { action, .. }
+                if action.as_any().is::<ShowMainWindow>()));
+            if machines.is_empty() {
+                assert_eq!(items.len(), 1);
+            } else {
+                assert!(matches!(&items[1..], [MenuItem::Separator,
+                    MenuItem::Action { action, checked: true, .. }]
+                    if action.as_any().downcast_ref::<ShowMachine>().unwrap().0 == "id"));
+            }
+        }
+    }
+
     #[test]
     fn same_names_remain_distinguishable_even_when_identifiers_share_a_prefix() {
         let entries = ["machine-12345", "machine-12346"].map(|id| Entry {
