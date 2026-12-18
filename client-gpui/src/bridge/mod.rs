@@ -16,6 +16,8 @@ use crate::sync::{AudioClockObservation, MAX_PACED_VIDEO_FRAMES};
 // and the GPUI glue in `display`. Everything above this module is shared.
 #[cfg(not(target_os = "macos"))]
 pub mod annexb;
+#[cfg(any(windows, target_os = "linux"))]
+mod playout;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -176,7 +178,7 @@ pub struct AudioSnapshot {
 
 /// Interleaved 16-bit samples to floats. Returns stereo frames, or nothing for a
 /// packet that is not exactly the negotiated 5 ms.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn unpack_s16le(data: &[u8], out: &mut [f32]) -> Option<usize> {
     if data.len() != 960 || out.len() < 480 {
         return None;

@@ -1,6 +1,8 @@
-//! Linux adapter: OpenH264 software decoding drawn as GPUI images.
-//! Audio, keyboard capture and the clipboard are not supported yet and say so.
+//! Linux adapter: OpenH264 software decoding drawn as GPUI images and
+//! playback through PulseAudio or PipeWire. Keyboard capture and the
+//! clipboard are not supported yet.
 
+mod audio;
 pub mod display;
 mod video;
 
@@ -31,6 +33,7 @@ fn now_ns() -> u64 {
 pub struct NativeBridge {
     shared: Arc<SharedBridgeState>,
     video: Mutex<HashMap<u16, video::NetworkVideo>>,
+    audio: audio::Player,
 }
 
 impl NativeBridge {
@@ -45,6 +48,7 @@ impl NativeBridge {
             Self {
                 shared: shared.clone(),
                 video: Mutex::default(),
+                audio: audio::Player::default(),
             },
             shared,
             frames,
@@ -136,46 +140,85 @@ impl NativeBridge {
     }
 
     pub fn audio_snapshot(&self) -> AudioSnapshot {
-        AudioSnapshot {
-            state_kind: "error".into(),
-            status_description: "此平台暂不支持声音".into(),
-            ..Default::default()
-        }
+        self.audio.snapshot()
     }
-    pub fn start_network_audio(&self, _: bool, _: u16, _: u32, _: u8, _: u16) -> Result<(), i32> {
-        Err(-1)
+
+    pub fn start_network_audio(
+        &self,
+        pcm: bool,
+        stream_id: u16,
+        sample_rate: u32,
+        channels: u8,
+        frame_duration_ms: u16,
+    ) -> Result<(), i32> {
+        self.audio
+            .start(pcm, stream_id, sample_rate, channels, frame_duration_ms)
     }
+
     pub fn push_network_audio_packet(
         &self,
-        _: bool,
-        _: u16,
-        _: u16,
-        _: u64,
-        _: &[u8],
+        pcm: bool,
+        stream_id: u16,
+        seq: u16,
+        timestamp_us: u64,
+        data: &[u8],
     ) -> Result<i32, i32> {
-        Err(-1)
+        if data.is_empty() {
+            return Err(-1);
+        }
+        self.audio.push(pcm, stream_id, seq, timestamp_us, data)
     }
-    pub fn stop_network_audio(&self) {}
-    pub fn set_network_audio_extra_buffer_ms(&self, _extra_ms: f64) {}
+
+    pub fn stop_network_audio(&self) {
+        self.audio.stop();
+    }
+
+    pub fn set_network_audio_extra_buffer_ms(&self, extra_ms: f64) {
+        self.audio.set_extra_ms(extra_ms);
+    }
+
     pub fn network_audio_clock_snapshot(&self) -> AudioClockObservation {
-        AudioClockObservation::default()
+        self.audio.clock()
     }
-    /// Monotonic nanoseconds on the clock used for display receipts.
+
+    /// Monotonic nanoseconds on the clock used for audio and display receipts.
     pub fn mach_now_ns() -> u64 {
         now_ns()
     }
-    pub fn set_audio_muted(&self, _muted: bool) {}
-    pub fn toggle_audio_muted(&self) {}
-    pub fn set_audio_volume(&self, _volume: f32) {}
+
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio.prefs(|p| p.muted = muted);
+    }
+
+    pub fn toggle_audio_muted(&self) {
+        self.audio.prefs(|p| p.muted = !p.muted);
+    }
+
+    pub fn set_audio_volume(&self, volume: f32) {
+        self.audio.prefs(|p| p.volume = volume.clamp(0.0, 1.0));
+    }
+
+    // Input selection belongs to capture cards.
     pub fn set_audio_input_auto(&self) {}
     pub fn set_audio_input_off(&self) {}
     pub fn set_audio_input_device(&self, _uid: &str) {}
     pub fn retry_audio_permission(&self) {}
+
+    // This backend plays to the system default output only.
     pub fn set_audio_output_default(&self) {}
     pub fn set_audio_output_device(&self, _uid: &str) {}
-    pub fn set_audio_mute_when_inactive(&self, _enabled: bool) {}
-    pub fn refresh_audio_devices(&self) {}
-    pub fn set_window_active(&self, _active: bool) {}
+
+    pub fn set_audio_mute_when_inactive(&self, enabled: bool) {
+        self.audio.prefs(|p| p.mute_when_inactive = enabled);
+    }
+
+    pub fn refresh_audio_devices(&self) {
+        self.audio.refresh_devices();
+    }
+
+    pub fn set_window_active(&self, active: bool) {
+        self.audio.prefs(|p| p.window_active = active);
+    }
     pub fn set_cursor_hidden(&self, _hidden: bool) {}
     pub fn set_key_capture(&self, _active: bool, _system_shortcuts: bool) {}
     pub fn clipboard_change_count() -> i64 {
@@ -185,4 +228,10 @@ impl NativeBridge {
         None
     }
     pub fn clipboard_write_string(_text: &str) {}
+}
+
+impl Drop for NativeBridge {
+    fn drop(&mut self) {
+        self.audio.stop();
+    }
 }
