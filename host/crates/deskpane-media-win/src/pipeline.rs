@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     Arc,
 };
 
@@ -22,6 +22,22 @@ pub struct RecoveryControl {
     /// Largest game delta payload a sender could admit even at maximum RTT.
     /// Zero disables preflight for sinks without a compact recovery contract.
     pub game_delta_limit: AtomicU32,
+    /// Foreground window in desktop pixels, for scene detection only.
+    /// An empty rectangle means unknown.
+    pub foreground: [AtomicI32; 4],
+}
+
+impl RecoveryControl {
+    pub fn set_foreground(&self, window: Option<[i32; 4]>) {
+        for (slot, v) in self.foreground.iter().zip(window.unwrap_or_default()) {
+            slot.store(v, Ordering::Relaxed);
+        }
+    }
+
+    pub fn foreground(&self) -> Option<[i32; 4]> {
+        let w = self.foreground.each_ref().map(|v| v.load(Ordering::Relaxed));
+        (w[2] > w[0] && w[3] > w[1]).then_some(w)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +72,9 @@ pub struct AcquireSample {
     pub missing_texture: bool,
     pub protected: bool,
     pub snapshot: SnapshotResult,
+    /// Changed pixels inside the foreground window and the window's pixels on
+    /// this display. None when the image update cannot be attributed.
+    pub foreground: Option<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -250,6 +269,7 @@ fn run_windows_display_pipeline<F>(
                 while !stop.load(Ordering::Acquire) {
                     let before = std::time::Instant::now();
                     media_only = false;
+                    capture.foreground = config.recovery.as_ref().and_then(|c| c.foreground());
                     let fresh = capture.acquire_frame(timeout).map_err(|e| {
                         media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
                         e.to_string()

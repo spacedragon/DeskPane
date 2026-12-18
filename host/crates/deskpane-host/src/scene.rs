@@ -41,6 +41,76 @@ pub struct Snapshot {
     // it never rules out a moving picture. It only asks for a longer one.
     music: bool,
     paused: bool,
+    /// Visible frame of the foreground window in physical desktop pixels.
+    window: [i32; 4],
+    /// Its dots per inch, 96 at 100% scaling.
+    dpi: u16,
+}
+
+impl Snapshot {
+    pub fn window(&self) -> Option<[i32; 4]> {
+        let w = self.window;
+        (self.app != 0 && w[2] > w[0] && w[3] > w[1]).then_some(w)
+    }
+
+    pub fn dpi(&self) -> u16 {
+        self.dpi
+    }
+}
+
+/// Captured images since the stream started: all of them, those that could
+/// be attributed to the foreground window, and those that changed it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Frames {
+    all: u64,
+    seen: u64,
+    local: u64,
+    dpi: u16,
+}
+
+impl Frames {
+    pub fn set_dpi(&mut self, dpi: u16) {
+        self.dpi = dpi;
+    }
+
+    pub fn count(&mut self, foreground: Option<(u32, u32)>) {
+        self.all += 1;
+        if let Some((changed, window)) = foreground {
+            self.seen += 1;
+            self.local += u64::from(significant(changed, window, self.dpi));
+        }
+    }
+}
+
+/// Whether one image changed enough of the foreground window to be part of a
+/// video, rather than a caret, a spinner or a small animated image. Measured
+/// in Edge at 100%: a 200 x 150 animation with a spinner and a caret changed
+/// about 49,000 pixels per image, a 320 x 180 video 57,600 and a 426 x 240
+/// video 102,000. Small windows count once most of them changes.
+fn significant(changed: u32, window: u32, dpi: u16) -> bool {
+    // Logical pixels, so the threshold holds at any display scaling.
+    let dpi = if dpi == 0 { 96 } else { u64::from(dpi.clamp(48, 480)) };
+    let logical = |px: u32| u64::from(px) * 96 * 96 / (dpi * dpi);
+    let needed = (logical(window) * 6 / 10).min(VIDEO_PIXELS);
+    window > 0 && logical(changed) >= needed.max(1)
+}
+const VIDEO_PIXELS: u64 = 80_000;
+
+/// A moving picture somewhere on the display, and in the foreground window
+/// when the capture can tell (None otherwise).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Motion {
+    pub screen: bool,
+    pub local: Option<bool>,
+}
+
+impl From<bool> for Motion {
+    fn from(moving: bool) -> Self {
+        Self {
+            screen: moving,
+            local: Some(moving),
+        }
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -156,6 +226,8 @@ pub struct Detector {
     // Page navigation keys held down, and the last change of one of them.
     paging: u8,
     last_page: Option<Instant>,
+    window: [i32; 4],
+    moved: Option<Instant>,
 }
 impl Detector {
     pub fn input(&mut self, event: &InputEvent) {
@@ -205,8 +277,12 @@ impl Detector {
         self.last_page = Some(at);
     }
 
-    pub fn tick(&mut self, now: Instant, s: Snapshot, motion: bool) -> Scene {
+    pub fn tick(&mut self, now: Instant, s: Snapshot, motion: impl Into<Motion>) -> Scene {
         use Scene::*;
+        let Motion {
+            screen: motion,
+            local,
+        } = motion.into();
         let switched = self.app != s.app;
         if switched {
             self.app = s.app;
@@ -226,6 +302,15 @@ impl Detector {
         let recent = |t: Option<Instant>, ms| {
             t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(ms))
         };
+        // Dragging or resizing the window changes its whole area.
+        if self.window != s.window {
+            self.window = s.window;
+            self.moved = Some(now);
+        }
+        let local = local.map(|m| m && !recent(self.moved, 600));
+        // Without attribution, whole-display motion as before, except for the
+        // weak evidence of a music label or a browser's paused session.
+        let seen = local.unwrap_or(motion);
         let action = recent(self.last_action, 650);
         let pad = recent(self.last_pad, 1500);
         // Arrows and Space also steer games and players, so keys count only in browsers.
@@ -239,7 +324,10 @@ impl Detector {
             (Game, 200)
         } else if scroll {
             (Office, 2100)
-        } else if s.playing && (s.video && !s.browser || motion && (s.browser || s.player)) {
+        } else if s.playing
+            && (s.video && !s.browser
+                || (s.browser || s.player) && if s.music { local == Some(true) } else { seen })
+        {
             // A music label asks for a longer moving picture.
             let dwell = match (s.video, s.music) {
                 (true, _) => 400,
@@ -256,17 +344,19 @@ impl Detector {
         {
             (Game, 1200)
         } else if (s.browser || s.player)
-            && motion
-            // A browser exposes one session for all its tabs, so a paused
-            // one may belong to a page other than the foreground tab.
+            && seen
             && !(s.player && s.paused)
+            // A browser exposes one session for all its tabs, so a paused
+            // one may belong to another page. Like a music label, it counts
+            // only with motion inside the foreground window.
+            && (!(s.music || s.paused) || local == Some(true))
             && !recent(self.last_action, 200)
         {
             (Media, if s.player { 500 } else { 650 })
         } else {
             (Office, 2100)
         };
-        self.log_evidence(&s, motion, switched, desired);
+        self.log_evidence(&s, motion, local, switched, desired);
         if desired == self.current {
             self.pending = None;
             return self.current;
@@ -298,7 +388,14 @@ impl Detector {
 
 impl Detector {
     // Flags only: no application key, title or media metadata.
-    fn log_evidence(&mut self, s: &Snapshot, motion: bool, switched: bool, desired: Scene) {
+    fn log_evidence(
+        &mut self,
+        s: &Snapshot,
+        motion: bool,
+        local: Option<bool>,
+        switched: bool,
+        desired: Scene,
+    ) {
         let bits = [
             s.app != 0,
             s.known,
@@ -313,6 +410,8 @@ impl Detector {
             s.music,
             s.paused,
             motion,
+            local.is_some(),
+            local == Some(true),
         ]
         .iter()
         .enumerate()
@@ -336,6 +435,7 @@ impl Detector {
             music = s.music,
             paused = s.paused,
             motion,
+            ?local,
             ?desired,
             current = ?self.current,
             "scene evidence"
@@ -369,16 +469,24 @@ impl Detector {
 }
 
 #[derive(Default)]
-pub struct Cadence(std::collections::VecDeque<(Instant, u64)>);
+pub struct Cadence(std::collections::VecDeque<(Instant, Frames)>);
 impl Cadence {
-    pub fn observe(&mut self, now: Instant, count: u64) -> bool {
-        self.0.push_back((now, count));
+    pub fn observe(&mut self, now: Instant, frames: Frames) -> Motion {
+        self.0.push_back((now, frames));
         while self.0.len() > 4 {
             self.0.pop_front();
         }
         let (start, base) = self.0[0];
         let elapsed = now.duration_since(start).as_secs_f64();
-        (0.18..0.55).contains(&elapsed) && count.saturating_sub(base) as f64 / elapsed >= 14.0
+        let moving = |n: u64, base: u64| {
+            (0.18..0.55).contains(&elapsed) && n.saturating_sub(base) as f64 / elapsed >= 14.0
+        };
+        // An image that cannot be attributed simply does not count as local.
+        let attributed = frames.seen > base.seen || frames.all == base.all;
+        Motion {
+            screen: moving(frames.all, base.all),
+            local: attributed.then(|| moving(frames.local, base.local)),
+        }
     }
 }
 
@@ -397,7 +505,14 @@ mod tests {
     fn after(t: Instant, ms: u64) -> Instant {
         t + Duration::from_millis(ms)
     }
-    fn transition(d: &mut Detector, t: Instant, s: Snapshot, motion: bool, mode: Scene) -> u64 {
+    fn transition(
+        d: &mut Detector,
+        t: Instant,
+        s: Snapshot,
+        motion: impl Into<Motion>,
+        mode: Scene,
+    ) -> u64 {
+        let motion = motion.into();
         for ms in (0..=3000).step_by(100) {
             if d.tick(after(t, ms), s, motion) == mode {
                 return ms;
@@ -664,12 +779,127 @@ mod tests {
         assert_eq!(transition(&mut d, after(t, 100), player, true, Media), 500);
     }
     #[test]
+    fn video_beside_a_static_browser_page_stays_office() {
+        let t = Instant::now();
+        let beside = Motion {
+            screen: true,
+            local: Some(false),
+        };
+        let unattributed = Motion {
+            screen: true,
+            local: None,
+        };
+        let music = Snapshot {
+            playing: true,
+            music: true,
+            ..app("msedge.exe")
+        };
+        let paused = Snapshot {
+            paused: true,
+            ..app("msedge.exe")
+        };
+        // Without attribution, weak session evidence never relies on the
+        // whole display. Other cases keep using it.
+        for (s, motion) in [
+            (music, beside),
+            (paused, beside),
+            (app("msedge.exe"), beside),
+            (app("potplayermini64.exe"), beside),
+            (music, unattributed),
+            (paused, unattributed),
+        ] {
+            let mut d = Detector::default();
+            for n in 0..60 {
+                assert_eq!(d.tick(after(t, n * 100), s, motion), Office);
+            }
+        }
+        for (s, expected) in [(app("msedge.exe"), 700), (app("mpv.exe"), 500)] {
+            let mut d = Detector::default();
+            assert_eq!(transition(&mut d, t, s, unattributed, Media), expected);
+        }
+    }
+    #[test]
+    fn dragging_a_window_is_not_video() {
+        let t = Instant::now();
+        let mut d = Detector::default();
+        let mut s = Snapshot {
+            playing: true,
+            music: true,
+            ..app("msedge.exe")
+        };
+        for n in 0..60 {
+            s.window = [n as i32 * 10, 0, n as i32 * 10 + 800, 600];
+            assert_eq!(d.tick(after(t, n * 100), s, true), Office);
+        }
+        // Once it rests for 0.6 s, its own picture counts again.
+        assert_eq!(transition(&mut d, after(t, 6000), s, true, Media), 2000);
+    }
+    #[test]
+    fn small_changes_inside_the_window_are_not_video() {
+        let window = 1600 * 1000;
+        assert!(!significant(48 * 48, window, 96));
+        assert!(!significant(49_000, window, 96));
+        assert!(significant(426 * 240, window, 96));
+        // The same page at 150%.
+        assert!(!significant(49_000 * 9 / 4, window * 9 / 4, 144));
+        assert!(significant(426 * 240 * 9 / 4, window * 9 / 4, 144));
+        // A small player window filled with video.
+        assert!(significant(300 * 170, 320 * 180, 96));
+        assert!(!significant(0, 0, 96));
+    }
+    #[test]
     fn cadence_excludes_static_and_stale_windows() {
         let t = Instant::now();
         let mut c = Cadence::default();
-        assert!(!c.observe(t, 10));
-        assert!(!c.observe(after(t, 100), 10));
-        assert!(c.observe(after(t, 200), 14));
-        assert!(!c.observe(after(t, 1500), 45));
+        let mut f = Frames::default();
+        let mut feed = |c: &mut Cadence, ms, n, local: Option<bool>| {
+            for _ in 0..n {
+                f.count(local.map(|l| if l { (80, 100) } else { (1, 100) }));
+            }
+            c.observe(after(t, ms), f)
+        };
+        assert_eq!(feed(&mut c, 0, 10, Some(true)), false.into());
+        assert_eq!(feed(&mut c, 100, 0, None), false.into());
+        assert_eq!(feed(&mut c, 200, 4, Some(true)), true.into());
+        assert_eq!(feed(&mut c, 1500, 31, Some(true)), false.into());
+        // Video in another window: the display moves, the foreground does not.
+        let mut c = Cadence::default();
+        for i in 0..4 {
+            let m = feed(&mut c, 2000 + i * 100, 3, Some(false));
+            assert_eq!((m.screen, m.local), (i > 1, Some(false)));
+        }
+        // A capture path without attribution.
+        let mut c = Cadence::default();
+        for i in 0..4 {
+            let m = feed(&mut c, 3000 + i * 100, 3, None);
+            // With no images yet, nothing moved anywhere.
+            let local = (i == 0).then_some(false);
+            assert_eq!((m.screen, m.local), (i > 1, local));
+        }
+    }
+
+    #[test]
+    fn area_threshold_holds_at_any_capture_rate() {
+        // Each captured image is judged by its own area, so the result does
+        // not depend on the video's frame rate or the display's refresh rate.
+        // When capture falls behind, one image carries the union of several
+        // frames: never smaller, so it still counts.
+        let window = 1100 * 700;
+        for rate in [20, 30, 60, 144] {
+            for (changed, video) in [(window, true), (64 * 64, false)] {
+                let t = Instant::now();
+                let mut c = Cadence::default();
+                let mut f = Frames::default();
+                let mut last = Motion::default();
+                for tick in 0..10u64 {
+                    let images = (tick + 1) * rate / 10 - tick * rate / 10;
+                    for _ in 0..images {
+                        f.count(Some((changed, window)));
+                    }
+                    last = c.observe(after(t, tick * 100), f);
+                }
+                assert_eq!(last, Motion { screen: true, local: Some(video) }, "{rate} images/s, {changed} px");
+            }
+        }
     }
 }

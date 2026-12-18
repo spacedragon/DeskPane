@@ -11,7 +11,10 @@ use windows::{
     },
     Win32::{
         Foundation::{CloseHandle, HWND, RECT},
-        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+        Graphics::{
+            Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
+            Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+        },
         Storage::Packaging::Appx::GetApplicationUserModelId,
         System::{
             Threading::{
@@ -21,6 +24,7 @@ use windows::{
             WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
         },
         UI::{
+            HiDpi::GetDpiForWindow,
             Input::XboxController::{XInputGetState, XINPUT_STATE},
             Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY},
             WindowsAndMessaging::*,
@@ -169,6 +173,19 @@ fn foreground(manager: Option<&Manager>) -> Option<Snapshot> {
             ..Default::default()
         };
         s.identify(&path, &class);
+        // Physical pixels whatever the DPI awareness, like the capture.
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            s.window = [frame.left, frame.top, frame.right, frame.bottom];
+            s.dpi = GetDpiForWindow(hwnd) as u16;
+        }
         if !s.known && !s.blocked {
             if let Some(m) = manager {
                 let _ = media(m, path.rsplit('\\').next()?, &aumid, &mut s);
