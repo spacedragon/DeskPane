@@ -1698,7 +1698,7 @@ message!(discover_hint,
 message!(discovering,
     "Looking for devices… Check local network access or use a connection code if none appear",
     "正在自动发现局域网设备… 若未发现，请检查本地网络权限或使用连接码",
-    "正在自動探索區域網路裝置… 若未發現，請檢查本機網路權限或使用連線碼");
+    "自動探索中… 找不到區域網路裝置？請檢查本機網路權限或用連線碼");
 message!(host_address,
     "Host IP or address",
     "主机 IP / 地址",
