@@ -10,6 +10,9 @@ use deskpane_gpui::ui::main_window::MainWindowView;
 use deskpane_gpui::ui::theme::apply_deskpane_theme;
 use gpui_kit::*;
 
+#[cfg(target_os = "macos")]
+mod mac_menu;
+
 actions!(
     deskpane,
     [QuitApp, ToggleFullscreen, ToggleControls, ToggleAudioMute]
@@ -209,18 +212,12 @@ fn main() {
                 });
             });
 
-            let main_bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-            let main_options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(main_bounds)),
-                window_min_size: Some(size(px(960.0), px(640.0))),
-                titlebar: Some(chrome::title_bar("DeskPane", point(px(20.0), px(20.0)))),
-                show: !chrome::hidden(),
-                focus: !chrome::hidden(),
-                ..Default::default()
-            };
-
+            #[cfg(target_os = "macos")]
+            mac_menu::install(&controller, &local_host, cx);
+            let main_options = main_window_options(cx);
             let ctrl_main = controller.clone();
             let opening = gpui_kit::open_window(main_options, cx, move |window, cx| {
+                #[cfg(target_os = "linux")]
                 let main_handle = window.window_handle();
                 #[cfg(target_os = "linux")]
                 cx.on_window_closed(move |_, id| {
@@ -228,9 +225,6 @@ fn main() {
                         panel_control.close_panel();
                     }
                 }).detach();
-                ctrl_main.update(cx, |c, _| {
-                    c.main_window = Some(main_handle);
-                });
                 #[cfg(windows)]
                 deskpane_gpui::platform::tray::bind_main_window(
                     window,
@@ -239,7 +233,7 @@ fn main() {
                     ctrl_main.clone(),
                     tray,
                 );
-                cx.new(|cx| MainWindowView::new(ctrl_main, local_host, window, cx))
+                build_main_window(ctrl_main, local_host, window, cx)
             });
             #[cfg(not(target_os = "linux"))]
             opening.detach_and_log_err(cx);
@@ -268,4 +262,29 @@ fn main() {
                 cx.activate(true);
             }
         });
+}
+
+fn main_window_options(cx: &App) -> WindowOptions {
+    let main_bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(main_bounds)),
+        window_min_size: Some(size(px(960.0), px(640.0))),
+        titlebar: Some(chrome::title_bar("DeskPane", point(px(20.0), px(20.0)))),
+        show: !chrome::hidden(),
+        focus: !chrome::hidden(),
+        ..Default::default()
+    }
+}
+
+fn build_main_window(
+    controller: Entity<AppController>,
+    local_host: Entity<LocalHostPanel>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<MainWindowView> {
+    controller.update(cx, |c, _| c.main_window = Some(window.window_handle()));
+    let view = cx.new(|cx| MainWindowView::new(controller, local_host, window, cx));
+    #[cfg(target_os = "macos")]
+    mac_menu::register_main(&view, window, cx);
+    view
 }

@@ -353,6 +353,11 @@ impl MainWindowView {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn show_settings(&mut self, cx: &mut Context<Self>) {
+        self.activate_device_action(DeviceAction::Settings, cx);
+    }
+
     fn activate_device_action(&mut self, action: DeviceAction, cx: &mut Context<Self>) {
         match action {
             DeviceAction::Terminal => {

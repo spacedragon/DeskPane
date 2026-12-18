@@ -1053,6 +1053,13 @@ impl Render for TerminalWorkspaceView {
             .bg(rgb(DEFAULT_BG))
             .text_color(rgb(DEFAULT_FG))
             .on_key_down(cx.listener(Self::handle_key))
+            .map(|root| {
+                #[cfg(target_os = "macos")]
+                let root = root
+                    .on_action(cx.listener(|this, _: &component::input::Copy, _, cx| this.copy(cx)))
+                    .on_action(cx.listener(|this, _: &component::input::Paste, _, cx| this.paste(cx)));
+                root
+            })
             .child(
                 div()
                     .flex_none()

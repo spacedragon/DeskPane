@@ -2817,3 +2817,64 @@ fn history_recognizes_legacy_modes_in_each_language() {
         assert_eq!(language.history_mode("未知模式"), "未知模式");
     }
 }
+
+message!(menu_about,
+    "About DeskPane…",
+    "关于 DeskPane…",
+    "關於 DeskPane…");
+message!(menu_settings,
+    "Settings…",
+    "设置…",
+    "設定…");
+message!(menu_hide,
+    "Hide DeskPane",
+    "隐藏 DeskPane",
+    "隱藏 DeskPane");
+message!(menu_hide_others,
+    "Hide Others",
+    "隐藏其他应用",
+    "隱藏其他程式");
+message!(menu_show_all,
+    "Show All",
+    "显示全部",
+    "顯示全部");
+message!(menu_edit,
+    "Edit",
+    "编辑",
+    "編輯");
+message!(menu_undo,
+    "Undo",
+    "撤销",
+    "還原");
+message!(menu_redo,
+    "Redo",
+    "重做",
+    "重做");
+message!(menu_cut,
+    "Cut",
+    "剪切",
+    "剪下");
+message!(menu_select_all,
+    "Select All",
+    "全选",
+    "全選");
+message!(menu_window,
+    "Window",
+    "窗口",
+    "視窗");
+message!(menu_minimize,
+    "Minimize",
+    "最小化",
+    "縮到最小");
+message!(menu_zoom,
+    "Zoom",
+    "缩放",
+    "縮放");
+message!(show_main_window,
+    "Show Main Window",
+    "显示主窗口",
+    "顯示主視窗");
+message!(development_build,
+    "Development build",
+    "开发版本",
+    "開發版本");
