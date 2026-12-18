@@ -51,12 +51,14 @@ SteamOS has no C compiler or headers. Do not unlock the read-only system for thi
 
 ```bash
 cargo zigbuild --locked --target x86_64-unknown-linux-gnu.2.31
-cargo zigbuild test --locked --target x86_64-unknown-linux-gnu.2.31
+cargo-zigbuild test --locked --target x86_64-unknown-linux-gnu.2.31
 ```
 
 GPUI is large. A debug build with its tests needs about 5 GB of disk. Point `CARGO_TARGET_DIR` at a volume with room if the home partition is small.
 
 ## Running
+
+The Linux archive contains one executable. Use `./deskpane` for the GUI, `./deskpane --host --help` for Host options, or the compatible `./deskpane-host` symlink. Host selection happens before display initialization. The CLI uses the existing Host state directory by default, separate from the Host started in the GUI. Run only one Host on a given port and state directory.
 
 Start it from the graphical session. To keep a trial apart from real pairings, give it its own profile:
 
