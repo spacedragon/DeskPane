@@ -1,7 +1,7 @@
 //! Synthetic QUIC media path. No paired host, user preference writes or
 //! audible signal. Route negotiation is separately tested and intentionally
 //! excludes loopback, so inject framed data directly into the receiver.
-#![cfg(any(target_os = "macos", windows))]
+#![cfg(any(target_os = "macos", windows, target_os = "linux"))]
 use deskpane_gpui::{bridge::NativeBridge, transport::spawn_iroh_media_receiver};
 use deskpane_iroh::{
     ALPN_V2, Endpoint, RelayMode, iroh::endpoint::presets, media_transport_config,
