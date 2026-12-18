@@ -64,6 +64,15 @@ fn main() {
 
     let cli = CliOptions::parse();
 
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = deskpane_gpui::platform::display::missing() {
+        eprintln!(
+            "deskpane: cannot open a window: {reason}. \
+             Use deskpane-host for a Host without a desktop."
+        );
+        std::process::exit(1);
+    }
+
     #[cfg(windows)]
     let (tray, tray_events) = {
         use deskpane_gpui::platform::tray::{self, Instance};

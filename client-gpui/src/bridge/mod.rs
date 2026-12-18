@@ -385,6 +385,7 @@ impl SharedBridgeState {
     }
 
     /// Queues one decoded frame, dropping the oldest when the queue is full.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     fn push_frame(&self, frame: IncomingFrame) {
         let now = frame.received_at;
         let sequence = frame.sequence;

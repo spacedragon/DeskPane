@@ -1,6 +1,8 @@
 //! Platform differences outside the media bridge: where files live and how
 //! the Host on this computer is reached.
 
+#[cfg(target_os = "linux")]
+pub mod display;
 pub mod local_host;
 mod mock_media;
 pub mod tray;

@@ -207,6 +207,8 @@ fn legacy_hosts_with_unknown_fields_still_load() {
     assert_eq!(data.hosts[0].auth_token, "legacy-token");
 }
 
+// Linux has no video decoder yet.
+#[cfg(any(target_os = "macos", windows))]
 #[tokio::test]
 async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_slot() {
     use deskpane_gpui::bridge::{NativeBridge, format_fourcc};
@@ -765,6 +767,8 @@ async fn live_vm_4k_stream_probe() {
     assert!(last_iosurface);
 }
 
+// Linux has no audio output yet.
+#[cfg(any(target_os = "macos", windows))]
 #[tokio::test]
 async fn end_to_end_iroh_datagram_opus_decodes_via_real_audiotoolbox() {
     use deskpane_gpui::bridge::NativeBridge;
