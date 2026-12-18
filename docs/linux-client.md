@@ -2,7 +2,7 @@
 
 `client-gpui`, the application shared by macOS and Windows, also builds and runs on Linux. It uses GPUI's own Linux platform (`gpui-pre-linux` from the same Zed snapshot as the other backends) with Wayland or X11 and draws through wgpu, normally on Vulkan.
 
-The main window, device list, pairing, connection management, independent terminals and remote video work. Audio, keyboard capture, the panel for the Host on this computer and the tray are not there yet: a session reports that the platform does not support them.
+The main window, device list, pairing, connection management, independent terminals remote video and audio work. Keyboard capture, the panel for the Host on this computer and the tray are not there yet: a session reports that the platform does not support them.
 
 ## Video
 
@@ -11,6 +11,10 @@ The client offers H.264 only and decodes it in software with [OpenH264](https://
 Each picture is converted from full-range BT.601, which every Host sends to this client, to BGRA on up to four threads and drawn as an ordinary GPUI image. The window drops its last picture on close. The vendored GPUI wgpu backend confirms a picture only after submitting a scene containing its atlas tile to the presentation queue. Skipped and failed draws produce no receipt. This measures submission time, not physical scanout. On a Steam Deck a 1280×800 stream at 30 fps costs about 15% of one core in a debug build, and memory stays flat.
 
 OpenH264 built from source is not covered by Cisco's patent licence, which applies only to the binaries Cisco distributes. Check what applies where the program is distributed.
+
+## Audio
+
+Opus and PCM play through the system default output. PulseAudio or PipeWire with PulseAudio compatibility provides libpulse-simple.so.0 at runtime. Without it, the rest of the application still starts. Select the output in desktop settings.
 
 ## Window System Libraries
 
