@@ -2,7 +2,15 @@
 
 `client-gpui`, the application shared by macOS and Windows, also builds and runs on Linux. It uses GPUI's own Linux platform (`gpui-pre-linux` from the same Zed snapshot as the other backends) with Wayland or X11 and draws through wgpu, normally on Vulkan.
 
-This is the first step. The main window, device list, pairing, connection management and independent terminals work. Video, audio, keyboard capture, the panel for the Host on this computer and the tray are not there yet: a session reports that the platform does not support them.
+The main window, device list, pairing, connection management, independent terminals and remote video work. Audio, keyboard capture, the panel for the Host on this computer and the tray are not there yet: a session reports that the platform does not support them.
+
+## Video
+
+The client offers H.264 only and decodes it in software with [OpenH264](https://github.com/cisco/openh264), built from source by the `openh264` crate. Windows and Linux Hosts honour the offer. HEVC, AV1 and hardware decoding (VA-API) are not supported yet.
+
+Each picture is converted from full-range BT.601, which every Host sends to this client, to BGRA on up to four threads and drawn as an ordinary GPUI image. GPUI's wgpu renderer is used unmodified: the window's image atlas drops the previous picture once it is no longer drawn. A picture counts as presented when the window draws it, which is at most a few milliseconds before the compositor receives it. On a Steam Deck a 1280×800 stream at 30 fps costs about 15% of one core in a debug build, and memory stays flat.
+
+OpenH264 built from source is not covered by Cisco's patent licence, which applies only to the binaries Cisco distributes. Check what applies where the program is distributed.
 
 ## Window System Libraries
 

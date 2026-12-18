@@ -207,8 +207,15 @@ fn legacy_hosts_with_unknown_fields_still_load() {
     assert_eq!(data.hosts[0].auth_token, "legacy-token");
 }
 
-// Linux has no video decoder yet.
-#[cfg(any(target_os = "macos", windows))]
+/// Codec and size of the first phase, and the pixel format decoded frames have.
+/// Linux decodes H.264 only, so both phases use it there.
+#[cfg(not(target_os = "linux"))]
+const FIRST_VIDEO: (deskpane_protocol::VideoCodec, u32, u32, &str) =
+    (deskpane_protocol::VideoCodec::Hevc, 640, 360, "420f");
+#[cfg(target_os = "linux")]
+const FIRST_VIDEO: (deskpane_protocol::VideoCodec, u32, u32, &str) =
+    (deskpane_protocol::VideoCodec::H264, 960, 540, "BGRA");
+
 #[tokio::test]
 async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_slot() {
     use deskpane_gpui::bridge::{NativeBridge, format_fourcc};
@@ -222,11 +229,16 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     use std::sync::atomic::{AtomicBool, Ordering};
 
     // Generate real Apple Silicon Hardware VideoToolbox Annex-B keyframes for HEVC & H.264.
-    let hevc_idr = NativeBridge::encode_synthetic_annex_b_for_test(VideoCodec::Hevc, 640, 360)
-        .expect("VideoToolbox synthetic HEVC encode");
+    let (first_codec, first_w, first_h, fourcc) = FIRST_VIDEO;
+    let hevc_idr = if first_codec == VideoCodec::Hevc {
+        NativeBridge::encode_synthetic_annex_b_for_test(VideoCodec::Hevc, 640, 360)
+            .expect("VideoToolbox synthetic HEVC encode")
+    } else {
+        Vec::new()
+    };
     let h264_idr = NativeBridge::encode_synthetic_annex_b_for_test(VideoCodec::H264, 960, 540)
         .expect("VideoToolbox synthetic H.264 encode");
-    assert!(!hevc_idr.is_empty());
+    assert!(first_codec != VideoCodec::Hevc || !hevc_idr.is_empty());
     assert!(!h264_idr.is_empty());
 
     struct TestProducerHandle(Arc<AtomicBool>);
@@ -381,7 +393,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
 
     // 1. Open NetworkVideoSource on stream_id = 0 and start HEVC 640x360 stream over iroh Uni-Streams.
     bridge
-        .open_network_video(0, VideoCodec::Hevc, Some("Test HEVC iroh"))
+        .open_network_video(0, first_codec, Some("Test first codec iroh"))
         .unwrap();
     client.send(WireMessage::v1(MessageBody::StartStream(StartStream {
         policy: None,
@@ -389,7 +401,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
         target: CaptureTarget::Display {
             display_id: "DISPLAY1".into(),
         },
-        codec_prefs: vec![VideoCodec::Hevc],
+        codec_prefs: vec![first_codec],
         max_width: 640,
         max_height: 360,
         scale_factor: 2.0,
@@ -403,7 +415,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
             let _ = frame_wakeup_rx.recv().await;
             let slot_arc = shared_video.primary_slot();
             if let Some(frame) = slot_arc.lock().pending.pop_back() {
-                if frame.width == 640 && frame.height == 360 {
+                if frame.width == first_w && frame.height == first_h {
                     return frame;
                 }
             }
@@ -412,7 +424,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     .await
     .expect("timed out waiting for real VideoToolbox HEVC frame in SharedBridgeState slot 0");
     assert_eq!(decoded_hevc.stream_id, 0);
-    assert_eq!(format_fourcc(decoded_hevc.pixel_format), "420f");
+    assert_eq!(format_fourcc(decoded_hevc.pixel_format), fourcc);
     // Windows decodes on the GPU only once a window has created a device.
     #[cfg(target_os = "macos")]
     assert!(decoded_hevc.has_iosurface);
@@ -445,7 +457,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
         policy: None,
         stream_id: 0,
         target: CaptureTarget::Display { display_id: "DISPLAY1".into() },
-        codec_prefs: vec![VideoCodec::Hevc],
+        codec_prefs: vec![first_codec],
         max_width: 640,
         max_height: 360,
         scale_factor: 2.0,
@@ -504,7 +516,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     .await
     .expect("timed out waiting for real VideoToolbox H.264 frame in SharedBridgeState slot 0");
     assert_eq!(decoded_h264.stream_id, 0);
-    assert_eq!(format_fourcc(decoded_h264.pixel_format), "420f");
+    assert_eq!(format_fourcc(decoded_h264.pixel_format), fourcc);
     #[cfg(target_os = "macos")]
     assert!(decoded_h264.has_iosurface);
     drop(decoded_h264);
