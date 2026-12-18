@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -54,11 +55,11 @@ pub enum SyncModePolicy {
 }
 
 impl SyncModePolicy {
-    pub fn label_zh(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自动",
-            Self::Game => "游戏",
-            Self::Media => "影音",
+            Self::Auto => tr::auto(),
+            Self::Game => tr::scene_game(),
+            Self::Media => tr::scene_media(),
         }
     }
 }
@@ -74,11 +75,11 @@ pub enum EffectiveSyncMode {
 }
 
 impl EffectiveSyncMode {
-    pub fn label_zh(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Office => "办公",
-            Self::Game => "游戏",
-            Self::Media => "影音",
+            Self::Office => tr::scene_office(),
+            Self::Game => tr::scene_game(),
+            Self::Media => tr::scene_media(),
         }
     }
 }
@@ -106,19 +107,19 @@ impl SyncValidity {
         matches!(self, Self::Locked)
     }
 
-    pub fn label_zh(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Locked => "有效",
-            Self::Measuring => "校准中",
-            Self::NoAudio => "无音频",
-            Self::NoVideo => "无画面",
-            Self::StaticVideo => "静态画面",
-            Self::AudioMuted => "已静音",
-            Self::AudioStale => "音频等待",
-            Self::DeviceSwitching => "设备切换",
-            Self::ProtectedDesktop => "受保护桌面",
-            Self::WindowHidden => "窗口隐藏",
-            Self::Disconnected => "未连接",
+            Self::Locked => tr::sync_locked(),
+            Self::Measuring => tr::sync_measuring(),
+            Self::NoAudio => tr::sync_no_audio(),
+            Self::NoVideo => tr::sync_no_video(),
+            Self::StaticVideo => tr::sync_static(),
+            Self::AudioMuted => tr::muted(),
+            Self::AudioStale => tr::sync_audio_stale(),
+            Self::DeviceSwitching => tr::sync_switching(),
+            Self::ProtectedDesktop => tr::sync_protected(),
+            Self::WindowHidden => tr::sync_hidden(),
+            Self::Disconnected => tr::not_connected(),
         }
     }
 }
@@ -173,33 +174,28 @@ pub struct AvSyncSnapshot {
 }
 
 impl AvSyncSnapshot {
-    pub fn mode_badge_zh(&self) -> String {
+    pub fn mode_badge(&self) -> String {
         match self.policy {
-            SyncModePolicy::Auto => format!("自动（{}）", self.effective_mode.label_zh()),
-            SyncModePolicy::Game => "手动（游戏）".to_string(),
-            SyncModePolicy::Media => "手动（影音）".to_string(),
+            SyncModePolicy::Auto => tr::mode_auto(self.effective_mode.label()),
+            SyncModePolicy::Game => tr::mode_manual_game().to_string(),
+            SyncModePolicy::Media => tr::mode_manual_media().to_string(),
         }
     }
 
     /// Concise Chinese performance-overlay line with no underlying library names.
-    pub fn overlay_line_zh(&self) -> String {
-        let mode = self.mode_badge_zh();
-        let state = self.validity.label_zh();
+    pub fn overlay_line(&self) -> String {
+        let mode = self.mode_badge();
+        let state = self.validity.label();
         match (self.validity.is_valid(), self.offset_ms, self.uncertainty_ms) {
             (true, Some(off), Some(unc)) => {
                 let extra = if self.video_hold_ms >= 0.5 || self.audio_extra_ms >= 0.5 {
-                    format!(
-                        "    缓冲 画面 {:.0} ms / 音频 {:.0} ms",
-                        self.video_hold_ms, self.audio_extra_ms
-                    )
+                    tr::stats_buffer(self.video_hold_ms, self.audio_extra_ms)
                 } else {
                     String::new()
                 };
-                format!(
-                    "音画同步 {mode}    时差 {off:+.1} ms (±{unc:.0} ms)    状态 {state}{extra}"
-                )
+                tr::stats_sync(&mode, off, unc, state, &extra)
             }
-            _ => format!("音画同步 {mode}    时差 —    状态 {state}"),
+            _ => tr::stats_sync_unknown(&mode, state),
         }
     }
 }
@@ -934,7 +930,7 @@ mod tests {
         let s = eng.snapshot(t0, 1_000_000_000);
         assert_eq!(s.validity, SyncValidity::Disconnected);
         assert_eq!(s.offset_ms, None);
-        assert!(s.overlay_line_zh().contains("时差 —"));
+        assert!(s.overlay_line().contains("Offset —"));
 
         // Connected, video active, no audio
         eng.on_connected(t0);

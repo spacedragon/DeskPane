@@ -4,6 +4,7 @@
 //! applies the shared admission rules and hands NV12 frames to the renderer:
 //! on the GPU when the device supports decoding, otherwise from memory.
 
+use deskpane_i18n as tr;
 use std::{
     collections::VecDeque,
     mem::ManuallyDrop,
@@ -170,7 +171,7 @@ impl Worker {
             Ok(runtime) => runtime,
             Err(error) => {
                 tracing::error!(%error, "Media Foundation is unavailable");
-                self.signal("error", Some(format!("视频解码不可用：{error}")));
+                self.signal("error", Some(tr::video_decoding_unavailable(&error)));
                 return;
             }
         };

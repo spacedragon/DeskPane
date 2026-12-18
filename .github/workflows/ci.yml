@@ -35,6 +35,9 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
+      - name: Check interface translations
+        run: python3 scripts/check-localization.py
+
       - name: Generate the notices again and compare
         env:
           ABOUT_URL: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz

@@ -1,4 +1,5 @@
 //! Shared selectors for Settings and the in-session control center.
+use deskpane_i18n as tr;
 use gpui_kit::component::{
     Disableable as _,
     slider::{SliderEvent, SliderState},
@@ -100,9 +101,9 @@ pub fn displays(
                         tokens::MUTED_FG
                     }))
                     .child(if ctrl.is_host_connected_for(&host.host_id) {
-                        "未共享显示器 · 请在 Host 开启桌面共享".to_string()
+                        tr::enable_sharing().to_string()
                     } else {
-                        format!("{} · 连接后获取列表", ctrl.display_label_for(host))
+                        tr::display_on_connect(ctrl.display_label_for(host))
                     }),
             )
         })
@@ -153,7 +154,7 @@ pub fn clipboard(
 fn clipboard_switch(surface: Surface, connected: bool, supported: bool, enabled: bool) -> Switch {
     let blocked = connected && !supported;
     Switch::new("clipboard-sync")
-        .accessibility_label(if blocked { "Host 不支持剪贴板同步" } else { "剪贴板同步" })
+        .accessibility_label(if blocked { tr::no_clipboard() } else { tr::sync_clipboard() })
         .checked(enabled && !blocked)
         .color(rgb(0x3B82F6))
         .disabled(blocked || (surface == Surface::Session && !connected))
@@ -174,7 +175,7 @@ pub fn video_sources(controller: &Entity<AppController>, surface: Surface, cx: &
         .when(availability.is_selectable(), |row| {
             let controller = controller.clone();
             row.child(
-                choice("network-video", "网络视频".into(), network, surface).on_click(
+                choice("network-video", tr::network_video().into(), network, surface).on_click(
                     move |_, _, cx| {
                         controller.update(cx, |ctrl, cx| {
                             ctrl.choose_source(surface, None);
@@ -186,9 +187,9 @@ pub fn video_sources(controller: &Entity<AppController>, surface: Surface, cx: &
         })
         .children(ctrl.video_devices.iter().map(|dev| {
             let label = if dev.is_test_pattern {
-                "4K 测试图".to_string()
+                tr::test_pattern().to_string()
             } else if dev.is_external {
-                format!("采集卡 · {}", dev.name)
+                tr::card_name(&dev.name)
             } else {
                 dev.name.clone()
             };

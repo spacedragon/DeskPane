@@ -4,6 +4,7 @@
 //! applies the shared admission rules and turns each picture into the BGRA
 //! image that GPUI draws. Hosts send full-range BT.601 to this client.
 
+use deskpane_i18n as tr;
 use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
@@ -217,7 +218,7 @@ impl Worker {
             if self.size != (0, 0) || self.last_request.is_none() {
                 self.size = (0, 0);
                 self.last_request = Some(Instant::now());
-                self.signal("error", Some(format!("此平台无法解码 {:?}", unit.codec)));
+                self.signal("error", Some(tr::cannot_decode(&unit.codec)));
             }
             return;
         }

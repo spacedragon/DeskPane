@@ -100,7 +100,7 @@ impl WindowsDesktopBackend {
     }
 
     pub fn input_error(&self) -> Option<String> {
-        self.input_failure.lock().unwrap().clone()
+        self.input_failure.lock().unwrap().as_ref().map(|_| "deskpane:input_unavailable".into())
     }
 
     fn warn_if_uipi_blocks_foreground(&self) {

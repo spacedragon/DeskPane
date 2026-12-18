@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 pub mod client;
 pub mod media;
 pub mod terminal;
@@ -67,21 +68,21 @@ pub struct ConnectedTransport {
 
 #[derive(Debug, Error)]
 pub enum TransportError {
-    #[error("连接超时（{timeout_secs}s）：无法连接到 {endpoint}，请检查 Host 是否运行及网络连通性")]
+    #[error("{}", tr::connect_timeout(.timeout_secs, .endpoint))]
     Timeout { endpoint: String, timeout_secs: u64 },
-    #[error("TCP 连接失败 ({endpoint}): {source}")]
+    #[error("{}", tr::tcp_connect_failed(.endpoint, .source))]
     Connect {
         endpoint: String,
         #[source]
         source: std::io::Error,
     },
-    #[error("TLS 证书指纹不匹配：期望 {expected}，实际 {actual}")]
+    #[error("{}", tr::fingerprint_mismatch(.expected, .actual))]
     FingerprintMismatch { expected: String, actual: String },
-    #[error("TLS 握手失败: {0}")]
+    #[error("{}", tr::tls_handshake_failed(.0))]
     TlsHandshake(String),
-    #[error("QUIC 连接失败: {0}")]
+    #[error("{}", tr::quic_connect_failed(.0))]
     Iroh(String),
-    #[error("配置错误: {0}")]
+    #[error("{}", tr::configuration_error(.0))]
     Config(String),
 }
 

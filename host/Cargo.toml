@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/deskpane-i18n",
     "crates/deskpane-iroh",
     "crates/deskpane-protocol",
     "crates/deskpane-media-win",

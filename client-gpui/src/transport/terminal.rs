@@ -2,6 +2,7 @@
 //! saved-identity handshake and asks the Host for output after the last chunk
 //! this tab received. Input is never kept across connections.
 
+use deskpane_i18n as tr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -308,7 +309,7 @@ impl Attempt {
             };
         if !matches_pairing {
             return Err(Failure::Permanent(
-                "主机身份与配对记录不符，已拒绝终端连接".into(),
+                tr::terminal_identity_changed().into(),
             ));
         }
         Ok(connected)
@@ -335,7 +336,7 @@ impl Attempt {
             self.handshake(client_id, &mut reader, &mut writer),
         )
         .await
-        .unwrap_or_else(|_| Err(Failure::Lost("等待 Host 响应终端请求超时".into())))?;
+        .unwrap_or_else(|_| Err(Failure::Lost(tr::terminal_reply_timeout().into())))?;
         // A tab closed during the handshake still has to end the new shell.
         if close_rx.try_recv().is_ok() {
             return self.end_shell(reader, writer).await;
@@ -359,7 +360,7 @@ impl Attempt {
             tokio::select! {
                 result = receive => return result,
                 result = transmit => result?,
-                () = watchdog => return Err(Failure::Lost("终端心跳超时".into())),
+                () = watchdog => return Err(Failure::Lost(tr::terminal_heartbeat_timeout().into())),
             }
         }
         self.end_shell(reader, writer).await
@@ -396,9 +397,9 @@ impl Attempt {
         }));
         write_message(writer, &hello)
             .await
-            .map_err(|error| Failure::Lost(format!("发送终端请求失败: {error}")))?;
+            .map_err(|error| Failure::Lost(tr::terminal_request_failed(&error)))?;
         let outdated =
-            || Failure::Permanent("此 Host 版本不支持独立终端，请升级 Host".into());
+            || Failure::Permanent(tr::terminal_needs_upgrade().into());
         match read_message(reader).await {
             Ok(Some(message)) => match message.body {
                 // A Host that predates terminals ignores the request and
@@ -410,8 +411,8 @@ impl Attempt {
                 MessageBody::Error(error) => Err(Failure::Refused(error.code, error.message)),
                 _ => Err(outdated()),
             },
-            Ok(None) => Err(Failure::Lost("Host 在握手期间关闭了连接".into())),
-            Err(error) => Err(Failure::Lost(format!("读取 Host 响应失败: {error}"))),
+            Ok(None) => Err(Failure::Lost(tr::terminal_closed_handshake().into())),
+            Err(error) => Err(Failure::Lost(tr::terminal_read_failed(&error))),
         }
     }
 
@@ -423,8 +424,8 @@ impl Attempt {
         loop {
             let message = match read_message(reader).await {
                 Ok(Some(message)) => message,
-                Ok(None) => return Err(Failure::Lost("Host 已关闭终端连接".into())),
-                Err(error) => return Err(Failure::Lost(format!("终端连接中断: {error}"))),
+                Ok(None) => return Err(Failure::Lost(tr::terminal_closed_by_host().into())),
+                Err(error) => return Err(Failure::Lost(tr::terminal_connection_lost(&error))),
             };
             match message.body {
                 MessageBody::TerminalOutput(output) => {
@@ -485,7 +486,7 @@ impl Attempt {
             };
             write_message(writer, &message)
                 .await
-                .map_err(|error| Failure::Lost(format!("终端发送失败: {error}")))?;
+                .map_err(|error| Failure::Lost(tr::terminal_send_failed(&error)))?;
             self.queued_input.fetch_sub(input, Ordering::SeqCst);
         }
     }

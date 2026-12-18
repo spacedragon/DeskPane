@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 // A separate, per-request window. Never use the tray's mutable selection or
 // command-line arguments as authority to grant a pairing.
 use super::*;
@@ -202,27 +203,24 @@ unsafe fn paint(hwnd: HWND) {
                 style,
             )
         };
-        line(16, 32, "允许这台设备远程控制电脑吗？", 20, INK, 1);
+        line(16, 32, tr::review_title(), 20, INK, 1);
         if let Some((_, name)) = &s.pending {
-            line(56, 26, &format!("申请设备   {name}"), 16, INK, 1);
+            line(56, 26, &tr::request_device(name), 16, INK, 1);
         }
         line(
             84,
             22,
-            &format!(
-                "设备标识   {}",
-                s.peer_key.as_deref().unwrap_or("旧版配对码申请")
-            ),
+            &tr::device_id(s.peer_key.as_deref().unwrap_or(tr::legacy_code())),
             13,
             MUTED,
             0,
         );
         if let Some(tag) = &s.comparison {
-            line(110, 42, &format!("核对标识   {tag}"), 23, BLUE, 1);
+            line(110, 42, &tr::verification_code(tag), 23, BLUE, 1);
             line(
                 151,
                 23,
-                "请与发起端核对。不一致或不认识的申请请拒绝。",
+                tr::verify_warning(),
                 14,
                 INK,
                 0,
@@ -231,7 +229,7 @@ unsafe fn paint(hwnd: HWND) {
             line(
                 115,
                 48,
-                "已验证一次性配对码。请确认是你发起的申请。",
+                tr::verified_code(),
                 15,
                 BLUE,
                 1,
@@ -240,7 +238,7 @@ unsafe fn paint(hwnd: HWND) {
         line(
             181,
             24,
-            "允许后，该设备可远控所有用户、登录屏幕和管理员桌面。",
+            tr::all_users(),
             14,
             RED,
             0,
@@ -248,7 +246,7 @@ unsafe fn paint(hwnd: HWND) {
         line(
             205,
             22,
-            "设备将被记住，以后连接无需再次批准。",
+            tr::remember_device(),
             14,
             MUTED,
             0,
@@ -256,7 +254,7 @@ unsafe fn paint(hwnd: HWND) {
         line(
             229,
             22,
-            &format!("还剩 {} 秒 · 超时自动失效", s.approval_seconds),
+            &tr::expires_auto(s.approval_seconds),
             13,
             MUTED,
             0,
@@ -290,11 +288,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             };
             card(d.hDC, d.rcItem, bg, BORDER, scale / 8);
             let name = if !allow {
-                "拒绝"
+                tr::deny()
             } else if elevated {
-                "允许配对"
+                tr::allow_pairing()
             } else {
-                "以管理员身份审核…"
+                tr::review_admin()
             };
             text(d.hDC, d.rcItem, name, 16 * scale / 96, fg, 3);
             return 1;
@@ -395,7 +393,7 @@ unsafe fn create() -> Result<HWND> {
     let hwnd = CreateWindowExW(
         EXT,
         class.as_ptr(),
-        wide("DeskPane · 配对请求").as_ptr(),
+        wide(tr::pair_request_title()).as_ptr(),
         STYLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -411,13 +409,13 @@ unsafe fn create() -> Result<HWND> {
     }
     let elevated = CURRENT.with_borrow(|v| v.as_ref().unwrap().admin);
     for (id, name) in [
-        (DENY, "拒绝"),
+        (DENY, tr::deny()),
         (
             APPROVE,
             if elevated {
-                "允许配对"
+                tr::allow_pairing()
             } else {
-                "以管理员身份审核…"
+                tr::review_admin()
             },
         ),
     ] {
@@ -498,7 +496,7 @@ mod tests {
         let s = Snapshot {
             enabled: true,
             approval_seconds: 30,
-            pending: Some(("fake".into(), "模拟设备".repeat(12))),
+            pending: Some(("fake".into(), "Sample device".repeat(12))),
             comparison: Some("ABCD 1234".into()),
             ..Snapshot::default()
         };

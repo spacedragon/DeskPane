@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 mod device;
 use super::preferences::Surface;
 use std::collections::HashMap;
@@ -493,9 +494,9 @@ impl AppController {
         if selected_link.is_connected() && !self.desktop_access.available {
             return NetworkVideoAvailability::Unavailable {
                 reason: if matches!(selected_link, HostLink::Connected { transport: TransportKind::Iroh, .. }) {
-                    "Host 未共享桌面。请在 Host 开启共享后重新连接"
+                    tr::no_shared_desktop_reconnect()
                 } else {
-                    "Host 未共享桌面。请用连接码（Ticket）配对，并在 Host 开启共享"
+                    tr::no_shared_desktop_pair()
                 }.into(),
             };
         }
@@ -517,65 +518,74 @@ impl AppController {
         self.video_router.is_armed_network_standby(&avail)
     }
 
-    pub fn main_audio_summary_zh(&self) -> String {
+    pub fn main_audio_summary(&self) -> String {
         if self.audio_snapshot.is_network_audio() {
-            return self.audio_snapshot.summary_zh();
+            return self.audio_snapshot.summary();
         }
         if self.is_network_video_selected() {
             if self.current_host_link_for_selected().is_connecting() || self.network_video_active()
             {
-                return "网络音频 48 kHz · 正在启动…".to_string();
+                return tr::net_audio_starting_main().to_string();
             }
-            return "网络音频 48 kHz · 进入桌面自动启用".to_string();
+            return tr::net_audio_on_open().to_string();
         }
-        self.audio_snapshot.summary_zh()
+        self.audio_snapshot.summary()
     }
 
-    pub fn main_audio_detail_zh(&self) -> String {
+    pub fn main_audio_detail(&self) -> String {
         if self.audio_snapshot.is_network_audio() {
-            return self.audio_snapshot.detail_zh();
+            return self.audio_snapshot.detail();
         }
         if self.is_network_video_selected() {
             if self.current_host_link_for_selected().is_connecting() || self.network_video_active()
             {
-                return "48 kHz · 正在启动…".to_string();
+                return tr::audio_starting_main().to_string();
             }
-            return "48 kHz · 进入桌面自动启用".to_string();
+            return tr::audio_on_open().to_string();
         }
-        self.audio_snapshot.summary_zh()
+        self.audio_snapshot.summary()
     }
 
-    pub fn session_audio_summary_zh(&self) -> String {
+    pub fn session_audio_summary(&self) -> String {
         if self.audio_snapshot.is_network_audio() {
-            return self.audio_snapshot.summary_zh();
+            return self.audio_snapshot.summary();
         }
         if self.is_network_video_selected() {
             if self.lifecycle.host_link.is_connecting() || self.network_video_active() {
-                return "网络音频 48 kHz · 启动中…".to_string();
+                return tr::net_audio_starting().to_string();
             }
-            return "网络音频 48 kHz · 连接后启用".to_string();
+            return tr::net_audio_on_connect().to_string();
         }
-        self.audio_snapshot.summary_zh()
+        self.audio_snapshot.summary()
     }
 
-    pub fn session_audio_detail_zh(&self) -> String {
+    pub fn session_audio_detail(&self) -> String {
         if self.audio_snapshot.is_network_audio() {
-            return self.audio_snapshot.detail_zh();
+            return self.audio_snapshot.detail();
         }
         if self.is_network_video_selected() {
             if self.lifecycle.host_link.is_connecting() || self.network_video_active() {
-                return "48 kHz · 启动中…".to_string();
+                return tr::audio_starting().to_string();
             }
-            return "48 kHz · 连接后启用".to_string();
+            return tr::audio_on_connect().to_string();
         }
-        self.audio_snapshot.summary_zh()
+        self.audio_snapshot.summary()
     }
 
     fn armed_network_video_signal() -> VideoSignal {
         VideoSignal::NoSignal {
-            device_name: Some("网络视频".to_string()),
-            reason: Some("已选网络视频，进入桌面后开始 4K60 串流".to_string()),
+            device_name: Some(tr::network_video().to_string()),
+            reason: Some(tr::network_video_armed().to_string()),
         }
+    }
+
+    pub fn language(&self) -> &str {
+        &self.prefs.language
+    }
+
+    pub fn set_language(&mut self, tag: &str) {
+        self.prefs.language = tag.to_owned();
+        self.save_preferences();
     }
 
     fn save_preferences(&self) {
@@ -817,14 +827,14 @@ impl AppController {
     pub(super) fn display_label_for(&self, host: &PairedHostRecord) -> String {
         let displays = self.displays_for(host);
         if displays.is_empty() && self.is_host_connected_for(&host.host_id) {
-            return "未共享显示器".into();
+            return tr::no_shared_display().into();
         }
         let selected = self.display_id_for(host);
         let index = displays.iter().position(|d| Some(d.id.as_str()) == selected).unwrap_or(0);
         if let Some(display) = displays.get(index) {
             return crate::transport::client::format_display_label(index, display);
         }
-        selected.map_or_else(|| "默认显示器".to_string(), |id| format!("显示器 ({id})"))
+        selected.map_or_else(|| tr::default_display().to_string(), |id| tr::display_id(id))
     }
 
     pub fn release_hint_visible(&self) -> bool {
@@ -969,12 +979,12 @@ impl AppController {
         if !self.video_signal.has_signal() {
             let dev_name = if self.video_router.network_video_active {
                 self.session_host()
-                    .map(|h| format!("网络视频 · {}", h.host_name))
-                    .unwrap_or_else(|| "网络视频".to_string())
+                    .map(|h| tr::network_video_from(&h.host_name))
+                    .unwrap_or_else(|| tr::network_video().to_string())
             } else {
                 self.active_video_device()
                     .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "采集卡".to_string())
+                    .unwrap_or_else(|| tr::capture_card().to_string())
             };
             self.video_signal = VideoSignal::Signal {
                 device_name: dev_name,
@@ -1098,7 +1108,7 @@ impl AppController {
         } else if self.stream.rejected != Some(h.epoch) {
             self.stream.rejected = Some(h.epoch);
             self.reset_video(None, h.input_epoch);
-            self.network_video_status_note = Some("画面暂时停滞，正在恢复…".into());
+            self.network_video_status_note = Some(tr::picture_stalled().into());
         }
         self.host_client.send(WireMessage::v1(MessageBody::RequestIdr(RequestIdr {
             stream_id: 0,
@@ -1271,10 +1281,7 @@ impl AppController {
                     self.resume_on_canvas_click = true;
                     self.push_session_toast(
                         NoticeLevel::Info,
-                        format!(
-                            "已通过 {} 释放键鼠控制，点击画面可重新进入控制",
-                            super::chrome::RELEASE_LABEL
-                        ),
+                        tr::input_released(super::chrome::RELEASE_LABEL),
                     );
                 }
                 "toggle_fullscreen" => {
@@ -1349,7 +1356,7 @@ impl AppController {
             "active" => VideoSignal::Signal {
                 device_name: snap
                     .device_name
-                    .unwrap_or_else(|| "采集卡".to_string()),
+                    .unwrap_or_else(|| tr::capture_card().to_string()),
                 width: snap.width.unwrap_or(0),
                 height: snap.height.unwrap_or(0),
                 fps: snap.fps.unwrap_or(60.0),
@@ -1389,7 +1396,7 @@ impl AppController {
                 if self.session_host_id() != Some(&host_id) || !self.lifecycle.on_host_connecting(&host_id) {
                     return;
                 }
-                self.push_notice(NoticeLevel::Info, format!("正在连接 Host {address}…"));
+                self.push_notice(NoticeLevel::Info, tr::connecting_to_host(&address));
             }
             HostClientEvent::Connected {
                 host_id,
@@ -1435,7 +1442,7 @@ impl AppController {
                     .insert(host_id.clone(), welcome.displays);
                 if self.awaiting_desktop && !self.desktop_access.available {
                     self.exit_desktop_session("no_shared_display", cx);
-                    self.push_notice(NoticeLevel::Info, "Host 未共享桌面。可单独打开终端，需 Host 授权".into());
+                    self.push_notice(NoticeLevel::Info, tr::no_shared_desktop_terminal().into());
                     return;
                 }
 
@@ -1514,11 +1521,11 @@ impl AppController {
                     .hosts
                     .iter()
                     .find(|h| h.host_id == host_id)
-                    .map(|h| h.connection_path_label_zh())
-                    .unwrap_or_else(|| transport.label_zh());
+                    .map(|h| h.connection_path_label())
+                    .unwrap_or_else(|| transport.label());
                 self.push_notice(
                     NoticeLevel::Success,
-                    format!("已连接到 {} ({path_label})", welcome.host_name),
+                    tr::connected_to(&welcome.host_name, path_label),
                 );
                 match self.video_router.on_host_connected(
                     transport,
@@ -1532,7 +1539,7 @@ impl AppController {
                     HostConnectedVideoAction::WarnHostUnsupported => {
                         self.push_session_toast(
                             NoticeLevel::Warning,
-                            "已连接 Host，但当前 Host 未启用网络视频串流能力",
+                            tr::connected_no_network_video(),
                         );
                         self.sync_native_control_hooks();
                     }
@@ -1575,7 +1582,7 @@ impl AppController {
                 if !cs.active {
                     self.push_session_toast(
                         NoticeLevel::Warning,
-                        format!("远端暂停了键鼠控制 ({})", cs.reason),
+                        tr::remote_paused_input(tr::peer_message(&cs.reason)),
                     );
                 }
                 self.sync_native_control_hooks();
@@ -1680,7 +1687,7 @@ impl AppController {
                             if self.stream.legacy {
                                 self.push_session_toast(
                                     NoticeLevel::Warning,
-                                    "请更新主机端后再使用网络画面控制",
+                                    tr::update_host_for_control(),
                                 );
                             }
                             self.network_video_status_note = None;
@@ -1697,14 +1704,16 @@ impl AppController {
                         VideoStreamState::Unsupported => {
                             let reason = status
                                 .reason
-                                .unwrap_or_else(|| "Host 不支持当前视频流模式".to_string());
+                                .map(|s| tr::peer_message(&s).to_owned())
+                                .unwrap_or_else(|| tr::video_mode_unsupported().to_string());
                             self.network_video_status_note = Some(reason.clone());
                             self.push_session_toast(NoticeLevel::Warning, reason);
                         }
                         VideoStreamState::Error => {
                             let reason = status
                                 .reason
-                                .unwrap_or_else(|| "网络视频编码器异常".to_string());
+                                .map(|s| tr::peer_message(&s).to_owned())
+                                .unwrap_or_else(|| tr::video_encoder_fault().to_string());
                             self.network_video_status_note = Some(reason.clone());
                             self.push_session_toast(NoticeLevel::Error, reason);
                         }
@@ -1738,8 +1747,8 @@ impl AppController {
                     self.actual_audio = if status.state == AudioStreamState::Running {
                         status.codec.map(|codec| {
                             let channels = match status.channels {
-                                Some(2) => "双声道",
-                                Some(1) => "单声道",
+                                Some(2) => tr::stereo(),
+                                Some(1) => tr::mono(),
                                 _ => "",
                             };
                             format!("{} · {} kHz {channels} · {} kbps", codec.label(),
@@ -1754,7 +1763,8 @@ impl AppController {
                     self.actual_audio = None;
                     let reason = status
                         .reason
-                        .unwrap_or_else(|| "Host 不支持网络音频流".to_string());
+                        .map(|s| tr::peer_message(&s).to_owned())
+                        .unwrap_or_else(|| tr::network_audio_unsupported().to_string());
                     self.network_audio_status_note = Some(reason.clone());
                     self.push_session_toast(NoticeLevel::Warning, reason);
                 }
@@ -1762,7 +1772,8 @@ impl AppController {
                     self.actual_audio = None;
                     let reason = status
                         .reason
-                        .unwrap_or_else(|| "远端网络音频采集异常".to_string());
+                        .map(|s| tr::peer_message(&s).to_owned())
+                        .unwrap_or_else(|| tr::network_audio_fault().to_string());
                     self.network_audio_status_note = Some(reason.clone());
                     self.push_session_toast(NoticeLevel::Warning, reason);
                 }
@@ -1783,8 +1794,8 @@ impl AppController {
                 }
             }
             HostClientEvent::HostError { message, fatal } => {
-                self.push_notice(NoticeLevel::Error, format!("Host 错误: {message}"));
-                self.push_session_toast(NoticeLevel::Error, format!("Host 错误: {message}"));
+                self.push_notice(NoticeLevel::Error, tr::host_error(&message));
+                self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
                 if fatal && self.lifecycle.session_open {
                     if let Some(host_id) = self
                         .lifecycle
@@ -1854,7 +1865,7 @@ impl AppController {
                     if let Some(hid) = failed_host_id {
                         self.last_connect_error = Some((hid, reason.clone()));
                     }
-                    let toast_msg = format!("连接 {host_name} 失败：{reason}");
+                    let toast_msg = tr::connect_failed_to(host_name, &reason);
                     self.push_notice(NoticeLevel::Warning, toast_msg.clone());
                     self.push_session_toast(NoticeLevel::Error, toast_msg);
                 }
@@ -1866,9 +1877,7 @@ impl AppController {
             }
             HostClientEvent::PairWaiting(id, tag) => {
                 if self.pair_generation == id && self.pairing_in_progress {
-                    self.pairing_status = Some(Ok(format!(
-                        "核对标识  {tag}  ·  请在主机弹窗或托盘「查看申请」核对，标识一致再允许"
-                    )));
+                    self.pairing_status = Some(Ok(tr::compare_tag(&tag)));
                 }
             }
             HostClientEvent::PairFinished(id, res) => {
@@ -1891,40 +1900,41 @@ impl AppController {
         if !outcome.approved {
             let reason = match outcome.reason.as_deref() {
                 Some(deskpane_iroh::approval::ROUTE_PENDING) => {
-                    "直连路径尚未就绪，申请未送审，请稍后重新发现设备"
+                    tr::route_pending()
                 }
                 Some(deskpane_iroh::approval::ROUTE_INVALID) => {
-                    "无法验证同网段直连，申请未送审，请检查两台设备的网络"
+                    tr::route_invalid()
                 }
                 Some(deskpane_iroh::approval::ROUTE_CHANGED) => {
-                    "直连地址已变化，配对已取消，请重新发现设备"
+                    tr::route_changed()
                 }
                 Some(deskpane_iroh::approval::REQUEST_INVALID) => {
-                    "主机未收到有效的配对申请，请检查网络后重新申请"
+                    tr::request_invalid()
                 }
-                Some("pairing_rejected_by_host") => "对方拒绝了配对申请，请先联系对方",
+                Some("pairing_rejected_by_host") => tr::pairing_rejected(),
                 Some("pairing_approval_timeout") => {
-                    "等待批准超时，请重新申请并在 30 秒内通过主机弹窗或托盘「查看申请」核对"
+                    tr::approval_timeout()
                 }
                 Some("pairing_approval_unavailable") => {
-                    "Windows 暂时无法审核，请确认已登录且 DeskPane 托盘正在运行"
+                    tr::approval_unavailable()
                 }
-                Some("pairing_cancelled") => "申请已取消，请重新发起配对",
-                Some("pairing_busy") => "主机忙、已信任此设备或申请过于频繁，请先检查设备列表，稍后再试",
-                Some("pairing_save_failed") => "Host 未能保存配对，请检查主机后重试",
-                Some("pairing_code_invalid_or_expired") => "配对码错误或已失效，请重新获取",
-                _ => "配对未完成，请核对 Host 的提示",
+                Some("pairing_cancelled") => tr::request_cancelled(),
+                Some("pairing_busy") => tr::pairing_busy(),
+                Some("pairing_save_failed") => tr::pairing_save_failed(),
+                Some("pairing_code_invalid_or_expired") => tr::pairing_code_invalid(),
+                Some(text) => text,
+                _ => tr::pairing_incomplete(),
             }.to_string();
             self.pairing_status = Some(Err(reason.clone()));
             self.push_notice(NoticeLevel::Warning, reason);
             return;
         }
         let Some(token) = outcome.auth_token.filter(|t| !t.is_empty()) else {
-            self.pairing_status = Some(Err("Host 未返回授权令牌".to_string()));
+            self.pairing_status = Some(Err(tr::no_auth_token().to_string()));
             return;
         };
         let Some((address, port)) = self.pending_pair_target.take() else {
-            self.pairing_status = Some(Err("配对请求已失效".into()));
+            self.pairing_status = Some(Err(tr::pairing_request_stale().into()));
             return;
         };
 
@@ -1951,17 +1961,14 @@ impl AppController {
                 self.select_host(record.host_id.clone());
                 self.last_connect_error = None;
                 let _ = self.lifecycle.on_host_paired(&record.host_id);
-                self.pairing_status = Some(Ok(format!(
-                    "已成功配对 {}，点击「进入桌面」即可自动连接",
-                    record.host_name
-                )));
+                self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
                 self.push_notice(
                     NoticeLevel::Success,
-                    format!("已配对新设备 {}（进入桌面时自动连接）", record.host_name),
+                    tr::paired_new_device(&record.host_name),
                 );
             }
             Err(e) => {
-                self.pairing_status = Some(Err(format!("保存配对信息失败: {e}")));
+                self.pairing_status = Some(Err(tr::pairing_store_failed(&e)));
             }
         }
     }
@@ -2098,7 +2105,7 @@ impl AppController {
         self.host_supports_audio_stream = false;
         if matches!(cmd, Some(SessionCommand::DisconnectHost { .. })) {
             self.host_client.disconnect();
-            self.push_notice(NoticeLevel::Info, "已退出桌面并断开 Host 连接".to_string());
+            self.push_notice(NoticeLevel::Info, tr::left_desktop().to_string());
         } else {
             self.host_client.disconnect();
         }
@@ -2179,7 +2186,7 @@ impl AppController {
         else {
             self.push_notice(
                 NoticeLevel::Info,
-                "请先配对一台 Host，再打开独立终端".to_string(),
+                tr::pair_before_terminal().to_string(),
             );
             cx.notify();
             return;
@@ -2205,7 +2212,7 @@ impl AppController {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(720.0), px(480.0))),
             titlebar: Some(TitlebarOptions {
-                title: Some(format!("DeskPane 终端 · {}", host.host_name).into()),
+                title: Some(tr::terminal_window_title(&host.host_name).into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -2293,7 +2300,7 @@ impl AppController {
             self.prefs.video_limits_mbps.remove(host_id);
             self.prefs.host_profiles.remove(host_id);
             self.save_preferences();
-            self.push_notice(NoticeLevel::Info, "已取消配对该设备".to_string());
+            self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
         }
     }
 
@@ -2402,8 +2409,8 @@ impl AppController {
 
         let host_label = self
             .session_host()
-            .map(|h| format!("网络视频 · {}", h.host_name))
-            .unwrap_or_else(|| "网络视频".to_string());
+            .map(|h| tr::network_video_from(&h.host_name))
+            .unwrap_or_else(|| tr::network_video().to_string());
         self.current_frame = None;
         self.render_fps = 0.0;
         self.render_fps_frames = 0;
@@ -2507,7 +2514,7 @@ impl AppController {
                 } else {
                     self.push_notice(
                         NoticeLevel::Info,
-                        "已选择网络视频，进入桌面后自动开始 4K60 串流与网络音频".to_string(),
+                        tr::network_video_chosen().to_string(),
                     );
                 }
                 self.sync_native_control_hooks();
@@ -2585,7 +2592,7 @@ impl AppController {
     pub fn set_control_state(&mut self, desired: ControlState) {
         self.resume_on_canvas_click = false;
         if desired == ControlState::Controlling && self.host_link().is_connected() && !self.desktop_access.input {
-            self.push_session_toast(NoticeLevel::Warning, "当前 Host 未开放键鼠控制");
+            self.push_session_toast(NoticeLevel::Warning, tr::host_input_disabled());
             return;
         }
         let selected_id = self.session_host_id().map(str::to_owned);
@@ -2594,7 +2601,7 @@ impl AppController {
                 self.release_hint_until = None;
                 self.push_session_toast(
                     NoticeLevel::Warning,
-                    "尚未配对 Host，请先在主窗口配对后再开启键鼠控制",
+                    tr::pair_before_control(),
                 );
             }
             Some(SessionCommand::ConnectHost(host_id)) => {
@@ -2652,7 +2659,7 @@ impl AppController {
             return;
         }
         self.host_client.send_batch(msgs);
-        self.push_session_toast(NoticeLevel::Info, "已发送 Ctrl + Alt + Del");
+        self.push_session_toast(NoticeLevel::Info, tr::sent_ctrl_alt_del());
     }
 
     pub fn toggle_active_fullscreen(cx: &mut App) {
@@ -2784,9 +2791,9 @@ impl AppController {
             started_at_unix: started_unix,
             duration_secs,
             mode_label: if self.session_mode_was_control {
-                "键鼠控制".to_string()
+                "control".to_string()
             } else {
-                "仅观看".to_string()
+                "view_only".to_string()
             },
         };
         self.history_store.record(entry);
@@ -2795,9 +2802,9 @@ impl AppController {
 
     pub fn open_or_focus_session_window(&mut self, control_mode: ControlState, cx: &mut Context<Self>) {
         if !self.selected_is_live() {
-            self.push_notice(NoticeLevel::Info, "请先退出当前会话，再进入另一台设备".into());
+            self.push_notice(NoticeLevel::Info, tr::leave_session_first().into());
             self.focus_session_window(cx);
-            self.push_session_toast(NoticeLevel::Info, "请先退出当前会话，再进入另一台设备");
+            self.push_session_toast(NoticeLevel::Info, tr::leave_session_first());
             cx.notify();
             return;
         }
@@ -2816,7 +2823,7 @@ impl AppController {
                     Some(SessionCommand::PromptPairing) => {
                         self.push_notice(
                             NoticeLevel::Info,
-                            "请先配对一台 Host，或点击「仅观看」预览采集卡画面".to_string(),
+                            tr::pair_or_view().to_string(),
                         );
                         return;
                     }
@@ -2898,7 +2905,7 @@ impl AppController {
             // and the system power and thermal limits are left intact.
             inactive_frame_interval: None,
             titlebar: Some(super::chrome::title_bar(
-                "DeskPane 远程会话",
+                tr::session_window_title(),
                 point(px(14.0), px(14.0)),
             )),
             show: !super::chrome::hidden(),

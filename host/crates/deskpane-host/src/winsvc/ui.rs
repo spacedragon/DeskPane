@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use super::*;
 mod bar;
 pub(super) mod review;
@@ -80,14 +81,14 @@ impl View {
     }
     fn status(&self) -> &'static str {
         match self.status {
-            _ if self.error => "无法查询服务",
-            None => "服务未安装",
-            Some(false) => "服务已停止",
-            Some(true) if self.snapshot.is_none() => "等待桌面代理",
-            _ if !self.enabled() => "远程控制已暂停",
-            _ if self.active() => "本机被控中",
-            _ if self.terminals() != 0 => "远程终端使用中",
-            _ => "服务运行中 · 等待连接",
+            _ if self.error => tr::query_failed(),
+            None => tr::service_missing(),
+            Some(false) => tr::service_stopped(),
+            Some(true) if self.snapshot.is_none() => tr::waiting_agent(),
+            _ if !self.enabled() => tr::control_paused(),
+            _ if self.active() => tr::now_controlled(),
+            _ if self.terminals() != 0 => tr::terminal_active(),
+            _ => tr::service_waiting(),
         }
     }
     fn scale(&self, v: i32) -> i32 {
@@ -110,54 +111,54 @@ impl View {
             (
                 GENERATE,
                 if code {
-                    "重新生成"
+                    tr::generate_again()
                 } else {
-                    "生成配对码"
+                    tr::generate_code()
                 },
                 self.rect(44, 300, 128, 36),
                 can_pair,
             ),
-            (COPY, "复制配对信息", self.rect(184, 300, 160, 36), code),
+            (COPY, tr::copy_pairing_info(), self.rect(184, 300, 160, 36), code),
             (
                 ADDRESS,
-                "复制地址",
+                tr::copy_address(),
                 self.rect(348, 348, 104, 32),
                 s.is_some_and(|s| s.addresses.lan.is_some()),
             ),
             (
                 TICKET,
-                "复制 Ticket",
+                tr::copy_ticket_tray(),
                 self.rect(348, 390, 104, 32),
                 s.is_some_and(|s| s.addresses.ticket.is_some()),
             ),
             (
                 TOGGLE,
                 if can_pair {
-                    "断开并暂停控制"
+                    tr::disconnect_pause()
                 } else {
-                    "允许远程控制"
+                    tr::allow_remote_control()
                 },
                 self.rect(646, if self.connected() { 132 } else { 110 }, 170, 40),
                 s.is_some(),
             ),
             (
                 COLLAPSE,
-                "收起为悬浮条",
+                tr::collapse_bar(),
                 self.rect(500, 84, 134, 40),
                 self.active(),
             ),
             (
                 DISCONNECT,
-                "立即断开",
+                tr::disconnect_now(),
                 self.rect(646, 84, 170, 40),
                 self.connected(),
             ),
             (
                 CLIPBOARD,
                 if s.is_some_and(|s| s.clipboard_allowed) {
-                    "关闭剪贴板同步"
+                    tr::disable_clipboard()
                 } else {
-                    "允许剪贴板同步"
+                    tr::allow_clipboard()
                 },
                 self.rect(520, 470, 170, 36),
                 s.is_some(),
@@ -165,34 +166,34 @@ impl View {
             (
                 START,
                 match self.status {
-                    None => "安装并启动服务",
-                    Some(true) => "停止服务",
-                    Some(false) => "启动服务",
+                    None => tr::install_start(),
+                    Some(true) => tr::stop_service(),
+                    Some(false) => tr::start_service(),
                 },
                 self.rect(520, 300, 170, 36),
                 !self.error,
             ),
             (
                 REMOVE,
-                "卸载服务",
+                tr::uninstall_service(),
                 self.rect(702, 300, 114, 36),
                 self.status.is_some(),
             ),
-            (DENY, "拒绝", self.rect(520, 458, 122, 36), pending),
-            (APPROVE, "查看申请", self.rect(654, 458, 162, 36), pending),
+            (DENY, tr::deny(), self.rect(520, 458, 122, 36), pending),
+            (APPROVE, tr::review_request(), self.rect(654, 458, 162, 36), pending),
             (
                 COMPACT,
                 if self.compact {
-                    "✓ 被控时默认收起为悬浮条"
+                    tr::auto_bar_checked()
                 } else {
-                    "被控时默认收起为悬浮条"
+                    tr::auto_bar()
                 },
                 self.rect(520, 425, 296, 34),
                 s.is_some(),
             ),
             (
                 TERMINALS,
-                "终端权限",
+                tr::terminal_permission(),
                 self.rect(730, 389, 86, 32),
                 s.is_some_and(|s| !s.devices.is_empty()),
             ),
@@ -286,8 +287,8 @@ unsafe fn pairing_notice(hwnd: HWND, pending: bool) {
     icon.uFlags = NIF_INFO;
     if pending {
         icon.dwInfoFlags = NIIF_INFO;
-        let title = wide("DeskPane · 配对请求");
-        let body = wide("请打开「查看申请」核对两端标识。仅在确认设备后允许配对。");
+        let title = wide(tr::pair_request_title());
+        let body = wide(tr::pair_request_hint());
         icon.szInfoTitle[..title.len()].copy_from_slice(&title);
         icon.szInfo[..body.len()].copy_from_slice(&body);
     }
@@ -365,18 +366,18 @@ unsafe fn menu(hwnd: HWND) {
     if let Some(iroh) = v.snapshot.as_ref().and_then(|s| s.iroh.as_ref()) {
         item(
             0,
-            &format!("网络连接 · {}", format_iroh_summary(iroh)),
+            &tr::network_summary(format_iroh_summary(iroh)),
             MF_GRAYED,
         );
     }
     item(0, "", MF_SEPARATOR);
     if v.installed_ui && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()) {
-        item(APPROVE, "查看申请…", 0);
+        item(APPROVE, tr::review_action(), 0);
     }
-    item(OPEN, "打开 DeskPane", 0);
+    item(OPEN, tr::open_app(), 0);
     SetMenuDefaultItem(menu, OPEN as _, 0);
     if v.snapshot.as_ref().is_some_and(|s| s.code.is_some()) {
-        item(COPY_CODE, "复制配对码", 0);
+        item(COPY_CODE, tr::copy_code(), 0);
     }
     for (id, name, _, enabled) in v.buttons() {
         if matches!(id, DENY | APPROVE | COLLAPSE | COMPACT | TERMINALS)
@@ -391,9 +392,9 @@ unsafe fn menu(hwnd: HWND) {
         item(
             id,
             match id {
-                TOGGLE => "允许远程控制",
-                DISCONNECT => "断开所有连接",
-                CLIPBOARD => "允许剪贴板同步",
+                TOGGLE => tr::allow_remote_control(),
+                DISCONNECT => tr::disconnect_all(),
+                CLIPBOARD => tr::allow_clipboard(),
                 _ => name,
             },
             if !enabled {
@@ -412,16 +413,16 @@ unsafe fn menu(hwnd: HWND) {
             menu,
             MF_POPUP,
             device_menu(&v) as usize,
-            wide("独立终端权限").as_ptr(),
+            wide(tr::independent_terminal_access()).as_ptr(),
         );
     }
     item(
         COMPACT,
-        "被控时默认收起为悬浮条",
+        tr::auto_bar(),
         if v.compact { MF_CHECKED } else { 0 },
     );
     item(0, "", MF_SEPARATOR);
-    item(EXIT, "退出托盘", 0);
+    item(EXIT, tr::quit_tray(), 0);
     popup(hwnd, menu);
 }
 
@@ -465,10 +466,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         _ if id >= DEVICE => {
             let device = s.devices.get(id - DEVICE).ok_or_else(denied)?;
             if device.terminal {
-                if confirm(&format!(
-                    "取消设备「{}」的终端权限？它已打开的终端会立即关闭。",
-                    device.name
-                )) {
+                if confirm(&tr::revoke_terminal(&device.name)) {
                     call(Request::DenyTerminal {
                         id: device.id.clone(),
                     })?;
@@ -488,7 +486,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         }
         EXIT => {
             if confirm(
-                "退出托盘将停止剪贴板同步和被控提示。已安装的服务会继续运行，当前连接将断开。",
+                tr::quit_tray_warning(),
             ) {
                 if s.controller.is_some() || s.terminals != 0 {
                     call(Request::Disconnect {})?;
@@ -547,7 +545,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?),
         TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?),
         TOGGLE if s.enabled => {
-            if confirm("立即断开所有远控并暂停？恢复时需要管理员授权。") {
+            if confirm(tr::pause_warning()) {
                 call(Request::Pause {})?;
             }
             return Ok(());
@@ -556,12 +554,12 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         START => match v.status {
             None => "--install",
             Some(false) => "--start",
-            Some(true) if confirm("停止服务并断开所有远控？下次开机将自动启动。") => {
+            Some(true) if confirm(tr::stop_warning()) => {
                 "--stop"
             }
             _ => return Ok(()),
         },
-        REMOVE if confirm("卸载服务并删除本机服务证书和所有配对？") => {
+        REMOVE if confirm(tr::remove_warning()) => {
             "--uninstall"
         }
         DENY => {
@@ -596,15 +594,15 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
 
 fn format_iroh_summary(iroh: &crate::iroh_server::IrohStatus) -> String {
     let route = if iroh.relay_url.is_some() && iroh.mdns {
-        "局域网·中继"
+        tr::lan_relay()
     } else if iroh.relay_url.is_some() {
-        "中继就绪"
+        tr::relay_ready()
     } else if iroh.mdns {
-        "局域网"
+        tr::lan()
     } else if iroh.ticket.is_some() {
-        "直连"
+        tr::route_direct()
     } else {
-        "等待路由"
+        tr::waiting_route()
     };
     format!("{} · {route}", short_hex(&iroh.endpoint_id))
 }
@@ -628,7 +626,11 @@ unsafe fn text(dc: HDC, mut r: RECT, s: &str, size: i32, color: u32, style: u32)
     let face = wide(if style & 4 != 0 {
         "Consolas"
     } else {
-        "Microsoft YaHei UI"
+        match tr::current() {
+            tr::Language::Traditional => "Microsoft JhengHei UI",
+            tr::Language::Simplified => "Microsoft YaHei UI",
+            tr::Language::English => "Segoe UI",
+        }
     });
     let font = CreateFontW(
         -size,
@@ -685,7 +687,7 @@ unsafe fn paint(hwnd: HWND) {
     block(22, 21, 24, 18, BLUE, BLUE, 6);
     block(30, 28, 24, 18, INK, INK, 6);
     label(66, 14, 180, 40, "DeskPane", 20, INK, 1);
-    label(242, 16, 150, 36, "本机 Host", 15, MUTED, 1);
+    label(242, 16, 150, 36, tr::local_host(), 15, MUTED, 1);
     let (bg, fg) = if v.enabled() {
         (0xdcfce7, 0x166534)
     } else {
@@ -708,43 +710,43 @@ unsafe fn paint(hwnd: HWND) {
         24,
     );
     let title = if v.active() {
-        format!("本机被控中   {}", v.elapsed())
+        tr::control_time(v.elapsed())
     } else {
         v.status().to_owned()
     };
     label(44, 85, 440, 44, &title, 27, fg, 1);
     let detail = if let Some(error) = &s.input_error {
-        format!("输入受限 · {error}")
+        tr::input_error(tr::peer_message(error))
     } else if let Some(peer) = &s.controller {
         format!(
             "{}   ·   {}   ·   {}",
-            peer,
+            if peer.is_empty() { tr::paired_device() } else { peer },
             s.host,
             if s.clipboard_active {
-                "键鼠与剪贴板"
+                tr::input_clipboard()
             } else {
-                "键鼠控制"
+                tr::input_control()
             }
         )
     } else if v.terminals() != 0 {
-        format!("{}   ·   {} 个独立终端正在运行", s.host, s.terminals)
+        tr::terminal_count(&s.host, s.terminals)
     } else if v.enabled() {
-        format!("{}   ·   已配对设备可远程控制本机", s.host)
+        tr::paired_allowed(&s.host)
     } else if v.status == Some(true) && v.snapshot.is_none() {
-        format!("请检查当前控制台会话及 TCP {SERVICE_PORT} 端口占用")
+        tr::check_port(SERVICE_PORT)
     } else {
-        "启动服务并允许控制后，使用配对码连接本机".into()
+        tr::start_to_pair().into()
     };
     label(44, 132, 585, 34, &detail, 14, secondary, 0);
     block(22, 208, 452, 316, WHITE, BORDER, 24);
-    label(44, 221, 184, 34, "配对新设备", 16, INK, 1);
+    label(44, 221, 184, 34, tr::pair_new_device(), 16, INK, 1);
     if s.code.is_some() {
         label(
             294,
             222,
             160,
             30,
-            &format!("{}:{:02} 后失效", s.seconds / 60, s.seconds % 60),
+            &tr::expires_in(s.seconds / 60, s.seconds % 60),
             13,
             MUTED,
             2,
@@ -761,29 +763,29 @@ unsafe fn paint(hwnd: HWND) {
         INK,
         7,
     );
-    label(44, 348, 72, 32, "局域网", 14, MUTED, 0);
+    label(44, 348, 72, 32, tr::lan(), 14, MUTED, 0);
     label(
         118,
         348,
         222,
         32,
-        s.addresses.lan.as_deref().unwrap_or("暂无地址"),
+        s.addresses.lan.as_deref().unwrap_or(tr::no_address()),
         14,
         INK,
         4,
     );
-    label(44, 390, 72, 32, "网络连接", 14, MUTED, 0);
+    label(44, 390, 72, 32, tr::network(), 14, MUTED, 0);
     let iroh_line = if let Some(iroh) = &s.iroh {
         format_iroh_summary(iroh)
     } else if s.addresses.ticket.is_some() {
-        "已就绪".to_owned()
+        tr::ready().to_owned()
     } else if v.snapshot.is_some() {
-        "未启用".to_owned()
+        tr::not_enabled().to_owned()
     } else {
         "—".to_owned()
     };
     label(118, 390, 222, 32, &iroh_line, 13, INK, 4);
-    label(44, 432, 72, 28, "证书指纹", 14, MUTED, 0);
+    label(44, 432, 72, 28, tr::fingerprint_short(), 14, MUTED, 0);
     let fp = if s.fingerprint.len() == 64 {
         format!("{}…{}", &s.fingerprint[..10], &s.fingerprint[54..])
     } else {
@@ -795,22 +797,22 @@ unsafe fn paint(hwnd: HWND) {
         474,
         405,
         32,
-        "请通过可信渠道分享配对信息，核对后再批准。",
+        tr::share_securely(),
         13,
         MUTED,
         0,
     );
     block(498, 208, 340, 150, WHITE, BORDER, 24);
-    label(520, 221, 292, 34, "Windows 服务", 16, INK, 1);
+    label(520, 221, 292, 34, tr::windows_service(), 16, INK, 1);
     label(
         520,
         254,
         292,
         32,
         if v.busy {
-            "正在等待管理员操作…"
+            tr::waiting_admin()
         } else {
-            "开机自启  ·  管理操作需要 UAC 授权"
+            tr::autostart()
         },
         13,
         MUTED,
@@ -823,7 +825,7 @@ unsafe fn paint(hwnd: HWND) {
             390,
             296,
             30,
-            &format!("配对请求 · {peer}"),
+            &tr::peer_request(peer),
             15,
             0x92400e,
             1,
@@ -833,15 +835,15 @@ unsafe fn paint(hwnd: HWND) {
             419,
             296,
             29,
-            &format!("剩余 {} 秒 · 超时后申请失效", s.approval_seconds),
+            &tr::expires_seconds(s.approval_seconds),
             13,
             0x92400e,
             0,
         );
     } else {
         block(498, 378, 340, 146, WHITE, BORDER, 24);
-        label(520, 390, 100, 30, "访问策略", 16, INK, 1);
-        label(592, 390, 134, 30, "新设备需管理员批准", 13, MUTED, 0);
+        label(520, 390, 95, 30, tr::access_policy(), 14, INK, 1);
+        label(616, 390, 104, 30, tr::admin_required(), 12, MUTED, 0);
         if v.snapshot.is_some() {
             label(
                 700,
@@ -849,11 +851,11 @@ unsafe fn paint(hwnd: HWND) {
                 120,
                 36,
                 if s.clipboard_active {
-                    "同步中"
+                    tr::syncing()
                 } else if s.clipboard_allowed {
-                    "等待设备启用"
+                    tr::waiting_device()
                 } else {
-                    "已禁用"
+                    tr::disabled()
                 },
                 13,
                 MUTED,
@@ -865,7 +867,7 @@ unsafe fn paint(hwnd: HWND) {
                 470,
                 296,
                 36,
-                "关闭窗口后可从系统托盘打开",
+                tr::tray_hint(),
                 14,
                 MUTED,
                 0,

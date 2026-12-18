@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use super::{DeviceAction, device_actions};
 use gpui_kit::{
     Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext,
@@ -57,7 +58,7 @@ fn named_actions_are_focusable_and_activate_with_enter_and_space() {
     let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
     let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
     let nodes = tree["nodes"].as_object().unwrap();
-    for label in ["仅观看", "终端", "文件传输", "设备设置"] {
+    for label in [tr::view_only(), tr::terminal(), tr::file_transfer(), tr::device_settings()] {
         assert!(
             nodes
                 .values()

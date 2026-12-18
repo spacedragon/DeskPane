@@ -1,6 +1,7 @@
 //! Windows adapter: Media Foundation decoding, WASAPI playback, a focused
 //! keyboard hook and the user clipboard. Capture cards are not supported yet.
 
+use deskpane_i18n as tr;
 mod audio;
 mod clipboard;
 pub mod display;
@@ -89,7 +90,7 @@ impl NativeBridge {
         label: Option<&str>,
     ) -> Result<(), i32> {
         self.close_network_video(stream_id);
-        let label = label.filter(|l| !l.is_empty()).unwrap_or("网络视频");
+        let label = label.filter(|l| !l.is_empty()).unwrap_or(tr::network_video());
         let video = video::NetworkVideo::open(stream_id, codec, label.into(), &self.shared)
             .map_err(|_| -1)?;
         self.state.lock().video.insert(stream_id, video);

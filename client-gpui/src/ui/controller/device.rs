@@ -1,5 +1,6 @@
 //! The sidebar selection can change while the media bridge still belongs
 //! to an open session (even a local, disconnected view-only session).
+use deskpane_i18n as tr;
 use super::*;
 use crate::model::store::{CaptureInput, DevicePreferences};
 
@@ -137,7 +138,7 @@ impl AppController {
             .as_deref()
             .filter(|_| profile.capture_id.as_deref() == Some(&device_id))
             .unwrap_or(&device_id);
-        Some(format!("未检测到「{name}」，重新接入后自动恢复"))
+        Some(tr::card_missing(name))
     }
 
     pub(in crate::ui) fn choose_source(&mut self, surface: Surface, device: Option<&str>) {
@@ -227,8 +228,8 @@ impl AppController {
             Some(NETWORK_VIDEO_DEVICE_ID) => Self::armed_network_video_signal(),
             Some(id) if self.bridge.select_video_device(Some(id)).is_ok() => {
                 VideoSignal::NoSignal {
-                    device_name: self.active_video_device().map(|d| d.name.clone()),
-                    reason: Some("等待视频信号…".into()),
+                    device_name: self.active_video_device().map(|d| d.display_name().to_owned()),
+                    reason: Some(tr::waiting_video_signal().into()),
                 }
             }
             _ => {

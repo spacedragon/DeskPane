@@ -6,6 +6,7 @@ license.workspace = true
 rust-version = "1.89"
 
 [dependencies]
+deskpane-i18n = { path = "../deskpane-i18n" }
 netdev = {version="0.42", default-features=false}
 bytes = "1"
 async-stream = "0.3"

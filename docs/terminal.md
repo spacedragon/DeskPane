@@ -9,7 +9,7 @@ Open the command line of a paired Host directly from the Mac, without opening th
 
 | Run mode | Allow | Withdraw |
 | --- | --- | --- |
-| Service and tray | “Terminal permission” (终端权限) under “access policy” (访问策略) in the panel, or “independent terminal permission” (独立终端权限) in the tray menu. Tick the device and confirm UAC | Untick it in the same menu, no administrator needed |
+| Service and tray | “Terminal access” (终端权限) under “Access policy” (访问策略) in the panel, or “Terminal permissions” (独立终端权限) in the tray menu. Tick the device and confirm UAC | Untick it in the same menu, no administrator needed |
 | Foreground `serve` of the development console Host is running | Enter `terminal allow <id>` in its console | `terminal deny <id>` |
 | No foreground Host is running | `deskpane-host.exe terminal allow <id>` | `deskpane-host.exe terminal deny <id>` |
 
@@ -43,13 +43,13 @@ After an unexpected disconnect the Host keeps the shell for 30 seconds. During t
 - Programs keep running. At most 256 KiB of output is kept. Beyond that the oldest part is dropped, with a notice after reconnecting.
 - Keyboard input is neither stored nor sent later.
 
-After more than 30 seconds the shell and its child processes are ended. Click “new shell” (新建 Shell) to start again. When DeskPane quits completely there may not be time to notify Windows. The shell then ends after at most 30 seconds.
+After more than 30 seconds the shell and its child processes are ended. Click “New shell” (新建 Shell) to start again. When DeskPane quits completely there may not be time to notify Windows. The shell then ends after at most 30 seconds.
 
 ### Messages and What to Do
 
 | Message | What to do |
 | --- | --- |
-| This Mac has no terminal permission yet (此设备尚未获得终端权限) | Allow it on Windows as described above |
+| This device has no terminal permission yet (此设备尚未获得终端权限) | Allow it on Windows as described above |
 | The pairing is invalid or was revoked (配对已失效或已被撤销) | Pair again |
 | Windows has paused remote control (Host 已暂停远程控制) | Resume remote control on Windows |
 | no active console session | Log in locally on Windows first |

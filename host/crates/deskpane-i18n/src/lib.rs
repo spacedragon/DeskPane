@@ -1,0 +1,212 @@
+//! Process language is fixed at startup. Tests and unattended roles default to English.
+use std::sync::OnceLock;
+
+mod messages;
+pub use messages::*;
+
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    English,
+    Simplified,
+    Traditional,
+}
+
+static LANGUAGE: OnceLock<Language> = OnceLock::new();
+
+pub fn current() -> Language {
+    LANGUAGE.get().copied().unwrap_or_default()
+}
+
+pub fn initialize(setting: &str) {
+    LANGUAGE.get_or_init(|| select(setting, preferred_languages()));
+}
+
+fn supported(tag: &str) -> Option<Language> {
+    use Language::*;
+    let tag = tag.trim().split(['.', '@']).next()?.to_ascii_lowercase();
+    let mut parts = tag.split(['-', '_']);
+    match parts.next()? {
+        "en" => Some(English),
+        "zh" => {
+            let mut region = Simplified;
+            for part in parts {
+                match part {
+                    "hans" => return Some(Simplified),
+                    "hant" => return Some(Traditional),
+                    "tw" | "hk" | "mo" => region = Traditional,
+                    _ if part.len() == 1 => break, // BCP 47 extensions
+                    _ => (),
+                }
+            }
+            Some(region)
+        }
+        _ => None,
+    }
+}
+
+fn select(setting: &str, preferences: impl IntoIterator<Item = impl AsRef<str>>) -> Language {
+    supported(setting)
+        .or_else(|| preferences.into_iter().find_map(|s| supported(s.as_ref())))
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn preferred_languages() -> Vec<String> {
+    use std::ffi::c_void;
+    type Ref = *const c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> Ref;
+        fn CFArrayGetCount(array: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(array: Ref, i: isize) -> Ref;
+        fn CFStringGetCString(value: Ref, buf: *mut u8, size: isize, encoding: u32) -> u8;
+        fn CFRelease(value: Ref);
+    }
+    let mut tags = Vec::new();
+    // The copied array owns each borrowed CFString until CFRelease.
+    unsafe {
+        let array = CFLocaleCopyPreferredLanguages();
+        if !array.is_null() {
+            for i in 0..CFArrayGetCount(array) {
+                let mut buf = [0; 256];
+                let value = CFArrayGetValueAtIndex(array, i);
+                if CFStringGetCString(value, buf.as_mut_ptr(), buf.len() as isize, 0x08000100) != 0
+                {
+                    if let Ok(s) = std::ffi::CStr::from_bytes_until_nul(&buf) {
+                        tags.push(s.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            CFRelease(array);
+        }
+    }
+    tags
+}
+
+#[cfg(windows)]
+fn preferred_languages() -> Vec<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserPreferredUILanguages(
+            flags: u32,
+            count: *mut u32,
+            buffer: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn GetUserDefaultUILanguage() -> u16;
+        fn LCIDToLocaleName(locale: u32, buffer: *mut u16, size: i32, flags: u32) -> i32;
+    }
+    const MUI_LANGUAGE_NAME: u32 = 8;
+    let (mut count, mut len) = (0, 0);
+    // First query the buffer size in UTF-16 code units, including both terminators.
+    unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            std::ptr::null_mut(),
+            &mut len,
+        );
+        let mut buffer = vec![0; len as usize];
+        if len != 0
+            && GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut count,
+                buffer.as_mut_ptr(),
+                &mut len,
+            ) != 0
+        {
+            return buffer
+                .split(|c| *c == 0)
+                .take(count as usize)
+                .map(String::from_utf16_lossy)
+                .collect();
+        }
+        let mut name = [0; 85];
+        let n = LCIDToLocaleName(
+            GetUserDefaultUILanguage() as u32,
+            name.as_mut_ptr(),
+            name.len() as i32,
+            0,
+        );
+        if n > 0 {
+            return vec![String::from_utf16_lossy(&name[..n as usize - 1])];
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn preferred_languages() -> Vec<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .flat_map(|s| s.split(':').map(String::from).collect::<Vec<_>>())
+        .collect()
+}
+
+// The existing free-form message field also carries stable diagnostic IDs.
+// Preserve unknown text verbatim, including messages from older Hosts.
+pub fn peer_message(message: &str) -> &str {
+    match message {
+        "deskpane:sharing_required" => sharing_required(),
+        "deskpane:kde_denied" => kde_denied(),
+        "deskpane:scene_failed" => scene_failed(),
+        "deskpane:identity_invalid" => identity_invalid(),
+        "deskpane:invalid_request" => invalid_request(),
+        "deskpane:pairing_verification_failed" => pairing_verification_failed(),
+        "deskpane:invalid_token" => invalid_token(),
+        "deskpane:only_terminals" => only_terminals(),
+        "deskpane:control_busy" => control_busy(),
+        "deskpane:single_window_unsupported" => single_window_unsupported(),
+        "deskpane:app_audio_unsupported" => app_audio_unsupported(),
+        "deskpane:revoked" => revoked(),
+        "deskpane:input_unavailable" => input_unavailable(),
+        "deskpane:process_exited" => process_exited(),
+        "host_paused" => control_paused(),
+        "display_changed" => desktop_changed(),
+        "deskpane:network_video_required" => network_video_required(),
+        "deskpane:portal_video" => portal_video(),
+        "deskpane:video_unavailable_host" => video_unavailable_host(),
+        "deskpane:network_audio_required" => network_audio_required(),
+        "deskpane:portal_audio" => portal_audio(),
+        "deskpane:network_audio_unsupported" => network_audio_unsupported(),
+        // These two diagnostic strings came from the previous protocol implementation.
+        "video streaming requires an iroh QUIC connection" => network_video_required(),
+        "audio streaming requires an iroh QUIC connection" => network_audio_required(),
+        _ => message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select, Language::*};
+
+    #[test]
+    fn peer_diagnostics_preserve_unrecognized_messages() {
+        assert_eq!(
+            super::peer_message("deskpane:kde_denied"),
+            super::kde_denied()
+        );
+        let legacy = super::sharing_required();
+        assert_eq!(super::peer_message(legacy), legacy);
+        assert_eq!(super::peer_message("deskpane:future"), "deskpane:future");
+    }
+
+    #[test]
+    fn preference_order_and_fallback() {
+        assert_eq!(select("en", ["zh"]), English);
+        assert_eq!(select("zh-Hans", ["zh-TW"]), Simplified);
+        assert_eq!(select("zh-Hant", ["en"]), Traditional);
+        assert_eq!(select("", ["es", "zh_TW.UTF-8", "en"]), Traditional);
+        assert_eq!(select("", ["en-GB", "zh"]), English);
+        assert_eq!(select("", ["", "C", "POSIX", "fr"]), English);
+        assert_eq!(select("", Vec::<String>::new()), English);
+        for tag in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant-CN"] {
+            assert_eq!(select("", [tag]), Traditional);
+        }
+        for tag in ["zh", "zh-SG", "zh-Hans-TW", "zh_CN.UTF-8"] {
+            assert_eq!(select("", [tag]), Simplified);
+        }
+    }
+}

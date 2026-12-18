@@ -2,6 +2,7 @@
 //! playback through PulseAudio or PipeWire. The session window handles
 //! keyboard and pointer events. Clipboard sync is unavailable.
 
+use deskpane_i18n as tr;
 mod audio;
 pub mod display;
 mod video;
@@ -82,7 +83,7 @@ impl NativeBridge {
         label: Option<&str>,
     ) -> Result<(), i32> {
         self.close_network_video(stream_id);
-        let label = label.filter(|l| !l.is_empty()).unwrap_or("网络视频");
+        let label = label.filter(|l| !l.is_empty()).unwrap_or(tr::network_video());
         let video = video::NetworkVideo::open(stream_id, codec, label.into(), &self.shared)
             .map_err(|_| -1)?;
         self.video.lock().insert(stream_id, video);

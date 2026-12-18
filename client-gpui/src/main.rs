@@ -59,6 +59,10 @@ fn main() {
     deskpane_host::cli::run_linux_host_if_requested();
     // One program for every role. On Windows the service, its agent and tray
     // and the installer run from here too.
+    if matches!(deskpane_host::role::Role::of_process(), deskpane_host::role::Role::App) {
+        let prefs = deskpane_gpui::model::store::ClientPrefsStore::open_default().load();
+        deskpane_i18n::initialize(&prefs.language);
+    }
     deskpane_host::role::run_unless_app();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -94,6 +98,12 @@ fn main() {
             #[cfg(target_os = "linux")]
             connected();
             gpui_kit::init(cx);
+            use deskpane_i18n::Language;
+            gpui_kit::component::set_locale(match deskpane_i18n::current() {
+                Language::English => "en",
+                Language::Simplified => "zh-CN",
+                Language::Traditional => "zh-TW",
+            });
             #[cfg(target_os = "linux")]
             deskpane_gpui::bridge::display::watch_windows(cx);
             apply_deskpane_theme(cx);

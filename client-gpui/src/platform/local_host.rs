@@ -7,6 +7,7 @@
 //!
 //! All methods block. Call them from a background thread.
 
+use deskpane_i18n as tr;
 use std::io;
 
 use deskpane_host::local::{ForegroundHost, Request, Snapshot};
@@ -111,7 +112,7 @@ impl LocalHostControl {
         match route(owner, &request) {
             Route::Direct => self.direct(owner, request).map(drop),
             Route::Elevate(role) => elevate(&role),
-            Route::Refuse => Err(io::Error::other("本机被控功能没有运行")),
+            Route::Refuse => Err(io::Error::other(tr::local_host_not_running())),
         }
     }
 
@@ -131,7 +132,7 @@ impl LocalHostControl {
 
     pub fn service(&self, task: ServiceTask) -> io::Result<()> {
         if Self::isolated() {
-            return Err(io::Error::other("隔离运行时不能管理系统服务"));
+            return Err(io::Error::other(tr::isolated_no_service()));
         }
         // Both would answer for this computer under different identities.
         if matches!(task, ServiceTask::Install | ServiceTask::Start) {
@@ -156,8 +157,8 @@ impl LocalHostControl {
                 Ok(())
             }
             HostOwner::Application(true) => Ok(()),
-            HostOwner::Service(_) => Err(io::Error::other("本机已安装系统服务，请使用该服务")),
-            HostOwner::Unsupported => Err(io::Error::other("此系统暂不支持被控")),
+            HostOwner::Service(_) => Err(io::Error::other(tr::service_already_installed())),
+            HostOwner::Unsupported => Err(io::Error::other(tr::host_unsupported())),
         }
     }
 

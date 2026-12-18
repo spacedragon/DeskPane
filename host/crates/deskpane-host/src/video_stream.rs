@@ -1049,7 +1049,8 @@ impl VideoSink {
             StreamPipelineEvent::Error { stream_id, message } => {
                 g.invalidate();
                 g.format = None;
-                status(stream_id, VideoStreamState::Error, Some(message))
+                tracing::warn!(stream_id, "video stream failed: {message}");
+                status(stream_id, VideoStreamState::Error, None)
             }
             StreamPipelineEvent::Stopped { stream_id } => {
                 if g.desktop_id.is_some() {

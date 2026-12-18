@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 mod audio_preferences;
 
 use std::collections::{HashMap, VecDeque};
@@ -65,6 +66,12 @@ pub struct VideoDeviceInfo {
     pub kind: String,
     pub model_id: Option<String>,
     pub manufacturer: Option<String>,
+}
+
+impl VideoDeviceInfo {
+    pub fn display_name(&self) -> &str {
+        if self.is_test_pattern { tr::test_pattern() } else { &self.name }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -208,43 +215,43 @@ impl AudioSnapshot {
 
     /// Formats a concise audio status string including real-time dBFS, latency, HDMI silence warning,
     /// and DisplayPort/HDMI monitor output marker.
-    pub fn summary_zh(&self) -> String {
+    pub fn summary(&self) -> String {
         if self.is_network_audio() {
-            let detail = self.detail_zh();
+            let detail = self.detail();
             return if self.state_kind == "error" {
-                format!("网络音频{detail}")
+                tr::network_audio_error(&detail)
             } else {
-                format!("网络音频 {detail}")
+                tr::network_audio_detail(&detail)
             };
         }
 
         if !self.is_running {
             return match self.state_kind.as_str() {
-                "off" => "音频已关闭".to_string(),
-                "paused_non_capture" => "已暂停（非采集卡源）".to_string(),
-                "awaiting_permission" => "等待麦克风权限…".to_string(),
-                "permission_denied" => "缺少麦克风权限".to_string(),
-                "waiting_input" => format!("等待输入设备 ({})", self.status_description),
-                "waiting_output" => format!("等待输出设备 ({})", self.status_description),
-                "error" => self.status_description.clone(),
-                _ => "音频空闲".to_string(),
+                "off" => tr::audio_off().to_string(),
+                "paused_non_capture" => tr::audio_paused_other_source().to_string(),
+                "awaiting_permission" => tr::audio_awaiting_permission().to_string(),
+                "permission_denied" => tr::audio_permission_denied().to_string(),
+                "waiting_input" => tr::audio_waiting_input(self.input_device_name.as_deref().unwrap_or(tr::capture_card())),
+                "waiting_output" => tr::audio_waiting_output(self.output_device_name.as_deref().unwrap_or(tr::system_default())),
+                "error" => tr::capture_audio_failed().into(),
+                _ => tr::audio_idle().to_string(),
             };
         }
-        let in_name = self.input_device_name.as_deref().unwrap_or("采集卡");
-        let out_name = self.output_device_name.as_deref().unwrap_or("输出");
+        let in_name = self.input_device_name.as_deref().unwrap_or(tr::capture_card());
+        let out_name = self.output_device_name.as_deref().unwrap_or(tr::output());
         let monitor_tag = if self.active_output_is_monitor {
-            " [显示器]"
+            tr::monitor_tag()
         } else {
             ""
         };
         if self.effective_muted {
-            return format!("已静音 ({in_name} → {out_name}{monitor_tag})");
+            return tr::audio_muted_route(in_name, out_name, monitor_tag);
         }
         if let Some(t) = &self.telemetry {
             if t.input_frames_written > 0 {
                 let db = t.input_peak_dbfs.round() as i32;
                 if !t.has_active_input_signal {
-                    return format!("{in_name} (HDMI 静音 {db} dB) → {out_name}{monitor_tag}");
+                    return tr::audio_hdmi_silent(in_name, db, out_name, monitor_tag);
                 }
                 return format!("{in_name} ({db} dB) → {out_name}{monitor_tag}");
             }
@@ -254,18 +261,18 @@ impl AudioSnapshot {
 
     /// Formats a concise audio detail string for rows/sections that already display a
     /// network-audio label on the left, omitting the redundant prefix.
-    pub fn detail_zh(&self) -> String {
+    pub fn detail(&self) -> String {
         if self.is_network_audio() {
             let codec = if self.source_kind == "network_pcm" { "PCM" } else { "Opus" };
             if !self.is_running {
                 return match self.state_kind.as_str() {
-                    "waiting_output" => format!("{codec} 48kHz · 等待输出设备"),
-                    "error" => format!("异常 ({})", self.status_description),
-                    _ => format!("{codec} 48kHz · 启动中…"),
+                    "waiting_output" => tr::codec_waiting_output(codec),
+                    "error" => tr::playback_failed().into(),
+                    _ => tr::codec_starting(codec),
                 };
             }
             if self.effective_muted {
-                return format!("{codec} 48kHz · 已静音");
+                return tr::codec_muted(codec);
             }
             if let Some(t) = &self.telemetry {
                 let db = if t.output_frames_read > 0 {
@@ -276,9 +283,9 @@ impl AudioSnapshot {
                 let lat_ms = t.estimated_total_latency_ms.max(0.0).round() as u32;
                 return format!("{codec} 48kHz · {db} dB · {lat_ms} ms");
             }
-            return format!("{codec} 48kHz · 已就绪");
+            return tr::codec_ready(codec);
         }
-        self.summary_zh()
+        self.summary()
     }
 
     pub fn hdmi_silence_warning(&self) -> Option<&'static str> {
@@ -287,7 +294,7 @@ impl AudioSnapshot {
         }
         let t = self.telemetry.as_ref()?;
         if t.input_frames_written > 0 && !t.has_active_input_signal {
-            Some("采集卡当前输入静音（<-60 dBFS），请检查远端 Windows 声音输出是否指向 HDMI 采集卡")
+            Some(tr::hdmi_silence_warning())
         } else {
             None
         }
@@ -295,7 +302,7 @@ impl AudioSnapshot {
 
     pub fn monitor_output_warning(&self) -> Option<&'static str> {
         if self.is_running && self.active_output_is_monitor {
-            Some("当前输出为 DP/HDMI 显示器，若无声请切换到 MacBook Pro 扬声器或耳机")
+            Some(tr::monitor_output_warning())
         } else {
             None
         }

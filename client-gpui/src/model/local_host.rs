@@ -4,6 +4,7 @@
 //! Host side takes over the window and guarantee that the client side, which is
 //! never touched here, is what the user returns to.
 
+use deskpane_i18n as tr;
 use deskpane_host::local::{Channel, Request, Snapshot};
 
 /// Use of this computer by others, from least to most intrusive.
@@ -31,9 +32,9 @@ impl Incoming {
     pub fn label(self) -> Option<&'static str> {
         match self {
             Self::Idle => None,
-            Self::Terminals => Some("终端使用中"),
-            Self::Viewing => Some("正在被观看"),
-            Self::Controlled => Some("被控中"),
+            Self::Terminals => Some(tr::terminals_in_use()),
+            Self::Viewing => Some(tr::being_viewed()),
+            Self::Controlled => Some(tr::being_controlled()),
         }
     }
 }

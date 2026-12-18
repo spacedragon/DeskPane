@@ -1,3 +1,4 @@
+use deskpane_i18n as tr;
 use std::{
     path::PathBuf,
     sync::{Arc, Weak},
@@ -35,8 +36,8 @@ impl IrohTransport {
             target
                 .address
                 .strip_prefix(PREFIX)
-                .ok_or("缺少连接码（Ticket）")?,
-        )?;
+                .ok_or(tr::ticket_missing())?,
+        ).map_err(|_| tr::invalid_ticket())?;
         // Serialized tickets cannot retain the receiving interface index. The live
         // resolver supplies scoped link-local candidates for this machine instead.
         addr.addrs.retain(|a| {
@@ -47,20 +48,20 @@ impl IrohTransport {
         let host_id = addr.id;
         if target.lan_approval {
             if target.expected_fingerprint.is_none() {
-                return Err("请重新选择已发现的设备".into());
+                return Err(tr::reselect_discovered().into());
             }
             addr.addrs.retain(|a| {
                 matches!(a, deskpane_iroh::iroh::TransportAddr::Ip(sa)
                 if deskpane_iroh::approval::nearby(sa.ip()))
             });
             if addr.addrs.is_empty() {
-                return Err("仅支持同一局域网直连，请检查网络或改用连接码和配对码".into());
+                return Err(tr::lan_only().into());
             }
         }
         if let Some(pin) = &target.expected_fingerprint
             && *pin != host_id.to_string()
         {
-            return Err("Host 设备身份与配对记录不符".into());
+            return Err(tr::host_device_identity_changed().into());
         }
         // LAN tickets contain only IP routes. Don't wait for WAN connectivity.
         let relays: Vec<String> = addr.relay_urls().map(ToString::to_string).collect();
@@ -93,12 +94,12 @@ impl IrohTransport {
                 .0
                 .connect(addr.clone(), deskpane_iroh::approval::ALPN)
                 .await
-                .map_err(|_| "对方不支持直接配对或暂不可达，请更新 Host 或改用连接码和配对码")?;
+                .map_err(|_| tr::direct_pairing_unavailable())?;
             if !deskpane_iroh::approval::wait_direct(&c)
                 .await
                 .is_ok_and(|sa| addr.ip_addrs().any(|a| *a == sa))
             {
-                return Err("无法验证局域网直连，请重新发现设备".into());
+                return Err(tr::lan_direct_unverifiable().into());
             }
             c
         } else if let Some(c) = dial_lan_first(&endpoint.0, &addr).await {
@@ -110,7 +111,7 @@ impl IrohTransport {
                     .0
                     .connect(addr, ALPN)
                     .await
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|_| tr::network_error())?,
             }
         };
         let guard = EndpointGuard {
@@ -118,9 +119,9 @@ impl IrohTransport {
             connection: conn.clone(),
         };
         if conn.remote_id() != host_id {
-            return Err("Host 设备身份验证失败".into());
+            return Err(tr::host_identity_unverified().into());
         }
-        let (send, recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        let (send, recv) = conn.open_bi().await.map_err(|_| tr::network_error())?;
         let _ = send.set_priority(deskpane_iroh::CONTROL_STREAM_PRIORITY);
         Ok(ConnectedTransport {
             stream: Box::new(tokio::io::join(recv, send)),
@@ -133,21 +134,21 @@ impl IrohTransport {
 
     async fn bind(&self, mode: RelayMode, discover: bool) -> Result<Endpoint, String> {
         let secret =
-            load_secret(&self.key_path).map_err(|e| format!("读取本机安全密钥失败: {e}"))?;
+            load_secret(&self.key_path).map_err(|e| tr::local_key_read_failed(&e))?;
         let builder = Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
             .secret_key(secret);
         let endpoint = deskpane_iroh::confine(builder, mode, 0)
-            .map_err(|e| e.to_string())?
+            .map_err(|_| tr::network_error())?
             .bind()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| tr::network_error())?;
         // The endpoint sends initial packets to known paths immediately, while this resolver
         // contributes IP hints to the same remote state. Only one connection gets a Hello.
         if discover && let Ok(service) = mdns(endpoint.id(), false) {
             endpoint
                 .address_lookup()
-                .map_err(|e| e.to_string())?
+                .map_err(|_| tr::network_error())?
                 .add(service);
         }
         Ok(endpoint)
@@ -190,7 +191,7 @@ impl HostTransport for IrohTransport {
             tokio::time::timeout(wait, self.dial(target))
                 .await
                 .map_err(|_| TransportError::Timeout {
-                    endpoint: "远程 Host".into(),
+                    endpoint: tr::remote_host().into(),
                     timeout_secs: wait.as_secs(),
                 })?
                 .map_err(TransportError::Iroh)

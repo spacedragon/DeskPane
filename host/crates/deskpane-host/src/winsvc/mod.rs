@@ -3,6 +3,7 @@
 //! elevated helper that installs, upgrades and removes the service. The same
 //! executable is the application when it is started without a role.
 
+use deskpane_i18n as tr;
 mod agent;
 mod audio;
 mod clipboard;
@@ -85,6 +86,17 @@ fn confirm(msg: &str) -> bool {
 /// Runs a role of the service and exits. Roles that nobody watches report
 /// nothing, the others show their error.
 pub fn main(role: Role) -> ! {
+    // Only interactive roles read the user's preferences. The service and its
+    // agent run as LocalSystem and exchange language-neutral data.
+    if !matches!(role, Role::Service | Role::Agent | Role::AudioDefault) {
+        let profile = std::env::var_os("DESKPANE_PROFILE_DIR")
+            .filter(|p| !p.is_empty()).map(PathBuf::from)
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("DeskPane/Client")));
+        let language = profile.and_then(|p| std::fs::read(p.join("client_prefs.json")).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|v| v["language"].as_str().map(String::from));
+        tr::initialize(language.as_deref().unwrap_or_default());
+    }
     if let Err(err) = run(&role) {
         if !role.unattended() {
             error(&err.to_string());
@@ -133,8 +145,8 @@ fn run(role: &Role) -> Result<()> {
                 .devices
                 .into_iter()
                 .find(|d| d.id == *id)
-                .ok_or_else(|| io::Error::other("该设备已取消配对"))?;
-            if confirm(&format!("允许设备「{}」打开独立终端？\n该设备可随时以当前登录用户的普通权限运行命令，无需打开桌面。\n设备标识 {}", device.name, device.id)) {
+                .ok_or_else(|| io::Error::other(tr::already_unpaired()))?;
+            if confirm(&tr::terminal_question(device.name, &device.id)) {
                 call(Request::AllowTerminal { id: device.id })?;
             }
             Ok(())

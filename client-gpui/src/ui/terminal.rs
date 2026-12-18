@@ -1,6 +1,7 @@
 //! Standalone terminal window for one paired Host. Each tab owns a connection
 //! and a shell, and none of them touches the graphical session.
 
+use deskpane_i18n as tr;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ const FONT_FAMILY: &str = crate::ui::chrome::MONOSPACE;
 const DEFAULT_FONT_SIZE: f32 = 13.0;
 const TAB_BAR_HEIGHT: f32 = 42.0;
 const TOOLBAR_HEIGHT: f32 = 38.0;
-const STATUS_HEIGHT: f32 = 25.0;
+const STATUS_HEIGHT: f32 = 44.0;
 const PADDING_X: f32 = 12.0;
 const PADDING_Y: f32 = 10.0;
 /// Until the window has been laid out once.
@@ -56,11 +57,11 @@ enum TerminalStatus {
 impl TerminalStatus {
     fn label(self) -> &'static str {
         match self {
-            Self::Connecting => "连接中",
-            Self::Online => "已连接",
-            Self::Reconnecting => "断线恢复中",
-            Self::Exited => "已退出",
-            Self::Error => "已断开",
+            Self::Connecting => tr::connecting(),
+            Self::Online => tr::connected(),
+            Self::Reconnecting => tr::recovering(),
+            Self::Exited => tr::exited(),
+            Self::Error => tr::disconnected(),
         }
     }
 
@@ -260,11 +261,11 @@ impl TerminalWorkspaceView {
         let mut tab = TerminalTab {
             used: Instant::now(),
             id,
-            title: format!("终端 {id}"),
+            title: tr::terminal_tab(id),
             connection,
             emulator: TerminalEmulator::new(cols, rows),
             status: TerminalStatus::Connecting,
-            detail: "正在建立独立加密连接".into(),
+            detail: tr::terminal_connecting().into(),
             session_id: None,
             last_output_seq: 0,
             retention: Duration::ZERO,
@@ -354,7 +355,7 @@ impl TerminalWorkspaceView {
             TerminalClientEvent::Connecting => {
                 if tab.lost_at.is_none() {
                     tab.status = TerminalStatus::Connecting;
-                    tab.detail = "正在建立独立加密连接".into();
+                    tab.detail = tr::terminal_connecting().into();
                 }
             }
             TerminalClientEvent::Ready(welcome) => {
@@ -369,9 +370,9 @@ impl TerminalWorkspaceView {
                 tab.attempts = 0;
                 tab.status = TerminalStatus::Online;
                 tab.detail = if welcome.resumed {
-                    "已重新认证并恢复原终端".into()
+                    tr::terminal_resumed().into()
                 } else {
-                    "独立加密连接，普通用户权限".into()
+                    tr::terminal_secure().into()
                 };
                 // The window may have changed size during the handshake.
                 let (cols, rows) = tab.emulator.size();
@@ -391,7 +392,7 @@ impl TerminalWorkspaceView {
                 let selected = tab.selected_text();
                 if truncated {
                     tab.emulator.reset();
-                    tab.detail = "断线期间输出超过缓冲上限，仅保留最近部分".into();
+                    tab.detail = tr::terminal_overflow().into();
                 }
                 let replies = tab.emulator.process(&bytes);
                 if !replies.is_empty() {
@@ -409,8 +410,8 @@ impl TerminalWorkspaceView {
             TerminalClientEvent::Exit(exit) => {
                 tab.status = TerminalStatus::Exited;
                 tab.detail = match exit.exit_code {
-                    Some(code) => format!("Shell 已结束（退出代码 {code}）"),
-                    None => format!("Shell 已结束：{}", exit.reason),
+                    Some(code) => tr::shell_exit(code),
+                    None => tr::shell_ended(tr::peer_message(&exit.reason)),
                 };
                 tab.session_id = None;
                 tab.lost_at = None;
@@ -426,15 +427,12 @@ impl TerminalWorkspaceView {
                 if retryable && tab.session_id.is_some() && in_time {
                     tab.attempts += 1;
                     tab.status = TerminalStatus::Reconnecting;
-                    tab.detail = format!(
-                        "{reason}，{} 秒后自动恢复；断线期间的输入不会发送",
-                        delay.as_secs()
-                    );
+                    tab.detail = tr::resume_after(&reason, delay.as_secs());
                     tab.reconnect = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(delay).await;
                         let _ = this.update(cx, |view, cx| {
                             if let Some(tab) = view.tab_mut(id) {
-                                tab.detail = "正在使用已配对身份重新认证".into();
+                                tab.detail = tr::auth_again().into();
                                 tab.connect();
                                 cx.notify();
                             }
@@ -462,9 +460,9 @@ impl TerminalWorkspaceView {
         if let Some(tab) = self.active_tab_mut() {
             tab.status = TerminalStatus::Connecting;
             tab.detail = if tab.session_id.is_some() {
-                "正在恢复原终端".into()
+                tr::resuming().into()
             } else {
-                "正在启动新的 Shell".into()
+                tr::starting_shell().into()
             };
             // Counts as a new loss, so automatic recovery starts over.
             tab.lost_at = None;
@@ -540,9 +538,9 @@ impl TerminalWorkspaceView {
         }
         self.notice = match result {
             Ok(()) => None,
-            Err(InputRejected::NotConnected) => Some("终端未连接，输入没有发送".into()),
+            Err(InputRejected::NotConnected) => Some(tr::input_offline().into()),
             Err(InputRejected::TooLarge) => {
-                Some("待发送内容超过 1 MiB，本次输入没有发送，请分批粘贴".into())
+                Some(tr::input_large().into())
             }
         };
         cx.notify();
@@ -550,7 +548,7 @@ impl TerminalWorkspaceView {
 
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = NativeBridge::clipboard_read_string() else {
-            self.notice = Some("剪贴板中没有文字".into());
+            self.notice = Some(tr::clipboard_empty().into());
             cx.notify();
             return;
         };
@@ -565,9 +563,9 @@ impl TerminalWorkspaceView {
         self.notice = Some(match text.filter(|text| !text.is_empty()) {
             Some(text) => {
                 NativeBridge::clipboard_write_string(&text);
-                "已复制选中内容".into()
+                tr::copied().into()
             }
-            None => "请先拖动鼠标选择要复制的内容".into(),
+            None => tr::select_first().into(),
         });
         cx.notify();
     }
@@ -1027,16 +1025,16 @@ impl EntityInputHandler for TerminalWorkspaceView {
 
 impl Render for TerminalWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_window_title(&format!("DeskPane 终端 · {}", self.host.host_name));
+        window.set_window_title(&tr::terminal_window_title(&self.host.host_name));
         let (status, detail, resumable) = self
             .active_tab()
             .map(|tab| (tab.status, tab.detail.clone(), tab.session_id.is_some()))
             .unwrap_or((TerminalStatus::Exited, String::new(), false));
         let action = match status {
             TerminalStatus::Connecting | TerminalStatus::Online => None,
-            TerminalStatus::Reconnecting => Some("立即重连"),
-            TerminalStatus::Error if resumable => Some("重新连接"),
-            TerminalStatus::Error | TerminalStatus::Exited => Some("新建 Shell"),
+            TerminalStatus::Reconnecting => Some(tr::reconnect_now()),
+            TerminalStatus::Error if resumable => Some(tr::reconnect()),
+            TerminalStatus::Error | TerminalStatus::Exited => Some(tr::new_shell()),
         };
         let tabs: Vec<_> = self
             .tabs
@@ -1111,11 +1109,11 @@ impl Render for TerminalWorkspaceView {
                     .border_b_1()
                     .border_color(rgb(0x1F1F23))
                     .child(
-                        toolbar_button("terminal-copy", "复制")
+                        toolbar_button("terminal-copy", tr::copy())
                             .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
                     )
                     .child(
-                        toolbar_button("terminal-paste", "粘贴")
+                        toolbar_button("terminal-paste", tr::paste())
                             .on_click(cx.listener(|this, _, _, cx| this.paste(cx))),
                     )
                     .child(
@@ -1142,24 +1140,19 @@ impl Render for TerminalWorkspaceView {
                     .h(px(STATUS_HEIGHT))
                     .px(px(12.0))
                     .flex()
-                    .items_center()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .justify_center()
                     .border_t_1()
                     .border_color(rgb(0x1F1F23))
                     .bg(rgb(0x111113))
                     .text_size(px(11.0))
                     .text_color(rgb(0xA1A1AA))
-                    .child(status_dot(status.color()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("{} · {detail}", status.label())),
-                    )
+                    .child(div().flex().items_center().gap_2()
+                        .child(status_dot(status.color()))
+                        .child(div().min_w_0().truncate().child(format!("{} · {detail}", status.label()))))
                     // An error needs the room more.
                     .when(status == TerminalStatus::Online, |bar| {
-                        bar.child(div().flex_none().child(super::chrome::TERMINAL_KEYS))
+                        bar.child(div().flex_none().child(super::chrome::terminal_keys()))
                     }),
             )
     }

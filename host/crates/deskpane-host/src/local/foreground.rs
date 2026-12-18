@@ -4,6 +4,7 @@
 //! control elevated windows, the secure desktop or the sign-in screen, and it
 //! ends with the application. The installed service covers those cases.
 
+use deskpane_i18n as tr;
 use super::*;
 use crate::{
     config::HostStore, desktop::DesktopBackend, pairing::PendingPairingApproval,
@@ -59,7 +60,7 @@ impl ForegroundHost {
             })?;
         let address = started
             .recv()
-            .map_err(|_| io::Error::other("本机被控功能未能启动"))??;
+            .map_err(|_| io::Error::other(tr::local_start_failed()))??;
         Ok(Self {
             requests: Some(requests),
             thread: Some(thread),
@@ -109,7 +110,7 @@ async fn run(
         runtime.service_clipboard = Some(relay);
         (options.configure)(&mut runtime);
         if runtime.panel_closed.as_ref().is_some_and(|closed| *closed.borrow()) {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Host panel closed during startup"));
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, tr::panel_closed()));
         }
         let runtime = Arc::new(runtime);
         let server = start_tls_server(&options.listen.to_string(), &identity, runtime.clone())

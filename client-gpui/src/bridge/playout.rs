@@ -5,6 +5,7 @@
 //! the buffer at its target, which absorbs clock drift, and reports when each
 //! sample will be heard.
 
+use deskpane_i18n as tr;
 use std::{
     collections::VecDeque,
     marker::PhantomData,
@@ -562,9 +563,9 @@ impl<B: Backend> Player<B> {
             .map(|d| d.name.clone());
         let (state, status) = match (&output.error, active, running) {
             (_, false, _) => ("idle", String::new()),
-            (_, _, true) => ("running", "正在播放".into()),
+            (_, _, true) => ("running", tr::playing().into()),
             (Some(error), ..) => ("error", error.clone()),
-            _ => ("waiting_output", "等待输出设备".into()),
+            _ => ("waiting_output", tr::waiting_output_device().into()),
         };
         AudioSnapshot {
             source_kind: match (active, pcm) {
@@ -577,7 +578,7 @@ impl<B: Backend> Player<B> {
             status_description: status,
             is_running: running,
             effective_muted: prefs.silent(),
-            input_device_name: active.then(|| "网络音频 48kHz".into()),
+            input_device_name: active.then(|| tr::network_audio_48k().into()),
             output_device_name: name,
             is_muted_pref: prefs.muted,
             volume: prefs.volume,

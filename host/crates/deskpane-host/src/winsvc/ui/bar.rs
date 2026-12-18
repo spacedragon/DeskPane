@@ -1,9 +1,10 @@
+use deskpane_i18n as tr;
 use super::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 
-const WIDTH: i32 = 420;
+const WIDTH: i32 = 504;
 const HEIGHT: i32 = 40;
-const ACTION: i32 = 340;
+const ACTION: i32 = 402;
 
 struct Drag {
     start: POINT,
@@ -29,7 +30,7 @@ pub(super) unsafe fn create(main: HWND) -> Result<HWND> {
     let hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         class.as_ptr(),
-        wide("DeskPane · 本机被控中").as_ptr(),
+        wide(tr::controlled_title()).as_ptr(),
         WS_POPUP,
         0,
         0,
@@ -98,15 +99,15 @@ unsafe fn paint(hwnd: HWND) {
     card(dc, v.rect(16, 16, 8, 8), WHITE, WHITE, v.scale(8));
     text(
         dc,
-        v.rect(32, 0, 56, HEIGHT),
-        "被控中",
+        v.rect(32, 0, 128, HEIGHT),
+        tr::being_controlled(),
         v.scale(14),
         WHITE,
         1,
     );
     text(
         dc,
-        v.rect(92, 0, 84, HEIGHT),
+        v.rect(164, 0, 84, HEIGHT),
         &v.elapsed(),
         v.scale(15),
         WHITE,
@@ -116,10 +117,10 @@ unsafe fn paint(hwnd: HWND) {
         .snapshot
         .as_ref()
         .and_then(|s| s.controller.as_deref())
-        .unwrap_or("");
-    text(dc, v.rect(182, 0, 148, HEIGHT), peer, v.scale(13), WHITE, 0);
-    card(dc, v.rect(ACTION, 6, 70, 28), WHITE, WHITE, v.scale(10));
-    text(dc, v.rect(ACTION, 6, 70, 28), "断开", v.scale(14), BLUE, 3);
+        .filter(|s| !s.is_empty()).unwrap_or(tr::paired_device());
+    text(dc, v.rect(250, 0, 146, HEIGHT), peer, v.scale(13), WHITE, 0);
+    card(dc, v.rect(ACTION, 6, 92, 28), WHITE, WHITE, v.scale(10));
+    text(dc, v.rect(ACTION, 6, 92, 28), tr::disconnect(), v.scale(14), BLUE, 3);
     BitBlt(front, 0, 0, w, h, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bitmap);

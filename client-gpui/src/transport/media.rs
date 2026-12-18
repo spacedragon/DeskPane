@@ -351,11 +351,11 @@ pub fn spawn_iroh_media_receiver(
                             order.metrics.bitrate_mbps = bytes as f64 * 8e-6 / secs;
                             order.metrics.path = conn.paths().get().iter().find(|p|p.is_selected() && !p.is_closed())
                                 .map(|p| match p.remote_addr(){
-                                    TransportAddr::Ip(ip) if ip.is_ipv4() => "直连 IPv4",
-                                    TransportAddr::Ip(_) => "直连 IPv6",
-                                    TransportAddr::Relay(_) => "中继",
-                                    _ => "其他",
-                                }).unwrap_or("未知");
+                                    TransportAddr::Ip(ip) if ip.is_ipv4() => "direct_ipv4",
+                                    TransportAddr::Ip(_) => "direct_ipv6",
+                                    TransportAddr::Relay(_) => "relay",
+                                    _ => "other",
+                                }).unwrap_or("unknown");
                             order.metrics.pcm_lan = verified
                                 .borrow()
                                 .is_some_and(|sa| Some(sa) == deskpane_iroh::pcm::candidate(&conn));

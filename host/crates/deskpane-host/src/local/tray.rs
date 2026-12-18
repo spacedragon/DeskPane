@@ -1,6 +1,7 @@
 //! The application's presence outside its windows: one instance per user and
 //! profile, and the only DeskPane icon in the notification area.
 
+use deskpane_i18n as tr;
 use super::windows::*;
 use std::{
     cell::RefCell,
@@ -227,12 +228,12 @@ fn with<T>(f: impl FnOnce(&mut Context) -> T) -> Option<T> {
 unsafe fn menu(hwnd: HWND) {
     let connected = with(|c| c.state.lock().unwrap().connected) == Some(true);
     let menu = CreatePopupMenu();
-    AppendMenuW(menu, 0, OPEN, wide("打开 DeskPane").as_ptr());
+    AppendMenuW(menu, 0, OPEN, wide(tr::open_app()).as_ptr());
     if connected {
-        AppendMenuW(menu, 0, DISCONNECT, wide("断开来访设备").as_ptr());
+        AppendMenuW(menu, 0, DISCONNECT, wide(tr::disconnect_visitors()).as_ptr());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, 0, QUIT, wide("退出 DeskPane").as_ptr());
+    AppendMenuW(menu, 0, QUIT, wide(tr::quit_app()).as_ptr());
     let mut at = zeroed();
     GetCursorPos(&mut at);
     // Without the focus the menu would not close on a click elsewhere.

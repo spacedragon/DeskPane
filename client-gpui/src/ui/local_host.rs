@@ -4,6 +4,7 @@
 //! One entity holds the state, so the rest of the client needs only a few
 //! hooks in `main_window.rs` and knows nothing about pipes or services.
 
+use deskpane_i18n as tr;
 use std::{sync::Arc, time::Duration};
 
 use deskpane_host::local::{Device, Request, Snapshot};
@@ -162,11 +163,11 @@ impl LocalHostPanel {
                 warning: snapshot.is_some_and(|s| s.pending.is_some()),
             },
             tip: match incoming {
-                Incoming::Controlled => format!("DeskPane · 本机被控中 {name}"),
-                Incoming::Viewing => format!("DeskPane · {name} 正在观看本机"),
-                Incoming::Terminals => "DeskPane · 远程终端使用中".into(),
-                Incoming::Idle if enabled => "DeskPane · 等待连接".into(),
-                Incoming::Idle => "DeskPane · 远程控制已暂停".into(),
+                Incoming::Controlled => tr::tip_controlled(&name),
+                Incoming::Viewing => tr::tip_viewed(&name),
+                Incoming::Terminals => tr::tip_terminals().into(),
+                Incoming::Idle if enabled => tr::tip_waiting().into(),
+                Incoming::Idle => tr::tip_paused().into(),
             },
             connected: incoming != Incoming::Idle,
         }
@@ -265,24 +266,24 @@ impl LocalHostPanel {
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.snapshot();
         let (tag, color) = match self.status.owner {
-            HostOwner::Unsupported => ("此系统暂不支持", tokens::MUTED_FG),
-            HostOwner::Service(false) => ("服务已停止", tokens::WARNING),
-            HostOwner::Application(false) => ("未开启", tokens::MUTED_FG),
-            _ if self.status.snapshot.is_none() => ("正在连接…", tokens::WARNING),
-            _ if !s.enabled => ("已暂停", tokens::WARNING),
-            HostOwner::Service(true) => ("服务运行中", tokens::SUCCESS),
-            HostOwner::Application(true) => ("随应用运行中", tokens::SUCCESS),
+            HostOwner::Unsupported => (tr::unsupported_here(), tokens::MUTED_FG),
+            HostOwner::Service(false) => (tr::service_stopped(), tokens::WARNING),
+            HostOwner::Application(false) => (tr::turned_off(), tokens::MUTED_FG),
+            _ if self.status.snapshot.is_none() => (tr::connecting_dots(), tokens::WARNING),
+            _ if !s.enabled => (tr::paused(), tokens::WARNING),
+            HostOwner::Service(true) => (tr::service_running(), tokens::SUCCESS),
+            HostOwner::Application(true) => (tr::running_with_app(), tokens::SUCCESS),
         };
         let detail = match self.status.owner {
-            HostOwner::Unsupported => "此系统还没有画面采集和输入支持，只能控制其他设备。",
+            HostOwner::Unsupported => tr::unsupported_detail(),
             HostOwner::Service(_) => {
-                "系统服务 · 开机自启 · 授权新设备和终端时由 Windows 请求管理员确认"
+                tr::service_detail()
             }
             #[cfg(target_os = "linux")]
-            HostOwner::Application(_) => "Terminal access only. Desktop sharing requires the Host CLI.",
+            HostOwner::Application(_) => tr::terminal_only_host(),
             #[cfg(not(target_os = "linux"))]
             HostOwner::Application(_) => {
-                "以当前用户权限运行 · 不能操作管理员窗口、锁屏和登录界面 · 退出应用即停止"
+                tr::foreground_detail()
             }
         };
         let running = self.status.snapshot.is_some();
@@ -306,6 +307,7 @@ impl LocalHostPanel {
                     .gap(px(16.0))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
@@ -319,7 +321,7 @@ impl LocalHostPanel {
                                         div()
                                             .text_size(px(18.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .child("本机被控"),
+                                            .child(tr::remote_access()),
                                     )
                                     .child(status_dot(color, 8.0))
                                     .child(div().text_size(px(13.0)).child(tag)),
@@ -343,6 +345,7 @@ impl LocalHostPanel {
             .child(
                 div()
                     .id("local-host-page")
+                    .w_full()
                     .flex_1()
                     .overflow_y_scroll()
                     .px(px(32.0))
@@ -372,7 +375,7 @@ impl LocalHostPanel {
             .items_center()
             .gap(px(10.0))
             .flex_shrink_0()
-            .child("允许远程控制")
+            .child(tr::allow_remote_control())
             .child(
                 Switch::new("local-host-enabled")
                     .checked(on)
@@ -385,9 +388,9 @@ impl LocalHostPanel {
                             (_, true) => this.run(Action::plain(|_| Request::Resume {}), cx),
                             (_, false) => this.ask(
                                 Confirm {
-                                    title: "暂停远程控制？".into(),
-                                    detail: "所有正在进行的控制、观看和终端会立即断开，并拒绝新的连接。",
-                                    button: "断开并暂停",
+                                    title: tr::pause_question().into(),
+                                    detail: tr::pause_detail(),
+                                    button: tr::disconnect_and_pause(),
                                     danger: true,
                                     action: Action::plain(|_| Request::Pause {}),
                                 },
@@ -424,34 +427,34 @@ impl LocalHostPanel {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(tokens::WARNING_FG))
-                                .child(format!("「{name}」请求与本机配对")),
+                                .child(tr::wants_to_pair(&name)),
                         )
                         .children(s.comparison.clone().map(|code| {
                             div()
                                 .text_size(px(13.0))
-                                .child(format!("核对码 {code}，请确认与对方显示的一致"))
+                                .child(tr::compare_code(&code))
                         }))
                         .children(
                             s.peer_key
                                 .clone()
-                                .map(|key| muted(format!("设备密钥 {key}"))),
+                                .map(|key| muted(tr::device_key(&key))),
                         )
-                        .child(muted(format!("{} 秒后自动取消", s.approval_seconds))),
+                        .child(muted(tr::cancels_in(s.approval_seconds))),
                 )
                 .child(
                     div()
                         .flex()
                         .gap(px(8.0))
                         .flex_shrink_0()
-                        .child(self.button("local-deny", "拒绝", cx, move |this, cx| {
+                        .child(self.button("local-deny", tr::deny(), cx, move |this, cx| {
                             this.run(Action::Request(|id| Request::Deny { id }, deny.clone()), cx)
                         }))
                         .child(
                             Button::new("local-approve")
                                 .label(if by_service {
-                                    "查看并批准"
+                                    tr::review_and_approve()
                                 } else {
-                                    "允许配对"
+                                    tr::allow_pairing()
                                 })
                                 .primary()
                                 .small()
@@ -477,11 +480,11 @@ impl LocalHostPanel {
         ];
         let everything = lines.into_iter().flatten().collect::<Vec<_>>().join("\r\n");
         let generate = if s.code.is_some() {
-            "重新生成"
+            tr::generate_again()
         } else {
-            "生成配对码"
+            tr::generate_code()
         };
-        card("配对新设备")
+        card(tr::pair_new_device())
             .child(match &s.code {
                 Some(code) => div()
                     .flex()
@@ -497,12 +500,8 @@ impl LocalHostPanel {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(code.clone()),
                     )
-                    .child(muted(format!(
-                        "{}:{:02} 后失效",
-                        s.seconds / 60,
-                        s.seconds % 60
-                    ))),
-                None => muted("生成一次性配对码，或在另一台设备的局域网列表中选择本机后在此批准。"),
+                    .child(muted(tr::expires_in(s.seconds / 60, s.seconds % 60))),
+                None => muted(tr::pair_hint()),
             })
             .child(
                 div()
@@ -516,26 +515,26 @@ impl LocalHostPanel {
                         .disabled(!s.enabled || self.busy),
                     )
                     .when(s.code.is_some(), |row| {
-                        row.child(self.copy_button("local-copy", "复制配对信息", everything))
+                        row.child(self.copy_button("local-copy", tr::copy_pairing_info(), everything))
                     })
                     .children(
                         s.addresses
                             .ticket
                             .clone()
-                            .map(|t| self.copy_button("local-copy-ticket", "复制连接码", t)),
+                            .map(|t| self.copy_button("local-copy-ticket", tr::copy_ticket(), t)),
                     ),
             )
-            .children(s.addresses.lan.clone().map(|lan| row("局域网地址", lan)))
-            .child(row("本机名称", s.host.clone()))
+            .children(s.addresses.lan.clone().map(|lan| row(tr::lan_address(), lan)))
+            .child(row(tr::computer_name(), s.host.clone()))
             .child(row(
-                "证书指纹",
+                tr::certificate_fingerprint(),
                 crate::model::store::format_fingerprint_short(&s.fingerprint),
             ))
     }
 
     fn render_devices(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {
         let clipboard = s.clipboard_allowed;
-        card("权限与已配对设备")
+        card(tr::permissions_and_devices())
             .when(!cfg!(target_os = "linux"), |card| card.child(
                 div()
                     .flex()
@@ -546,8 +545,8 @@ impl LocalHostPanel {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child("允许剪贴板同步")
-                            .child(muted("仅纯文本，且只在对方控制期间同步")),
+                            .child(tr::allow_clipboard())
+                            .child(muted(tr::clipboard_hint())),
                     )
                     .child(Switch::new("local-clipboard").checked(clipboard).on_change(
                         cx.listener(|this, checked: &bool, _, cx| {
@@ -561,7 +560,7 @@ impl LocalHostPanel {
                     )),
             ))
             .when(s.devices.is_empty(), |card| {
-                card.child(muted("还没有配对的设备"))
+                card.child(muted(tr::no_paired_devices()))
             })
             .children(
                 s.devices
@@ -594,7 +593,7 @@ impl LocalHostPanel {
                     )
                     .child(div().truncate().child(device.name.clone()))
                     .child(muted(device.short_id()))
-                    .when(device.terminal, |el| el.child(muted("可打开终端"))),
+                    .when(device.terminal, |el| el.child(muted(tr::can_open_terminal()))),
             )
             .child(
                 div()
@@ -605,9 +604,9 @@ impl LocalHostPanel {
                         self.button(
                             ("local-terminal", index),
                             if device.terminal {
-                                "取消终端权限"
+                                tr::deny_terminal()
                             } else {
-                                "允许终端"
+                                tr::allow_terminal()
                             },
                             cx,
                             move |this, cx| {
@@ -620,9 +619,9 @@ impl LocalHostPanel {
                                 } else {
                                     this.ask(
                                         Confirm {
-                                            title: format!("允许「{}」（{}）打开终端？", terminal.name, terminal.short_id()),
-                                            detail: "该设备可随时以当前用户的权限运行命令，不需要打开桌面。",
-                                            button: "允许终端",
+                                            title: tr::allow_terminal_question(&terminal.name, terminal.short_id()),
+                                            detail: tr::allow_terminal_detail(),
+                                            button: tr::allow_terminal(),
                                             danger: false,
                                             action: Action::Request(
                                                 |id| Request::AllowTerminal { id },
@@ -637,12 +636,12 @@ impl LocalHostPanel {
                         .disabled(self.busy),
                     )
                     .child(
-                        self.button(("local-revoke", index), "撤销配对", cx, move |this, cx| {
+                        self.button(("local-revoke", index), tr::revoke_pairing(), cx, move |this, cx| {
                             this.ask(
                                 Confirm {
-                                    title: format!("撤销「{}」（{}）的配对？", revoke.name, revoke.short_id()),
-                                    detail: "它的会话和终端会立即断开，再次连接需要重新配对。",
-                                    button: "撤销配对",
+                                    title: tr::revoke_question(&revoke.name, revoke.short_id()),
+                                    detail: tr::revoke_detail(),
+                                    button: tr::revoke_pairing(),
                                     danger: true,
                                     action: Action::Request(
                                         |id| Request::Revoke { id },
@@ -661,10 +660,10 @@ impl LocalHostPanel {
     fn render_owner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "linux")]
         if let HostOwner::Application(running) = self.status.owner {
-            return card("Foreground Host")
-                .child(muted("Closing DeskPane ends all sessions and terminals."))
+            return card(tr::foreground_host())
+                .child(muted(tr::close_ends_sessions()))
                 .when(running, |card| card.child(
-                    self.button("local-close", "Stop Host", cx, |this, cx| {
+                    self.button("local-close", tr::stop_host(), cx, |this, cx| {
                         this.run(Action::StopApplication, cx)
                     }).disabled(self.busy)
                 ))
@@ -682,12 +681,12 @@ impl LocalHostPanel {
                 let mut buttons = Vec::new();
                 if self.status.upgrade {
                     buttons.push(
-                        self.button("local-upgrade", "更新服务", cx, |this, cx| {
+                        self.button("local-upgrade", tr::update_service(), cx, |this, cx| {
                             this.ask(
                                 Confirm {
-                                    title: "用本程序更新系统服务？".into(),
-                                    detail: "已安装的服务程序与本程序不同。更新会保留配对和设置，远控会短暂断开，从安装目录运行的旧版托盘和应用会被关闭。已停止的服务更新后仍保持停止。",
-                                    button: "更新服务",
+                                    title: tr::update_service_question().into(),
+                                    detail: tr::update_service_detail(),
+                                    button: tr::update_service(),
                                     danger: false,
                                     action: Action::Service(ServiceTask::Upgrade),
                                 },
@@ -699,12 +698,12 @@ impl LocalHostPanel {
                 }
                 buttons.extend([
                     if running {
-                        self.button("local-stop", "停止服务", cx, |this, cx| {
+                        self.button("local-stop", tr::stop_service(), cx, |this, cx| {
                             this.ask(
                                 Confirm {
-                                    title: "停止系统服务？".into(),
-                                    detail: "所有远控会断开。下次开机时服务会自动启动。",
-                                    button: "停止服务",
+                                    title: tr::stop_service_question().into(),
+                                    detail: tr::stop_service_detail(),
+                                    button: tr::stop_service(),
                                     danger: true,
                                     action: Action::Service(ServiceTask::Stop),
                                 },
@@ -713,14 +712,14 @@ impl LocalHostPanel {
                         })
                         .disabled(self.busy)
                     } else {
-                        service(self, "local-start", "启动服务", ServiceTask::Start, cx)
+                        service(self, "local-start", tr::start_service(), ServiceTask::Start, cx)
                     },
-                    self.button("local-uninstall", "卸载服务", cx, |this, cx| {
+                    self.button("local-uninstall", tr::uninstall_service(), cx, |this, cx| {
                         this.ask(
                             Confirm {
-                                title: "卸载系统服务？".into(),
-                                detail: "会删除本机的服务证书和所有来访设备的配对。已保存的外连设备不受影响。",
-                                button: "卸载服务",
+                                title: tr::uninstall_service_question().into(),
+                                detail: tr::uninstall_service_detail(),
+                                button: tr::uninstall_service(),
                                 danger: true,
                                 action: Action::Service(ServiceTask::Uninstall),
                             },
@@ -735,13 +734,13 @@ impl LocalHostPanel {
                 let mut buttons = vec![service(
                     self,
                     "local-install",
-                    "安装为系统服务",
+                    tr::install_service(),
                     ServiceTask::Install,
                     cx,
                 )];
                 if running {
                     buttons.push(
-                        self.button("local-close", "停止本机被控", cx, |this, cx| {
+                        self.button("local-close", tr::stop_local_host(), cx, |this, cx| {
                             this.run(Action::StopApplication, cx)
                         })
                         .disabled(self.busy),
@@ -750,10 +749,10 @@ impl LocalHostPanel {
                 buttons
             }
         };
-        card("运行方式")
+        card(tr::how_it_runs())
             .child(muted(match self.status.owner {
-                HostOwner::Service(_) => "由独立的系统服务提供。关闭本应用不影响服务。",
-                _ => "系统服务可以开机自启，并支持锁屏和管理员窗口。安装和启动需要管理员确认，本应用始终以普通权限运行。",
+                HostOwner::Service(_) => tr::run_mode_service(),
+                _ => tr::run_mode_app(),
             }))
             .child(div().flex().gap(px(8.0)).children(buttons))
             .into_any_element()
@@ -762,7 +761,7 @@ impl LocalHostPanel {
     fn render_controlled(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.snapshot();
         let viewing = self.router.incoming() == Incoming::Viewing;
-        let name = s.controller.clone().unwrap_or_else(|| "已配对设备".into());
+        let name = s.controller.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| tr::paired_device().into());
         div()
             .size_full()
             .flex()
@@ -793,9 +792,9 @@ impl LocalHostPanel {
                                             .text_size(px(32.0))
                                             .font_weight(FontWeight::BOLD)
                                             .child(if viewing {
-                                                "本机正在被观看"
+                                                tr::now_viewed()
                                             } else {
-                                                "本机被控中"
+                                                tr::now_controlled()
                                             }),
                                     )
                                     .child(
@@ -804,11 +803,11 @@ impl LocalHostPanel {
                                             .child(format_duration_hms(s.elapsed)),
                                     ),
                             )
-                            .child(format!("「{name}」已连接到 {}", s.host)),
+                            .child(tr::visitor_connected(&name, &s.host)),
                     )
                     .child(
                         Button::new("local-disconnect")
-                            .label("立即断开")
+                            .label(tr::disconnect_now())
                             .on_click(cx.listener(|this, _, _, cx| this.disconnect_all(cx))),
                     ),
             )
@@ -824,28 +823,28 @@ impl LocalHostPanel {
                     .gap(px(20.0))
                     .children(self.render_request(&s, cx))
                     .child(
-                        card("当前会话")
-                            .child(row("设备", name))
+                        card(tr::current_session())
+                            .child(row(tr::device(), name))
                             .child(row(
-                                "权限",
+                                tr::permission(),
                                 if viewing {
-                                    "仅观看"
+                                    tr::view_only()
                                 } else {
-                                    "查看画面并控制键鼠"
+                                    tr::view_and_control()
                                 },
                             ))
                             .child(row(
-                                "剪贴板",
+                                tr::clipboard(),
                                 match (s.clipboard_allowed, s.clipboard_active) {
-                                    (false, _) => "已禁止",
-                                    (true, true) => "正在同步文本",
-                                    (true, false) => "未使用",
+                                    (false, _) => tr::not_allowed(),
+                                    (true, true) => tr::syncing_text(),
+                                    (true, false) => tr::not_used(),
                                 },
                             ))
                             .when(s.terminals > 0, |card| {
-                                card.child(row("终端", format!("{} 个正在运行", s.terminals)))
+                                card.child(row(tr::terminal(), tr::running_count(s.terminals)))
                             })
-                            .children(s.input_error.clone().map(|text| row("输入受限", text))),
+                            .children(s.input_error.clone().map(|text| row(tr::input_limited(), tr::peer_message(&text).to_owned()))),
                     )
                     .children(
                         self.error
@@ -863,22 +862,21 @@ impl LocalHostPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(muted(
-                        "返回客户端不会断开对方，也不影响本机正在控制的其他设备。",
-                    ))
+                    .gap(px(16.0))
+                    .child(muted(tr::back_to_client_hint()).flex_1().min_w_0())
                     .child(
                         div()
                             .flex()
                             .gap(px(8.0))
                             .child(self.button(
                                 "controlled-pause",
-                                "断开并暂停远程控制",
+                                tr::disconnect_and_pause_control(),
                                 cx,
                                 |this, cx| this.run(Action::plain(|_| Request::Pause {}), cx),
                             ))
                             .child(self.button(
                                 "controlled-back",
-                                "返回客户端",
+                                tr::back_to_client(),
                                 cx,
                                 |this, cx| this.back_to_client(cx),
                             )),
@@ -900,32 +898,32 @@ impl LocalHostPanel {
             return Some(
                 banner(
                     tokens::WARNING,
-                    format!("「{name}」请求与本机配对，请到「本机被控」处理"),
+                    tr::pairing_banner(&name),
                 )
                 .into_any_element(),
             );
         }
-        let name = s.controller.clone().unwrap_or_default();
+        let name = s.controller.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| tr::paired_device().into());
         let text = match incoming {
             Incoming::Controlled => {
-                format!("本机被控中 · {name} · {}", format_duration_hms(s.elapsed))
+                tr::controlled_banner(&name, format_duration_hms(s.elapsed))
             }
             Incoming::Viewing => {
-                format!("{name} 正在观看本机 · {}", format_duration_hms(s.elapsed))
+                tr::viewed_banner(&name, format_duration_hms(s.elapsed))
             }
-            _ => format!("有 {} 个远程终端正在本机运行", s.terminals),
+            _ => tr::terminals_banner(s.terminals),
         };
         let (show, stop) = (panel.clone(), panel.clone());
         Some(
             banner(tokens::PRIMARY, text)
                 .when(incoming >= Incoming::Viewing, |bar| {
-                    bar.child(Button::new("banner-show").label("查看").xsmall().on_click(
+                    bar.child(Button::new("banner-show").label(tr::show()).xsmall().on_click(
                         move |_, _, cx| show.update(cx, |this, cx| this.show_visitor(cx)),
                     ))
                 })
                 .child(
                     Button::new("banner-disconnect")
-                        .label("断开")
+                        .label(tr::disconnect())
                         .xsmall()
                         .on_click(move |_, _, cx| {
                             stop.update(cx, |this, cx| this.disconnect_all(cx))
@@ -983,7 +981,7 @@ impl LocalHostPanel {
                                 .flex()
                                 .justify_end()
                                 .gap(px(8.0))
-                                .child(self.button("local-cancel", "取消", cx, |this, cx| {
+                                .child(self.button("local-cancel", tr::cancel(), cx, |this, cx| {
                                     this.confirm = None;
                                     cx.notify();
                                 }))
@@ -1018,7 +1016,7 @@ impl Render for LocalHostPanel {
 }
 
 fn muted(text: impl Into<SharedString>) -> Div {
-    div()
+    div().min_w_0()
         .text_size(px(12.0))
         .text_color(rgb(tokens::MUTED_FG))
         .child(text.into())
@@ -1026,6 +1024,8 @@ fn muted(text: impl Into<SharedString>) -> Div {
 
 fn card(title: &'static str) -> Div {
     div()
+        .w_full()
+        .flex_shrink_0()
         .p(px(20.0))
         .rounded(px(12.0))
         .border_1()
