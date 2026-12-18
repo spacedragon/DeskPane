@@ -204,7 +204,7 @@ impl NativeBridge {
     pub fn set_audio_input_device(&self, _uid: &str) {}
     pub fn retry_audio_permission(&self) {}
 
-    // The simple API plays to the system default output only.
+    // This backend plays to the system default output only.
     pub fn set_audio_output_default(&self) {}
     pub fn set_audio_output_device(&self, _uid: &str) {}
 
