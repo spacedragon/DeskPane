@@ -89,15 +89,19 @@ fn private_desktop_tray_lifecycle() {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(TrayState {
             visible: true,
-            connected: true,
-            desktop: true,
+            disconnect: Some(DisconnectTarget::Desktop("visit".into())),
             look: IconLook {
                 enabled: true,
                 active: true,
                 warning: false,
             },
             tip: "DeskPane test".into(),
-            notice: Some(("Visitor".into(), 0)),
+            notice: Some(ControlNotice {
+                id: "visit".into(),
+                acquisition: 1,
+                name: "Visitor".into(),
+                elapsed: 0,
+            }),
         }));
         let shown = Arc::new(AtomicBool::new(false));
         let taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
@@ -124,11 +128,14 @@ fn private_desktop_tray_lifecycle() {
         assert!(!service_icon_shown());
         let menu = build_menu(&state.lock().unwrap());
         assert_eq!(GetMenuDefaultItem(menu, 0, 0), OPEN as u32);
-        assert_eq!(GetMenuState(menu, DISCONNECT as u32, MF_BYCOMMAND), 0);
+        assert_eq!(
+            GetMenuState(menu, DISCONNECT_DESKTOP as u32, MF_BYCOMMAND),
+            0
+        );
         let mut label = [0u16; 128];
         let count = GetMenuStringW(
             menu,
-            DISCONNECT as u32,
+            DISCONNECT_DESKTOP as u32,
             label.as_mut_ptr(),
             label.len() as i32,
             MF_BYCOMMAND,
@@ -201,7 +208,12 @@ fn private_desktop_tray_lifecycle() {
         assert!(shown.load(Ordering::Acquire));
         assert_eq!(ICONS.get(), 1);
         assert!(hide_minimized(main));
-        state.lock().unwrap().notice = Some(("New visitor".into(), 0));
+        state.lock().unwrap().notice = Some(ControlNotice {
+            id: "visit".into(),
+            acquisition: 2,
+            name: "Visitor".into(),
+            elapsed: 0,
+        });
         SendMessageW(tray, CHANGED, 0, 0);
         assert_ne!(IsWindowVisible(bar), 0);
         assert_eq!(IsWindowVisible(main), 0);
@@ -217,8 +229,13 @@ fn private_desktop_tray_lifecycle() {
         assert_ne!(IsWindowVisible(main), 0);
         assert_eq!(IsIconic(main), 0);
         assert_ne!(IsWindowVisible(other), 0);
-        SendMessageW(tray, WM_COMMAND, DISCONNECT, 0);
-        assert_eq!(rx.try_recv(), Ok(TrayEvent::Disconnect { desktop: true }));
+        SendMessageW(tray, WM_COMMAND, DISCONNECT_DESKTOP, 0);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(TrayEvent::Disconnect(DisconnectTarget::Desktop(
+                "visit".into()
+            )))
+        );
         DestroyWindow(tray);
         assert_eq!(ICONS.get(), 0);
         DestroyWindow(main);

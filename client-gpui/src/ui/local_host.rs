@@ -7,7 +7,7 @@
 use deskpane_i18n as tr;
 use std::{sync::Arc, time::Duration};
 
-use deskpane_host::local::{Device, Request, Snapshot};
+use deskpane_host::local::{Device, DisconnectTarget, Request, Snapshot};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
@@ -29,6 +29,7 @@ const POLL: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 enum Action {
     Request(fn(String) -> Request, String),
+    Disconnect(DisconnectTarget),
     Service(ServiceTask),
     StartApplication,
     StopApplication,
@@ -42,6 +43,7 @@ impl Action {
     fn run(self, control: &LocalHostControl) -> std::io::Result<()> {
         match self {
             Self::Request(make, id) => control.request(make(id)),
+            Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
             Self::StartApplication => control.start_application(),
             Self::StopApplication => {
@@ -179,15 +181,8 @@ impl LocalHostPanel {
                 Incoming::Idle if enabled => tr::tip_waiting().into(),
                 Incoming::Idle => tr::tip_paused().into(),
             },
-            connected: incoming != Incoming::Idle,
-            desktop: incoming >= Incoming::Viewing,
-            notice: snapshot.and_then(|s| {
-                deskpane_host::local::show_control_notice(
-                    incoming == Incoming::Controlled,
-                    s.elapsed,
-                )
-                .then(|| (name.to_owned(), s.elapsed))
-            }),
+            disconnect: snapshot.and_then(Snapshot::disconnect_target),
+            notice: snapshot.and_then(Snapshot::control_notice),
         }
     }
 
@@ -210,21 +205,21 @@ impl LocalHostPanel {
         self.status.snapshot.clone().unwrap_or_default()
     }
 
-    pub fn disconnect_visitor(&mut self, cx: &mut Context<Self>) {
-        let action =
-            if cfg!(windows) && self.incoming() >= Incoming::Viewing && !self.status.upgrade {
-                Action::plain(|_| Request::DisconnectDesktop {})
-            } else {
-                // Older installed agents only accept the original operator command.
-                Action::plain(|_| Request::Disconnect {})
-            };
-        self.run(action, cx);
+    // Capture what the user sees at render time. A refresh must never turn a
+    // desktop button into a general disconnect, even on an older service.
+    fn disconnect_action(snapshot: &Snapshot) -> Option<Action> {
+        if cfg!(windows) {
+            snapshot.disconnect_target().map(Action::Disconnect)
+        } else {
+            Some(Action::plain(|_| Request::Disconnect {}))
+        }
     }
 
     fn run(&mut self, action: Action, cx: &mut Context<Self>) {
         // Ending a session must work even while a UAC prompt is open.
-        let urgent = matches!(&action, Action::Request(make, id)
-            if matches!(make(id.clone()), Request::Disconnect {} | Request::DisconnectDesktop {} | Request::Pause {} | Request::Deny { .. }));
+        let urgent = matches!(&action, Action::Disconnect(_))
+            || matches!(&action, Action::Request(make, id)
+            if matches!(make(id.clone()), Request::Disconnect {} | Request::Pause {} | Request::Deny { .. }));
         if self.busy && !urgent {
             return;
         }
@@ -786,6 +781,7 @@ impl LocalHostPanel {
     fn render_controlled(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.snapshot();
         let viewing = self.router.incoming() == Incoming::Viewing;
+        let disconnect = Self::disconnect_action(&s);
         let name = s.controller.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| tr::paired_device().into());
         div()
             .size_full()
@@ -833,7 +829,12 @@ impl LocalHostPanel {
                     .child(
                         Button::new("local-disconnect")
                             .label(tr::disconnect_now())
-                            .on_click(cx.listener(|this, _, _, cx| this.disconnect_visitor(cx))),
+                            .disabled(disconnect.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(action) = disconnect.clone() {
+                                    this.run(action, cx);
+                                }
+                            })),
                     ),
             )
             .child(
@@ -939,6 +940,7 @@ impl LocalHostPanel {
             _ => tr::terminals_banner(s.terminals),
         };
         let (show, stop) = (panel.clone(), panel.clone());
+        let disconnect = Self::disconnect_action(&s);
         Some(
             banner(tokens::PRIMARY, text)
                 .when(incoming >= Incoming::Viewing, |bar| {
@@ -950,8 +952,11 @@ impl LocalHostPanel {
                     Button::new("banner-disconnect")
                         .label(tr::disconnect())
                         .xsmall()
+                        .disabled(disconnect.is_none())
                         .on_click(move |_, _, cx| {
-                            stop.update(cx, |this, cx| this.disconnect_visitor(cx))
+                            if let Some(action) = disconnect.clone() {
+                                stop.update(cx, |this, cx| this.run(action, cx));
+                            }
                         }),
                 )
                 .into_any_element(),

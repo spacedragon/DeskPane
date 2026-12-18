@@ -121,7 +121,10 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     let visitor = visit(&runtime, dir.path(), "visitor", snapshot, |r| {
         control.request(r).unwrap();
     });
-    until("incoming session", || snapshot().controller);
+    until("incoming control", || {
+        let sample = snapshot();
+        (sample.controller.is_some() && !sample.viewing).then_some(())
+    });
     assert!(router.observe(Some(&snapshot())), "announced");
     assert_eq!(router.incoming(), Incoming::Controlled);
     assert!(router.shows_host());
@@ -137,7 +140,9 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
             assert!(!visitor.left() && !outgoing.left());
             assert!(!background.observe_quietly(Some(&sample)));
             assert!(!background.shows_host());
-            (!deskpane_host::local::show_control_notice(true, sample.elapsed)).then_some(())
+            (sample.elapsed >= deskpane_host::local::NOTICE_SECONDS
+                && sample.control_notice().is_none())
+            .then_some(())
         });
     }
 
@@ -156,7 +161,17 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     intent(false);
     router.observe(Some(&snapshot()));
     assert_eq!(router.incoming(), Incoming::Viewing);
+    assert!(snapshot().control_notice().is_none());
     intent(true);
+    #[cfg(windows)]
+    {
+        let current = snapshot();
+        assert!(current.elapsed >= deskpane_host::local::NOTICE_SECONDS);
+        assert!(
+            current.control_notice().is_some(),
+            "late control needs a fresh notice"
+        );
+    }
 
     // 6. Back to the client without ending the visit.
     router.dismiss();
@@ -169,7 +184,11 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
 
     // 7. The local user ends it. The Host keeps running, and so does the
     // outgoing session.
-    control.request(Request::DisconnectDesktop {}).unwrap();
+    control
+        .request(Request::DisconnectDesktop {
+            id: snapshot().desktop.unwrap().id,
+        })
+        .unwrap();
     until("visitor gone", || visitor.left().then_some(()));
     until("slot free", || {
         snapshot().controller.is_none().then_some(())

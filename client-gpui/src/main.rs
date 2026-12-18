@@ -153,16 +153,10 @@ fn main() {
                             TrayEvent::Open => {
                                 controller.update(cx, |c, cx| c.focus_main_window(cx));
                             }
-                            TrayEvent::Disconnect { desktop } => {
+                            TrayEvent::Disconnect(target) => {
                                 let control = control.clone();
                                 cx.background_spawn(async move {
-                                    use deskpane_host::local::Request;
-                                    let request = if desktop {
-                                        Request::DisconnectDesktop {}
-                                    } else {
-                                        Request::Disconnect {}
-                                    };
-                                    if let Err(e) = control.request(request) {
+                                    if let Err(e) = control.disconnect(target) {
                                         tracing::warn!("disconnect failed: {e}");
                                     }
                                 })

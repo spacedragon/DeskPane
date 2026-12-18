@@ -247,6 +247,100 @@ async fn proxy(host_port: u16) -> (u16, watch::Sender<u32>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stale_desktop_menu_preserves_an_independent_shell() {
+    use deskpane_gpui::transport::{HostClientEvent, HostSessionClient};
+    use deskpane_host::local::{DisconnectTarget, LocalHost, Request};
+    use deskpane_host::service_clipboard::ServiceClipboard;
+
+    let mut fixture = Fixture::new();
+    if refused_as_administrator(&fixture).await {
+        return;
+    }
+    let runtime = Arc::get_mut(&mut fixture.runtime).unwrap();
+    runtime.service_gate = Some(watch::channel(true).0);
+    runtime.service_clipboard = Some(ServiceClipboard::new(false, || true));
+    runtime.video_stream_provider = None;
+    runtime.audio_stream_provider = None;
+    let local = LocalHost::new(
+        fixture.runtime.clone(),
+        fixture.fingerprint.clone(),
+        None,
+        || None,
+    );
+    let server = fixture.listen().await;
+    let record = fixture.record(server.local_addr.port(), "mac");
+    let mut tab = Tab::new(record.clone(), "mac", fixture.transport());
+    assert!(!tab.ready().await);
+    let shell = tab.session_id.clone();
+    let open = || async {
+        let (desktop, events) = HostSessionClient::with_default_tls();
+        desktop.connect(record.clone(), "mac".into(), "Mac".into());
+        loop {
+            match timeout(WAIT, events.recv()).await.unwrap().unwrap() {
+                HostClientEvent::Connected { .. } => return (desktop, events),
+                HostClientEvent::Disconnected { reason } => panic!("{reason}"),
+                _ => (),
+            }
+        }
+    };
+    let (desktop, _events) = open().await;
+    let original = local.apply(Request::TrayStatus {}).await.unwrap();
+    assert_eq!(original.terminals, 1);
+    let menu = original.disconnect_target().unwrap();
+    assert!(matches!(menu, DisconnectTarget::Desktop(_)));
+    let queued = menu.request(Some(&original)).unwrap();
+
+    // The status read failed while the desktop and shell were both active.
+    assert!(menu.request(None).is_none());
+    tab.run(&join("status", "failed"));
+    tab.until_text("statusfailed").await;
+
+    // The desktop ended while the menu was open. Only the shell remains.
+    desktop.disconnect();
+    local.wait_until_released().await;
+    let ended = local.apply(Request::TrayStatus {}).await.unwrap();
+    assert_eq!(ended.disconnect_target(), Some(DisconnectTarget::All));
+    assert!(menu.request(Some(&ended)).is_none());
+    tab.run(&join("desktop", "ended"));
+    tab.until_text("desktopended").await;
+
+    // A queued request must not reach a replacement, even with the same name.
+    let (_replacement, _events) = open().await;
+    let current = local.apply(Request::TrayStatus {}).await.unwrap();
+    assert!(menu.request(Some(&current)).is_none());
+    local.apply(queued).await.unwrap();
+    tab.run(&join("still", "attached"));
+    tab.until_text("stillattached").await;
+    assert_eq!(tab.session_id, shell);
+    let latest = local.apply(Request::TrayStatus {}).await.unwrap();
+    assert_eq!(latest.disconnect_target(), current.disconnect_target());
+    local
+        .apply(
+            current
+                .disconnect_target()
+                .unwrap()
+                .request(Some(&latest))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    local.wait_until_released().await;
+    assert!(
+        local
+            .apply(Request::TrayStatus {})
+            .await
+            .unwrap()
+            .controller
+            .is_none()
+    );
+    tab.run(&join("desktop", "only"));
+    tab.until_text("desktoponly").await;
+    drop(tab);
+    fixture.until_no_shells().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tabs_are_independent_and_closing_ends_the_shell() {
     let fixture = Fixture::new();
     if refused_as_administrator(&fixture).await {

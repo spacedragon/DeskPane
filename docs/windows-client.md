@@ -5,7 +5,7 @@
 ## Two Roles
 
 - When idle it shows the device home page. “Remote access” (本机被控) in the sidebar is for pairing, granting terminals, revoking devices, the clipboard switch and managing the service.
-- A visitor never launches, activates or replaces the main window on Windows. A non-activating strip at the top shows a new controller for the first three seconds of the visit. The tray badge and tooltip remain active. Open the visitor banner to inspect the visit or disconnect.
+- A visitor never launches, activates or replaces the main window on Windows. A strip at the top shows the controller for three seconds each time control begins, including after a period of viewing. It does not take focus. A desktop disconnect applies only to that visit and leaves independent terminals open. The tray badge and tooltip remain active. Open the visitor banner to inspect the visit or disconnect.
 - Minimize the main window during a desktop visit to hide its taskbar button. Double-click the tray icon or choose “Open DeskPane” to restore the same window. Outgoing sessions and terminal windows keep their own taskbar buttons. The main window stays minimized or hidden across status updates, changes of input mode and reconnections.
 - If the icon is unavailable, minimizing keeps a taskbar button. If Explorer loses the icon, DeskPane retries registration and returns a minimized window if necessary. Restarting the application also asks the running copy to open.
 - “Disconnect now” in the tray ends the incoming desktop session. It leaves the Host enabled, other computers being controlled and independent terminals alone. A terminal-only visit still has a separate disconnect action.

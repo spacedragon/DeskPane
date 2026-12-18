@@ -46,6 +46,51 @@ pub struct HostAddresses {
     pub ticket: Option<String>,
 }
 
+/// The stop channel belongs to one accepted desktop, never to a later visitor.
+pub(crate) struct DesktopSession {
+    pub id: String,
+    pub started: Instant,
+    pub controlled_since: Option<Instant>,
+    pub acquisition: u64,
+    pub stop: tokio::sync::watch::Sender<()>,
+}
+
+impl DesktopSession {
+    fn control(&mut self, active: bool, now: Instant) {
+        if !active {
+            self.controlled_since = None;
+        } else if self.controlled_since.is_none() {
+            self.controlled_since = Some(now);
+            self.acquisition += 1;
+        }
+    }
+}
+
+#[test]
+fn delayed_control_restarts_only_the_notice_clock() {
+    let start = Instant::now();
+    let mut session = DesktopSession {
+        id: "test".into(),
+        started: start,
+        controlled_since: None,
+        acquisition: 0,
+        stop: tokio::sync::watch::channel(()).0,
+    };
+    let later = start + Duration::from_secs(60);
+    session.control(false, start);
+    session.control(true, later);
+    session.control(true, later + Duration::from_secs(2));
+    assert_eq!(session.controlled_since, Some(later));
+    assert_eq!(session.started, start);
+    assert_eq!(session.acquisition, 1);
+    session.control(false, later + Duration::from_secs(4));
+    assert_eq!(session.controlled_since, None);
+    let again = later + Duration::from_secs(10);
+    session.control(true, again);
+    assert_eq!(session.controlled_since, Some(again));
+    assert_eq!(session.acquisition, 2);
+}
+
 pub struct HostRuntime {
     lan_prompts: std::sync::Mutex<std::collections::VecDeque<Instant>>,
     lan_slot: tokio::sync::Semaphore,
@@ -60,11 +105,7 @@ pub struct HostRuntime {
     pub panel_closed: Option<tokio::sync::watch::Receiver<bool>>,
     pub approval_tx: Option<mpsc::Sender<PendingPairingApproval>>,
     pub active_session_client_id: Mutex<Option<String>>,
-    pub active_session_started: std::sync::Mutex<Instant>,
-    /// Whether the graphical session sends input or only watches.
-    pub active_session_controls: std::sync::atomic::AtomicBool,
-    /// Local emergency stop for graphical visitors, independent of the service gate.
-    pub(crate) disconnect_desktop: tokio::sync::watch::Sender<()>,
+    pub(crate) desktop_session: std::sync::Mutex<Option<DesktopSession>>,
     pub control_tx: broadcast::Sender<HostControlCommand>,
     pub heartbeat_timeout: Duration,
     /// Service only. Changing the generation cancels even a blocked read/write.
@@ -105,9 +146,7 @@ impl HostRuntime {
             panel_closed: None,
             approval_tx,
             active_session_client_id: Mutex::new(None),
-            active_session_started: std::sync::Mutex::new(Instant::now()),
-            active_session_controls: std::sync::atomic::AtomicBool::new(true),
-            disconnect_desktop: tokio::sync::watch::channel(()).0,
+            desktop_session: Default::default(),
             control_tx,
             heartbeat_timeout: Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS as u64),
             service_gate: None,
@@ -421,13 +460,13 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 hello.session,
                 Some(deskpane_protocol::SessionRequest::Terminal { .. })
             );
-            let mut stop = runtime.disconnect_desktop.subscribe();
+            let (disconnect, mut stop) = tokio::sync::watch::channel(());
             // Drop the whole session future, even during a blocked write. The
             // slot guard releases held input and stops both media streams.
             tokio::select! {
                 biased;
                 _ = stop.changed(), if !terminal => (),
-                _ = handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket) => (),
+                _ = handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket, disconnect) => (),
             }
         }
         _ => {
@@ -731,6 +770,7 @@ async fn handle_control_session<S>(
     hello: deskpane_protocol::Hello,
     iroh_conn: Option<deskpane_iroh::Connection>,
     route_ticket: Option<String>,
+    disconnect: tokio::sync::watch::Sender<()>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -851,7 +891,13 @@ async fn handle_control_session<S>(
             return;
         }
         *active = Some(hello.client_id.clone());
-        *runtime.active_session_started.lock().unwrap() = Instant::now();
+        *runtime.desktop_session.lock().unwrap() = Some(DesktopSession {
+            id: Uuid::new_v4().to_string(),
+            started: Instant::now(),
+            controlled_since: None,
+            acquisition: 0,
+            stop: disconnect,
+        });
     }
 
     // Guard to always clear active session slot and stop video/audio streaming on exit.
@@ -878,7 +924,9 @@ async fn handle_control_session<S>(
             self.runtime.end_linux_share(None);
             let rt = self.runtime.clone();
             tokio::spawn(async move {
-                *rt.active_session_client_id.lock().await = None;
+                let mut active = rt.active_session_client_id.lock().await;
+                *rt.desktop_session.lock().unwrap() = None;
+                *active = None;
             });
         }
     }
@@ -1042,11 +1090,11 @@ async fn handle_control_session<S>(
 
     let mut client_control_active = true;
     let publish_control = |active| {
-        runtime
-            .active_session_controls
-            .store(active, std::sync::atomic::Ordering::SeqCst)
+        if let Some(session) = runtime.desktop_session.lock().unwrap().as_mut() {
+            session.control(active, Instant::now());
+        }
     };
-    publish_control(true);
+    publish_control(host_control_enabled);
     let mut control_paused_for_display_change = false;
     let mut last_activity = Instant::now();
 
@@ -1089,6 +1137,7 @@ async fn handle_control_session<S>(
                                     layout_revision += 1;
                                     slot_guard.held.release_all(desktop.as_ref());
                                     control_paused_for_display_change = false;
+                                    publish_control(host_control_enabled && client_control_active);
                                     {
                                         let mut st = runtime.state.lock().await;
                                         let _ = runtime.change_state(&mut st, |latest| {
@@ -1106,7 +1155,7 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::ControlState(state) => {
                                 client_control_active = state.active;
-                                publish_control(state.active);
+                                publish_control(host_control_enabled && state.active);
                                 if state.active {
                                     control_paused_for_display_change = false;
                                 } else {
@@ -1553,6 +1602,7 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
+                            publish_control(enabled && client_control_active && !control_paused_for_display_change);
                             if !enabled {
                                 slot_guard.held.release_all(desktop.as_ref());
                             }
@@ -1598,6 +1648,7 @@ async fn handle_control_session<S>(
                                     selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
                                     layout_revision += 1;
                                     control_paused_for_display_change = true;
+                                    publish_control(false);
                                     slot_guard.held.release_all(desktop.as_ref());
                                     outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                                         active: false,
@@ -1624,6 +1675,7 @@ async fn handle_control_session<S>(
                         selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
                         layout_revision += 1;
                         control_paused_for_display_change = true;
+                        publish_control(false);
                         slot_guard.held.release_all(desktop.as_ref());
                         outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                             active: false,

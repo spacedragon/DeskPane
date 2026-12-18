@@ -2,7 +2,10 @@ use deskpane_i18n as tr;
 use super::*;
 pub(crate) mod bar;
 pub(super) mod review;
-use crate::local::tray::{self, IconLook, DISCONNECT, OPEN, SERVICE_CLASS as CLASS};
+use crate::local::tray::{
+    self, IconLook, DISCONNECT_ALL, DISCONNECT_DESKTOP, OPEN, SERVICE_CLASS as CLASS,
+};
+use crate::local::DisconnectTarget;
 use std::cell::RefCell;
 use windows_sys::Win32::{
     Graphics::Gdi::*,
@@ -99,7 +102,7 @@ impl View {
             bottom: self.scale(y + h),
         }
     }
-    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 13] {
+    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 14] {
         let s = self.snapshot.as_ref();
         let can_pair = self.enabled();
         let pending = s.is_some_and(|s| s.pending.is_some());
@@ -145,10 +148,16 @@ impl View {
                 self.active(),
             ),
             (
-                DISCONNECT,
+                DISCONNECT_DESKTOP,
                 tr::disconnect_now(),
                 self.rect(646, 84, 170, 40),
-                self.connected(),
+                self.active(),
+            ),
+            (
+                DISCONNECT_ALL,
+                tr::disconnect_all(),
+                self.rect(646, 84, 170, 40),
+                !self.active() && self.terminals() > 0,
             ),
             (
                 CLIPBOARD,
@@ -202,12 +211,22 @@ unsafe fn layout(hwnd: HWND, v: &View) {
         );
         windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
             b,
-            (enabled && (!v.busy || matches!(id, TOGGLE | DISCONNECT | COLLAPSE))) as _,
+            (enabled
+                && (!v.busy
+                    || matches!(id, TOGGLE | DISCONNECT_DESKTOP | DISCONNECT_ALL | COLLAPSE)))
+                as _,
         );
         let hidden = (!enabled
             && matches!(
                 id,
-                APPROVE | DENY | TICKET | REMOVE | DISCONNECT | COLLAPSE | CLIPBOARD
+                APPROVE
+                    | DENY
+                    | TICKET
+                    | REMOVE
+                    | DISCONNECT_DESKTOP
+                    | DISCONNECT_ALL
+                    | COLLAPSE
+                    | CLIPBOARD
                     | TERMINALS
             ))
             || (matches!(id, CLIPBOARD | TERMINALS)
@@ -226,7 +245,7 @@ unsafe fn refresh(hwnd: HWND) {
         return;
     }
     let snapshot = if matches!(status, Ok(Some(true))) {
-        call(Request::Status {}).ok()
+        call(Request::TrayStatus {}).ok()
     } else {
         None
     };
@@ -261,12 +280,7 @@ unsafe fn refresh(hwnd: HWND) {
     v.fallback = recover || (fallback && old.fallback && IsIconic(hwnd) != 0);
     VIEW.with_borrow_mut(|state| *state = v.clone());
     layout(hwnd, &v);
-    let notice = v.snapshot.as_ref().and_then(|s| {
-        s.controller
-            .as_ref()
-            .filter(|_| !s.viewing)
-            .map(|name| (name.clone(), s.elapsed))
-    });
+    let notice = v.snapshot.as_ref().and_then(Snapshot::control_notice);
     if v.snapshot.is_some() || v.status != Some(true) {
         bar::update(v.bar, notice);
     }
@@ -350,13 +364,52 @@ unsafe fn device_menu(v: &View) -> HMENU {
     menu
 }
 
-unsafe fn popup(hwnd: HWND, menu: HMENU) {
+unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
     let mut pt = zeroed();
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    let choice = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    ) as usize;
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    match choice {
+        0 => (),
+        DISCONNECT_DESKTOP | DISCONNECT_ALL => {
+            // WM_TIMER may have changed VIEW while TrackPopupMenu was open.
+            if let Err(e) = disconnect(choice, original.snapshot.as_ref()) {
+                error(&e.to_string());
+            }
+        }
+        _ => {
+            PostMessageW(hwnd, WM_COMMAND, choice, 0);
+        }
+    }
+}
+
+fn disconnect(id: usize, original: Option<&Snapshot>) -> Result<()> {
+    let offered = original.and_then(Snapshot::disconnect_target);
+    if let Some(target) = tray::selected_disconnect(id, offered) {
+        dispatch_disconnect(target)?;
+    }
+    Ok(())
+}
+
+fn dispatch_disconnect(target: DisconnectTarget) -> Result<()> {
+    if target.request(view().snapshot.as_ref()).is_none() {
+        return Ok(());
+    }
+    let latest = call(Request::TrayStatus {}).ok();
+    if let Some(request) = target.request(latest.as_ref()) {
+        call(request)?;
+    }
+    Ok(())
 }
 
 unsafe fn menu(hwnd: HWND) {
@@ -383,7 +436,11 @@ unsafe fn menu(hwnd: HWND) {
     }
     for (id, name, _, enabled) in v.buttons() {
         if matches!(id, DENY | APPROVE | COLLAPSE | TERMINALS)
-            || (!enabled && matches!(id, REMOVE | TICKET | ADDRESS | COPY))
+            || (!enabled
+                && matches!(
+                    id,
+                    REMOVE | TICKET | ADDRESS | COPY | DISCONNECT_DESKTOP | DISCONNECT_ALL
+                ))
             || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.code.is_some()))
         {
             continue;
@@ -395,8 +452,6 @@ unsafe fn menu(hwnd: HWND) {
             id,
             match id {
                 TOGGLE => tr::allow_remote_control(),
-                DISCONNECT if v.active() => tr::disconnect_now(),
-                DISCONNECT => tr::disconnect_all(),
                 CLIPBOARD => tr::allow_clipboard(),
                 _ => name,
             },
@@ -421,7 +476,7 @@ unsafe fn menu(hwnd: HWND) {
     }
     item(0, "", MF_SEPARATOR);
     item(EXIT, tr::quit_tray(), 0);
-    popup(hwnd, menu);
+    popup(hwnd, menu, &v);
 }
 
 pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
@@ -458,7 +513,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
     let s = v.snapshot.clone().unwrap_or_default();
     let role = match id {
         TERMINALS => {
-            popup(hwnd, device_menu(&v));
+            popup(hwnd, device_menu(&v), &v);
             return Ok(());
         }
         _ if id >= DEVICE => {
@@ -500,14 +555,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
         }
-        DISCONNECT => {
-            call(if v.active() {
-                Request::DisconnectDesktop {}
-            } else {
-                Request::Disconnect {}
-            })?;
-            return Ok(());
-        }
+        DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, v.snapshot.as_ref()),
         CLIPBOARD => {
             call(Request::SetClipboard {
                 allowed: !s.clipboard_allowed,
@@ -873,7 +921,9 @@ unsafe fn button(d: &DRAWITEMSTRUCT) {
     };
     let (bg, fg, edge) = if d.itemState & ODS_DISABLED != 0 {
         (0xf4f4f5, 0x71717a, BORDER)
-    } else if matches!(id, REMOVE | DISCONNECT) || (id == TOGGLE && v.enabled()) {
+    } else if matches!(id, REMOVE | DISCONNECT_DESKTOP | DISCONNECT_ALL)
+        || (id == TOGGLE && v.enabled())
+    {
         (WHITE, RED, 0xfecaca)
     } else if matches!(id, START | COPY | APPROVE) {
         (INK, WHITE, INK)
@@ -937,7 +987,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         WM_COMMAND => {
-            if let Err(e) = command(hwnd, w & 0xffff) {
+            let result = if w == DISCONNECT_DESKTOP && l == 0 {
+                bar::target().map_or(Ok(()), dispatch_disconnect)
+            } else {
+                command(hwnd, w & 0xffff)
+            };
+            if let Err(e) = result {
                 error(&e.to_string());
             }
             if IsWindow(hwnd) != 0 {

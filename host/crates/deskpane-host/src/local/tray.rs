@@ -2,6 +2,7 @@
 //! profile, and the only DeskPane icon in the notification area.
 
 use super::windows::*;
+use super::{ControlNotice, DisconnectTarget};
 use deskpane_i18n as tr;
 use std::{
     cell::RefCell,
@@ -24,8 +25,23 @@ const CHANGED: u32 = WM_APP + 2;
 const RAISE: u32 = WM_APP + 3;
 pub(crate) const SERVICE_CLASS: &str = "DeskPane.Host.Main.v1";
 pub(crate) const OPEN: usize = 12;
-pub(crate) const DISCONNECT: usize = 14;
+pub(crate) const DISCONNECT_DESKTOP: usize = 14;
+pub(crate) const DISCONNECT_ALL: usize = 18;
 const READY: &str = "DeskPane.Host.TrayReady.v1";
+
+/// A Windows command can only select the action offered by the original menu.
+pub(crate) fn selected_disconnect(
+    command: usize,
+    offered: Option<DisconnectTarget>,
+) -> Option<DisconnectTarget> {
+    offered.filter(|target| {
+        matches!(
+            (command, target),
+            (DISCONNECT_DESKTOP, DisconnectTarget::Desktop(_))
+                | (DISCONNECT_ALL, DisconnectTarget::All)
+        )
+    })
+}
 
 /// A mutex or hidden message window alone does not prove that Explorer
 /// accepted the service icon. Publish only a usable restore path.
@@ -78,13 +94,11 @@ pub unsafe fn restore_main(hwnd: HWND) {
     SetForegroundWindow(hwnd);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     /// The icon was clicked or the application was started again.
     Open,
-    Disconnect {
-        desktop: bool,
-    },
+    Disconnect(DisconnectTarget),
     Quit,
 }
 
@@ -102,9 +116,8 @@ pub struct TrayState {
     pub look: IconLook,
     pub tip: String,
     /// Somebody can be disconnected from the menu.
-    pub connected: bool,
-    pub desktop: bool,
-    pub notice: Option<(String, u64)>,
+    pub disconnect: Option<DisconnectTarget>,
+    pub notice: Option<ControlNotice>,
 }
 
 pub enum Instance {
@@ -319,13 +332,12 @@ unsafe fn build_menu(state: &TrayState) -> HMENU {
     AppendMenuW(menu, MF_GRAYED, 0, wide(tip).as_ptr());
     AppendMenuW(menu, 0, OPEN, wide(tr::open_app()).as_ptr());
     SetMenuDefaultItem(menu, OPEN as _, 0);
-    if state.connected {
-        let label = if state.desktop {
-            tr::disconnect_now()
-        } else {
-            tr::disconnect_visitors()
+    if let Some(target) = &state.disconnect {
+        let (id, label) = match target {
+            DisconnectTarget::Desktop(_) => (DISCONNECT_DESKTOP, tr::disconnect_now()),
+            DisconnectTarget::All => (DISCONNECT_ALL, tr::disconnect_visitors()),
         };
-        AppendMenuW(menu, 0, DISCONNECT, wide(label).as_ptr());
+        AppendMenuW(menu, 0, id, wide(label).as_ptr());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, 0, QUIT, wide(tr::quit_app()).as_ptr());
@@ -351,9 +363,11 @@ unsafe fn menu(hwnd: HWND) {
     DestroyMenu(menu);
     match choice as usize {
         OPEN => notify(TrayEvent::Open),
-        DISCONNECT => notify(TrayEvent::Disconnect {
-            desktop: state.desktop,
-        }),
+        DISCONNECT_DESKTOP | DISCONNECT_ALL => {
+            if let Some(target) = selected_disconnect(choice as usize, state.disconnect) {
+                notify(TrayEvent::Disconnect(target));
+            }
+        }
         QUIT => notify(TrayEvent::Quit),
         _ => (),
     }
@@ -367,7 +381,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     match msg {
         CHANGED | WM_TIMER => update(hwnd),
         WM_COMMAND if w == OPEN => notify(TrayEvent::Open),
-        WM_COMMAND if w == DISCONNECT => notify(TrayEvent::Disconnect { desktop: true }),
+        WM_COMMAND if w == DISCONNECT_DESKTOP => {
+            if let Some(target) = crate::winsvc::bar::target() {
+                notify(TrayEvent::Disconnect(target));
+            }
+        }
         RAISE => notify(TrayEvent::Open),
         ICON if l as u32 == WM_LBUTTONDBLCLK => notify(TrayEvent::Open),
         ICON if l as u32 == WM_RBUTTONUP => menu(hwnd),
@@ -465,6 +483,24 @@ mod windows_tests;
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_stale_desktop_command_cannot_select_disconnect_all() {
+        let desktop = DisconnectTarget::Desktop("original".into());
+        let terminals = super::super::Snapshot {
+            terminals: 1,
+            ..Default::default()
+        };
+        let selected = selected_disconnect(DISCONNECT_DESKTOP, Some(desktop.clone())).unwrap();
+        assert!(selected.request(None).is_none());
+        assert!(selected.request(Some(&terminals)).is_none());
+        assert!(selected_disconnect(DISCONNECT_DESKTOP, terminals.disconnect_target()).is_none());
+        assert!(selected_disconnect(DISCONNECT_ALL, Some(desktop)).is_none());
+        assert_eq!(
+            selected_disconnect(DISCONNECT_ALL, terminals.disconnect_target()),
+            Some(DisconnectTarget::All)
+        );
+    }
 
     #[test]
     fn a_second_start_raises_the_first_and_leaves() {

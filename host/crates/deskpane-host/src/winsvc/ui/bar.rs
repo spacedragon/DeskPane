@@ -1,4 +1,5 @@
 use super::*;
+use crate::local::ControlNotice;
 use deskpane_i18n as tr;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 
@@ -15,7 +16,7 @@ thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     // The two tray roles run separate message loops. Keep only the public
     // notice text on the thread that owns the popup.
-    static NOTICE: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+    static NOTICE: RefCell<Option<ControlNotice>> = const { RefCell::new(None) };
 }
 
 pub(crate) unsafe fn create(main: HWND) -> Result<HWND> {
@@ -53,9 +54,12 @@ pub(crate) unsafe fn create(main: HWND) -> Result<HWND> {
     Ok(hwnd)
 }
 
-pub(crate) unsafe fn update(hwnd: HWND, notice: Option<(String, u64)>) {
-    let notice = notice.filter(|(_, elapsed)| crate::local::show_control_notice(true, *elapsed));
-    let Some((peer, elapsed)) = notice else {
+pub(crate) fn target() -> Option<DisconnectTarget> {
+    NOTICE.with_borrow(|n| n.as_ref().map(|n| DisconnectTarget::Desktop(n.id.clone())))
+}
+
+pub(crate) unsafe fn update(hwnd: HWND, notice: Option<ControlNotice>) {
+    let Some(notice) = notice.filter(|n| n.elapsed < crate::local::NOTICE_SECONDS) else {
         NOTICE.set(None);
         hide(hwnd);
         return;
@@ -63,9 +67,14 @@ pub(crate) unsafe fn update(hwnd: HWND, notice: Option<(String, u64)>) {
     // A shell retry may repeat a stale status sample after the timer fired.
     let same = NOTICE.with_borrow(|old| {
         old.as_ref()
-            .is_some_and(|(name, seconds)| *name == peer && *seconds <= elapsed)
+            .is_some_and(|old| old.id == notice.id && old.acquisition == notice.acquisition)
     });
-    NOTICE.set(Some((peer, elapsed)));
+    if !same {
+        // Cancel a press and timer belonging to a previous controller.
+        hide(hwnd);
+    }
+    let elapsed = notice.elapsed;
+    NOTICE.set(Some(notice));
     if same && IsWindowVisible(hwnd) == 0 {
         return;
     }
@@ -121,7 +130,11 @@ unsafe fn paint(hwnd: HWND) {
         dpi: GetDpiForWindow(hwnd) as _,
         ..View::default()
     };
-    let (peer, elapsed) = NOTICE.with_borrow(Clone::clone).unwrap_or_default();
+    let (peer, elapsed) = NOTICE.with_borrow(|n| {
+        n.as_ref()
+            .map(|n| (n.name.clone(), n.elapsed))
+            .unwrap_or_default()
+    });
     let mut ps = zeroed();
     let front = BeginPaint(hwnd, &mut ps);
     let w = v.scale(WIDTH);
@@ -225,11 +238,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             {
                 let main = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                 let cmd = if x * WIDTH >= ACTION * r.right {
-                    DISCONNECT
+                    DISCONNECT_DESKTOP
                 } else {
                     OPEN
                 };
-                PostMessageW(main, WM_COMMAND, cmd, 0);
+                // Resolve the target on this thread before another notice can replace it.
+                SendMessageW(main, WM_COMMAND, cmd, 0);
             }
         }
         _ => return DefWindowProcW(hwnd, msg, w, l),

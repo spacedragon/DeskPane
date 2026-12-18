@@ -363,7 +363,7 @@ Quit tray (退出托盘)
 
 The icon must not be the only sign of a state. The tooltip has to spell out the current state.
 
-The 504 × 40 floating bar appears at the top of the screen for the first three seconds of a control session. It shows the device name, timer and a disconnect button without taking focus. Drag it sideways or click the text to open DeskPane. The tray icon and tooltip continue to show the visit after the bar disappears.
+The 504 × 40 floating bar appears at the top of the screen for three seconds each time control begins, including when a visitor switches from viewing to control. It shows the device name, timer and a disconnect button without taking focus. Drag it sideways or click the text to open DeskPane. The tray icon and tooltip continue to show the visit after the bar disappears.
 
 ## 11. Wording
 

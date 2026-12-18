@@ -91,18 +91,34 @@ impl LocalHostControl {
 
     pub fn status(&self) -> Status {
         let owner = self.owner();
+        let upgrade = matches!(owner, HostOwner::Service(_)) && service_differs();
         let snapshot = matches!(
             owner,
             HostOwner::Application(true) | HostOwner::Service(true)
         )
-        .then(|| self.direct(owner, Request::Status {}).ok())
+        .then(|| {
+            // Older services reject new request types. Never infer a desktop ID.
+            let query = if upgrade {
+                Request::Status {}
+            } else {
+                Request::TrayStatus {}
+            };
+            self.direct(owner, query).ok()
+        })
         .flatten();
-        let upgrade = matches!(owner, HostOwner::Service(_)) && service_differs();
         Status {
             owner,
             snapshot,
             upgrade,
         }
+    }
+
+    pub fn disconnect(&self, target: deskpane_host::local::DisconnectTarget) -> io::Result<()> {
+        let status = self.status();
+        if let Some(request) = target.request(status.snapshot.as_ref()) {
+            self.direct(status.owner, request)?;
+        }
+        Ok(())
     }
 
     /// Carries out a decision of the local user. A grant to the service opens
