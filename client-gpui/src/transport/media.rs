@@ -230,6 +230,9 @@ pub fn spawn_iroh_media_receiver(
             loop {
                 let reorder_deadline = audio.deadline;
                 let packet = tokio::select! {
+                    // After a late wake-up the missing packet may already be here.
+                    // Read it before its deadline gives it up.
+                    biased;
                     bytes = conn.read_datagram() => {
                         let Ok(bytes) = bytes else { break };
                         match MediaDatagramHeader::decode_packet(&bytes) {

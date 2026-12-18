@@ -25,17 +25,11 @@ async fn pcm_quic_to_player_reorder_loss_and_stream_fence() {
         b.accept().await.unwrap().await.unwrap()
     });
     let tx = tx.unwrap();
+    let received = rx.clone();
     assert!(deskpane_iroh::pcm::verified(&tx).await.is_none());
     let (bridge, _, _, _) = NativeBridge::new();
     let bridge = Arc::new(bridge);
     bridge.start_network_audio(true, 2, 48000, 2, 5).unwrap();
-    let task = spawn_iroh_media_receiver(
-        rx,
-        bridge.clone(),
-        Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
-        Arc::new(|_| {}),
-    );
     let mut enc = OpusAudioEncoder::for_codec(Default::default(), AudioCodec::PcmS16le).unwrap();
     let mut packets = vec![];
     enc.push_interleaved_pcm(&[0.; 480], 5000, &mut packets)
@@ -60,7 +54,23 @@ async fn pcm_quic_to_player_reorder_loss_and_stream_fence() {
         );
         send_media_datagram(&tx, &h, &pkt.payload, &mut stats).unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // Let all of them arrive first. A pause between two packets on a busy computer
+    // would otherwise outlast the reorder window and turn the late one into a loss.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while received.stats().frame_rx.datagram < 7 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("all 7 datagrams arrive");
+    let task = spawn_iroh_media_receiver(
+        rx,
+        bridge.clone(),
+        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
+        Arc::new(|_| {}),
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let snapshot = bridge.audio_snapshot();
             assert_eq!(snapshot.source_kind, "network_pcm");
