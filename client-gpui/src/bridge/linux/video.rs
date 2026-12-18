@@ -44,23 +44,36 @@ struct Queue {
     /// Incremented to abandon queued and in-flight work.
     generation: u64,
     decoder_epoch: Option<u32>,
+    floor: Option<u32>,
     stopped: bool,
     drops: u64,
     peak_us: u64,
 }
 
 impl Queue {
+    // Match transport serial arithmetic. The high bits carry recovery flags.
+    fn accepts(&self, tag: u64) -> bool {
+        let epoch = (tag >> 16) as u32 & 0xff_ffff;
+        self.floor.is_none_or(|minimum| {
+            epoch != 0 && (epoch.wrapping_sub(minimum) & 0xff_ffff) < 0x80_0000
+        })
+    }
+
     fn discard(&mut self, keep: u32) {
+        if keep != 0 && !self.accepts(u64::from(keep) << 16) {
+            return;
+        }
+        self.floor = (keep != 0).then_some(keep);
         self.units
-            .retain(|unit| keep != 0 && (unit.tag >> 16) as u32 == keep);
+            .retain(|unit| keep != 0 && (unit.tag >> 16) as u32 & 0xff_ffff == keep);
         if keep == 0 || self.decoder_epoch != Some(keep) {
             self.generation += 1;
             self.decoder_epoch = None;
         }
     }
 
-    fn publish(&self, generation: u64, insert: impl FnOnce()) {
-        if !self.stopped && self.generation == generation {
+    fn publish(&self, generation: u64, tag: u64, insert: impl FnOnce()) {
+        if !self.stopped && self.generation == generation && self.accepts(tag) {
             insert();
         }
     }
@@ -112,7 +125,7 @@ impl NetworkVideo {
     /// Returns false when the decoder has fallen too far behind.
     pub fn push(&self, codec: VideoCodec, data: &[u8], pts_us: u64, tag: u64, idr: bool) -> bool {
         let mut queue = self.shared.queue.lock();
-        if queue.stopped || queue.units.len() >= MAX_QUEUE {
+        if queue.stopped || !queue.accepts(tag) || queue.units.len() >= MAX_QUEUE {
             queue.drops += 1;
             return false;
         }
@@ -186,7 +199,7 @@ impl Worker {
                 }
                 let unit = queue.units.pop_front();
                 if let Some(unit) = &unit {
-                    queue.decoder_epoch = Some((unit.tag >> 16) as u32);
+                    queue.decoder_epoch = Some((unit.tag >> 16) as u32 & 0xff_ffff);
                 }
                 unit
             };
@@ -254,7 +267,7 @@ impl Worker {
         }
         if let Some(bridge) = self.bridge.upgrade() {
             // Serialize the final generation check and slot insertion with discard.
-            self.shared.queue.lock().publish(generation, || {
+            self.shared.queue.lock().publish(generation, unit.tag, || {
                 bridge.push_frame(IncomingFrame {
                     stream_id: self.stream_id,
                     width,
@@ -405,6 +418,27 @@ pub fn encode_synthetic(codec: VideoCodec, width: u32, height: u32) -> Result<Ve
 #[cfg(test)]
 mod tests {
     #[test]
+    fn delayed_keyframe_cannot_block_a_new_still_picture() {
+        for (old, new) in [(30u64, 31u64), (0xff_ffff, 1)] {
+            let video = NetworkVideo {
+                shared: Arc::new(Shared {
+                    queue: Mutex::default(),
+                    wake: Condvar::new(),
+                }),
+                thread: None,
+            };
+            video.discard(new as u32);
+            video.discard(old as u32);
+            assert!(!video.push(VideoCodec::H264, &[1], 1, old << 16, true));
+            assert!(video.push(VideoCodec::H264, &[2], 2, new << 16, true));
+            let queue = video.shared.queue.lock();
+            assert_eq!(queue.units.len(), 1);
+            assert_eq!(queue.units.front().unwrap().tag, new << 16);
+            queue.publish(queue.generation, old << 16, || panic!("late old picture"));
+        }
+    }
+
+    #[test]
     fn mixed_epochs_and_reset_before_publication() {
         let mut queue = Queue {
             decoder_epoch: Some(1),
@@ -424,12 +458,12 @@ mod tests {
         queue.discard(2);
         assert_eq!(queue.units.len(), 2);
         assert!(queue.units.iter().all(|u| u.tag >> 16 == 2));
-        queue.publish(old, || panic!("stale frame inserted"));
+        queue.publish(old, 2 << 16, || panic!("stale frame inserted"));
         queue.decoder_epoch = Some(2);
         let current = queue.generation;
         queue.discard(2);
         let mut inserted = false;
-        queue.publish(current, || inserted = true);
+        queue.publish(current, 2 << 16, || inserted = true);
         assert!(inserted);
     }
 

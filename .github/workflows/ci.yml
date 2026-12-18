@@ -238,6 +238,12 @@ jobs:
           workspaces: client-gpui
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install display handshake test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-client0 libxkbcommon0 libxcb1 libxkbcommon-x11-0
+
       # Also builds the application, with the features that the tests need.
       - name: Build the client and its tests
         working-directory: client-gpui

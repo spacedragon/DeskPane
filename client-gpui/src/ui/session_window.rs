@@ -21,6 +21,24 @@ use crate::ui::theme::{format_duration_hms, status_dot, tokens};
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
+fn navigation_buttons<V: 'static>(
+    canvas: Stateful<Div>,
+    cx: &Context<V>,
+    down: fn(&mut V, &MouseDownEvent, &mut Window, &mut Context<V>),
+    up: fn(&mut V, &MouseUpEvent, &mut Window, &mut Context<V>),
+) -> Stateful<Div> {
+    [NavigationDirection::Back, NavigationDirection::Forward]
+        .into_iter()
+        .fold(canvas, |canvas, direction| {
+            let button = MouseButton::Navigate(direction);
+            canvas
+                .on_mouse_down(button, cx.listener(down))
+                .on_mouse_up(button, cx.listener(up))
+                .on_mouse_up_out(button, cx.listener(up))
+        })
+}
+
 const TITLEBAR_HEIGHT: f64 = 44.0;
 const HUD_WIDTH: f64 = 340.0;
 const HUD_MARGIN: f64 = 16.0;
@@ -112,6 +130,11 @@ impl SessionWindowView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+
+        #[cfg(target_os = "linux")]
+        let blur = cx.on_blur(&focus_handle, window, |this, _, cx| {
+            this.controller.update(cx, |ctrl, _| ctrl.release_linux_input("session_root_blur"));
+        });
 
         let init_brightness = (controller.read(cx).brightness * 100.0).clamp(20.0, 100.0);
         let brightness_slider = cx.new(|_| {
@@ -217,6 +240,8 @@ impl SessionWindowView {
                 visibility_sub,
                 bounds_sub,
                 release_sub,
+                #[cfg(target_os = "linux")]
+                blur,
             ],
         }
     }
@@ -1960,13 +1985,8 @@ impl Render for SessionWindowView {
                             )
                             .map(|canvas| {
                                 #[cfg(target_os = "linux")]
-                                let canvas = [NavigationDirection::Back, NavigationDirection::Forward]
-                                    .into_iter().fold(canvas, |canvas, direction| {
-                                        let button = MouseButton::Navigate(direction);
-                                        canvas
-                                            .on_mouse_down(button, cx.listener(Self::handle_canvas_mouse_down))
-                                            .on_mouse_up(button, cx.listener(Self::handle_canvas_mouse_up))
-                                    });
+                                let canvas = navigation_buttons(canvas, cx,
+                                    Self::handle_canvas_mouse_down, Self::handle_canvas_mouse_up);
                                 canvas
                             })
                             .on_scroll(cx.listener(Self::handle_canvas_scroll)),

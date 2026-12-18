@@ -9,7 +9,6 @@ use std::{
     collections::VecDeque,
     marker::PhantomData,
     sync::{Arc, mpsc},
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -25,6 +24,8 @@ const MAX_EXTRA_MS: f64 = 60.0;
 const MAX_DRIFT: f64 = 0.005;
 /// Longest packet Opus allows.
 const MAX_PACKET_FRAMES: usize = 5760;
+// Even an absent output can never retain more than 250 ms of audio.
+const MAX_BUFFERED: usize = RATE as usize / 4;
 /// Quiet to loud in 10 ms, so mute and volume changes never click.
 const GAIN_STEP: f32 = 1.0 / 480.0;
 
@@ -78,9 +79,23 @@ impl Jitter {
         self.input_peak *= 0.95;
         for &[left, right] in pcm.as_chunks::<2>().0 {
             self.input_peak = self.input_peak.max(left.abs()).max(right.abs());
+            if self.frames.len() == MAX_BUFFERED {
+                self.frames.pop_front();
+                self.consumed += 1;
+                self.anchor = None;
+            }
             self.frames.push_back([left, right]);
         }
         self.written += pcm.len() as u64 / 2;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn reconnect(&mut self) {
+        let target = self.target;
+        let written = self.written;
+        *self = Self::new(0.0);
+        self.target = target;
+        self.written = written;
     }
 
     fn latency_ms(&self) -> f64 {
@@ -242,7 +257,12 @@ pub trait Backend: 'static {
 
 pub struct Player<B: Backend> {
     shared: Arc<Shared>,
-    thread: Mutex<Option<(mpsc::Sender<()>, JoinHandle<()>)>>,
+    #[cfg(windows)]
+    thread: Mutex<Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>>,
+    #[cfg(target_os = "linux")]
+    worker: Mutex<Option<async_channel::Sender<mpsc::Receiver<()>>>>,
+    #[cfg(target_os = "linux")]
+    stop_signal: Mutex<Option<mpsc::Sender<()>>>,
     backend: PhantomData<fn() -> B>,
 }
 
@@ -261,7 +281,12 @@ impl<B: Backend> Default for Player<B> {
                 jitter: Mutex::new(Jitter::new(0.0)),
                 output: Mutex::default(),
             }),
+            #[cfg(windows)]
             thread: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            worker: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            stop_signal: Mutex::new(None),
             backend: PhantomData,
         };
         player.refresh_devices();
@@ -320,17 +345,48 @@ impl<B: Backend> Player<B> {
         *self.shared.jitter.lock() = Jitter::new(0.0);
         let shared = self.shared.clone();
         let (stop, stopped) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("deskpane-audio".into())
-            .spawn(move || B::render(&shared, &stopped))
-            .map_err(|_| -2)?;
-        *self.thread.lock() = Some((stop, thread));
+        #[cfg(target_os = "linux")]
+        {
+            // One reusable worker, one pending start. Stopping never joins
+            // the driver on the UI thread, even if the driver is wedged.
+            let mut worker = self.worker.lock();
+            if worker.as_ref().is_none_or(|tx| tx.is_closed()) {
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::Builder::new()
+                    .name("deskpane-audio".into())
+                    .spawn(move || {
+                        while let Ok(cancel) = rx.recv_blocking() {
+                            B::render(&shared, &cancel);
+                        }
+                    })
+                    .map_err(|_| -2)?;
+                *worker = Some(tx);
+            }
+            worker
+                .as_ref()
+                .unwrap()
+                .force_send(stopped)
+                .map_err(|_| -2)?;
+            *self.stop_signal.lock() = Some(stop);
+        }
+        #[cfg(windows)]
+        {
+            let thread = std::thread::Builder::new()
+                .name("deskpane-audio".into())
+                .spawn(move || B::render(&shared, &stopped))
+                .map_err(|_| -2)?;
+            *self.thread.lock() = Some((stop, thread));
+        }
         Ok(())
     }
 
     pub fn stop(&self) {
+        #[cfg(target_os = "linux")]
+        self.stop_signal.lock().take();
+        #[cfg(windows)]
         let thread = self.thread.lock().take();
         *self.shared.incoming.lock() = None;
+        #[cfg(windows)]
         if let Some((stop, thread)) = thread {
             drop(stop);
             let _ = thread.join();
@@ -419,7 +475,8 @@ impl<B: Backend> Player<B> {
         match decoded {
             Some(frames) => {
                 incoming.stats.decoded_packets += 1;
-                let generation = self.shared.output.lock().generation;
+                let output = self.shared.output.lock();
+                let generation = output.generation;
                 let mut jitter = self.shared.jitter.lock();
                 jitter.write(&stereo(
                     &pcm[..frames * incoming.channels],
@@ -591,6 +648,54 @@ fn dbfs(peak: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn absent_consumer_is_bounded_and_reconnect_needs_new_samples() {
+        let mut jitter = Jitter::new(0.0);
+        let packet = tone(240);
+        for _ in 0..2000 {
+            jitter.write(&packet);
+        }
+        assert_eq!(jitter.frames.len(), MAX_BUFFERED);
+        jitter.anchor = Some((480000, 10000000, 1));
+        jitter.reconnect();
+        assert_eq!(jitter.read(&mut [[0.; 2]; 240], 1.), None);
+        assert!(jitter.anchor.is_none());
+        jitter.write(&tone(1152));
+        jitter.anchor = Some((1152, 100000, 2));
+        assert_eq!(jitter.read(&mut [[0.; 2]; 240], 1.), Some((76000, 2)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_output_cannot_block_stop_or_spawn_multiple_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        struct Stalled;
+        impl Backend for Stalled {
+            fn devices() -> Result<(Vec<AudioDeviceInfo>, Option<String>), String> {
+                Ok((vec![], None))
+            }
+            fn render(_: &Shared, _: &mpsc::Receiver<()>) {
+                RUNS.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        let p = Player::<Stalled>::default();
+        p.start(true, 1, RATE, 2, 5).unwrap();
+        let start = Instant::now();
+        while RUNS.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(1) {
+            std::thread::yield_now();
+        }
+        for pcm in [false, true, false, true] {
+            p.stop();
+            p.start(pcm, 1, RATE, 2, 5).unwrap();
+        }
+        p.stop();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     fn tone(frames: usize) -> Vec<f32> {
         (0..frames).flat_map(|_| [0.5, -0.5]).collect()

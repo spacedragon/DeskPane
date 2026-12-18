@@ -1,14 +1,14 @@
-//! Opus and PCM playback through PulseAudio's simple API, which PipeWire
+//! Opus and PCM playback through PulseAudio's asynchronous API, which PipeWire
 //! also serves. The jitter buffer and the player are shared with Windows in
 //! `bridge::playout`.
 //!
-//! libpulse-simple is opened at run time, like every desktop library of this
+//! libpulse is opened at run time, like every desktop library of this
 //! program, so a computer without it still starts and only has no sound.
 //! Playback always goes to the system default output, which the desktop's
 //! sound settings choose.
 
 use std::{
-    ffi::{CStr, c_char, c_int, c_void},
+    ffi::{c_char, c_int, c_void},
     sync::{OnceLock, mpsc},
     time::Duration,
 };
@@ -20,7 +20,7 @@ pub type Player = playout::Player<Pulse>;
 
 pub struct Pulse;
 
-/// The one output that the simple API can address.
+/// The one output that the asynchronous API can address.
 const DEFAULT: &str = "default";
 /// Frames written at a time: one 5 ms network packet.
 const CHUNK: usize = 240;
@@ -44,18 +44,12 @@ impl playout::Backend for Pulse {
     fn render(shared: &Shared, stopped: &mpsc::Receiver<()>) {
         let stopping = || stopped.try_recv() == Err(mpsc::TryRecvError::Disconnected);
         while !stopping() {
-            let result = Stream::open().and_then(|stream| {
-                {
-                    let mut output = shared.output.lock();
-                    output.active = Some(DEFAULT.into());
-                    output.buffer_frames = RATE / 1000 * BUFFER_MS;
-                    output.error = None;
-                    output.generation += 1;
-                }
-                stream.run(shared, &stopping)
-            });
+            let result = Stream::open().and_then(|stream| stream.run(shared, stopped));
             {
                 let mut output = shared.output.lock();
+                if stopping() {
+                    break;
+                }
                 output.active = None;
                 output.clock = None;
                 if let Err(error) = &result {
@@ -87,84 +81,100 @@ struct BufferAttr {
 }
 
 const PA_SAMPLE_FLOAT32LE: c_int = 5;
-const PA_STREAM_PLAYBACK: c_int = 1;
+
 /// `(uint32_t) -1`: the server's default for a buffer attribute.
 const SERVER_DEFAULT: u32 = u32::MAX;
 
-/// The functions of libpulse-simple.h, and `pa_strerror` from libpulse.
-struct Library {
-    new: unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        c_int,
-        *const c_char,
-        *const c_char,
-        *const SampleSpec,
-        *const c_void,
-        *const BufferAttr,
-        *mut c_int,
-    ) -> *mut c_void,
-    write: unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int,
-    latency: unsafe extern "C" fn(*mut c_void, *mut c_int) -> u64,
-    free: unsafe extern "C" fn(*mut c_void),
-    strerror: unsafe extern "C" fn(c_int) -> *const c_char,
+type Handle = *mut c_void;
+type Status = unsafe extern "C" fn(Handle) -> c_int;
+type Free = unsafe extern "C" fn(Handle);
+
+// Keep the PulseAudio C prototypes next to the dynamically resolved symbols.
+macro_rules! pulse {
+    ($($name:ident: $ty:ty),+ $(,)?) => {
+        struct Library { $($name: $ty),+ }
+        impl Library {
+            fn load() -> Option<Self> {
+                // SAFETY: use libpulse's stable C ABI. The handle stays
+                // loaded for the lifetime of all returned function pointers.
+                unsafe {
+                    let lib = libc::dlopen(c"libpulse.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                    if lib.is_null() { return None; }
+                    Some(Self { $($name: {
+                        let address = libc::dlsym(lib, concat!(stringify!($name), "\0").as_ptr().cast());
+                        if address.is_null() { return None; }
+                        std::mem::transmute::<Handle, $ty>(address)
+                    }),+ })
+                }
+            }
+        }
+    }
+}
+
+pulse! {
+    pa_mainloop_new: unsafe extern "C" fn() -> Handle,
+    pa_mainloop_get_api: unsafe extern "C" fn(Handle) -> Handle,
+    pa_mainloop_iterate: unsafe extern "C" fn(Handle, c_int, *mut c_int) -> c_int,
+    pa_mainloop_free: Free,
+    pa_context_new: unsafe extern "C" fn(Handle, *const c_char) -> Handle,
+    pa_context_connect: unsafe extern "C" fn(Handle, *const c_char, u32, Handle) -> c_int,
+    pa_context_get_state: Status,
+    pa_context_disconnect: Free,
+    pa_context_unref: Free,
+    pa_stream_new: unsafe extern "C" fn(Handle, *const c_char, *const SampleSpec, Handle) -> Handle,
+    pa_stream_connect_playback: unsafe extern "C" fn(Handle, *const c_char, *const BufferAttr, u32, Handle, Handle) -> c_int,
+    pa_stream_get_state: Status,
+    pa_stream_writable_size: unsafe extern "C" fn(Handle) -> usize,
+    pa_stream_write: unsafe extern "C" fn(Handle, *const c_void, usize, Option<Free>, i64, c_int) -> c_int,
+    pa_stream_get_latency: unsafe extern "C" fn(Handle, *mut u64, *mut c_int) -> c_int,
+    pa_stream_disconnect: Status,
+    pa_stream_unref: Free,
 }
 
 fn library() -> Result<&'static Library, String> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
-        .get_or_init(|| {
-            // SAFETY: a valid C string. The library stays loaded.
-            let handle = unsafe {
-                libc::dlopen(
-                    c"libpulse-simple.so.0".as_ptr(),
-                    libc::RTLD_NOW | libc::RTLD_LOCAL,
-                )
-            };
-            if handle.is_null() {
-                return None;
-            }
-            let symbol = |name: &CStr| {
-                // SAFETY: a handle from dlopen. Dependencies such as libpulse are searched too.
-                let address = unsafe { libc::dlsym(handle, name.as_ptr()) };
-                (!address.is_null()).then_some(address)
-            };
-            // SAFETY: each type is the prototype of the named function.
-            unsafe {
-                Some(Library {
-                    new: std::mem::transmute(symbol(c"pa_simple_new")?),
-                    write: std::mem::transmute(symbol(c"pa_simple_write")?),
-                    latency: std::mem::transmute(symbol(c"pa_simple_get_latency")?),
-                    free: std::mem::transmute(symbol(c"pa_simple_free")?),
-                    strerror: std::mem::transmute(symbol(c"pa_strerror")?),
-                })
-            }
-        })
+        .get_or_init(Library::load)
         .as_ref()
-        .ok_or_else(|| "PulseAudio or PipeWire client library unavailable".into())
-}
-
-fn describe(library: &Library, error: c_int) -> String {
-    // SAFETY: pa_strerror returns a static string or NULL.
-    let text = unsafe { (library.strerror)(error) };
-    if text.is_null() {
-        format!("Audio server error {error}")
-    } else {
-        // SAFETY: a NUL-terminated static string.
-        unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned()
-    }
+        .ok_or_else(|| "PulseAudio client library unavailable".into())
 }
 
 struct Stream {
-    library: &'static Library,
-    handle: *mut c_void,
+    api: &'static Library,
+    mainloop: Handle,
+    context: Handle,
+    stream: Handle,
 }
 
 impl Stream {
     fn open() -> Result<Self, String> {
-        let library = library()?;
+        let api = library()?;
+        // SAFETY: all handles are owned by one worker and checked before
+        // use. No callbacks are registered. Drop frees partial construction.
+        unsafe {
+            let mainloop = (api.pa_mainloop_new)();
+            if mainloop.is_null() {
+                return Err("Cannot allocate PulseAudio main loop".into());
+            }
+            let context =
+                (api.pa_context_new)((api.pa_mainloop_get_api)(mainloop), c"DeskPane".as_ptr());
+            let output = Self {
+                api,
+                mainloop,
+                context,
+                stream: std::ptr::null_mut(),
+            };
+            // PA_CONTEXT_NOAUTOSPAWN: use an existing server only.
+            if context.is_null()
+                || (api.pa_context_connect)(context, std::ptr::null(), 1, std::ptr::null_mut()) < 0
+            {
+                return Err("Cannot connect to PulseAudio".into());
+            }
+            Ok(output)
+        }
+    }
+
+    fn connect_stream(&mut self) -> Result<(), String> {
         let spec = SampleSpec {
             format: PA_SAMPLE_FLOAT32LE,
             rate: RATE,
@@ -177,58 +187,119 @@ impl Stream {
             minreq: SERVER_DEFAULT,
             fragsize: SERVER_DEFAULT,
         };
-        let mut error = 0;
-        // SAFETY: valid strings and structures that outlive the call. NULL
-        // server, device and channel map select the defaults.
-        let handle = unsafe {
-            (library.new)(
-                std::ptr::null(),
-                c"DeskPane".as_ptr(),
-                PA_STREAM_PLAYBACK,
-                std::ptr::null(),
+        // PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE
+        const TIMING: u32 = 0x0002 | 0x0008;
+        // SAFETY: called once on a ready context. The server copies the
+        // sample spec and attributes. Null pointers select the defaults.
+        unsafe {
+            self.stream = (self.api.pa_stream_new)(
+                self.context,
                 c"Remote audio".as_ptr(),
                 &spec,
-                std::ptr::null(),
-                &attr,
-                &mut error,
-            )
-        };
-        if handle.is_null() {
-            return Err(describe(library, error));
+                std::ptr::null_mut(),
+            );
+            if self.stream.is_null()
+                || (self.api.pa_stream_connect_playback)(
+                    self.stream,
+                    std::ptr::null(),
+                    &attr,
+                    TIMING,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) < 0
+            {
+                return Err("Cannot open PulseAudio playback".into());
+            }
         }
-        Ok(Self { library, handle })
+        Ok(())
     }
 
-    /// Ends normally when playback stops.
-    fn run(&self, shared: &Shared, stopping: &dyn Fn() -> bool) -> Result<(), String> {
+    fn run(mut self, shared: &Shared, stopped: &mpsc::Receiver<()>) -> Result<(), String> {
+        let mut started = false;
+        let mut progress = std::time::Instant::now();
         let mut frames = [[0f32; 2]; CHUNK];
+        let bytes = std::mem::size_of_val(&frames);
+        let api = self.api;
+        let stopping = || stopped.try_recv() == Err(mpsc::TryRecvError::Disconnected);
         while !stopping() {
-            let mut error = 0;
-            // The time until a sample written now is heard.
-            // SAFETY: a stream from pa_simple_new.
-            let latency_us = unsafe { (self.library.latency)(self.handle, &mut error) };
-            if latency_us == u64::MAX {
-                return Err(describe(self.library, error));
+            if progress.elapsed() >= Duration::from_secs(3) {
+                return Err("PulseAudio output timed out".into());
             }
-            let heard = now_ns() + latency_us * 1000;
-            let gain = shared.prefs.lock().gain();
-            let stamp = shared.jitter.lock().read(&mut frames, gain);
-            // Blocks while the server's buffer is full, which paces this loop.
-            // SAFETY: the buffer outlives the call and has the stated size.
-            let written = unsafe {
-                (self.library.write)(
-                    self.handle,
-                    frames.as_ptr().cast(),
-                    std::mem::size_of_val(&frames),
-                    &mut error,
-                )
+            // SAFETY: nonblocking iteration on the owning thread. Context
+            // states 4/5 are READY/FAILED, stream states 2/3 READY/FAILED.
+            let writable = unsafe {
+                if (api.pa_mainloop_iterate)(self.mainloop, 0, std::ptr::null_mut()) < 0 {
+                    return Err("PulseAudio main loop stopped".into());
+                }
+                match (api.pa_context_get_state)(self.context) {
+                    4 if self.stream.is_null() => self.connect_stream()?,
+                    5.. => return Err("PulseAudio disconnected".into()),
+                    _ => {}
+                }
+                if self.stream.is_null() {
+                    0
+                } else {
+                    match (api.pa_stream_get_state)(self.stream) {
+                        2 => (api.pa_stream_writable_size)(self.stream),
+                        3.. => return Err("PulseAudio playback disconnected".into()),
+                        _ => 0,
+                    }
+                }
             };
-            if written < 0 {
-                return Err(describe(self.library, error));
+            if writable == usize::MAX {
+                return Err("PulseAudio write failed".into());
             }
+            if writable < bytes {
+                let _ = stopped.recv_timeout(Duration::from_millis(1));
+                continue;
+            }
+            if !started {
+                let mut output = shared.output.lock();
+                if stopping() {
+                    break;
+                }
+                shared.jitter.lock().reconnect();
+                output.active = Some(DEFAULT.into());
+                output.buffer_frames = RATE / 1000 * BUFFER_MS;
+                output.clock = None;
+                output.error = None;
+                output.generation += 1;
+                started = true;
+            }
+            let mut latency = 0;
+            let mut negative = 0;
+            // SAFETY: the timing query reads cached data and both out
+            // parameters are writable. No receipt until timing is available.
+            let timed = unsafe {
+                (api.pa_stream_get_latency)(self.stream, &mut latency, &mut negative) == 0
+                    && negative == 0
+            };
+            let heard = now_ns().saturating_add(latency.saturating_mul(1000));
+            let gain = shared.prefs.lock().gain();
+            let stamp = {
+                let mut jitter = shared.jitter.lock();
+                if stopping() {
+                    break;
+                }
+                jitter.read(&mut frames, gain)
+            };
+            // SAFETY: enough writable space was observed above. A null
+            // free callback asks PulseAudio to copy the samples immediately.
+            if unsafe {
+                (api.pa_stream_write)(self.stream, frames.as_ptr().cast(), bytes, None, 0, 0)
+            } < 0
+            {
+                return Err("PulseAudio write failed".into());
+            }
+            progress = std::time::Instant::now();
             let mut output = shared.output.lock();
-            output.latency_ms = latency_us as f64 / 1000.0;
-            output.clock = stamp.map(|(host, generation)| (host, heard, generation));
+            if stopping() {
+                break;
+            }
+            output.latency_ms = latency as f64 / 1000.0;
+            output.clock = stamp
+                .filter(|(_, generation)| timed && *generation == output.generation)
+                .map(|(host, generation)| (host, heard, generation));
         }
         Ok(())
     }
@@ -236,8 +307,18 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // SAFETY: a stream from pa_simple_new, freed once.
-        unsafe { (self.library.free)(self.handle) };
+        // SAFETY: release every initialized object in reverse order.
+        unsafe {
+            if !self.stream.is_null() {
+                (self.api.pa_stream_disconnect)(self.stream);
+                (self.api.pa_stream_unref)(self.stream);
+            }
+            if !self.context.is_null() {
+                (self.api.pa_context_disconnect)(self.context);
+                (self.api.pa_context_unref)(self.context);
+            }
+            (self.api.pa_mainloop_free)(self.mainloop);
+        }
     }
 }
 
