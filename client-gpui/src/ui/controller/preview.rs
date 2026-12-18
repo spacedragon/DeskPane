@@ -7,6 +7,35 @@ use std::time::{Duration, SystemTime};
 
 const LIFETIME: Duration = Duration::from_secs(60);
 
+/// A session may return its last picture only to the window that opened it.
+/// Losing focus clears the current picture, closing also revokes pending writes.
+pub(super) struct PreviewSlot<W, T> {
+    owner: Option<W>,
+    image: Option<T>,
+}
+
+impl<W: Copy + Eq, T> PreviewSlot<W, T> {
+    pub(super) fn new() -> Self {
+        Self {
+            owner: None,
+            image: None,
+        }
+    }
+
+    pub(super) fn begin(&mut self, window: Option<W>) {
+        self.owner = window;
+        self.image = None;
+    }
+
+    pub(super) fn finish(&mut self, window: Option<W>, live: &[W], image: Option<T>) {
+        self.image = self
+            .owner
+            .take()
+            .filter(|owner| Some(*owner) == window && live.contains(owner))
+            .and(image);
+    }
+}
+
 pub(super) struct StandbyPreview {
     host: String,
     display: String,
@@ -43,12 +72,20 @@ fn matches_selection(
 
 impl AppController {
     pub(in crate::ui) fn clear_preview(&mut self) {
-        self.standby_preview = None;
+        self.standby_preview.image = None;
+    }
+
+    pub(in crate::ui) fn release_main_window(&mut self, handle: gpui_kit::AnyWindowHandle) {
+        if self.main_window == Some(handle) {
+            self.main_window = None;
+            self.standby_preview.begin(None);
+        }
     }
 
     pub(super) fn expire_preview(&mut self) {
         if self
             .standby_preview
+            .image
             .as_ref()
             .is_some_and(|p| !fresh(p.created, SystemTime::now()))
         {
@@ -71,7 +108,7 @@ impl AppController {
     }
 
     pub(in crate::ui) fn standby_image(&self) -> Option<PixelBuffer> {
-        let preview = self.standby_preview.as_ref()?;
+        let preview = self.standby_preview.image.as_ref()?;
         if !self.network_preview_available() || !fresh(preview.created, SystemTime::now()) {
             return None;
         }
@@ -126,6 +163,30 @@ impl AppController {
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn closing_the_main_window_revokes_pending_and_cached_pictures() {
+        let mut slot = PreviewSlot::new();
+        slot.begin(Some(1));
+        slot.finish(Some(1), &[1], Some("first"));
+        assert_eq!(slot.image, Some("first"));
+        slot.begin(None);
+        assert!(slot.image.is_none());
+
+        slot.begin(Some(1));
+        slot.begin(None); // Released while the session is still closing.
+        slot.finish(Some(2), &[2], Some("late"));
+        assert!(slot.image.is_none());
+
+        for (current, live) in [(Some(2), vec![1, 2]), (Some(1), vec![]), (None, vec![])] {
+            slot.begin(Some(1));
+            slot.finish(current, &live, Some("stale"));
+            assert!(slot.image.is_none());
+        }
+        slot.begin(Some(2));
+        slot.finish(Some(2), &[2], Some("new"));
+        assert_eq!(slot.image, Some("new"));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

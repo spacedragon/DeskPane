@@ -130,7 +130,7 @@ pub struct AppController {
     pub video_devices: Vec<VideoDeviceInfo>,
     pub video_signal: VideoSignal,
     pub current_frame: Option<ActiveVideoFrame>,
-    standby_preview: Option<preview::StandbyPreview>,
+    standby_preview: preview::PreviewSlot<AnyWindowHandle, preview::StandbyPreview>,
     // Set only by an explicit stream request. A desktop boundary invalidates
     // the association, even if the Host later resumes under the same name.
     preview_display: Option<String>,
@@ -297,7 +297,7 @@ impl AppController {
             video_devices,
             video_signal: VideoSignal::NoDevice,
             current_frame: None,
-            standby_preview: None,
+            standby_preview: preview::PreviewSlot::new(),
             preview_display: None,
             received_frames: 0,
             presented_frames: 0,
@@ -2177,7 +2177,8 @@ impl AppController {
 
         self.sync_selected_host_standby_prefs();
         self.reconcile_standby_preview_for_selected_host();
-        self.standby_preview = preview;
+        self.standby_preview
+            .finish(self.main_window, &cx.windows(), preview);
         cx.notify();
     }
 
@@ -2189,7 +2190,7 @@ impl AppController {
                 })
                 .is_ok();
             if !ok {
-                self.main_window = None;
+                self.release_main_window(handle);
             }
         }
     }
@@ -2856,6 +2857,9 @@ impl AppController {
         if self.host_link().is_connected() && !self.desktop_access.input {
             self.focus_session_window(cx);
             return;
+        }
+        if !self.is_session_open() {
+            self.standby_preview.begin(self.main_window);
         }
         let selected_id = self.selected_host_id.clone();
         self.resume_on_canvas_click = false;

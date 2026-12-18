@@ -333,11 +333,9 @@ impl MainWindowView {
         );
 
         let ctrl_release = controller.clone();
+        let handle = window.window_handle();
         let release_sub = cx.on_release(move |_, cx| {
-            ctrl_release.update(cx, |ctrl, _| {
-                ctrl.clear_preview();
-                ctrl.main_window = None;
-            });
+            ctrl_release.update(cx, |ctrl, _| ctrl.release_main_window(handle));
         });
 
         Self {
