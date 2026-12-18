@@ -87,7 +87,7 @@ pub enum HostLink {
     Disconnected,
     Connecting,
     Connected {
-        rtt_ms: Option<u64>,
+        quality: super::link::LinkQuality,
         transport: TransportKind,
     },
     Error(String),
@@ -472,7 +472,7 @@ impl SessionLifecycle {
         }
         self.active_host_id = Some(host_id.to_string());
         self.host_link = HostLink::Connected {
-            rtt_ms: None,
+            quality: Default::default(),
             transport,
         };
         None

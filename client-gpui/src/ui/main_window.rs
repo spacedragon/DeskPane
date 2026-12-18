@@ -1105,10 +1105,8 @@ impl MainWindowView {
             Some(h) => {
                 let kind = transport_kind_for_host(h);
                 let rtt_part = match link {
-                    HostLink::Connected {
-                        rtt_ms: Some(ms), ..
-                    } => tr::latency_suffix(ms),
-                    HostLink::Connected { rtt_ms: None, .. } => tr::connected_suffix().to_string(),
+                    HostLink::Connected { quality, .. } => quality.rtt_ms
+                        .map_or_else(|| tr::connected_suffix().to_string(), tr::latency_suffix),
                     HostLink::Connecting => tr::connecting_suffix().to_string(),
                     HostLink::Disconnected if last_error.is_some() => tr::failed_suffix().to_string(),
                     HostLink::Disconnected => tr::standby_suffix().to_string(),

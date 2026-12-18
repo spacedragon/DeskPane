@@ -2555,10 +2555,22 @@ message!(unstable,
     "Unstable",
     "不稳定",
     "不穩定");
-message!(awaiting_picture,
-    "Waiting for video",
-    "等待画面",
-    "等待畫面");
+message!(video_receive_rate(rate: Display),
+    "Received {rate:.1} Mbps",
+    "接收 {rate:.1} Mbps",
+    "接收 {rate:.1} Mbps");
+message!(stream_frame_rates(capture: Display, decode: Display, display: Display),
+    "Capture {capture}  ·  Decode {decode:.1}  ·  Display {display} fps",
+    "采集 {capture}  ·  解码 {decode:.1}  ·  呈现 {display} 帧/秒",
+    "擷取 {capture}  ·  解碼 {decode:.1}  ·  顯示 {display} 影格/秒");
+message!(rtt_change(ms: Display),
+    "RTT change {ms} ms",
+    "往返波动 {ms} ms",
+    "往返波動 {ms} ms");
+message!(quic_tx_loss(count: Display),
+    "QUIC send losses since last probe {count}",
+    "上次探测以来 QUIC 发送丢包 {count}",
+    "上次探測以來 QUIC 傳送遺失封包 {count}");
 message!(good,
     "Good",
     "良好",

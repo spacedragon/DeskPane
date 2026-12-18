@@ -15,6 +15,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
 
 use crate::bridge::NativeBridge;
+use crate::model::link::{Heartbeats, LinkQuality};
 use crate::model::state::TransportKind;
 use crate::model::store::PairedHostRecord;
 use crate::transport::media::{NetworkVideoMetrics, spawn_iroh_media_receiver};
@@ -84,7 +85,8 @@ pub enum HostClientEvent {
         routes: Option<Box<super::RouteRefresh>>,
     },
     RttUpdated {
-        rtt_ms: u64,
+        session_id: u64,
+        quality: LinkQuality,
     },
     DisplayStateChanged(DisplayState),
     ControlStateChanged(WireControlState),
@@ -430,9 +432,11 @@ impl HostSessionClient {
             let _media_guard = AbortOnDrop(media_task);
 
             let mut ping_seq: u64 = 0;
-            let mut last_ping_sent: Option<(u64, Instant)> = None;
+            let mut probes = Heartbeats::default();
+            let losses = || connected.iroh_connection.as_ref().map(|c| c.stats().lost_packets);
             let mut last_rx = Instant::now();
             let mut ping_timer = tokio::time::interval(heartbeat_interval);
+            ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut watchdog_timer = tokio::time::interval(Duration::from_millis(500));
 
             let disconnect_reason: String;
@@ -480,7 +484,9 @@ impl HostSessionClient {
                     }
                     _ = ping_timer.tick() => {
                         ping_seq = ping_seq.wrapping_add(1);
-                        last_ping_sent = Some((ping_seq, Instant::now()));
+                        if let Some(quality) = probes.sent(ping_seq, Instant::now(), losses()) {
+                            emit(HostClientEvent::RttUpdated { session_id, quality }).await;
+                        }
                         outbound.lock().push(WireMessage::v1(MessageBody::Ping(Ping {
                             seq: ping_seq,
                             sent_at_ms: now_epoch_ms(),
@@ -499,11 +505,8 @@ impl HostSessionClient {
                                 last_rx = Instant::now();
                                 match msg.body {
                                     MessageBody::Pong(pong) => {
-                                        if let Some((seq, sent_at)) = last_ping_sent {
-                                            if seq == pong.seq {
-                                                let rtt_ms = sent_at.elapsed().as_millis() as u64;
-                                                emit(HostClientEvent::RttUpdated { rtt_ms }).await;
-                                            }
+                                        if let Some(quality) = probes.pong(pong.seq, Instant::now(), losses()) {
+                                            emit(HostClientEvent::RttUpdated { session_id, quality }).await;
                                         }
                                     }
                                     MessageBody::Ping(ping) => {
@@ -599,6 +602,10 @@ impl HostSessionClient {
             }
             handle.outbound_notify.notify_one();
         }
+    }
+
+    pub(crate) fn is_current_session(&self, id: u64) -> bool {
+        self.active_session_id.load(Ordering::SeqCst) == id
     }
 
     pub fn disconnect(&self) {

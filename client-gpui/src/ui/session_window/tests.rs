@@ -284,3 +284,20 @@ fn navigation_drag_ends_on_the_titlebar_and_tab_focus_blurs_the_canvas() {
     cx.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.blurred && !v.input.key_held(KeyCode::KeyA)));
 }
+
+#[test]
+fn reconnect_or_host_switch_clears_the_signal() {
+    use crate::model::state::{HostLink, SessionLifecycle, TransportKind};
+    let mut session = SessionLifecycle { session_open: true, ..Default::default() };
+    for host in ["first", "first", "second"] {
+        assert!(session.on_host_connecting(host));
+        assert!(session.on_host_connected(host, TransportKind::Iroh).is_none());
+        let HostLink::Connected { quality, .. } = &mut session.host_link else { panic!() };
+        assert_eq!(*quality, Default::default());
+        quality.rtt_ms = Some(180);
+        quality.unstable = true;
+        assert_eq!(super::signal_bars(&session.host_link, false).2, 2);
+        session.on_host_disconnected(String::new());
+        assert_eq!(super::signal_bars(&session.host_link, false).2, 1);
+    }
+}

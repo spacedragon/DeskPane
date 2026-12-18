@@ -1168,7 +1168,7 @@ impl AppController {
             self.apply_audio_extra_buffer_if_needed();
             if ticks.is_multiple_of(5) {
                 let rtt = match self.lifecycle.host_link {
-                    HostLink::Connected { rtt_ms, .. } => rtt_ms,
+                    HostLink::Connected { quality, .. } => quality.rtt_ms,
                     _ => None,
                 };
                 self.stream.sample(
@@ -1559,13 +1559,11 @@ impl AppController {
                     self.show_session_window(cx);
                 }
             }
-            HostClientEvent::RttUpdated { rtt_ms } => {
-                if let HostLink::Connected {
-                    rtt_ms: ref mut slot,
-                    ..
-                } = self.lifecycle.host_link
+            HostClientEvent::RttUpdated { session_id, quality } => {
+                if self.host_client.is_current_session(session_id)
+                    && let HostLink::Connected { quality: slot, .. } = &mut self.lifecycle.host_link
                 {
-                    *slot = Some(rtt_ms);
+                    *slot = quality;
                 }
             }
             HostClientEvent::DisplayStateChanged(ds) => {

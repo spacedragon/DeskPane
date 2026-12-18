@@ -700,28 +700,40 @@ impl SessionWindowView {
             || tr::waiting_video(&source),
             |f| format!("{source} · {} × {}", f.width, f.height),
         );
-        let fps = if network {
-            c.stream.output_fps
+        let active = network && c.network_video_active() && c.host_link().is_connected();
+        let rate = if active {
+            c.stream.received_mbps().map_or_else(String::new, tr::video_receive_rate)
+        } else if !network && c.current_frame.is_some() && c.capture_fps > 0. {
+            format!("{:.1} fps", c.capture_fps)
         } else {
-            c.render_fps.max(c.capture_fps)
+            String::new()
         };
-        let rate = if network {
-            format!("{fps:.0} fps · {:.1} Mbps", c.network_video_bitrate_mbps)
-        } else {
-            format!("{fps:.0} fps")
-        };
+        let rates = c.stream.frame_rates.filter(|_| active).map(frame_rate_line);
         let (link, rtt) = match c.host_link() {
-            HostLink::Connected { rtt_ms, transport } => (
+            HostLink::Connected { quality, transport } => (
                 format!(
                     "{} · {}",
                     transport.label(),
                     host.map_or_else(String::new, |h| h.route_label())
                 ),
-                rtt_ms.map_or_else(|| tr::connected().into(), |v| format!("{v} ms")),
+                quality.rtt_ms.map_or_else(String::new, |ms| format!("RTT {ms} ms")),
             ),
             HostLink::Connecting => (tr::connecting_now().into(), String::new()),
             HostLink::Disconnected => (tr::not_connected().into(), String::new()),
             HostLink::Error(_) => (tr::connection_failed().into(), String::new()),
+        };
+        let network_stats = match c.host_link() {
+            HostLink::Connected { quality, .. } => {
+                let mut stats = Vec::new();
+                if let Some(ms) = quality.variation_ms {
+                    stats.push(tr::rtt_change(ms));
+                }
+                if let Some(n) = quality.tx_lost {
+                    stats.push(tr::quic_tx_loss(n));
+                }
+                (!stats.is_empty()).then(|| stats.join("  ·  "))
+            }
+            _ => None,
         };
         let action = if matches!(c.host_link(), HostLink::Error(_)) {
             tr::retry_connection()
@@ -770,12 +782,15 @@ impl SessionWindowView {
             .map_or_else(String::new, |t| {
                 format!("{:.0} ms", t.estimated_total_latency_ms)
             });
+        let detail = |text: String| {
+            div().text_size(px(12.)).text_color(rgb(tokens::MUTED_FG)).pb(px(8.)).child(text)
+        };
         let panel = div()
             .id("connection-details")
             .absolute()
             .left(px(254.))
             .top(px(50.))
-            .w(px(320.))
+            .w(px(392.))
             .occlude()
             .bg(rgb(tokens::BG))
             .text_color(rgb(tokens::FG))
@@ -797,8 +812,10 @@ impl SessionWindowView {
                     .child(div().text_color(rgb(color)).child(label)),
             )
             .child(row(tr::video(), video, rate))
+            .when_some(rates, |d, line| d.child(detail(line)))
             .child(row(tr::audio(), c.session_audio_summary(), audio_delay))
             .child(row(tr::host(), link, rtt))
+            .when_some(network_stats, |d, line| d.child(detail(line)))
             .when_some(
                 if let HostLink::Error(err) = c.host_link() {
                     Some(err.clone())
@@ -1723,30 +1740,31 @@ impl SessionWindowView {
     }
 }
 
+fn frame_rate_line(rates: super::stream::FrameRates) -> String {
+    let fps = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
+    tr::stream_frame_rates(fps(rates.captured), rates.decoded, fps(rates.presented))
+}
+
 fn link_summary(c: &AppController) -> (&'static str, u32, usize) {
-    match c.host_link() {
+    signal_bars(
+        c.host_link(),
+        c.desired_control_state() == ControlState::ViewOnly && !c.is_network_video_selected(),
+    )
+}
+
+// The canvas reports waiting for a picture and recovery separately. Neither
+// a held image nor the producer's update rate measures the control link.
+pub(super) fn signal_bars(link: &HostLink, local_preview: bool) -> (&'static str, u32, usize) {
+    match link {
         HostLink::Error(_) => (tr::disconnected(), tokens::DANGER_FG, 1),
         HostLink::Connecting => (tr::connecting(), tokens::WARNING_FG, 2),
-        HostLink::Disconnected
-            if c.desired_control_state() == ControlState::ViewOnly
-                && !c.is_network_video_selected() =>
-        {
-            (tr::local_view(), tokens::SECONDARY_FG, 2)
-        }
+        HostLink::Disconnected if local_preview => (tr::local_view(), tokens::SECONDARY_FG, 2),
         HostLink::Disconnected => (tr::disconnected(), tokens::DANGER_FG, 1),
-        HostLink::Connected { rtt_ms, .. }
-            if rtt_ms.is_some_and(|ms| ms >= 150)
-                || (c.network_video_active()
-                    && (c.stream.holding
-                // Still desktops send very few frames. Only flag a low
-                // presentation rate while media is actively arriving.
-                || (c.network_video_bitrate_mbps >= 1.0
-                    && c.stream.output_fps > 0.0 && c.stream.output_fps < 15.0))) =>
-        {
+        HostLink::Connected { quality, .. } if quality.unstable => {
             (tr::unstable(), tokens::WARNING_FG, 2)
         }
-        HostLink::Connected { .. } if !c.video_signal.has_signal() => {
-            (tr::awaiting_picture(), tokens::WARNING_FG, 2)
+        HostLink::Connected { quality, .. } if quality.rtt_ms.is_none() => {
+            (tr::connected(), tokens::SECONDARY_FG, 0)
         }
         HostLink::Connected { .. } => (tr::good(), 0x15803d, 3),
     }
