@@ -384,6 +384,7 @@ impl Attempt {
                 mouse_relative: false,
                 clipboard_text: false,
                 terminal: true,
+                diagnostic_ids: true,
                 ..Default::default()
             },
             session: Some(SessionRequest::Terminal {

@@ -327,6 +327,33 @@ fn audio_requires_both_path_checks() {
 }
 
 #[test]
+fn failed_language_save_preserves_selection_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    let store = ClientPrefsStore::new(file.clone());
+    let mut prefs = store.load();
+    for (saved, requested) in [
+        ("", "zh-Hans"),
+        ("zh-Hans", "zh-Hant"),
+        ("zh-Hant", "en"),
+        ("en", ""),
+    ] {
+        store.save_language(&mut prefs, saved).unwrap();
+        // A file cannot be a parent directory, even for a privileged test user.
+        let blocked = ClientPrefsStore::new(file.join("blocked"));
+        assert!(blocked.save_language(&mut prefs, requested).is_err());
+        assert_eq!(prefs.language, saved);
+        assert_eq!(store.load().language, saved);
+        // A later, unrelated preferences write must not persist the rejected tag.
+        store.save(&prefs).unwrap();
+        prefs = ClientPrefsStore::new(file.clone()).load();
+        assert_eq!(prefs.language, saved);
+        store.save_language(&mut prefs, requested).unwrap();
+        assert_eq!(store.load().language, requested);
+    }
+}
+
+#[test]
 fn audio_quality_is_per_host_and_old_files_still_load() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("prefs.json");
@@ -499,6 +526,15 @@ impl ClientPrefsStore {
             .ok()
             .and_then(|s| serde_json::from_str::<ClientPrefsData>(&s).ok())
             .unwrap_or_default()
+    }
+
+    pub fn save_language(&self, prefs: &mut ClientPrefsData, tag: &str) -> std::io::Result<()> {
+        // Publish the new selection only after the atomic replacement succeeds.
+        let mut next = prefs.clone();
+        next.language = tag.to_owned();
+        self.save(&next)?;
+        *prefs = next;
+        Ok(())
     }
 
     pub fn save(&self, data: &ClientPrefsData) -> std::io::Result<()> {

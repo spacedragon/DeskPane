@@ -203,6 +203,9 @@ pub struct Capabilities {
     pub video_policy: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
+    /// The client resolves stable diagnostic IDs in session errors and status reasons.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub diagnostic_ids: bool,
 }
 
 impl Default for Capabilities {
@@ -223,6 +226,7 @@ impl Default for Capabilities {
             hevc_recovery: false,
             video_policy: false,
             terminal: false,
+            diagnostic_ids: false,
         }
     }
 }

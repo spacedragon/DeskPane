@@ -1144,7 +1144,7 @@ impl MainWindowView {
                 .text_size(px(13.0))
                 .child(
                     div()
-                        .w(px(76.0))
+                        .w(px(96.0))
                         .flex_shrink_0()
                         .text_color(rgb(tokens::MUTED_FG))
                         .child(label),
@@ -1310,11 +1310,7 @@ impl MainWindowView {
                             .child(div().text_color(rgb(tokens::FG)).child(format!(
                                 "{} · {}",
                                 format_relative_time(entry.started_at_unix),
-                                match entry.mode_label.as_str() {
-                                    "control" => tr::input_control(),
-                                    "view_only" => tr::view_only(),
-                                    legacy => legacy,
-                                }
+                                tr::history_mode(&entry.mode_label)
                             )))
                             .child(
                                 div()
@@ -1877,7 +1873,11 @@ impl MainWindowView {
                     .child(
                         settings_card()
                             .child(section_title(LucideIcon::Settings, tr::language())
-                                .child(setting_hint(tr::restart())))
+                                .child(if ctrl.language_save_failed {
+                                    setting_hint(tr::language_save_failed()).text_color(rgb(tokens::DANGER_FG))
+                                } else {
+                                    setting_hint(tr::restart())
+                                }))
                             .child(div().flex().flex_wrap().gap_2().children([
                                 ("", tr::system_language()),
                                 ("zh-Hans", tr::simplified()),

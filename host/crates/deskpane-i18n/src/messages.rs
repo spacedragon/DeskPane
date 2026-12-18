@@ -6,10 +6,16 @@ use std::fmt::{Debug, Display};
 macro_rules! message {
     ($key:ident, $en:literal, $cn:literal, $tw:literal) => {
         pub fn $key() -> &'static str {
-            match current() {
-                Language::English => $en,
-                Language::Simplified => $cn,
-                Language::Traditional => $tw,
+            current().$key()
+        }
+
+        impl Language {
+            pub(super) fn $key(self) -> &'static str {
+                match self {
+                    Language::English => $en,
+                    Language::Simplified => $cn,
+                    Language::Traditional => $tw,
+                }
             }
         }
     };
@@ -2633,6 +2639,10 @@ message!(traditional,
     "繁體中文",
     "繁體中文",
     "繁體中文");
+message!(language_save_failed,
+    "Couldn’t save the language setting",
+    "无法保存语言设置",
+    "無法儲存語言設定");
 message!(restart,
     "Restart DeskPane to apply",
     "重启 DeskPane 后生效",
@@ -2774,3 +2784,32 @@ message!(video_unavailable_host,
     "This Host cannot stream video",
     "此 Host 不支持网络视频",
     "此 Host 不支援網路視訊");
+
+// Earlier versions persisted these two literal values instead of mode IDs.
+// Recognize them only when rendering history, leaving the stored record intact.
+pub fn history_mode(value: &str) -> &str {
+    current().history_mode(value)
+}
+
+impl Language {
+    fn history_mode(self, value: &str) -> &str {
+        match value {
+            "control" | "键鼠控制" => self.input_control(),
+            "view_only" | "仅观看" => self.view_only(),
+            _ => value,
+        }
+    }
+}
+
+#[test]
+fn history_recognizes_legacy_modes_in_each_language() {
+    for language in [Language::English, Language::Simplified, Language::Traditional] {
+        for value in ["control", "键鼠控制"] {
+            assert_eq!(language.history_mode(value), language.input_control());
+        }
+        for value in ["view_only", "仅观看"] {
+            assert_eq!(language.history_mode(value), language.view_only());
+        }
+        assert_eq!(language.history_mode("未知模式"), "未知模式");
+    }
+}

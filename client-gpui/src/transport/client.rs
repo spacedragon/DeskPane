@@ -274,7 +274,7 @@ impl HostSessionClient {
             let iroh_conn = connected.iroh_connection.clone();
             let (mut reader, mut writer) = tokio::io::split(connected.stream);
 
-            let capabilities = if transport_kind == TransportKind::Iroh {
+            let mut capabilities = if transport_kind == TransportKind::Iroh {
                 Capabilities {
                     video_stream: true,
                     audio_stream: true,
@@ -291,6 +291,7 @@ impl HostSessionClient {
             } else {
                 Capabilities::default()
             };
+            capabilities.diagnostic_ids = true;
             let explicit_iroh = explicit && transport_kind == TransportKind::Iroh;
             let hello = WireMessage::v1(MessageBody::Hello(Hello {
                 client_id,

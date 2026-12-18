@@ -105,6 +105,7 @@ pub struct AppController {
     pub history_store: SessionHistoryStore,
     pub prefs_store: ClientPrefsStore,
     prefs: ClientPrefsData,
+    pub language_save_failed: bool,
     media_host_id: Option<String>,
     pub host_video_policy: bool,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
@@ -274,6 +275,7 @@ impl AppController {
             history_store,
             prefs_store,
             prefs: saved_prefs,
+            language_save_failed: false,
             media_host_id: None,
             host_video_policy: false,
             host_scene: false,
@@ -584,8 +586,13 @@ impl AppController {
     }
 
     pub fn set_language(&mut self, tag: &str) {
-        self.prefs.language = tag.to_owned();
-        self.save_preferences();
+        self.language_save_failed = match self.prefs_store.save_language(&mut self.prefs, tag) {
+            Ok(()) => false,
+            Err(err) => {
+                tracing::warn!(?err, "failed to persist language setting");
+                true
+            }
+        };
     }
 
     fn save_preferences(&self) {

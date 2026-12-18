@@ -148,33 +148,49 @@ fn preferred_languages() -> Vec<String> {
 // The existing free-form message field also carries stable diagnostic IDs.
 // Preserve unknown text verbatim, including messages from older Hosts.
 pub fn peer_message(message: &str) -> &str {
-    match message {
-        "deskpane:sharing_required" => sharing_required(),
-        "deskpane:kde_denied" => kde_denied(),
-        "deskpane:scene_failed" => scene_failed(),
-        "deskpane:identity_invalid" => identity_invalid(),
-        "deskpane:invalid_request" => invalid_request(),
-        "deskpane:pairing_verification_failed" => pairing_verification_failed(),
-        "deskpane:invalid_token" => invalid_token(),
-        "deskpane:only_terminals" => only_terminals(),
-        "deskpane:control_busy" => control_busy(),
-        "deskpane:single_window_unsupported" => single_window_unsupported(),
-        "deskpane:app_audio_unsupported" => app_audio_unsupported(),
-        "deskpane:revoked" => revoked(),
-        "deskpane:input_unavailable" => input_unavailable(),
-        "deskpane:process_exited" => process_exited(),
-        "host_paused" => control_paused(),
-        "display_changed" => desktop_changed(),
-        "deskpane:network_video_required" => network_video_required(),
-        "deskpane:portal_video" => portal_video(),
-        "deskpane:video_unavailable_host" => video_unavailable_host(),
-        "deskpane:network_audio_required" => network_audio_required(),
-        "deskpane:portal_audio" => portal_audio(),
-        "deskpane:network_audio_unsupported" => network_audio_unsupported(),
-        // These two diagnostic strings came from the previous protocol implementation.
-        "video streaming requires an iroh QUIC connection" => network_video_required(),
-        "audio streaming requires an iroh QUIC connection" => network_audio_required(),
-        _ => message,
+    current().peer_message(message)
+}
+
+// Hosts use a fixed English fallback for peers that predate diagnostic IDs.
+// The service account's UI language must never select the client's wording.
+pub fn session_diagnostic(id: &str, supports_ids: bool) -> &str {
+    if supports_ids {
+        id
+    } else {
+        Language::English.peer_message(id)
+    }
+}
+
+impl Language {
+    fn peer_message(self, message: &str) -> &str {
+        match message {
+            "deskpane:sharing_required" => self.sharing_required(),
+            "deskpane:kde_denied" => self.kde_denied(),
+            "deskpane:scene_failed" => self.scene_failed(),
+            "deskpane:identity_invalid" => self.identity_invalid(),
+            "deskpane:invalid_request" => self.invalid_request(),
+            "deskpane:pairing_verification_failed" => self.pairing_verification_failed(),
+            "deskpane:invalid_token" => self.invalid_token(),
+            "deskpane:only_terminals" => self.only_terminals(),
+            "deskpane:control_busy" => self.control_busy(),
+            "deskpane:single_window_unsupported" => self.single_window_unsupported(),
+            "deskpane:app_audio_unsupported" => self.app_audio_unsupported(),
+            "deskpane:revoked" => self.revoked(),
+            "deskpane:input_unavailable" => self.input_unavailable(),
+            "deskpane:process_exited" => self.process_exited(),
+            "host_paused" => self.control_paused(),
+            "display_changed" => self.desktop_changed(),
+            "deskpane:network_video_required" => self.network_video_required(),
+            "deskpane:portal_video" => self.portal_video(),
+            "deskpane:video_unavailable_host" => self.video_unavailable_host(),
+            "deskpane:network_audio_required" => self.network_audio_required(),
+            "deskpane:portal_audio" => self.portal_audio(),
+            "deskpane:network_audio_unsupported" => self.network_audio_unsupported(),
+            // These two diagnostic strings came from the previous protocol implementation.
+            "video streaming requires an iroh QUIC connection" => self.network_video_required(),
+            "audio streaming requires an iroh QUIC connection" => self.network_audio_required(),
+            _ => message,
+        }
     }
 }
 
@@ -191,6 +207,18 @@ mod tests {
         let legacy = super::sharing_required();
         assert_eq!(super::peer_message(legacy), legacy);
         assert_eq!(super::peer_message("deskpane:future"), "deskpane:future");
+    }
+
+    #[test]
+    fn localized_clients_resolve_session_ids_in_their_own_language() {
+        let id = "deskpane:invalid_token";
+        for language in [English, Simplified, Traditional] {
+            assert_eq!(
+                language.peer_message(super::session_diagnostic(id, true)),
+                language.invalid_token()
+            );
+        }
+        assert_eq!(super::session_diagnostic(id, false), English.invalid_token());
     }
 
     #[test]
