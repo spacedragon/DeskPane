@@ -21,7 +21,7 @@ BUILDS = [
     ('macOS', *APP, 'aarch64-apple-darwin'),
     ('Windows', *APP, 'x86_64-pc-windows-msvc'),
     ('Windows', *HOST, 'x86_64-pc-windows-msvc'),
-    ('Linux', *HOST, 'x86_64-unknown-linux-gnu'),
+    ('Linux', *APP, 'x86_64-unknown-linux-gnu'),
 ]
 # Parts of the standard library that are separate projects and are linked in.
 STD_PARTS = ['cfg-if', 'gimli', 'hashbrown', 'libc', 'memchr', 'rustc-demangle']
@@ -45,7 +45,8 @@ desktop sharing starts the Python, GStreamer and FFmpeg programs installed by th
 user. None of them are distributed with DeskPane. The Swift packages in this
 repository have no third-party dependencies, and no fonts are included.
 
-Modified components: gpui-pre-apple and gpui-pre-d3d11 (Apache-2.0, from Zed) were
+Modified components: gpui-pre-apple, gpui-pre-d3d11, gpui-pre-linux and gpui-pre-wgpu
+(Apache-2.0, from Zed) and xkbcommon (MIT) were
 changed for DeskPane. The sources and the list of changes are in
 client-gpui/vendor. All other crates are used unmodified.
 

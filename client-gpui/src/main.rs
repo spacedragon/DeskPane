@@ -55,6 +55,8 @@ impl CliOptions {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    deskpane_host::cli::run_linux_host_if_requested();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
