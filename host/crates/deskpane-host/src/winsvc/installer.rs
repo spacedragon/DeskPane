@@ -307,11 +307,20 @@ fn set_aside(dir: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn files(moved: &mut Option<PathBuf>) -> Result<()> {
+/// What `files` changed, so that `unfiles` undoes exactly that.
+#[derive(Default)]
+struct Placement {
+    /// A leftover directory moved aside, to move back on rollback.
+    moved: Option<PathBuf>,
+    /// This attempt created the installation directory.
+    created: bool,
+}
+
+fn files(placed: &mut Placement) -> Result<()> {
     // Check the source before anything on disk changes.
     let mut source = source_image()?;
     let dir = root()?;
-    *moved = set_aside(&dir)?;
+    placed.moved = set_aside(&dir)?;
     // Require atomic creation. Don't inherit a pre-existing ACL, reparse
     // point, hard link, user-writable config, or the source executable's ACL.
     let result = (|| {
@@ -319,6 +328,7 @@ fn files(moved: &mut Option<PathBuf>) -> Result<()> {
         let state = Descriptor::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
         unsafe {
             checked(CreateDirectoryW(wide(&dir).as_ptr(), &bin.attributes()))?;
+            placed.created = true;
             checked(CreateDirectoryW(
                 wide(dir.join("state")).as_ptr(),
                 &state.attributes(),
@@ -326,18 +336,42 @@ fn files(moved: &mut Option<PathBuf>) -> Result<()> {
         }
         copy_image(&mut source, &installed()?)
     })();
-    if result.is_err() {
-        unfiles(&dir, moved)?;
+    if let Err(e) = result {
+        return Err(match unfiles(&dir, placed) {
+            Ok(()) => e,
+            Err(undo) => io::Error::other(format!("{e}\n{undo}")),
+        });
     }
-    result
+    Ok(())
 }
 
-/// Undoes `files`, including moving a leftover directory back.
-fn unfiles(dir: &Path, moved: &mut Option<PathBuf>) -> Result<()> {
-    remove_files(dir)?;
-    match moved.take() {
-        Some(aside) => fs::rename(aside, dir),
-        None => Ok(()),
+/// Undoes `files`. A directory this attempt did not create is never
+/// touched, and a leftover directory that cannot move back stays where it
+/// was moved, and the error names it.
+fn unfiles(dir: &Path, placed: &mut Placement) -> Result<()> {
+    if placed.created {
+        remove_files(dir)?;
+        placed.created = false;
+    }
+    let Some(aside) = placed.moved.take() else {
+        return Ok(());
+    };
+    let blocked = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => Some(e),
+        Ok(_) => Some(io::ErrorKind::AlreadyExists.into()),
+    };
+    match blocked.map_or_else(|| fs::rename(&aside, dir), Err) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let message = format!(
+                "无法把原有的安装目录移回 {}：{e}\n它仍保存在：{}",
+                dir.display(),
+                aside.display()
+            );
+            placed.moved = Some(aside);
+            Err(io::Error::other(message))
+        }
     }
 }
 
@@ -635,8 +669,11 @@ impl UpgradeOps for Updater<'_> {
 /// again, see `crate::winsvc_model::upgrade`.
 fn upgrade(service: &Service) -> Result<()> {
     let mut source = source_image()?;
+    // Anything but stopped was asked to run. A stopped service stays
+    // stopped: an update never opens remote access the user closed.
+    let running = service.status()? != SERVICE_STOPPED;
     if same_image(&mut source, &installed()?)? && !legacy_application()?.try_exists()? {
-        return service.switch(true);
+        return Ok(());
     }
     let mut updater = Updater {
         service,
@@ -646,7 +683,7 @@ fn upgrade(service: &Service) -> Result<()> {
         kept: Vec::new(),
         swapped: false,
     };
-    crate::winsvc_model::upgrade(&mut updater).map_err(|errors| {
+    crate::winsvc_model::upgrade(&mut updater, running).map_err(|errors| {
         let details = errors
             .iter()
             .map(ToString::to_string)
@@ -763,10 +800,10 @@ pub fn manage(role: &Role) -> Result<()> {
             Err(io::ErrorKind::NotFound.into())
         };
     }
-    let mut moved = None;
+    let mut placed = Placement::default();
     crate::winsvc_model::install(|step, undo| match (step, undo) {
-        (Step::Files, false) => files(&mut moved),
-        (Step::Files, true) => unfiles(&root()?, &mut moved),
+        (Step::Files, false) => files(&mut placed),
+        (Step::Files, true) => unfiles(&root()?, &mut placed),
         (Step::Service, false) => {
             svc = Some(Service::new(unsafe {
                 CreateServiceW(
@@ -794,7 +831,7 @@ pub fn manage(role: &Role) -> Result<()> {
             service.start_and_verify(false)
         }
     })?;
-    if let Some(aside) = moved {
+    if let Some(aside) = placed.moved {
         kept_notice(&aside);
     }
     Ok(())
@@ -818,10 +855,14 @@ mod tests {
         );
 
         // Fail after creating the new directory, then retry the same install.
-        let mut moved = set_aside(&dir)?;
+        let mut placed = Placement {
+            moved: set_aside(&dir)?,
+            created: false,
+        };
         create()?;
+        placed.created = true;
         fs::write(dir.join("deskpane.exe"), b"partial")?;
-        unfiles(&dir, &mut moved)?;
+        unfiles(&dir, &mut placed)?;
         assert_eq!(fs::read(dir.join(backup))?, b"previous");
         let original = set_aside(&dir)?.unwrap();
         create()?;
@@ -843,6 +884,44 @@ mod tests {
             fs::read(kept.join(LEGACY_APPLICATION).join("keep.txt"))?,
             b"keep"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_created_by_someone_else_is_never_cleaned_up() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let dir = scratch.path().join("DeskPane Host");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("deskpane.exe.old-backup"), b"previous")?;
+        let mut placed = Placement {
+            moved: set_aside(&dir)?,
+            created: false,
+        };
+        // Another program creates the directory before this attempt can.
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("deskpane.exe"), b"theirs")?;
+        fs::create_dir(dir.join("state"))?;
+        fs::write(dir.join("state/host_state.json"), b"theirs")?;
+        assert_eq!(
+            unsafe { checked(CreateDirectoryW(wide(&dir).as_ptr(), null())) }
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_ALREADY_EXISTS as i32)
+        );
+
+        let error = unfiles(&dir, &mut placed).unwrap_err();
+        assert_eq!(fs::read(dir.join("deskpane.exe"))?, b"theirs");
+        assert_eq!(fs::read(dir.join("state/host_state.json"))?, b"theirs");
+        // The backup stays aside and the error says where.
+        let aside = placed.moved.clone().unwrap();
+        assert!(error.to_string().contains(&aside.display().to_string()));
+        assert_eq!(fs::read(aside.join("deskpane.exe.old-backup"))?, b"previous");
+
+        // Once the directory is gone, the backup moves back.
+        fs::remove_dir_all(&dir)?;
+        unfiles(&dir, &mut placed)?;
+        assert_eq!(fs::read(dir.join("deskpane.exe.old-backup"))?, b"previous");
+        assert!(placed.moved.is_none());
         Ok(())
     }
 }

@@ -686,7 +686,7 @@ impl LocalHostPanel {
                             this.ask(
                                 Confirm {
                                     title: "用本程序更新系统服务？".into(),
-                                    detail: "已安装的服务程序与本程序不同。更新会保留配对和设置，远控会短暂断开，从安装目录运行的旧版托盘和应用会被关闭。",
+                                    detail: "已安装的服务程序与本程序不同。更新会保留配对和设置，远控会短暂断开，从安装目录运行的旧版托盘和应用会被关闭。已停止的服务更新后仍保持停止。",
                                     button: "更新服务",
                                     danger: false,
                                     action: Action::Service(ServiceTask::Upgrade),

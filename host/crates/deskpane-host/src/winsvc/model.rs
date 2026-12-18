@@ -139,10 +139,13 @@ pub trait UpgradeOps {
 }
 
 /// Updates the installed service. If any step fails, the previous programs
-/// return and the previous service runs again. Files are only moved back
-/// once the service is seen stopped, since a late start could otherwise run
-/// a program while it moves.
-pub fn upgrade<O: UpgradeOps>(ops: &mut O) -> Result<(), Vec<O::Error>> {
+/// return. Files are only moved back once the service is seen stopped,
+/// since a late start could otherwise run a program while it moves.
+///
+/// `running` is whether the service ran before the update. A service the
+/// user stopped stays stopped, after the update and after a rollback, so an
+/// update never opens remote access on its own.
+pub fn upgrade<O: UpgradeOps>(ops: &mut O, running: bool) -> Result<(), Vec<O::Error>> {
     ops.preflight().map_err(|e| vec![e])?;
     ops.stage().map_err(|e| vec![e])?;
     if let Err(error) = ops
@@ -152,16 +155,18 @@ pub fn upgrade<O: UpgradeOps>(ops: &mut O) -> Result<(), Vec<O::Error>> {
     {
         // A failed swap may have moved some programs. Stop requests that time
         // out may still take effect, so restoring includes stopping.
-        return Err(recover(ops, error));
+        return Err(recover(ops, error, running));
     }
-    if let Err(error) = ops.start_and_verify() {
-        return Err(recover(ops, error));
+    if running {
+        if let Err(error) = ops.start_and_verify() {
+            return Err(recover(ops, error, running));
+        }
     }
     ops.commit();
     Ok(())
 }
 
-fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error) -> Vec<O::Error> {
+fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error, running: bool) -> Vec<O::Error> {
     let mut errors = vec![error];
     // Never move programs under a service that may still run.
     if let Err(stop) = ops.stop() {
@@ -176,7 +181,9 @@ fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error) -> Vec<O::Error> {
         return errors;
     }
     errors.extend(ops.unstage().err());
-    errors.extend(ops.restart_previous().err());
+    if running {
+        errors.extend(ops.restart_previous().err());
+    }
     errors
 }
 
@@ -538,7 +545,7 @@ mod tests {
     #[test]
     fn an_update_replaces_the_program_and_removes_the_old_ones() {
         let mut f = Fake::old();
-        assert_eq!(upgrade(&mut f), Ok(()));
+        assert_eq!(upgrade(&mut f, true), Ok(()));
         assert_eq!(
             (f.installed, f.legacy, f.running),
             ("new", false, Some("new"))
@@ -550,13 +557,13 @@ mod tests {
     fn delayed_initialization_keeps_the_old_images_and_no_console_rolls_back() {
         let mut delayed = Fake::old();
         delayed.startup = vec![(u32::MAX, false), (4, false), (4, true)];
-        assert_eq!(upgrade(&mut delayed), Ok(()));
+        assert_eq!(upgrade(&mut delayed, true), Ok(()));
         assert!(delayed.committed);
 
         for startup in [vec![(0, false), (u32::MAX, false)], vec![(4, false); 60]] {
             let mut absent = Fake::old();
             absent.startup = startup;
-            assert_eq!(upgrade(&mut absent), Err(vec!["agent timeout"]));
+            assert_eq!(upgrade(&mut absent, true), Err(vec!["agent timeout"]));
             previous_service_runs(&absent);
         }
     }
@@ -566,12 +573,12 @@ mod tests {
         for step in ["stop", "close", "swap", "swap legacy", "start", "ready"] {
             let mut f = Fake::old();
             f.fail = vec![step];
-            assert_eq!(upgrade(&mut f), Err(vec![step]));
+            assert_eq!(upgrade(&mut f, true), Err(vec![step]));
             previous_service_runs(&f);
         }
         let mut f = Fake::old();
         f.fail = vec!["preflight"];
-        assert_eq!(upgrade(&mut f), Err(vec!["preflight"]));
+        assert_eq!(upgrade(&mut f, true), Err(vec!["preflight"]));
         assert!(!f.staged && f.unswaps == 0);
     }
 
@@ -581,12 +588,12 @@ mod tests {
         // before the old programs move back.
         let mut f = Fake::old();
         f.late_start = true;
-        assert_eq!(upgrade(&mut f), Err(vec!["start timed out"]));
+        assert_eq!(upgrade(&mut f, true), Err(vec!["start timed out"]));
         previous_service_runs(&f);
         // The service stops after the request timed out. It runs again.
         let mut f = Fake::old();
         f.late_stop = true;
-        assert_eq!(upgrade(&mut f), Err(vec!["stop timed out"]));
+        assert_eq!(upgrade(&mut f, true), Err(vec!["stop timed out"]));
         previous_service_runs(&f);
     }
 
@@ -594,7 +601,7 @@ mod tests {
     fn the_service_program_returns_even_if_the_old_client_does_not() {
         let mut f = Fake::old();
         f.fail = vec!["ready", "restore legacy"];
-        assert_eq!(upgrade(&mut f), Err(vec!["ready", "restore legacy"]));
+        assert_eq!(upgrade(&mut f, true), Err(vec!["ready", "restore legacy"]));
         assert_eq!(
             (f.installed, f.legacy, f.running),
             ("old", false, Some("old"))
@@ -608,7 +615,7 @@ mod tests {
         let mut f = Fake::old();
         f.fail = vec!["ready", "restore service"];
         assert_eq!(
-            upgrade(&mut f),
+            upgrade(&mut f, true),
             Err(vec!["ready", "restore service", "wrong image"])
         );
         assert_eq!(f.running, None);
@@ -617,7 +624,7 @@ mod tests {
         let mut f = Fake::old();
         f.fail = vec!["ready", "restore legacy", "previous health"];
         assert_eq!(
-            upgrade(&mut f),
+            upgrade(&mut f, true),
             Err(vec!["ready", "restore legacy", "previous health"])
         );
         assert!(f.checked_previous);
@@ -646,10 +653,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_service_stays_stopped() {
+        let stopped = || Fake {
+            running: None,
+            ..Fake::old()
+        };
+        let mut f = stopped();
+        assert_eq!(upgrade(&mut f, false), Ok(()));
+        assert_eq!((f.installed, f.legacy, f.running), ("new", false, None));
+        assert!(f.committed && f.aside.is_empty() && !f.staged);
+
+        let mut f = stopped();
+        f.fail = vec!["swap legacy"];
+        assert_eq!(upgrade(&mut f, false), Err(vec!["swap legacy"]));
+        assert_eq!((f.installed, f.legacy, f.running), ("old", true, None));
+        assert!(f.aside.is_empty() && !f.staged && !f.committed && !f.checked_previous);
+    }
+
+    #[test]
     fn nothing_moves_back_while_the_service_cannot_be_stopped() {
         let mut f = Fake::old();
         f.fail = vec!["ready", "stop again"];
-        assert_eq!(upgrade(&mut f), Err(vec!["ready", "stop again"]));
+        assert_eq!(upgrade(&mut f, true), Err(vec!["ready", "stop again"]));
         assert_eq!((f.installed, f.running, f.unswaps), ("new", Some("new"), 0));
     }
 
