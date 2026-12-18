@@ -269,9 +269,10 @@ fn unfiles(moved: &mut Option<PathBuf>) -> Result<()> {
 }
 
 /// Removes what DeskPane put into the installation: its programs, including
-/// ones kept aside by an update, and the service state with the pairings.
-/// Other files are kept. The directory then moves aside, and its new path is
-/// returned, so that a later installation starts clean.
+/// ones kept aside by an update, and the files of the service in `state`
+/// with the pairings. Everything else is kept. The directory then moves
+/// aside, and its new path is returned, so that a later installation starts
+/// clean.
 fn remove_files() -> Result<Option<PathBuf>> {
     let dir = root()?;
     match fs::symlink_metadata(&dir) {
@@ -283,20 +284,19 @@ fn remove_files() -> Result<Option<PathBuf>> {
     let mut kept = false;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        if !installed_file(&entry.file_name().to_string_lossy()) {
-            kept = true;
-            continue;
-        }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if reparse_point(&meta) {
+        if !installed_file(&entry.file_name().to_string_lossy(), meta.is_dir()) {
+            kept = true;
+        } else if reparse_point(&meta) {
+            // Removes the link only, never what it points to.
             if meta.is_dir() {
                 fs::remove_dir(&path)?;
             } else {
                 fs::remove_file(&path)?;
             }
         } else if meta.is_dir() {
-            fs::remove_dir_all(&path)?;
+            kept |= !remove_state(&path)?;
         } else {
             retire(&path)?;
         }
@@ -309,11 +309,29 @@ fn remove_files() -> Result<Option<PathBuf>> {
     Ok(Some(aside))
 }
 
-/// Ends the trays and applications that run from the installation. They
-/// offer no request to quit from outside, and the service is stopped first,
-/// so no visitor is connected through them anymore. Programs in another
-/// user's session are not ended: the update stops instead.
-fn close_programs() -> Result<()> {
+/// Removes the files of the service from `state`, and the directory if
+/// nothing else is in it. Returns whether it is gone.
+fn remove_state(dir: &Path) -> Result<bool> {
+    let mut others = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.is_file() && !reparse_point(&meta) && state_file(&entry.file_name().to_string_lossy()) {
+            fs::remove_file(entry.path())?;
+        } else {
+            others = true;
+        }
+    }
+    if !others {
+        fs::remove_dir(dir)?;
+    }
+    Ok(!others)
+}
+
+/// Processes that run a program of the installation, in any session. The
+/// identity is read with the least access, the right to end is asked for
+/// separately, so that a process is never overlooked for lack of it.
+fn running_programs() -> Result<Vec<(Running, Option<Handle>)>> {
     let targets: Vec<Vec<u16>> = [installed()?, legacy_application()?]
         .iter()
         .map(|p| p.as_os_str().encode_wide().collect())
@@ -328,59 +346,95 @@ fn close_programs() -> Result<()> {
         };
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| lower(*x) == lower(*y))
     };
-    let own = session()?;
-    let mut ids = vec![0u32; 4096];
-    let mut bytes = 0;
-    unsafe {
-        checked(K32EnumProcesses(
-            ids.as_mut_ptr(),
-            (ids.len() * size_of::<u32>()) as _,
-            &mut bytes,
-        ))?;
-    }
-    ids.truncate(bytes as usize / size_of::<u32>());
+    let ids = all_ids(|buf| {
+        let mut bytes = 0;
+        let ok = unsafe { K32EnumProcesses(buf.as_mut_ptr(), size_of_val(buf) as _, &mut bytes) };
+        (ok != 0).then_some(bytes as usize / size_of::<u32>())
+    })
+    .ok_or_else(io::Error::last_os_error)?;
     let mut found = Vec::new();
     for id in ids {
         if id == 0 || id == std::process::id() {
             continue;
         }
         unsafe {
-            let process = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-                0,
-                id,
-            );
-            let Ok(process) = Handle::new(process) else {
+            let Ok(query) = Handle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id))
+            else {
                 continue;
             };
             let mut name = vec![0u16; 32768];
             let mut len = name.len() as u32;
-            if QueryFullProcessImageNameW(process.0, 0, name.as_mut_ptr(), &mut len) == 0
+            if QueryFullProcessImageNameW(query.0, 0, name.as_mut_ptr(), &mut len) == 0
                 || !targets.iter().any(|t| same(&name[..len as usize], t))
             {
                 continue;
             }
             let mut sid = 0;
-            if ProcessIdToSessionId(id, &mut sid) == 0 || sid != own {
-                return Err(io::Error::other(
-                    "另一个用户会话中正在运行 DeskPane。请让该用户先退出 DeskPane，然后重试。",
-                ));
+            let session = (ProcessIdToSessionId(id, &mut sid) != 0).then_some(sid);
+            let end = Handle::new(OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, id)).ok();
+            let running = Running {
+                id,
+                session,
+                can_end: end.is_some(),
+                // Unknown counts as a user's process, which is checked.
+                service: runs_as_system(query.0).unwrap_or(false),
+            };
+            found.push((running, end));
+        }
+    }
+    Ok(found)
+}
+
+fn refusal(refusal: CloseRefusal) -> io::Error {
+    io::Error::other(match refusal {
+        CloseRefusal::OtherSession(id) => format!(
+            "另一个用户会话中正在运行 DeskPane（进程 {id}）。请让该用户先退出 DeskPane，然后重试。"
+        ),
+        CloseRefusal::CannotEnd(id) => {
+            format!("无法关闭正在运行的 DeskPane（进程 {id}）。请先退出 DeskPane，然后重试。")
+        }
+        CloseRefusal::ServiceRunning(id) => {
+            format!("服务已停止，但它的进程 {id} 仍在运行")
+        }
+    })
+}
+
+fn running() -> Result<Vec<Running>> {
+    Ok(running_programs()?.into_iter().map(|(r, _)| r).collect())
+}
+
+/// Ends the trays and applications that run from the installation. They
+/// offer no request to quit from outside, and the service is stopped first,
+/// so no visitor is connected through them anymore. Programs in another
+/// user's session are not ended: the update stops instead.
+fn close_programs() -> Result<()> {
+    // The agent may take a moment to follow the stopped service.
+    let start = Instant::now();
+    let found = loop {
+        let found = running_programs()?;
+        let running: Vec<Running> = found.iter().map(|(r, _)| *r).collect();
+        match to_close(&running, session()?) {
+            Err(CloseRefusal::ServiceRunning(_)) if start.elapsed() < Duration::from_secs(5) => {
+                thread::sleep(Duration::from_millis(250));
             }
-            found.push((id, process));
+            Err(e) => return Err(refusal(e)),
+            Ok(_) => break found,
+        }
+    };
+    for (running, end) in &found {
+        let end = end.as_ref().ok_or_else(|| refusal(CloseRefusal::CannotEnd(running.id)))?;
+        if unsafe { TerminateProcess(end.0, 1) } == 0 {
+            return Err(refusal(CloseRefusal::CannotEnd(running.id)));
         }
     }
-    for (id, process) in &found {
-        if unsafe { TerminateProcess(process.0, 1) } == 0 {
+    for (running, end) in &found {
+        let exited = end
+            .as_ref()
+            .is_some_and(|end| unsafe { WaitForSingleObject(end.0, 5000) } == WAIT_OBJECT_0);
+        if !exited {
             return Err(io::Error::other(format!(
-                "无法关闭正在运行的 DeskPane（进程 {id}）：{}",
-                io::Error::last_os_error()
-            )));
-        }
-    }
-    for (id, process) in &found {
-        if unsafe { WaitForSingleObject(process.0, 5000) } != WAIT_OBJECT_0 {
-            return Err(io::Error::other(format!(
-                "正在运行的 DeskPane（进程 {id}）没有退出"
+                "正在运行的 DeskPane（进程 {}）没有退出",
+                running.id
             )));
         }
     }
@@ -394,83 +448,152 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-/// Puts the staged program in place. The previous programs stay in the
-/// installation under another name until the update has succeeded.
-fn swap(staged: &Path, kept: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
-    let result = (|| {
+/// Carries out the steps of `crate::winsvc_model::upgrade`.
+struct Updater<'a> {
+    service: &'a Service,
+    source: fs::File,
+    staged: PathBuf,
+    /// Programs moved aside by `swap`, the service program first.
+    kept: Vec<(PathBuf, PathBuf)>,
+    /// The staged program took the place of the service program.
+    swapped: bool,
+}
+
+impl UpgradeOps for Updater<'_> {
+    type Error = io::Error;
+
+    fn preflight(&mut self) -> Result<()> {
+        may_close(&running()?, session()?).map_err(refusal)
+    }
+
+    fn stage(&mut self) -> Result<()> {
+        copy_image(&mut self.source, &self.staged).inspect_err(|_| {
+            let _ = fs::remove_file(&self.staged);
+        })
+    }
+
+    fn unstage(&mut self) -> Result<()> {
+        remove_if_exists(&self.staged)
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.service.switch(false)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        self.service.switch(true)
+    }
+
+    fn close(&mut self) -> Result<()> {
+        close_programs()
+    }
+
+    fn swap(&mut self) -> Result<()> {
         for program in [installed()?, legacy_application()?] {
             if program.try_exists()? {
                 let name = program.file_name().ok_or_else(denied)?.to_string_lossy();
                 let aside = program.with_file_name(format!("{name}.{}.old", uuid::Uuid::new_v4()));
                 fs::rename(&program, &aside)?;
-                kept.push((program, aside));
+                self.kept.push((program, aside));
             }
         }
-        fs::rename(staged, installed()?)
-    })();
-    if result.is_err() {
-        unswap(staged, kept)?;
+        fs::rename(&self.staged, installed()?)?;
+        self.swapped = true;
+        Ok(())
     }
-    result
-}
 
-fn unswap(staged: &Path, kept: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
-    let target = installed()?;
-    if !staged.try_exists()? && kept.iter().any(|(program, _)| *program == target) {
-        fs::rename(&target, staged)?;
-    }
-    while let Some((program, aside)) = kept.pop() {
-        if let Err(e) = fs::rename(&aside, &program) {
-            kept.push((program, aside));
-            return Err(e);
+    fn unswap(&mut self) -> Result<()> {
+        let mut failed = Vec::new();
+        if self.swapped {
+            match fs::rename(installed()?, &self.staged) {
+                Ok(()) => self.swapped = false,
+                Err(e) => failed.push(format!("{}: {e}", installed()?.display())),
+            }
+        }
+        let mut still = Vec::new();
+        for (program, aside) in std::mem::take(&mut self.kept) {
+            if let Err(e) = fs::rename(&aside, &program) {
+                failed.push(format!("{}: {e}", program.display()));
+                still.push((program, aside));
+            }
+        }
+        self.kept = still;
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "无法恢复之前的程序，它们仍在安装目录中：\n{}",
+                failed.join("\n")
+            )))
         }
     }
-    Ok(())
+
+    fn ready(&mut self) -> Result<()> {
+        wait_for_agent(self.service)
+    }
+
+    fn commit(&mut self) {
+        for (_, aside) in self.kept.drain(..) {
+            let _ = retire(&aside);
+        }
+    }
 }
 
 /// Replaces the program of an installed service and keeps its state, so that
 /// paired devices stay paired. A failed update starts the previous program
-/// again, see `UpgradeStep`.
+/// again, see `crate::winsvc_model::upgrade`.
 fn upgrade(service: &Service) -> Result<()> {
     let mut source = source_image()?;
     if same_image(&mut source, &installed()?)? && !legacy_application()?.try_exists()? {
         return service.switch(true);
     }
-    let staged = root()?.join(format!("deskpane.exe.{}.new", uuid::Uuid::new_v4()));
-    let mut kept = Vec::new();
-    crate::winsvc_model::upgrade(|step, undo| match (step, undo) {
-        (UpgradeStep::Stage, false) => copy_image(&mut source, &staged).inspect_err(|_| {
-            let _ = fs::remove_file(&staged);
-        }),
-        (UpgradeStep::Stage, true) => remove_if_exists(&staged),
-        (UpgradeStep::Stop, false) | (UpgradeStep::Start, true) => service.switch(false),
-        (UpgradeStep::Stop, true) | (UpgradeStep::Start, false) => service.switch(true),
-        (UpgradeStep::Close, false) => close_programs(),
-        (UpgradeStep::Swap, false) => swap(&staged, &mut kept),
-        (UpgradeStep::Swap, true) => unswap(&staged, &mut kept),
-        (UpgradeStep::Ready, false) => wait_for_agent(),
-        (UpgradeStep::Close | UpgradeStep::Ready, true) => Ok(()),
-    })
-    .map_err(|e| io::Error::other(format!("更新服务失败：{e}")))?;
-    // The update succeeded. The previous programs are no longer needed.
-    for (_, aside) in kept {
-        let _ = retire(&aside);
-    }
-    Ok(())
+    let mut updater = Updater {
+        service,
+        source,
+        staged: root()?.join(format!("deskpane.exe.{}.new", uuid::Uuid::new_v4())),
+        kept: Vec::new(),
+        swapped: false,
+    };
+    crate::winsvc_model::upgrade(&mut updater)
+        .map_err(|e| io::Error::other(format!("更新服务失败：{e}")))
 }
 
-/// The agent of the console session answers once it listens.
-fn wait_for_agent() -> Result<()> {
-    let id = session()?;
-    if id != 0 && id == unsafe { WTSGetActiveConsoleSessionId() } {
-        let start = Instant::now();
-        while let Err(err) = call(Request::Status {}) {
-            if start.elapsed() > Duration::from_secs(12) {
-                return Err(io::Error::other(format!(
-                    "桌面代理状态检查超时（TCP {SERVICE_PORT}），最后一次本地通信错误 {err}"
-                )));
+/// Whether the service works, observed whatever session this runs in: the
+/// agent of the console session answers on this session's pipe or accepts
+/// connections on its port. Without a console session there is no agent,
+/// and the service has to keep running.
+fn wait_for_agent(service: &Service) -> Result<()> {
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    let start = Instant::now();
+    let deadline = Duration::from_secs(12);
+    match probe(session()?, console) {
+        Probe::Pipe => {
+            while let Err(err) = call(Request::Status {}) {
+                if start.elapsed() > deadline {
+                    return Err(io::Error::other(format!(
+                        "桌面代理状态检查超时（TCP {SERVICE_PORT}），最后一次本地通信错误 {err}"
+                    )));
+                }
+                thread::sleep(Duration::from_millis(250));
             }
-            thread::sleep(Duration::from_millis(250));
+        }
+        Probe::Port => {
+            let port: u16 = SERVICE_PORT.parse().map_err(|_| denied())?;
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            while let Err(err) = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
+                if start.elapsed() > deadline {
+                    return Err(io::Error::other(format!(
+                        "桌面代理没有在 TCP {SERVICE_PORT} 上开始监听：{err}"
+                    )));
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        Probe::Service => {
+            thread::sleep(Duration::from_secs(2));
+            if service.status()? != SERVICE_RUNNING {
+                return Err(io::Error::other("服务启动后又停止了"));
+            }
         }
     }
     Ok(())
@@ -610,8 +733,9 @@ pub fn manage(role: &Role) -> Result<()> {
         (Step::Service, true) => svc.take().unwrap().delete(),
         (Step::Firewall, _) => firewall(!undo),
         (Step::Start, _) => {
-            svc.as_ref().unwrap().switch(true)?;
-            wait_for_agent()
+            let service = svc.as_ref().unwrap();
+            service.switch(true)?;
+            wait_for_agent(service)
         }
     })?;
     if let Some(aside) = moved {

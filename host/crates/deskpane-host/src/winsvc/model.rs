@@ -109,47 +109,77 @@ pub fn install<E>(mut run: impl FnMut(Step, bool) -> Result<(), E>) -> Result<()
     Ok(())
 }
 
-/// Updating an installed service. Every step can be undone, so that a failed
-/// update leaves the previous program running.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum UpgradeStep {
-    /// Copy the new program beside the installed one.
-    Stage,
-    Stop,
-    /// End the trays and applications that run from the installation.
-    Close,
-    /// Put the new program in place and keep the previous programs aside.
-    Swap,
-    Start,
-    /// The agent of the console session answers.
-    Ready,
+/// What an update of an installed service does. `upgrade` decides the order
+/// and the recovery, the installer only carries the steps out.
+pub trait UpgradeOps {
+    type Error;
+    /// Refuses before anything changes, for example for DeskPane in another
+    /// user's session.
+    fn preflight(&mut self) -> Result<(), Self::Error>;
+    /// Copies the new program beside the installed one.
+    fn stage(&mut self) -> Result<(), Self::Error>;
+    fn unstage(&mut self) -> Result<(), Self::Error>;
+    /// Returns once the service has stopped. A request that timed out can
+    /// still take effect later.
+    fn stop(&mut self) -> Result<(), Self::Error>;
+    /// Returns once the service runs, with the same caveat.
+    fn start(&mut self) -> Result<(), Self::Error>;
+    /// Ends the trays and applications that run from the installation.
+    fn close(&mut self) -> Result<(), Self::Error>;
+    /// Puts the staged program in place and keeps the previous ones aside.
+    fn swap(&mut self) -> Result<(), Self::Error>;
+    /// Puts back whatever `swap` moved, the service program first. Tries
+    /// every program and keeps what it could not restore for another try.
+    fn unswap(&mut self) -> Result<(), Self::Error>;
+    /// Health of the new service, observed whatever session this runs in.
+    fn ready(&mut self) -> Result<(), Self::Error>;
+    /// Removes the previous programs after a successful update.
+    fn commit(&mut self);
 }
 
-pub fn upgrade<E>(mut run: impl FnMut(UpgradeStep, bool) -> Result<(), E>) -> Result<(), E> {
-    use UpgradeStep::*;
-    let steps = [Stage, Stop, Close, Swap, Start, Ready];
-    for (i, &step) in steps.iter().enumerate() {
-        if let Err(mut error) = run(step, false) {
-            for &done in steps[..i].iter().rev() {
-                if let Err(rollback) = run(done, true) {
-                    error = rollback;
-                    // Never swap programs under a service that still runs.
-                    if done == Start {
-                        break;
-                    }
-                }
-            }
-            return Err(error);
-        }
+/// Updates the installed service. If any step fails, the previous programs
+/// return and the previous service runs again. Files are only moved back
+/// once the service is seen stopped, since a late start could otherwise run
+/// a program while it moves.
+pub fn upgrade<O: UpgradeOps>(ops: &mut O) -> Result<(), O::Error> {
+    ops.preflight()?;
+    ops.stage()?;
+    if let Err(error) = ops.stop().and_then(|()| ops.close()).and_then(|()| ops.swap()) {
+        // A failed swap may have moved some programs. Stop requests that time
+        // out may still take effect, so restoring includes stopping.
+        return Err(recover(ops, error));
     }
+    if let Err(error) = ops.start().and_then(|()| ops.ready()) {
+        return Err(recover(ops, error));
+    }
+    ops.commit();
     Ok(())
 }
 
-/// Whether DeskPane itself put `name` into the installation directory.
-/// Anything else was left there by hand and is never deleted.
-pub fn installed_file(name: &str) -> bool {
+fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error) -> O::Error {
+    // Never move programs under a service that may still run.
+    if let Err(stop) = ops.stop() {
+        return stop;
+    }
+    if let Err(unswap) = ops.unswap() {
+        return unswap;
+    }
+    let _ = ops.unstage();
+    match ops.start() {
+        Ok(()) => error,
+        Err(start) => start,
+    }
+}
+
+/// Whether DeskPane itself put `name` into the installation directory, as a
+/// file or as the `state` directory. Anything else was left there by hand
+/// and is never deleted.
+pub fn installed_file(name: &str, dir: bool) -> bool {
     let name = name.to_ascii_lowercase();
-    if matches!(name.as_str(), "deskpane.exe" | "deskpane-gpui.exe" | "state") {
+    if dir {
+        return name == "state";
+    }
+    if matches!(name.as_str(), "deskpane.exe" | "deskpane-gpui.exe") {
         return true;
     }
     // Programs staged or kept aside by an update: "<program>.<uuid>.new|old".
@@ -159,6 +189,108 @@ pub fn installed_file(name: &str) -> bool {
     rest.rsplit_once('.').is_some_and(|(program, id)| {
         matches!(program, "deskpane.exe" | "deskpane-gpui.exe") && uuid::Uuid::parse_str(id).is_ok()
     })
+}
+
+/// Files of the service in `state`: identity, pairings, settings, and
+/// temporary files of an interrupted save.
+pub fn state_file(name: &str) -> bool {
+    matches!(
+        name,
+        "host_cert.pem"
+            | "host_key.pem"
+            | "host_state.json"
+            | "host_state.lock"
+            | "host_iroh.key"
+            | "iroh.json"
+            | "scene_preferences.json"
+    ) || name.starts_with(".tmp")
+}
+
+/// Process identifiers, growing the buffer until the list fits. `fill`
+/// writes into the buffer and returns how many entries it wrote.
+pub fn all_ids(mut fill: impl FnMut(&mut [u32]) -> Option<usize>) -> Option<Vec<u32>> {
+    let mut ids = vec![0u32; 1024];
+    loop {
+        let n = fill(&mut ids)?;
+        // A full buffer may have cut the list short.
+        if n < ids.len() {
+            ids.truncate(n);
+            return Some(ids);
+        }
+        if ids.len() >= 1 << 20 {
+            return None;
+        }
+        ids.resize(ids.len() * 2, 0);
+    }
+}
+
+/// A process that runs the installed program.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Running {
+    pub id: u32,
+    /// `None` when Windows did not tell.
+    pub session: Option<u32>,
+    pub can_end: bool,
+    /// Runs as LocalSystem: the service or its agent, which stop with the
+    /// service.
+    pub service: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CloseRefusal {
+    /// DeskPane runs in another user's session, or one that is unknown.
+    OtherSession(u32),
+    /// This user's DeskPane cannot be ended.
+    CannotEnd(u32),
+    /// A process of the service still runs after the service stopped.
+    ServiceRunning(u32),
+}
+
+/// Checks before the service stops: only the service's own processes may
+/// run outside this session, they stop with it.
+pub fn may_close(running: &[Running], own: u32) -> Result<(), CloseRefusal> {
+    let users: Vec<Running> = running.iter().filter(|p| !p.service).copied().collect();
+    to_close(&users, own).map(drop)
+}
+
+/// The processes to end once the service stopped, or why the update has to
+/// stop instead.
+pub fn to_close(running: &[Running], own: u32) -> Result<Vec<u32>, CloseRefusal> {
+    if let Some(p) = running.iter().find(|p| p.service) {
+        return Err(CloseRefusal::ServiceRunning(p.id));
+    }
+    for p in running {
+        if p.session != Some(own) {
+            return Err(CloseRefusal::OtherSession(p.id));
+        }
+    }
+    for p in running {
+        if !p.can_end {
+            return Err(CloseRefusal::CannotEnd(p.id));
+        }
+    }
+    Ok(running.iter().map(|p| p.id).collect())
+}
+
+/// How the update sees that the new service works.
+#[derive(Debug, PartialEq)]
+pub enum Probe {
+    /// The agent answers on this session's pipe.
+    Pipe,
+    /// The agent of the console session accepts connections on its port.
+    Port,
+    /// No console session, so no agent: the service keeps running.
+    Service,
+}
+
+pub fn probe(own: u32, console: u32) -> Probe {
+    if console == 0 || console == u32::MAX {
+        Probe::Service
+    } else if own == console {
+        Probe::Pipe
+    } else {
+        Probe::Port
+    }
 }
 
 #[cfg(test)]
@@ -220,46 +352,184 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn a_failed_upgrade_restores_the_previous_program() {
-        use UpgradeStep::*;
-        for (failed, expected) in [
-            (Stage, vec![]),
-            (Stop, vec![Stage]),
-            (Close, vec![Stop, Stage]),
-            (Swap, vec![Close, Stop, Stage]),
-            (Start, vec![Swap, Close, Stop, Stage]),
-            (Ready, vec![Start, Swap, Close, Stop, Stage]),
-        ] {
-            let mut rollback = vec![];
-            let result = upgrade(|step, undo| {
-                if undo {
-                    rollback.push(step);
-                }
-                if (step, undo) == (failed, false) {
-                    Err(())
-                } else {
-                    Ok(())
-                }
-            });
-            assert!(result.is_err());
-            assert_eq!(rollback, expected);
+    /// A service whose requests may take effect after the call gave up, and
+    /// the programs of the installation.
+    #[derive(Default)]
+    struct Fake {
+        running: Option<&'static str>,
+        late: Option<Option<&'static str>>,
+        installed: &'static str,
+        legacy: bool,
+        staged: bool,
+        aside: Vec<&'static str>,
+        fail: Vec<&'static str>,
+        late_stop: bool,
+        late_start: bool,
+        unswaps: u32,
+        stops: u32,
+        committed: bool,
+    }
+
+    impl Fake {
+        fn old() -> Self {
+            Fake {
+                running: Some("old"),
+                installed: "old",
+                legacy: true,
+                ..Default::default()
+            }
         }
-        // A service that cannot be stopped again keeps the new program.
-        let mut rollback = vec![];
-        let result = upgrade(|step, undo| {
-            if undo {
-                rollback.push(step);
+        fn settle(&mut self) {
+            if let Some(state) = self.late.take() {
+                self.running = state;
             }
-            if (step, undo) == (Ready, false) || (step, undo) == (Start, true) {
-                Err(())
-            } else {
-                Ok(())
+        }
+        fn step(&mut self, name: &'static str) -> Result<(), &'static str> {
+            self.settle();
+            if let Some(i) = self.fail.iter().position(|f| *f == name) {
+                self.fail.remove(i);
+                return Err(name);
             }
-        });
-        assert!(result.is_err());
-        assert_eq!(rollback, vec![Start]);
-        assert!(upgrade(|_, undo| if undo { Err(()) } else { Ok::<(), ()>(()) }).is_ok());
+            Ok(())
+        }
+    }
+
+    impl UpgradeOps for Fake {
+        type Error = &'static str;
+        fn preflight(&mut self) -> Result<(), &'static str> {
+            self.step("preflight")
+        }
+        fn stage(&mut self) -> Result<(), &'static str> {
+            self.step("stage")?;
+            self.staged = true;
+            Ok(())
+        }
+        fn unstage(&mut self) -> Result<(), &'static str> {
+            self.staged = false;
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), &'static str> {
+            self.settle();
+            if std::mem::take(&mut self.late_stop) {
+                self.late = Some(None);
+                return Err("stop timed out");
+            }
+            // "stop again" fails a stop requested by the recovery.
+            self.stops += 1;
+            self.step(if self.stops > 1 { "stop again" } else { "stop" })?;
+            self.running = None;
+            Ok(())
+        }
+        fn start(&mut self) -> Result<(), &'static str> {
+            self.settle();
+            if std::mem::take(&mut self.late_start) {
+                self.late = Some(Some(self.installed));
+                return Err("start timed out");
+            }
+            self.step("start")?;
+            self.running = Some(self.installed);
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), &'static str> {
+            self.step("close")
+        }
+        fn swap(&mut self) -> Result<(), &'static str> {
+            self.step("swap")?;
+            self.aside.push(self.installed);
+            self.installed = "new";
+            self.staged = false;
+            if self.legacy {
+                self.legacy = false;
+                self.aside.push("legacy");
+            }
+            self.step("swap legacy")
+        }
+        fn unswap(&mut self) -> Result<(), &'static str> {
+            assert_eq!(self.running, None, "programs moved under a running service");
+            self.unswaps += 1;
+            let mut result = Ok(());
+            for program in std::mem::take(&mut self.aside) {
+                match program {
+                    "legacy" if self.fail.contains(&"restore legacy") => {
+                        self.aside.push(program);
+                        result = Err("restore legacy");
+                    }
+                    "legacy" => self.legacy = true,
+                    old => {
+                        self.installed = old;
+                        self.staged = true;
+                    }
+                }
+            }
+            result
+        }
+        fn ready(&mut self) -> Result<(), &'static str> {
+            self.step("ready")
+        }
+        fn commit(&mut self) {
+            self.aside.clear();
+            self.committed = true;
+        }
+    }
+
+    fn previous_service_runs(f: &Fake) {
+        f.aside.is_empty().then_some(()).expect("programs left aside");
+        assert_eq!((f.installed, f.legacy, f.running), ("old", true, Some("old")));
+        assert!(!f.staged && !f.committed);
+    }
+
+    #[test]
+    fn an_update_replaces_the_program_and_removes_the_old_ones() {
+        let mut f = Fake::old();
+        assert_eq!(upgrade(&mut f), Ok(()));
+        assert_eq!((f.installed, f.legacy, f.running), ("new", false, Some("new")));
+        assert!(f.committed && f.aside.is_empty() && !f.staged);
+    }
+
+    #[test]
+    fn a_failed_update_runs_the_previous_service_again() {
+        for step in ["stop", "close", "swap", "swap legacy", "start", "ready"] {
+            let mut f = Fake::old();
+            f.fail = vec![step];
+            assert_eq!(upgrade(&mut f), Err(step));
+            previous_service_runs(&f);
+        }
+        let mut f = Fake::old();
+        f.fail = vec!["preflight"];
+        assert_eq!(upgrade(&mut f), Err("preflight"));
+        assert!(!f.staged && f.unswaps == 0);
+    }
+
+    #[test]
+    fn requests_that_complete_late_do_not_race_the_recovery() {
+        // The new service starts after the request timed out. It is stopped
+        // before the old programs move back.
+        let mut f = Fake::old();
+        f.late_start = true;
+        assert_eq!(upgrade(&mut f), Err("start timed out"));
+        previous_service_runs(&f);
+        // The service stops after the request timed out. It runs again.
+        let mut f = Fake::old();
+        f.late_stop = true;
+        assert_eq!(upgrade(&mut f), Err("stop timed out"));
+        previous_service_runs(&f);
+    }
+
+    #[test]
+    fn the_service_program_returns_even_if_the_old_client_does_not() {
+        let mut f = Fake::old();
+        f.fail = vec!["ready", "restore legacy"];
+        assert_eq!(upgrade(&mut f), Err("restore legacy"));
+        assert_eq!((f.installed, f.legacy, f.running), ("old", false, None));
+        assert_eq!(f.aside, vec!["legacy"]);
+    }
+
+    #[test]
+    fn nothing_moves_back_while_the_service_cannot_be_stopped() {
+        let mut f = Fake::old();
+        f.fail = vec!["ready", "stop again"];
+        assert_eq!(upgrade(&mut f), Err("stop again"));
+        assert_eq!((f.installed, f.running, f.unswaps), ("new", Some("new"), 0));
     }
 
     #[test]
@@ -268,12 +538,15 @@ mod tests {
             "deskpane.exe",
             "DeskPane.EXE",
             "deskpane-gpui.exe",
-            "state",
             "deskpane.exe.0f7c4a52-8a6e-4f0e-9d55-5b8f8f4b2a11.new",
             "deskpane-gpui.exe.0f7c4a52-8a6e-4f0e-9d55-5b8f8f4b2a11.old",
         ] {
-            assert!(installed_file(name), "{name}");
+            assert!(installed_file(name, false), "{name}");
+            // A directory with the name of a program is not one.
+            assert!(!installed_file(name, true), "{name}");
         }
+        assert!(installed_file("state", true));
+        assert!(!installed_file("state", false));
         // What was found on a computer after hand-made updates.
         for name in [
             "deskpane.exe.9b6b756.previous",
@@ -284,7 +557,48 @@ mod tests {
             "notes.txt.0f7c4a52-8a6e-4f0e-9d55-5b8f8f4b2a11.old",
             "state.old",
         ] {
-            assert!(!installed_file(name), "{name}");
+            assert!(!installed_file(name, false) && !installed_file(name, true), "{name}");
         }
+        for name in ["host_cert.pem", "host_state.json", "host_state.lock", ".tmpA1b2C3"] {
+            assert!(state_file(name), "{name}");
+        }
+        for name in ["host_state.json.bak", "backup", "HOST_CERT.PEM.old"] {
+            assert!(!state_file(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn process_lists_are_complete_and_other_sessions_stop_the_update() {
+        let all: Vec<u32> = (1..=5000).collect();
+        let ids = all_ids(|buf| {
+            let n = all.len().min(buf.len());
+            buf[..n].copy_from_slice(&all[..n]);
+            Some(n)
+        });
+        assert_eq!(ids, Some(all));
+        assert_eq!(all_ids(|_| None), None);
+
+        let mine = |id, can_end| Running { id, session: Some(3), can_end, service: false };
+        assert_eq!(to_close(&[mine(1, true), mine(2, true)], 3), Ok(vec![1, 2]));
+        assert_eq!(to_close(&[], 3), Ok(vec![]));
+        let other = Running { id: 9, session: Some(4), can_end: true, service: false };
+        assert_eq!(to_close(&[mine(1, true), other], 3), Err(CloseRefusal::OtherSession(9)));
+        let unknown = Running { id: 8, session: None, can_end: true, service: false };
+        assert_eq!(to_close(&[unknown], 3), Err(CloseRefusal::OtherSession(8)));
+        // Seen, but without the right to end it.
+        assert_eq!(to_close(&[mine(1, false)], 3), Err(CloseRefusal::CannotEnd(1)));
+        // The service runs in session 0 and its agent maybe in another
+        // session, neither can be ended by an administrator. They only have
+        // to be gone once the service stopped.
+        let service = Running { id: 4, session: Some(0), can_end: false, service: true };
+        let agent = Running { id: 5, session: Some(4), can_end: false, service: true };
+        assert_eq!(may_close(&[service, agent, mine(1, true)], 3), Ok(()));
+        assert_eq!(may_close(&[service, other], 3), Err(CloseRefusal::OtherSession(9)));
+        assert_eq!(to_close(&[mine(1, true), agent], 3), Err(CloseRefusal::ServiceRunning(5)));
+
+        assert_eq!(probe(1, 1), Probe::Pipe);
+        assert_eq!(probe(2, 1), Probe::Port);
+        assert_eq!(probe(0, 1), Probe::Port);
+        assert_eq!(probe(2, u32::MAX), Probe::Service);
     }
 }

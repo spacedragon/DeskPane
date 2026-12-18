@@ -135,10 +135,16 @@ pub fn session() -> Result<u32> {
 }
 
 pub fn is_system() -> Result<bool> {
+    unsafe { runs_as_system(GetCurrentProcess()) }
+}
+
+/// # Safety
+/// `process` must be a process handle with query access.
+pub unsafe fn runs_as_system(process: HANDLE) -> Result<bool> {
     unsafe {
         let mut token = null_mut();
         checked(OpenProcessToken(
-            GetCurrentProcess(),
+            process,
             TOKEN_QUERY,
             &mut token,
         ))?;
