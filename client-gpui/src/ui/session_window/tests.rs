@@ -1,10 +1,30 @@
 use super::{Slider, SliderState, hud_layer};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, Modifiers, MouseButton,
-    ParentElement, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
-    TestAppContext, Window, div, point, px,
+    AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, Modifiers, MouseButton,
+    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
+    TestAppContext, Window, canvas, div, point, px,
 };
+use std::{cell::Cell, rc::Rc};
+
+// GPUI disables debug selectors in release builds. Measure the painted area
+// without adding a flex item or intercepting clicks.
+#[derive(Default)]
+pub(super) struct LayoutProbe(Rc<Cell<Option<Bounds<Pixels>>>>);
+
+impl LayoutProbe {
+    pub(super) fn marker(&self) -> impl IntoElement + use<> {
+        let bounds = self.0.clone();
+        bounds.set(None);
+        canvas(|_, _, _| (), move |area, _, _, _| bounds.set(Some(area)))
+            .absolute()
+            .inset_0()
+    }
+
+    pub(super) fn bounds(&self) -> Bounds<Pixels> {
+        self.0.get().expect("element was not painted")
+    }
+}
 
 // Exercise the production hitboxes without starting a NativeBridge or connecting to a host.
 struct SessionProbe {
@@ -61,15 +81,19 @@ fn session(_: &mut Window, cx: &mut Context<SessionProbe>) -> SessionProbe {
 
 #[test]
 fn long_system_shortcuts_leave_both_ends_of_the_switch_clickable() {
-    struct Probe(bool);
+    #[derive(Default)]
+    struct Probe {
+        checked: bool,
+        row: LayoutProbe,
+    }
     impl Render for Probe {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let row = super::system_shortcuts_row(
                 "Win · Alt+Tab · Ctrl+Esc",
                 super::Switch::new("shortcuts")
-                    .checked(self.0)
+                    .checked(self.checked)
                     .on_change(cx.listener(|probe, checked, _, cx| {
-                        probe.0 = *checked;
+                        probe.checked = *checked;
                         cx.notify();
                     })),
             );
@@ -79,7 +103,7 @@ fn long_system_shortcuts_leave_both_ends_of_the_switch_clickable() {
                     .border_1()
                     .p(px(16.))
                     .text_size(px(13.))
-                    .child(row.debug_selector(|| "shortcuts-row".into())),
+                    .child(row.child(self.row.marker())),
                 None,
                 true,
                 cx,
@@ -90,16 +114,16 @@ fn long_system_shortcuts_leave_both_ends_of_the_switch_clickable() {
 
     let mut app = TestAppContext::single();
     app.update(gpui_kit::init);
-    let (view, cx) = app.add_window_view(|_, _| Probe(false));
+    let (view, cx) = app.add_window_view(|_, _| Probe::default());
     for (width, height) in [(800., 520.), (1100., 780.)] {
         cx.simulate_resize(gpui_kit::size(px(width), px(height)));
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        let row = cx.debug_bounds("shortcuts-row").unwrap();
+        let row = view.read_with(cx, |probe, _| probe.row.bounds());
         assert_eq!(row.right(), px(width - super::HUD_MARGIN as f32 - 17.));
         for (inset, expected) in [(33., true), (3., false)] {
             let position = point(row.right() - px(inset), row.center().y);
             cx.simulate_click(position, Modifiers::none());
-            assert_eq!(view.read_with(cx, |probe, _| probe.0), expected);
+            assert_eq!(view.read_with(cx, |probe, _| probe.checked), expected);
             cx.update(|window, cx| assert!(window.focused(cx).is_some()));
         }
     }

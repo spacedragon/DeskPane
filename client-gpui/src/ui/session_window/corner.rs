@@ -383,6 +383,7 @@ impl SessionWindowView {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::LayoutProbe;
     use super::{Corner, Edge, HANDLE, IDLE, Instant, SIDE, SLIDE, Slide, hud_layer};
     use gpui_kit::prelude::FluentBuilder as _;
     use gpui_kit::{
@@ -393,6 +394,7 @@ mod tests {
     #[derive(Default)]
     struct Probe {
         corner: Corner,
+        panel: LayoutProbe,
         open: bool,
         canvas: Vec<&'static str>,
     }
@@ -426,7 +428,7 @@ mod tests {
                     root.child(hud_layer(
                         div()
                             .id("panel")
-                            .debug_selector(|| "panel".into())
+                            .child(self.panel.marker())
                             .h(px(100.)),
                         Some(&self.corner),
                         false,
@@ -484,9 +486,10 @@ mod tests {
                 MouseButton::Left,
                 Modifiers::none(),
             );
-            let panel = cx
-                .debug_bounds("panel")
-                .expect("small movement opens panel");
+            let panel = view.read_with(cx, |s, _| {
+                assert!(s.open, "small movement opens panel");
+                s.panel.bounds()
+            });
             assert_eq!(panel.intersect(&safe), panel);
             assert!(match edge {
                 Edge::Left => panel.left() >= origin.x + px(SIDE),
@@ -529,7 +532,10 @@ mod tests {
             assert_eq!(s.corner.origin(), point(px(0.), safe.bottom() - px(SIDE)));
         });
         cx.simulate_click(button, Modifiers::none());
-        let panel = cx.debug_bounds("panel").unwrap();
+        let panel = view.read_with(cx, |s, _| {
+            assert!(s.open);
+            s.panel.bounds()
+        });
         assert_eq!(panel.intersect(&safe), panel);
         assert!(panel.left() >= px(SIDE));
         assert_eq!(panel.bottom(), safe.bottom());
