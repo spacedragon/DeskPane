@@ -249,7 +249,7 @@ Source: [Local.dc.html](mockups/Local.dc.html). A single window with a fixed siz
 - **Status strip** (height 120): light blue while waiting, with “service running · waiting for connections” (服务运行中 · 等待连接) and “disconnect and pause control” (断开并暂停控制). When paused, the button becomes “allow remote control” (允许远程控制).
 - **Pair a new device**: 6-digit pairing code and countdown, “regenerate” (重新生成), “copy pairing information” (复制配对信息), the LAN address, the network connection (copy Ticket) and the certificate fingerprint. Without a pairing code it shows `------` and “generate pairing code” (生成配对码), and “copy pairing information” is disabled.
 - **Windows service**: install, start or stop the service, uninstall the service.
-- **Access policy**: terminal permission, collapse to the floating bar while controlled, clipboard sync. While there is a pairing request, the request card replaces this card (see section 9).
+- **Access policy**: terminal permission and clipboard sync. While there is a pairing request, the request card replaces this card (see section 9).
 
 ### 7.1 Pairing Request Review
 
@@ -309,14 +309,14 @@ If the content is taller than the window, only the middle part scrolls. Mouse ev
 Source: [Controlled.dc.html](mockups/Controlled.dc.html). The same window as in section 7. Only these areas change:
 
 - The status strip becomes white on blue: “this computer is being controlled” (本机被控中) with a timer, and on the next line “{device} · {this computer} · keyboard, mouse and clipboard” (键鼠与剪贴板).
-- On the right of the status strip are “collapse to floating bar” (收起为悬浮条), “disconnect now” (立即断开) and “disconnect and pause control” (断开并暂停控制). After “disconnect now” the device may reconnect. “Disconnect and pause control” rejects new connections until they are allowed again.
+- The status strip offers “Hide in tray”, “Disconnect now” and “Disconnect and pause”. “Disconnect now” ends the incoming desktop session and keeps independent terminals open. The device may reconnect. “Disconnect and pause” rejects new connections until they are allowed again.
 - While there is a pairing request, an amber card appears at the bottom right: requesting device, remaining seconds, “reject” (拒绝) and “view request” (查看申请).
 
 ## 10. Windows Tray and Floating Bar
 
 Source: [Tray.dc.html](mockups/Tray.dc.html)
 
-A left click on the tray icon opens the panel, a right click opens the native system menu. Windows decides how the menu looks. The mockup only defines content and order:
+Double-click the tray icon to open DeskPane or restore the existing window. Right-click to open the native system menu. Windows decides how the menu looks. The service tray offers these actions:
 
 ```text
 DeskPane                                             disabled
@@ -329,14 +329,13 @@ Copy pairing information / address / Ticket          hidden when unavailable
   (复制配对信息 / 复制地址 / 复制 Ticket)
 ──────────
 ✓ Allow remote control (允许远程控制)
-Disconnect all (断开所有连接)                          greyed out without a connection
+Disconnect now                                      Disconnect all for terminal-only visits
 ✓ Allow clipboard sync (允许剪贴板同步)
 ──────────
 Stop service (停止服务)                                depending on state: start service (启动服务) or
                                                      install and start service (安装并启动服务)
 Uninstall service (卸载服务)                           hidden when not installed
 Independent terminal permission › (独立终端权限 ›)      shown when there are paired devices
-✓ Collapse to the floating bar while controlled (被控时默认收起为悬浮条)
 ──────────
 Quit tray (退出托盘)
 ```
@@ -354,7 +353,7 @@ Quit tray (退出托盘)
 
 The icon must not be the only sign of a state. The tooltip has to spell out the current state.
 
-**Floating bar**: 420 × 40, centered at the top of the screen, rounded at the bottom, white on blue. It contains a white dot, “being controlled” (被控中), the timer, the device name and “disconnect” (断开). It stays on top without taking focus, can be dragged sideways, and a click on the text expands the panel.
+The 504 × 40 floating bar appears at the top of the screen for the first three seconds of a control session. It shows the device name, timer and a disconnect button without taking focus. Drag it sideways or click the text to open DeskPane. The tray icon and tooltip continue to show the visit after the bar disappears.
 
 ## 11. Wording
 
