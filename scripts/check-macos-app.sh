@@ -25,6 +25,11 @@ plutil -lint "$plist"
 check_key CFBundleIdentifier com.deskpane.client
 check_key CFBundleName DeskPane
 check_key CFBundleIconFile DeskPane.icns
+for locale in en zh-Hans zh-Hant; do
+  file="$locale.lproj/InfoPlist.strings"
+  cmp "$root/assets/localizations/$file" "$contents/Resources/$file"
+  plutil -lint "$contents/Resources/$file"
+done
 icon="$contents/Resources/DeskPane.icns"
 cmp "$root/assets/brand/DeskPane.icns" "$icon"
 iconutil -c iconset "$icon" -o "$work/DeskPane.iconset"
