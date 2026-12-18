@@ -1,14 +1,15 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     os::windows::ffi::OsStrExt,
-    path::Path,
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
         process::CommandExt,
     },
+    path::Path,
     process::Command,
     thread,
     time::Instant,
@@ -80,32 +81,74 @@ impl Service {
         Ok(())
     }
     fn switch(&self, running: bool) -> Result<()> {
+        self.transition(running, None)
+    }
+
+    fn transition(&self, running: bool, token: Option<uuid::Uuid>) -> Result<()> {
         let target = if running {
             SERVICE_RUNNING
         } else {
             SERVICE_STOPPED
         };
+        switch_service(
+            || {
+                let status = self.status()?;
+                Ok((
+                    status == target,
+                    matches!(status, SERVICE_START_PENDING | SERVICE_STOP_PENDING),
+                ))
+            },
+            || unsafe {
+                if let Some(id) = token {
+                    let arg = wide(id.to_string());
+                    checked(StartServiceW(self.0, 1, &arg.as_ptr()))
+                } else if running {
+                    checked(StartServiceW(self.0, 0, null()))
+                } else {
+                    checked(ControlService(self.0, SERVICE_CONTROL_STOP, &mut zeroed()))
+                }
+            },
+            || thread::sleep(Duration::from_millis(150)),
+            io::ErrorKind::TimedOut.into(),
+        )
+    }
+
+    fn start_and_verify(&self, restoring: bool) -> Result<()> {
+        let id = uuid::Uuid::new_v4();
+        let event = start_event(id)?;
+        self.transition(true, Some(id))?;
         let start = Instant::now();
-        let mut sent = false;
         while start.elapsed() < Duration::from_secs(15) {
-            let status = self.status()?;
-            if status == target {
+            // Older versions ignore SCM start arguments. Only recovery may
+            // fall back to an authenticated reply in the console session.
+            let confirmed = match unsafe { WaitForSingleObject(event.0, 250) } {
+                WAIT_OBJECT_0 => true,
+                WAIT_TIMEOUT => {
+                    restoring
+                        && session()? == unsafe { WTSGetActiveConsoleSessionId() }
+                        && call(Request::Status {}).is_ok()
+                }
+                _ => return Err(io::Error::last_os_error()),
+            };
+            if self.status()? != SERVICE_RUNNING {
+                return Err(io::Error::other(
+                    "Service stopped during agent initialization",
+                ));
+            }
+            if confirmed {
                 return Ok(());
             }
-            if !sent && !matches!(status, SERVICE_START_PENDING | SERVICE_STOP_PENDING) {
-                unsafe {
-                    if running {
-                        checked(StartServiceW(self.0, 0, null()))?;
-                    } else {
-                        checked(ControlService(self.0, SERVICE_CONTROL_STOP, &mut zeroed()))?;
-                    }
-                }
-                sent = true;
-            }
-            thread::sleep(Duration::from_millis(150));
         }
-        Err(io::ErrorKind::TimedOut.into())
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            if restoring {
+                "Previous service restarted but its console agent could not be verified"
+            } else {
+                "Service did not confirm a ready console agent"
+            },
+        ))
     }
+
     fn delete(&self) -> Result<()> {
         self.switch(false)?;
         unsafe { checked(DeleteService(self.0)) }
@@ -117,6 +160,33 @@ impl Drop for Service {
             CloseServiceHandle(self.0);
         }
     }
+}
+
+fn start_event(id: uuid::Uuid) -> Result<Handle> {
+    let sa = Descriptor::new("D:P(A;;GA;;;SY)(A;;GA;;;BA)")?;
+    let name = service::confirmation_event(id);
+    unsafe {
+        let event = Handle::new(CreateEventW(&sa.attributes(), 1, 0, name.as_ptr()))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Err(denied());
+        }
+        Ok(event)
+    }
+}
+
+fn image_digest(path: &Path) -> Result<[u8; 32]> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || reparse_point(&meta) {
+        return Err(denied());
+    }
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest)?;
+    Ok(digest.finalize().into())
 }
 
 fn source_image() -> Result<fs::File> {
@@ -191,7 +261,10 @@ fn retire(exe: &Path) -> Result<()> {
     if !exe.try_exists()? || fs::remove_file(exe).is_ok() {
         return Ok(());
     }
-    let retired = root()?.with_file_name(format!("DeskPane-{}.exe", uuid::Uuid::new_v4()));
+    let retired = exe
+        .parent()
+        .ok_or_else(denied)?
+        .with_file_name(format!("DeskPane-{}.exe", uuid::Uuid::new_v4()));
     fs::rename(exe, &retired)?;
     unsafe {
         checked(MoveFileExW(
@@ -254,16 +327,16 @@ fn files(moved: &mut Option<PathBuf>) -> Result<()> {
         copy_image(&mut source, &installed()?)
     })();
     if result.is_err() {
-        unfiles(moved)?;
+        unfiles(&dir, moved)?;
     }
     result
 }
 
 /// Undoes `files`, including moving a leftover directory back.
-fn unfiles(moved: &mut Option<PathBuf>) -> Result<()> {
-    remove_files()?;
+fn unfiles(dir: &Path, moved: &mut Option<PathBuf>) -> Result<()> {
+    remove_files(dir)?;
     match moved.take() {
-        Some(aside) => fs::rename(aside, root()?),
+        Some(aside) => fs::rename(aside, dir),
         None => Ok(()),
     }
 }
@@ -273,16 +346,15 @@ fn unfiles(moved: &mut Option<PathBuf>) -> Result<()> {
 /// with the pairings. Everything else is kept. The directory then moves
 /// aside, and its new path is returned, so that a later installation starts
 /// clean.
-fn remove_files() -> Result<Option<PathBuf>> {
-    let dir = root()?;
-    match fs::symlink_metadata(&dir) {
+fn remove_files(dir: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
         Ok(meta) if reparse_point(&meta) => return fs::remove_dir(dir).map(|()| None),
         Ok(_) => {}
     }
     let mut kept = false;
-    for entry in fs::read_dir(&dir)? {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
@@ -304,8 +376,8 @@ fn remove_files() -> Result<Option<PathBuf>> {
     if !kept {
         return fs::remove_dir(dir).map(|()| None);
     }
-    let aside = leftover(&dir);
-    fs::rename(&dir, &aside)?;
+    let aside = leftover(dir);
+    fs::rename(dir, &aside)?;
     Ok(Some(aside))
 }
 
@@ -316,7 +388,10 @@ fn remove_state(dir: &Path) -> Result<bool> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let meta = fs::symlink_metadata(entry.path())?;
-        if meta.is_file() && !reparse_point(&meta) && state_file(&entry.file_name().to_string_lossy()) {
+        if meta.is_file()
+            && !reparse_point(&meta)
+            && state_file(&entry.file_name().to_string_lossy())
+        {
             fs::remove_file(entry.path())?;
         } else {
             others = true;
@@ -422,7 +497,9 @@ fn close_programs() -> Result<()> {
         }
     };
     for (running, end) in &found {
-        let end = end.as_ref().ok_or_else(|| refusal(CloseRefusal::CannotEnd(running.id)))?;
+        let end = end
+            .as_ref()
+            .ok_or_else(|| refusal(CloseRefusal::CannotEnd(running.id)))?;
         if unsafe { TerminateProcess(end.0, 1) } == 0 {
             return Err(refusal(CloseRefusal::CannotEnd(running.id)));
         }
@@ -452,6 +529,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 struct Updater<'a> {
     service: &'a Service,
     source: fs::File,
+    previous: [u8; 32],
     staged: PathBuf,
     /// Programs moved aside by `swap`, the service program first.
     kept: Vec<(PathBuf, PathBuf)>,
@@ -480,8 +558,8 @@ impl UpgradeOps for Updater<'_> {
         self.service.switch(false)
     }
 
-    fn start(&mut self) -> Result<()> {
-        self.service.switch(true)
+    fn start_and_verify(&mut self) -> Result<()> {
+        self.service.start_and_verify(false)
     }
 
     fn close(&mut self) -> Result<()> {
@@ -491,6 +569,10 @@ impl UpgradeOps for Updater<'_> {
     fn swap(&mut self) -> Result<()> {
         for program in [installed()?, legacy_application()?] {
             if program.try_exists()? {
+                let meta = fs::symlink_metadata(&program)?;
+                if !meta.is_file() || reparse_point(&meta) {
+                    return Err(denied());
+                }
                 let name = program.file_name().ok_or_else(denied)?.to_string_lossy();
                 let aside = program.with_file_name(format!("{name}.{}.old", uuid::Uuid::new_v4()));
                 fs::rename(&program, &aside)?;
@@ -513,7 +595,7 @@ impl UpgradeOps for Updater<'_> {
         let mut still = Vec::new();
         for (program, aside) in std::mem::take(&mut self.kept) {
             if let Err(e) = fs::rename(&aside, &program) {
-                failed.push(format!("{}: {e}", program.display()));
+                failed.push(format!("{} -> {}: {e}", aside.display(), program.display()));
                 still.push((program, aside));
             }
         }
@@ -528,8 +610,17 @@ impl UpgradeOps for Updater<'_> {
         }
     }
 
-    fn ready(&mut self) -> Result<()> {
-        wait_for_agent(self.service)
+    fn verify_previous(&mut self) -> Result<()> {
+        if image_digest(&installed()?)? != self.previous {
+            return Err(io::Error::other(
+                "Previous service image could not be verified",
+            ));
+        }
+        Ok(())
+    }
+
+    fn restart_previous(&mut self) -> Result<()> {
+        self.service.start_and_verify(true)
     }
 
     fn commit(&mut self) {
@@ -550,53 +641,19 @@ fn upgrade(service: &Service) -> Result<()> {
     let mut updater = Updater {
         service,
         source,
+        previous: image_digest(&installed()?)?,
         staged: root()?.join(format!("deskpane.exe.{}.new", uuid::Uuid::new_v4())),
         kept: Vec::new(),
         swapped: false,
     };
-    crate::winsvc_model::upgrade(&mut updater)
-        .map_err(|e| io::Error::other(format!("更新服务失败：{e}")))
-}
-
-/// Whether the service works, observed whatever session this runs in: the
-/// agent of the console session answers on this session's pipe or accepts
-/// connections on its port. Without a console session there is no agent,
-/// and the service has to keep running.
-fn wait_for_agent(service: &Service) -> Result<()> {
-    let console = unsafe { WTSGetActiveConsoleSessionId() };
-    let start = Instant::now();
-    let deadline = Duration::from_secs(12);
-    match probe(session()?, console) {
-        Probe::Pipe => {
-            while let Err(err) = call(Request::Status {}) {
-                if start.elapsed() > deadline {
-                    return Err(io::Error::other(format!(
-                        "桌面代理状态检查超时（TCP {SERVICE_PORT}），最后一次本地通信错误 {err}"
-                    )));
-                }
-                thread::sleep(Duration::from_millis(250));
-            }
-        }
-        Probe::Port => {
-            let port: u16 = SERVICE_PORT.parse().map_err(|_| denied())?;
-            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-            while let Err(err) = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
-                if start.elapsed() > deadline {
-                    return Err(io::Error::other(format!(
-                        "桌面代理没有在 TCP {SERVICE_PORT} 上开始监听：{err}"
-                    )));
-                }
-                thread::sleep(Duration::from_millis(250));
-            }
-        }
-        Probe::Service => {
-            thread::sleep(Duration::from_secs(2));
-            if service.status()? != SERVICE_RUNNING {
-                return Err(io::Error::other("服务启动后又停止了"));
-            }
-        }
-    }
-    Ok(())
+    crate::winsvc_model::upgrade(&mut updater).map_err(|errors| {
+        let details = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        io::Error::other(format!("Service update failed:\n{details}"))
+    })
 }
 
 fn kept_notice(aside: &Path) {
@@ -689,7 +746,7 @@ pub fn manage(role: &Role) -> Result<()> {
                 let rule = firewall(false);
                 service.delete()?;
                 drop(svc);
-                if let Some(aside) = remove_files()? {
+                if let Some(aside) = remove_files(&root()?)? {
                     kept_notice(&aside);
                 }
                 rule
@@ -709,7 +766,7 @@ pub fn manage(role: &Role) -> Result<()> {
     let mut moved = None;
     crate::winsvc_model::install(|step, undo| match (step, undo) {
         (Step::Files, false) => files(&mut moved),
-        (Step::Files, true) => unfiles(&mut moved),
+        (Step::Files, true) => unfiles(&root()?, &mut moved),
         (Step::Service, false) => {
             svc = Some(Service::new(unsafe {
                 CreateServiceW(
@@ -734,12 +791,58 @@ pub fn manage(role: &Role) -> Result<()> {
         (Step::Firewall, _) => firewall(!undo),
         (Step::Start, _) => {
             let service = svc.as_ref().unwrap();
-            service.switch(true)?;
-            wait_for_agent(service)
+            service.start_and_verify(false)
         }
     })?;
     if let Some(aside) = moved {
         kept_notice(&aside);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leftover_183_survives_rollback_and_uninstall_preserves_ambiguous_files() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let dir = scratch.path().join("DeskPane Host");
+        let create = || unsafe { checked(CreateDirectoryW(wide(&dir).as_ptr(), null())) };
+        create()?;
+        let backup = "deskpane.exe.9b6b756.previous";
+        fs::write(dir.join(backup), b"previous")?;
+        assert_eq!(
+            create().unwrap_err().raw_os_error(),
+            Some(ERROR_ALREADY_EXISTS as i32)
+        );
+
+        // Fail after creating the new directory, then retry the same install.
+        let mut moved = set_aside(&dir)?;
+        create()?;
+        fs::write(dir.join("deskpane.exe"), b"partial")?;
+        unfiles(&dir, &mut moved)?;
+        assert_eq!(fs::read(dir.join(backup))?, b"previous");
+        let original = set_aside(&dir)?.unwrap();
+        create()?;
+        let state = dir.join("state");
+        fs::create_dir(&state)?;
+        fs::write(state.join("host_state.json"), b"owned")?;
+        fs::write(state.join(".tmp-family-backup"), b"sentinel")?;
+        fs::create_dir(dir.join(LEGACY_APPLICATION))?;
+        fs::write(dir.join(LEGACY_APPLICATION).join("keep.txt"), b"keep")?;
+        let kept = remove_files(&dir)?.unwrap();
+        assert!(!dir.exists());
+        assert_eq!(fs::read(original.join(backup))?, b"previous");
+        assert_eq!(
+            fs::read(kept.join("state/.tmp-family-backup"))?,
+            b"sentinel"
+        );
+        assert!(!kept.join("state/host_state.json").exists());
+        assert_eq!(
+            fs::read(kept.join(LEGACY_APPLICATION).join("keep.txt"))?,
+            b"keep"
+        );
+        Ok(())
+    }
 }

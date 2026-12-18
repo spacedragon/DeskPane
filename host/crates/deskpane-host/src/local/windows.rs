@@ -290,26 +290,38 @@ pub fn call(request: Request) -> Result<Snapshot> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        timeout(Duration::from_millis(1200), async {
-            let mut pipe = connect(request.channel())?;
-            let bytes = serde_json::to_vec(&request)?;
-            if bytes.len() > MAX_REQUEST {
+    runtime.block_on(call_async(request, None))
+}
+
+pub(crate) async fn call_async(request: Request, expected_server: Option<u32>) -> Result<Snapshot> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    timeout(Duration::from_millis(1200), async {
+        let mut pipe = connect(request.channel())?;
+        if let Some(expected) = expected_server {
+            let mut pid = 0;
+            unsafe { checked(GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid))? };
+            if pid != expected {
                 return Err(denied());
             }
-            pipe.write_u16(bytes.len() as _).await?;
-            pipe.write_all(&bytes).await?;
-            let len = pipe.read_u16().await? as usize;
-            if len > MAX_REPLY {
-                return Err(denied());
-            }
-            let mut bytes = vec![0; len];
-            pipe.read_exact(&mut bytes).await?;
-            let _ = pipe.write_u8(1).await;
-            Ok(serde_json::from_slice(&bytes)?)
-        })
-        .await?
+        }
+        let bytes = serde_json::to_vec(&request)?;
+        if bytes.len() > MAX_REQUEST {
+            return Err(denied());
+        }
+        pipe.write_u16(bytes.len() as _).await?;
+        pipe.write_all(&bytes).await?;
+        let len = pipe.read_u16().await? as usize;
+        if len > MAX_REPLY {
+            return Err(denied());
+        }
+        let mut bytes = vec![0; len];
+        pipe.read_exact(&mut bytes).await?;
+        let _ = pipe.write_u8(1).await;
+        Ok(serde_json::from_slice(&bytes)?)
     })
+    .await?
 }
 
 /// Asks the user, through UAC, to run one service role. The helper is always
@@ -349,7 +361,10 @@ pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
         info.nShow = SW_SHOWNORMAL;
         checked(ShellExecuteExW(&mut info))?;
         let child = Handle::new(info.hProcess)?;
-        if WaitForSingleObject(child.0, 60000) != WAIT_OBJECT_0 {
+        // An update may need to wait for pending SCM transitions twice,
+        // then restart and verify the previous service during recovery.
+        let timeout = if role == "--install" { 240_000 } else { 60_000 };
+        if WaitForSingleObject(child.0, timeout) != WAIT_OBJECT_0 {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // The helper reports its own errors in the interactive session.

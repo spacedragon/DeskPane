@@ -53,7 +53,39 @@ unsafe extern "system" fn control(
     NO_ERROR
 }
 
-unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+/// The installer supplies a fresh UUID through StartServiceW, never a path
+/// or an arbitrary kernel object name. Normal service starts have no argument.
+pub(super) fn confirmation_event(id: uuid::Uuid) -> Vec<u16> {
+    wide(format!(r"Global\DeskPaneHost.Start.{id}"))
+}
+
+unsafe fn confirmation(argc: u32, argv: *mut *mut u16) -> Option<Handle> {
+    if argc != 2 || argv.is_null() || (*argv.add(1)).is_null() {
+        return None;
+    }
+    let arg = *argv.add(1);
+    let mut bytes = [0; 36];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let ch = *arg.add(i);
+        if ch == 0 || ch > 127 {
+            return None;
+        }
+        *byte = ch as u8;
+    }
+    if *arg.add(bytes.len()) != 0 {
+        return None;
+    }
+    let id = uuid::Uuid::try_parse_ascii(&bytes).ok()?;
+    Handle::new(OpenEventW(
+        EVENT_MODIFY_STATE,
+        0,
+        confirmation_event(id).as_ptr(),
+    ))
+    .ok()
+}
+
+unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
+    let mut confirm = confirmation(argc, argv);
     let scm = RegisterServiceCtrlHandlerExW(wide(SERVICE_NAME).as_ptr(), Some(control), null_mut());
     if scm.is_null() {
         return;
@@ -102,13 +134,27 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 retry = Instant::now() + Duration::from_millis(if exited { 2000 } else { 0 });
             }
             Action::Spawn(id) if Instant::now() >= retry => {
-                child = Agent::start(id).ok();
+                child = Agent::start(id, confirm.is_some()).ok();
                 retry = Instant::now() + Duration::from_secs(2);
             }
             _ => (),
         }
         if stop {
             break;
+        }
+        if let (Some(event), Some(agent)) = (&confirm, &child) {
+            if agent_ready(
+                WTSGetActiveConsoleSessionId(),
+                agent.id,
+                WaitForSingleObject(agent.process.0, 0) == WAIT_TIMEOUT,
+                agent
+                    .ready
+                    .as_ref()
+                    .is_some_and(|ready| WaitForSingleObject(ready.0, 0) == WAIT_OBJECT_0),
+            ) && SetEvent(event.0) != 0
+            {
+                confirm = None;
+            }
         }
         if !tray_started && id != 0 && id != u32::MAX {
             let mut token = null_mut();
@@ -125,26 +171,33 @@ pub fn stop_event(id: u32) -> Vec<u16> {
     wide(format!(r"Global\DeskPaneHost.Stop.{id}"))
 }
 
+pub(super) fn ready_event(id: u32) -> Vec<u16> {
+    wide(format!(r"Global\DeskPaneHost.AgentReady.{id}"))
+}
+
 struct Agent {
     id: u32,
     process: Handle,
     stop: Handle,
+    ready: Option<Handle>,
     _job: Handle,
 }
 
 impl Agent {
-    fn start(id: u32) -> Result<Self> {
+    fn start(id: u32, checking: bool) -> Result<Self> {
         unsafe {
             let sa = Descriptor::new("D:P(A;;GA;;;SY)")?;
-            let stop = Handle::new(CreateEventW(
-                &sa.attributes(),
-                1,
-                0,
-                stop_event(id).as_ptr(),
-            ))?;
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                return Err(denied());
-            }
+            // Each child gets new, initially unsignalled SYSTEM-only events.
+            // Never reuse an event left open by a previous agent.
+            let event = |name: Vec<u16>| {
+                let h = Handle::new(CreateEventW(&sa.attributes(), 1, 0, name.as_ptr()))?;
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    return Err(denied());
+                }
+                Ok(h)
+            };
+            let stop = event(stop_event(id))?;
+            let ready = checking.then(|| event(ready_event(id))).transpose()?;
             let job = Handle::new(CreateJobObjectW(null(), null()))?;
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -182,6 +235,7 @@ impl Agent {
                 id,
                 process,
                 stop,
+                ready,
                 _job: job,
             })
         }
@@ -239,4 +293,26 @@ pub(super) fn launch(token: &Handle, role: &str, job: Option<&Handle>) -> Result
         }
         Ok(process)
     }
+}
+
+#[test]
+fn installer_confirmation_is_specific_to_one_start() -> Result<()> {
+    let id = uuid::Uuid::new_v4();
+    // Simulate both ends as the unelevated test user. Production restricts
+    // the installer event to administrators and SYSTEM.
+    let create =
+        |id| unsafe { Handle::new(CreateEventW(null(), 1, 0, confirmation_event(id).as_ptr())) };
+    let event = create(id)?;
+    let other = create(uuid::Uuid::new_v4())?;
+    let mut arg = wide(id.to_string());
+    let mut argv = [null_mut(), arg.as_mut_ptr()];
+    unsafe {
+        assert!(confirmation(1, argv.as_mut_ptr()).is_none());
+        let service = confirmation(2, argv.as_mut_ptr()).unwrap();
+        assert_eq!(WaitForSingleObject(event.0, 0), WAIT_TIMEOUT);
+        checked(SetEvent(service.0))?;
+        assert_eq!(WaitForSingleObject(event.0, 0), WAIT_OBJECT_0);
+        assert_eq!(WaitForSingleObject(other.0, 0), WAIT_TIMEOUT);
+    }
+    Ok(())
 }

@@ -122,8 +122,8 @@ pub trait UpgradeOps {
     /// Returns once the service has stopped. A request that timed out can
     /// still take effect later.
     fn stop(&mut self) -> Result<(), Self::Error>;
-    /// Returns once the service runs, with the same caveat.
-    fn start(&mut self) -> Result<(), Self::Error>;
+    /// Start the replacement and wait for its own agent to confirm readiness.
+    fn start_and_verify(&mut self) -> Result<(), Self::Error>;
     /// Ends the trays and applications that run from the installation.
     fn close(&mut self) -> Result<(), Self::Error>;
     /// Puts the staged program in place and keeps the previous ones aside.
@@ -131,8 +131,9 @@ pub trait UpgradeOps {
     /// Puts back whatever `swap` moved, the service program first. Tries
     /// every program and keeps what it could not restore for another try.
     fn unswap(&mut self) -> Result<(), Self::Error>;
-    /// Health of the new service, observed whatever session this runs in.
-    fn ready(&mut self) -> Result<(), Self::Error>;
+    /// Check the original service executable independently of client recovery.
+    fn verify_previous(&mut self) -> Result<(), Self::Error>;
+    fn restart_previous(&mut self) -> Result<(), Self::Error>;
     /// Removes the previous programs after a successful update.
     fn commit(&mut self);
 }
@@ -141,33 +142,72 @@ pub trait UpgradeOps {
 /// return and the previous service runs again. Files are only moved back
 /// once the service is seen stopped, since a late start could otherwise run
 /// a program while it moves.
-pub fn upgrade<O: UpgradeOps>(ops: &mut O) -> Result<(), O::Error> {
-    ops.preflight()?;
-    ops.stage()?;
-    if let Err(error) = ops.stop().and_then(|()| ops.close()).and_then(|()| ops.swap()) {
+pub fn upgrade<O: UpgradeOps>(ops: &mut O) -> Result<(), Vec<O::Error>> {
+    ops.preflight().map_err(|e| vec![e])?;
+    ops.stage().map_err(|e| vec![e])?;
+    if let Err(error) = ops
+        .stop()
+        .and_then(|()| ops.close())
+        .and_then(|()| ops.swap())
+    {
         // A failed swap may have moved some programs. Stop requests that time
         // out may still take effect, so restoring includes stopping.
         return Err(recover(ops, error));
     }
-    if let Err(error) = ops.start().and_then(|()| ops.ready()) {
+    if let Err(error) = ops.start_and_verify() {
         return Err(recover(ops, error));
     }
     ops.commit();
     Ok(())
 }
 
-fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error) -> O::Error {
+fn recover<O: UpgradeOps>(ops: &mut O, error: O::Error) -> Vec<O::Error> {
+    let mut errors = vec![error];
     // Never move programs under a service that may still run.
     if let Err(stop) = ops.stop() {
-        return stop;
+        errors.push(stop);
+        return errors;
     }
-    if let Err(unswap) = ops.unswap() {
-        return unswap;
+    errors.extend(ops.unswap().err());
+    // A legacy client rename can fail independently of the service image.
+    // Never start an unverified image, or discard the files needed for repair.
+    if let Err(verify) = ops.verify_previous() {
+        errors.push(verify);
+        return errors;
     }
-    let _ = ops.unstage();
-    match ops.start() {
-        Ok(()) => error,
-        Err(start) => start,
+    errors.extend(ops.unstage().err());
+    errors.extend(ops.restart_previous().err());
+    errors
+}
+
+/// A pending SCM request can outlive the normal timeout. Give it a bounded
+/// grace period, then fail without touching files while the state is unknown.
+pub fn switch_service<E>(
+    mut status: impl FnMut() -> Result<(bool, bool), E>,
+    mut request: impl FnMut() -> Result<(), E>,
+    mut tick: impl FnMut(),
+    timeout: E,
+) -> Result<(), E> {
+    let mut sent = false;
+    let mut remaining = 100; // 15 seconds at 150 ms per tick
+    let mut grace = 200;
+    loop {
+        let (at_target, pending) = status()?;
+        if at_target {
+            return Ok(());
+        }
+        if pending && grace > 0 {
+            grace -= 1;
+        } else if remaining == 0 {
+            return Err(timeout);
+        } else {
+            remaining -= 1;
+        }
+        if !pending && !sent {
+            request()?;
+            sent = true;
+        }
+        tick();
     }
 }
 
@@ -183,7 +223,10 @@ pub fn installed_file(name: &str, dir: bool) -> bool {
         return true;
     }
     // Programs staged or kept aside by an update: "<program>.<uuid>.new|old".
-    let Some(rest) = name.strip_suffix(".new").or_else(|| name.strip_suffix(".old")) else {
+    let Some(rest) = name
+        .strip_suffix(".new")
+        .or_else(|| name.strip_suffix(".old"))
+    else {
         return false;
     };
     rest.rsplit_once('.').is_some_and(|(program, id)| {
@@ -192,7 +235,7 @@ pub fn installed_file(name: &str, dir: bool) -> bool {
 }
 
 /// Files of the service in `state`: identity, pairings, settings, and
-/// temporary files of an interrupted save.
+/// transport configuration. Temporary names are ambiguous and stay intact.
 pub fn state_file(name: &str) -> bool {
     matches!(
         name,
@@ -203,7 +246,7 @@ pub fn state_file(name: &str) -> bool {
             | "host_iroh.key"
             | "iroh.json"
             | "scene_preferences.json"
-    ) || name.starts_with(".tmp")
+    )
 }
 
 /// Process identifiers, growing the buffer until the list fits. `fill`
@@ -272,25 +315,9 @@ pub fn to_close(running: &[Running], own: u32) -> Result<Vec<u32>, CloseRefusal>
     Ok(running.iter().map(|p| p.id).collect())
 }
 
-/// How the update sees that the new service works.
-#[derive(Debug, PartialEq)]
-pub enum Probe {
-    /// The agent answers on this session's pipe.
-    Pipe,
-    /// The agent of the console session accepts connections on its port.
-    Port,
-    /// No console session, so no agent: the service keeps running.
-    Service,
-}
-
-pub fn probe(own: u32, console: u32) -> Probe {
-    if console == 0 || console == u32::MAX {
-        Probe::Service
-    } else if own == console {
-        Probe::Pipe
-    } else {
-        Probe::Port
-    }
+/// Only the live agent of the current console can confirm this service start.
+pub fn agent_ready(console: u32, session: u32, alive: bool, answered: bool) -> bool {
+    console != 0 && console != u32::MAX && console == session && alive && answered
 }
 
 #[cfg(test)]
@@ -368,6 +395,9 @@ mod tests {
         unswaps: u32,
         stops: u32,
         committed: bool,
+        checked_previous: bool,
+        // (console session, child answered) on successive supervisor polls.
+        startup: Vec<(u32, bool)>,
     }
 
     impl Fake {
@@ -376,8 +406,19 @@ mod tests {
                 running: Some("old"),
                 installed: "old",
                 legacy: true,
+                startup: vec![(4, true)],
                 ..Default::default()
             }
+        }
+        fn start(&mut self) -> Result<(), &'static str> {
+            self.settle();
+            if std::mem::take(&mut self.late_start) {
+                self.late = Some(Some(self.installed));
+                return Err("start timed out");
+            }
+            self.step("start")?;
+            self.running = Some(self.installed);
+            Ok(())
         }
         fn settle(&mut self) {
             if let Some(state) = self.late.take() {
@@ -420,16 +461,6 @@ mod tests {
             self.running = None;
             Ok(())
         }
-        fn start(&mut self) -> Result<(), &'static str> {
-            self.settle();
-            if std::mem::take(&mut self.late_start) {
-                self.late = Some(Some(self.installed));
-                return Err("start timed out");
-            }
-            self.step("start")?;
-            self.running = Some(self.installed);
-            Ok(())
-        }
         fn close(&mut self) -> Result<(), &'static str> {
             self.step("close")
         }
@@ -455,6 +486,10 @@ mod tests {
                         result = Err("restore legacy");
                     }
                     "legacy" => self.legacy = true,
+                    "old" if self.fail.contains(&"restore service") => {
+                        self.aside.push(program);
+                        result = Err("restore service");
+                    }
                     old => {
                         self.installed = old;
                         self.staged = true;
@@ -463,8 +498,24 @@ mod tests {
             }
             result
         }
-        fn ready(&mut self) -> Result<(), &'static str> {
-            self.step("ready")
+        fn verify_previous(&mut self) -> Result<(), &'static str> {
+            (self.installed == "old").then_some(()).ok_or("wrong image")
+        }
+        fn restart_previous(&mut self) -> Result<(), &'static str> {
+            self.start()?;
+            self.checked_previous = true;
+            self.step("previous health")
+        }
+        fn start_and_verify(&mut self) -> Result<(), &'static str> {
+            self.start()?;
+            self.step("ready")?;
+            for &(console, answered) in &self.startup {
+                assert!(!self.committed && self.aside.contains(&"old"));
+                if agent_ready(console, 4, true, answered) {
+                    return Ok(());
+                }
+            }
+            Err("agent timeout")
         }
         fn commit(&mut self) {
             self.aside.clear();
@@ -473,17 +524,41 @@ mod tests {
     }
 
     fn previous_service_runs(f: &Fake) {
-        f.aside.is_empty().then_some(()).expect("programs left aside");
-        assert_eq!((f.installed, f.legacy, f.running), ("old", true, Some("old")));
-        assert!(!f.staged && !f.committed);
+        f.aside
+            .is_empty()
+            .then_some(())
+            .expect("programs left aside");
+        assert_eq!(
+            (f.installed, f.legacy, f.running),
+            ("old", true, Some("old"))
+        );
+        assert!(!f.staged && !f.committed && f.checked_previous);
     }
 
     #[test]
     fn an_update_replaces_the_program_and_removes_the_old_ones() {
         let mut f = Fake::old();
         assert_eq!(upgrade(&mut f), Ok(()));
-        assert_eq!((f.installed, f.legacy, f.running), ("new", false, Some("new")));
+        assert_eq!(
+            (f.installed, f.legacy, f.running),
+            ("new", false, Some("new"))
+        );
         assert!(f.committed && f.aside.is_empty() && !f.staged);
+    }
+
+    #[test]
+    fn delayed_initialization_keeps_the_old_images_and_no_console_rolls_back() {
+        let mut delayed = Fake::old();
+        delayed.startup = vec![(u32::MAX, false), (4, false), (4, true)];
+        assert_eq!(upgrade(&mut delayed), Ok(()));
+        assert!(delayed.committed);
+
+        for startup in [vec![(0, false), (u32::MAX, false)], vec![(4, false); 60]] {
+            let mut absent = Fake::old();
+            absent.startup = startup;
+            assert_eq!(upgrade(&mut absent), Err(vec!["agent timeout"]));
+            previous_service_runs(&absent);
+        }
     }
 
     #[test]
@@ -491,12 +566,12 @@ mod tests {
         for step in ["stop", "close", "swap", "swap legacy", "start", "ready"] {
             let mut f = Fake::old();
             f.fail = vec![step];
-            assert_eq!(upgrade(&mut f), Err(step));
+            assert_eq!(upgrade(&mut f), Err(vec![step]));
             previous_service_runs(&f);
         }
         let mut f = Fake::old();
         f.fail = vec!["preflight"];
-        assert_eq!(upgrade(&mut f), Err("preflight"));
+        assert_eq!(upgrade(&mut f), Err(vec!["preflight"]));
         assert!(!f.staged && f.unswaps == 0);
     }
 
@@ -506,12 +581,12 @@ mod tests {
         // before the old programs move back.
         let mut f = Fake::old();
         f.late_start = true;
-        assert_eq!(upgrade(&mut f), Err("start timed out"));
+        assert_eq!(upgrade(&mut f), Err(vec!["start timed out"]));
         previous_service_runs(&f);
         // The service stops after the request timed out. It runs again.
         let mut f = Fake::old();
         f.late_stop = true;
-        assert_eq!(upgrade(&mut f), Err("stop timed out"));
+        assert_eq!(upgrade(&mut f), Err(vec!["stop timed out"]));
         previous_service_runs(&f);
     }
 
@@ -519,16 +594,62 @@ mod tests {
     fn the_service_program_returns_even_if_the_old_client_does_not() {
         let mut f = Fake::old();
         f.fail = vec!["ready", "restore legacy"];
-        assert_eq!(upgrade(&mut f), Err("restore legacy"));
-        assert_eq!((f.installed, f.legacy, f.running), ("old", false, None));
+        assert_eq!(upgrade(&mut f), Err(vec!["ready", "restore legacy"]));
+        assert_eq!(
+            (f.installed, f.legacy, f.running),
+            ("old", false, Some("old"))
+        );
+        assert!(f.checked_previous && !f.staged);
         assert_eq!(f.aside, vec!["legacy"]);
+    }
+
+    #[test]
+    fn recovery_preserves_all_errors_and_never_starts_a_wrong_image() {
+        let mut f = Fake::old();
+        f.fail = vec!["ready", "restore service"];
+        assert_eq!(
+            upgrade(&mut f),
+            Err(vec!["ready", "restore service", "wrong image"])
+        );
+        assert_eq!(f.running, None);
+        assert_eq!(f.aside, vec!["old"]);
+
+        let mut f = Fake::old();
+        f.fail = vec!["ready", "restore legacy", "previous health"];
+        assert_eq!(
+            upgrade(&mut f),
+            Err(vec!["ready", "restore legacy", "previous health"])
+        );
+        assert!(f.checked_previous);
+    }
+
+    #[test]
+    fn pending_transitions_get_bounded_time_to_settle() {
+        for (delay, result, requests) in [(175, Ok(()), 1), (400, Err("timeout"), 0)] {
+            let mut polls = 0;
+            let mut sent = 0;
+            let actual = switch_service(
+                || {
+                    polls += 1;
+                    Ok((polls > delay + 1, polls <= delay))
+                },
+                || {
+                    sent += 1;
+                    Ok(())
+                },
+                || {},
+                "timeout",
+            );
+            assert_eq!(actual, result);
+            assert_eq!(sent, requests);
+        }
     }
 
     #[test]
     fn nothing_moves_back_while_the_service_cannot_be_stopped() {
         let mut f = Fake::old();
         f.fail = vec!["ready", "stop again"];
-        assert_eq!(upgrade(&mut f), Err("stop again"));
+        assert_eq!(upgrade(&mut f), Err(vec!["ready", "stop again"]));
         assert_eq!((f.installed, f.running, f.unswaps), ("new", Some("new"), 0));
     }
 
@@ -557,12 +678,21 @@ mod tests {
             "notes.txt.0f7c4a52-8a6e-4f0e-9d55-5b8f8f4b2a11.old",
             "state.old",
         ] {
-            assert!(!installed_file(name, false) && !installed_file(name, true), "{name}");
+            assert!(
+                !installed_file(name, false) && !installed_file(name, true),
+                "{name}"
+            );
         }
-        for name in ["host_cert.pem", "host_state.json", "host_state.lock", ".tmpA1b2C3"] {
+        for name in ["host_cert.pem", "host_state.json", "host_state.lock"] {
             assert!(state_file(name), "{name}");
         }
-        for name in ["host_state.json.bak", "backup", "HOST_CERT.PEM.old"] {
+        for name in [
+            ".tmpA1b2C3",
+            ".tmp-backup",
+            "host_state.json.bak",
+            "backup",
+            "HOST_CERT.PEM.old",
+        ] {
             assert!(!state_file(name), "{name}");
         }
     }
@@ -595,10 +725,15 @@ mod tests {
         assert_eq!(may_close(&[service, agent, mine(1, true)], 3), Ok(()));
         assert_eq!(may_close(&[service, other], 3), Err(CloseRefusal::OtherSession(9)));
         assert_eq!(to_close(&[mine(1, true), agent], 3), Err(CloseRefusal::ServiceRunning(5)));
+    }
 
-        assert_eq!(probe(1, 1), Probe::Pipe);
-        assert_eq!(probe(2, 1), Probe::Port);
-        assert_eq!(probe(0, 1), Probe::Port);
-        assert_eq!(probe(2, u32::MAX), Probe::Service);
+    #[test]
+    fn only_a_live_initialized_agent_in_the_current_console_confirms_startup() {
+        for console in [0, u32::MAX, 7] {
+            assert!(!agent_ready(console, 4, true, true));
+        }
+        assert!(!agent_ready(4, 4, false, true));
+        assert!(!agent_ready(4, 4, true, false));
+        assert!(agent_ready(4, 4, true, true));
     }
 }

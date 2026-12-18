@@ -23,6 +23,25 @@ async fn wait_for_stop(id: u32, stop: &Handle, port: u16, host: &LocalHost) {
     }
 }
 
+/// An installer start has a fresh SYSTEM-only event. Exercise our actual
+/// authenticated status handler after TLS, transport and IPC initialization.
+async fn confirm_ready(id: u32) {
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, service::ready_event(id).as_ptr()) };
+    if let Ok(event) = Handle::new(event) {
+        loop {
+            if call_async(Request::Status {}, Some(std::process::id()))
+                .await
+                .is_ok()
+            {
+                unsafe { SetEvent(event.0) };
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    std::future::pending().await
+}
+
 pub fn run(id: u32) -> Result<()> {
     let stop =
         Handle::new(unsafe { OpenEventW(SYNCHRONIZE, 0, service::stop_event(id).as_ptr()) })?;
@@ -70,6 +89,7 @@ pub fn run(id: u32) -> Result<()> {
                 res = ipc::serve(id, Channel::Admin, &host) => res,
                 res = ipc::serve(id, Channel::Clipboard, &host) => res,
                 res = host.approvals(rx) => res,
+                () = confirm_ready(id) => unreachable!(),
                 () = wait_for_stop(id, &stop, server.local_addr.port(), &host) => Ok(()),
             };
             host.stop().await;
