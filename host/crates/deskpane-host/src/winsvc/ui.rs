@@ -1,7 +1,7 @@
 use super::*;
 mod bar;
 pub(super) mod review;
-use deskpane_host::local::tray::{self, IconLook};
+use crate::local::tray::{self, IconLook};
 use std::cell::RefCell;
 use windows_sys::Win32::{
     Graphics::Gdi::*,
@@ -316,7 +316,8 @@ unsafe fn notify_icon(hwnd: HWND, v: &View, action: u32) -> bool {
 /// start only brings the running one to the front.
 fn open_application(v: &View) -> bool {
     let start = || -> Result<bool> {
-        let path = application()?;
+        // The tray is the installed program. Without a role it is the application.
+        let path = installed()?;
         if !v.installed_ui || !path.is_file() {
             return Ok(false);
         }
@@ -593,7 +594,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
     Ok(())
 }
 
-fn format_iroh_summary(iroh: &deskpane_host::iroh_server::IrohStatus) -> String {
+fn format_iroh_summary(iroh: &crate::iroh_server::IrohStatus) -> String {
     let route = if iroh.relay_url.is_some() && iroh.mdns {
         "局域网·中继"
     } else if iroh.relay_url.is_some() {

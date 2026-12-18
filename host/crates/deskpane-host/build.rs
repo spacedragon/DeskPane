@@ -38,10 +38,11 @@ fn main() {
             .to_str()
             .expect("manifest path must be valid UTF-8");
 
-        for bin in ["deskpane-host", "deskpane"] {
-            println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
-            println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTUAC:NO");
-            println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{manifest_str}");
-        }
+        // The single Windows program `deskpane.exe` is the application in
+        // client-gpui. This is the console Host for development.
+        let bin = "deskpane-host";
+        println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTUAC:NO");
+        println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{manifest_str}");
     }
 }

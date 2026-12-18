@@ -57,6 +57,9 @@ impl CliOptions {
 fn main() {
     #[cfg(target_os = "linux")]
     deskpane_host::cli::run_linux_host_if_requested();
+    // One program for every role. On Windows the service, its agent and tray
+    // and the installer run from here too.
+    deskpane_host::role::run_unless_app();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

@@ -78,7 +78,7 @@ pub(super) fn open(id: String) {
         }
         if !admin()
             && silent_admin()
-            && launch_helper(null_mut(), &format!("--review={id}")).is_ok()
+            && launch_helper(null_mut(), &Role::Review(id.to_string()).argument()).is_ok()
         {
             return;
         }
@@ -447,7 +447,7 @@ unsafe fn create() -> Result<HWND> {
     Ok(hwnd)
 }
 
-pub(in crate::windows) fn show(id: String, elevated: bool) -> Result<()> {
+pub(in crate::winsvc) fn show(id: String, elevated: bool) -> Result<()> {
     let snapshot = call(Request::Status {})?;
     if !current(&snapshot, &id) {
         return Ok(());
@@ -485,7 +485,7 @@ pub(in crate::windows) fn show(id: String, elevated: bool) -> Result<()> {
         }
     }
     if CURRENT.with_borrow_mut(|v| v.take().unwrap().elevate) {
-        launch_helper(null_mut(), &format!("--review={id}"))?;
+        launch_helper(null_mut(), &Role::Review(id.to_string()).argument())?;
     }
     Ok(())
 }

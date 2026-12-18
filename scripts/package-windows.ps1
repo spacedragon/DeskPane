@@ -15,91 +15,83 @@ if ([string]::IsNullOrWhiteSpace($Tag)) {
     }
 }
 
-Write-Host "Packaging Windows Host for tag $Tag..."
+Write-Host "Packaging Windows for tag $Tag..."
 
 if ($Tag -notmatch '^[A-Za-z0-9._+-]+$') { throw "Invalid package tag." }
-# A version tag is compiled into the programs. Other tags keep the Cargo version.
+# A version tag is compiled into the program. Other tags keep the Cargo version.
 $version = if ($Tag -match '^v(\d+\.\d+\.\d+.*)$') { $Matches[1] } else { $null }
 if (-not $GnuSmokeDirectory) { $env:DESKPANE_VERSION = $version }
 $target = "x86_64-pc-windows-msvc"
 
+# One program is the application, the service, its agent and tray, and the
+# installer. It is built as deskpane-gpui and shipped as deskpane.exe.
 $suffix = ""
-$binaryDir = "host\target\$target\release"
 if ($GnuSmokeDirectory) {
-    $binaryDir = (Resolve-Path -LiteralPath $GnuSmokeDirectory).Path
+    $exePath = Join-Path (Resolve-Path -LiteralPath $GnuSmokeDirectory).Path "deskpane.exe"
     $suffix = "-gnu-test"
 } else {
-    Push-Location "host"
-    try {
-        & cargo build --locked --release --target $target --bins -p deskpane-host
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    } finally {
-        Pop-Location
-    }
-    # The application lives in its own workspace. Same target directory, so
-    # that all three programs come from one build.
-    $env:CARGO_TARGET_DIR = (Resolve-Path "host\target").Path
     Push-Location "client-gpui"
     try {
         & cargo build --locked --release --target $target --bin deskpane-gpui
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+        $exePath = (Resolve-Path (Join-Path $targetDir "$target\release\deskpane-gpui.exe")).Path
     } finally {
         Pop-Location
-        Remove-Item Env:CARGO_TARGET_DIR
     }
 }
 
-$exePath = Join-Path $binaryDir "deskpane-host.exe"
-$appPath = Join-Path $binaryDir "deskpane.exe"
-$guiPath = Join-Path $binaryDir "deskpane-gpui.exe"
-$programs = @($exePath, $appPath)
-# The GNU smoke build has no application. The service works without it.
-if (-not $GnuSmokeDirectory) { $programs += $guiPath }
-foreach ($file in $programs) {
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-        throw "Built binary not found at $file"
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+    throw "Built program not found at $exePath"
+}
+$reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($exePath))
+try {
+    if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Missing DOS header in $exePath" }
+    $reader.BaseStream.Position = 0x3c
+    $offset = $reader.ReadUInt32()
+    $reader.BaseStream.Position = $offset
+    if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+        throw "Expected a Windows x64 executable at $exePath"
     }
-    $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead((Resolve-Path -LiteralPath $file).Path))
-    try {
-        if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Missing DOS header in $file" }
-        $reader.BaseStream.Position = 0x3c
-        $offset = $reader.ReadUInt32()
-        $reader.BaseStream.Position = $offset
-        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
-            throw "Expected a Windows x64 executable at $file"
-        }
-    } finally {
-        $reader.Dispose()
-    }
+    # The subsystem field of the optional header: 2 is a windows program.
+    # A console program would open a console window next to the application.
+    $reader.BaseStream.Position = $offset + 24 + 68
+    if ($reader.ReadUInt16() -ne 2) { throw "Expected a windows subsystem program at $exePath" }
+} finally {
+    $reader.Dispose()
 }
 
-$reported = & $exePath --version
+# A windows program writes to the pipe that captures its output. Ask the build
+# output, so that no exiting process holds the file that is packed.
+$reported = (& $exePath --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host $reported
-if ($version -and -not $GnuSmokeDirectory -and $reported -ne "deskpane-host $version") {
+if ($version -and -not $GnuSmokeDirectory -and $reported -ne "deskpane $version") {
     throw "Built program reports '$reported', expected version $version"
 }
 
-$stageDir = Join-Path "dist" ("host-" + [guid]::NewGuid().ToString('N'))
+$stageDir = Join-Path "dist" ("windows-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-Copy-Item $appPath -Destination (Join-Path $stageDir "deskpane.exe")
-Copy-Item $exePath -Destination (Join-Path $stageDir "deskpane-host.exe")
-if (-not $GnuSmokeDirectory) {
-    Copy-Item $guiPath -Destination (Join-Path $stageDir "deskpane-gpui.exe")
-}
+Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "deskpane.exe")
 New-Item -ItemType Directory -Path (Join-Path $stageDir "docs") -Force | Out-Null
 Copy-Item "docs\windows-host.md", "docs\windows-client.md" -Destination (Join-Path $stageDir "docs")
 Copy-Item "README.md", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt" -Destination $stageDir
+$files = (Get-ChildItem -LiteralPath $stageDir -Filter *.exe -Recurse).Name
+if (($files -join ',') -ne 'deskpane.exe') { throw "The package must contain only deskpane.exe, found: $files" }
 
-$zipName = "DeskPaneHost-$Tag-windows-x86_64$suffix.zip"
-$zipPath = Join-Path "dist" $zipName
-Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+$zipName = "DeskPane-$Tag-windows-x86_64$suffix.zip"
+$zipPath = Join-Path (Resolve-Path "dist").Path $zipName
+# Compress-Archive of Windows PowerShell writes "\" into entry names. The tar of
+# Windows writes "/", which every unzip understands.
+if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath }
+$entries = (Get-ChildItem -LiteralPath $stageDir).Name
+& "$env:SystemRoot\System32\tar.exe" --format zip -cf $zipPath -C $stageDir @entries
+if ($LASTEXITCODE -ne 0) { throw "Packing $zipPath failed" }
 Remove-Item -LiteralPath $stageDir -Recurse -Force
 
 $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $shaPath = "$zipPath.sha256"
-$fullShaPath = Join-Path (Get-Location).Path $shaPath
-[System.IO.File]::WriteAllText($fullShaPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($shaPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
 
 Get-Item $zipPath, $shaPath | Select-Object Name, Length
 Get-Content $shaPath

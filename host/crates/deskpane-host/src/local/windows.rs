@@ -27,10 +27,11 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
-pub const APPLICATION: &str = "deskpane-gpui.exe";
+/// Releases up to 0.2 installed the application as a second program beside
+/// the service. Upgrades and uninstallation remove it.
+pub const LEGACY_APPLICATION: &str = "deskpane-gpui.exe";
 pub const SERVICE_NAME: &str = "DeskPaneHost";
-/// Elevated role, followed by the paired device identity.
-pub const ALLOW_TERMINAL: &str = "--allow-terminal=";
+pub use crate::role::ALLOW_TERMINAL;
 /// Held by whichever process shows the tray icon and relays the clipboard.
 pub const TRAY_MUTEX: &str = r"Local\DeskPane.Host.Tray.v1";
 type Result<T> = io::Result<T>;
@@ -114,13 +115,15 @@ pub fn root() -> Result<PathBuf> {
         Ok(PathBuf::from(dir).join("DeskPane Host"))
     }
 }
+
+/// The one program of the installation. Started without a role it is the
+/// application, which the tray opens. The service never shows it itself.
 pub fn installed() -> Result<PathBuf> {
     Ok(root()?.join("deskpane.exe"))
 }
 
-/// The user interface, installed with the service but never run by it.
-pub fn application() -> Result<PathBuf> {
-    Ok(root()?.join(APPLICATION))
+pub fn legacy_application() -> Result<PathBuf> {
+    Ok(root()?.join(LEGACY_APPLICATION))
 }
 
 pub fn session() -> Result<u32> {
@@ -132,10 +135,16 @@ pub fn session() -> Result<u32> {
 }
 
 pub fn is_system() -> Result<bool> {
+    unsafe { runs_as_system(GetCurrentProcess()) }
+}
+
+/// # Safety
+/// `process` must be a process handle with query access.
+pub unsafe fn runs_as_system(process: HANDLE) -> Result<bool> {
     unsafe {
         let mut token = null_mut();
         checked(OpenProcessToken(
-            GetCurrentProcess(),
+            process,
             TOKEN_QUERY,
             &mut token,
         ))?;
@@ -281,34 +290,49 @@ pub fn call(request: Request) -> Result<Snapshot> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        timeout(Duration::from_millis(1200), async {
-            let mut pipe = connect(request.channel())?;
-            let bytes = serde_json::to_vec(&request)?;
-            if bytes.len() > MAX_REQUEST {
-                return Err(denied());
-            }
-            pipe.write_u16(bytes.len() as _).await?;
-            pipe.write_all(&bytes).await?;
-            let len = pipe.read_u16().await? as usize;
-            if len > MAX_REPLY {
-                return Err(denied());
-            }
-            let mut bytes = vec![0; len];
-            pipe.read_exact(&mut bytes).await?;
-            let _ = pipe.write_u8(1).await;
-            Ok(serde_json::from_slice(&bytes)?)
-        })
-        .await?
-    })
+    runtime.block_on(call_async(request, None))
 }
 
-/// Asks the user, through UAC, to run one service role. The helper is always
-/// the installed executable, except for the first installation, which starts
-/// from `installer`. Waits for it to finish, so never call this on a UI thread.
-pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
+pub(crate) async fn call_async(request: Request, expected_server: Option<u32>) -> Result<Snapshot> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    timeout(Duration::from_millis(1200), async {
+        let mut pipe = connect(request.channel())?;
+        if let Some(expected) = expected_server {
+            let mut pid = 0;
+            unsafe { checked(GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid))? };
+            if pid != expected {
+                return Err(denied());
+            }
+        }
+        let bytes = serde_json::to_vec(&request)?;
+        if bytes.len() > MAX_REQUEST {
+            return Err(denied());
+        }
+        pipe.write_u16(bytes.len() as _).await?;
+        pipe.write_all(&bytes).await?;
+        let len = pipe.read_u16().await? as usize;
+        if len > MAX_REPLY {
+            return Err(denied());
+        }
+        let mut bytes = vec![0; len];
+        pipe.read_exact(&mut bytes).await?;
+        let _ = pipe.write_u8(1).await;
+        Ok(serde_json::from_slice(&bytes)?)
+    })
+    .await?
+}
+
+/// The program that runs an elevated service role, and how long to wait for
+/// it. Installing and updating run `installer`, the program to install;
+/// every other role runs the installed executable.
+pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
+    // An update may need to wait for pending SCM transitions twice, then
+    // restart and verify the previous service during recovery.
+    const SETUP: u32 = 240_000;
     let exe = match role {
-        "--install" => installer.to_path_buf(),
+        "--install" | "--upgrade" => return Ok((installer.to_path_buf(), SETUP)),
         "--start" | "--stop" | "--uninstall" | "--resume" => installed()?,
         _ if role
             .strip_prefix("--review=")
@@ -324,6 +348,13 @@ pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
         }
         _ => return Err(denied()),
     };
+    Ok((exe, 60_000))
+}
+
+/// Asks the user, through UAC, to run one service role, see `elevation`.
+/// Waits for it to finish, so never call this on a UI thread.
+pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
+    let (exe, timeout) = elevation(role, installer)?;
     let dir = wide(exe.parent().ok_or_else(denied)?);
     let path = wide(exe);
     let verb = wide("runas");
@@ -340,7 +371,7 @@ pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
         info.nShow = SW_SHOWNORMAL;
         checked(ShellExecuteExW(&mut info))?;
         let child = Handle::new(info.hProcess)?;
-        if WaitForSingleObject(child.0, 60000) != WAIT_OBJECT_0 {
+        if WaitForSingleObject(child.0, timeout) != WAIT_OBJECT_0 {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // The helper reports its own errors in the interactive session.

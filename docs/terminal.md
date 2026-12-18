@@ -10,7 +10,7 @@ Open the command line of a paired Host directly from the Mac, without opening th
 | Run mode | Allow | Withdraw |
 | --- | --- | --- |
 | Service and tray | “Terminal permission” (终端权限) under “access policy” (访问策略) in the panel, or “independent terminal permission” (独立终端权限) in the tray menu. Tick the device and confirm UAC | Untick it in the same menu, no administrator needed |
-| Foreground `serve` is running | Enter `terminal allow <id>` in its console | `terminal deny <id>` |
+| Foreground `serve` of the development console Host is running | Enter `terminal allow <id>` in its console | `terminal deny <id>` |
 | No foreground Host is running | `deskpane-host.exe terminal allow <id>` | `deskpane-host.exe terminal deny <id>` |
 
 Use `devices` to look up the device ID. The subcommands only change the saved settings and do not notify a running Host.

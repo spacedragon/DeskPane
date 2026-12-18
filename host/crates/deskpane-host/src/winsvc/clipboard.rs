@@ -1,5 +1,5 @@
 use super::*;
-use deskpane_host::service_clipboard::ServiceClipboard;
+use crate::service_clipboard::ServiceClipboard;
 use deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;

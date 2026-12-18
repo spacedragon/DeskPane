@@ -24,12 +24,31 @@ pub enum ServiceTask {
     Uninstall,
     Start,
     Stop,
+    /// Replaces the installed program with this one and keeps the pairings.
+    Upgrade,
+}
+
+impl ServiceTask {
+    /// The role the elevated program runs for this task.
+    pub fn role(self) -> deskpane_host::role::Role {
+        use deskpane_host::role::Role;
+        match self {
+            Self::Install => Role::Install,
+            // Never a fresh installation, should the service be gone by now.
+            Self::Upgrade => Role::Upgrade,
+            Self::Uninstall => Role::Uninstall,
+            Self::Start => Role::Start,
+            Self::Stop => Role::Stop,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Status {
     pub owner: HostOwner,
     pub snapshot: Option<Snapshot>,
+    /// The installed service runs another program than this one.
+    pub upgrade: bool,
 }
 
 pub struct LocalHostControl {
@@ -77,7 +96,12 @@ impl LocalHostControl {
         )
         .then(|| self.direct(owner, Request::Status {}).ok())
         .flatten();
-        Status { owner, snapshot }
+        let upgrade = matches!(owner, HostOwner::Service(_)) && service_differs();
+        Status {
+            owner,
+            snapshot,
+            upgrade,
+        }
     }
 
     /// Carries out a decision of the local user. A grant to the service opens
@@ -113,12 +137,7 @@ impl LocalHostControl {
         if matches!(task, ServiceTask::Install | ServiceTask::Start) {
             self.stop_application();
         }
-        elevate(match task {
-            ServiceTask::Install => "--install",
-            ServiceTask::Uninstall => "--uninstall",
-            ServiceTask::Start => "--start",
-            ServiceTask::Stop => "--stop",
-        })
+        elevate(&task.role().argument())
     }
 
     /// Makes this computer reachable while the application runs.
@@ -159,12 +178,58 @@ pub(crate) fn mock() -> bool {
     std::env::var_os(MOCK_VAR).is_some_and(|value| value == "1")
 }
 
+/// Whether the installed program differs from this one, including an
+/// installation of an earlier version with a second program. The answer is
+/// kept until the installed file changes, since comparing reads all of it.
+#[cfg(windows)]
+fn service_differs() -> bool {
+    use deskpane_host::local::windows::{installed, legacy_application};
+    use std::io::Read;
+    static KNOWN: Mutex<Option<(u64, std::time::SystemTime, bool)>> = Mutex::new(None);
+    let compare = || -> io::Result<(u64, std::time::SystemTime, bool)> {
+        let (target, current) = (installed()?, std::env::current_exe()?);
+        let mut installed = std::fs::File::open(&target)?;
+        let meta = installed.metadata()?;
+        let key = (meta.len(), meta.modified()?);
+        if let Some((len, modified, differs)) = *KNOWN.lock()
+            && (len, modified) == key
+        {
+            return Ok((len, modified, differs));
+        }
+        let mut differs = legacy_application()?.exists();
+        let mut own = std::fs::File::open(current)?;
+        if !differs && own.metadata()?.len() != meta.len() {
+            differs = true;
+        }
+        let (mut a, mut b) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+        while !differs {
+            let n = own.read(&mut a)?;
+            if n == 0 {
+                break;
+            }
+            installed.read_exact(&mut b[..n])?;
+            differs = a[..n] != b[..n];
+        }
+        Ok((key.0, key.1, differs))
+    };
+    match compare() {
+        Ok(known) => {
+            *KNOWN.lock() = Some(known);
+            known.2
+        }
+        Err(_) => false,
+    }
+}
+#[cfg(not(windows))]
+fn service_differs() -> bool {
+    false
+}
+
+/// This program is also the service. Installing copies it, upgrading an
+/// installed service replaces the installed copy with it.
 #[cfg(windows)]
 fn elevate(role: &str) -> io::Result<()> {
-    let installer = std::env::current_exe()?.with_file_name("deskpane.exe");
-    if role == "--install" && !installer.is_file() {
-        return Err(io::Error::other("应用目录中没有服务程序 deskpane.exe"));
-    }
+    let installer = std::env::current_exe()?;
     deskpane_host::local::windows::elevate(std::ptr::null_mut(), role, &installer)
 }
 #[cfg(not(windows))]
@@ -227,4 +292,31 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Every button reaches its elevated program: installing and updating
+    /// run this program with the long setup timeout, the rest the installed
+    /// one.
+    #[test]
+    fn every_service_task_can_be_elevated() {
+        use deskpane_host::local::windows::{elevation, installed};
+        let me = std::path::Path::new(r"C:\Downloads\DeskPane\deskpane.exe");
+        for (task, exe) in [
+            (ServiceTask::Install, me.to_path_buf()),
+            (ServiceTask::Upgrade, me.to_path_buf()),
+            (ServiceTask::Uninstall, installed().unwrap()),
+            (ServiceTask::Start, installed().unwrap()),
+            (ServiceTask::Stop, installed().unwrap()),
+        ] {
+            let argument = task.role().argument();
+            let (program, timeout) = elevation(&argument, me).unwrap();
+            assert_eq!(program, exe, "{argument}");
+            let setup = matches!(task, ServiceTask::Install | ServiceTask::Upgrade);
+            assert_eq!(timeout > 60_000, setup, "{argument}");
+        }
+    }
 }

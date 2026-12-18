@@ -21,8 +21,8 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - `scripts/package-macos.sh` — Packages the legacy AppKit client `dist/DeskPane.app` with `Info.plist` (`NSCameraUsageDescription`)
 - `scripts/package-macos-gpui.sh` — Packages the current macOS client `dist/DeskPaneGPUI.app` (arm64)
 - `scripts/package-linux.sh` — Packages one Linux executable for the GUI and headless Host (x86_64, glibc 2.31 or later)
-- `scripts/package-windows.ps1` — Packages the Windows service/tray installer `deskpane.exe`, standalone `deskpane-host.exe` and usage notes
-- [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory, launch `deskpane.exe` and click **install and start service** (安装并启动服务). Approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
+- `scripts/package-windows.ps1` — Packages the single Windows program `deskpane.exe` (application, service, agent, tray and installer) and usage notes
+- [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory and launch `deskpane.exe`. To install the system service, open “being controlled” (本机被控) and click **install as system service** (安装为系统服务), then approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
 
 The interface is currently in Simplified Chinese. The documentation gives the original interface text in parentheses.
 
@@ -99,6 +99,8 @@ To test GPUI, run `cargo test --locked` in `client-gpui` with its pinned toolcha
 
 #### Windows Host Elevation (UIPI), Per-Monitor DPI & Firewall
 
+This section is about the console Host `deskpane-host.exe`, which is built from source for development (`cargo build --release -p deskpane-host` in `host`) and is not part of the Windows package.
+
 On Windows, **User Interface Privilege Isolation (UIPI)** prevents standard (Medium integrity) processes from injecting keyboard/mouse input (`SendInput`) into Administrator (High integrity) windows such as Task Manager, elevated PowerShell/Terminal windows, installers, or games running as Administrator.
 
 - **Default Administrator auto-elevation**: Running `deskpane-host.exe` or `deskpane-host.exe serve` from a standard Windows session automatically prompts once via Windows UAC (`ShellExecuteW("runas")`) and relaunches in an elevated Administrator window. The startup banner reports the active privilege level (`Elevation:   Administrator (High integrity)`).
@@ -160,6 +162,6 @@ Releases are built by GitHub Actions on GitHub-hosted macOS, Windows and Linux r
 
 The version comes from this input and is compiled into the packages, so no version commit is needed. `0.1.0` in the Cargo files only labels development builds. An existing tag or release is never overwritten. The tag, which points at the built commit, and the public release appear only after every platform succeeded. If the publish job is killed, delete the leftover draft on the Releases page, and the `v…` tag if it exists, before trying again.
 
-The macOS app is ad-hoc signed and not notarized. The Windows programs are unsigned.
+The macOS app is ad-hoc signed and not notarized. The Windows program is unsigned.
 
 Every package contains `LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.txt`. After changing a dependency, install [cargo-about](https://github.com/EmbarkStudios/cargo-about) 0.9.3 and run `scripts/third-party-notices.py`. CI fails if the file is out of date.

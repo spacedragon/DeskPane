@@ -1,7 +1,7 @@
 //! Resolve the default in an ordinary user process. No SYSTEM fallback,
 //! registry heuristics, or dependency on an open tray window.
 use super::*;
-use deskpane_host::scene::{Snapshot, Source};
+use crate::scene::{Snapshot, Source};
 use deskpane_media_win::audio::{pipeline::EndpointSource, wasapi::default_render_id};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -63,7 +63,7 @@ impl<F: FnMut() -> std::result::Result<Source, String>> SceneReader<F> {
 // prevents queued old defaults from renewing the lease after a stall.
 pub(super) fn report_default() -> Result<()> {
     let id = session()?;
-    let mut scene = SceneReader::new(deskpane_host::scene::source, Instant::now());
+    let mut scene = SceneReader::new(crate::scene::source, Instant::now());
     runtime()?.block_on(async {
         let mut pipe = connect(Channel::Audio)?;
         while timeout(LEASE * 2, pipe.read_u8()).await?? == 1
@@ -145,7 +145,7 @@ async fn observe(
             return Err(denied());
         }
         Probe {
-            process: service::launch(&user, "--audio-default", None)?,
+            process: service::launch(&user, &Role::AudioDefault.argument(), None)?,
             tx,
         }
     };

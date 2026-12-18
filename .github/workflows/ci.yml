@@ -200,7 +200,6 @@ jobs:
         working-directory: host
         run: |
           cargo build --locked --release --bins -p deskpane-host
-          test -f target/release/deskpane.exe
           target/release/deskpane-host.exe --version
 
   client:
@@ -248,6 +247,15 @@ jobs:
       - name: Build the client and its tests
         working-directory: client-gpui
         run: cargo test --locked --no-run
+
+      # On Windows this program is also the service, picked by the argument.
+      - name: Check the program answers without opening a window
+        working-directory: client-gpui
+        shell: bash
+        run: |
+          version="$(target/debug/deskpane-gpui --version)"
+          echo "$version"
+          [[ "$version" == "deskpane "* ]]
 
       # The skipped media tests send frames against budgets of a few milliseconds.
       # Hosted runners miss those now and then. Run them on a real computer.

@@ -11,6 +11,7 @@ pub mod iroh_server;
 pub mod linux;
 pub mod local;
 pub mod pairing;
+pub mod role;
 mod policy;
 #[cfg(test)]
 mod lan_probe;
@@ -20,3 +21,11 @@ pub mod service_clipboard;
 pub mod session;
 pub mod terminal;
 pub mod video_stream;
+#[cfg(any(windows, test))]
+#[path = "winsvc/model.rs"]
+mod winsvc_model;
+#[cfg(windows)]
+pub mod winsvc;
+
+/// The release version, taken from the tag for release builds.
+pub const VERSION: &str = env!("DESKPANE_VERSION");
