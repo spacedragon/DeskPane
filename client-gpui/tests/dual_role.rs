@@ -117,14 +117,32 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     });
     until("outgoing session", || remote_status().controller);
 
-    // 4. A visitor takes control of this computer.
+    // 4. A visitor watches first and is announced only on taking control.
     let visitor = visit(&runtime, dir.path(), "visitor", snapshot, |r| {
         control.request(r).unwrap();
     });
-    until("incoming control", || {
+    until("incoming session", || snapshot().controller);
+    let intent = |active| {
+        visitor
+            .client
+            .send(WireMessage::v1(MessageBody::ControlState(ControlState {
+                active,
+                reason: "test".into(),
+            })));
+        until("input state", || {
+            (snapshot().viewing != active).then_some(())
+        });
+    };
+    // The client has not reported its mode yet, then reports that it watches.
+    for _ in 0..2 {
         let sample = snapshot();
-        (sample.controller.is_some() && !sample.viewing).then_some(())
-    });
+        assert!(sample.viewing && sample.control_notice().is_none());
+        assert!(!router.observe(Some(&sample)));
+        assert_eq!(router.incoming(), Incoming::Viewing);
+        intent(false);
+    }
+    intent(true);
+    assert_eq!(snapshot().control_notice().unwrap().acquisition, 1);
     assert!(router.observe(Some(&snapshot())), "announced");
     assert_eq!(router.incoming(), Incoming::Controlled);
     assert!(router.shows_host());
@@ -147,17 +165,6 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     }
 
     // 5. The visitor only watches for a while. That is reported separately.
-    let intent = |active| {
-        visitor
-            .client
-            .send(WireMessage::v1(MessageBody::ControlState(ControlState {
-                active,
-                reason: "test".into(),
-            })));
-        until("input state", || {
-            (snapshot().viewing != active).then_some(())
-        });
-    };
     intent(false);
     router.observe(Some(&snapshot()));
     assert_eq!(router.incoming(), Incoming::Viewing);
@@ -205,6 +212,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     // 8. The saved pairing reconnects. Terminals need their own permission.
     visitor.connect("visitor");
     until("second visit", || snapshot().controller);
+    intent(true);
     #[cfg(windows)]
     {
         background.observe_quietly(Some(&snapshot()));

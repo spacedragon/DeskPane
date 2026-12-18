@@ -49,7 +49,7 @@
   - `client_id`: string
   - `client_name`: string
   - `auth_token`: string
-  - `capabilities`: `Capabilities` (`keyboard`, `mouse_absolute`, `mouse_relative`, `clipboard_text`, `terminal`, and the optional ones described in sections 6 and 7)
+  - `capabilities`: `Capabilities` (`keyboard`, `mouse_absolute`, `mouse_relative`, `clipboard_text`, `terminal`, and the optional ones described in sections 2, 6 and 7)
   - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal).
 - `welcome`: Host authenticates client and establishes a new session.
   - `session_id`: string
@@ -81,6 +81,7 @@
 - `control_state`: Bidirectional session control gate notification (e.g. Host toggled remote control, Client paused/blurred/lost video signal).
   - `active`: bool
   - `reason`: string (`user_toggle`, `window_blur`, `signal_lost`, `display_changed`, `host_paused`, `ready`)
+  - A client with the optional capability `control_state` (absent means false) sends this after every `welcome` from a Host that accepts input, also when it only watches. Until then, or until it sends accepted input, the Host shows the visit as watching and announces no control. Clients with `desktop_input` are treated the same. The Host assumes that any other client controls from the start. This changes only what the local user sees, not which input is accepted.
 
 ### 3. Input Events & State Safety
 

@@ -294,6 +294,7 @@ impl HostSessionClient {
                 Capabilities::default()
             };
             capabilities.diagnostic_ids = true;
+            capabilities.control_state = true;
             let explicit_iroh = explicit && transport_kind == TransportKind::Iroh;
             let hello = WireMessage::v1(MessageBody::Hello(Hello {
                 client_id,

@@ -91,6 +91,156 @@ fn delayed_control_restarts_only_the_notice_clock() {
     assert_eq!(session.acquisition, 2);
 }
 
+#[cfg(test)]
+mod control_notice_tests {
+    use super::*;
+    use crate::{config::PairedClient, desktop::mock::MockDesktopBackend};
+    use deskpane_protocol::{Hello, InputEvent, InputEventMessage, KeyCode, SelectDisplay};
+
+    struct Visit {
+        runtime: Arc<HostRuntime>,
+        stream: tokio::io::DuplexStream,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Visit {
+        async fn start(capabilities: Capabilities) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = HostStore::new(dir.path()).unwrap();
+            let mut state = store.load_state().unwrap();
+            state.paired_clients.push(PairedClient {
+                client_id: "visitor".into(),
+                client_name: "Visitor".into(),
+                auth_token: "token".into(),
+                clipboard_enabled: false,
+                terminal_enabled: false,
+                paired_at_unix: 1,
+            });
+            store.save_state(&state).unwrap();
+            let desktop = Arc::new(MockDesktopBackend::default());
+            let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
+            let (stream, server) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(handle_connection(server, runtime.clone()));
+            let mut visit = Self {
+                runtime,
+                stream,
+                _dir: dir,
+            };
+            visit
+                .send(MessageBody::Hello(Hello {
+                    client_id: "visitor".into(),
+                    client_name: "Visitor".into(),
+                    auth_token: "token".into(),
+                    capabilities,
+                    session: None,
+                }))
+                .await;
+            let welcome = read_message(&mut visit.stream).await.unwrap().unwrap();
+            assert!(matches!(welcome.body, MessageBody::Welcome(_)));
+            visit
+        }
+
+        async fn send(&mut self, body: MessageBody) {
+            write_message(&mut self.stream, &WireMessage::v1(body))
+                .await
+                .unwrap();
+        }
+
+        async fn mode(&mut self, active: bool) {
+            let reason = "test".into();
+            self.send(MessageBody::ControlState(ControlState { active, reason }))
+                .await;
+        }
+
+        /// Whether the visit has control and how often it was announced, once
+        /// the Host has handled everything sent so far.
+        async fn control(&mut self) -> (bool, u64) {
+            let ping = deskpane_protocol::Ping {
+                seq: 1,
+                sent_at_ms: 0,
+            };
+            self.send(MessageBody::Ping(ping)).await;
+            while !matches!(
+                read_message(&mut self.stream).await.unwrap().unwrap().body,
+                MessageBody::Pong(_)
+            ) {}
+            let slot = self.runtime.desktop_session.lock().unwrap();
+            let visit = slot.as_ref().unwrap();
+            (visit.controlled_since.is_some(), visit.acquisition)
+        }
+    }
+
+    fn reporting() -> [Capabilities; 2] {
+        [
+            Capabilities {
+                control_state: true,
+                ..Default::default()
+            },
+            // Released clients report their mode without saying so.
+            Capabilities {
+                desktop_input: true,
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_late_view_only_report_announces_nothing_until_control_is_taken() {
+        for capabilities in reporting() {
+            let mut visit = Visit::start(capabilities).await;
+            assert_eq!(visit.control().await, (false, 0), "not reported yet");
+            // The client restores its display before it reports its mode.
+            let display_id = visit.runtime.desktop.list_displays().unwrap()[0].id.clone();
+            visit
+                .send(MessageBody::SelectDisplay(SelectDisplay { display_id }))
+                .await;
+            assert_eq!(visit.control().await, (false, 0));
+            let resumed = HostControlCommand::SetControlEnabled(true);
+            visit.runtime.control_tx.send(resumed).unwrap();
+            // The answer proves that the command was handled.
+            while !matches!(
+                read_message(&mut visit.stream).await.unwrap().unwrap().body,
+                MessageBody::ControlState(_)
+            ) {}
+            assert_eq!(visit.control().await, (false, 0));
+
+            visit.mode(false).await;
+            assert_eq!(visit.control().await, (false, 0), "only watching");
+            visit.mode(true).await;
+            assert_eq!(visit.control().await, (true, 1), "announced");
+            visit.mode(true).await;
+            assert_eq!(visit.control().await, (true, 1), "announced once");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_input_is_never_shown_as_watching() {
+        for capabilities in reporting() {
+            let mut visit = Visit::start(capabilities).await;
+            assert_eq!(visit.control().await, (false, 0));
+            let key = InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            };
+            visit
+                .send(MessageBody::InputEvent(InputEventMessage::display(1, key)))
+                .await;
+            assert_eq!(visit.control().await, (true, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_reports_is_announced_at_once() {
+        let mut visit = Visit::start(Capabilities::default()).await;
+        assert_eq!(visit.control().await, (true, 1));
+        visit.mode(false).await;
+        assert_eq!(visit.control().await, (false, 1));
+        visit.mode(true).await;
+        assert_eq!(visit.control().await, (true, 2));
+    }
+}
+
 pub struct HostRuntime {
     lan_prompts: std::sync::Mutex<std::collections::VecDeque<Instant>>,
     lan_slot: tokio::sync::Semaphore,
@@ -1033,6 +1183,7 @@ async fn handle_control_session<S>(
         gpui_bt601_surface: hello.capabilities.gpui_bt601_surface && supports_video_stream,
         terminal: false,
         diagnostic_ids,
+        control_state: false,
     };
 
     clipboard_enabled &= supports_clipboard;
@@ -1089,12 +1240,17 @@ async fn handle_control_session<S>(
     let (audio_status_tx, mut audio_status_rx) = mpsc::unbounded_channel::<AudioStreamStatus>();
 
     let mut client_control_active = true;
+    // Until such a client reports its mode, the visit counts as watching.
+    // Clients with `desktop_input` did this before the capability existed.
+    // Older ones may never report, so they count as controlling at once.
+    let mut control_confirmed =
+        !(hello.capabilities.control_state || hello.capabilities.desktop_input);
     let publish_control = |active| {
         if let Some(session) = runtime.desktop_session.lock().unwrap().as_mut() {
             session.control(active, Instant::now());
         }
     };
-    publish_control(host_control_enabled);
+    publish_control(host_control_enabled && control_confirmed);
     let mut control_paused_for_display_change = false;
     let mut last_activity = Instant::now();
 
@@ -1137,7 +1293,7 @@ async fn handle_control_session<S>(
                                     layout_revision += 1;
                                     slot_guard.held.release_all(desktop.as_ref());
                                     control_paused_for_display_change = false;
-                                    publish_control(host_control_enabled && client_control_active);
+                                    publish_control(host_control_enabled && client_control_active && control_confirmed);
                                     {
                                         let mut st = runtime.state.lock().await;
                                         let _ = runtime.change_state(&mut st, |latest| {
@@ -1155,6 +1311,7 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::ControlState(state) => {
                                 client_control_active = state.active;
+                                control_confirmed = true;
                                 publish_control(host_control_enabled && state.active);
                                 if state.active {
                                     control_paused_for_display_change = false;
@@ -1185,6 +1342,11 @@ async fn handle_control_session<S>(
                                     continue;
                                 }
                                 if host_control_enabled && client_control_active && !control_paused_for_display_change {
+                                    // Input must never pass as watching.
+                                    if !control_confirmed {
+                                        control_confirmed = true;
+                                        publish_control(true);
+                                    }
                                     let began = Instant::now();
                                     let target = selected_display_id
                                         .as_deref()
@@ -1602,7 +1764,7 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
-                            publish_control(enabled && client_control_active && !control_paused_for_display_change);
+                            publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             if !enabled {
                                 slot_guard.held.release_all(desktop.as_ref());
                             }
