@@ -1,0 +1,5 @@
+[env]
+# GPUI's Linux text system uses fontconfig. Open it at run time instead of
+# linking it, so the program starts without it (a headless Host) and builds
+# without its headers or pkg-config.
+RUST_FONTCONFIG_DLOPEN = "1"

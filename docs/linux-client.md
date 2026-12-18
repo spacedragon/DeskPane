@@ -1,0 +1,51 @@
+# Linux Client (Preview)
+
+`client-gpui`, the application shared by macOS and Windows, also builds and runs on Linux. It uses GPUI's own Linux platform (`gpui-pre-linux` from the same Zed snapshot as the other backends) with Wayland or X11 and draws through wgpu, normally on Vulkan.
+
+This is the first step. The main window, device list, pairing, connection management and independent terminals work. Video, audio, keyboard capture, the panel for the Host on this computer and the tray are not there yet: a session reports that the platform does not support them.
+
+## Window System Libraries
+
+The program links only glibc. libxkbcommon, libwayland-client, libxcb, Vulkan and fontconfig are opened at run time, so the same program also starts where they are missing, for example on a headless server, over SSH or in Steam Deck Gaming Mode. Without a window system the application says so and exits:
+
+```text
+deskpane: cannot open a window: neither WAYLAND_DISPLAY nor DISPLAY is set. Use deskpane-host for a Host without a desktop.
+```
+
+Two dependencies were changed for this. `client-gpui/vendor/xkbcommon` is the `xkbcommon` crate with its functions loaded by `dlopen` (see `DESKPANE.md` there), and the build enables x11rb's `dl-libxcb` and fontconfig's `RUST_FONTCONFIG_DLOPEN` (in `client-gpui/.cargo/config.toml`). After a dependency update, check that nothing else is linked:
+
+```bash
+readelf -d target/debug/deskpane-gpui | grep NEEDED
+```
+
+Only `libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `libutil.so.1` and `ld-linux-x86-64.so.2` may appear.
+
+## Building
+
+Any x86_64 Linux with Rust and a C compiler builds it. No development packages for Wayland, X11 or fontconfig are needed.
+
+```bash
+cd client-gpui
+export CARGO_PROFILE_DEV_DEBUG=0
+cargo build --locked
+cargo test --locked
+```
+
+SteamOS has no C compiler or headers. Do not unlock the read-only system for this. Use [Zig](https://ziglang.org) with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) in the home directory, at the versions pinned in `.github/workflows/release.yml`, and a `cc` on `PATH` that runs `zig cc` for build scripts:
+
+```bash
+cargo zigbuild --locked --target x86_64-unknown-linux-gnu.2.31
+cargo zigbuild test --locked --target x86_64-unknown-linux-gnu.2.31
+```
+
+GPUI is large. A debug build with its tests needs about 5 GB of disk. Point `CARGO_TARGET_DIR` at a volume with room if the home partition is small.
+
+## Running
+
+Start it from the graphical session. To keep a trial apart from real pairings, give it its own profile:
+
+```bash
+DESKPANE_PROFILE_DIR="$(mktemp -d)" ./target/debug/deskpane-gpui
+```
+
+Pairings, preferences and history are kept in `$HOME/.deskpane`, as on macOS. Verified on a Steam Deck (SteamOS 3.9, KDE Plasma 6 on Wayland, RADV Vulkan) in Desktop Mode.
