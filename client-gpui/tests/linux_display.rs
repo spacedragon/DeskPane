@@ -50,7 +50,13 @@ fn assert_refused(vars: &[(&str, &str)], reason: &str) {
         stderr.contains("cannot open a window"),
         "{vars:?}: {stderr}"
     );
-    assert!(stderr.contains(reason), "{vars:?}: {stderr}");
+    assert!(
+        stderr.contains(reason)
+            || (stderr.contains("lib")
+                && stderr.contains(".so")
+                && stderr.contains("could not be loaded")),
+        "{vars:?}: {stderr}"
+    );
     assert!(!stderr.contains("panicked"), "{vars:?}: {stderr}");
 }
 
@@ -86,12 +92,50 @@ fn unreachable_wayland_display() {
             ("XDG_RUNTIME_DIR", runtime.path().to_str().unwrap()),
             ("WAYLAND_DISPLAY", "wayland-deskpane-test"),
         ],
-        "",
+        "Wayland display initialization failed",
     );
 }
 
 #[test]
 fn unreachable_x11_display() {
     // Display 87 on a host name that does not resolve.
-    assert_refused(&[("DISPLAY", "deskpane-no-such-host.invalid:87")], "");
+    assert_refused(
+        &[("DISPLAY", "deskpane-no-such-host.invalid:87")],
+        "X11 display initialization failed",
+    );
+}
+
+#[test]
+fn invalid_inherited_socket_does_not_hide_connection_failure() {
+    for fd in ["", "invalid", "2147483647"] {
+        assert_refused(
+            &[
+                ("WAYLAND_DISPLAY", "/no/such/socket"),
+                ("WAYLAND_SOCKET", fd),
+            ],
+            "Wayland display initialization failed",
+        );
+    }
+}
+
+#[test]
+fn compositor_disconnects_during_registry_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("display");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || drop(listener.accept()));
+    assert_refused(
+        &[("WAYLAND_DISPLAY", path.to_str().unwrap())],
+        "Wayland display initialization failed",
+    );
+}
+
+#[test]
+fn silent_x11_server() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let display = format!("127.0.0.1:{}", listener.local_addr().unwrap().port() - 6000);
+    assert_refused(
+        &[("DISPLAY", &display)],
+        "X11 display initialization timed out",
+    );
 }

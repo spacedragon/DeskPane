@@ -65,13 +65,7 @@ fn main() {
     let cli = CliOptions::parse();
 
     #[cfg(target_os = "linux")]
-    if let Some(reason) = deskpane_gpui::platform::display::missing() {
-        eprintln!(
-            "deskpane: cannot open a window: {reason}. \
-             Use deskpane-host for a Host without a desktop."
-        );
-        std::process::exit(1);
-    }
+    let opened = deskpane_gpui::platform::display::begin();
 
     #[cfg(windows)]
     let (tray, tray_events) = {
@@ -198,7 +192,7 @@ fn main() {
             };
 
             let ctrl_main = controller.clone();
-            gpui_kit::open_window(main_options, cx, move |window, cx| {
+            let opening = gpui_kit::open_window(main_options, cx, move |window, cx| {
                 let main_handle = window.window_handle();
                 ctrl_main.update(cx, |c, _| {
                     c.main_window = Some(main_handle);
@@ -221,8 +215,15 @@ fn main() {
                     });
                 }
                 cx.new(|cx| MainWindowView::new(ctrl_main, local_host, window, cx))
+            });
+            #[cfg(not(target_os = "linux"))]
+            opening.detach_and_log_err(cx);
+            #[cfg(target_os = "linux")]
+            cx.spawn(async move |_| {
+                let result = opening.await.map(|_| ()).map_err(|e| format!("{e:#}"));
+                opened(result);
             })
-            .detach_and_log_err(cx);
+            .detach();
 
             if cli.open_session || cli.connect_session {
                 let open_hud = cli.open_hud;
