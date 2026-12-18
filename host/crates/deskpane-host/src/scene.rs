@@ -37,6 +37,8 @@ pub struct Snapshot {
     pad: bool,
     playing: bool,
     video: bool,
+    // Chromium browsers and some players label video with sound as music, so
+    // it never rules out a moving picture. It only asks for a longer one.
     music: bool,
     paused: bool,
 }
@@ -150,6 +152,7 @@ pub struct Detector {
     last_pad: Option<Instant>,
     direction: Option<Instant>,
     transitions: u64,
+    evidence: Option<(u16, Scene)>,
 }
 impl Detector {
     pub fn input(&mut self, event: &InputEvent) {
@@ -177,7 +180,8 @@ impl Detector {
 
     pub fn tick(&mut self, now: Instant, s: Snapshot, motion: bool) -> Scene {
         use Scene::*;
-        if self.app != s.app {
+        let switched = self.app != s.app;
+        if switched {
             self.app = s.app;
             self.last_pad = None;
             self.direction = None;
@@ -204,11 +208,14 @@ impl Detector {
             (Game, 200)
         } else if scroll {
             (Office, 2100)
-        } else if s.playing
-            && !s.music
-            && (s.video && !s.browser || motion && (s.browser || s.player))
-        {
-            (Media, if s.video { 400 } else { 550 })
+        } else if s.playing && (s.video && !s.browser || motion && (s.browser || s.player)) {
+            // A music label asks for a longer moving picture.
+            let dwell = match (s.video, s.music) {
+                (true, _) => 400,
+                (_, true) => 1500,
+                _ => 550,
+            };
+            (Media, dwell)
         } else if !s.browser
             && !s.player
             && motion
@@ -219,14 +226,16 @@ impl Detector {
             (Game, 1200)
         } else if (s.browser || s.player)
             && motion
-            && !s.music
-            && !s.paused
+            // A browser exposes one session for all its tabs, so a paused
+            // one may belong to a page other than the foreground tab.
+            && !(s.player && s.paused)
             && !recent(self.last_action, 200)
         {
             (Media, if s.player { 500 } else { 650 })
         } else {
             (Office, 2100)
         };
+        self.log_evidence(&s, motion, switched, desired);
         if desired == self.current {
             self.pending = None;
             return self.current;
@@ -253,6 +262,53 @@ impl Detector {
             tracing::debug!(?desired, changes = self.transitions, "scene transition");
         }
         self.current
+    }
+}
+
+impl Detector {
+    // Flags only: no application key, title or media metadata.
+    fn log_evidence(&mut self, s: &Snapshot, motion: bool, switched: bool, desired: Scene) {
+        let bits = [
+            s.app != 0,
+            s.known,
+            s.engine,
+            s.blocked,
+            s.browser,
+            s.player,
+            s.fullscreen,
+            s.pad,
+            s.playing,
+            s.video,
+            s.music,
+            s.paused,
+            motion,
+        ]
+        .iter()
+        .enumerate()
+        .fold(0u16, |acc, (i, &b)| acc | (u16::from(b) << i));
+        if !switched && self.evidence == Some((bits, desired)) {
+            return;
+        }
+        self.evidence = Some((bits, desired));
+        tracing::debug!(
+            switched,
+            foreground = s.app != 0,
+            known = s.known,
+            engine = s.engine,
+            blocked = s.blocked,
+            browser = s.browser,
+            player = s.player,
+            fullscreen = s.fullscreen,
+            pad = s.pad,
+            playing = s.playing,
+            video = s.video,
+            music = s.music,
+            paused = s.paused,
+            motion,
+            ?desired,
+            current = ?self.current,
+            "scene evidence"
+        );
     }
 }
 
@@ -417,6 +473,17 @@ mod tests {
                     ..app("chrome.exe")
                 },
                 false,
+                false,
+            ),
+            // Media Player labels its sessions correctly, so music stays
+            // office even while its window animates.
+            (
+                Snapshot {
+                    playing: true,
+                    music: true,
+                    ..app(r"c:\windows\system32\applicationframehost.exe")
+                },
+                false,
                 true,
             ),
             (
@@ -457,6 +524,77 @@ mod tests {
                     d.last_scroll = Some(now);
                 }
                 assert_eq!(d.tick(now, s, motion), Office);
+            }
+        }
+    }
+    #[test]
+    fn video_with_sound_is_media_whatever_the_session_says() {
+        let t = Instant::now();
+        let media_player = r"c:\windows\system32\applicationframehost.exe";
+        for (s, motion, expected) in [
+            // Edge and PotPlayer label a playing video as music.
+            (
+                Snapshot {
+                    playing: true,
+                    music: true,
+                    ..app("msedge.exe")
+                },
+                true,
+                1500,
+            ),
+            (
+                Snapshot {
+                    playing: true,
+                    music: true,
+                    fullscreen: true,
+                    ..app("potplayermini64.exe")
+                },
+                true,
+                1500,
+            ),
+            // The one session of the browser belongs to another, paused page.
+            (
+                Snapshot {
+                    paused: true,
+                    ..app("msedge.exe")
+                },
+                true,
+                700,
+            ),
+            (
+                Snapshot {
+                    playing: true,
+                    video: true,
+                    ..app(media_player)
+                },
+                false,
+                400,
+            ),
+        ] {
+            let mut d = Detector::default();
+            assert_eq!(transition(&mut d, t, s, motion, Media), expected);
+            for n in 1..=100 {
+                assert_eq!(d.tick(after(t, expected + n * 100), s, motion), Media);
+            }
+            assert_eq!(
+                transition(&mut d, after(t, 11_000), app("notes.exe"), true, Office),
+                2100
+            );
+        }
+    }
+    #[test]
+    fn brief_motion_beside_music_stays_office() {
+        // A window opening or a page animating for a second while music plays.
+        let t = Instant::now();
+        for name in ["msedge.exe", "potplayermini64.exe"] {
+            let s = Snapshot {
+                playing: true,
+                music: true,
+                ..app(name)
+            };
+            let mut d = Detector::default();
+            for n in 0..60 {
+                assert_eq!(d.tick(after(t, n * 100), s, n % 20 < 12), Office);
             }
         }
     }
