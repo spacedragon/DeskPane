@@ -3,12 +3,11 @@
 //! GPUI's wgpu renderer has no video surface. Each frame is therefore an
 //! ordinary BGRA image: the decoder thread builds it, the paint step draws it
 //! and the window's atlas forgets the previous frame. Layout, clipping and
-//! scaling stay GPUI's own, and the renderer is used unmodified.
+//! scaling stay GPUI's own, and the renderer confirms submission.
 
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use gpui_kit::*;
-use parking_lot::Mutex;
 
 use super::PixelBuffer;
 
@@ -32,29 +31,27 @@ pub enum SurfaceEvent {
     Presented(f64),
 }
 pub type SurfaceTrace = Arc<dyn Fn(SurfaceEvent) + Send + Sync>;
-static OBSERVER: Mutex<Option<(usize, SurfaceTrace)>> = Mutex::new(None);
 
-/// Watches for the frame with this identity reaching a window.
 pub fn trace_surface(observer: Option<(usize, SurfaceTrace)>) {
-    *OBSERVER.lock() = observer;
+    gpui_wgpu::observe_image(observer.map(|(id, trace)| {
+        let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            trace(SurfaceEvent::Committed);
+            trace(SurfaceEvent::Presented(super::now_ns() as f64 / 1e9));
+        });
+        (id, callback)
+    }));
 }
 
 pub fn frame_id(frame: &PixelBuffer) -> usize {
-    Arc::as_ptr(frame) as usize
+    frame.id.0
 }
 
-/// Reports a traced frame. The scene that contains it is presented at the end
-/// of this window draw, a few milliseconds later at most.
-fn drawn(frame: &PixelBuffer) {
-    let observer = OBSERVER.lock();
-    let Some((id, trace)) = observer.as_ref().filter(|(id, _)| *id == frame_id(frame)) else {
-        return;
-    };
-    debug_assert_eq!(*id, frame_id(frame));
-    let trace = trace.clone();
-    drop(observer);
-    trace(SurfaceEvent::Committed);
-    trace(SurfaceEvent::Presented(super::now_ns() as f64 / 1e9));
+pub fn watch_windows(cx: &App) {
+    cx.on_window_closed(|_, id| forget(id)).detach();
+}
+
+fn forget(id: WindowId) {
+    SHOWN.with_borrow_mut(|shown| shown.remove(&id));
 }
 
 thread_local! {
@@ -76,7 +73,6 @@ fn paint(frame: &PixelBuffer, target: Bounds<Pixels>, window: &mut Window) {
         // Deferred by GPUI until no drawn frame uses it.
         let _ = window.drop_image(previous);
     }
-    drawn(frame);
 }
 
 pub struct VideoElement {
@@ -121,5 +117,23 @@ impl IntoElement for VideoElement {
         );
         *element.style() = style;
         element.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, RenderImage, WindowId, SHOWN, forget};
+    #[test]
+    fn closing_windows_releases_the_last_image() {
+        for n in 1u64..=32 {
+            let id = WindowId::from(n);
+            let image = Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(1, 1),
+            )]));
+            let weak = Arc::downgrade(&image);
+            SHOWN.with_borrow_mut(|shown| shown.insert(id, image));
+            forget(id);
+            assert!(weak.upgrade().is_none());
+        }
     }
 }

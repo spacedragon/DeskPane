@@ -91,6 +91,8 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            #[cfg(target_os = "linux")]
+            deskpane_gpui::bridge::display::watch_windows(cx);
             apply_deskpane_theme(cx);
             deskpane_gpui::ui::terminal::bind_terminal_keys(cx);
 

@@ -8,7 +8,7 @@ The main window, device list, pairing, connection management, independent termin
 
 The client offers H.264 only and decodes it in software with [OpenH264](https://github.com/cisco/openh264), built from source by the `openh264` crate. Windows and Linux Hosts honour the offer. HEVC, AV1 and hardware decoding (VA-API) are not supported yet.
 
-Each picture is converted from full-range BT.601, which every Host sends to this client, to BGRA on up to four threads and drawn as an ordinary GPUI image. GPUI's wgpu renderer is used unmodified: the window's image atlas drops the previous picture once it is no longer drawn. A picture counts as presented when the window draws it, which is at most a few milliseconds before the compositor receives it. On a Steam Deck a 1280×800 stream at 30 fps costs about 15% of one core in a debug build, and memory stays flat.
+Each picture is converted from full-range BT.601, which every Host sends to this client, to BGRA on up to four threads and drawn as an ordinary GPUI image. The window drops its last picture on close. The vendored GPUI wgpu backend confirms a picture only after submitting a scene containing its atlas tile to the presentation queue. Skipped and failed draws produce no receipt. This measures submission time, not physical scanout. On a Steam Deck a 1280×800 stream at 30 fps costs about 15% of one core in a debug build, and memory stays flat.
 
 OpenH264 built from source is not covered by Cisco's patent licence, which applies only to the binaries Cisco distributes. Check what applies where the program is distributed.
 

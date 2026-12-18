@@ -43,10 +43,27 @@ struct Queue {
     units: VecDeque<Unit>,
     /// Incremented to abandon queued and in-flight work.
     generation: u64,
-    queued_epoch: Option<u32>,
+    decoder_epoch: Option<u32>,
     stopped: bool,
     drops: u64,
     peak_us: u64,
+}
+
+impl Queue {
+    fn discard(&mut self, keep: u32) {
+        self.units
+            .retain(|unit| keep != 0 && (unit.tag >> 16) as u32 == keep);
+        if keep == 0 || self.decoder_epoch != Some(keep) {
+            self.generation += 1;
+            self.decoder_epoch = None;
+        }
+    }
+
+    fn publish(&self, generation: u64, insert: impl FnOnce()) {
+        if !self.stopped && self.generation == generation {
+            insert();
+        }
+    }
 }
 
 struct Shared {
@@ -99,7 +116,6 @@ impl NetworkVideo {
             queue.drops += 1;
             return false;
         }
-        queue.queued_epoch = Some((tag >> 16) as u32);
         queue.units.push_back(Unit {
             codec,
             data: data.to_vec(),
@@ -114,13 +130,7 @@ impl NetworkVideo {
 
     /// Drops all work except that of `keep`, which may already have arrived.
     pub fn discard(&self, keep: u32) {
-        let mut queue = self.shared.queue.lock();
-        if keep != 0 && queue.queued_epoch == Some(keep) {
-            return;
-        }
-        queue.units.clear();
-        queue.generation += 1;
-        queue.queued_epoch = None;
+        self.shared.queue.lock().discard(keep);
     }
 
     pub fn take_metrics(&self) -> (u64, u64) {
@@ -174,7 +184,11 @@ impl Worker {
                     self.gate.discard();
                     self.decoder = None;
                 }
-                queue.units.pop_front()
+                let unit = queue.units.pop_front();
+                if let Some(unit) = &unit {
+                    queue.decoder_epoch = Some((unit.tag >> 16) as u32);
+                }
+                unit
             };
             if let Some(unit) = unit {
                 self.decode(unit, generation);
@@ -239,17 +253,20 @@ impl Worker {
             self.signal("active", None);
         }
         if let Some(bridge) = self.bridge.upgrade() {
-            bridge.push_frame(IncomingFrame {
-                stream_id: self.stream_id,
-                width,
-                height,
-                pixel_format: BGRA,
-                has_iosurface: false,
-                pixel_buffer: super::SendablePixelBuffer(image),
-                sequence: unit.tag,
-                capture_host_time_ns: super::now_ns(),
-                pts_us: unit.pts_us,
-                received_at: Instant::now(),
+            // Serialize the final generation check and slot insertion with discard.
+            self.shared.queue.lock().publish(generation, || {
+                bridge.push_frame(IncomingFrame {
+                    stream_id: self.stream_id,
+                    width,
+                    height,
+                    pixel_format: BGRA,
+                    has_iosurface: false,
+                    pixel_buffer: super::SendablePixelBuffer(image),
+                    sequence: unit.tag,
+                    capture_host_time_ns: super::now_ns(),
+                    pts_us: unit.pts_us,
+                    received_at: Instant::now(),
+                })
             });
         }
     }
@@ -387,6 +404,35 @@ pub fn encode_synthetic(codec: VideoCodec, width: u32, height: u32) -> Result<Ve
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_epochs_and_reset_before_publication() {
+        let mut queue = Queue {
+            decoder_epoch: Some(1),
+            ..Default::default()
+        };
+        for epoch in [1u64, 2, 1, 2] {
+            queue.units.push_back(Unit {
+                codec: VideoCodec::H264,
+                data: vec![],
+                pts_us: 0,
+                tag: epoch << 16,
+                idr: true,
+                queued: Instant::now(),
+            });
+        }
+        let old = queue.generation;
+        queue.discard(2);
+        assert_eq!(queue.units.len(), 2);
+        assert!(queue.units.iter().all(|u| u.tag >> 16 == 2));
+        queue.publish(old, || panic!("stale frame inserted"));
+        queue.decoder_epoch = Some(2);
+        let current = queue.generation;
+        queue.discard(2);
+        let mut inserted = false;
+        queue.publish(current, || inserted = true);
+        assert!(inserted);
+    }
+
     use super::*;
 
     #[test]
