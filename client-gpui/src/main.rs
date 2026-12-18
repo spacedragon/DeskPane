@@ -55,6 +55,8 @@ impl CliOptions {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    deskpane_host::cli::run_linux_host_if_requested();
     // One program for every role. On Windows the service, its agent and tray
     // and the installer run from here too.
     deskpane_host::role::run_unless_app();
@@ -66,6 +68,9 @@ fn main() {
         .init();
 
     let cli = CliOptions::parse();
+
+    #[cfg(target_os = "linux")]
+    let connected = deskpane_gpui::platform::display::begin();
 
     #[cfg(windows)]
     let (tray, tray_events) = {
@@ -84,7 +89,13 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
+            // GPUI calls us immediately after connect_initially. Profile
+            // migration and application setup may take arbitrarily long.
+            #[cfg(target_os = "linux")]
+            connected();
             gpui_kit::init(cx);
+            #[cfg(target_os = "linux")]
+            deskpane_gpui::bridge::display::watch_windows(cx);
             apply_deskpane_theme(cx);
             deskpane_gpui::ui::terminal::bind_terminal_keys(cx);
 
@@ -152,11 +163,13 @@ fn main() {
                 cx.quit();
             });
 
+            #[cfg(target_os = "linux")]
+            let panel_control = local_control.clone();
             let ctrl_app_quit = controller.clone();
             cx.on_app_quit(move |cx| {
                 ctrl_app_quit.update(cx, |c, _| c.shutdown());
                 // A Host inside this process ends with it, visitors included.
-                local_control.stop_application();
+                local_control.close_panel();
                 async {}
             })
             .detach();
@@ -192,8 +205,14 @@ fn main() {
             };
 
             let ctrl_main = controller.clone();
-            gpui_kit::open_window(main_options, cx, move |window, cx| {
+            let opening = gpui_kit::open_window(main_options, cx, move |window, cx| {
                 let main_handle = window.window_handle();
+                #[cfg(target_os = "linux")]
+                cx.on_window_closed(move |_, id| {
+                    if id == main_handle.window_id() {
+                        panel_control.close_panel();
+                    }
+                }).detach();
                 ctrl_main.update(cx, |c, _| {
                     c.main_window = Some(main_handle);
                 });
@@ -215,8 +234,16 @@ fn main() {
                     });
                 }
                 cx.new(|cx| MainWindowView::new(ctrl_main, local_host, window, cx))
+            });
+            #[cfg(not(target_os = "linux"))]
+            opening.detach_and_log_err(cx);
+            #[cfg(target_os = "linux")]
+            cx.spawn(async move |_| {
+                if let Err(error) = opening.await {
+                    deskpane_gpui::platform::display::refuse(&format!("{error:#}"));
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
 
             if cli.open_session || cli.connect_session {
                 let open_hud = cli.open_hud;

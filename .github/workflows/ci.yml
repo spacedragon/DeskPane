@@ -218,6 +218,10 @@ jobs:
             os: windows-2025
             # Windows Server has no HEVC encoder to make the test picture with.
             skip: --skip end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_slot
+          # Window system libraries are opened at run time, so the runner needs
+          # no development packages and the tests need no display.
+          - name: Linux
+            os: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -232,6 +236,12 @@ jobs:
         with:
           workspaces: client-gpui
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install display handshake test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-client0 libxkbcommon0 libxcb1 libxkbcommon-x11-0
 
       # Also builds the application, with the features that the tests need.
       - name: Build the client and its tests

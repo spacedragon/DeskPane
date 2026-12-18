@@ -1,19 +1,14 @@
 //! One process as client and Host at once, over real QUIC on 127.0.0.1 with a
 //! synthetic desktop. Nothing here touches the user's desktop, an installed
 //! service or the network.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use deskpane_gpui::model::local_host::{HostOwner, Incoming, RoleRouter};
 use deskpane_gpui::model::store::PairedHostRecord;
 use deskpane_gpui::platform::local_host::{LocalHostControl, MOCK_VAR, ServiceTask};
-use deskpane_gpui::transport::{
-    DeskPaneTransport, HostClientEvent, HostSessionClient, IrohTransport,
-};
+use deskpane_gpui::transport::{HostClientEvent, HostSessionClient};
 use deskpane_host::local::{ForegroundHost, ForegroundOptions, Request, Snapshot};
 use deskpane_protocol::{ControlState, MessageBody, WireMessage};
 
@@ -25,21 +20,10 @@ struct Visitor {
     record: PairedHostRecord,
 }
 
-fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let start = Instant::now();
-    loop {
-        if let Some(value) = check() {
-            return value;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "timed out: {what}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
+#[path = "support/pair.rs"]
+mod pairing;
+use pairing::until;
 
-/// Pairs with a one-time code and the local user's approval, then connects.
 fn visit(
     runtime: &tokio::runtime::Runtime,
     dir: &std::path::Path,
@@ -47,40 +31,7 @@ fn visit(
     status: impl Fn() -> Snapshot,
     call: impl Fn(Request),
 ) -> Visitor {
-    call(Request::Generate {});
-    let ticket = until("ticket", || status().addresses.ticket);
-    let code = status().code.expect("pairing code");
-    let transport = Arc::new(DeskPaneTransport(IrohTransport::new(
-        dir.join(format!("{name}.key")),
-    )));
-    let address = format!("iroh:{ticket}");
-    let pairing = runtime.spawn(HostSessionClient::pair_async(
-        transport.clone(),
-        address.clone(),
-        0,
-        None,
-        "legacy".into(),
-        name.into(),
-        code,
-    ));
-    // A correct code alone is not enough. Nobody is paired until approval.
-    let (id, asked) = until("pairing request", || status().pending);
-    assert_eq!(asked, name);
-    assert!(!status().devices.iter().any(|d| d.name == name));
-    call(Request::Review { id: id.clone() });
-    call(Request::Approve { id });
-    let outcome = runtime.block_on(pairing).unwrap().unwrap();
-    assert!(outcome.approved);
-    let record = PairedHostRecord {
-        host_id: outcome.host_id,
-        host_name: outcome.host_name,
-        address,
-        port: 0,
-        cert_fingerprint: outcome.cert_fingerprint,
-        auth_token: outcome.auth_token.unwrap(),
-        clipboard_enabled: false,
-        selected_display_id: None,
-    };
+    let (record, transport) = pairing::pair(runtime, dir, name, status, call);
     let _guard = runtime.enter();
     let (client, events) = HostSessionClient::new(transport);
     let visitor = Visitor {

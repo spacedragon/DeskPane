@@ -20,7 +20,7 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
   - `DeskPaneCLI` — Headless CLI for device enumeration and end-to-end TLS smoke verification
 - `scripts/package-macos.sh` — Packages the legacy AppKit client `dist/DeskPane.app` with `Info.plist` (`NSCameraUsageDescription`)
 - `scripts/package-macos-gpui.sh` — Packages the current macOS client `dist/DeskPaneGPUI.app` (arm64)
-- `scripts/package-linux.sh` — Packages the Linux Host `deskpane-host` (x86_64, glibc 2.31 or later)
+- `scripts/package-linux.sh` — Packages one Linux executable for the GUI and headless Host (x86_64, glibc 2.31 or later)
 - `scripts/package-windows.ps1` — Packages the single Windows program `deskpane.exe` (application, service, agent, tray and installer) and usage notes
 - [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory and launch `deskpane.exe`. To install the system service, open “being controlled” (本机被控) and click **install as system service** (安装为系统服务), then approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
 
@@ -49,6 +49,8 @@ cargo check --target x86_64-pc-windows-msvc
 ```
 
 #### Linux / SteamOS
+
+Run `./deskpane` on a desktop or `./deskpane --host capabilities` without one. The packaged `deskpane-host` link selects the same Host CLI. See the [Linux client guide](docs/linux-client.md) for Wayland, X11, video, audio and input.
 
 The Linux Host runs as an ordinary user and supports headless independent terminals with per-device grants, pairing, TLS, iroh, discovery and reconnect. Experimental KDE Wayland sharing requires a locally selected paired iroh device and portal consent. Audio and input are separate opt-ins. Only synthetic media and a private test portal have been verified. See [Linux Host](docs/linux-host.md) for the build, loopback tests, and SteamOS Desktop Mode limits.
 

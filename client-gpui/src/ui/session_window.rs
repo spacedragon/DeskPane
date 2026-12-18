@@ -21,6 +21,24 @@ use crate::ui::theme::{format_duration_hms, status_dot, tokens};
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
+fn navigation_buttons<V: 'static>(
+    canvas: Stateful<Div>,
+    cx: &Context<V>,
+    down: fn(&mut V, &MouseDownEvent, &mut Window, &mut Context<V>),
+    up: fn(&mut V, &MouseUpEvent, &mut Window, &mut Context<V>),
+) -> Stateful<Div> {
+    [NavigationDirection::Back, NavigationDirection::Forward]
+        .into_iter()
+        .fold(canvas, |canvas, direction| {
+            let button = MouseButton::Navigate(direction);
+            canvas
+                .on_mouse_down(button, cx.listener(down))
+                .on_mouse_up(button, cx.listener(up))
+                .on_mouse_up_out(button, cx.listener(up))
+        })
+}
+
 const TITLEBAR_HEIGHT: f64 = 44.0;
 const HUD_WIDTH: f64 = 340.0;
 const HUD_MARGIN: f64 = 16.0;
@@ -112,6 +130,11 @@ impl SessionWindowView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+
+        #[cfg(target_os = "linux")]
+        let blur = cx.on_blur(&focus_handle, window, |this, _, cx| {
+            this.controller.update(cx, |ctrl, _| ctrl.release_linux_input("session_root_blur"));
+        });
 
         let init_brightness = (controller.read(cx).brightness * 100.0).clamp(20.0, 100.0);
         let brightness_slider = cx.new(|_| {
@@ -217,6 +240,8 @@ impl SessionWindowView {
                 visibility_sub,
                 bounds_sub,
                 release_sub,
+                #[cfg(target_os = "linux")]
+                blur,
             ],
         }
     }
@@ -1816,7 +1841,26 @@ impl Render for SessionWindowView {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(tokens::VIDEO_BLACK))
+            .map(|root| {
+                #[cfg(target_os = "linux")]
+                let root = root
+                    .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                        if window.is_window_active() && this.focus_handle.is_focused(window) {
+                            this.controller.update(cx, |ctrl, cx| ctrl.linux_input(ev.modifiers, None, cx));
+                        }
+                    }))
+                    .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, cx| {
+                        if window.is_window_active() && this.focus_handle.is_focused(window) {
+                            this.controller.update(cx, |ctrl, cx| ctrl.linux_input(window.modifiers(), Some((&ev.keystroke.key, false, false)), cx));
+                        }
+                    }));
+                root
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                #[cfg(target_os = "linux")]
+                if window.is_window_active() && this.focus_handle.is_focused(window) {
+                    this.controller.update(cx, |ctrl, cx| ctrl.linux_input(window.modifiers(), Some((&ev.keystroke.key, true, ev.is_held)), cx));
+                }
                 if ev.keystroke.key == "escape" && this.controller.read(cx).status_open {
                     this.dismiss_status(cx);
                     window.focus(&this.focus_handle, cx);
@@ -1939,6 +1983,12 @@ impl Render for SessionWindowView {
                                 MouseButton::Middle,
                                 cx.listener(Self::handle_canvas_mouse_up),
                             )
+                            .map(|canvas| {
+                                #[cfg(target_os = "linux")]
+                                let canvas = navigation_buttons(canvas, cx,
+                                    Self::handle_canvas_mouse_down, Self::handle_canvas_mouse_up);
+                                canvas
+                            })
                             .on_scroll(cx.listener(Self::handle_canvas_scroll)),
                     )
                     .when(holding, |canvas| {

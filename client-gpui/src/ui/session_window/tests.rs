@@ -133,3 +133,84 @@ fn panel_owns_inside_clicks_and_slider_drags_but_allows_outside_scroll() {
         });
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn navigation_drag_ends_on_the_titlebar_and_tab_focus_blurs_the_canvas() {
+    use gpui_kit::{FocusHandle, NavigationDirection};
+    use crate::model::input::InputSessionController;
+    use deskpane_protocol::KeyCode;
+    struct Probe {
+        input: InputSessionController,
+        root: FocusHandle,
+        tab: FocusHandle,
+        held: bool,
+        blurred: bool,
+    }
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .track_focus(&self.root)
+                .child(div().h(px(44.)).w_full().track_focus(&self.tab))
+                .child(super::navigation_buttons(
+                    div().id("canvas").flex_1().w_full(),
+                    cx,
+                    |view, _, _, _| view.held = true,
+                    |view, _, _, _| view.held = false,
+                ))
+        }
+    }
+    let mut app = TestAppContext::single();
+    let (view, cx) = app.add_window_view(|window, cx: &mut Context<Probe>| {
+        let root = cx.focus_handle();
+        window.focus(&root, cx);
+        cx.on_blur(&root, window, |view, _, _| {
+            view.blurred = !view.input.release_all("session_root_blur").is_empty();
+        })
+            .detach();
+        let mut input = InputSessionController::native();
+        input.window_focused = true;
+        input.user_control_enabled = true;
+        input.host_connected = true;
+        input.host_control_enabled = true;
+        input.video_signal_active = true;
+        Probe {
+            input,
+            root,
+            tab: cx.focus_handle(),
+            held: false,
+            blurred: false,
+        }
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.focus(&view.read(cx).root.clone(), cx);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    for direction in [NavigationDirection::Back, NavigationDirection::Forward] {
+        let button = MouseButton::Navigate(direction);
+        cx.simulate_mouse_down(point(px(60.), px(160.)), button, Modifiers::none());
+        assert!(view.read_with(cx, |v, _| v.held));
+        cx.simulate_mouse_up(point(px(60.), px(12.)), button, Modifiers::none());
+        assert!(!view.read_with(cx, |v, _| v.held));
+    }
+    cx.update(|window, cx| {
+        assert!(view.read(cx).root.is_focused(window));
+        view.update(cx, |probe, _| {
+            probe.blurred = false;
+            let code = probe.input.linux_keycode(38, Some(KeyCode::KeyA), true, false).unwrap();
+            assert!(!probe.input.handle_key(code, true, false).0.is_empty());
+            assert!(probe.input.key_held(code));
+        });
+        window.focus(&view.read(cx).tab.clone(), cx);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.blurred && !v.input.key_held(KeyCode::KeyA)));
+}

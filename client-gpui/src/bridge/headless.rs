@@ -1,4 +1,4 @@
-//! Placeholder for platforms without a native adapter yet (Linux).
+//! Placeholder for platforms without a native adapter (BSDs and others).
 //!
 //! The shared UI, discovery, pairing and terminals work. Video, audio and
 //! keyboard capture report that they are unsupported instead of pretending.

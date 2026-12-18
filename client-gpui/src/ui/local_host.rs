@@ -16,6 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+#[cfg(not(target_os = "linux"))]
 use crate::bridge::NativeBridge;
 use crate::model::local_host::{HostOwner, Incoming, RoleRouter};
 use crate::platform::local_host::{LocalHostControl, ServiceTask, Status};
@@ -253,7 +254,12 @@ impl LocalHostPanel {
             .label(label)
             .outline()
             .small()
-            .on_click(move |_, _, _| NativeBridge::clipboard_write_string(&text))
+            .on_click(move |_, _, _cx| {
+                #[cfg(target_os = "linux")]
+                _cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                #[cfg(not(target_os = "linux"))]
+                NativeBridge::clipboard_write_string(&text);
+            })
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -272,6 +278,9 @@ impl LocalHostPanel {
             HostOwner::Service(_) => {
                 "系统服务 · 开机自启 · 授权新设备和终端时由 Windows 请求管理员确认"
             }
+            #[cfg(target_os = "linux")]
+            HostOwner::Application(_) => "Terminal access only. Desktop sharing requires the Host CLI.",
+            #[cfg(not(target_os = "linux"))]
             HostOwner::Application(_) => {
                 "以当前用户权限运行 · 不能操作管理员窗口、锁屏和登录界面 · 退出应用即停止"
             }
@@ -527,7 +536,7 @@ impl LocalHostPanel {
     fn render_devices(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {
         let clipboard = s.clipboard_allowed;
         card("权限与已配对设备")
-            .child(
+            .when(!cfg!(target_os = "linux"), |card| card.child(
                 div()
                     .flex()
                     .items_center()
@@ -550,7 +559,7 @@ impl LocalHostPanel {
                             this.run(Action::plain(request), cx)
                         }),
                     )),
-            )
+            ))
             .when(s.devices.is_empty(), |card| {
                 card.child(muted("还没有配对的设备"))
             })
@@ -650,6 +659,17 @@ impl LocalHostPanel {
 
     /// How the Host runs is a property of this computer, not of a session.
     fn render_owner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "linux")]
+        if let HostOwner::Application(running) = self.status.owner {
+            return card("Foreground Host")
+                .child(muted("Closing DeskPane ends all sessions and terminals."))
+                .when(running, |card| card.child(
+                    self.button("local-close", "Stop Host", cx, |this, cx| {
+                        this.run(Action::StopApplication, cx)
+                    }).disabled(self.busy)
+                ))
+                .into_any_element();
+        }
         let service = |this: &Self, id: &'static str, label, task, cx: &mut Context<Self>| {
             this.button(id, label, cx, move |this, cx| {
                 this.run(Action::Service(task), cx)

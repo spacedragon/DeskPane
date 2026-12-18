@@ -2,6 +2,8 @@
 
 Support for this platform is a preview. The Linux build reuses DeskPane's device pairing, pinned TLS identity, iroh QUIC, LAN discovery, device revocation and independent terminal protocol. Desktop sharing is off by default. Screen sharing has been verified on KDE Wayland on Debian 13, and on SteamOS with an isolated virtual output. Sharing a real SteamOS display has not been verified yet.
 
+In the Linux archive, `./deskpane --host` selects the Host CLI without initializing the GUI. The `./deskpane-host` symlink accepts the same options as earlier packages. Launching `./deskpane` alone opens the client. Its optional foreground Host uses a separate profile and supports terminals only.
+
 ## Capability Matrix
 
 | Capability | Current Linux build | Notes |

@@ -62,6 +62,19 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# GPUI links libxcb unless x11rb opens it at run time. The executable must
+# start without any window system libraries (see vendor/xkbcommon/DESKPANE.md).
+x11rb = { version = "0.13", default-features = false, features = ["dl-libxcb"] }
+libc = "0.2"
+gpui_linux = { package = "gpui-pre-linux", version = "=0.3.16" }
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
+# Software H.264 decoding, built from the bundled Cisco source.
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
+image = { version = "0.25", default-features = false }
+# Opus decoding, as on Windows.
+mousiki = "0.2.1"
+
 [dev-dependencies]
 gpui-pre = { version = "0.3.16", default-features = false, features = ["test-support"] }
 noq = { version = "0.18", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
@@ -71,3 +84,6 @@ iroh-relay = { version = "0.98", default-features = false, features = ["server"]
 [patch.crates-io]
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-d3d11 = { path = "vendor/gpui-pre-d3d11" }
+xkbcommon = { path = "vendor/xkbcommon" }
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
