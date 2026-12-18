@@ -316,6 +316,10 @@ pub struct InputSessionController {
     pub forward_meta: bool,
 
     seq: u64,
+    #[cfg(target_os = "linux")]
+    linux_chord: ReleaseChord,
+    #[cfg(target_os = "linux")]
+    linux_keys: std::collections::HashMap<u32, KeyCode>,
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
     command_held_locally: bool,
@@ -324,6 +328,43 @@ pub struct InputSessionController {
 }
 
 impl InputSessionController {
+    // Pair by hardware identity even if the layout changes during a press.
+    // Distinct physical keys can also map to the same protocol key.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_keycode(
+        &mut self, physical: u32, symbol: Option<KeyCode>, down: bool, repeat: bool,
+    ) -> Option<KeyCode> {
+        if down {
+            if let Some(&original) = self.linux_keys.get(&physical) {
+                return Some(original);
+            }
+            if repeat {
+                return None;
+            }
+            let code = symbol?;
+            self.linux_keys.insert(physical, code);
+            Some(code)
+        } else {
+            let code = self.linux_keys.remove(&physical)?;
+            (!self.linux_keys.values().any(|held| *held == code)).then_some(code)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_transition(&mut self, key: KeyCode, down: bool, repeat: bool) -> (bool, ChordOutcome) {
+        // X11 can coalesce the synthetic release and omit the repeat flag.
+        if down && (repeat || self.key_held(key)) {
+            (true, ChordOutcome::None)
+        } else {
+            (false, self.linux_chord.on_key(key, down))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn key_held(&self, key: KeyCode) -> bool {
+        self.held_keys.contains(&key)
+    }
+
     /// Translates shortcuts only where the local keyboard has a Command key.
     pub fn native() -> Self {
         Self {
@@ -579,10 +620,131 @@ impl InputSessionController {
     }
 
     fn clear_local_held_state(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_chord = ReleaseChord::default();
+            self.linux_keys.clear();
+        }
         self.held_keys.clear();
         self.held_buttons.clear();
         self.command_held_locally = false;
         self.control_held_locally = false;
         self.synthetic_control_for_command = false;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    fn active() -> InputSessionController {
+        InputSessionController {
+            window_focused: true,
+            user_control_enabled: true,
+            host_connected: true,
+            host_control_enabled: true,
+            video_signal_active: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unflagged_repeats_leave_the_release_chord_usable() {
+        use KeyCode::*;
+        let mut input = active();
+        for (key, down) in [(KeyA, true), (KeyA, true), (KeyA, true), (KeyA, false),
+                           (ControlLeft, true), (AltLeft, true)] {
+            let (repeat, _) = input.linux_transition(key, down, false);
+            input.handle_key(key, down, repeat);
+        }
+        assert_eq!(input.linux_transition(AltLeft, false, false).1, ChordOutcome::Release);
+    }
+
+    #[test]
+    fn changed_repeat_releases_both_symbols_and_preserves_drag() {
+        use KeyCode::*;
+        let mut input = active();
+        input.handle_mouse_button(MouseButton::Left, true, Some((0.5, 0.5)));
+        for (id, code, down) in [(38, Some(KeyA), true), (38, Some(KeyB), true),
+                                 (38, Some(KeyB), false), (99, None, true), (99, None, false)] {
+            if let Some(key) = input.linux_keycode(id, code, down, false) {
+                assert_eq!(key, KeyA);
+                let (repeat, _) = input.linux_transition(key, down, false);
+                input.handle_key(key, down, repeat);
+            }
+        }
+        assert!(input.held_keys.is_empty());
+        assert!(input.pointer_down());
+        input.linux_transition(ControlLeft, true, false);
+        input.linux_transition(AltLeft, true, false);
+        assert_eq!(input.linux_transition(AltLeft, false, false).1, ChordOutcome::Release);
+    }
+
+    #[test]
+    fn overlapping_letters_emit_exactly_one_event_per_transition() {
+        use KeyCode::*;
+        for (first, last) in [((38, KeyA), (56, KeyB)), ((56, KeyB), (38, KeyA))] {
+            let mut input = active();
+            for ((id, expected), down) in [
+                ((38, KeyA), true), ((56, KeyB), true), (first, false), (last, false),
+            ] {
+                let code = input.linux_keycode(id, Some(expected), down, false).unwrap();
+                let (repeat, _) = input.linux_transition(code, down, false);
+                let (messages, _) = input.handle_key(code, down, repeat);
+                assert_eq!(messages.len(), 1);
+                let MessageBody::InputEvent(event) = &messages[0].body else {
+                    panic!("expected a key event");
+                };
+                assert!(matches!(&event.event,
+                    InputEvent::Key { key, pressed, repeat: false }
+                    if *key == expected && *pressed == down));
+                if !down && id == first.0 {
+                    assert!(input.key_held(last.1));
+                }
+            }
+            assert!(input.held_keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn overlapping_printable_keys_pair_independently_across_modifier_changes() {
+        use KeyCode::*;
+        for (first, other) in [(38, 11), (11, 38)] {
+            let mut input = active();
+            for (id, code) in [(38, KeyA), (11, Digit2)] {
+                let key = input.linux_keycode(id, Some(code), true, false).unwrap();
+                input.handle_key(key, true, false);
+            }
+            assert!(input.key_held(KeyA) && input.key_held(Digit2));
+            assert_eq!(input.linux_keycode(55, None, false, false), None);
+            let released = input.linux_keycode(first, Some(Quote), false, false).unwrap();
+            assert_eq!(released, if first == 38 { KeyA } else { Digit2 });
+            input.handle_key(released, false, false);
+            assert_eq!(input.held_keys.len(), 1);
+            let last = input.linux_keycode(other, None, false, false).unwrap();
+            input.handle_key(last, false, false);
+            assert!(input.held_keys.is_empty());
+            input.linux_keycode(first, Some(KeyA), true, false);
+            input.handle_key(KeyA, true, false);
+            input.release_all("session_root_blur");
+            assert_eq!(input.linux_keycode(first, Some(KeyA), false, false), None);
+            assert_eq!(input.linux_keycode(first, Some(KeyA), true, true), None);
+        }
+    }
+
+    #[test]
+    fn blur_clears_keys_and_navigation_buttons() {
+        let reason = "session_root_blur";
+        for button in [MouseButton::X1, MouseButton::X2] {
+            let mut input = active();
+            input.handle_key(KeyCode::ShiftLeft, true, false);
+            input.handle_key(KeyCode::Digit2, true, false);
+            input.handle_key(KeyCode::ShiftLeft, false, false);
+            input.handle_mouse_button(button, true, Some((0.5, 0.5)));
+            assert!(!input.handle_mouse_button(button, false, None).is_empty());
+            assert!(!input.pointer_down());
+            assert_eq!(input.release_all(reason).len(), 1);
+            assert!(input.held_keys.is_empty());
+        }
     }
 }

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod linux_input;
 pub mod chrome;
 pub mod controller;
 pub mod local_host;

@@ -1,6 +1,6 @@
 //! Linux adapter: OpenH264 software decoding drawn as GPUI images and
-//! playback through PulseAudio or PipeWire. Keyboard capture and the
-//! clipboard are not supported yet.
+//! playback through PulseAudio or PipeWire. The session window handles
+//! keyboard and pointer events. Clipboard sync is unavailable.
 
 mod audio;
 pub mod display;
