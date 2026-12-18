@@ -47,44 +47,86 @@ fn area(r: [i32; 4]) -> u64 {
     (r[2] - r[0]) as u64 * (r[3] - r[1]) as u64
 }
 
-/// Sums changed pixels inside the visible part of a window on one output.
+const CELLS: usize = 128;
+
+/// Changed pixels inside the visible part of a window on one output.
+///
+/// Move and dirty rectangles often overlap, so their areas cannot simply be
+/// added. The window is divided into at most 128 x 128 cells and a cell
+/// counts only when one rectangle covers it completely. No pixel counts
+/// twice, so the result never exceeds the union of the rectangles; it is
+/// exact for windows up to 128 pixels in each direction and otherwise misses
+/// at most one cell along each edge of a changed region. Fixed size, no
+/// allocation.
 pub struct Changed {
     placement: Placement,
     window: [i32; 4],
-    changed: u64,
-    // One frame often repeats the same rectangle for several presents.
-    recent: [[i32; 4]; 8],
-    next: usize,
+    cell: (i32, i32),
+    rows: [u128; CELLS],
 }
 
 impl Changed {
     pub fn new(placement: Placement, window: [i32; 4]) -> Self {
+        let window = clip(window, placement.bounds());
+        let (w, h) = (window[2] - window[0], window[3] - window[1]);
+        let size = |px: i32| ((px.max(1) + CELLS as i32 - 1) / CELLS as i32).max(1);
         Self {
             placement,
-            window: clip(window, placement.bounds()),
-            changed: 0,
-            recent: [[0; 4]; 8],
-            next: 0,
+            window,
+            cell: (size(w), size(h)),
+            rows: [0; CELLS],
         }
+    }
+
+    // Cells of one axis that [from, to) covers completely, as a range.
+    fn span(from: i32, to: i32, cell: i32, len: i32) -> (usize, usize) {
+        let count = (len + cell - 1) / cell;
+        let first = (from + cell - 1) / cell;
+        let end = if to >= len { count } else { to / cell };
+        (first as usize, end.max(first) as usize)
     }
 
     /// Adds a dirty rectangle or the destination of a moved one, in surface coordinates.
     pub fn add(&mut self, surface: [i32; 4]) {
         let r = clip(self.placement.to_desktop(surface), self.window);
-        let a = area(r);
-        if a == 0 || self.recent.contains(&r) {
+        if area(r) == 0 {
             return;
         }
-        self.recent[self.next % self.recent.len()] = r;
-        self.next += 1;
-        self.changed += a;
+        let [x, y, right, bottom] = self.window;
+        let (cw, ch) = self.cell;
+        let (c0, c1) = Self::span(r[0] - x, r[2] - x, cw, right - x);
+        let (r0, r1) = Self::span(r[1] - y, r[3] - y, ch, bottom - y);
+        if c0 >= c1 {
+            return;
+        }
+        let mask = (u128::MAX >> (CELLS - (c1 - c0))) << c0;
+        for row in &mut self.rows[r0..r1] {
+            *row |= mask;
+        }
     }
 
-    /// Changed pixels and window pixels on this output. Overlapping
-    /// rectangles may count twice, so the first is capped by the second.
+    /// Changed pixels and window pixels on this output.
     pub fn result(&self) -> (u32, u32) {
+        let [x, y, right, bottom] = self.window;
         let window = area(self.window).min(u32::MAX as u64);
-        (self.changed.min(window) as u32, window as u32)
+        if window == 0 {
+            return (0, 0);
+        }
+        let (cw, ch) = self.cell;
+        let (w, h) = (right - x, bottom - y);
+        // Pixels in cell `i` of an axis; the last cell may be cut short.
+        let extent = |i: i32, cell: i32, len: i32| (len.min((i + 1) * cell) - i * cell).max(0) as u64;
+        let mut changed = 0;
+        for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| **row != 0) {
+            let height = extent(i as i32, ch, h);
+            let mut bits = *row;
+            while bits != 0 {
+                let c = bits.trailing_zeros() as i32;
+                bits &= bits - 1;
+                changed += extent(c, cw, w) * height;
+            }
+        }
+        (changed.min(window) as u32, window as u32)
     }
 }
 
@@ -129,7 +171,7 @@ mod tests {
         c.add([0, 0, 50, 1080]);
         c.add([500, 500, 600, 600]);
         assert_eq!(c.result(), (50 * 200, 100 * 200));
-        // Repeats count once, and overlaps never exceed the window.
+        // Repeats and overlaps count once.
         c.add([0, 0, 50, 1080]);
         assert_eq!(c.result(), (50 * 200, 100 * 200));
         c.add([0, 0, 100, 1080]);
@@ -137,5 +179,50 @@ mod tests {
         // A window entirely on another display.
         let c = Changed::new(p, [0, 0, 800, 600]);
         assert_eq!(c.result(), (0, 0));
+    }
+
+    #[test]
+    fn overlapping_rectangles_count_once() {
+        let p = Placement {
+            origin: (0, 0),
+            size: (1920, 1080),
+            turns: 0,
+        };
+        let window = [0, 0, 1920, 1080];
+        // A move and a dirty rectangle one pixel apart: 45,180 distinct
+        // pixels, although their areas add up to 90,000.
+        let mut c = Changed::new(p, window);
+        c.add([100, 100, 350, 280]);
+        c.add([101, 100, 351, 280]);
+        let (changed, _) = c.result();
+        assert!((40_000..=45_180).contains(&changed), "{changed}");
+        // The same changes repeated many times in one image.
+        for _ in 0..50 {
+            c.add([100, 100, 350, 280]);
+            c.add([120, 110, 330, 270]);
+        }
+        assert_eq!(c.result().0, changed);
+        // Two separate regions of the same size do add up.
+        let mut c = Changed::new(p, window);
+        c.add([100, 100, 350, 280]);
+        c.add([600, 400, 850, 580]);
+        let (changed, _) = c.result();
+        assert!((80_000..=90_000).contains(&changed), "{changed}");
+    }
+
+    #[test]
+    fn a_small_video_in_a_large_window_keeps_most_of_its_area() {
+        // 426 x 240 at 200 % scaling in a 1600 x 1000 window, off the grid.
+        let p = Placement {
+            origin: (0, 0),
+            size: (3840, 2160),
+            turns: 0,
+        };
+        let mut c = Changed::new(p, [7, 3, 3207, 2003]);
+        c.add([413, 611, 413 + 852, 611 + 480]);
+        let (changed, window) = c.result();
+        assert_eq!(window, 3200 * 2000);
+        // At least 80,000 logical pixels survive.
+        assert!((4 * 80_000..=852 * 480).contains(&changed), "{changed}");
     }
 }
