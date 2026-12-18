@@ -65,7 +65,7 @@ fn main() {
     let cli = CliOptions::parse();
 
     #[cfg(target_os = "linux")]
-    let opened = deskpane_gpui::platform::display::begin();
+    let connected = deskpane_gpui::platform::display::begin();
 
     #[cfg(windows)]
     let (tray, tray_events) = {
@@ -84,6 +84,10 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
+            // GPUI calls us immediately after connect_initially. Profile
+            // migration and application setup may take arbitrarily long.
+            #[cfg(target_os = "linux")]
+            connected();
             gpui_kit::init(cx);
             apply_deskpane_theme(cx);
             deskpane_gpui::ui::terminal::bind_terminal_keys(cx);
@@ -220,8 +224,9 @@ fn main() {
             opening.detach_and_log_err(cx);
             #[cfg(target_os = "linux")]
             cx.spawn(async move |_| {
-                let result = opening.await.map(|_| ()).map_err(|e| format!("{e:#}"));
-                opened(result);
+                if let Err(error) = opening.await {
+                    deskpane_gpui::platform::display::refuse(&format!("{error:#}"));
+                }
             })
             .detach();
 

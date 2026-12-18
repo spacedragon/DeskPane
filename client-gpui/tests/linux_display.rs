@@ -50,13 +50,7 @@ fn assert_refused(vars: &[(&str, &str)], reason: &str) {
         stderr.contains("cannot open a window"),
         "{vars:?}: {stderr}"
     );
-    assert!(
-        stderr.contains(reason)
-            || (stderr.contains("lib")
-                && stderr.contains(".so")
-                && stderr.contains("could not be loaded")),
-        "{vars:?}: {stderr}"
-    );
+    assert!(stderr.contains(reason), "{vars:?}: {stderr}");
     assert!(!stderr.contains("panicked"), "{vars:?}: {stderr}");
 }
 
@@ -134,8 +128,48 @@ fn compositor_disconnects_during_registry_setup() {
 fn silent_x11_server() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let display = format!("127.0.0.1:{}", listener.local_addr().unwrap().port() - 6000);
+    let start = Instant::now();
     assert_refused(
         &[("DISPLAY", &display)],
         "X11 display initialization timed out",
     );
+    assert!(start.elapsed() >= Duration::from_secs(12));
+}
+
+#[test]
+#[ignore = "requires a running desktop"]
+fn slow_profile_after_handshake_is_outside_the_deadline() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let profile = tempfile::tempdir().unwrap();
+    let fifo = profile.path().join("client_hosts.json");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut app = Command::new("timeout")
+        .arg("30")
+        .arg(env!("CARGO_BIN_EXE_deskpane-gpui"))
+        .args(["--auto-exit-secs", "1"])
+        .env("DESKPANE_PROFILE_DIR", profile.path())
+        .env("DESKPANE_LOOPBACK_ONLY", "1")
+        .spawn()
+        .unwrap();
+    let writer = loop {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+        {
+            break file;
+        }
+        assert!(app.try_wait().unwrap().is_none(), "profile was never read");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    std::fs::remove_file(fifo).unwrap();
+    std::thread::sleep(Duration::from_secs(13));
+    drop(writer);
+    assert!(app.wait().unwrap().success());
 }

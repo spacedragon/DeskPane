@@ -5,7 +5,7 @@
 //! headless platform, where the application waits for nothing, or panic when
 //! the display server cannot be reached. This check makes the same choice of
 //! display server as GPUI 0.3.16 and bounds the real connection
-//! and window initialization, including the display server handshake.
+//! including the display server handshake.
 
 use std::ffi::{CStr, OsString, c_void};
 
@@ -57,7 +57,7 @@ pub fn missing() -> Option<String> {
     None
 }
 
-fn refuse(reason: &str) -> ! {
+pub fn refuse(reason: &str) -> ! {
     eprintln!(
         "deskpane: cannot open a window: {reason}. Use deskpane-host for a Host without a desktop."
     );
@@ -67,7 +67,7 @@ fn refuse(reason: &str) -> ! {
 /// GPUI 0.3.16 panics in connect_initially on a failed registry or X11
 /// handshake. Leave inherited sockets entirely to GPUI, and handle failure
 /// on the startup thread even in builds with panic=abort.
-pub fn begin() -> impl FnOnce(Result<(), String>) {
+pub fn begin() -> impl FnOnce() {
     if let Some(reason) = missing() {
         refuse(&reason);
     }
@@ -96,11 +96,8 @@ pub fn begin() -> impl FnOnce(Result<(), String>) {
             ));
         }
     });
-    move |result| {
+    move || {
         std::panic::set_hook(Box::new(move |info| fallback(info)));
-        if let Err(reason) = result {
-            refuse(&reason);
-        }
         let _ = tx.send(());
     }
 }
