@@ -123,7 +123,9 @@ impl LocalHostControl {
             self.stop_application();
         }
         elevate(match task {
-            ServiceTask::Install | ServiceTask::Upgrade => "--install",
+            ServiceTask::Install => "--install",
+            // Never a fresh installation, should the service be gone by now.
+            ServiceTask::Upgrade => "--upgrade",
             ServiceTask::Uninstall => "--uninstall",
             ServiceTask::Start => "--start",
             ServiceTask::Stop => "--stop",

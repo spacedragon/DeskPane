@@ -81,10 +81,12 @@ impl Service {
         Ok(())
     }
     fn switch(&self, running: bool) -> Result<()> {
-        self.transition(running, None)
+        self.transition(running, None, &mut false)
     }
 
-    fn transition(&self, running: bool, token: Option<uuid::Uuid>) -> Result<()> {
+    /// `accepted` is set once the SCM accepted this call's request. A stop
+    /// is only accepted while the service runs.
+    fn transition(&self, running: bool, token: Option<uuid::Uuid>, accepted: &mut bool) -> Result<()> {
         let target = if running {
             SERVICE_RUNNING
         } else {
@@ -98,25 +100,45 @@ impl Service {
                     matches!(status, SERVICE_START_PENDING | SERVICE_STOP_PENDING),
                 ))
             },
-            || unsafe {
-                if let Some(id) = token {
-                    let arg = wide(id.to_string());
-                    checked(StartServiceW(self.0, 1, &arg.as_ptr()))
-                } else if running {
-                    checked(StartServiceW(self.0, 0, null()))
-                } else {
-                    checked(ControlService(self.0, SERVICE_CONTROL_STOP, &mut zeroed()))
+            || {
+                let sent = unsafe {
+                    if let Some(id) = token {
+                        let arg = wide(id.to_string());
+                        checked(StartServiceW(self.0, 1, &arg.as_ptr()))
+                    } else if running {
+                        checked(StartServiceW(self.0, 0, null()))
+                    } else {
+                        checked(ControlService(self.0, SERVICE_CONTROL_STOP, &mut zeroed()))
+                    }
+                };
+                match sent {
+                    Ok(()) => Ok(true),
+                    // Someone else started or stopped it since the status.
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error().map(|c| c as u32),
+                            Some(
+                                ERROR_SERVICE_ALREADY_RUNNING
+                                    | ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+                                    | ERROR_SERVICE_NOT_ACTIVE
+                            )
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(e),
                 }
             },
             || thread::sleep(Duration::from_millis(150)),
             io::ErrorKind::TimedOut.into(),
+            accepted,
         )
     }
 
     fn start_and_verify(&self, restoring: bool) -> Result<()> {
         let id = uuid::Uuid::new_v4();
         let event = start_event(id)?;
-        self.transition(true, Some(id))?;
+        self.transition(true, Some(id), &mut false)?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             // Older versions ignore SCM start arguments. Only recovery may
@@ -552,6 +574,22 @@ fn close_programs() -> Result<()> {
     Ok(())
 }
 
+/// Waits until the service's own processes from the installation are gone,
+/// after the service stopped.
+fn wait_for_service_processes() -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let running = running()?;
+        match running.iter().find(|p| p.service) {
+            None => return Ok(()),
+            Some(p) if start.elapsed() > Duration::from_secs(5) => {
+                return Err(refusal(CloseRefusal::ServiceRunning(p.id)));
+            }
+            Some(_) => thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
 fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -569,6 +607,8 @@ struct Updater<'a> {
     kept: Vec<(PathBuf, PathBuf)>,
     /// The staged program took the place of the service program.
     swapped: bool,
+    /// A stop request of this update was accepted while the service ran.
+    stopped_running: bool,
 }
 
 impl UpgradeOps for Updater<'_> {
@@ -589,7 +629,11 @@ impl UpgradeOps for Updater<'_> {
     }
 
     fn stop(&mut self) -> Result<()> {
-        self.service.switch(false)
+        self.service.transition(false, None, &mut self.stopped_running)
+    }
+
+    fn stopped_running(&self) -> bool {
+        self.stopped_running
     }
 
     fn start_and_verify(&mut self) -> Result<()> {
@@ -669,9 +713,10 @@ impl UpgradeOps for Updater<'_> {
 /// again, see `crate::winsvc_model::upgrade`.
 fn upgrade(service: &Service) -> Result<()> {
     let mut source = source_image()?;
-    // A stopped service stays stopped, including one that is stopping: an
-    // update never opens remote access the user closed.
-    let running = settled_running(
+    // Let a start or stop in progress finish first. Whether the service runs
+    // afterwards is decided by whether this update's stop request stopped
+    // it, see `crate::winsvc_model::upgrade`.
+    settled_running(
         || {
             Ok(match service.status()? {
                 SERVICE_RUNNING => ServiceState::Running,
@@ -697,8 +742,9 @@ fn upgrade(service: &Service) -> Result<()> {
         staged: root()?.join(format!("deskpane.exe.{}.new", uuid::Uuid::new_v4())),
         kept: Vec::new(),
         swapped: false,
+        stopped_running: false,
     };
-    crate::winsvc_model::upgrade(&mut updater, running).map_err(|errors| {
+    crate::winsvc_model::upgrade(&mut updater).map_err(|errors| {
         let details = errors
             .iter()
             .map(ToString::to_string)
@@ -789,12 +835,23 @@ pub fn manage(role: &Role) -> Result<()> {
     let rights =
         SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | DELETE;
     let mut svc = manager.open(rights)?;
+    // Decided under the lock: an update of a service removed meanwhile
+    // must not turn into a new installation.
+    match setup(role, svc.is_some()) {
+        Setup::Existing | Setup::Create => {}
+        Setup::Done => return Ok(()),
+        Setup::Missing => {
+            return Err(io::Error::other("系统服务已不存在，没有做任何更改。"));
+        }
+    }
     if let Some(ref service) = svc {
         service.verify(&cmd)?;
         return match role {
             Role::Stop => service.switch(false),
             Role::Uninstall => {
                 service.switch(false)?;
+                // Its agent may still hold files of `state` for a moment.
+                wait_for_service_processes()?;
                 let rule = firewall(false);
                 service.delete()?;
                 drop(svc);
@@ -803,16 +860,9 @@ pub fn manage(role: &Role) -> Result<()> {
                 }
                 rule
             }
-            Role::Install => upgrade(service),
+            Role::Install | Role::Upgrade => upgrade(service),
             Role::Start => service.switch(true),
             _ => Err(denied()),
-        };
-    }
-    if *role != Role::Install {
-        return if *role == Role::Uninstall {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::NotFound.into())
         };
     }
     let mut placed = Placement::default();

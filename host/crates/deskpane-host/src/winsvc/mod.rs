@@ -115,7 +115,7 @@ fn run(role: &Role) -> Result<()> {
                 _ => Err(denied()),
             }
         }
-        Role::Install | Role::Uninstall | Role::Start | Role::Stop if admin() => {
+        Role::Install | Role::Upgrade | Role::Uninstall | Role::Start | Role::Stop if admin() => {
             installer::manage(role)
         }
         Role::Resume if admin() && installed_program()? => call(Request::Resume {}).map(drop),

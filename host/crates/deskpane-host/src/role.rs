@@ -26,6 +26,8 @@ pub enum Role {
     AudioDefault,
     /// Installs the service, or updates an installed one.
     Install,
+    /// Updates the installed service, and never installs one.
+    Upgrade,
     Uninstall,
     Start,
     Stop,
@@ -51,6 +53,7 @@ impl Role {
             "--tray" => Self::Tray,
             "--audio-default" => Self::AudioDefault,
             "--install" => Self::Install,
+            "--upgrade" => Self::Upgrade,
             "--uninstall" => Self::Uninstall,
             "--start" => Self::Start,
             "--stop" => Self::Stop,
@@ -83,6 +86,7 @@ impl Role {
             Self::Tray => "--tray".into(),
             Self::AudioDefault => "--audio-default".into(),
             Self::Install => "--install".into(),
+            Self::Upgrade => "--upgrade".into(),
             Self::Uninstall => "--uninstall".into(),
             Self::Start => "--start".into(),
             Self::Stop => "--stop".into(),
@@ -168,6 +172,7 @@ mod tests {
             Role::Tray,
             Role::AudioDefault,
             Role::Install,
+            Role::Upgrade,
             Role::Uninstall,
             Role::Start,
             Role::Stop,
