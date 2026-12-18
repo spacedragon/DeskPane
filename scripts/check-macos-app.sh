@@ -53,6 +53,9 @@ else
   check_key CFBundleDisplayName DeskPane
   check_key CFBundleExecutable DeskPaneGPUI
   binary="$contents/MacOS/DeskPaneGPUI"
+  paths="$(otool -l "$binary")"
+  [[ "$paths" != *"/swift-bridge/.build/"* ]] || fail "embedded Swift build directory"
+  [[ "$paths" == *"path @executable_path/../Frameworks "* ]] || fail "missing bundle search path"
   for file in "$binary" "$contents/Frameworks/libDeskPaneMacBridge.dylib"; do
     [[ "$(lipo -archs "$file")" == arm64 ]] || fail "expected arm64 in $file"
   done

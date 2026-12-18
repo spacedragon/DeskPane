@@ -65,9 +65,17 @@ if [[ -n "$OLD_DYLIB_DEP" && "$OLD_DYLIB_DEP" != "@rpath/libDeskPaneMacBridge.dy
     "$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI"
 fi
 
-if ! otool -l "$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI" | grep -q "@executable_path/../Frameworks"; then
-  install_name_tool -add_rpath "@executable_path/../Frameworks" \
-    "$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI"
+# build.rs adds the Swift build directory for unbundled development runs.
+# Strip it from the copy that ships, including when reusing a cached binary.
+executable="$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI"
+rpaths="$(otool -l "$executable" | sed -n 's/^ *path \(.*\) (offset [0-9]*)$/\1/p')"
+while IFS= read -r path; do
+  if [[ "$path" == */swift-bridge/.build/release ]]; then
+    install_name_tool -delete_rpath "$path" "$executable"
+  fi
+done <<< "$rpaths"
+if ! grep -Fxq "@executable_path/../Frameworks" <<< "$rpaths"; then
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "$executable"
 fi
 
 cp -R "$ROOT_DIR"/assets/localizations/*.lproj "$APP_BUNDLE/Contents/Resources/"
