@@ -44,6 +44,14 @@ impl Service {
             }
         }
     }
+    /// Stopped with an error: the service failed rather than being stopped.
+    fn exited_with_error(&self) -> Result<bool> {
+        unsafe {
+            let mut s = zeroed::<SERVICE_STATUS>();
+            checked(QueryServiceStatus(self.0, &mut s))?;
+            Ok(s.dwCurrentState == SERVICE_STOPPED && s.dwWin32ExitCode != NO_ERROR)
+        }
+    }
     fn status(&self) -> Result<u32> {
         unsafe {
             let mut s = zeroed();
@@ -135,10 +143,11 @@ impl Service {
         )
     }
 
-    fn start_and_verify(&self, restoring: bool) -> Result<()> {
+    /// `accepted` is set once the SCM accepted the start request.
+    fn start_and_verify(&self, restoring: bool, accepted: &mut bool) -> Result<()> {
         let id = uuid::Uuid::new_v4();
         let event = start_event(id)?;
-        self.transition(true, Some(id), &mut false)?;
+        self.transition(true, Some(id), accepted)?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             // Older versions ignore SCM start arguments. Only recovery may
@@ -607,8 +616,11 @@ struct Updater<'a> {
     kept: Vec<(PathBuf, PathBuf)>,
     /// The staged program took the place of the service program.
     swapped: bool,
-    /// A stop request of this update was accepted while the service ran.
+    /// This update stopped the instance that ran last, see
+    /// `UpgradeOps::stopped_running`.
     stopped_running: bool,
+    /// The replacement's start request was accepted.
+    replacement: bool,
 }
 
 impl UpgradeOps for Updater<'_> {
@@ -629,7 +641,15 @@ impl UpgradeOps for Updater<'_> {
     }
 
     fn stop(&mut self) -> Result<()> {
-        self.service.transition(false, None, &mut self.stopped_running)
+        let mut accepted = false;
+        let result = self.service.transition(false, None, &mut accepted);
+        // A replacement that stopped without this request either failed on
+        // its own, with an exit code, or was stopped cleanly by someone else.
+        let failed = || self.replacement && self.service.exited_with_error().unwrap_or(false);
+        if accepted || failed() {
+            self.stopped_running = true;
+        }
+        result
     }
 
     fn stopped_running(&self) -> bool {
@@ -637,7 +657,14 @@ impl UpgradeOps for Updater<'_> {
     }
 
     fn start_and_verify(&mut self) -> Result<()> {
-        self.service.start_and_verify(false)
+        let mut accepted = false;
+        let result = self.service.start_and_verify(false, &mut accepted);
+        if accepted {
+            // From here on, a stop is about the replacement.
+            self.stopped_running = false;
+            self.replacement = true;
+        }
+        result
     }
 
     fn close(&mut self) -> Result<()> {
@@ -698,7 +725,7 @@ impl UpgradeOps for Updater<'_> {
     }
 
     fn restart_previous(&mut self) -> Result<()> {
-        self.service.start_and_verify(true)
+        self.service.start_and_verify(true, &mut false)
     }
 
     fn commit(&mut self) {
@@ -743,6 +770,7 @@ fn upgrade(service: &Service) -> Result<()> {
         kept: Vec::new(),
         swapped: false,
         stopped_running: false,
+        replacement: false,
     };
     crate::winsvc_model::upgrade(&mut updater).map_err(|errors| {
         let details = errors
@@ -893,7 +921,7 @@ pub fn manage(role: &Role) -> Result<()> {
         (Step::Firewall, _) => firewall(!undo),
         (Step::Start, _) => {
             let service = svc.as_ref().unwrap();
-            service.start_and_verify(false)
+            service.start_and_verify(false, &mut false)
         }
     })?;
     if let Some(aside) = placed.moved {

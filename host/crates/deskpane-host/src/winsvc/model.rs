@@ -122,11 +122,15 @@ pub trait UpgradeOps {
     /// Returns once the service has stopped. A request that timed out can
     /// still take effect later.
     fn stop(&mut self) -> Result<(), Self::Error>;
-    /// Whether a stop request of this update was accepted while the service
-    /// ran, even if waiting for it timed out. Only then is the service
-    /// started again: a stop by anyone else is their decision.
+    /// Whether this update stopped the service instance that ran last: its
+    /// stop request was accepted while the service ran, even if waiting for
+    /// it timed out, or the replacement it started failed on its own. Only
+    /// then is the service started again: a stop by anyone else, also of the
+    /// replacement while it is verified, is their decision.
     fn stopped_running(&self) -> bool;
     /// Start the replacement and wait for its own agent to confirm readiness.
+    /// Once the start request is accepted, `stopped_running` is about the
+    /// replacement, and starts out false.
     fn start_and_verify(&mut self) -> Result<(), Self::Error>;
     /// Ends the trays and applications that run from the installation.
     fn close(&mut self) -> Result<(), Self::Error>;
@@ -480,6 +484,14 @@ mod tests {
         tray_at_unswap: Option<&'static str>,
         closes: u32,
         stopped_running: bool,
+        start_accepted: bool,
+        /// The replacement is running or ran.
+        replacement: bool,
+        /// Someone else stops the replacement while it is verified.
+        stopped_while_verified: bool,
+        /// The replacement exits with an error while it is verified.
+        crashes: bool,
+        crashed: bool,
         /// Someone else stops the service while the update stages.
         stopped_meanwhile: bool,
         // (console session, child answered) on successive supervisor polls.
@@ -499,10 +511,13 @@ mod tests {
         fn start(&mut self) -> Result<(), &'static str> {
             self.settle();
             if std::mem::take(&mut self.late_start) {
+                // Accepted, but it takes effect after the wait.
+                self.start_accepted = true;
                 self.late = Some(Some(self.installed));
                 return Err("start timed out");
             }
             self.step("start")?;
+            self.start_accepted = true;
             self.running = Some(self.installed);
             // The worst case: the tray opens before readiness is confirmed.
             self.tray = Some(self.installed);
@@ -552,7 +567,7 @@ mod tests {
             // "stop again" fails a stop requested by the recovery.
             self.stops += 1;
             self.step(if self.stops > 1 { "stop again" } else { "stop" })?;
-            self.stopped_running |= was_running;
+            self.stopped_running |= was_running || (self.replacement && self.crashed);
             self.running = None;
             Ok(())
         }
@@ -610,7 +625,21 @@ mod tests {
             self.step("previous health")
         }
         fn start_and_verify(&mut self) -> Result<(), &'static str> {
-            self.start()?;
+            let started = self.start();
+            if std::mem::take(&mut self.start_accepted) {
+                self.stopped_running = false;
+                self.replacement = true;
+            }
+            started?;
+            if self.stopped_while_verified {
+                self.running = None;
+                return Err("stopped while verified");
+            }
+            if self.crashes {
+                self.running = None;
+                self.crashed = true;
+                return Err("crashed");
+            }
             self.step("ready")?;
             for &(console, answered) in &self.startup {
                 assert!(!self.committed && self.aside.contains(&"old"));
@@ -814,6 +843,34 @@ mod tests {
         assert_eq!(upgrade(&mut f), Err(vec!["swap"]));
         assert_eq!((f.installed, f.running, f.tray), ("old", None, None));
         assert!(!f.checked_previous);
+    }
+
+    #[test]
+    fn a_replacement_stopped_by_someone_else_while_verified_stays_stopped() {
+        let mut f = Fake {
+            stopped_while_verified: true,
+            ..Fake::old()
+        };
+        assert_eq!(upgrade(&mut f), Err(vec!["stopped while verified"]));
+        // The previous program is back, and not started against that stop.
+        assert_eq!((f.installed, f.legacy, f.running), ("old", true, None));
+        assert!(f.aside.is_empty() && !f.staged && !f.checked_previous);
+    }
+
+    #[test]
+    fn a_replacement_that_fails_on_its_own_brings_the_previous_service_back() {
+        let mut f = Fake {
+            crashes: true,
+            ..Fake::old()
+        };
+        assert_eq!(upgrade(&mut f), Err(vec!["crashed"]));
+        previous_service_runs(&f);
+        // A start request that is refused never hands over: the update still
+        // owns the stop, and the previous service runs again.
+        let mut f = Fake::old();
+        f.fail = vec!["start"];
+        assert_eq!(upgrade(&mut f), Err(vec!["start"]));
+        previous_service_runs(&f);
     }
 
     #[test]

@@ -28,6 +28,21 @@ pub enum ServiceTask {
     Upgrade,
 }
 
+impl ServiceTask {
+    /// The role the elevated program runs for this task.
+    pub fn role(self) -> deskpane_host::role::Role {
+        use deskpane_host::role::Role;
+        match self {
+            Self::Install => Role::Install,
+            // Never a fresh installation, should the service be gone by now.
+            Self::Upgrade => Role::Upgrade,
+            Self::Uninstall => Role::Uninstall,
+            Self::Start => Role::Start,
+            Self::Stop => Role::Stop,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Status {
     pub owner: HostOwner,
@@ -122,14 +137,7 @@ impl LocalHostControl {
         if matches!(task, ServiceTask::Install | ServiceTask::Start) {
             self.stop_application();
         }
-        elevate(match task {
-            ServiceTask::Install => "--install",
-            // Never a fresh installation, should the service be gone by now.
-            ServiceTask::Upgrade => "--upgrade",
-            ServiceTask::Uninstall => "--uninstall",
-            ServiceTask::Start => "--start",
-            ServiceTask::Stop => "--stop",
-        })
+        elevate(&task.role().argument())
     }
 
     /// Makes this computer reachable while the application runs.
@@ -284,4 +292,31 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Every button reaches its elevated program: installing and updating
+    /// run this program with the long setup timeout, the rest the installed
+    /// one.
+    #[test]
+    fn every_service_task_can_be_elevated() {
+        use deskpane_host::local::windows::{elevation, installed};
+        let me = std::path::Path::new(r"C:\Downloads\DeskPane\deskpane.exe");
+        for (task, exe) in [
+            (ServiceTask::Install, me.to_path_buf()),
+            (ServiceTask::Upgrade, me.to_path_buf()),
+            (ServiceTask::Uninstall, installed().unwrap()),
+            (ServiceTask::Start, installed().unwrap()),
+            (ServiceTask::Stop, installed().unwrap()),
+        ] {
+            let argument = task.role().argument();
+            let (program, timeout) = elevation(&argument, me).unwrap();
+            assert_eq!(program, exe, "{argument}");
+            let setup = matches!(task, ServiceTask::Install | ServiceTask::Upgrade);
+            assert_eq!(timeout > 60_000, setup, "{argument}");
+        }
+    }
 }

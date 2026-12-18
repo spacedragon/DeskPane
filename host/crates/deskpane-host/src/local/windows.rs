@@ -324,12 +324,15 @@ pub(crate) async fn call_async(request: Request, expected_server: Option<u32>) -
     .await?
 }
 
-/// Asks the user, through UAC, to run one service role. The helper is always
-/// the installed executable, except for the first installation, which starts
-/// from `installer`. Waits for it to finish, so never call this on a UI thread.
-pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
+/// The program that runs an elevated service role, and how long to wait for
+/// it. Installing and updating run `installer`, the program to install;
+/// every other role runs the installed executable.
+pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
+    // An update may need to wait for pending SCM transitions twice, then
+    // restart and verify the previous service during recovery.
+    const SETUP: u32 = 240_000;
     let exe = match role {
-        "--install" => installer.to_path_buf(),
+        "--install" | "--upgrade" => return Ok((installer.to_path_buf(), SETUP)),
         "--start" | "--stop" | "--uninstall" | "--resume" => installed()?,
         _ if role
             .strip_prefix("--review=")
@@ -345,6 +348,13 @@ pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
         }
         _ => return Err(denied()),
     };
+    Ok((exe, 60_000))
+}
+
+/// Asks the user, through UAC, to run one service role, see `elevation`.
+/// Waits for it to finish, so never call this on a UI thread.
+pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
+    let (exe, timeout) = elevation(role, installer)?;
     let dir = wide(exe.parent().ok_or_else(denied)?);
     let path = wide(exe);
     let verb = wide("runas");
@@ -361,9 +371,6 @@ pub fn elevate(parent: HWND, role: &str, installer: &Path) -> Result<()> {
         info.nShow = SW_SHOWNORMAL;
         checked(ShellExecuteExW(&mut info))?;
         let child = Handle::new(info.hProcess)?;
-        // An update may need to wait for pending SCM transitions twice,
-        // then restart and verify the previous service during recovery.
-        let timeout = if role == "--install" { 240_000 } else { 60_000 };
         if WaitForSingleObject(child.0, timeout) != WAIT_OBJECT_0 {
             return Err(io::ErrorKind::TimedOut.into());
         }
