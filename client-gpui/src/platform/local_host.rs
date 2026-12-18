@@ -53,7 +53,7 @@ impl LocalHostControl {
         {
             return HostOwner::Service(running);
         }
-        if cfg!(windows) || (Self::isolated() && mock()) {
+        if cfg!(any(windows, target_os = "linux")) || (Self::isolated() && mock()) {
             HostOwner::Application(false)
         } else {
             HostOwner::Unsupported
@@ -184,6 +184,19 @@ fn open() -> io::Result<ForegroundHost> {
             configure: Box::new(|_| ()),
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Pairing and PTYs only. Desktop sharing still requires explicit
+        // per-device consent through the Host CLI and the desktop portal.
+        ForegroundHost::start(ForegroundOptions {
+            dir,
+            listen,
+            desktop: deskpane_host::desktop::create_default_backend(false),
+            input_error: Box::new(|| None),
+            ordinary: || true,
+            configure: Box::new(|_| ()),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     Err(io::ErrorKind::Unsupported.into())
 }

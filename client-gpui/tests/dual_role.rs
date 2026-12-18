@@ -1,7 +1,7 @@
 //! One process as client and Host at once, over real QUIC on 127.0.0.1 with a
 //! synthetic desktop. Nothing here touches the user's desktop, an installed
 //! service or the network.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use std::{
     sync::Arc,
