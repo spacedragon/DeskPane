@@ -42,23 +42,51 @@ pub fn hide(window: &Window) {
 
 #[cfg(windows)]
 fn show(window: &Window, visible: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindowAsync},
-    };
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let Some(hwnd) = native_handle(window) else {
         return;
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(handle.hwnd.get() as _);
     unsafe {
         if IsWindowVisible(hwnd).as_bool() != visible {
             let _ = ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE });
         }
     }
+}
+
+#[cfg(windows)]
+fn native_handle(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as _))
+}
+
+#[cfg(windows)]
+pub fn hide_minimized(window: &Window) -> bool {
+    native_handle(window)
+        .is_some_and(|hwnd| unsafe { deskpane_host::local::tray::hide_minimized(hwnd.0) })
+}
+
+#[cfg(windows)]
+pub fn recover_minimized(window: &Window) {
+    if let Some(hwnd) = native_handle(window) {
+        unsafe { deskpane_host::local::tray::recover_minimized(hwnd.0) }
+    }
+}
+
+/// A local open request must restore an iconic window even if it is hidden.
+/// GPUI's Windows activation also synthesizes Alt, which can reach a visitor.
+pub fn restore_main(window: &Window) {
+    #[cfg(windows)]
+    if !hidden()
+        && let Some(hwnd) = native_handle(window)
+    {
+        unsafe { deskpane_host::local::tray::restore_main(hwnd.0) }
+    }
+    #[cfg(not(windows))]
+    activate(window);
 }
 
 /// macOS draws its buttons over our own title row. Elsewhere the system

@@ -11,6 +11,7 @@ mod installer;
 mod ipc;
 mod service;
 mod ui;
+pub(crate) use ui::bar;
 
 use crate::local::windows::*;
 use crate::role::Role;

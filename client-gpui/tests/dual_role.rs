@@ -125,6 +125,21 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     assert!(router.observe(Some(&snapshot())), "announced");
     assert_eq!(router.incoming(), Incoming::Controlled);
     assert!(router.shows_host());
+    #[cfg(windows)]
+    let mut background = RoleRouter::default();
+    #[cfg(windows)]
+    {
+        assert!(background.observe_quietly(Some(&snapshot())));
+        assert!(!background.shows_host());
+        until("notice expired while both sessions stay connected", || {
+            let sample = snapshot();
+            assert!(sample.controller.is_some());
+            assert!(!visitor.left() && !outgoing.left());
+            assert!(!background.observe_quietly(Some(&sample)));
+            assert!(!background.shows_host());
+            (!deskpane_host::local::show_control_notice(true, sample.elapsed)).then_some(())
+        });
+    }
 
     // 5. The visitor only watches for a while. That is reported separately.
     let intent = |active| {
@@ -154,7 +169,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
 
     // 7. The local user ends it. The Host keeps running, and so does the
     // outgoing session.
-    control.request(Request::Disconnect {}).unwrap();
+    control.request(Request::DisconnectDesktop {}).unwrap();
     until("visitor gone", || visitor.left().then_some(()));
     until("slot free", || {
         snapshot().controller.is_none().then_some(())
@@ -171,6 +186,12 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     // 8. The saved pairing reconnects. Terminals need their own permission.
     visitor.connect("visitor");
     until("second visit", || snapshot().controller);
+    #[cfg(windows)]
+    {
+        background.observe_quietly(Some(&snapshot()));
+        assert_eq!(background.incoming(), Incoming::Controlled);
+        assert!(!background.shows_host());
+    }
     assert!(
         router.observe(Some(&snapshot())),
         "a new visit is announced"

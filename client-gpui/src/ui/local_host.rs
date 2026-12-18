@@ -120,12 +120,17 @@ impl LocalHostPanel {
             HostOwner::Service(true) | HostOwner::Application(true)
         );
         let took_control = if running {
-            self.router.observe(status.snapshot.as_ref())
+            if cfg!(windows) {
+                self.router.observe_quietly(status.snapshot.as_ref())
+            } else {
+                self.router.observe(status.snapshot.as_ref())
+            }
         } else {
             self.router = RoleRouter::default();
             false
         };
-        if took_control {
+        // Windows already has a single notice owned by the active tray.
+        if took_control && !cfg!(windows) {
             let name = status.snapshot.as_ref().and_then(|s| s.controller.clone());
             cx.emit(LocalHostEvent::Controlled(name.unwrap_or_default()));
         }
@@ -141,6 +146,11 @@ impl LocalHostPanel {
 
     pub fn incoming(&self) -> Incoming {
         self.router.incoming()
+    }
+
+    #[cfg(windows)]
+    pub fn service_tray(&self) -> bool {
+        matches!(self.status.owner, HostOwner::Service(_))
     }
 
     /// The icon belongs to whoever answers visitors. With the service
@@ -170,6 +180,14 @@ impl LocalHostPanel {
                 Incoming::Idle => tr::tip_paused().into(),
             },
             connected: incoming != Incoming::Idle,
+            desktop: incoming >= Incoming::Viewing,
+            notice: snapshot.and_then(|s| {
+                deskpane_host::local::show_control_notice(
+                    incoming == Incoming::Controlled,
+                    s.elapsed,
+                )
+                .then(|| (name.to_owned(), s.elapsed))
+            }),
         }
     }
 
@@ -192,14 +210,21 @@ impl LocalHostPanel {
         self.status.snapshot.clone().unwrap_or_default()
     }
 
-    pub fn disconnect_all(&mut self, cx: &mut Context<Self>) {
-        self.run(Action::plain(|_| Request::Disconnect {}), cx);
+    pub fn disconnect_visitor(&mut self, cx: &mut Context<Self>) {
+        let action =
+            if cfg!(windows) && self.incoming() >= Incoming::Viewing && !self.status.upgrade {
+                Action::plain(|_| Request::DisconnectDesktop {})
+            } else {
+                // Older installed agents only accept the original operator command.
+                Action::plain(|_| Request::Disconnect {})
+            };
+        self.run(action, cx);
     }
 
     fn run(&mut self, action: Action, cx: &mut Context<Self>) {
         // Ending a session must work even while a UAC prompt is open.
         let urgent = matches!(&action, Action::Request(make, id)
-            if matches!(make(id.clone()), Request::Disconnect {} | Request::Pause {} | Request::Deny { .. }));
+            if matches!(make(id.clone()), Request::Disconnect {} | Request::DisconnectDesktop {} | Request::Pause {} | Request::Deny { .. }));
         if self.busy && !urgent {
             return;
         }
@@ -808,7 +833,7 @@ impl LocalHostPanel {
                     .child(
                         Button::new("local-disconnect")
                             .label(tr::disconnect_now())
-                            .on_click(cx.listener(|this, _, _, cx| this.disconnect_all(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.disconnect_visitor(cx))),
                     ),
             )
             .child(
@@ -926,7 +951,7 @@ impl LocalHostPanel {
                         .label(tr::disconnect())
                         .xsmall()
                         .on_click(move |_, _, cx| {
-                            stop.update(cx, |this, cx| this.disconnect_all(cx))
+                            stop.update(cx, |this, cx| this.disconnect_visitor(cx))
                         }),
                 )
                 .into_any_element(),

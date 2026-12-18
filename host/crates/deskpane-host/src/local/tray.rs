@@ -1,8 +1,8 @@
 //! The application's presence outside its windows: one instance per user and
 //! profile, and the only DeskPane icon in the notification area.
 
-use deskpane_i18n as tr;
 use super::windows::*;
+use deskpane_i18n as tr;
 use std::{
     cell::RefCell,
     io,
@@ -22,15 +22,69 @@ use windows_sys::Win32::{
 const ICON: u32 = WM_APP + 1;
 const CHANGED: u32 = WM_APP + 2;
 const RAISE: u32 = WM_APP + 3;
-const OPEN: usize = 1;
-const DISCONNECT: usize = 2;
+pub(crate) const SERVICE_CLASS: &str = "DeskPane.Host.Main.v1";
+pub(crate) const OPEN: usize = 12;
+pub(crate) const DISCONNECT: usize = 14;
+const READY: &str = "DeskPane.Host.TrayReady.v1";
+
+/// A mutex or hidden message window alone does not prove that Explorer
+/// accepted the service icon. Publish only a usable restore path.
+pub(crate) unsafe fn publish_service_icon(hwnd: HWND, available: bool) {
+    if available {
+        SetPropW(hwnd, wide(READY).as_ptr(), 1usize as HANDLE);
+    } else {
+        RemovePropW(hwnd, wide(READY).as_ptr());
+    }
+}
+
+pub fn service_icon_shown() -> bool {
+    unsafe {
+        let hwnd = FindWindowW(wide(SERVICE_CLASS).as_ptr(), null());
+        !hwnd.is_null() && !GetPropW(hwnd, wide(READY).as_ptr()).is_null()
+    }
+}
+
 const QUIT: usize = 3;
+
+/// # Safety
+/// The handle must identify the caller's main window on this thread.
+pub unsafe fn hide_minimized(hwnd: HWND) -> bool {
+    if IsIconic(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+        return false;
+    }
+    ShowWindow(hwnd, SW_HIDE);
+    IsWindowVisible(hwnd) == 0
+}
+
+/// # Safety
+/// The handle must identify the caller's main window on this thread.
+pub unsafe fn recover_minimized(hwnd: HWND) {
+    if IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    }
+}
+
+/// # Safety
+/// The handle must identify the caller's main window on this thread.
+pub unsafe fn restore_main(hwnd: HWND) {
+    ShowWindow(
+        hwnd,
+        if IsIconic(hwnd) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        },
+    );
+    SetForegroundWindow(hwnd);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     /// The icon was clicked or the application was started again.
     Open,
-    Disconnect,
+    Disconnect {
+        desktop: bool,
+    },
     Quit,
 }
 
@@ -49,6 +103,8 @@ pub struct TrayState {
     pub tip: String,
     /// Somebody can be disconnected from the menu.
     pub connected: bool,
+    pub desktop: bool,
+    pub notice: Option<(String, u64)>,
 }
 
 pub enum Instance {
@@ -69,7 +125,10 @@ struct Context {
     notify: Box<dyn Fn(TrayEvent)>,
     /// Held while the icon exists, see `TRAY_MUTEX`.
     owner: Option<Handle>,
+    icon: unsafe fn(HWND, u32, u32, IconLook, &str) -> bool,
+    mutex: String,
     taskbar: u32,
+    bar: HWND,
 }
 thread_local! { static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) }; }
 
@@ -93,6 +152,9 @@ impl Tray {
                     shown: shared.1,
                     notify: Box::new(notify),
                     owner: None,
+                    icon: notify_icon,
+                    mutex: TRAY_MUTEX.into(),
+                    bar: null_mut(),
                     taskbar: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                 }));
                 let window = create(&class);
@@ -194,26 +256,52 @@ unsafe fn create(class: &[u16]) -> io::Result<usize> {
 /// Shell calls may deliver other messages to this window meanwhile, so the
 /// context is never borrowed across one.
 unsafe fn update(hwnd: HWND) {
-    let Some((state, owned)) = with(|c| (c.state.lock().unwrap().clone(), c.owner.is_some()))
-    else {
+    let Some((state, owned, icon, mutex)) = with(|c| {
+        (
+            c.state.lock().unwrap().clone(),
+            c.owner.is_some(),
+            c.icon,
+            c.mutex.clone(),
+        )
+    }) else {
         return;
     };
+    let mut bar = with(|c| c.bar).unwrap_or_default();
+    if state.visible && state.notice.is_some() && bar.is_null() {
+        if let Ok(created) = crate::winsvc::bar::create(hwnd) {
+            bar = created;
+            with(|c| c.bar = created);
+        }
+    }
+    if !bar.is_null() {
+        crate::winsvc::bar::update(bar, state.notice.filter(|_| state.visible));
+    }
     let mut owner = None;
     if !state.visible {
         if owned {
-            notify_icon(hwnd, NIM_DELETE, ICON, IconLook::default(), "");
+            icon(hwnd, NIM_DELETE, ICON, IconLook::default(), "");
         }
     } else if owned {
-        notify_icon(hwnd, NIM_MODIFY, ICON, state.look, &state.tip);
-        return;
+        if icon(hwnd, NIM_MODIFY, ICON, state.look, &state.tip) {
+            return;
+        }
     } else {
-        let mutex = CreateMutexW(null(), 0, wide(TRAY_MUTEX).as_ptr());
+        let mutex = CreateMutexW(null(), 0, wide(mutex).as_ptr());
         let taken = GetLastError() == ERROR_ALREADY_EXISTS;
         if let Ok(mutex) = Handle::new(mutex) {
-            if !taken && notify_icon(hwnd, NIM_ADD, ICON, state.look, &state.tip) {
+            // A transient shell failure can leave our original icon alive.
+            if !taken
+                && (icon(hwnd, NIM_ADD, ICON, state.look, &state.tip)
+                    || icon(hwnd, NIM_MODIFY, ICON, state.look, &state.tip))
+            {
                 owner = Some(mutex);
             }
         }
+    }
+    if state.visible && owner.is_none() {
+        SetTimer(hwnd, 1, 1000, None);
+    } else {
+        KillTimer(hwnd, 1);
     }
     with(|c| {
         c.shown.store(owner.is_some(), Ordering::Release);
@@ -225,15 +313,28 @@ fn with<T>(f: impl FnOnce(&mut Context) -> T) -> Option<T> {
     CONTEXT.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-unsafe fn menu(hwnd: HWND) {
-    let connected = with(|c| c.state.lock().unwrap().connected) == Some(true);
+unsafe fn build_menu(state: &TrayState) -> HMENU {
     let menu = CreatePopupMenu();
+    let tip = state.tip.replace('&', "&&");
+    AppendMenuW(menu, MF_GRAYED, 0, wide(tip).as_ptr());
     AppendMenuW(menu, 0, OPEN, wide(tr::open_app()).as_ptr());
-    if connected {
-        AppendMenuW(menu, 0, DISCONNECT, wide(tr::disconnect_visitors()).as_ptr());
+    SetMenuDefaultItem(menu, OPEN as _, 0);
+    if state.connected {
+        let label = if state.desktop {
+            tr::disconnect_now()
+        } else {
+            tr::disconnect_visitors()
+        };
+        AppendMenuW(menu, 0, DISCONNECT, wide(label).as_ptr());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, 0, QUIT, wide(tr::quit_app()).as_ptr());
+    menu
+}
+
+unsafe fn menu(hwnd: HWND) {
+    let state = with(|c| c.state.lock().unwrap().clone()).unwrap_or_default();
+    let menu = build_menu(&state);
     let mut at = zeroed();
     GetCursorPos(&mut at);
     // Without the focus the menu would not close on a click elsewhere.
@@ -250,7 +351,9 @@ unsafe fn menu(hwnd: HWND) {
     DestroyMenu(menu);
     match choice as usize {
         OPEN => notify(TrayEvent::Open),
-        DISCONNECT => notify(TrayEvent::Disconnect),
+        DISCONNECT => notify(TrayEvent::Disconnect {
+            desktop: state.desktop,
+        }),
         QUIT => notify(TrayEvent::Quit),
         _ => (),
     }
@@ -262,13 +365,18 @@ fn notify(event: TrayEvent) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        CHANGED => update(hwnd),
+        CHANGED | WM_TIMER => update(hwnd),
+        WM_COMMAND if w == OPEN => notify(TrayEvent::Open),
+        WM_COMMAND if w == DISCONNECT => notify(TrayEvent::Disconnect { desktop: true }),
         RAISE => notify(TrayEvent::Open),
-        ICON if l as u32 == WM_LBUTTONUP => notify(TrayEvent::Open),
+        ICON if l as u32 == WM_LBUTTONDBLCLK => notify(TrayEvent::Open),
         ICON if l as u32 == WM_RBUTTONUP => menu(hwnd),
         WM_DESTROY => {
             with(|c| c.state.lock().unwrap().visible = false);
             update(hwnd);
+            if let Some(bar) = with(|c| c.bar).filter(|h| !h.is_null()) {
+                DestroyWindow(bar);
+            }
             PostQuitMessage(0);
         }
         _ => {
@@ -276,7 +384,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 return DefWindowProcW(hwnd, msg, w, l);
             }
             // Explorer forgot every icon.
-            with(|c| c.owner = None);
+            with(|c| {
+                c.shown.store(false, Ordering::Release);
+                c.owner = None;
+            });
             update(hwnd);
         }
     }
@@ -326,7 +437,7 @@ fn pixels(look: IconLook) -> [u32; 1024] {
         let badge = (x - 25).pow(2) + (y - 25).pow(2) < 32;
         let rgb = if badge && (look.active || look.warning) {
             if look.active {
-                BLUE
+                0xdc2626
             } else {
                 0xf59e0b
             }
@@ -345,6 +456,10 @@ fn pixels(look: IconLook) -> [u32; 1024] {
     }
     colors
 }
+
+#[cfg(test)]
+#[path = "tray_windows_tests.rs"]
+mod windows_tests;
 
 #[cfg(test)]
 mod tests {

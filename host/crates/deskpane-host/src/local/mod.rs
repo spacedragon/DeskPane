@@ -71,8 +71,10 @@ pub const MAX_DEVICES: usize = 32;
 
 /// The agent's monotonic session clock restarts only on a new controller.
 /// Polling, reopening the tray or a missed IPC sample cannot extend this notice.
+pub const NOTICE_SECONDS: u64 = 3;
+
 pub fn show_control_notice(active: bool, elapsed_secs: u64) -> bool {
-    active && elapsed_secs < 3
+    active && elapsed_secs < NOTICE_SECONDS
 }
 
 #[test]
@@ -114,6 +116,8 @@ pub enum Request {
         allowed: bool,
     },
     Disconnect {},
+    /// End the visitor's desktop without cancelling independent terminals.
+    DisconnectDesktop {},
     Status {},
     Generate {},
     Pause {},
@@ -143,7 +147,9 @@ impl Request {
     pub fn channel(&self) -> Channel {
         match self {
             Self::Clipboard {} => Channel::Clipboard,
-            Self::SetClipboard { .. } | Self::Disconnect {} => Channel::Operator,
+            Self::SetClipboard { .. } | Self::Disconnect {} | Self::DisconnectDesktop {} => {
+                Channel::Operator
+            }
             Self::Status {} => Channel::Status,
             Self::Review { .. }
             | Self::Generate {}
@@ -278,6 +284,7 @@ mod tests {
         for request in [
             Request::Clipboard {},
             Request::Disconnect {},
+            Request::DisconnectDesktop {},
             Request::SetClipboard { allowed: false },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();

@@ -2039,10 +2039,10 @@ message!(disconnect_pause,
     "Disconnect and pause",
     "断开并暂停控制",
     "中斷並暫停控制");
-message!(collapse_bar,
-    "Minimize to bar",
-    "收起为悬浮条",
-    "收起為懸浮條");
+message!(minimize_to_tray,
+    "Hide in tray",
+    "收起到托盘",
+    "收起到系統匣");
 message!(disable_clipboard,
     "Disable clipboard sync",
     "关闭剪贴板同步",
@@ -2055,14 +2055,6 @@ message!(review_request,
     "Review request",
     "查看申请",
     "檢視要求");
-message!(auto_bar_checked,
-    "✓ Minimize to bar during control",
-    "✓ 被控时默认收起为悬浮条",
-    "✓ 被控時預設收起為懸浮條");
-message!(auto_bar,
-    "Minimize to bar during control",
-    "被控时默认收起为悬浮条",
-    "被控時預設收起為懸浮條");
 message!(terminal_permission,
     "Terminal access",
     "终端权限",
