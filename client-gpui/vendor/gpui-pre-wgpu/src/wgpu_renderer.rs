@@ -1088,7 +1088,12 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        let before = self.device_errors.current_generation();
         let submitted = self.submit_scene(scene);
+        // A validation error can arrive during encode, submit or present.
+        // Keep it observable by the normal recovery path on the next draw.
+        let submitted = submitted && !self.device_lost()
+            && self.device_errors.current_generation() == before;
         crate::submission::finish(submitted, || {
             crate::submitted_image(scene, self.sprite_atlas());
         })

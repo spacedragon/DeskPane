@@ -502,12 +502,21 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
         cursor_mode: StreamCursorMode::RemoteOnly,
     })));
 
+    let switched_epoch = timeout(Duration::from_secs(8), async {
+        loop {
+            if let HostClientEvent::VideoHealth(h, _, _) = event_rx.recv().await.unwrap()
+                && h.latest.is_some() && h.epoch != epoch && h.epoch != old_epoch
+            {
+                break h.epoch;
+            }
+        }
+    }).await.expect("missing health for the switched stream");
     let decoded_h264 = timeout(Duration::from_secs(8), async {
         loop {
             let _ = frame_wakeup_rx.recv().await;
             let slot_arc = shared_video.primary_slot();
             if let Some(frame) = slot_arc.lock().pending.pop_back() {
-                if frame.width == 960 && frame.height == 540 {
+                if frame.width == 960 && frame.height == 540 && (frame.sequence >> 16) as u32 == switched_epoch {
                     return frame;
                 }
             }
