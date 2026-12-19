@@ -267,6 +267,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_video_frames_use_non_incremental_streams_below_control() {
+        let (_server, _client, tx, rx) = loopback_pair().await;
+        let mut stats = UniMediaSendStats::default();
+        let mut streams = Vec::new();
+        // Queue both frames before yielding to the connection driver. Check the
+        // scheduler inputs directly: QUIC does not guarantee delivery order.
+        for seq in [1, 2] {
+            let payload = vec![seq as u8; 256 * 1024];
+            let header = MediaDatagramHeader::video_uni_frame(
+                0, seq, 1000, VideoCodec::Hevc, payload.len(), seq == 1, true,
+            );
+            let outcome = send_media_uni_frame_tracked(
+                &tx, &header, &payload,
+                PacedUniSendConfig {
+                    frame_timeout: Duration::from_secs(2),
+                    ..Default::default()
+                },
+                None, &mut stats,
+            ).await.unwrap();
+            let TrackedUniSendOutcome::Sent { stream, .. } = outcome else {
+                panic!("frame was not queued");
+            };
+            let priority = stream.priority().unwrap();
+            assert_eq!(priority, crate::VIDEO_STREAM_PRIORITY);
+            assert!(priority < crate::CONTROL_STREAM_PRIORITY);
+            assert!(!stream.incremental().unwrap());
+            streams.push(stream);
+        }
+        assert!(streams[0].id().index() < streams[1].id().index());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for seq in [1, 2] {
+                let mut recv = rx.accept_uni().await.unwrap();
+                let (header, payload) = crate::read_media_uni_frame(&mut recv).await.unwrap();
+                assert_eq!(header.frame_seq, seq);
+                assert_eq!(payload, vec![seq as u8; 256 * 1024]);
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cancellation_resets_a_partly_written_frame() {
         let (_server, _client, tx, rx) = loopback_pair().await;
         let (cancel, mut cancelled) = oneshot::channel();

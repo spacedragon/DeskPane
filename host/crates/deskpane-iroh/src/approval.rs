@@ -1,5 +1,5 @@
 use deskpane_i18n as tr;
-use iroh::Watcher;
+use n0_future::StreamExt;
 // Opt-in ALPN, no fallback to the code protocol. The comparison words and
 // proof are disjoint parts of a TLS exporter on this authenticated connection.
 use crate::{iroh::TransportAddr, Connection};
@@ -53,26 +53,26 @@ fn selected<'a>(
     }
 }
 
-fn selection(snapshot: &iroh::endpoint::PathInfoList) -> Result<SocketAddr, &'static str> {
-    selected(
-        snapshot
-            .iter()
-            .map(|p| (p.is_selected(), p.is_closed(), p.remote_addr())),
-    )
+// iroh 1.x snapshots only hold open paths, so nothing in them is closed.
+fn selection(snapshot: &iroh::endpoint::PathList<'_>) -> Result<SocketAddr, &'static str> {
+    let paths: Vec<_> = snapshot
+        .iter()
+        .map(|p| (p.is_selected(), p.remote_addr().clone()))
+        .collect();
+    selected(paths.iter().map(|(chosen, addr)| (*chosen, false, addr)))
 }
 
 /// Wait for selection on *this* connection. Never promote an open IP candidate
 /// to a selected path. A selected relay is a terminal failure, not a fallback.
 pub async fn wait_direct(c: &Connection) -> Result<SocketAddr, &'static str> {
-    let mut paths = c.paths();
+    let mut paths = c.paths_stream();
     // Leave time for the previous response's bounded ACK drain and notification.
     let deadline = RESPONSE_DRAIN + std::time::Duration::from_secs(1);
     tokio::time::timeout(deadline, async {
         loop {
-            match selection(&paths.get()) {
-                Err(ROUTE_PENDING) => {
-                    paths.updated().await.map_err(|_| ROUTE_CHANGED)?;
-                }
+            let snapshot = paths.next().await.ok_or(ROUTE_CHANGED)?;
+            match selection(&snapshot) {
+                Err(ROUTE_PENDING) => {}
                 result => return result,
             }
         }
@@ -83,16 +83,16 @@ pub async fn wait_direct(c: &Connection) -> Result<SocketAddr, &'static str> {
 
 /// A review is bound to one selected socket, including its port.
 pub async fn path_lost(c: &Connection, addr: SocketAddr) {
-    let mut paths = c.paths();
-    while selection(&paths.get()) == Ok(addr) {
-        if paths.updated().await.is_err() {
+    let mut paths = c.paths_stream();
+    while let Some(snapshot) = paths.next().await {
+        if selection(&snapshot) != Ok(addr) {
             break;
         }
     }
 }
 
 pub fn direct(c: &Connection) -> Option<SocketAddr> {
-    selection(&c.paths().get()).ok()
+    selection(&c.paths()).ok()
 }
 fn binding(c: &Connection) -> Option<([u8; 32], String)> {
     if c.alpn() != ALPN {
