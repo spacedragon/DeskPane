@@ -235,6 +235,10 @@ impl HostRuntime {
                 .paired_clients
                 .iter()
                 .find(|c| c.client_id == old.client_id && c.auth_token == old.auth_token);
+            // Directly, so it never waits for the session to read a command.
+            if old.gamepad_enabled && !kept.is_some_and(|c| c.gamepad_enabled) {
+                self.gamepad.lock().unwrap().revoke(&old.client_id);
+            }
             match kept {
                 None => {
                     // Saved consent is removed by `persist` and `pair`, which
@@ -271,6 +275,7 @@ impl HostRuntime {
         }
         if next.control_enabled != current.control_enabled {
             if !next.control_enabled {
+                self.gamepad.lock().unwrap().reset();
                 #[cfg(target_os = "linux")]
                 let _ = self.disable_linux_share(None, false);
                 self.terminals.close_all();

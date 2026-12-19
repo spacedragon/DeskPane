@@ -1,0 +1,515 @@
+//! Gamepad lifecycle over a real control session with synthetic video.
+// Windows reads the real input desktop, which a test cannot switch.
+#![cfg(not(windows))]
+use std::{
+    fs,
+    sync::{
+        atomic::{AtomicBool, AtomicU16, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use deskpane_host::{
+    config::{HostStore, PairedClient},
+    desktop::mock::{MockDesktopBackend, RecordedInput},
+    iroh_server::IrohServer,
+    session::HostRuntime,
+    video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider},
+};
+use deskpane_iroh::{
+    device_id, iroh::endpoint::presets, parse_ticket, read_media_uni_frame, Connection, Endpoint,
+    RelayMode, ALPN_V2,
+};
+use deskpane_media_win::{
+    EncodedVideoFrame, EncoderTier, StreamPipelineConfig, StreamPipelineEvent,
+};
+use deskpane_protocol::{
+    read_message, write_message, CaptureTarget, Capabilities, GamepadMessage, GamepadState, Hello,
+    InputEvent, InputEventMessage, KeyCode, MessageBody, SelectDisplay, StartStream,
+    StreamCursorMode, VideoCodec, VideoPresented, WireMessage,
+};
+use tokio::time::{sleep, timeout};
+
+const SOON: Duration = Duration::from_secs(5);
+/// Well before an unrefreshed snapshot expires by itself.
+const AT_ONCE: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    Plugged,
+    Sent(u16),
+    Unplugged,
+}
+
+struct Device(mpsc::Sender<Event>);
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = self.0.send(Event::Unplugged);
+    }
+}
+
+struct Producer {
+    stop: Arc<AtomicBool>,
+    key: Arc<AtomicBool>,
+}
+impl VideoStreamProducerHandle for Producer {
+    fn request_idr(&self) {
+        self.key.store(true, Ordering::Release);
+    }
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Captures whichever input desktop the test selects. Zero is a protected one.
+struct Screen(Arc<AtomicU16>);
+impl VideoStreamProvider for Screen {
+    fn start_stream(
+        &self,
+        config: StreamPipelineConfig,
+        sink: VideoSink,
+    ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+        let producer = Producer {
+            stop: Default::default(),
+            key: Arc::new(AtomicBool::new(true)),
+        };
+        let (stop, key, desktop) = (producer.stop.clone(), producer.key.clone(), self.0.clone());
+        tokio::spawn(async move {
+            let stream_id = config.stream_id;
+            let mut shown = 0;
+            let mut index = 0;
+            while !stop.load(Ordering::Acquire) {
+                sleep(Duration::from_millis(15)).await;
+                let current = desktop.load(Ordering::Acquire);
+                if current != shown {
+                    if current == 0 {
+                        sink.push(StreamPipelineEvent::SecureDesktopProtected {
+                            stream_id,
+                            reason: "test".into(),
+                        });
+                    } else {
+                        sink.push(StreamPipelineEvent::Started {
+                            stream_id,
+                            codec: VideoCodec::Hevc,
+                            tier: EncoderTier::Nvenc,
+                            width: 1920,
+                            height: 1080,
+                            fps: 60,
+                        });
+                        key.store(true, Ordering::Release);
+                    }
+                    shown = current;
+                }
+                if current == 0 {
+                    continue;
+                }
+                sink.push(StreamPipelineEvent::Capture {
+                    acquire: Default::default(),
+                    polled_at: Instant::now(),
+                    desktop_id: current.into(),
+                    idle: false,
+                    reused: false,
+                    wait_us: 0,
+                    convert_us: 0,
+                    encode_us: 0,
+                    target_bps: 45_000_000,
+                    rate: (true, Some(0)),
+                });
+                index += 1;
+                sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+                    recovery: Default::default(),
+                    codec: VideoCodec::Hevc,
+                    is_idr: key.swap(false, Ordering::AcqRel),
+                    capture_ts_us: index * 16_667,
+                    width: 1920,
+                    height: 1080,
+                    annex_b: vec![0, 0, 0, 1, 0x26, 0x01],
+                }));
+            }
+        });
+        Ok(Box::new(producer))
+    }
+}
+
+struct Visit {
+    runtime: Arc<HostRuntime>,
+    desktop: Arc<MockDesktopBackend>,
+    screen: Arc<AtomicU16>,
+    events: mpsc::Receiver<Event>,
+    client: String,
+    send: deskpane_iroh::iroh::endpoint::SendStream,
+    tokens: tokio::sync::watch::Receiver<Option<u32>>,
+    acks: tokio::sync::mpsc::UnboundedReceiver<VideoPresented>,
+    seq: u64,
+    endpoint: Endpoint,
+    server: IrohServer,
+    _conn: Connection,
+    _dir: tempfile::TempDir,
+}
+
+impl Visit {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("iroh.json"), r#"{"relay_url":"off"}"#).unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        let endpoint =
+            deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0)
+                .unwrap()
+                .bind()
+                .await
+                .unwrap();
+        let client = device_id(endpoint.id());
+        state.control_enabled = true;
+        state.paired_clients.push(PairedClient {
+            client_id: client.clone(),
+            client_name: "Player".into(),
+            auth_token: "token".into(),
+            clipboard_enabled: false,
+            gamepad_enabled: true,
+            terminal_enabled: false,
+            paired_at_unix: 1,
+        });
+        store.save_state(&state).unwrap();
+        let desktop = Arc::new(MockDesktopBackend::default());
+        let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+        let screen = Arc::new(AtomicU16::new(7));
+        runtime.video_stream_provider = Some(Arc::new(Screen(screen.clone())));
+        let (tx, events) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        runtime.gamepad_source = Some(Arc::new(move || {
+            let device = Device(tx.lock().unwrap().clone());
+            device.0.send(Event::Plugged)?;
+            Ok(Box::new(move |s: GamepadState| {
+                device.0.send(Event::Sent(s.buttons))?;
+                Ok(())
+            }))
+        }));
+        let runtime = Arc::new(runtime);
+        let server = IrohServer::start_with_default_port(runtime.clone(), 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = timeout(SOON, async {
+            loop {
+                if let Some(ticket) = server.status().ticket {
+                    break ticket;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let conn = endpoint
+            .connect(parse_ticket(&ticket).unwrap(), ALPN_V2)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = Hello {
+            client_id: client.clone(),
+            client_name: "Player".into(),
+            auth_token: "token".into(),
+            capabilities: Capabilities {
+                video_stream: true,
+                video_visibility: true,
+                desktop_input: true,
+                gamepad: true,
+                ..Default::default()
+            },
+            session: None,
+        };
+        write_message(&mut send, &WireMessage::v1(MessageBody::Hello(hello)))
+            .await
+            .unwrap();
+        match read_message(&mut recv).await.unwrap().unwrap().body {
+            MessageBody::Welcome(w) => assert!(w.capabilities.gamepad),
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+        let (token_tx, tokens) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            while let Ok(Some(msg)) = read_message(&mut recv).await {
+                if let MessageBody::VideoHealth(h) = msg.body {
+                    token_tx.send_replace(h.input_epoch);
+                }
+            }
+        });
+        let (ack_tx, acks) = tokio::sync::mpsc::unbounded_channel();
+        let media = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(mut stream) = media.accept_uni().await {
+                // A cancelled frame of a retired picture is never presented.
+                if let Ok((h, _)) = read_media_uni_frame(&mut stream).await {
+                    let _ = ack_tx.send(VideoPresented {
+                        epoch: h.video_epoch().unwrap(),
+                        seq: h.frame_seq,
+                    });
+                }
+            }
+        });
+        let mut visit = Self {
+            runtime,
+            desktop,
+            screen,
+            events,
+            client,
+            send,
+            tokens,
+            acks,
+            seq: 0,
+            endpoint,
+            server,
+            _conn: conn,
+            _dir: dir,
+        };
+        visit
+            .send(MessageBody::ControlState(deskpane_protocol::ControlState {
+                active: true,
+                reason: "test".into(),
+            }))
+            .await;
+        visit
+            .send(MessageBody::StartStream(StartStream {
+                policy: None,
+                stream_id: 0,
+                target: CaptureTarget::Display {
+                    display_id: "DISPLAY1".into(),
+                },
+                codec_prefs: vec![VideoCodec::Hevc],
+                max_width: 1920,
+                max_height: 1080,
+                scale_factor: 1.0,
+                max_fps: 60,
+                cursor_mode: StreamCursorMode::RemoteOnly,
+            }))
+            .await;
+        visit
+    }
+
+    async fn send(&mut self, body: MessageBody) {
+        write_message(&mut self.send, &WireMessage::v1(body))
+            .await
+            .unwrap();
+    }
+
+    async fn pad(&mut self, token: Option<u32>, buttons: u16) {
+        let state = Some(GamepadState {
+            buttons,
+            ..Default::default()
+        });
+        self.send(MessageBody::Gamepad(GamepadMessage {
+            video_epoch: token,
+            state,
+        }))
+        .await;
+    }
+
+    async fn key(&mut self, token: Option<u32>) {
+        self.seq += 1;
+        let key = InputEvent::Key {
+            key: KeyCode::KeyA,
+            pressed: true,
+            repeat: false,
+        };
+        let mut event = InputEventMessage::display(self.seq, key);
+        event.video_epoch = token;
+        self.send(MessageBody::InputEvent(event)).await;
+    }
+
+    /// Presents new frames and waits for an input token other than `old`.
+    async fn token(&mut self, old: Option<u32>) -> Option<u32> {
+        timeout(SOON, async {
+            loop {
+                self.present().await;
+                let token = *self.tokens.borrow();
+                if token.is_some() && token != old {
+                    break token;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no new input token")
+    }
+
+    async fn present(&mut self) {
+        while let Ok(ack) = self.acks.try_recv() {
+            self.send(MessageBody::VideoPresented(ack)).await;
+        }
+    }
+
+    /// Holds one button and one key with this token, and shows that both work.
+    async fn hold(&mut self, token: Option<u32>, buttons: u16) {
+        let before = self.desktop.recorded_inputs().len();
+        timeout(SOON, async {
+            loop {
+                self.present().await;
+                self.pad(token, buttons).await;
+                sleep(Duration::from_millis(20)).await;
+                if self.events.try_iter().any(|e| e == Event::Sent(buttons)) {
+                    break;
+                }
+            }
+            self.key(token).await;
+            while self.desktop.recorded_inputs().len() == before {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("input was not accepted");
+        assert_eq!(self.desktop.recorded_inputs().len(), before + 1);
+    }
+
+    /// Waits until the device is gone. Nothing but the snapshots that were
+    /// already applied may come before that.
+    async fn unplugged(&mut self, buttons: u16) {
+        timeout(SOON, async {
+            loop {
+                match self.events.try_recv() {
+                    Ok(Event::Unplugged) => break,
+                    Ok(event) => assert_eq!(event, Event::Sent(buttons)),
+                    Err(_) => sleep(Duration::from_millis(2)).await,
+                }
+            }
+        })
+        .await
+        .expect("the gamepad is still plugged in");
+    }
+
+    /// The key is let go too, and input with the old token stays void.
+    async fn released(&mut self, old: Option<u32>) {
+        timeout(SOON, async {
+            while !matches!(
+                self.desktop.recorded_inputs().last(),
+                Some(RecordedInput::Key { pressed: false, .. })
+            ) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the key is still held");
+        let before = self.desktop.recorded_inputs().len();
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            self.present().await;
+            self.pad(old, 0x4000).await;
+            self.key(old).await;
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.desktop.recorded_inputs().len(), before);
+        assert_eq!(self.events.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    async fn end(self) {
+        self.endpoint.close().await;
+        self.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn switching_displays_in_both_directions_releases_every_device() {
+    let mut visit = Visit::start().await;
+    let mut token = visit.token(None).await;
+    for (round, display) in ["DISPLAY2", "DISPLAY1", "DISPLAY2", "DISPLAY1"]
+        .into_iter()
+        .enumerate()
+    {
+        visit.hold(token, 1 << round).await;
+        let switched = Instant::now();
+        // First chosen by the client, then on the Host.
+        if round < 2 {
+            let display_id = display.into();
+            visit
+                .send(MessageBody::SelectDisplay(SelectDisplay { display_id }))
+                .await;
+        } else {
+            visit.runtime.select_display(display).await.unwrap();
+        }
+        visit.unplugged(1 << round).await;
+        assert!(switched.elapsed() < AT_ONCE, "waited for expiry");
+        visit.released(token).await;
+        token = visit.token(token).await;
+    }
+    visit.hold(token, 0x1000).await;
+    visit.end().await;
+}
+
+#[tokio::test]
+async fn losing_the_video_desktop_releases_every_device_until_it_is_shown_again() {
+    let mut visit = Visit::start().await;
+    let mut token = visit.token(None).await;
+    // To another desktop and back, then through a protected one.
+    for (round, desktop) in [8, 7, 0].into_iter().enumerate() {
+        visit.hold(token, 1 << round).await;
+        let lost = Instant::now();
+        visit.screen.store(desktop, Ordering::Release);
+        if desktop == 0 {
+            visit.unplugged(1 << round).await;
+            assert!(lost.elapsed() < AT_ONCE, "waited for expiry");
+            visit.released(token).await;
+        } else {
+            // Even if the new desktop is confirmed before the Host looks,
+            // nothing held on the old one may carry over.
+            let next = visit.token(token).await;
+            assert_ne!(next, token);
+            visit.unplugged(1 << round).await;
+            visit.released(token).await;
+            token = next;
+            continue;
+        }
+        visit.screen.store(7, Ordering::Release);
+        token = visit.token(token).await;
+    }
+    visit.hold(token, 0x1000).await;
+    visit.end().await;
+}
+
+#[tokio::test]
+async fn revocation_releases_the_gamepad_without_further_input() {
+    let mut visit = Visit::start().await;
+    let token = visit.token(None).await;
+    visit.hold(token, 1).await;
+    // Let the Host finish with everything sent, so that nothing follows.
+    sleep(Duration::from_millis(50)).await;
+    let revoked = Instant::now();
+    let client = visit.client.clone();
+    assert!(visit.runtime.set_gamepad_enabled(&client, false).await.unwrap());
+    visit.unplugged(1).await;
+    assert!(
+        revoked.elapsed() < AT_ONCE,
+        "waited for the snapshot to expire"
+    );
+    // Only the gamepad was withdrawn.
+    visit.key(token).await;
+    timeout(SOON, async {
+        while visit.desktop.recorded_inputs().len() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    visit.end().await;
+}
+
+#[tokio::test]
+async fn updates_racing_with_a_revocation_never_restore_the_gamepad() {
+    let mut visit = Visit::start().await;
+    let token = visit.token(None).await;
+    visit.hold(token, 1).await;
+    let (runtime, client) = (visit.runtime.clone(), visit.client.clone());
+    let revoke = tokio::spawn(async move {
+        sleep(Duration::from_millis(50)).await;
+        runtime.set_gamepad_enabled(&client, false).await
+    });
+    // Long enough for every replug delay to pass.
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        visit.pad(token, 1).await;
+        sleep(Duration::from_millis(1)).await;
+    }
+    assert!(revoke.await.unwrap().unwrap());
+    let events: Vec<_> = visit.events.try_iter().collect();
+    let end = events.iter().position(|e| *e == Event::Unplugged);
+    assert_eq!(end, Some(events.len() - 1), "{events:?}");
+    visit.end().await;
+}

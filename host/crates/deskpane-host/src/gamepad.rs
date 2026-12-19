@@ -1,89 +1,172 @@
 use deskpane_protocol::GamepadState;
 use std::{
-    sync::mpsc::{self, SyncSender},
+    sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
+/// How long one snapshot may drive the device, counted from its receipt.
+const LIFETIME: Duration = Duration::from_millis(500);
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+/// Applies snapshots to one plugged-in device. Dropping it unplugs the device.
+pub type Sink = Box<dyn FnMut(GamepadState) -> Result<()>>;
+/// Plugs a device in. May block, so it only runs on the worker thread.
+pub type Open = Arc<dyn Fn() -> Result<Sink> + Send + Sync>;
+
+/// The virtual gamepad of this system, if it has one.
+pub(crate) fn source() -> Option<Open> {
+    #[cfg(any(windows, target_os = "linux"))]
+    return Some(Arc::new(open));
+    #[cfg(not(any(windows, target_os = "linux")))]
+    None
+}
+
 #[derive(Default)]
-pub(super) struct Pad {
-    tx: Option<SyncSender<GamepadState>>,
+struct Slot {
+    closed: bool,
+    /// Only the newest snapshot, with the time it was received.
+    next: Option<(GamepadState, Instant)>,
+}
+
+/// Connects the session to one worker. Once closed it never opens again, so
+/// nothing accepted before a reset can reach a later device.
+#[derive(Default)]
+struct Link {
+    slot: Mutex<Slot>,
+    wake: Condvar,
+}
+
+impl Link {
+    /// Returns whether it was still open.
+    fn close(&self) -> bool {
+        let mut slot = self.slot.lock().unwrap();
+        slot.next = None;
+        self.wake.notify_one();
+        !std::mem::replace(&mut slot.closed, true)
+    }
+
+    /// The next snapshot, or `None` once the link is closed or `until` passed.
+    fn next(&self, until: Option<Instant>) -> Option<(GamepadState, Instant)> {
+        let mut slot = self.slot.lock().unwrap();
+        loop {
+            if slot.closed {
+                return None;
+            }
+            if let Some(next) = slot.next.take() {
+                return Some(next);
+            }
+            let wait = until?.checked_duration_since(Instant::now())?;
+            slot = self.wake.wait_timeout(slot, wait).unwrap().0;
+        }
+    }
+}
+
+/// The one virtual gamepad of a Host. It belongs to the desktop session that
+/// claimed it. The Host can take it away without waiting for that session.
+#[derive(Default)]
+pub(crate) struct Pad {
+    owner: Option<(String, Open)>,
+    worker: Option<(Arc<Link>, JoinHandle<()>)>,
     retry: Option<Instant>,
 }
 
 impl Pad {
-    pub fn reset(&mut self) {
-        if self.tx.take().is_none() {
-            return;
-        }
-        // Also rate-limit repeated plug/unplug requests from a remote peer.
-        self.retry = Some(Instant::now() + Duration::from_millis(200));
+    pub fn claim(&mut self, client_id: &str, open: Open) {
+        self.reset();
+        self.owner = Some((client_id.into(), open));
     }
 
-    pub fn update(&mut self, state: Option<GamepadState>) {
+    /// Ends the claim. Later updates do nothing until a session claims again.
+    pub fn release(&mut self) {
+        self.owner = None;
+        self.reset();
+    }
+
+    pub fn revoke(&mut self, client_id: &str) {
+        if self.owner.as_ref().is_some_and(|(id, _)| id == client_id) {
+            self.release();
+        }
+    }
+
+    /// Discards pending input and unplugs the device. Does not wait for a
+    /// driver call that is already running. The worker unplugs right after it.
+    pub fn reset(&mut self) {
+        if let Some((link, _)) = &self.worker {
+            if link.close() {
+                // Also rate-limit repeated plug/unplug requests from a remote peer.
+                self.retry = Some(Instant::now() + Duration::from_millis(200));
+            }
+        }
+    }
+
+    pub fn update(&mut self, state: Option<GamepadState>, received: Instant) {
         let Some(state) = state else {
             return self.reset();
         };
-        if self.tx.is_none() {
-            if self.retry.is_some_and(|until| Instant::now() < until) {
+        let Some((_, open)) = &self.owner else {
+            return;
+        };
+        if let Some((link, worker)) = &self.worker {
+            let mut slot = link.slot.lock().unwrap();
+            if !slot.closed {
+                slot.next = Some((state, received));
+                link.wake.notify_one();
                 return;
             }
-            self.retry = Some(Instant::now() + Duration::from_secs(2));
-            let (tx, rx) = mpsc::sync_channel(8);
-            // Driver setup may block. Never block the session or replay a backlog
-            // after a slow plug-in. Dropping the sender also unplugs the device.
-            if std::thread::Builder::new()
-                .name("gamepad".into())
-                .spawn(move || {
-                    if let Err(e) = run(rx) {
-                        tracing::warn!("virtual gamepad: {e}");
-                    }
-                })
-                .is_err()
-            {
+            // Never plug in a second device while the old one is still there.
+            if !worker.is_finished() {
                 return;
             }
-            self.tx = Some(tx);
         }
-        if self
-            .tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(state).is_err())
-        {
-            self.tx = None;
+        if self.retry.is_some_and(|until| Instant::now() < until) {
+            return;
         }
+        self.retry = Some(Instant::now() + Duration::from_secs(2));
+        let link = Arc::new(Link::default());
+        link.slot.lock().unwrap().next = Some((state, received));
+        let (shared, open) = (link.clone(), open.clone());
+        // Driver setup may block. Never block the session on it.
+        self.worker = std::thread::Builder::new()
+            .name("gamepad".into())
+            .spawn(move || {
+                if let Err(e) = run(&shared, &open) {
+                    tracing::warn!("virtual gamepad: {e}");
+                }
+                shared.close();
+            })
+            .ok()
+            .map(|worker| (link, worker));
     }
 }
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-fn run(rx: mpsc::Receiver<GamepadState>) -> Result<()> {
-    forward(rx, open()?, Duration::from_millis(500))
+impl Drop for Pad {
+    fn drop(&mut self) {
+        self.reset();
+    }
 }
 
-fn forward(
-    rx: mpsc::Receiver<GamepadState>,
-    mut send: impl FnMut(GamepadState) -> Result<()>,
-    timeout: Duration,
-) -> Result<()> {
-    while let Ok(mut state) = rx.recv_timeout(timeout) {
-        loop {
-            match rx.try_recv() {
-                Ok(next) => state = next,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
-            }
+fn run(link: &Link, open: &Open) -> Result<()> {
+    let mut send = open()?;
+    let mut until = None;
+    while let Some((state, received)) = link.next(until) {
+        // Device setup or a slow driver call may have used up its lifetime.
+        if received.elapsed() >= LIFETIME {
+            break;
         }
         send(state)?;
+        until = Some(received + LIFETIME);
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn open() -> Result<impl FnMut(GamepadState) -> Result<()>> {
+fn open() -> Result<Sink> {
     use vigem_client::{Client, TargetId, XButtons, XGamepad, XTarget};
     let mut pad = XTarget::new(Client::connect()?, TargetId::XBOX360_WIRED);
     pad.plugin()?;
     pad.wait_ready()?;
-    Ok(move |s: GamepadState| {
+    Ok(Box::new(move |s: GamepadState| {
         let [thumb_lx, thumb_ly, thumb_rx, thumb_ry] = s.sticks;
         pad.update(&XGamepad {
             buttons: XButtons(s.buttons & !0x0800),
@@ -95,11 +178,11 @@ fn open() -> Result<impl FnMut(GamepadState) -> Result<()>> {
             thumb_ry,
         })?;
         Ok(())
-    })
+    }))
 }
 
 #[cfg(target_os = "linux")]
-fn open() -> Result<impl FnMut(GamepadState) -> Result<()>> {
+fn open() -> Result<Sink> {
     use evdev::{
         uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode as A, AbsoluteAxisEvent, AttributeSet,
         KeyCode as K, KeyEvent, UinputAbsSetup,
@@ -146,7 +229,7 @@ fn open() -> Result<impl FnMut(GamepadState) -> Result<()>> {
         ))?;
     }
     let mut pad = builder.build()?;
-    Ok(move |s: GamepadState| {
+    Ok(Box::new(move |s: GamepadState| {
         let bit = |i: u32| i32::from((s.buttons >> i) & 1);
         let [lx, ly, rx, ry] = s.sticks;
         let values = [
@@ -171,50 +254,142 @@ fn open() -> Result<impl FnMut(GamepadState) -> Result<()>> {
         }
         pad.emit(&events)?;
         Ok(())
-    })
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn open() -> Result<impl FnMut(GamepadState) -> Result<()>> {
-    Ok(|_| Err("unsupported host".into()))
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{self, Receiver};
 
-    #[test]
-    fn worker_expires_even_with_a_live_sender_and_skips_stale_setup_input() {
-        let (tx, rx) = mpsc::sync_channel(2);
-        let held = GamepadState {
-            buttons: 1,
-            ..Default::default()
-        };
-        tx.send(held).unwrap();
-        tx.send(GamepadState::default()).unwrap();
-        let mut observed = Vec::new();
-        forward(
-            rx,
-            |s| {
-                observed.push(s);
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Opening,
+        Sent(u16),
+        Unplugged,
+    }
+
+    struct Device(mpsc::Sender<Event>);
+    impl Drop for Device {
+        fn drop(&mut self) {
+            let _ = self.0.send(Event::Unplugged);
+        }
+    }
+
+    /// A claimed pad whose device takes until `ready` returns to plug in.
+    fn pad(ready: impl Fn() + Send + Sync + 'static) -> (Pad, Receiver<Event>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let open: Open = Arc::new(move || {
+            let device = Device(tx.lock().unwrap().clone());
+            device.0.send(Event::Opening)?;
+            ready();
+            Ok(Box::new(move |s: GamepadState| {
+                device.0.send(Event::Sent(s.buttons))?;
                 Ok(())
-            },
-            Duration::ZERO,
-        )
-        .unwrap();
-        assert_eq!(observed, [GamepadState::default()]);
-        assert!(tx.send(held).is_err());
+            }))
+        });
+        let mut pad = Pad::default();
+        pad.claim("one", open);
+        (pad, rx)
+    }
+
+    fn held(buttons: u16) -> Option<GamepadState> {
+        Some(GamepadState {
+            buttons,
+            ..Default::default()
+        })
+    }
+
+    fn next(rx: &Receiver<Event>) -> Event {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    /// Holds device setup until the returned sender is used.
+    fn blocked() -> (mpsc::Sender<()>, impl Fn() + Send + Sync) {
+        let (go, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        (go, move || wait.lock().unwrap().recv().unwrap())
     }
 
     #[test]
-    fn disconnect_during_setup_never_replays_buttons() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.send(GamepadState {
-            buttons: 1,
-            ..Default::default()
-        })
-        .unwrap();
-        drop(tx);
-        forward(rx, |_| panic!("stale input"), Duration::ZERO).unwrap();
+    fn slow_setup_discards_a_press_that_expired_meanwhile() {
+        let (mut pad, rx) = pad(|| std::thread::sleep(LIFETIME + Duration::from_millis(50)));
+        pad.update(held(1), Instant::now());
+        assert_eq!(next(&rx), Event::Opening);
+        assert_eq!(next(&rx), Event::Unplugged);
+    }
+
+    #[test]
+    fn setup_time_counts_towards_the_lifetime_of_a_press() {
+        let (mut pad, rx) = pad(|| std::thread::sleep(Duration::from_millis(300)));
+        let received = Instant::now();
+        pad.update(held(1), received);
+        assert_eq!(next(&rx), Event::Opening);
+        assert_eq!(next(&rx), Event::Sent(1));
+        assert_eq!(next(&rx), Event::Unplugged);
+        let lived = received.elapsed();
+        assert!(lived >= LIFETIME);
+        assert!(lived < LIFETIME + Duration::from_millis(250), "{lived:?}");
+    }
+
+    #[test]
+    fn slow_setup_applies_only_the_newest_snapshot() {
+        let (go, ready) = blocked();
+        let (mut pad, rx) = pad(ready);
+        let stale = Instant::now().checked_sub(LIFETIME).unwrap();
+        pad.update(held(1), stale);
+        assert_eq!(next(&rx), Event::Opening);
+        for buttons in 2..40 {
+            pad.update(held(buttons), stale);
+        }
+        pad.update(held(40), Instant::now());
+        go.send(()).unwrap();
+        assert_eq!(next(&rx), Event::Sent(40));
+    }
+
+    #[test]
+    fn revocation_cancels_queued_input_and_outlives_later_updates() {
+        let (go, ready) = blocked();
+        let (mut pad, rx) = pad(ready);
+        pad.update(held(1), Instant::now());
+        assert_eq!(next(&rx), Event::Opening);
+        pad.revoke("two");
+        assert!(pad.owner.is_some(), "another device was revoked");
+        pad.revoke("one");
+        pad.update(held(2), Instant::now());
+        go.send(()).unwrap();
+        assert_eq!(next(&rx), Event::Unplugged);
+        std::thread::sleep(Duration::from_millis(250));
+        pad.update(held(3), Instant::now());
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn a_reset_unplugs_at_once_and_never_overlaps_the_next_device() {
+        let (go, ready) = blocked();
+        let (mut pad, rx) = pad(ready);
+        pad.update(held(1), Instant::now());
+        assert_eq!(next(&rx), Event::Opening);
+        pad.reset();
+        std::thread::sleep(Duration::from_millis(250));
+        // The first setup still blocks, so this must not start another one.
+        pad.update(held(2), Instant::now());
+        go.send(()).unwrap();
+        assert_eq!(next(&rx), Event::Unplugged);
+        go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pad.update(held(3), Instant::now());
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(event) => break assert_eq!(event, Event::Opening),
+                Err(_) => assert!(Instant::now() < deadline),
+            }
+        }
+        assert_eq!(next(&rx), Event::Sent(3));
+        let reset = Instant::now();
+        pad.reset();
+        while next(&rx) != Event::Unplugged {}
+        assert!(reset.elapsed() < LIFETIME, "waited for expiry");
     }
 }

@@ -660,6 +660,18 @@ impl Gate {
         }
     }
 
+    /// Retires every input token given out so far. Input needs the new one and
+    /// a fresh presentation, as after a desktop switch.
+    fn retire_input(&mut self) {
+        match self.desktop_id {
+            None => self.invalidate(),
+            desktop => {
+                self.bind(None);
+                self.bind(desktop);
+            }
+        }
+    }
+
     fn refresh_desktop(&mut self) {
         #[cfg(windows)]
         if let Some(id) = self.desktop_id {
@@ -1539,6 +1551,13 @@ impl ActiveVideoStream {
         self.gate.lock().unwrap().ack(ack);
     }
 
+    /// For a changed display. The picture restarts from a key frame, so that
+    /// a still desktop can confirm input again.
+    pub(crate) fn retire_input(&self) {
+        self.gate.lock().unwrap().retire_input();
+        self.request_idr();
+    }
+
     pub fn permits(&self, epoch: Option<u32>, independent: bool) -> bool {
         let mut g = self.gate.lock().unwrap();
         g.refresh_desktop();
@@ -2106,6 +2125,27 @@ mod tests {
         g.bind(Some(8));
         assert!(!g.accepts_input(first, true));
         assert!(!g.accepts_input(g.input_epoch, true));
+    }
+
+    #[test]
+    fn retired_input_needs_a_new_token_and_a_new_presentation() {
+        let mut g = Gate::new(60);
+        g.bind(Some(7));
+        let mut tokens = Vec::new();
+        for seq in 1..=3 {
+            let ack = VideoPresented { epoch: g.epoch, seq };
+            g.sent.push_back(seq);
+            g.ack(ack);
+            let token = g.input_epoch;
+            assert!(g.accepts_input(token, true));
+            assert!(g.permits(Some(ack.epoch)));
+            tokens.push(token);
+            g.retire_input();
+            g.ack(ack);
+            assert!(!g.accepts_input(g.input_epoch, true), "not shown yet");
+            assert!(tokens.iter().all(|t| !g.accepts_input(*t, true)));
+            assert!(!g.permits(Some(ack.epoch)));
+        }
     }
 
     #[test]
