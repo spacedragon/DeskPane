@@ -187,6 +187,18 @@ impl LocalHostControl {
         }
     }
 
+    /// Adds DeskPane's adapter on a driver another program installed.
+    pub fn reuse_display_driver(&self) -> deskpane_host::display_driver::Outcome {
+        use deskpane_host::display_driver::Outcome;
+        if Self::isolated() || !matches!(self.owner(), HostOwner::Service(_)) {
+            return Outcome::ServiceRequired;
+        }
+        #[cfg(windows)]
+        return deskpane_host::display_driver::windows::reuse_installed();
+        #[cfg(not(windows))]
+        Outcome::Failed
+    }
+
     /// Makes this computer reachable while the application runs.
     pub fn start_application(&self) -> io::Result<()> {
         match self.owner() {

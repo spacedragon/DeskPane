@@ -39,8 +39,9 @@ enum Action {
     Service(ServiceTask),
     StartApplication,
     StopApplication,
-    /// Runs on its own, see `LocalHostPanel::install_driver`.
+    /// Run on their own, see `LocalHostPanel::install_driver`.
     InstallDisplayDriver,
+    ReuseDisplayDriver,
 }
 
 impl Action {
@@ -58,7 +59,7 @@ impl Action {
                 control.stop_application();
                 Ok(())
             }
-            Self::InstallDisplayDriver => Ok(()),
+            Self::InstallDisplayDriver | Self::ReuseDisplayDriver => Ok(()),
         }
     }
 }
@@ -820,13 +821,13 @@ impl LocalHostPanel {
 
     /// Downloads and installs the driver on a background thread. Progress
     /// goes through `driver_job`, which the next poll draws.
-    fn install_driver(&mut self, cx: &mut Context<Self>) {
+    fn install_driver(&mut self, reuse: bool, cx: &mut Context<Self>) {
         if self.driver_job.lock().running() || self.busy {
             return;
         }
         self.busy = true;
         self.error = None;
-        *self.driver_job.lock() = Job::Downloading(0);
+        *self.driver_job.lock() = if reuse { Job::WaitingForWindows } else { Job::Downloading(0) };
         self.driver_cancel.store(false, Ordering::Relaxed);
         let (control, job, cancel) = (self.control.clone(), self.driver_job.clone(), self.driver_cancel.clone());
         cx.spawn(async move |this, cx| {
@@ -838,7 +839,11 @@ impl LocalHostPanel {
                             Step::WaitingForWindows => Job::WaitingForWindows,
                         };
                     };
-                    let outcome = control.install_display_driver(&mut step, &cancel);
+                    let outcome = if reuse {
+                        control.reuse_display_driver()
+                    } else {
+                        control.install_display_driver(&mut step, &cancel)
+                    };
                     *job.lock() = Job::Finished(outcome);
                     // Check what Windows actually has now.
                     (outcome, control.display_driver(), control.status())
@@ -859,23 +864,32 @@ impl LocalHostPanel {
         let service = matches!(self.status.owner, HostOwner::Service(_));
         let job = *self.driver_job.lock();
         let card_state = display_driver::card(self.driver, service, job)?;
+        let reuse = card_state.reuse;
         let install = card_state.install.map(|label| {
             Button::new("local-driver-install")
                 .label(label)
                 .outline()
                 .small()
                 .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ask(
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let confirm = if reuse {
+                        Confirm {
+                            title: tr::vd_reuse_title().into(),
+                            detail: tr::vd_reuse_detail().into(),
+                            button: tr::vd_reuse(),
+                            danger: false,
+                            action: Action::ReuseDisplayDriver,
+                        }
+                    } else {
                         Confirm {
                             title: tr::vd_install_title().into(),
                             detail: tr::vd_install_detail(PINNED.tag).into(),
                             button: tr::vd_install(),
                             danger: false,
                             action: Action::InstallDisplayDriver,
-                        },
-                        cx,
-                    )
+                        }
+                    };
+                    this.ask(confirm, cx)
                 }))
         });
         let cancel = card_state.cancel.then(|| {
@@ -1088,7 +1102,8 @@ impl LocalHostPanel {
             .small()
             .on_click(cx.listener(|this, _, _, cx| {
                 match this.confirm.take().map(|c| c.action) {
-                    Some(Action::InstallDisplayDriver) => this.install_driver(cx),
+                    Some(Action::InstallDisplayDriver) => this.install_driver(false, cx),
+                    Some(Action::ReuseDisplayDriver) => this.install_driver(true, cx),
                     Some(action) => this.run(action, cx),
                     None => {}
                 }

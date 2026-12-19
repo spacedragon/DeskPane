@@ -543,6 +543,53 @@ impl install::System for WindowsSystem {
         // The parent stays empty otherwise.
         let _ = self.staging.parent().map(std::fs::remove_dir);
     }
+
+    fn stored_signers(&mut self) -> io::Result<Vec<Result<Signer, Outcome>>> {
+        let store = system32("DriverStore")?.join("FileRepository");
+        let mut signers = Vec::new();
+        for entry in std::fs::read_dir(store)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("mttvdd.inf_") {
+                let catalog = entry.path().join("mttvdd.cat");
+                tracing::info!(package = %name, "checking an installed copy of the driver");
+                signers.push(if catalog.exists() { signer(&catalog) } else { Err(Outcome::SignatureInvalid) });
+            }
+        }
+        Ok(signers)
+    }
+
+    fn configured_monitors(&mut self) -> io::Result<Option<u32>> {
+        let dir = configured_dir().unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_DIR));
+        let path = dir.join(CONFIG_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path)?;
+        super::monitor_count(&text).map_err(|e| io::Error::other(e.0))
+    }
+}
+
+/// The folder `VDDPATH` points to, if another program set it.
+fn configured_dir() -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(CONFIG_REGISTRY_KEY).as_ptr(),
+            wide("VDDPATH").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if r != ERROR_SUCCESS {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(PathBuf::from(OsString::from_wide(&buffer[..len])))
 }
 
 /// Runs the installation of the pinned release in the elevated helper.
@@ -585,6 +632,38 @@ pub fn download_and_install(step: &mut dyn FnMut(super::fetch::Step), cancel: &s
     super::fetch::fetch_and_install(&mut WindowsFetcher, &PINNED, &dir, step, cancel)
 }
 
+/// Adds DeskPane's adapter on a driver another program installed.
+/// Runs in the elevated helper.
+pub fn run_reuse() -> Outcome {
+    match WindowsSystem::new(PINNED) {
+        Ok(mut sys) => install::reuse(&mut sys, &PINNED),
+        Err(e) => {
+            tracing::error!("cannot prepare: {e}");
+            Outcome::Failed
+        }
+    }
+}
+
+/// Asks UAC to run `run_reuse` through the installed service program.
+pub fn reuse_installed() -> Outcome {
+    let role = crate::role::Role::DisplayDriver(REUSE_ARGUMENT.into()).argument();
+    let me = match std::env::current_exe() {
+        Ok(me) => me,
+        Err(_) => return Outcome::Failed,
+    };
+    match crate::local::windows::elevate_status(std::ptr::null_mut(), &role, &me) {
+        Ok(code) => Outcome::from_code(code),
+        Err(e) if e.raw_os_error() == Some(super::fetch::UAC_CANCELLED) => Outcome::Cancelled,
+        Err(e) => {
+            tracing::warn!("the helper did not run: {e}");
+            Outcome::Failed
+        }
+    }
+}
+
+/// The helper argument for `run_reuse` instead of an archive path.
+pub const REUSE_ARGUMENT: &str = "reuse";
+
 /// The argument of the elevated helper names the downloaded archive. Only
 /// an absolute local path to a file with the expected name is accepted.
 pub fn valid_archive_argument(path: &str) -> bool {
@@ -616,7 +695,9 @@ mod tests {
         assert_eq!(detection(&[Device { present: false, ..ours.clone() }]), Detection::Missing);
         let theirs = Device { friendly_name: Some("Virtual Display Driver".into()), ..ours.clone() };
         assert_eq!(detection(std::slice::from_ref(&theirs)), Detection::Foreign);
-        assert_eq!(detection(&[ours, theirs]), Detection::Foreign);
+        // DeskPane's own adapter decides next to another program's.
+        assert_eq!(detection(&[ours.clone(), theirs.clone()]), Detection::Installed);
+        assert_eq!(detection(&[Device { problem: Some(10), ..ours }, theirs]), Detection::Broken);
     }
 
     #[test]

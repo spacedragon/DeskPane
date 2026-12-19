@@ -70,12 +70,40 @@ pub fn status_line(status: Option<&VirtualDisplayStatus>) -> String {
         },
         VirtualDisplayState::Starting => tr::vd_applying().to_owned(),
         VirtualDisplayState::Off => tr::vd_off().to_owned(),
-        VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => status
-            .reason
-            .as_deref()
-            .map(|reason| tr::peer_message(reason).to_owned())
-            .unwrap_or_else(|| tr::vd_failed().to_owned()),
+        VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => {
+            let text = status
+                .reason
+                .as_deref()
+                .map(|reason| tr::peer_message(reason).to_owned())
+                .unwrap_or_else(|| tr::vd_failed().to_owned());
+            // Say what the Host can do instead of picking something else.
+            if status.reason.as_deref() == Some(MODE_UNSUPPORTED) && !status.modes.is_empty() {
+                format!("{text} {}", tr::vd_modes_available(mode_list(&status.modes)))
+            } else {
+                text
+            }
+        }
     }
+}
+
+const MODE_UNSUPPORTED: &str = "deskpane:vd_mode_unsupported";
+
+/// Distinct modes, largest first, shortened for one line.
+fn mode_list(modes: &[DisplayMode]) -> String {
+    let mut modes = modes.to_vec();
+    modes.sort_by_key(|m| std::cmp::Reverse((m.width * m.height, m.refresh_hz)));
+    modes.dedup();
+    const SHOWN: usize = 8;
+    let mut text = modes
+        .iter()
+        .take(SHOWN)
+        .map(|m| format!("{}×{} @ {} Hz", m.width, m.height, m.refresh_hz))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if modes.len() > SHOWN {
+        text.push_str(", …");
+    }
+    text
 }
 
 #[cfg(test)]
@@ -137,5 +165,15 @@ mod tests {
         failed.reason = Some("deskpane:vd_mode_unsupported".into());
         assert_eq!(status_line(Some(&failed)), tr::vd_mode_unsupported());
         assert_eq!(status_line(None), tr::vd_off());
+    }
+
+    #[test]
+    fn an_unsupported_mode_lists_what_the_host_offers() {
+        let mut failed = status(VirtualDisplayState::Failed);
+        failed.reason = Some("deskpane:vd_mode_unsupported".into());
+        failed.modes = vec![DisplayMode::new(1920, 1080, 60), DisplayMode::new(2560, 1440, 60)];
+        let line = status_line(Some(&failed));
+        assert!(line.starts_with(tr::vd_mode_unsupported()), "{line}");
+        assert!(line.contains("2560×1440 @ 60 Hz, 1920×1080 @ 60 Hz"), "{line}");
     }
 }

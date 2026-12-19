@@ -135,8 +135,23 @@ fn ownership_records_reject_unknown_fields() {
         instance_id: r"ROOT\MTTVDD\0000".into(),
         driver_version: PINNED.driver_version.into(),
         config: None,
+        shared: false,
     };
     let json = serde_json::to_string(&own).unwrap();
+    // Records of the first version still read, sharing is off by default.
+    assert!(!json.contains("shared"));
+    let shared = Ownership { shared: true, ..own.clone() };
+    let text = serde_json::to_string(&shared).unwrap();
+    assert_eq!(serde_json::from_str::<Ownership>(&text).unwrap(), shared);
     assert_eq!(serde_json::from_str::<Ownership>(&json).unwrap(), own);
     assert!(serde_json::from_str::<Ownership>(&json.replace('}', ",\"x\":1}")).is_err());
+}
+
+#[test]
+fn the_monitor_count_of_another_configuration_is_read_without_guessing() {
+    assert_eq!(monitor_count(install::sim::TEMPLATE).unwrap(), Some(1));
+    assert_eq!(monitor_count("<vdd_settings><monitors>\n <count> 3 </count>\n</monitors></vdd_settings>").unwrap(), Some(3));
+    assert_eq!(monitor_count("<vdd_settings><gpu/></vdd_settings>").unwrap(), None);
+    assert!(monitor_count("<monitors><count>two</count></monitors>").is_err());
+    assert!(monitor_count("<monitors><count>2").is_err());
 }

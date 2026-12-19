@@ -351,3 +351,54 @@ fn updates_reach_only_the_sessions_they_concern() {
     let general = Update { owner: None, requester: None, status: s };
     assert!(general.concerns("mac") && general.concerns("pc"));
 }
+
+/// Another program's driver with its own display and configuration, and
+/// DeskPane's separate adapter on it.
+fn shared() -> MockBackend {
+    MockBackend::with(|s| {
+        s.owned_config = false;
+        s.physical.push(Output {
+            id: "DISPLAY12".into(),
+            device_path: r"\\?\DISPLAY#MTT1337#1&1a2b3c4d&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+            ours: false,
+            x: 3840,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            refresh_millihz: 60_000,
+            primary: false,
+            cloned: false,
+        });
+        s.offered = vec![DisplayMode::new(1920, 1080, 60), DisplayMode::new(2560, 1440, 60)];
+    })
+}
+
+#[test]
+fn a_shared_driver_offers_only_its_configured_modes_and_never_changes_the_other_display() {
+    let mock = shared();
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    for mode in [
+        DisplayMode::new(2560, 1440, 120),
+        DisplayMode::new(3440, 1440, 100),
+        DisplayMode::new(3840, 2160, 60),
+    ] {
+        let s = m.request("mac", Some(mode), Instant::now());
+        assert_eq!(s.state, VirtualDisplayState::Failed, "{mode}");
+        assert_eq!(s.reason.as_deref(), Some(reason::MODE_UNSUPPORTED), "{mode}");
+        // The client hears what is possible instead of getting a substitute.
+        assert_eq!(s.modes, mock.state().offered, "{mode}");
+        assert_eq!(s.actual, None, "{mode}");
+        assert!(mock.state().ours.is_none(), "{mode}");
+    }
+    // Only DeskPane's adapter was ever started and stopped, never restarted
+    // to pick up a new mode.
+    assert_eq!(mock.state().toggles, vec![true, false, true, false, true, false]);
+    let s = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    assert_eq!(s.state, VirtualDisplayState::Active);
+    assert_ne!(s.display_id.as_deref(), Some("DISPLAY12"));
+    assert!(mock.state().mode_sets.iter().all(|(id, _)| id != "DISPLAY12"));
+    m.request("mac", None, Instant::now());
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
+}

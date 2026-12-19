@@ -349,7 +349,10 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
         // Windows may ask the user to trust the driver publisher meanwhile.
         _ if role
             .strip_prefix(crate::role::DISPLAY_DRIVER)
-            .is_some_and(crate::display_driver::windows::valid_archive_argument) =>
+            .is_some_and(|a| {
+                a == crate::display_driver::windows::REUSE_ARGUMENT
+                    || crate::display_driver::windows::valid_archive_argument(a)
+            }) =>
         {
             return Ok((installed()?, 600_000))
         }

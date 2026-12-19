@@ -2892,9 +2892,9 @@ message!(vd_driver_missing,
     "主机尚未安装虚拟副屏驱动。请在那台电脑的“本机被控”中安装。",
     "主機尚未安裝虛擬副螢幕驅動程式。請在那台電腦的「本機受控」中安裝。");
 message!(vd_driver_foreign,
-    "Another app on the Host already uses the virtual display driver. DeskPane leaves it unchanged.",
-    "主机上的其他程序已在使用虚拟副屏驱动，DeskPane 不会改动它。",
-    "主機上的其他程式已在使用虛擬副螢幕驅動程式，DeskPane 不會變更它。");
+    "Another app on the Host set up the virtual display driver. To use it, choose “Use the installed driver” under Remote access on the Host.",
+    "主机上的其他程序已安装虚拟副屏驱动。如需使用，请在主机的“本机被控”中选择“使用已安装的驱动”。",
+    "主機上的其他程式已安裝虛擬副螢幕驅動程式。如需使用，請在主機的「本機受控」中選擇「使用已安裝的驅動程式」。");
 message!(vd_driver_broken,
     "The virtual display driver on the Host reports a problem. Install it again on that computer.",
     "主机上的虚拟副屏驱动有问题，请在那台电脑上重新安装。",
@@ -2908,8 +2908,8 @@ message!(vd_controller_only,
     "只有拥有键鼠控制的访问者才能更改虚拟副屏。",
     "只有擁有鍵盤與滑鼠控制的訪客才能變更虛擬副螢幕。");
 message!(vd_mode_unsupported,
-    "The virtual display on the Host does not offer this resolution and refresh rate.",
-    "主机的虚拟副屏不支持此分辨率和刷新率。",
+    "The virtual display on the Host does not offer this resolution and refresh rate. Nothing was substituted.",
+    "主机的虚拟副屏不支持此分辨率和刷新率，未改用其他模式。",
     "主機的虛擬副螢幕不支援此解析度與更新率。");
 message!(vd_mode_failed,
     "Windows did not apply this resolution and refresh rate.",
@@ -2960,6 +2960,10 @@ message!(vd_actual(width: Display, height: Display, hz: Display),
     "{width} × {height} · {hz} Hz refresh",
     "{width} × {height} · 刷新率 {hz} Hz",
     "{width} × {height} · 更新率 {hz} Hz");
+message!(vd_modes_available(modes: Display),
+    "Available: {modes}",
+    "可用：{modes}",
+    "可用：{modes}");
 message!(vd_hz_hint,
     "Hz is the refresh rate of the display. The stream frame rate (fps) is separate and can be lower.",
     "Hz 是副屏的刷新率，串流帧率（fps）另行决定，可能更低。",
@@ -2986,9 +2990,25 @@ message!(vd_local_installed,
     "已安装。仅在访问者使用时添加副屏，结束后自动移除。",
     "已安裝。僅在訪客使用時新增副螢幕，結束後自動移除。");
 message!(vd_local_foreign,
-    "Another app has set up this driver. DeskPane leaves it and its displays unchanged, so virtual displays are unavailable.",
-    "其他程序已设置此驱动。DeskPane 不会改动它及其屏幕，因此无法使用虚拟副屏。",
-    "其他程式已設定此驅動程式。DeskPane 不會變更它及其螢幕，因此無法使用虛擬副螢幕。");
+    "Another app has set up this driver. DeskPane can add its own display with the driver as it is, using only the resolutions and refresh rates set up there. That app's displays and settings stay unchanged.",
+    "其他程序已安装此驱动。DeskPane 可直接使用它添加自己的副屏，但只能用其中已设置的分辨率和刷新率，不会改动该程序的屏幕和设置。",
+    "其他程式已安裝此驅動程式。DeskPane 可直接使用它新增自己的副螢幕，但只能用其中已設定的解析度與更新率，不會變更該程式的螢幕與設定。");
+message!(vd_reuse,
+    "Use the installed driver",
+    "使用已安装的驱动",
+    "使用已安裝的驅動程式");
+message!(vd_reuse_title,
+    "Use the installed driver?",
+    "使用已安装的驱动？",
+    "使用已安裝的驅動程式？");
+message!(vd_reuse_detail,
+    "DeskPane adds its own display adapter on the driver another app installed, after checking the driver's publisher. Windows asks for administrator approval. Nothing is downloaded, and the other app's displays and settings stay unchanged. Adding an adapter can briefly interrupt other remote desktop apps such as GameViewer.",
+    "DeskPane 将校验驱动发布者，然后在其他程序已安装的驱动上添加自己的显示适配器。Windows 会请求管理员批准。不会下载任何内容，也不会改动该程序的屏幕和设置。新增适配器可能短暂中断 GameViewer 等其他远程桌面软件。",
+    "DeskPane 將驗證驅動程式發布者，然後在其他程式已安裝的驅動程式上新增自己的顯示介面卡。Windows 會要求管理員核准。不會下載任何內容，也不會變更該程式的螢幕與設定。新增介面卡可能短暫中斷 GameViewer 等其他遠端桌面軟體。");
+message!(vd_incompatible,
+    "The driver another app installed cannot be shared: it is not from the approved publisher or is set up for several displays. DeskPane left it unchanged.",
+    "其他程序安装的驱动无法共用：发布者未经核准，或已设置为多个屏幕。DeskPane 未作任何改动。",
+    "其他程式安裝的驅動程式無法共用：發布者未經核准，或已設定為多個螢幕。DeskPane 未作任何變更。");
 message!(vd_local_broken,
     "Installed, but Windows reports a problem. Install again to repair it.",
     "已安装，但 Windows 报告有问题。重新安装即可修复。",

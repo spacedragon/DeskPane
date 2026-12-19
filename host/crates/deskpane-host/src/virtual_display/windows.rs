@@ -163,10 +163,10 @@ impl Backend for WindowsBackend {
         let ours = owned
             .as_ref()
             .and_then(|o| devices.iter().find(|d| d.present && d.instance_id.eq_ignore_ascii_case(&o.instance_id)));
-        if devices.iter().any(|d| d.present && Some(&d.instance_id) != ours.map(|o| &o.instance_id)) {
-            return Ok(Adapter::Foreign);
-        }
+        // Another program's adapters next to ours are left alone. Without
+        // ours, the page offers to add one on the installed driver.
         Ok(match ours {
+            None if devices.iter().any(|d| d.present) => Adapter::Foreign,
             None => Adapter::Missing,
             Some(d) if d.problem == Some(display_driver::install::PROBLEM_DISABLED) => Adapter::Disabled,
             Some(d) if d.problem.is_none() => Adapter::Enabled,
@@ -205,6 +205,10 @@ impl Backend for WindowsBackend {
 
     fn add_mode(&mut self, mode: DisplayMode) -> Result<bool, Failure> {
         let mut owned = self.ownership()?;
+        // Another program's configuration offers what it offers.
+        if owned.shared {
+            return Ok(false);
+        }
         let Some(config) = owned.config.as_mut() else {
             return Ok(false);
         };

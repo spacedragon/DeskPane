@@ -139,11 +139,15 @@ fn run(role: &Role) -> Result<()> {
             ui::review::show(id.to_string(), true)
         }
         Role::DisplayDriver(path) if admin() && installed_program()? => {
-            if !crate::display_driver::windows::valid_archive_argument(path) {
-                return Err(denied());
-            }
+            use crate::display_driver::windows as driver;
             // The application turns the code into a message.
-            let outcome = crate::display_driver::windows::run_install(std::path::Path::new(path));
+            let outcome = if path == driver::REUSE_ARGUMENT {
+                driver::run_reuse()
+            } else if driver::valid_archive_argument(path) {
+                driver::run_install(std::path::Path::new(path))
+            } else {
+                return Err(denied());
+            };
             std::process::exit(outcome.code() as i32)
         }
         Role::AllowTerminal(id) if admin() && installed_program()? => {

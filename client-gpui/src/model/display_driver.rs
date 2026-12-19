@@ -25,6 +25,9 @@ pub struct Card {
     pub warning: bool,
     /// Label of the install button, when installing can help.
     pub install: Option<&'static str>,
+    /// The button adds DeskPane's adapter on another program's driver
+    /// instead of downloading one.
+    pub reuse: bool,
     /// The download can still be cancelled.
     pub cancel: bool,
 }
@@ -43,6 +46,7 @@ pub fn outcome_message(outcome: Outcome) -> &'static str {
         Outcome::DriverRejected => tr::vd_driver_rejected(),
         Outcome::DeviceFailed => tr::vd_device_failed(),
         Outcome::Failed => tr::vd_install_failed(),
+        Outcome::Incompatible => tr::vd_incompatible(),
     }
 }
 
@@ -53,6 +57,7 @@ pub fn card(detection: Option<Detection>, service: bool, job: Job) -> Option<Car
         text: text.to_owned(),
         warning,
         install: None,
+        reuse: false,
         cancel: false,
     };
     match job {
@@ -69,7 +74,20 @@ pub fn card(detection: Option<Detection>, service: bool, job: Job) -> Option<Car
         _ => {}
     }
     let card = match detection? {
-        Detection::Foreign => plain(tr::vd_local_foreign(), true),
+        Detection::Foreign if !service => plain(tr::vd_local_service_first(), false),
+        Detection::Foreign => match job {
+            Job::Finished(Outcome::Incompatible) => plain(tr::vd_incompatible(), true),
+            Job::Finished(outcome) if outcome.retryable() => Card {
+                install: Some(tr::vd_retry()),
+                reuse: true,
+                ..plain(outcome_message(outcome), outcome != Outcome::Cancelled)
+            },
+            _ => Card {
+                install: Some(tr::vd_reuse()),
+                reuse: true,
+                ..plain(tr::vd_local_foreign(), false)
+            },
+        },
         Detection::Installed => match job {
             Job::Finished(outcome) if outcome.succeeded() => plain(tr::vd_installed_now(), false),
             _ => plain(tr::vd_local_installed(), false),
@@ -117,11 +135,22 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_driver_is_never_offered_for_installation() {
+    fn a_foreign_driver_is_offered_for_reuse_never_for_installation() {
+        let c = card(Some(Detection::Foreign), true, Job::Idle).unwrap();
+        assert_eq!(c.install, Some(tr::vd_reuse()));
+        assert!(c.reuse);
+        assert_eq!(c.text, tr::vd_local_foreign());
+        let c = card(Some(Detection::Foreign), true, Job::Finished(Outcome::Cancelled)).unwrap();
+        assert!(c.reuse && c.install == Some(tr::vd_retry()));
+        // An incompatible installation is explained and not offered again.
+        let c = card(Some(Detection::Foreign), true, Job::Finished(Outcome::Incompatible)).unwrap();
+        assert_eq!(c.install, None);
+        assert_eq!(c.text, tr::vd_incompatible());
+        let c = card(Some(Detection::Foreign), false, Job::Idle).unwrap();
+        assert_eq!(c.install, None);
+        // Downloading is never offered next to another program's driver.
         for job in [Job::Idle, Job::Finished(Outcome::DownloadFailed)] {
-            let c = card(Some(Detection::Foreign), true, job).unwrap();
-            assert_eq!(c.install, None);
-            assert_eq!(c.text, tr::vd_local_foreign());
+            assert!(card(Some(Detection::Foreign), true, job).unwrap().reuse);
         }
     }
 

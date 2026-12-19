@@ -96,6 +96,9 @@ pub enum Outcome {
     DeviceFailed,
     RestartRequired,
     Failed,
+    /// Another program's installation cannot be shared: another publisher,
+    /// or set up for more than one display per adapter.
+    Incompatible,
 }
 
 impl Outcome {
@@ -114,6 +117,7 @@ impl Outcome {
             Self::DeviceFailed => 49,
             Self::RestartRequired => 50,
             Self::Failed => 51,
+            Self::Incompatible => 52,
         }
     }
 
@@ -131,6 +135,7 @@ impl Outcome {
             Self::DriverRejected,
             Self::DeviceFailed,
             Self::RestartRequired,
+            Self::Incompatible,
         ]
         .into_iter()
         .find(|o| o.code() == code)
@@ -143,7 +148,10 @@ impl Outcome {
 
     /// Whether trying again can help without changing anything else.
     pub fn retryable(self) -> bool {
-        !matches!(self, Self::Installed | Self::AlreadyInstalled | Self::ForeignDriver | Self::ServiceRequired)
+        !matches!(
+            self,
+            Self::Installed | Self::AlreadyInstalled | Self::ForeignDriver | Self::ServiceRequired | Self::Incompatible
+        )
     }
 }
 
@@ -155,19 +163,20 @@ pub enum Detection {
     Installed,
     /// DeskPane's adapter reports a problem. Installing again repairs it.
     Broken,
-    /// Another program set up the driver. DeskPane does not change it.
+    /// Only another program set up the driver. DeskPane never changes
+    /// that program's device, displays or configuration, but can add its
+    /// own adapter on the installed driver, see `install::reuse`.
     Foreign,
 }
 
+/// DeskPane's own adapter decides, even next to another program's.
 pub fn detection(devices: &[install::Device]) -> Detection {
     let present: Vec<_> = devices.iter().filter(|d| d.present).collect();
-    if present.iter().any(|d| !d.marked()) {
-        return Detection::Foreign;
-    }
-    match present.first() {
-        None => Detection::Missing,
+    match present.iter().find(|d| d.marked()) {
         Some(d) if d.usable() => Detection::Installed,
         Some(_) => Detection::Broken,
+        None if present.is_empty() => Detection::Missing,
+        None => Detection::Foreign,
     }
 }
 
@@ -206,6 +215,10 @@ pub struct Ownership {
     /// The configuration DeskPane wrote, if the driver had none before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<OwnedConfig>,
+    /// The adapter runs on a driver another program installed. DeskPane
+    /// then never adds modes, restarts that driver or removes its package.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +299,22 @@ pub fn add_mode(xml: &str, mode: DisplayMode) -> Result<Option<String>, ConfigEr
     let close = "</resolutions>";
     let at = xml.find(close).ok_or(ConfigError("section missing"))?;
     Ok(Some(format!("{}{entry}\n    {}", xml[..at].trim_end(), &xml[at..])))
+}
+
+/// Displays per adapter in a driver configuration: `<monitors><count>`.
+/// `None` if the file does not say, which the driver reads as one.
+pub fn monitor_count(xml: &str) -> Result<Option<u32>, ConfigError> {
+    let Some(start) = xml.find("<monitors>") else {
+        return Ok(None);
+    };
+    let section = &xml[start..];
+    let section = &section[..section.find("</monitors>").ok_or(ConfigError("monitors section not closed"))?];
+    let Some(at) = section.find("<count>") else {
+        return Ok(None);
+    };
+    let rest = &section[at + "<count>".len()..];
+    let end = rest.find("</count>").ok_or(ConfigError("count not closed"))?;
+    rest[..end].trim().parse().map(Some).map_err(|_| ConfigError("count is not a number"))
 }
 
 #[cfg(test)]

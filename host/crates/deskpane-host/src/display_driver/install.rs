@@ -74,6 +74,13 @@ pub trait System {
     fn remove_config(&mut self, path: &str) -> io::Result<()>;
     fn save_ownership(&mut self, ownership: &Ownership) -> io::Result<()>;
     fn clean_staging(&mut self);
+    /// The verified signer of every copy of the driver in the driver store,
+    /// whoever added it. Empty when there is none.
+    fn stored_signers(&mut self) -> io::Result<Vec<Result<Signer, Outcome>>>;
+    /// Displays per adapter in the driver's current configuration, read
+    /// without changing it. `None` without a configuration file, which
+    /// means one display.
+    fn configured_monitors(&mut self) -> io::Result<Option<u32>>;
 }
 
 struct Undo {
@@ -232,10 +239,110 @@ fn run(sys: &mut dyn System, release: &Release, archive: &Path) -> Outcome {
         instance_id: instance,
         driver_version: release.driver_version.to_owned(),
         config,
+        shared: false,
     };
     if let Err(e) = sys.save_ownership(&ownership) {
         tracing::error!("cannot record the installation: {e}");
         fail!(Outcome::Failed);
+    }
+    sys.clean_staging();
+    if restart {
+        Outcome::RestartRequired
+    } else {
+        Outcome::Installed
+    }
+}
+
+/// Adds DeskPane's own adapter on a driver another program installed,
+/// as an alternative to `install`. Only the new adapter changes: no package
+/// is added or removed, no configuration written, and the other program's
+/// devices and displays stay as they are. The adapter offers only the modes
+/// that program configured.
+pub fn reuse(sys: &mut dyn System, release: &Release) -> Outcome {
+    let outcome = run_reuse(sys, release);
+    tracing::info!(?outcome, "reusing the installed display driver finished");
+    outcome
+}
+
+fn run_reuse(sys: &mut dyn System, release: &Release) -> Outcome {
+    if !sys.service_installed() {
+        return Outcome::ServiceRequired;
+    }
+    let Ok(devices) = sys.devices() else {
+        return Outcome::Failed;
+    };
+    let owned = sys.ownership();
+    let ours = devices
+        .iter()
+        .find(|d| d.present && owned.as_ref().is_some_and(|o| d.instance_id.eq_ignore_ascii_case(&o.instance_id)))
+        .or_else(|| devices.iter().find(|d| d.present && d.marked()));
+    if let Some(device) = ours.filter(|d| d.usable()) {
+        if owned.as_ref().is_some_and(|o| o.instance_id.eq_ignore_ascii_case(&device.instance_id)) {
+            return Outcome::AlreadyInstalled;
+        }
+    }
+    let signers = match sys.stored_signers() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("cannot inspect the driver store: {e}");
+            return Outcome::Failed;
+        }
+    };
+    if signers.is_empty() {
+        tracing::warn!("no installed copy of the driver to reuse");
+        return Outcome::Incompatible;
+    }
+    for signer in &signers {
+        match signer {
+            Ok(s) if s.thumbprint.eq_ignore_ascii_case(release.signer_thumbprint) && s.subject == release.signer_subject => {}
+            other => {
+                tracing::warn!(?other, "an installed copy of the driver has another publisher");
+                return Outcome::Incompatible;
+            }
+        }
+    }
+    match sys.configured_monitors() {
+        Ok(None | Some(1)) => {}
+        Ok(Some(n)) => {
+            tracing::warn!(n, "the other program configured several displays per adapter");
+            return Outcome::Incompatible;
+        }
+        Err(e) => {
+            tracing::warn!("cannot read the driver configuration: {e}");
+            return Outcome::Incompatible;
+        }
+    }
+    let mut undo = Undo { package: None, device: None, config: None };
+    let instance = match ours {
+        Some(d) => d.instance_id.clone(),
+        None => match sys.create_device() {
+            Ok(id) => {
+                undo.device = Some(id.clone());
+                id
+            }
+            Err(o) => {
+                undo.run(sys);
+                return o;
+            }
+        },
+    };
+    let restart = match sys.install_device(&instance) {
+        Ok(r) => r,
+        Err(o) => {
+            undo.run(sys);
+            return o;
+        }
+    };
+    let ownership = Ownership {
+        instance_id: instance,
+        driver_version: String::new(),
+        config: None,
+        shared: true,
+    };
+    if let Err(e) = sys.save_ownership(&ownership) {
+        tracing::error!("cannot record the adapter: {e}");
+        undo.run(sys);
+        return Outcome::Failed;
     }
     sys.clean_staging();
     if restart {
@@ -266,6 +373,8 @@ pub(crate) mod sim {
         pub config_written: Option<String>,
         pub save: bool,
         pub log: Vec<String>,
+        pub stored: Vec<Result<Signer, Outcome>>,
+        pub monitors: Option<u32>,
     }
 
     pub const TEMPLATE: &str = "<?xml version='1.0'?>\n<vdd_settings>\n<monitors><count>1</count></monitors>\n<global><g_refresh_rate>60</g_refresh_rate></global>\n<resolutions></resolutions>\n</vdd_settings>\n";
@@ -312,6 +421,8 @@ pub(crate) mod sim {
                 config_written: None,
                 save: true,
                 log: Vec::new(),
+                stored: Vec::new(),
+                monitors: None,
             }
         }
     }
@@ -393,6 +504,12 @@ pub(crate) mod sim {
         }
         fn clean_staging(&mut self) {
             self.log.push("clean".into());
+        }
+        fn stored_signers(&mut self) -> io::Result<Vec<Result<Signer, Outcome>>> {
+            Ok(self.stored.clone())
+        }
+        fn configured_monitors(&mut self) -> io::Result<Option<u32>> {
+            Ok(self.monitors)
         }
     }
 }
@@ -542,6 +659,7 @@ mod tests {
             instance_id: device.instance_id.clone(),
             driver_version: "26.12.3.103".into(),
             config: None,
+            shared: false,
         };
         let mut sim = Sim { devices: vec![device.clone()], ownership: Some(owned.clone()), ..Sim::default() };
         assert_eq!(go(&mut sim), Outcome::AlreadyInstalled);
@@ -572,5 +690,87 @@ mod tests {
         let mut sim = Sim { install: Ok(true), ..Sim::default() };
         assert_eq!(go(&mut sim), Outcome::RestartRequired);
         assert!(sim.ownership.is_some());
+    }
+
+    fn theirs() -> Device {
+        Device {
+            instance_id: r"ROOT\MTTVDD\0000".into(),
+            present: true,
+            friendly_name: Some("Virtual Display Driver".into()),
+            problem: None,
+        }
+    }
+
+    fn sharing() -> Sim {
+        let approved = Sim::default().signer.clone();
+        Sim {
+            devices: vec![theirs()],
+            stored: vec![approved],
+            config: ConfigState::Present,
+            create: Ok(r"ROOT\MTTVDD\0001".into()),
+            ..Sim::default()
+        }
+    }
+
+    fn changes_to_theirs(sim: &Sim) -> Vec<&String> {
+        sim.log
+            .iter()
+            .filter(|l| {
+                l.contains("0000") || l.contains("package") || l.contains("config") || l.as_str() == "stage"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn another_programs_driver_is_reused_with_a_separate_adapter_only() {
+        let mut sim = sharing();
+        let release = sim.release();
+        assert_eq!(reuse(&mut sim, &release), Outcome::Installed);
+        let own = sim.ownership.clone().unwrap();
+        assert_eq!(own.instance_id, r"ROOT\MTTVDD\0001");
+        assert!(own.shared && own.config.is_none());
+        assert!(changes_to_theirs(&sim).is_empty(), "{:?}", sim.log);
+        assert_eq!(sim.devices[0], theirs());
+        assert!(sim.log.contains(&r"install ROOT\MTTVDD\0001".to_string()));
+        // Asking again changes nothing.
+        sim.log.clear();
+        assert_eq!(reuse(&mut sim, &release), Outcome::AlreadyInstalled);
+        assert!(sim.log.is_empty());
+        // The archive installation still never runs over the other program's driver.
+        assert_eq!(go(&mut sim), Outcome::ForeignDriver);
+    }
+
+    #[test]
+    fn an_incompatible_installation_is_left_alone() {
+        let other = Ok(Signer { thumbprint: "00".repeat(20), subject: "Someone".into() });
+        for sim in [
+            Sim { stored: vec![], ..sharing() },
+            Sim { stored: vec![other.clone()], ..sharing() },
+            Sim { stored: vec![sharing().stored[0].clone(), other], ..sharing() },
+            Sim { stored: vec![Err(Outcome::SignatureInvalid)], ..sharing() },
+            Sim { monitors: Some(3), ..sharing() },
+        ] {
+            let mut sim = sim;
+            let release = sim.release();
+            assert_eq!(reuse(&mut sim, &release), Outcome::Incompatible);
+            assert!(sim.log.is_empty(), "{:?}", sim.log);
+            assert!(sim.ownership.is_none());
+        }
+        let mut one = Sim { monitors: Some(1), ..sharing() };
+        let release = one.release();
+        assert_eq!(reuse(&mut one, &release), Outcome::Installed);
+    }
+
+    #[test]
+    fn a_failed_reuse_removes_only_the_new_adapter() {
+        let mut sim = Sim { install: Err(Outcome::DriverRejected), ..sharing() };
+        let release = sim.release();
+        assert_eq!(reuse(&mut sim, &release), Outcome::DriverRejected);
+        assert!(sim.log.contains(&r"remove device ROOT\MTTVDD\0001".to_string()));
+        assert_eq!(sim.devices, vec![theirs()]);
+        assert!(changes_to_theirs(&sim).is_empty(), "{:?}", sim.log);
+        let mut sim = Sim { service: false, ..sharing() };
+        let release = sim.release();
+        assert_eq!(reuse(&mut sim, &release), Outcome::ServiceRequired);
     }
 }
