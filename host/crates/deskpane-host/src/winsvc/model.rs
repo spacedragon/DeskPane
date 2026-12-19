@@ -375,6 +375,8 @@ pub fn state_file(name: &str) -> bool {
             | "host_iroh.key"
             | "iroh.json"
             | "scene_preferences.json"
+            | "display_driver.json"
+            | "virtual_display.json"
     )
 }
 

@@ -1,0 +1,197 @@
+//! What the Remote access page shows about the virtual display driver.
+
+use deskpane_host::display_driver::{Detection, Outcome};
+use deskpane_i18n as tr;
+
+/// Progress of a "Download and install" the user started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Job {
+    #[default]
+    Idle,
+    Downloading(u8),
+    WaitingForWindows,
+    Finished(Outcome),
+}
+
+impl Job {
+    pub fn running(self) -> bool {
+        matches!(self, Self::Downloading(_) | Self::WaitingForWindows)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub text: String,
+    pub warning: bool,
+    /// Label of the install button, when installing can help.
+    pub install: Option<&'static str>,
+    /// The button adds DeskPane's adapter on another program's driver
+    /// instead of downloading one.
+    pub reuse: bool,
+    /// The download can still be cancelled.
+    pub cancel: bool,
+}
+
+pub fn outcome_message(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Installed | Outcome::AlreadyInstalled => tr::vd_installed_now(),
+        Outcome::RestartRequired => tr::vd_restart_required(),
+        Outcome::Cancelled => tr::vd_cancelled(),
+        Outcome::DownloadFailed => tr::vd_download_failed(),
+        Outcome::ChecksumMismatch => tr::vd_checksum_mismatch(),
+        Outcome::SignatureInvalid => tr::vd_signature_invalid(),
+        Outcome::UnexpectedPublisher => tr::vd_unexpected_publisher(),
+        Outcome::ForeignDriver => tr::vd_local_foreign(),
+        Outcome::ServiceRequired => tr::vd_local_service_first(),
+        Outcome::DriverRejected => tr::vd_driver_rejected(),
+        Outcome::DeviceFailed => tr::vd_device_failed(),
+        Outcome::Failed => tr::vd_install_failed(),
+        Outcome::Incompatible => tr::vd_incompatible(),
+    }
+}
+
+/// `service` is whether the system service is installed: only it runs
+/// virtual displays, and only its program may run the installation.
+pub fn card(detection: Option<Detection>, service: bool, job: Job) -> Option<Card> {
+    let plain = |text: &str, warning| Card {
+        text: text.to_owned(),
+        warning,
+        install: None,
+        reuse: false,
+        cancel: false,
+    };
+    match job {
+        Job::Downloading(percent) => {
+            return Some(Card {
+                cancel: true,
+                ..plain(&tr::vd_downloading(percent), false)
+            });
+        }
+        Job::WaitingForWindows => return Some(plain(tr::vd_waiting_windows(), false)),
+        Job::Finished(Outcome::RestartRequired) => {
+            return Some(plain(tr::vd_restart_required(), true));
+        }
+        _ => {}
+    }
+    let card = match detection? {
+        Detection::Foreign if !service => plain(tr::vd_local_service_first(), false),
+        Detection::Foreign => match job {
+            Job::Finished(Outcome::Incompatible) => plain(tr::vd_incompatible(), true),
+            Job::Finished(outcome) if outcome.retryable() => Card {
+                install: Some(tr::vd_retry()),
+                reuse: true,
+                ..plain(outcome_message(outcome), outcome != Outcome::Cancelled)
+            },
+            _ => Card {
+                install: Some(tr::vd_reuse()),
+                reuse: true,
+                ..plain(tr::vd_local_foreign(), false)
+            },
+        },
+        Detection::Installed => match job {
+            Job::Finished(outcome) if outcome.succeeded() => plain(tr::vd_installed_now(), false),
+            _ => plain(tr::vd_local_installed(), false),
+        },
+        Detection::Missing | Detection::Broken if !service => plain(tr::vd_local_service_first(), false),
+        detection => {
+            let idle = if detection == Detection::Broken {
+                plain(tr::vd_local_broken(), true)
+            } else {
+                plain(tr::vd_local_missing(), false)
+            };
+            match job {
+                Job::Finished(outcome) if outcome.retryable() => Card {
+                    install: Some(tr::vd_retry()),
+                    ..plain(outcome_message(outcome), outcome != Outcome::Cancelled)
+                },
+                Job::Finished(outcome) if !outcome.succeeded() => plain(outcome_message(outcome), true),
+                _ => Card {
+                    install: Some(tr::vd_install()),
+                    ..idle
+                },
+            }
+        }
+    };
+    Some(card)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_offered_before_detection() {
+        assert_eq!(card(None, true, Job::Idle), None);
+    }
+
+    #[test]
+    fn installing_needs_the_service() {
+        let c = card(Some(Detection::Missing), false, Job::Idle).unwrap();
+        assert_eq!(c.install, None);
+        assert_eq!(c.text, tr::vd_local_service_first());
+        let c = card(Some(Detection::Missing), true, Job::Idle).unwrap();
+        assert_eq!(c.install, Some(tr::vd_install()));
+        assert_eq!(card(Some(Detection::Broken), true, Job::Idle).unwrap().install, Some(tr::vd_install()));
+    }
+
+    #[test]
+    fn a_foreign_driver_is_offered_for_reuse_never_for_installation() {
+        let c = card(Some(Detection::Foreign), true, Job::Idle).unwrap();
+        assert_eq!(c.install, Some(tr::vd_reuse()));
+        assert!(c.reuse);
+        assert_eq!(c.text, tr::vd_local_foreign());
+        let c = card(Some(Detection::Foreign), true, Job::Finished(Outcome::Cancelled)).unwrap();
+        assert!(c.reuse && c.install == Some(tr::vd_retry()));
+        // An incompatible installation is explained and not offered again.
+        let c = card(Some(Detection::Foreign), true, Job::Finished(Outcome::Incompatible)).unwrap();
+        assert_eq!(c.install, None);
+        assert_eq!(c.text, tr::vd_incompatible());
+        let c = card(Some(Detection::Foreign), false, Job::Idle).unwrap();
+        assert_eq!(c.install, None);
+        // Downloading is never offered next to another program's driver.
+        for job in [Job::Idle, Job::Finished(Outcome::DownloadFailed)] {
+            assert!(card(Some(Detection::Foreign), true, job).unwrap().reuse);
+        }
+    }
+
+    #[test]
+    fn progress_hides_the_button_and_offers_cancel_while_downloading() {
+        let c = card(Some(Detection::Missing), true, Job::Downloading(42)).unwrap();
+        assert!(c.cancel && c.install.is_none());
+        assert!(c.text.contains("42"));
+        let c = card(Some(Detection::Missing), true, Job::WaitingForWindows).unwrap();
+        assert!(!c.cancel && c.install.is_none());
+    }
+
+    #[test]
+    fn failures_explain_themselves_and_offer_a_retry() {
+        for outcome in [
+            Outcome::Cancelled,
+            Outcome::DownloadFailed,
+            Outcome::ChecksumMismatch,
+            Outcome::SignatureInvalid,
+            Outcome::UnexpectedPublisher,
+            Outcome::DriverRejected,
+            Outcome::DeviceFailed,
+            Outcome::Failed,
+        ] {
+            let c = card(Some(Detection::Missing), true, Job::Finished(outcome)).unwrap();
+            assert_eq!(c.text, outcome_message(outcome), "{outcome:?}");
+            assert_eq!(c.install, Some(tr::vd_retry()), "{outcome:?}");
+        }
+        // Cancelling is the user's answer, not a warning.
+        assert!(!card(Some(Detection::Missing), true, Job::Finished(Outcome::Cancelled)).unwrap().warning);
+    }
+
+    #[test]
+    fn success_is_confirmed_by_a_new_detection() {
+        let c = card(Some(Detection::Installed), true, Job::Finished(Outcome::Installed)).unwrap();
+        assert_eq!(c.text, tr::vd_installed_now());
+        // The helper reported success, but Windows does not show the adapter.
+        let c = card(Some(Detection::Missing), true, Job::Finished(Outcome::Installed)).unwrap();
+        assert_eq!(c.install, Some(tr::vd_install()));
+        let c = card(Some(Detection::Missing), true, Job::Finished(Outcome::RestartRequired)).unwrap();
+        assert_eq!(c.text, tr::vd_restart_required());
+        assert_eq!(c.install, None);
+    }
+}

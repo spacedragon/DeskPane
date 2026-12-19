@@ -14,7 +14,8 @@ Plans are not promises. There are no release dates, and order and scope may chan
 | Linux Host | Runs without a desktop. KDE Wayland screen sharing is experimental and uses software encoding. Sharing can start on demand, and the system can restore an earlier consent. See [Linux Host](linux-host.md) | Hardware encoding, X11, single windows, verification with a real SteamOS display |
 | Clipboard | Bidirectional plain-text sync with Windows Hosts | Images, rich text, files, Linux Hosts. Verification of the Windows client with the real system clipboard |
 | Several clients | A Host accepts only one control session at a time. Terminals can run alongside it | Read-only viewing and takeover |
-| Remote applications, local MCP, file transfer, virtual desktops | Not implemented | See below |
+| Virtual display | Windows Hosts with the system service add a dedicated display in the signed-in session on request, using a driver downloaded on demand. See [Virtual Display](virtual-display.md) | Verification on a real computer, macOS and Linux Hosts |
+| Remote applications, local MCP, file transfer, independent remote sessions | Not implemented | See below |
 
 P0 to P5 below are suggested implementation phases. The terminal and headless Linux Host of P1 and the KDE screen sharing of P5 have partly been implemented ahead of time. The rules of P0 for several sessions and control are still to be implemented.
 M1, M2 and M4 in code comments and error messages are early numbers for full-screen video, system audio and single-window capture.
@@ -154,6 +155,8 @@ For single windows, test with two windows of the same application. If the target
 Feasibility of the following two items is verified separately. Record the results by Host platform, system version and available driver, login and concurrent session capabilities. Where support is missing, explain the limit before connecting. A shared desktop must not stand in for an independent login. Switching workspaces on Windows only changes the group of visible windows and is out of scope here.
 
 #### Virtual Display
+
+The Windows part is implemented, see [Virtual Display on Windows Hosts](virtual-display.md).
 
 **Dependencies and suggested scope.** Depends on virtual display support of the platform, target validation of P0, capture per display and mapping of input coordinates. On connecting, record the original layout, add one display with its own resolution to the same login session and stream only that display. Local and remote user still share keyboard and mouse focus, so actions on one side may affect the other.
 

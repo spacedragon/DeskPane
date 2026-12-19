@@ -182,3 +182,18 @@ The Host applies frame-rate priority for `game` itself and ignores `set_video_po
 Tokens are random and expire when the foreground application changes or the client disconnects. The Host stores rules under a digest of client identity, local user and application. It never sends a stable application identifier. A manual lock wins over a saved rule and never edits it. A saved rule wins over detection.
 
 Detection runs in the interactive user session. It checks that the foreground window is on the captured display and matches system media sessions to the foreground application. Idle, reused and pointer-only frames do not count as motion. An unknown game needs sustained rendering plus controller input, a known engine window or directional keys, and is remembered for the rest of the stream. In browsers and known players, motion counts as video unless the user scrolls or playback is paused. This is a heuristic: a busy page can look like video, and tabs of one browser cannot be told apart.
+
+### 8. Virtual Display
+
+`virtual_display` is an optional capability (absent means false). Both peers advertise it, and the Host only when it can offer a dedicated display and accepts desktop input. Shared test vectors do not use these messages yet, because older clients reject unknown message types. See [Virtual Display on Windows Hosts](../docs/virtual-display.md).
+
+- `virtual_display` (client): `{ "mode": { "width": u32, "height": u32, "refresh_hz": u32 } }` to add the display or change its mode, `{ "mode": null }` to remove it. Width and height are even, 640–7680 × 480–4320, refresh 24–240 Hz, at most the pixel rate of 7680 × 4320 at 60 Hz. Accepted only from the client with active, confirmed control. Other clients get a `failed` status with reason `deskpane:vd_controller_only`.
+- `virtual_display_status` (Host): sent after each request, after `welcome` when a display exists, and on every change.
+  - `state`: `unavailable`, `off`, `starting`, `active` or `failed`.
+  - `requested`: the last requested mode, optional.
+  - `actual`: `{ "width", "height", "refresh_millihz" }` as Windows reports it, optional. It matches the request within 0.5 Hz.
+  - `display_id`: the current `DisplayInfo.id` of the display, optional. It can change after a reconnect, so clients follow the newest status and never store it. The Host already selects this display for the session that asked.
+  - `reason`: a `deskpane:vd_*` identifier when unavailable or failed, optional.
+  - `modes`: modes the client may offer, optional.
+
+`refresh_hz` is the display's refresh rate, not the stream frame rate.

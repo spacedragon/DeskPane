@@ -5,7 +5,12 @@
 //! hooks in `main_window.rs` and knows nothing about pipes or services.
 
 use deskpane_i18n as tr;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use deskpane_host::display_driver::{Detection, PINNED, fetch::Step};
+use parking_lot::Mutex;
 
 use deskpane_host::local::{Device, DisconnectTarget, Request, Snapshot};
 use gpui_kit::assets::IconName as LucideIcon;
@@ -19,6 +24,7 @@ use gpui_kit::*;
 
 #[cfg(not(target_os = "linux"))]
 use crate::bridge::NativeBridge;
+use crate::model::display_driver::{self, Job};
 use crate::model::local_host::{HostOwner, Incoming, RoleRouter};
 use crate::platform::local_host::{LocalHostControl, ServiceTask, Status};
 use crate::ui::theme::{format_duration_hms, status_dot, tokens};
@@ -33,6 +39,9 @@ enum Action {
     Service(ServiceTask),
     StartApplication,
     StopApplication,
+    /// Run on their own, see `LocalHostPanel::install_driver`.
+    InstallDisplayDriver,
+    ReuseDisplayDriver,
 }
 
 impl Action {
@@ -50,13 +59,14 @@ impl Action {
                 control.stop_application();
                 Ok(())
             }
+            Self::InstallDisplayDriver | Self::ReuseDisplayDriver => Ok(()),
         }
     }
 }
 
 struct Confirm {
     title: String,
-    detail: &'static str,
+    detail: SharedString,
     button: &'static str,
     danger: bool,
     action: Action,
@@ -74,6 +84,9 @@ pub struct LocalHostPanel {
     busy: bool,
     error: Option<String>,
     confirm: Option<Confirm>,
+    driver: Option<Detection>,
+    driver_job: Arc<Mutex<Job>>,
+    driver_cancel: Arc<AtomicBool>,
     _poll: Task<()>,
 }
 
@@ -84,15 +97,29 @@ impl LocalHostPanel {
         let poll = {
             let control = control.clone();
             cx.spawn(async move |this, cx| {
+                let mut round = 0u32;
                 loop {
+                    // The driver changes rarely and enumerating it costs more.
+                    let driver = round.is_multiple_of(20);
+                    round = round.wrapping_add(1);
                     let control = control.clone();
-                    let status = cx.background_spawn(async move { control.status() }).await;
+                    let (status, detection) = cx
+                        .background_spawn(async move {
+                            (control.status(), driver.then(|| control.display_driver()))
+                        })
+                        .await;
                     // Unsupported platforms start with an empty panel. Avoid waking
                     // and redrawing the Mac client for a Host that cannot run here.
                     if matches!(status.owner, HostOwner::Unsupported) {
                         return;
                     }
-                    if this.update(cx, |this, cx| this.apply(status, cx)).is_err() {
+                    let applied = this.update(cx, |this, cx| {
+                        if let Some(detection) = detection {
+                            this.driver = detection;
+                        }
+                        this.apply(status, cx)
+                    });
+                    if applied.is_err() {
                         return;
                     }
                     cx.background_executor().timer(POLL).await;
@@ -110,6 +137,9 @@ impl LocalHostPanel {
             busy: false,
             error: None,
             confirm: None,
+            driver: None,
+            driver_job: Arc::default(),
+            driver_cancel: Arc::default(),
             _poll: poll,
         }
     }
@@ -388,7 +418,8 @@ impl LocalHostPanel {
                         page.child(self.render_pairing(&s, cx))
                             .child(self.render_devices(&s, cx))
                     })
-                    .child(self.render_owner(cx)),
+                    .child(self.render_owner(cx))
+                    .children(self.render_driver(cx)),
             )
     }
 
@@ -419,7 +450,7 @@ impl LocalHostPanel {
                             (_, false) => this.ask(
                                 Confirm {
                                     title: tr::pause_question().into(),
-                                    detail: tr::pause_detail(),
+                                    detail: tr::pause_detail().into(),
                                     button: tr::disconnect_and_pause(),
                                     danger: true,
                                     action: Action::plain(|_| Request::Pause {}),
@@ -650,7 +681,7 @@ impl LocalHostPanel {
                                     this.ask(
                                         Confirm {
                                             title: tr::allow_terminal_question(&terminal.name, terminal.short_id()),
-                                            detail: tr::allow_terminal_detail(),
+                                            detail: tr::allow_terminal_detail().into(),
                                             button: tr::allow_terminal(),
                                             danger: false,
                                             action: Action::Request(
@@ -670,7 +701,7 @@ impl LocalHostPanel {
                             this.ask(
                                 Confirm {
                                     title: tr::revoke_question(&revoke.name, revoke.short_id()),
-                                    detail: tr::revoke_detail(),
+                                    detail: tr::revoke_detail().into(),
                                     button: tr::revoke_pairing(),
                                     danger: true,
                                     action: Action::Request(
@@ -715,7 +746,7 @@ impl LocalHostPanel {
                             this.ask(
                                 Confirm {
                                     title: tr::update_service_question().into(),
-                                    detail: tr::update_service_detail(),
+                                    detail: tr::update_service_detail().into(),
                                     button: tr::update_service(),
                                     danger: false,
                                     action: Action::Service(ServiceTask::Upgrade),
@@ -732,7 +763,7 @@ impl LocalHostPanel {
                             this.ask(
                                 Confirm {
                                     title: tr::stop_service_question().into(),
-                                    detail: tr::stop_service_detail(),
+                                    detail: tr::stop_service_detail().into(),
                                     button: tr::stop_service(),
                                     danger: true,
                                     action: Action::Service(ServiceTask::Stop),
@@ -748,7 +779,7 @@ impl LocalHostPanel {
                         this.ask(
                             Confirm {
                                 title: tr::uninstall_service_question().into(),
-                                detail: tr::uninstall_service_detail(),
+                                detail: tr::uninstall_service_detail().into(),
                                 button: tr::uninstall_service(),
                                 danger: true,
                                 action: Action::Service(ServiceTask::Uninstall),
@@ -786,6 +817,99 @@ impl LocalHostPanel {
             }))
             .child(div().flex().gap(px(8.0)).children(buttons))
             .into_any_element()
+    }
+
+    /// Downloads and installs the driver on a background thread. Progress
+    /// goes through `driver_job`, which the next poll draws.
+    fn install_driver(&mut self, reuse: bool, cx: &mut Context<Self>) {
+        if self.driver_job.lock().running() || self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        *self.driver_job.lock() = if reuse { Job::WaitingForWindows } else { Job::Downloading(0) };
+        self.driver_cancel.store(false, Ordering::Relaxed);
+        let (control, job, cancel) = (self.control.clone(), self.driver_job.clone(), self.driver_cancel.clone());
+        cx.spawn(async move |this, cx| {
+            let (outcome, detection, status) = cx
+                .background_spawn(async move {
+                    let mut step = |step| {
+                        *job.lock() = match step {
+                            Step::Downloading(percent) => Job::Downloading(percent),
+                            Step::WaitingForWindows => Job::WaitingForWindows,
+                        };
+                    };
+                    let outcome = if reuse {
+                        control.reuse_display_driver()
+                    } else {
+                        control.install_display_driver(&mut step, &cancel)
+                    };
+                    *job.lock() = Job::Finished(outcome);
+                    // Check what Windows actually has now.
+                    (outcome, control.display_driver(), control.status())
+                })
+                .await;
+            tracing::info!(?outcome, "virtual display driver installation finished");
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.driver = detection;
+                this.apply(status, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_driver(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let service = matches!(self.status.owner, HostOwner::Service(_));
+        let job = *self.driver_job.lock();
+        let card_state = display_driver::card(self.driver, service, job)?;
+        let reuse = card_state.reuse;
+        let install = card_state.install.map(|label| {
+            Button::new("local-driver-install")
+                .label(label)
+                .outline()
+                .small()
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let confirm = if reuse {
+                        Confirm {
+                            title: tr::vd_reuse_title().into(),
+                            detail: tr::vd_reuse_detail().into(),
+                            button: tr::vd_reuse(),
+                            danger: false,
+                            action: Action::ReuseDisplayDriver,
+                        }
+                    } else {
+                        Confirm {
+                            title: tr::vd_install_title().into(),
+                            detail: tr::vd_install_detail(PINNED.tag).into(),
+                            button: tr::vd_install(),
+                            danger: false,
+                            action: Action::InstallDisplayDriver,
+                        }
+                    };
+                    this.ask(confirm, cx)
+                }))
+        });
+        let cancel = card_state.cancel.then(|| {
+            self.button("local-driver-cancel", tr::cancel(), cx, |this, cx| {
+                this.driver_cancel.store(true, Ordering::Relaxed);
+                cx.notify();
+            })
+        });
+        Some(
+            card(tr::vd_driver_title())
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(if card_state.warning { tokens::WARNING_FG } else { tokens::MUTED_FG }))
+                        .child(card_state.text),
+                )
+                .when(install.is_some() || cancel.is_some(), |c| {
+                    c.child(div().flex().gap(px(8.0)).children(install).children(cancel))
+                }),
+        )
     }
 
     fn render_controlled(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -977,8 +1101,11 @@ impl LocalHostPanel {
             .label(confirm.button)
             .small()
             .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(confirm) = this.confirm.take() {
-                    this.run(confirm.action, cx);
+                match this.confirm.take().map(|c| c.action) {
+                    Some(Action::InstallDisplayDriver) => this.install_driver(false, cx),
+                    Some(Action::ReuseDisplayDriver) => this.install_driver(true, cx),
+                    Some(action) => this.run(action, cx),
+                    None => {}
                 }
             }));
         Some(
@@ -1012,7 +1139,7 @@ impl LocalHostPanel {
                             div()
                                 .text_size(px(13.0))
                                 .text_color(rgb(tokens::MUTED_FG))
-                                .child(confirm.detail),
+                                .child(confirm.detail.clone()),
                         )
                         .child(
                             div()

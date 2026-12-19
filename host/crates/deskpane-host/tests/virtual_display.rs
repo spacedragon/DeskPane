@@ -1,0 +1,203 @@
+//! The dedicated display through a real session, against the simulated
+//! driver: only the visitor with control may change it, it follows Windows
+//! renaming it, survives a reconnect and is removed after the visitor left.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use deskpane_host::config::{HostStore, PairedClient};
+use deskpane_host::desktop::mock::MockDesktopBackend;
+use deskpane_host::session::{handle_connection, HostRuntime};
+use deskpane_host::virtual_display::mock::MockBackend;
+use deskpane_host::virtual_display::{reason, Manager, MemoryLedger, VirtualDisplays};
+use deskpane_protocol::{
+    read_message, write_message, Capabilities, ControlState, DisplayMode, Hello, MessageBody,
+    VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus, WireMessage,
+};
+use tokio::io::DuplexStream;
+
+struct Host {
+    runtime: Arc<HostRuntime>,
+    vd: Arc<VirtualDisplays>,
+    mock: MockBackend,
+    _dir: tempfile::TempDir,
+}
+
+fn host() -> Host {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut state = store.load_state().unwrap();
+    state.paired_clients.push(PairedClient {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        auth_token: "token".into(),
+        clipboard_enabled: false,
+        terminal_enabled: false,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+    let mock = MockBackend::with(|s| s.owned_config = true);
+    let mut manager = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
+    manager.grace = Duration::ZERO;
+    manager.appear_timeout = Duration::ZERO;
+    let vd = VirtualDisplays::new(manager);
+    let mut rt = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+    rt.virtual_display = Some(vd.clone());
+    Host { runtime: Arc::new(rt), vd, mock, _dir: dir }
+}
+
+async fn connect(host: &Host, virtual_display: bool) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let task = tokio::spawn(handle_connection(server, host.runtime.clone()));
+    let hello = WireMessage::v1(MessageBody::Hello(Hello {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        auth_token: "token".into(),
+        capabilities: Capabilities {
+            virtual_display,
+            control_state: true,
+            diagnostic_ids: true,
+            ..Default::default()
+        },
+        session: None,
+    }));
+    write_message(&mut client, &hello).await.unwrap();
+    let MessageBody::Welcome(welcome) = next(&mut client, |_| true).await else {
+        panic!("no welcome")
+    };
+    assert_eq!(welcome.capabilities.virtual_display, virtual_display);
+    (client, task)
+}
+
+async fn next(client: &mut DuplexStream, want: impl Fn(&MessageBody) -> bool) -> MessageBody {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = read_message(client).await.unwrap().expect("session ended");
+            if want(&msg.body) {
+                return msg.body;
+            }
+        }
+    })
+    .await
+    .expect("timed out")
+}
+
+async fn status(client: &mut DuplexStream, want: impl Fn(&VirtualDisplayStatus) -> bool) -> VirtualDisplayStatus {
+    match next(client, |b| matches!(b, MessageBody::VirtualDisplayStatus(s) if want(s))).await {
+        MessageBody::VirtualDisplayStatus(s) => s,
+        _ => unreachable!(),
+    }
+}
+
+async fn send(client: &mut DuplexStream, body: MessageBody) {
+    write_message(client, &WireMessage::v1(body)).await.unwrap();
+}
+
+async fn request(client: &mut DuplexStream, mode: Option<DisplayMode>) {
+    send(client, MessageBody::VirtualDisplay(VirtualDisplayRequest { mode })).await;
+}
+
+async fn take_control(client: &mut DuplexStream) {
+    send(client, MessageBody::ControlState(ControlState { active: true, reason: "ready".into() })).await;
+}
+
+#[tokio::test]
+async fn only_the_visitor_with_control_can_add_the_display() {
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    let first = status(&mut client, |_| true).await;
+    assert_eq!(first.state, VirtualDisplayState::Off);
+    // Watching only: the request is refused and the driver is untouched.
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    let refused = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
+    assert_eq!(refused.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
+    assert!(host.mock.state().toggles.is_empty());
+
+    take_control(&mut client).await;
+    let mode = DisplayMode::new(2560, 1440, 120);
+    request(&mut client, Some(mode)).await;
+    let active = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    assert!(active.actual.unwrap().matches(&mode));
+    assert_eq!(active.display_id.as_deref(), Some("DISPLAY46"));
+
+    request(&mut client, None).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Off).await;
+    assert!(!host.mock.state().enabled);
+}
+
+#[tokio::test]
+async fn the_four_reference_modes_and_an_unsupported_request() {
+    let host = host();
+    host.mock.state().owned_config = false;
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    for mode in [
+        DisplayMode::new(1920, 1080, 60),
+        DisplayMode::new(2560, 1440, 120),
+        DisplayMode::new(3840, 2160, 60),
+    ] {
+        request(&mut client, Some(mode)).await;
+        let s = status(&mut client, |s| matches!(s.state, VirtualDisplayState::Active | VirtualDisplayState::Failed)).await;
+        assert_eq!(s.state, VirtualDisplayState::Active, "{mode}");
+        assert!(s.actual.unwrap().matches(&mode), "{mode}");
+    }
+    // Not offered without a configuration of DeskPane: refused clearly, and
+    // the display keeps its mode.
+    request(&mut client, Some(DisplayMode::new(3440, 1440, 100))).await;
+    let s = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
+    assert_eq!(s.reason.as_deref(), Some(reason::MODE_UNSUPPORTED));
+    assert!(s.actual.unwrap().matches(&DisplayMode::new(3840, 2160, 60)));
+    assert!(!s.modes.is_empty());
+    // With its own configuration DeskPane adds the mode.
+    host.mock.state().owned_config = true;
+    request(&mut client, Some(DisplayMode::new(3440, 1440, 100))).await;
+    let s = status(&mut client, |s| matches!(s.state, VirtualDisplayState::Active | VirtualDisplayState::Failed)).await;
+    assert_eq!(s.state, VirtualDisplayState::Active);
+    assert!(s.actual.unwrap().matches(&DisplayMode::new(3440, 1440, 100)));
+}
+
+#[tokio::test]
+async fn reconnect_finds_the_renamed_display_restores_the_mode_and_cleanup_follows() {
+    let host = host();
+    let (mut client, task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    let mode = DisplayMode::new(3440, 1440, 100);
+    request(&mut client, Some(mode)).await;
+    let created = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+
+    // The connection drops. The display stays for the grace period.
+    drop(client);
+    task.await.unwrap();
+    let (mut client, task) = connect(&host, true).await;
+    let resumed = status(&mut client, |_| true).await;
+    assert_eq!(resumed.state, VirtualDisplayState::Active);
+    assert_eq!(resumed.display_id, created.display_id);
+
+    // Windows renumbers the display and resets its mode, as measured.
+    host.mock.state().bounce();
+    host.vd.tick().await;
+    let followed = status(&mut client, |s| s.display_id != created.display_id).await;
+    assert_ne!(followed.display_id, created.display_id);
+    assert!(followed.actual.unwrap().matches(&mode), "{followed:?}");
+
+    // The visitor leaves for good: only DeskPane's display goes away.
+    drop(client);
+    task.await.unwrap();
+    host.vd.tick().await;
+    let s = host.mock.state();
+    assert!(!s.enabled && s.ours.is_none());
+    assert_eq!(s.physical, deskpane_host::virtual_display::mock::State::default().physical);
+}
+
+#[tokio::test]
+async fn older_clients_never_see_the_capability() {
+    let host = host();
+    let (mut client, _task) = connect(&host, false).await;
+    take_control(&mut client).await;
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    let MessageBody::Error(e) = next(&mut client, |b| matches!(b, MessageBody::Error(_))).await else {
+        unreachable!()
+    };
+    assert!(!e.fatal);
+    assert!(host.mock.state().toggles.is_empty());
+}

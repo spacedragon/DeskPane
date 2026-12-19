@@ -346,9 +346,49 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
         {
             installed()?
         }
+        // Windows may ask the user to trust the driver publisher meanwhile.
+        _ if role
+            .strip_prefix(crate::role::DISPLAY_DRIVER)
+            .is_some_and(|a| {
+                a == crate::display_driver::windows::REUSE_ARGUMENT
+                    || crate::display_driver::windows::valid_archive_argument(a)
+            }) =>
+        {
+            return Ok((installed()?, 600_000))
+        }
         _ => return Err(denied()),
     };
     Ok((exe, 60_000))
+}
+
+/// Like `elevate`, and returns the exit code of the helper. Cancelling the
+/// UAC prompt is an error with `ERROR_CANCELLED`.
+pub fn elevate_status(parent: HWND, role: &str, installer: &Path) -> Result<u32> {
+    let (exe, timeout) = elevation(role, installer)?;
+    let dir = wide(exe.parent().ok_or_else(denied)?);
+    let path = wide(exe);
+    let verb = wide("runas");
+    // A path argument may contain spaces. Paths never contain quotes.
+    let args = wide(if role.contains(' ') { format!("\"{role}\"") } else { role.to_owned() });
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = zeroed();
+        info.cbSize = size_of_val(&info) as _;
+        info.hwnd = parent;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = path.as_ptr();
+        info.lpParameters = args.as_ptr();
+        info.lpDirectory = dir.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        checked(ShellExecuteExW(&mut info))?;
+        let child = Handle::new(info.hProcess)?;
+        if WaitForSingleObject(child.0, timeout) != WAIT_OBJECT_0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut code = 0;
+        checked(GetExitCodeProcess(child.0, &mut code))?;
+        Ok(code)
+    }
 }
 
 /// Asks the user, through UAC, to run one service role, see `elevation`.
