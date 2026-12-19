@@ -127,9 +127,23 @@ public final class SPSCAudioRingBuffer {
     private var lastOutL: Float = 0.0
     private var lastOutR: Float = 0.0
     private var currentGain: Float
-    // Consumer-owned. Only the network output path opts in.
+    // Extra fill that absorbs the arrival stalls seen on this stream. Consumer-owned.
+    // Only the network output path opts in. Frames are input frames.
     private let networkRecovery: Bool
-    private var recoveryFrames = 0
+    private let stallMarginFrames: Int
+    private let maxStallReserveFrames: Int
+    private var stallReserve = 0
+    /// How far the current stall has cut into the margin, so that it counts once. Cleared
+    /// after a second with the margin intact, by when the drift loop has added the reserve.
+    private var stallShortfall = 0
+    private var marginHeldSeconds = 0.0
+    /// Silence played since the last underrun.
+    private var silentFrames = 0
+    private var lowestFill = Int.max
+    private var lowestFillWindow = 0.0
+    /// `stallReserve` and `lowestFill` from before the current stall, in case it proves
+    /// to be an outage.
+    private var beforeStall = (reserve: 0, lowestFill: Int.max)
     private var isPrimed: Bool
     private var needsFadeIn: Bool
     private var fadeInProgress: Int = 0
@@ -196,6 +210,8 @@ public final class SPSCAudioRingBuffer {
         self.maxDriftRatio = max(0.0, min(0.05, maxDriftRatio))
         self.gainRampDurationSeconds = max(0.0005, gainRampDurationSeconds)
         self.networkRecovery = networkRecovery
+        self.stallMarginFrames = Int(clampedInputRate * 0.006)
+        self.maxStallReserveFrames = Int(clampedInputRate * 0.020)
         self.enableStartupFadeIn = enableStartupFadeIn
 
         let rampFrames = max(1.0, clampedOutputRate * self.gainRampDurationSeconds)
@@ -384,7 +400,13 @@ public final class SPSCAudioRingBuffer {
         prevR = 0.0
         lastOutL = 0.0
         lastOutR = 0.0
-        recoveryFrames = 0
+        stallReserve = 0
+        stallShortfall = 0
+        marginHeldSeconds = 0.0
+        silentFrames = 0
+        lowestFill = Int.max
+        lowestFillWindow = 0.0
+        beforeStall = (0, Int.max)
         isPrimed = primingFrames == 0
         needsFadeIn = enableStartupFadeIn
         fadeInProgress = 0
@@ -517,10 +539,6 @@ public final class SPSCAudioRingBuffer {
         let rawGain = Float(bitPattern: dp_atomic_u32_load_acquire(&atomics.pointee.targetGainBits))
         let targetGain: Float = targetMuted ? 0.0 : rawGain
         let activeTargetFill = Int(dp_atomic_u32_load_acquire(&atomics.pointee.dynamicTargetFillFrames))
-        let effectiveMaxFill = min(
-            capacityFrames - 64,
-            max(maxFillFrames, activeTargetFill + max(targetFillFrames * 2, 1024))
-        )
 
         let w = dp_atomic_u64_load_acquire(&atomics.pointee.writeIndex)
         var r = dp_atomic_u64_load_relaxed(&atomics.pointee.readIndex)
@@ -529,14 +547,14 @@ public final class SPSCAudioRingBuffer {
         // Priming gate: wait until buffer reaches primingFrames before unmuting initial output.
         if !isPrimed {
             if available >= primingFrames {
-                // A catch-up burst already provides more than enough headroom.
-                if available >= targetFillFrames * 2 { recoveryFrames = 0 }
+                keepStallSilence(activeTargetFill: activeTargetFill)
                 isPrimed = true
                 smoothedFillFrames = Double(available)
                 fillIntegrator = 0.0
                 currentDriftAdjustment = 0.0
             } else {
                 lastReadValidAudio = false
+                if silentFrames > 0 { silentFrames += frameCount }
                 writeSilenceAndAdvanceGain(dst: dst, frameCount: frameCount, channelCount: channelCount, targetGain: targetGain)
                 smoothedOutputPeak *= 0.88
                 dp_atomic_u32_store_relaxed(&atomics.pointee.outputPeakBits, smoothedOutputPeak.bitPattern)
@@ -553,19 +571,15 @@ public final class SPSCAudioRingBuffer {
         var crossfadeRemaining: Int = 0
         var crossfadeTotal: Int = 0
 
-        // Following an actual shortage, let the existing bounded drift loop
-        // retain at most one 5 ms packet of margin. Fade over the final second.
-        // Do not add to a larger AV target or delay the first callback.
-        var driftTarget = activeTargetFill
-        if recoveryFrames > 0 {
-            let reserve = min(1, Double(recoveryFrames) / outputSampleRate)
-            recoveryFrames = max(0, recoveryFrames - frameCount)
-            let recoveryTarget = targetFillFrames + Int(inputSampleRate * 0.005 * reserve)
-            driftTarget = max(driftTarget, min(capacityFrames / 2, recoveryTarget))
-        }
+        // The reserve overlaps a larger AV target instead of adding to it.
+        let driftTarget = min(capacityFrames / 2, max(activeTargetFill, targetFillFrames + stallReserve))
+        let effectiveMaxFill = min(
+            capacityFrames - 64,
+            max(maxFillFrames, driftTarget + max(targetFillFrames * 2, 1024))
+        )
 
         if available > effectiveMaxFill {
-            let framesToSkip = max(0, available - activeTargetFill)
+            let framesToSkip = max(0, available - driftTarget)
             if framesToSkip > 0 {
                 crossfadeOldRead = r
                 crossfadeOldPhase = fractionalPhase
@@ -690,9 +704,7 @@ public final class SPSCAudioRingBuffer {
             } else {
                 if !hitUnderrun {
                     hitUnderrun = true
-                    if networkRecovery {
-                        recoveryFrames = Int(outputSampleRate * 6)
-                    }
+                    silentFrames = frameCount - outFrame
                     fadeOutStartL = lastOutL
                     fadeOutStartR = lastOutR
                     underrunDecayIndex = 0
@@ -730,6 +742,14 @@ public final class SPSCAudioRingBuffer {
             writeOutputFrame(dst: dst, frameIndex: outFrame, channelCount: channelCount, left: outL, right: outR)
         }
 
+        if networkRecovery && !hitUnderrun {
+            trackHeadroom(
+                Int(w &- r),
+                activeReserve: driftTarget - targetFillFrames,
+                seconds: Double(frameCount) / outputSampleRate
+            )
+        }
+
         lastReadValidAudio = !hitUnderrun
         lastReadStartIndex = blockStartReadIndex
         lastReadStartPhase = blockStartPhase
@@ -742,6 +762,51 @@ public final class SPSCAudioRingBuffer {
     }
 
     // MARK: - Private Realtime DSP Helpers
+
+    /// Packets that stall still arrive, so the silence played meanwhile leaves the buffer
+    /// fuller by just what it lacked. Keep that level. Draining it back to the base target
+    /// would let the next stall of the same length interrupt the sound again.
+    @inline(__always)
+    private func keepStallSilence(activeTargetFill: Int) {
+        guard silentFrames > 0 else { return }
+        let gained = Int(Double(silentFrames) * nominalRatio)
+        silentFrames = 0
+        if networkRecovery && gained <= maxStallReserveFrames {
+            let reserve = max(stallReserve, activeTargetFill - targetFillFrames)
+            stallReserve = min(maxStallReserveFrames, reserve + gained)
+            lowestFill = Int.max
+            lowestFillWindow = 0.0
+        } else if stallShortfall > 0 {
+            // An outage, which no acceptable latency could bridge. Learn nothing from it.
+            (stallReserve, lowestFill) = beforeStall
+        }
+        stallShortfall = 0
+    }
+
+    /// Raises the reserve when a stall leaves less than the margin, before it can cause an
+    /// underrun. Gives latency back 1 ms at a time after each minute that did not need it.
+    @inline(__always)
+    private func trackHeadroom(_ remaining: Int, activeReserve: Int, seconds: Double) {
+        let shortfall = stallMarginFrames - remaining
+        if shortfall > stallShortfall {
+            if stallShortfall == 0 { beforeStall = (stallReserve, lowestFill) }
+            let reserve = activeReserve + shortfall - stallShortfall
+            stallReserve = max(stallReserve, min(maxStallReserveFrames, reserve))
+            stallShortfall = shortfall
+        }
+        marginHeldSeconds = shortfall > 0 ? 0 : marginHeldSeconds + seconds
+        if marginHeldSeconds >= 1 { stallShortfall = 0 }
+
+        lowestFill = min(lowestFill, remaining)
+        lowestFillWindow += seconds
+        guard lowestFillWindow >= 60.0 else { return }
+        let step = Int(inputSampleRate * 0.001)
+        if lowestFill >= stallMarginFrames + 2 * step {
+            stallReserve = max(0, stallReserve - step)
+        }
+        lowestFill = Int.max
+        lowestFillWindow = 0.0
+    }
 
     @inline(__always)
     private func updateDriftController(availableFrames: Int, outputFrameCount: Int, targetFrames: Int) {
