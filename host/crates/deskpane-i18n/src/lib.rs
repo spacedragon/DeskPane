@@ -1,5 +1,7 @@
-//! Process language is fixed at startup. Tests and unattended roles default to English.
-use std::sync::OnceLock;
+//! The interface language starts from the saved preference and can change while
+//! the program runs. Tests and unattended roles default to English.
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Once;
 
 mod messages;
 pub use messages::*;
@@ -12,14 +14,26 @@ pub enum Language {
     Traditional,
 }
 
-static LANGUAGE: OnceLock<Language> = OnceLock::new();
+static LANGUAGE: AtomicU8 = AtomicU8::new(Language::English as u8);
 
 pub fn current() -> Language {
-    LANGUAGE.get().copied().unwrap_or_default()
+    match LANGUAGE.load(Ordering::Relaxed) {
+        n if n == Language::Simplified as u8 => Language::Simplified,
+        n if n == Language::Traditional as u8 => Language::Traditional,
+        _ => Language::English,
+    }
 }
 
+/// Keep startup initialization idempotent for the Host and its native dialogs.
 pub fn initialize(setting: &str) {
-    LANGUAGE.get_or_init(|| select(setting, preferred_languages()));
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| apply(setting));
+}
+
+/// Re-read the preferred languages when the user returns to Follow system.
+pub fn apply(setting: &str) {
+    let language = select(setting, preferred_languages());
+    LANGUAGE.store(language as u8, Ordering::Relaxed);
 }
 
 fn supported(tag: &str) -> Option<Language> {

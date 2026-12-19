@@ -29,6 +29,9 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 vt100 = "0.18"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+semver = "1"
+webpki-roots = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

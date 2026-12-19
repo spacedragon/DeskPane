@@ -1,4 +1,7 @@
+mod app_settings;
+
 use deskpane_i18n as tr;
+use super::updates::Update;
 use super::preferences::{self, Surface};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -25,7 +28,14 @@ enum SidebarNav {
     LocalHost,
     DeviceDetail,
     CaptureCard,
-    Settings,
+    DeviceSettings,
+    AppSettings,
+}
+
+impl SidebarNav {
+    fn shows_device(self) -> bool {
+        matches!(self, Self::DeviceDetail | Self::CaptureCard | Self::DeviceSettings)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +56,8 @@ pub struct MainWindowView {
     controller: Entity<AppController>,
     local_host: Entity<LocalHostPanel>,
     nav: SidebarNav,
+    update: Update,
+    language_save: app_settings::LanguageSave,
     popover: OpenPopover,
     search_input: Entity<InputState>,
     search_query: String,
@@ -342,6 +354,8 @@ impl MainWindowView {
             controller,
             local_host,
             nav: SidebarNav::DeviceDetail,
+            update: Update::Idle,
+            language_save: app_settings::LanguageSave::Idle,
             popover: OpenPopover::None,
             search_input,
             search_query: String::new(),
@@ -364,9 +378,10 @@ impl MainWindowView {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub fn show_settings(&mut self, cx: &mut Context<Self>) {
-        self.activate_device_action(DeviceAction::Settings, cx);
+        self.nav = SidebarNav::AppSettings;
+        self.popover = OpenPopover::None;
+        cx.notify();
     }
 
     fn activate_device_action(&mut self, action: DeviceAction, cx: &mut Context<Self>) {
@@ -381,7 +396,7 @@ impl MainWindowView {
                 }
             }
             DeviceAction::Settings => {
-                self.nav = SidebarNav::Settings;
+                self.nav = SidebarNav::DeviceSettings;
                 self.popover = OpenPopover::None;
                 cx.notify();
             }
@@ -503,7 +518,7 @@ impl MainWindowView {
             .filter(|h| query.is_empty() || h.host_name.to_lowercase().contains(&query))
             .cloned()
             .collect();
-        let selected_id = ctrl.selected_host_id.clone();
+        let selected_id = ctrl.selected_host_id.as_deref().filter(|_| self.nav.shows_device());
         div()
             .w(px(248.0))
             .flex_shrink_0()
@@ -592,7 +607,7 @@ impl MainWindowView {
                         )
                     })
                     .children(hosts.into_iter().map(|host| {
-                        let is_selected = selected_id.as_deref() == Some(host.host_id.as_str());
+                        let is_selected = selected_id == Some(host.host_id.as_str());
                         let is_online = ctrl.is_host_connected_for(&host.host_id);
                         let is_connecting = ctrl.is_host_connecting_for(&host.host_id);
                         let is_error = ctrl.is_host_error_for(&host.host_id)
@@ -704,6 +719,7 @@ impl MainWindowView {
                 ),
             )
             .child(div().flex_1())
+            .child(app_settings::sidebar_entry(self.nav == SidebarNav::AppSettings, cx, Self::show_settings))
     }
 
     /// Only where this computer can be controlled at all.
@@ -1419,7 +1435,7 @@ impl MainWindowView {
                             .small()
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.nav = SidebarNav::Settings;
+                                this.nav = SidebarNav::DeviceSettings;
                                 cx.notify();
                             })),
                     )
@@ -1905,33 +1921,6 @@ impl MainWindowView {
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
-                    .child(
-                        settings_card()
-                            .child(section_title(LucideIcon::Settings, tr::language())
-                                .child(if ctrl.language_save_failed {
-                                    setting_hint(tr::language_save_failed()).text_color(rgb(tokens::DANGER_FG))
-                                } else {
-                                    setting_hint(tr::restart())
-                                }))
-                            .child(div().flex().flex_wrap().gap_2().children([
-                                ("", tr::system_language()),
-                                ("zh-Hans", tr::simplified()),
-                                ("zh-Hant", tr::traditional()),
-                                ("en", "English"),
-                            ].into_iter().enumerate().map(|(index, (tag, label))| {
-                                Button::new(("language", index))
-                                    .label(label)
-                                    .small()
-                                    .when(tag != ctrl.language(), |b| b.outline())
-                                    .when(tag == ctrl.language(), |b| b.primary())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.controller.update(cx, |c, cx| {
-                                            c.set_language(tag);
-                                            cx.notify();
-                                        });
-                                    }))
-                            }))),
-                    )
                     .child(
                         settings_card()
                             .child(
@@ -2616,7 +2605,8 @@ impl Render for MainWindowView {
                 .child(self.local_host.clone()).into_any_element(),
             SidebarNav::DeviceDetail => self.render_device_detail(window, cx).into_any_element(),
             SidebarNav::CaptureCard => self.render_capture_and_audio_view(cx).into_any_element(),
-            SidebarNav::Settings => self.render_settings_view(cx).into_any_element(),
+            SidebarNav::DeviceSettings => self.render_settings_view(cx).into_any_element(),
+            SidebarNav::AppSettings => self.render_app_settings(cx).into_any_element(),
         };
 
         let content = if let Some(banner) = LocalHostPanel::render_banner(&self.local_host, cx) {
