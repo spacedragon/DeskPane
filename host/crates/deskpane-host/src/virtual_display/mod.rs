@@ -1,0 +1,695 @@
+//! A dedicated extended display for the visitor with control.
+//!
+//! The Host adds one display to the console session, streams it and removes
+//! it again. It only ever enables, changes and disables the display adapter
+//! that DeskPane installed itself, see `docs/virtual-display.md`. Displays of
+//! other programs, the main display and the existing arrangement are never
+//! changed: if adding the display moves any of them, the display is removed.
+//!
+//! The display is found again by its adapter, never by its `DISPLAYn` name,
+//! which Windows renumbers when the display reappears. The requested mode is
+//! restored when Windows resets it.
+
+pub mod mock;
+#[cfg(windows)]
+pub mod windows;
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use deskpane_protocol::{ActualDisplayMode, DisplayMode, VirtualDisplayState, VirtualDisplayStatus};
+
+/// Stable diagnostic IDs. Clients localize them, see `deskpane_i18n`.
+pub mod reason {
+    pub const DRIVER_MISSING: &str = "deskpane:vd_driver_missing";
+    pub const DRIVER_FOREIGN: &str = "deskpane:vd_driver_foreign";
+    pub const DRIVER_BROKEN: &str = "deskpane:vd_driver_broken";
+    pub const SERVICE_REQUIRED: &str = "deskpane:vd_service_required";
+    pub const CONTROLLER_ONLY: &str = "deskpane:vd_controller_only";
+    pub const MODE_UNSUPPORTED: &str = "deskpane:vd_mode_unsupported";
+    pub const MODE_FAILED: &str = "deskpane:vd_mode_failed";
+    pub const LAYOUT_CHANGED: &str = "deskpane:vd_layout_changed";
+    pub const TIMEOUT: &str = "deskpane:vd_timeout";
+    pub const LOST: &str = "deskpane:vd_lost";
+    pub const IN_USE: &str = "deskpane:vd_in_use";
+    pub const FAILED: &str = "deskpane:vd_failed";
+    pub const INVALID: &str = "deskpane:invalid_request";
+}
+
+/// How long a display outlives the connection of its visitor. A reconnect
+/// within this time finds the same display in the same mode.
+pub const GRACE: Duration = Duration::from_secs(60);
+/// The display must appear this soon after its adapter starts.
+pub const APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
+/// A display that vanished while in use is given up after this long.
+pub const LOST_AFTER: Duration = Duration::from_secs(30);
+const RESTORE_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_RESTORES: u32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub reason: &'static str,
+    /// English, for the log only.
+    pub detail: String,
+}
+
+impl Failure {
+    pub fn new(reason: &'static str, detail: impl Into<String>) -> Self {
+        Self { reason, detail: detail.into() }
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Self::new(reason::FAILED, e.to_string())
+    }
+}
+
+/// The state of the display adapter DeskPane installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adapter {
+    /// No adapter of DeskPane. The driver can be installed on this computer.
+    Missing,
+    /// Another program set up the same driver. DeskPane leaves it alone.
+    Foreign,
+    /// The adapter exists but Windows reports a problem other than disabled.
+    Broken,
+    Disabled,
+    Enabled,
+}
+
+/// One active display path, read back from Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The GDI name without `\\.\`, the same as `DisplayInfo::id`. It can
+    /// change whenever the display reappears.
+    pub id: String,
+    /// The monitor device path. Stable for the same connector.
+    pub device_path: String,
+    /// Driven by the adapter of DeskPane.
+    pub ours: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_millihz: u32,
+    pub primary: bool,
+    /// Shares its source with another path, so it duplicates a display.
+    pub cloned: bool,
+}
+
+impl Output {
+    pub fn actual(&self) -> ActualDisplayMode {
+        ActualDisplayMode {
+            width: self.width,
+            height: self.height,
+            refresh_millihz: self.refresh_millihz,
+        }
+    }
+
+    /// Everything the user would notice if it changed.
+    fn placement(&self) -> (&str, i32, i32, u32, u32, u32, bool, bool) {
+        (
+            self.device_path.as_str(),
+            self.x,
+            self.y,
+            self.width,
+            self.height,
+            self.refresh_millihz,
+            self.primary,
+            self.cloned,
+        )
+    }
+}
+
+/// The system side. Every method blocks, so callers run it off async tasks.
+pub trait Backend: Send {
+    fn adapter(&mut self) -> Result<Adapter, Failure>;
+    /// Starts or stops the adapter of DeskPane, which adds or removes its
+    /// display. Never touches any other device.
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), Failure>;
+    fn outputs(&mut self) -> Result<Vec<Output>, Failure>;
+    /// Modes the display with this ID offers now.
+    fn modes(&mut self, id: &str) -> Result<Vec<DisplayMode>, Failure>;
+    /// Changes the mode of this display only, without saving it for others.
+    fn set_mode(&mut self, id: &str, mode: DisplayMode) -> Result<(), Failure>;
+    /// Adds a mode to the driver configuration, but only if DeskPane created
+    /// that configuration and nobody changed it since. `Ok(false)` otherwise.
+    /// The adapter must restart to offer the mode.
+    fn add_mode(&mut self, mode: DisplayMode) -> Result<bool, Failure>;
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Remembers across crashes that DeskPane started its adapter, so that the
+/// next agent can remove a display that nobody uses any more.
+pub trait Ledger: Send {
+    fn enabled(&mut self) -> bool;
+    fn record(&mut self, enabled: bool) -> io::Result<()>;
+}
+
+/// `virtual_display.json` in the protected state directory of the service.
+pub struct FileLedger(pub PathBuf);
+
+impl Ledger for FileLedger {
+    fn enabled(&mut self) -> bool {
+        std::fs::read(&self.0)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v["enabled"].as_bool() == Some(true))
+    }
+
+    fn record(&mut self, enabled: bool) -> io::Result<()> {
+        let tmp = self.0.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::json!({ "enabled": enabled }).to_string())?;
+        std::fs::rename(tmp, &self.0)
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryLedger(pub bool);
+
+impl Ledger for MemoryLedger {
+    fn enabled(&mut self) -> bool {
+        self.0
+    }
+
+    fn record(&mut self, enabled: bool) -> io::Result<()> {
+        self.0 = enabled;
+        Ok(())
+    }
+}
+
+struct Lease {
+    client: String,
+    desired: DisplayMode,
+    output: Output,
+    released: Option<Instant>,
+    missing_since: Option<Instant>,
+    restores: u32,
+    next_restore: Instant,
+}
+
+/// The current display and who asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    /// The visitor whose display it is.
+    pub owner: Option<String>,
+    /// The visitor whose request produced this status, if any.
+    pub requester: Option<String>,
+    pub status: VirtualDisplayStatus,
+}
+
+impl Update {
+    /// Whether the session of `client` should see this status.
+    pub fn concerns(&self, client: &str) -> bool {
+        match (&self.owner, &self.requester) {
+            (Some(owner), _) if owner == client => true,
+            (_, Some(requester)) => requester == client,
+            (None, None) => true,
+            (Some(_), None) => false,
+        }
+    }
+}
+
+pub struct Manager {
+    backend: Box<dyn Backend>,
+    ledger: Box<dyn Ledger>,
+    lease: Option<Lease>,
+    pub grace: Duration,
+    pub appear_timeout: Duration,
+}
+
+fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplayStatus {
+    VirtualDisplayStatus {
+        state,
+        requested: None,
+        actual: None,
+        display_id: None,
+        reason: reason.map(str::to_owned),
+        modes: Vec::new(),
+    }
+}
+
+impl Manager {
+    pub fn new(backend: Box<dyn Backend>, ledger: Box<dyn Ledger>) -> Self {
+        Self {
+            backend,
+            ledger,
+            lease: None,
+            grace: GRACE,
+            appear_timeout: APPEAR_TIMEOUT,
+        }
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        self.lease.as_ref().map(|l| l.client.as_str())
+    }
+
+    /// Removes a display left behind by an agent that ended without cleanup.
+    pub fn recover(&mut self) -> Result<bool, Failure> {
+        if !self.ledger.enabled() {
+            return Ok(false);
+        }
+        tracing::warn!("removing the virtual display of an earlier run");
+        self.teardown()?;
+        Ok(true)
+    }
+
+    /// What a new visitor can expect, without changing anything.
+    pub fn current(&mut self) -> VirtualDisplayStatus {
+        if let Some(lease) = &self.lease {
+            return self.active(lease);
+        }
+        match self.backend.adapter() {
+            Ok(Adapter::Missing) => status(VirtualDisplayState::Unavailable, Some(reason::DRIVER_MISSING)),
+            Ok(Adapter::Foreign) => status(VirtualDisplayState::Unavailable, Some(reason::DRIVER_FOREIGN)),
+            Ok(Adapter::Broken) => status(VirtualDisplayState::Unavailable, Some(reason::DRIVER_BROKEN)),
+            Ok(Adapter::Disabled) => status(VirtualDisplayState::Off, None),
+            // Started by hand, so it is not a display of this application.
+            Ok(Adapter::Enabled) if !self.ledger.enabled() => {
+                status(VirtualDisplayState::Unavailable, Some(reason::IN_USE))
+            }
+            Ok(Adapter::Enabled) => status(VirtualDisplayState::Off, None),
+            Err(f) => status(VirtualDisplayState::Unavailable, Some(f.reason)),
+        }
+    }
+
+    fn active(&self, lease: &Lease) -> VirtualDisplayStatus {
+        let missing = lease.missing_since.is_some();
+        VirtualDisplayStatus {
+            state: if missing { VirtualDisplayState::Starting } else { VirtualDisplayState::Active },
+            requested: Some(lease.desired),
+            actual: (!missing).then(|| lease.output.actual()),
+            display_id: (!missing).then(|| lease.output.id.clone()),
+            reason: None,
+            modes: Vec::new(),
+        }
+    }
+
+    /// Carries out a request of the visitor with control. `None` removes the
+    /// display. The caller has checked that `client` has control.
+    pub fn request(&mut self, client: &str, mode: Option<DisplayMode>, now: Instant) -> VirtualDisplayStatus {
+        let Some(mode) = mode else {
+            return match self.teardown() {
+                Ok(()) => status(VirtualDisplayState::Off, None),
+                Err(f) => {
+                    tracing::warn!("virtual display removal failed: {}", f.detail);
+                    status(VirtualDisplayState::Failed, Some(f.reason))
+                }
+            };
+        };
+        if mode.validate().is_err() {
+            let mut s = status(VirtualDisplayState::Failed, Some(reason::INVALID));
+            s.requested = Some(mode);
+            return s;
+        }
+        match self.apply(client, mode, now) {
+            Ok(s) => s,
+            Err((f, modes)) => {
+                tracing::warn!(%mode, reason = f.reason, "virtual display request failed: {}", f.detail);
+                let mut s = match &self.lease {
+                    // The display of the visit stays in its previous mode.
+                    Some(lease) => {
+                        let mut s = self.active(lease);
+                        s.state = VirtualDisplayState::Failed;
+                        s
+                    }
+                    None => status(VirtualDisplayState::Failed, None),
+                };
+                s.reason = Some(f.reason.to_owned());
+                s.requested = Some(mode);
+                s.modes = modes;
+                s
+            }
+        }
+    }
+
+    fn apply(
+        &mut self,
+        client: &str,
+        mode: DisplayMode,
+        now: Instant,
+    ) -> Result<VirtualDisplayStatus, (Failure, Vec<DisplayMode>)> {
+        let plain = |f: Failure| (f, Vec::new());
+        let existing = self.lease.is_some() && self.ledger.enabled();
+        if !existing {
+            match self.backend.adapter().map_err(plain)? {
+                Adapter::Missing => return Err(plain(Failure::new(reason::DRIVER_MISSING, "no adapter"))),
+                Adapter::Foreign => return Err(plain(Failure::new(reason::DRIVER_FOREIGN, "foreign adapter"))),
+                Adapter::Broken => return Err(plain(Failure::new(reason::DRIVER_BROKEN, "adapter problem"))),
+                Adapter::Enabled if !self.ledger.enabled() => {
+                    return Err(plain(Failure::new(reason::IN_USE, "adapter started outside DeskPane")))
+                }
+                Adapter::Enabled | Adapter::Disabled => {}
+            }
+        }
+        // Everything that is not ours must look the same afterwards.
+        let baseline: Vec<Output> = self
+            .backend
+            .outputs()
+            .map_err(plain)?
+            .into_iter()
+            .filter(|o| !o.ours)
+            .collect();
+        let created = !existing;
+        if created {
+            // Recorded first, so a crash in between still cleans up.
+            self.ledger.record(true).map_err(|e| plain(e.into()))?;
+            if let Err(f) = self.backend.set_enabled(true) {
+                let _ = self.teardown();
+                return Err(plain(f));
+            }
+        }
+        let undo = |this: &mut Self, f: Failure, modes: Vec<DisplayMode>| {
+            if created {
+                if let Err(e) = this.teardown() {
+                    tracing::error!("virtual display cleanup failed: {}", e.detail);
+                }
+            }
+            (f, modes)
+        };
+        let mut output = match self.wait_for_output() {
+            Ok(o) => o,
+            Err(f) => return Err(undo(self, f, Vec::new())),
+        };
+        if let Err(f) = self.protect(&baseline) {
+            return Err(undo(self, f, Vec::new()));
+        }
+        let mut offered = self.backend.modes(&output.id).unwrap_or_default();
+        if !offered.contains(&mode) {
+            match self.backend.add_mode(mode) {
+                Ok(true) => {
+                    tracing::info!(%mode, "restarting the virtual display to offer a new mode");
+                    let restarted = self
+                        .backend
+                        .set_enabled(false)
+                        .and_then(|()| self.backend.set_enabled(true))
+                        .and_then(|()| self.wait_for_output());
+                    output = match restarted {
+                        Ok(o) => o,
+                        Err(f) => {
+                            // The display of an earlier request is gone now too.
+                            if !created {
+                                let _ = self.teardown();
+                            }
+                            return Err(undo(self, f, Vec::new()));
+                        }
+                    };
+                    if let Err(f) = self.protect(&baseline) {
+                        if !created {
+                            let _ = self.teardown();
+                        }
+                        return Err(undo(self, f, Vec::new()));
+                    }
+                    offered = self.backend.modes(&output.id).unwrap_or_default();
+                }
+                Ok(false) => {}
+                Err(f) => tracing::warn!("cannot add a mode: {}", f.detail),
+            }
+        }
+        if !offered.contains(&mode) {
+            let f = Failure::new(reason::MODE_UNSUPPORTED, format!("{mode} is not offered"));
+            return Err(undo(self, f, offered));
+        }
+        if let Err(f) = self.backend.set_mode(&output.id, mode) {
+            return Err(undo(self, Failure::new(reason::MODE_FAILED, f.detail), offered));
+        }
+        let all = match self.backend.outputs() {
+            Ok(all) => all,
+            Err(f) => return Err(undo(self, f, offered)),
+        };
+        if let Some(now_ours) = all.iter().find(|o| o.ours) {
+            output = now_ours.clone();
+        }
+        if !output.actual().matches(&mode) {
+            let f = Failure::new(reason::MODE_FAILED, format!("read back {:?}", output.actual()));
+            return Err(undo(self, f, offered));
+        }
+        if let Err(f) = self.protect(&baseline) {
+            return Err(undo(self, f, offered));
+        }
+        if let Some(previous) = self.lease.as_ref().filter(|l| l.client != client) {
+            tracing::info!(from = %previous.client, to = %client, "virtual display handed to the new controller");
+        }
+        self.lease = Some(Lease {
+            client: client.to_owned(),
+            desired: mode,
+            output,
+            released: None,
+            missing_since: None,
+            restores: 0,
+            next_restore: now,
+        });
+        let mut s = self.active(self.lease.as_ref().expect("lease"));
+        s.modes = offered;
+        Ok(s)
+    }
+
+    fn wait_for_output(&mut self) -> Result<Output, Failure> {
+        let deadline = Instant::now() + self.appear_timeout;
+        loop {
+            let outputs = self.backend.outputs()?;
+            let ours: Vec<_> = outputs.into_iter().filter(|o| o.ours).collect();
+            match ours.as_slice() {
+                [one] => return Ok(one.clone()),
+                [] => {}
+                _ => return Err(Failure::new(reason::FAILED, "more than one display on the adapter")),
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::new(reason::TIMEOUT, "the display did not appear"));
+            }
+            self.backend.pause(Duration::from_millis(250));
+        }
+    }
+
+    /// The main display, the other displays and their arrangement are as
+    /// before, and the new display only extends the desktop.
+    fn protect(&mut self, baseline: &[Output]) -> Result<(), Failure> {
+        let all = self.backend.outputs()?;
+        let (ours, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|o| o.ours);
+        if let Some(o) = ours.iter().find(|o| o.primary || o.cloned) {
+            return Err(Failure::new(
+                reason::LAYOUT_CHANGED,
+                format!("the new display is primary={} cloned={}", o.primary, o.cloned),
+            ));
+        }
+        let mut before: Vec<_> = baseline.iter().map(Output::placement).collect();
+        let mut after: Vec<_> = others.iter().map(Output::placement).collect();
+        before.sort();
+        after.sort();
+        if before != after {
+            return Err(Failure::new(reason::LAYOUT_CHANGED, format!("{before:?} became {after:?}")));
+        }
+        Ok(())
+    }
+
+    fn teardown(&mut self) -> Result<(), Failure> {
+        self.lease = None;
+        if self.ledger.enabled() {
+            self.backend.set_enabled(false)?;
+            self.ledger.record(false)?;
+        }
+        Ok(())
+    }
+
+    /// The visitor disconnected. Its display stays for `grace`.
+    pub fn release(&mut self, client: &str, now: Instant) {
+        if let Some(lease) = self.lease.as_mut().filter(|l| l.client == client) {
+            lease.released.get_or_insert(now);
+        }
+    }
+
+    /// The same visitor is back. Returns its display, if any.
+    pub fn resume(&mut self, client: &str) -> Option<VirtualDisplayStatus> {
+        let lease = self.lease.as_mut().filter(|l| l.client == client)?;
+        lease.released = None;
+        let lease = self.lease.as_ref()?;
+        Some(self.active(lease))
+    }
+
+    /// Follows the display when Windows renumbers or resets it, restores the
+    /// requested mode and removes displays nobody came back for. Returns the
+    /// new status if anything changed.
+    pub fn tick(&mut self, now: Instant) -> Option<VirtualDisplayStatus> {
+        let lease = self.lease.as_ref()?;
+        if lease.released.is_some_and(|at| now.saturating_duration_since(at) >= self.grace) {
+            tracing::info!(client = %lease.client, "removing the virtual display after the visitor left");
+            return Some(match self.teardown() {
+                Ok(()) => status(VirtualDisplayState::Off, None),
+                Err(f) => status(VirtualDisplayState::Failed, Some(f.reason)),
+            });
+        }
+        let outputs = match self.backend.outputs() {
+            Ok(o) => o,
+            Err(f) => {
+                tracing::debug!("cannot read displays: {}", f.detail);
+                return None;
+            }
+        };
+        let ours = outputs.into_iter().find(|o| o.ours);
+        let lease = self.lease.as_mut()?;
+        let Some(found) = ours else {
+            let since = *lease.missing_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= LOST_AFTER {
+                tracing::warn!("the virtual display did not come back");
+                return Some(match self.teardown() {
+                    Ok(()) => status(VirtualDisplayState::Failed, Some(reason::LOST)),
+                    Err(f) => status(VirtualDisplayState::Failed, Some(f.reason)),
+                });
+            }
+            return (since == now).then(|| {
+                let lease = self.lease.as_ref().expect("lease");
+                self.active(lease)
+            });
+        };
+        let returned = lease.missing_since.take().is_some();
+        let renamed = found.id != lease.output.id;
+        if renamed {
+            tracing::info!(from = %lease.output.id, to = %found.id, "the virtual display reappeared under a new name");
+        }
+        let mut changed = returned || renamed || found.actual() != lease.output.actual();
+        lease.output = found;
+        if returned {
+            lease.restores = 0;
+        }
+        if !lease.output.actual().matches(&lease.desired)
+            && lease.restores < MAX_RESTORES
+            && now >= lease.next_restore
+        {
+            lease.restores += 1;
+            lease.next_restore = now + RESTORE_INTERVAL;
+            let (id, desired) = (lease.output.id.clone(), lease.desired);
+            tracing::info!(%desired, "restoring the mode of the virtual display");
+            match self.backend.set_mode(&id, desired) {
+                Ok(()) => {
+                    if let Ok(Some(again)) = self.backend.outputs().map(|o| o.into_iter().find(|o| o.ours)) {
+                        let lease = self.lease.as_mut()?;
+                        lease.output = again;
+                        changed = true;
+                    }
+                }
+                Err(f) => tracing::warn!("restoring the mode failed: {}", f.detail),
+            }
+        }
+        changed.then(|| {
+            let lease = self.lease.as_ref().expect("lease");
+            self.active(lease)
+        })
+    }
+
+    /// The agent stops. Removes the display of this application.
+    pub fn shutdown(&mut self) {
+        if let Err(f) = self.teardown() {
+            tracing::error!("virtual display cleanup at shutdown failed: {}", f.detail);
+        }
+    }
+}
+
+/// The manager shared by all sessions of one Host, with updates for them.
+pub struct VirtualDisplays {
+    manager: Arc<Mutex<Manager>>,
+    updates: tokio::sync::watch::Sender<Update>,
+}
+
+impl VirtualDisplays {
+    pub fn new(mut manager: Manager) -> Arc<Self> {
+        if let Err(f) = manager.recover() {
+            tracing::error!("cannot remove an earlier virtual display: {}", f.detail);
+        }
+        let first = Update { owner: None, requester: None, status: manager.current() };
+        Arc::new(Self {
+            manager: Arc::new(Mutex::new(manager)),
+            updates: tokio::sync::watch::channel(first).0,
+        })
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Update> {
+        self.updates.subscribe()
+    }
+
+    async fn run<T: Send + 'static>(&self, work: impl FnOnce(&mut Manager) -> T + Send + 'static) -> T {
+        let manager = self.manager.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = manager.lock().unwrap_or_else(|p| p.into_inner());
+            work(&mut guard)
+        })
+        .await
+        .expect("virtual display task panicked")
+    }
+
+    fn publish(&self, owner: Option<String>, requester: Option<String>, status: VirtualDisplayStatus) {
+        self.updates.send_replace(Update { owner, requester, status });
+    }
+
+    pub async fn current(&self) -> VirtualDisplayStatus {
+        self.run(|m| m.current()).await
+    }
+
+    pub async fn request(&self, client: String, mode: Option<DisplayMode>) -> VirtualDisplayStatus {
+        let requester = client.clone();
+        let (owner, status) = self
+            .run(move |m| {
+                let s = m.request(&client, mode, Instant::now());
+                (m.owner().map(str::to_owned), s)
+            })
+            .await;
+        self.publish(owner, Some(requester), status.clone());
+        status
+    }
+
+    /// Tells everyone a request is being carried out.
+    pub fn starting(&self, client: &str, mode: Option<DisplayMode>) {
+        let mut s = status(VirtualDisplayState::Starting, None);
+        s.requested = mode;
+        let owner = self.updates.borrow().owner.clone();
+        self.publish(owner, Some(client.to_owned()), s);
+    }
+
+    pub async fn release(&self, client: String) {
+        self.run(move |m| m.release(&client, Instant::now())).await;
+    }
+
+    pub async fn resume(&self, client: String) -> Option<VirtualDisplayStatus> {
+        self.run(move |m| m.resume(&client)).await
+    }
+
+    /// Call about once a second for the lifetime of the Host.
+    pub async fn tick(&self) {
+        if let Some((owner, status)) = self
+            .run(|m| m.tick(Instant::now()).map(|s| (m.owner().map(str::to_owned), s)))
+            .await
+        {
+            self.publish(owner, None, status);
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.run(|m| m.shutdown()).await;
+        self.publish(None, None, status(VirtualDisplayState::Off, None));
+    }
+
+    /// Runs `tick` until the returned task is aborted.
+    pub fn spawn_ticker(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(1));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                every.tick().await;
+                this.tick().await;
+            }
+        })
+    }
+}
+
+/// The status a session reports before its visitor asks for anything.
+pub fn unavailable(reason: &str) -> VirtualDisplayStatus {
+    status(VirtualDisplayState::Unavailable, Some(reason))
+}
+
+#[cfg(test)]
+mod tests;

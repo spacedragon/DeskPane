@@ -90,6 +90,7 @@ pub enum HostClientEvent {
     },
     DisplayStateChanged(DisplayState),
     ControlStateChanged(WireControlState),
+    VirtualDisplayStatus(deskpane_protocol::VirtualDisplayStatus),
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
     VideoStreamStatus(VideoStreamStatus),
@@ -288,6 +289,7 @@ impl HostSessionClient {
                     desktop_input: true,
                     hevc_recovery: true,
                     video_policy: true,
+                    virtual_display: true,
                     ..Capabilities::default()
                 }
             } else {
@@ -523,6 +525,9 @@ impl HostSessionClient {
                                     }
                                     MessageBody::ControlState(cs) => {
                                         emit(HostClientEvent::ControlStateChanged(cs)).await;
+                                    }
+                                    MessageBody::VirtualDisplayStatus(status) => {
+                                        emit(HostClientEvent::VirtualDisplayStatus(status)).await;
                                     }
                                     MessageBody::ClipboardUpdate(cu) => {
                                         emit(HostClientEvent::ClipboardUpdate(cu)).await;

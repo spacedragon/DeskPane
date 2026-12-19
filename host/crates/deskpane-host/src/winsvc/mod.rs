@@ -138,6 +138,14 @@ fn run(role: &Role) -> Result<()> {
             let id = uuid::Uuid::parse_str(id).map_err(|_| denied())?;
             ui::review::show(id.to_string(), true)
         }
+        Role::DisplayDriver(path) if admin() && installed_program()? => {
+            if !crate::display_driver::windows::valid_archive_argument(path) {
+                return Err(denied());
+            }
+            // The application turns the code into a message.
+            let outcome = crate::display_driver::windows::run_install(std::path::Path::new(path));
+            std::process::exit(outcome.code() as i32)
+        }
         Role::AllowTerminal(id) if admin() && installed_program()? => {
             if !valid_device_id(id) {
                 return Err(denied());

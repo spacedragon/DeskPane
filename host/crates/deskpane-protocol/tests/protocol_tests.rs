@@ -589,3 +589,90 @@ fn opt_in_scene_and_pcm_messages_are_bounded_and_legacy_safe() {
     h.data_shards = 2;
     assert!(!h.valid_audio(960));
 }
+
+mod virtual_display {
+    use deskpane_protocol::{
+        ActualDisplayMode, Capabilities, DisplayMode, MessageBody, VirtualDisplayRequest,
+        VirtualDisplayState, VirtualDisplayStatus, WireMessage,
+    };
+
+    fn roundtrip(json: &str) -> WireMessage {
+        let parsed: WireMessage = serde_json::from_str(json).unwrap();
+        parsed.validate().unwrap();
+        let back: serde_json::Value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(back, serde_json::from_str::<serde_json::Value>(json).unwrap());
+        parsed
+    }
+
+    #[test]
+    fn request_and_status_have_a_stable_wire_form() {
+        let create = roundtrip(
+            r#"{"version":1,"type":"virtual_display","payload":{"mode":{"width":3440,"height":1440,"refresh_hz":100}}}"#,
+        );
+        assert_eq!(
+            create.body,
+            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(DisplayMode::new(3440, 1440, 100)) })
+        );
+        let remove = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null}}"#);
+        assert_eq!(remove.body, MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: None }));
+        let status = roundtrip(
+            r#"{"version":1,"type":"virtual_display_status","payload":{"state":"active","requested":{"width":2560,"height":1440,"refresh_hz":120},"actual":{"width":2560,"height":1440,"refresh_millihz":120000},"display_id":"DISPLAY57","modes":[{"width":1920,"height":1080,"refresh_hz":60}]}}"#,
+        );
+        let MessageBody::VirtualDisplayStatus(VirtualDisplayStatus { state, actual: Some(actual), requested: Some(requested), .. }) = status.body else {
+            panic!("status")
+        };
+        assert_eq!(state, VirtualDisplayState::Active);
+        assert!(actual.matches(&requested));
+        // Older clients never see the capability, newer ones default to false.
+        let caps: Capabilities = serde_json::from_str(
+            r#"{"keyboard":true,"mouse_absolute":true,"mouse_relative":false,"clipboard_text":true}"#,
+        )
+        .unwrap();
+        assert!(!caps.virtual_display);
+        assert!(!serde_json::to_string(&caps).unwrap().contains("virtual_display"));
+    }
+
+    #[test]
+    fn the_four_reference_modes_are_valid_and_parse() {
+        for (text, mode) in [
+            ("1920x1080@60", DisplayMode::new(1920, 1080, 60)),
+            ("2560 × 1440 @ 120 Hz", DisplayMode::new(2560, 1440, 120)),
+            ("3440x1440@100", DisplayMode::new(3440, 1440, 100)),
+            ("3840X2160@60hz", DisplayMode::new(3840, 2160, 60)),
+        ] {
+            assert_eq!(DisplayMode::parse(text), Some(mode), "{text}");
+            assert!(mode.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn out_of_range_modes_are_rejected_before_they_reach_the_host() {
+        for mode in [
+            DisplayMode::new(0, 1080, 60),
+            DisplayMode::new(1921, 1080, 60),
+            DisplayMode::new(1920, 1080, 0),
+            DisplayMode::new(1920, 1080, 241),
+            DisplayMode::new(8192, 4320, 60),
+            DisplayMode::new(7680, 4320, 120),
+        ] {
+            assert!(mode.validate().is_err(), "{mode}");
+            let msg = WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode) }));
+            assert!(msg.validate().is_err(), "{mode}");
+        }
+        for text in ["", "1920x1080", "1920@60", "axb@c", "1920x1080@60.5", "-1920x1080@60"] {
+            assert_eq!(DisplayMode::parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn readback_distinguishes_fractional_refresh_rates() {
+        let requested = DisplayMode::new(1920, 1080, 60);
+        let exact = ActualDisplayMode { width: 1920, height: 1080, refresh_millihz: 60_000 };
+        let ntsc = ActualDisplayMode { width: 1920, height: 1080, refresh_millihz: 59_940 };
+        let other = ActualDisplayMode { width: 1920, height: 1080, refresh_millihz: 59_000 };
+        assert!(exact.matches(&requested));
+        assert!(ntsc.matches(&requested));
+        assert!(!other.matches(&requested));
+        assert!(!ActualDisplayMode { width: 2560, ..exact }.matches(&requested));
+    }
+}

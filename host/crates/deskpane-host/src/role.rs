@@ -9,6 +9,8 @@ use std::ffi::OsString;
 pub const ALLOW_TERMINAL: &str = "--allow-terminal=";
 /// Followed by the identity of a pending pairing request.
 pub const REVIEW: &str = "--review=";
+/// Followed by the path of the downloaded display driver archive.
+pub const DISPLAY_DRIVER: &str = "--display-driver=";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
@@ -38,6 +40,8 @@ pub enum Role {
     Review(String),
     /// Confirmation of terminal permission for one paired device.
     AllowTerminal(String),
+    /// Checks and installs the downloaded virtual display driver.
+    DisplayDriver(String),
 }
 
 impl Role {
@@ -63,6 +67,8 @@ impl Role {
                     Self::Review(id.into())
                 } else if let Some(id) = arg.strip_prefix(ALLOW_TERMINAL) {
                     Self::AllowTerminal(id.into())
+                } else if let Some(path) = arg.strip_prefix(DISPLAY_DRIVER) {
+                    Self::DisplayDriver(path.into())
                 } else {
                     Self::App
                 }
@@ -93,6 +99,7 @@ impl Role {
             Self::Resume => "--resume".into(),
             Self::Review(id) => format!("{REVIEW}{id}"),
             Self::AllowTerminal(id) => format!("{ALLOW_TERMINAL}{id}"),
+            Self::DisplayDriver(path) => format!("{DISPLAY_DRIVER}{path}"),
         }
     }
 
@@ -179,6 +186,7 @@ mod tests {
             Role::Resume,
             Role::Review(id.clone()),
             Role::AllowTerminal(id),
+            Role::DisplayDriver(r"C:\Users\A B\AppData\Local\Temp\x.zip".into()),
         ] {
             assert_eq!(Role::parse(Some(&role.argument())), role);
         }

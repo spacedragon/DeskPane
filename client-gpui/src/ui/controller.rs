@@ -113,6 +113,12 @@ pub struct AppController {
     pub host_scene: bool,
     /// Foreground application on the Host, while its rule can be edited.
     pub app_scene: Option<AppScene>,
+    /// The Host can add a dedicated display for this visit.
+    pub host_virtual_display: bool,
+    /// Last report about that display.
+    pub virtual_display: Option<deskpane_protocol::VirtualDisplayStatus>,
+    /// The display ID this client last followed, which Windows can change.
+    followed_virtual_id: Option<String>,
     /// This end and the Host each confirm that the current path is a LAN path.
     local_pcm: bool,
     remote_pcm: bool,
@@ -285,6 +291,9 @@ impl AppController {
             host_video_policy: false,
             host_scene: false,
             app_scene: None,
+            host_virtual_display: false,
+            virtual_display: None,
+            followed_virtual_id: None,
             local_pcm: false,
             remote_pcm: false,
             audio_stream_id: BROADCAST_STREAM_ID,
@@ -1450,6 +1459,9 @@ impl AppController {
                 self.mode_classifier.use_host(self.host_scene);
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
+                self.host_virtual_display = welcome.capabilities.virtual_display;
+                self.virtual_display = None;
+                self.followed_virtual_id = None;
                 self.host_supports_video_stream =
                     self.desktop_access.available && transport == TransportKind::Iroh && welcome.capabilities.video_stream;
                 self.host_supports_audio_stream =
@@ -1577,7 +1589,8 @@ impl AppController {
                 }
             }
             HostClientEvent::DisplayStateChanged(ds) => {
-                if self.selected_display_id != ds.selected_display_id {
+                let moved = self.selected_display_id != ds.selected_display_id;
+                if moved {
                     self.preview_display = None;
                 }
                 self.remote_displays = ds.displays.clone();
@@ -1587,6 +1600,31 @@ impl AppController {
                 self.selected_display_id = ds.selected_display_id;
                 let msgs = self.input_controller.release_all("display_changed");
                 self.host_client.send_batch(msgs);
+                // The Host chose another display, such as the virtual one or
+                // the main display after it was removed: stream that one.
+                if moved && self.video_router.network_video_active {
+                    let start_audio = self.host_supports_audio_stream && !self.video_router.network_audio_active;
+                    self.start_active_network_video_stream(start_audio);
+                }
+            }
+            HostClientEvent::VirtualDisplayStatus(status) => {
+                use deskpane_protocol::VirtualDisplayState as State;
+                let follow = (status.state == State::Active).then(|| status.display_id.clone()).flatten();
+                if let Some(id) = follow.filter(|id| self.followed_virtual_id.as_ref() != Some(id)) {
+                    self.followed_virtual_id = Some(id.clone());
+                    if self.selected_display_id.as_ref() != Some(&id) && self.remote_displays.iter().any(|d| d.id == id) {
+                        self.follow_remote_display(id);
+                    }
+                }
+                if matches!(status.state, State::Off | State::Unavailable) {
+                    self.followed_virtual_id = None;
+                }
+                if status.state == State::Failed
+                    && let Some(reason) = status.reason.as_deref()
+                {
+                    self.push_session_toast(NoticeLevel::Warning, tr::peer_message(reason).to_owned());
+                }
+                self.virtual_display = Some(status);
             }
             HostClientEvent::ControlStateChanged(cs) => {
                 if !cs.active {
@@ -1844,6 +1882,8 @@ impl AppController {
                     self.clear_preview();
                 }
                 self.app_scene = None;
+                self.virtual_display = None;
+                self.followed_virtual_id = None;
                 self.record_active_session_history();
                 self.last_disconnect_at = Some(Instant::now());
                 let is_manual = self.manual_disconnect;
@@ -2578,6 +2618,29 @@ impl AppController {
             self.teardown_network_media_streams(had_video, had_audio, "switch_to_local_device");
         }
         self.activate_preview();
+    }
+
+    /// Streams a display the Host chose for this visit, without saving it
+    /// as the preferred display: its ID only lives as long as the display.
+    fn follow_remote_display(&mut self, display_id: String) {
+        self.clear_preview();
+        self.selected_display_id = Some(display_id.clone());
+        self.host_client
+            .send(WireMessage::v1(MessageBody::SelectDisplay(SelectDisplay { display_id })));
+        if self.video_router.network_video_active {
+            let start_audio = self.host_supports_audio_stream && !self.video_router.network_audio_active;
+            self.start_active_network_video_stream(start_audio);
+        }
+    }
+
+    /// Asks the Host for its dedicated display in `mode`, or to remove it.
+    pub fn request_virtual_display(&mut self, mode: Option<deskpane_protocol::DisplayMode>) {
+        if !self.host_virtual_display || !self.host_link().is_connected() {
+            return;
+        }
+        self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
+            deskpane_protocol::VirtualDisplayRequest { mode },
+        )));
     }
 
     pub fn select_remote_display(&mut self, host_id: &str, display_id: String) {

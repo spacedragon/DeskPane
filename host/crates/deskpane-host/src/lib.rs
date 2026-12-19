@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod cli;
 pub mod config;
 pub mod desktop;
+pub mod display_driver;
 pub mod elevation;
 pub mod input_state;
 pub mod iroh_server;
@@ -21,6 +22,7 @@ pub mod service_clipboard;
 pub mod session;
 pub mod terminal;
 pub mod video_stream;
+pub mod virtual_display;
 #[cfg(any(windows, test))]
 #[path = "winsvc/model.rs"]
 mod winsvc_model;

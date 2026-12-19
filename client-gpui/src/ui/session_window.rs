@@ -14,6 +14,7 @@ use gpui_kit::*;
 
 use crate::bridge::display::video_surface;
 use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, ScaleMode};
+use crate::model::virtual_display;
 use crate::model::viewport::{PointF, SizeF, effective_video_rect, normalized_video_point};
 use crate::sync::{EffectiveSyncMode, SyncModePolicy};
 use crate::ui::controller::{AppController, NoticeLevel};
@@ -89,6 +90,7 @@ pub struct SessionWindowView {
     canvas_size: SizeF,
     corner: corner::Corner,
     saved_hud: bool,
+    vd_choice: Option<virtual_display::Choice>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -256,6 +258,7 @@ impl SessionWindowView {
             canvas_size,
             corner: Default::default(),
             saved_hud,
+            vd_choice: None,
             _subscriptions: vec![
                 ctrl_obs,
                 bright_sub,
@@ -988,6 +991,9 @@ impl SessionWindowView {
                             )),
                     )
             })
+            .when(ctrl.host_virtual_display && host_connected, |panel| {
+                panel.child(self.virtual_display_section(cx))
+            })
             // Video source
             .child(
                 div()
@@ -1692,6 +1698,109 @@ impl SessionWindowView {
                             })),
                     )
                 },
+            )
+    }
+
+    /// The Host's dedicated virtual display: size and refresh-rate chips.
+    fn virtual_display_section(&self, cx: &Context<Self>) -> Div {
+        use deskpane_protocol::VirtualDisplayState as State;
+        let ctrl = self.controller.read(cx);
+        let status = ctrl.virtual_display.as_ref();
+        let controlling = ctrl.effective_control_state() == ControlState::Controlling;
+        let state = status.map(|s| s.state);
+        let busy = state == Some(State::Starting);
+        let shown = matches!(state, Some(State::Active | State::Starting));
+        // Until the user picks chips, show the mode the Host last applied.
+        let choice = self
+            .vd_choice
+            .or_else(|| {
+                status
+                    .and_then(|s| s.requested.as_ref())
+                    .and_then(virtual_display::Choice::from_mode)
+            })
+            .unwrap_or_default();
+        let sizes = virtual_display::SIZES.chunks(4).enumerate().fold(
+            div().flex().flex_col().gap(px(4.)),
+            |column, (row, chunk)| {
+                column.child(chunk.iter().enumerate().fold(
+                    div().flex().gap(px(4.)),
+                    |line, (offset, (_, _, label))| {
+                        let index = row * 4 + offset;
+                        line.child(
+                            hud_choice(("vd-size", index), (*label).to_owned(), label, choice.size == index)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.vd_choice = Some(virtual_display::Choice { size: index, ..choice });
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                ))
+            },
+        );
+        let rates = virtual_display::RATES.iter().enumerate().fold(
+            div().flex().gap(px(4.)),
+            |line, (index, (_, label))| {
+                line.child(
+                    hud_choice(("vd-rate", index), format!("{label} Hz"), label, choice.rate == index)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.vd_choice = Some(virtual_display::Choice { rate: index, ..choice });
+                            cx.notify();
+                        })),
+                )
+            },
+        );
+        let mode = choice.mode();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(12.)).text_color(rgb(0xA1A1AA)).child(tr::virtual_display()))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(0xD4D4D8))
+                            .child(virtual_display::status_line(status)),
+                    ),
+            )
+            .child(sizes)
+            .child(rates)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("vd-apply")
+                            .label(tr::vd_apply())
+                            .small()
+                            .flex_1()
+                            .disabled(!controlling || busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, _| ctrl.request_virtual_display(Some(mode)));
+                            })),
+                    )
+                    .child(
+                        Button::new("vd-remove")
+                            .label(tr::vd_remove())
+                            .small()
+                            .ghost()
+                            .flex_1()
+                            .disabled(!controlling || !shown)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.vd_choice = None;
+                                this.controller.update(cx, |ctrl, _| ctrl.request_virtual_display(None));
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xA1A1AA))
+                    .child(if controlling { tr::vd_hz_hint() } else { tr::vd_controller_hint() }),
             )
     }
 
