@@ -46,7 +46,7 @@ echo "==> [3/4] Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Frameworks" "$APP_BUNDLE/Contents/Resources"
 
-cp "$GPUI_DIR/vendor/gpui-pre-apple/LICENSE-APACHE" "$APP_BUNDLE/Contents/Resources/gpui-pre-apple-LICENSE"
+cp "$GPUI_DIR/vendor/gpui_platform_apple/LICENSE-APACHE" "$APP_BUNDLE/Contents/Resources/gpui_platform_apple-LICENSE"
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE" "$ROOT_DIR/THIRD-PARTY-NOTICES.txt" "$APP_BUNDLE/Contents/Resources/"
 cp "$ROOT_DIR/assets/brand/DeskPane.icns" "$APP_BUNDLE/Contents/Resources/"
 cp "$BIN_SRC" "$APP_BUNDLE/Contents/MacOS/DeskPaneGPUI"
