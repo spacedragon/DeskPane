@@ -1,5 +1,6 @@
 use deskpane_i18n as tr;
 mod device;
+mod gamepad;
 mod preview;
 use super::preferences::Surface;
 use std::collections::HashMap;
@@ -217,6 +218,7 @@ pub struct AppController {
     _frame_task: Task<()>,
     _bridge_task: Task<()>,
     _host_task: Task<()>,
+    gamepad_task: Option<Task<()>>,
     _tick_task: Task<()>,
 }
 
@@ -363,6 +365,7 @@ impl AppController {
             _frame_task: frame_task,
             _bridge_task: bridge_task,
             _host_task: host_task,
+            gamepad_task: None,
             _tick_task: tick_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
@@ -1447,6 +1450,7 @@ impl AppController {
                 self.local_pcm = false;
                 self.remote_pcm = false;
                 self.host_scene = welcome.capabilities.host_scene;
+                self.gamepad_task = welcome.capabilities.gamepad.then(|| Self::gamepad_task(cx));
                 self.mode_classifier.use_host(self.host_scene);
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
@@ -1840,6 +1844,7 @@ impl AppController {
                 }
             }
             HostClientEvent::Disconnected { reason } => {
+                self.gamepad_task = None;
                 if !self.manual_disconnect {
                     self.clear_preview();
                 }
@@ -2036,6 +2041,7 @@ impl AppController {
     }
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
+        self.gamepad_task = None;
         self.clear_preview();
         self.manual_disconnect = false;
         self.session_toast = None;
@@ -2088,6 +2094,7 @@ impl AppController {
     }
 
     pub fn disconnect_host(&mut self) {
+        self.gamepad_task = None;
         self.manual_disconnect = true;
         self.stop_network_video_stream("disconnect");
         let msgs = self.input_controller.release_all("disconnect");

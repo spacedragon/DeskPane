@@ -44,7 +44,7 @@ impl MessagePriority {
             | MessageBody::TerminalOutput(_)
             | MessageBody::TerminalExit(_)
             | MessageBody::Error(_) => Self::Control,
-            MessageBody::InputEvent(_) => Self::Input,
+            MessageBody::InputEvent(_) | MessageBody::Gamepad(_) => Self::Input,
             MessageBody::VideoTrace(_)
             | MessageBody::ClipboardToggle(_)
             | MessageBody::ClipboardUpdate(_)

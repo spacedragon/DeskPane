@@ -184,3 +184,11 @@ The mock portal covers consent, partial consent, cancellation, other endings, a 
 The terminal integration tests drive the complete protocol handling over in-memory duplex streams or real sockets. They cover a real PTY, Chinese text, sizes, isolation between tabs, reconnecting, output sequence numbers, replaced connections, explicit closing, exit, expired retention, revocation, paused control, capacity limits and process tree cleanup. TLS, iroh and LAN discovery have their own integration tests. Cases that depend on multicast, a public relay or GStreamer are skipped by default.
 
 Not verified yet are public relays, long periods of high load, reclaiming orphaned shells after the Host is killed with `SIGKILL` or crashes, reclaiming descendants that leave the original PTY session with `setsid`, system services and user session lifecycles, and interactive acceptance of KDE screen, audio, keyboard and mouse and Gaming Mode on a real SteamOS device.
+
+## Remote gamepad preview
+
+The Host user needs write access to `/dev/uinput`. Check with `test -w /dev/uinput` in that user's session. If access is missing, use your distribution's input device policy. Avoid granting everyone write access or running the Host as root.
+
+Pair the current macOS or Windows shared client. In the Host panel choose **Allow gamepad** for that device, then reconnect. For a headless installation use `deskpane --host devices` and `deskpane --host gamepad allow CLIENT_ID` with the same profile. Use `gamepad deny CLIENT_ID` to revoke access. Pairing alone never grants gamepad control.
+
+Start a live desktop with control enabled and focus the session on the client. Check for **DeskPane Gamepad** in Steam's controller settings. Test buttons, sticks and triggers, then unplug the physical controller or switch to view-only and verify removal. The virtual device is system-wide. This preview supports one controller and does not forward rumble.

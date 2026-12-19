@@ -28,6 +28,8 @@ pub struct PairedClient {
     /// records written before terminals existed load as not granted.
     #[serde(default)]
     pub terminal_enabled: bool,
+    #[serde(default)]
+    pub gamepad_enabled: bool,
     pub paired_at_unix: u64,
 }
 

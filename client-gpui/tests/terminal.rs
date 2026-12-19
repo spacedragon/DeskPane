@@ -57,6 +57,7 @@ impl Fixture {
                 client_name: id.into(),
                 auth_token: format!("{id}-token"),
                 clipboard_enabled: false,
+                gamepad_enabled: false,
                 terminal_enabled,
                 paired_at_unix: 1,
             })

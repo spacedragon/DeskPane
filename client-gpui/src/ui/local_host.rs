@@ -601,12 +601,14 @@ impl LocalHostPanel {
     }
 
     fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
+        let gamepad = device.clone();
         let (terminal, revoke) = (device.clone(), device.clone());
         div()
             .pt(px(12.0))
             .border_t_1()
             .border_color(rgb(tokens::BORDER_SUBTLE))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
@@ -630,6 +632,41 @@ impl LocalHostPanel {
                     .flex()
                     .gap(px(8.0))
                     .flex_shrink_0()
+                    .child(
+                        self.button(
+                            ("local-gamepad", index),
+                            if device.gamepad {
+                                tr::deny_gamepad()
+                            } else {
+                                tr::allow_gamepad()
+                            },
+                            cx,
+                            move |this, cx| {
+                                let id = gamepad.id.clone();
+                                if gamepad.gamepad {
+                                    this.run(
+                                        Action::Request(|id| Request::DenyGamepad { id }, id),
+                                        cx,
+                                    );
+                                } else {
+                                    this.ask(
+                                        Confirm {
+                                            title: tr::allow_gamepad_question(&gamepad.name, gamepad.short_id()),
+                                            detail: tr::allow_gamepad_detail(),
+                                            button: tr::allow_gamepad(),
+                                            danger: false,
+                                            action: Action::Request(
+                                                |id| Request::AllowGamepad { id },
+                                                id,
+                                            ),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .disabled(self.busy),
+                    )
                     .child(
                         self.button(
                             ("local-terminal", index),

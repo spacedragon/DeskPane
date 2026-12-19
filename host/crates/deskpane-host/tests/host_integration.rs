@@ -101,6 +101,7 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
         client_name: "VM".into(),
         auth_token: "token".into(),
         clipboard_enabled: true,
+        gamepad_enabled: false,
         terminal_enabled: true,
         paired_at_unix: 1,
     });
@@ -256,6 +257,15 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
         other => panic!("expected pair_response, got {:?}", other),
     };
     drop(pair_conn);
+
+    // Pairing does not grant controller access. Persist it independently.
+    let granted = || runtime.store.load_state().unwrap().paired_clients[0].gamepad_enabled;
+    assert!(!granted());
+    assert!(!runtime.set_gamepad_enabled("unknown", true).await.unwrap());
+    assert!(runtime.set_gamepad_enabled("mac-test-1", true).await.unwrap());
+    assert!(granted());
+    assert!(runtime.set_gamepad_enabled("mac-test-1", false).await.unwrap());
+    assert!(!granted());
 
     // 2. Reusing the one-time pairing code must fail.
     let mut reuse_conn = connect_tls(server.local_addr, &identity.fingerprint_sha256).await;
@@ -504,6 +514,7 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
             client_name: id.into(),
             auth_token: format!("{id}-token"),
             clipboard_enabled: true,
+            gamepad_enabled: false,
             terminal_enabled: false,
             paired_at_unix: 1,
         });
@@ -675,6 +686,7 @@ mod processes {
                 client_name: "test".into(),
                 auth_token: format!("{id}-token"),
                 clipboard_enabled: false,
+                gamepad_enabled: false,
                 terminal_enabled: true,
                 paired_at_unix: 1,
             })

@@ -18,6 +18,7 @@ const SWEEP_RETRY: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Withdrawal {
     Pairing(Credential),
+    Gamepad(Credential),
     Terminal(Credential),
     DeviceClipboard(Credential),
     Control,
@@ -61,6 +62,9 @@ impl Withdrawal {
                 state.paired_clients.retain(|c| !credential.matches(c));
                 state.paired_clients.len() != before
             }
+            Self::Gamepad(credential) => credential
+                .find(state)
+                .is_some_and(|c| std::mem::take(&mut c.gamepad_enabled)),
             Self::Terminal(credential) => credential
                 .find(state)
                 .is_some_and(|c| std::mem::take(&mut c.terminal_enabled)),
@@ -74,7 +78,7 @@ impl Withdrawal {
 
     fn credential(&self) -> Option<&Credential> {
         match self {
-            Self::Pairing(c) | Self::Terminal(c) | Self::DeviceClipboard(c) => Some(c),
+            Self::Pairing(c) | Self::Gamepad(c) | Self::Terminal(c) | Self::DeviceClipboard(c) => Some(c),
             Self::Control | Self::Clipboard => None,
         }
     }

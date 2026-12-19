@@ -113,6 +113,7 @@ mod control_notice_tests {
                 client_name: "Visitor".into(),
                 auth_token: "token".into(),
                 clipboard_enabled: false,
+                gamepad_enabled: false,
                 terminal_enabled: false,
                 paired_at_unix: 1,
             });
@@ -368,6 +369,25 @@ impl HostRuntime {
         if enabled {
             return self.grant(&mut st, withdrawal, |latest| {
                 device.find(latest).map(|c| c.terminal_enabled = true)
+            });
+        }
+        self.withdraw(&mut st, withdrawal).map(|()| true)
+    }
+
+    pub async fn set_gamepad_enabled(
+        &self,
+        client_id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let mut st = self.state.lock().await;
+        let refreshed = self.refresh_state(&mut st);
+        let Some(device) = Credential::of(&st, client_id) else {
+            return refreshed.map(|()| false);
+        };
+        let withdrawal = Withdrawal::Gamepad(device.clone());
+        if enabled {
+            return self.grant(&mut st, withdrawal, |latest| {
+                device.find(latest).map(|c| c.gamepad_enabled = true)
             });
         }
         self.withdraw(&mut st, withdrawal).map(|()| true)
@@ -867,6 +887,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             client_name: client_name.clone(),
             auth_token: token.clone(),
             clipboard_enabled: false,
+            gamepad_enabled: false,
             terminal_enabled: false,
             paired_at_unix: now_unix_secs(),
         };
@@ -1166,7 +1187,13 @@ async fn handle_control_session<S>(
                 .ok()
         });
     let mut last_app = None;
+    let gamepad = cfg!(any(windows, target_os = "linux"))
+        && independent
+        && hello.capabilities.gamepad
+        && paired(&mut *runtime.state.lock().await, &hello).is_some_and(|c| c.gamepad_enabled);
+    let mut pad = crate::gamepad::Pad::default();
     let negotiated_caps = Capabilities {
+        gamepad,
         app_scene: preferences.is_some(),
         host_scene,
         pcm_s16le: pcm,
@@ -1310,6 +1337,7 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ControlState(state) => {
+                                if !state.active { pad.reset(); }
                                 client_control_active = state.active;
                                 control_confirmed = true;
                                 publish_control(host_control_enabled && state.active);
@@ -1323,11 +1351,24 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ReleaseAllInput(rel) => {
+                                pad.reset();
                                 let released = slot_guard.held.release_all(desktop.as_ref());
                                 tracing::debug!(released, reason = %rel.reason, "processed release_all_input");
                             }
                             MessageBody::VideoPresented(ack) if visibility => {
                                 if let Some(video) = &slot_guard.active_video { video.ack(ack); }
+                            }
+                            MessageBody::Gamepad(report) if gamepad => {
+                                let visible = network_selected && slot_guard.active_video.as_ref()
+                                    .is_some_and(|video| video.permits(report.video_epoch, independent));
+                                if visible && host_control_enabled && client_control_active
+                                    && control_confirmed && !control_paused_for_display_change
+                                    && paired(&mut *runtime.state.lock().await, &hello).is_some_and(|c| c.gamepad_enabled)
+                                {
+                                    pad.update(report.state);
+                                } else {
+                                    pad.reset();
+                                }
                             }
                             MessageBody::InputEvent(ev) => {
                                 if last_input.is_some_and(|last| ev.seq <= last) { continue; }
@@ -1456,6 +1497,7 @@ async fn handle_control_session<S>(
                                         let policy = req.policy.get_or_insert_with(Default::default);
                                         policy.game = detector.current == deskpane_protocol::Scene::Game;
                                     }
+                                    pad.reset();
                                     network_selected = true;
                                     slot_guard.held.release_all(desktop.as_ref());
                                     if let Some(prev) = slot_guard.active_video.take() {
@@ -1538,6 +1580,7 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::StopStream(stop) => {
                                 if stop.stream_id == 0 {
+                                    pad.reset();
                                     network_selected = false;
                                     scene_read = None;
                                     detector.reset();
@@ -1732,6 +1775,7 @@ async fn handle_control_session<S>(
                 if video.token != token {continue;}
                 let health = video.health(independent);
                 if (independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running) {
+                    pad.reset();
                     slot_guard.held.release_all(desktop.as_ref());
                 }
                 if visibility {
@@ -1763,6 +1807,7 @@ async fn handle_control_session<S>(
                 if let Ok(cmd) = cmd {
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
+                            if !enabled { pad.reset(); }
                             host_control_enabled = enabled;
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             if !enabled {
@@ -1809,6 +1854,7 @@ async fn handle_control_session<S>(
                                     displays = latest;
                                     selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
                                     layout_revision += 1;
+                                    pad.reset();
                                     control_paused_for_display_change = true;
                                     publish_control(false);
                                     slot_guard.held.release_all(desktop.as_ref());
@@ -1836,6 +1882,7 @@ async fn handle_control_session<S>(
                         displays = latest;
                         selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
                         layout_revision += 1;
+                        pad.reset();
                         control_paused_for_display_change = true;
                         publish_control(false);
                         slot_guard.held.release_all(desktop.as_ref());

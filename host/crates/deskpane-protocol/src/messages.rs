@@ -99,6 +99,7 @@ pub enum MessageBody {
     DisplayState(DisplayState),
     SelectDisplay(SelectDisplay),
     ControlState(ControlState),
+    Gamepad(GamepadMessage),
     InputEvent(InputEventMessage),
     ReleaseAllInput(ReleaseAllInput),
     ClipboardToggle(ClipboardToggle),
@@ -189,6 +190,8 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "is_false")]
     pub host_scene: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub gamepad: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub app_scene: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub gpui_bt601_surface: bool,
@@ -222,6 +225,7 @@ impl Default for Capabilities {
             audio_stream: false,
             pcm_s16le: false,
             host_scene: false,
+            gamepad: false,
             app_scene: false,
             gpui_bt601_surface: false,
             video_visibility: false,
@@ -1010,4 +1014,20 @@ pub struct VideoHealth {
 pub struct VideoPresented {
     pub epoch: u32,
     pub seq: u16,
+}
+
+/// A full snapshot for the one controller owned by this desktop session.
+/// None unplugs it. The epoch follows the same rules as keyboard input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadMessage {
+    pub video_epoch: Option<u32>,
+    pub state: Option<GamepadState>,
+}
+
+/// XInput button bits, signed stick pairs (positive Y up), unsigned triggers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadState {
+    pub buttons: u16,
+    pub sticks: [i16; 4],
+    pub triggers: [u8; 2],
 }

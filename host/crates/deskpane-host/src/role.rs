@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 
 /// Followed by the identity of a paired device.
+pub const ALLOW_GAMEPAD: &str = "--allow-gamepad=";
 pub const ALLOW_TERMINAL: &str = "--allow-terminal=";
 /// Followed by the identity of a pending pairing request.
 pub const REVIEW: &str = "--review=";
@@ -36,6 +37,7 @@ pub enum Role {
     /// Approval of one pairing request, in a window that only the
     /// administrator's click can confirm.
     Review(String),
+    AllowGamepad(String),
     /// Confirmation of terminal permission for one paired device.
     AllowTerminal(String),
 }
@@ -61,6 +63,8 @@ impl Role {
             _ => {
                 if let Some(id) = arg.strip_prefix(REVIEW) {
                     Self::Review(id.into())
+                } else if let Some(id) = arg.strip_prefix(ALLOW_GAMEPAD) {
+                    Self::AllowGamepad(id.into())
                 } else if let Some(id) = arg.strip_prefix(ALLOW_TERMINAL) {
                     Self::AllowTerminal(id.into())
                 } else {
@@ -92,6 +96,7 @@ impl Role {
             Self::Stop => "--stop".into(),
             Self::Resume => "--resume".into(),
             Self::Review(id) => format!("{REVIEW}{id}"),
+            Self::AllowGamepad(id) => format!("{ALLOW_GAMEPAD}{id}"),
             Self::AllowTerminal(id) => format!("{ALLOW_TERMINAL}{id}"),
         }
     }
@@ -178,6 +183,7 @@ mod tests {
             Role::Stop,
             Role::Resume,
             Role::Review(id.clone()),
+            Role::AllowGamepad(id.clone()),
             Role::AllowTerminal(id),
         ] {
             assert_eq!(Role::parse(Some(&role.argument())), role);

@@ -589,3 +589,28 @@ fn opt_in_scene_and_pcm_messages_are_bounded_and_legacy_safe() {
     h.data_shards = 2;
     assert!(!h.valid_audio(960));
 }
+
+#[test]
+fn gamepad_snapshots_roundtrip_and_release_discards_queued_state() {
+    use deskpane_protocol::{GamepadMessage, GamepadState, ReleaseAllInput};
+    let mut queue = PrioritizedOutboundQueue::new(8);
+    let held = GamepadState {
+        buttons: 0xf7ff,
+        sticks: [i16::MIN, 0, i16::MAX, -1],
+        triggers: [0, 255],
+    };
+    for state in [Some(held), None] {
+        let msg = WireMessage::v1(MessageBody::Gamepad(GamepadMessage {
+            video_epoch: Some(5),
+            state,
+        }));
+        assert_eq!(decode_frame(&encode_frame(&msg).unwrap()).unwrap(), msg);
+        assert!(queue.push(msg));
+    }
+    let release = WireMessage::v1(MessageBody::ReleaseAllInput(ReleaseAllInput {
+        reason: "window_blur".into(),
+    }));
+    assert!(queue.push(release.clone()));
+    assert_eq!(queue.pop(), Some(release));
+    assert_eq!(queue.pop(), None);
+}
