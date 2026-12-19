@@ -43,11 +43,6 @@ name = "gpui_renderer_wgpu"
 path = "src/gpui_renderer_wgpu.rs"
 doctest = false
 
-[[bench]]
-name = "layout_line"
-path = "benches/layout_line.rs"
-harness = false
-
 [dependencies.anyhow]
 version = "1.0.86"
 

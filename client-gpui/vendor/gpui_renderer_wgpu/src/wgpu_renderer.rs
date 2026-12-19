@@ -1581,9 +1581,11 @@ impl WgpuRendererCore {
             }
         }
 
-        self.resources()
+        let submission = self
+            .resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        crate::submission::require_index(submission)?;
         Ok(())
     }
 
