@@ -34,6 +34,7 @@ pub mod reason {
     pub const TIMEOUT: &str = "deskpane:vd_timeout";
     pub const LOST: &str = "deskpane:vd_lost";
     pub const IN_USE: &str = "deskpane:vd_in_use";
+    pub const BUSY: &str = "deskpane:vd_busy";
     pub const FAILED: &str = "deskpane:vd_failed";
     pub const INVALID: &str = "deskpane:invalid_request";
 }
@@ -191,6 +192,10 @@ struct Lease {
     missing_since: Option<Instant>,
     restores: u32,
     next_restore: Instant,
+    /// The other displays as they were when the display was set up.
+    baseline: Vec<Output>,
+    /// When a reconnecting session took the display back.
+    resumed: Option<Instant>,
 }
 
 /// The current display and who asked for it.
@@ -365,7 +370,9 @@ impl Manager {
             }
         }
         let undo = |this: &mut Self, f: Failure, modes: Vec<DisplayMode>| {
-            if created {
+            // A layout that no longer holds is never left in place, also for
+            // the display of an earlier request.
+            if created || f.reason == reason::LAYOUT_CHANGED {
                 if let Err(e) = this.teardown() {
                     tracing::error!("virtual display cleanup failed: {}", e.detail);
                 }
@@ -443,6 +450,8 @@ impl Manager {
             missing_since: None,
             restores: 0,
             next_restore: now,
+            baseline,
+            resumed: None,
         });
         let mut s = self.active(self.lease.as_ref().expect("lease"));
         s.modes = offered;
@@ -503,10 +512,20 @@ impl Manager {
         }
     }
 
+    /// Like `release`, from a session that started at `since`. Ignored if a
+    /// newer session of the visitor took the display back meanwhile.
+    pub fn release_session(&mut self, client: &str, since: Instant, now: Instant) {
+        if self.lease.as_ref().is_some_and(|l| l.resumed.is_some_and(|r| r > since)) {
+            return;
+        }
+        self.release(client, now);
+    }
+
     /// The same visitor is back. Returns its display, if any.
     pub fn resume(&mut self, client: &str) -> Option<VirtualDisplayStatus> {
         let lease = self.lease.as_mut().filter(|l| l.client == client)?;
         lease.released = None;
+        lease.resumed = Some(Instant::now());
         let lease = self.lease.as_ref()?;
         Some(self.active(lease))
     }
@@ -556,6 +575,13 @@ impl Manager {
         if returned {
             lease.restores = 0;
         }
+        let baseline = lease.baseline.clone();
+        if returned || renamed {
+            if let Some(s) = self.revalidate(&baseline) {
+                return Some(s);
+            }
+        }
+        let lease = self.lease.as_mut()?;
         if !lease.output.actual().matches(&lease.desired)
             && lease.restores < MAX_RESTORES
             && now >= lease.next_restore
@@ -571,6 +597,9 @@ impl Manager {
                         lease.output = again;
                         changed = true;
                     }
+                    if let Some(s) = self.revalidate(&baseline) {
+                        return Some(s);
+                    }
                 }
                 Err(f) => tracing::warn!("restoring the mode failed: {}", f.detail),
             }
@@ -578,6 +607,17 @@ impl Manager {
         changed.then(|| {
             let lease = self.lease.as_ref().expect("lease");
             self.active(lease)
+        })
+    }
+
+    /// Removes the display if the layout no longer matches `baseline`, after
+    /// Windows brought the display back or its mode was restored.
+    fn revalidate(&mut self, baseline: &[Output]) -> Option<VirtualDisplayStatus> {
+        let f = self.protect(baseline).err()?;
+        tracing::warn!("the virtual display changed the layout, removing it: {}", f.detail);
+        Some(match self.teardown() {
+            Ok(()) => status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED)),
+            Err(e) => status(VirtualDisplayState::Failed, Some(e.reason)),
         })
     }
 
@@ -641,6 +681,46 @@ impl VirtualDisplays {
         status
     }
 
+    /// Runs a queued request unless the session lost control meanwhile,
+    /// checked again once the manager is free. A session that ended while
+    /// its request ran gets its grace period at once.
+    async fn request_at(
+        &self,
+        client: String,
+        mode: Option<DisplayMode>,
+        epoch: Arc<std::sync::atomic::AtomicU64>,
+        at: u64,
+    ) {
+        use std::sync::atomic::Ordering;
+        let requester = client.clone();
+        let done = self
+            .run(move |m| {
+                if epoch.load(Ordering::SeqCst) != at {
+                    return None;
+                }
+                let s = m.request(&client, mode, Instant::now());
+                if epoch.load(Ordering::SeqCst) != at {
+                    m.release(&client, Instant::now());
+                }
+                Some((m.owner().map(str::to_owned), s))
+            })
+            .await;
+        match done {
+            Some((owner, status)) => self.publish(owner, Some(requester), status),
+            None => self.refuse(&requester, mode),
+        }
+    }
+
+    /// Answers a request that may no longer run.
+    fn refuse(&self, client: &str, mode: Option<DisplayMode>) {
+        let current = self.updates.borrow().clone();
+        let mut s = current.status;
+        s.state = VirtualDisplayState::Failed;
+        s.requested = mode;
+        s.reason = Some(reason::CONTROLLER_ONLY.to_owned());
+        self.publish(current.owner, Some(client.to_owned()), s);
+    }
+
     /// Tells everyone a request is being carried out.
     pub fn starting(&self, client: &str, mode: Option<DisplayMode>) {
         let mut s = status(VirtualDisplayState::Starting, None);
@@ -683,6 +763,81 @@ impl VirtualDisplays {
                 this.tick().await;
             }
         })
+    }
+}
+
+/// Requests one session may have waiting. More are refused, not queued.
+pub const QUEUE: usize = 4;
+
+/// One session's channel to the display: requests run one after another in
+/// the order they arrived, and only while the session still has control.
+/// Losing control, pausing or ending the session invalidates everything
+/// still waiting. Dropping it, also when the session ends through an error
+/// or is cancelled, starts the grace period of the session's display.
+pub struct SessionRequests {
+    vd: Arc<VirtualDisplays>,
+    client: String,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    queue: tokio::sync::mpsc::Sender<(u64, Option<DisplayMode>)>,
+    worker: tokio::task::JoinHandle<()>,
+    started: Instant,
+}
+
+impl SessionRequests {
+    pub fn new(vd: Arc<VirtualDisplays>, client: String) -> Self {
+        use std::sync::atomic::Ordering;
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (queue, mut rx) = tokio::sync::mpsc::channel::<(u64, Option<DisplayMode>)>(QUEUE);
+        let worker = {
+            let (vd, client, epoch) = (vd.clone(), client.clone(), epoch.clone());
+            tokio::spawn(async move {
+                while let Some((at, mode)) = rx.recv().await {
+                    if epoch.load(Ordering::SeqCst) != at {
+                        vd.refuse(&client, mode);
+                        continue;
+                    }
+                    vd.request_at(client.clone(), mode, epoch.clone(), at).await;
+                }
+            })
+        };
+        Self { vd, client, epoch, queue, worker, started: Instant::now() }
+    }
+
+    /// Queues a request of the visitor, who has control right now. False if
+    /// too many are waiting.
+    pub fn submit(&self, mode: Option<DisplayMode>) -> bool {
+        let at = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        if self.queue.try_send((at, mode)).is_err() {
+            return false;
+        }
+        self.vd.starting(&self.client, mode);
+        true
+    }
+
+    /// Control was lost or paused: nothing that is still waiting may run.
+    pub fn invalidate(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for SessionRequests {
+    fn drop(&mut self) {
+        self.invalidate();
+        self.worker.abort();
+        // A request already running finishes, then sees the new epoch and
+        // releases its display itself. This covers everything else.
+        let (manager, client, since) = (self.vd.manager.clone(), self.client.clone(), self.started);
+        let release = move || {
+            let mut m = manager.lock().unwrap_or_else(|p| p.into_inner());
+            m.release_session(&client, since, Instant::now());
+        };
+        // Never block a runtime thread on a request that holds the manager.
+        match self.vd.manager.try_lock() {
+            Ok(mut m) => m.release_session(&self.client, since, Instant::now()),
+            Err(_) => {
+                std::thread::spawn(release);
+            }
+        }
     }
 }
 

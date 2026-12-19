@@ -54,6 +54,14 @@ fn real_virtual_display_modes_reconnect_and_cleanup() {
     let state = driver::state_dir().expect("service state folder");
     let owned = driver::load_ownership(&state).expect("DeskPane's adapter must be installed");
     println!("adapter {} shared={}", owned.instance_id, owned.shared);
+    // The adapter runs on a copy of the driver by the approved publisher,
+    // and the record still names the device that carries its token.
+    let binding = driver::bound_package(&owned.instance_id).expect("bound package").expect("a bound package");
+    println!("bound package {} signer {:?}", binding.inf, binding.signer);
+    let signer = binding.signer.expect("the bound package is signed");
+    assert!(signer.thumbprint.eq_ignore_ascii_case(deskpane_host::display_driver::PINNED.signer_thumbprint));
+    let devices = driver::devices().expect("devices");
+    deskpane_host::display_driver::install::verified(&devices, Some(&owned)).expect("the recorded adapter is verified");
     let before = others();
     println!("before: {before:#?}");
     let ledger = std::env::temp_dir().join(format!("deskpane-real-vd-{}.json", uuid::Uuid::new_v4()));

@@ -196,6 +196,7 @@ impl Language {
             "deskpane:vd_timeout" => self.vd_timeout(),
             "deskpane:vd_lost" => self.vd_lost(),
             "deskpane:vd_in_use" => self.vd_in_use(),
+            "deskpane:vd_busy" => self.vd_busy(),
             "deskpane:vd_failed" => self.vd_failed(),
             "deskpane:portal_video" => self.portal_video(),
             "deskpane:video_unavailable_host" => self.video_unavailable_host(),

@@ -51,6 +51,14 @@ impl Choice {
 }
 
 /// One-line status for the panel.
+/// Whether the panel offers Remove: while the display is being added or is
+/// there, including after a failed mode change that left it attached.
+pub fn removable(status: Option<&VirtualDisplayStatus>) -> bool {
+    status.is_some_and(|s| {
+        matches!(s.state, VirtualDisplayState::Active | VirtualDisplayState::Starting) || s.display_id.is_some()
+    })
+}
+
 pub fn status_line(status: Option<&VirtualDisplayStatus>) -> String {
     let Some(status) = status else {
         return tr::vd_off().to_owned();
@@ -175,5 +183,18 @@ mod tests {
         let line = status_line(Some(&failed));
         assert!(line.starts_with(tr::vd_mode_unsupported()), "{line}");
         assert!(line.contains("2560×1440 @ 60 Hz, 1920×1080 @ 60 Hz"), "{line}");
+    }
+
+    #[test]
+    fn remove_stays_available_while_a_display_is_attached() {
+        assert!(!removable(None));
+        assert!(removable(Some(&status(VirtualDisplayState::Active))));
+        assert!(removable(Some(&status(VirtualDisplayState::Starting))));
+        assert!(!removable(Some(&status(VirtualDisplayState::Off))));
+        let mut failed = status(VirtualDisplayState::Failed);
+        assert!(!removable(Some(&failed)), "nothing left to remove");
+        // A mode change failed but the display is still there.
+        failed.display_id = Some("DISPLAY84".into());
+        assert!(removable(Some(&failed)));
     }
 }

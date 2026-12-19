@@ -402,3 +402,77 @@ fn a_shared_driver_offers_only_its_configured_modes_and_never_changes_the_other_
     m.shutdown();
     assert_eq!(mock.state().physical, before);
 }
+
+#[test]
+fn a_display_that_comes_back_as_the_main_display_is_removed() {
+    for fault in ["primary", "moves"] {
+        let mock = owned();
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let s = m.request("mac", Some(DisplayMode::new(2560, 1440, 120)), Instant::now());
+        assert_eq!(s.state, VirtualDisplayState::Active);
+        {
+            let mut st = mock.state();
+            match fault {
+                "primary" => st.becomes_primary = true,
+                _ => st.moves_others = true,
+            }
+            // Windows brings the display back under a new name.
+            st.bounce();
+        }
+        let s = m.tick(Instant::now()).expect("status");
+        assert_eq!(s.state, VirtualDisplayState::Failed, "{fault}");
+        assert_eq!(s.reason.as_deref(), Some(reason::LAYOUT_CHANGED), "{fault}");
+        assert!(!mock.state().enabled, "{fault}");
+        assert_eq!(m.owner(), None, "{fault}");
+        assert_eq!(mock.state().physical, before, "{fault}");
+    }
+}
+
+#[test]
+fn a_mode_restore_that_breaks_the_layout_removes_the_display() {
+    let mock = owned();
+    let mut m = manager(&mock);
+    let mode = DisplayMode::new(2560, 1440, 120);
+    assert_eq!(m.request("mac", Some(mode), Instant::now()).state, VirtualDisplayState::Active);
+    {
+        let mut st = mock.state();
+        // Back at the default mode under the same layout, but restoring the
+        // mode now makes it the main display.
+        let ours = st.ours.as_mut().unwrap();
+        ours.width = 1920;
+        ours.height = 1080;
+        st.primary_after_mode = true;
+    }
+    let s = m.tick(Instant::now()).expect("status");
+    assert_eq!(s.reason.as_deref(), Some(reason::LAYOUT_CHANGED));
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn a_later_mode_change_that_breaks_the_layout_removes_the_display() {
+    let mock = owned();
+    let mut m = manager(&mock);
+    assert_eq!(m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now()).state, VirtualDisplayState::Active);
+    mock.state().primary_after_mode = true;
+    let s = m.request("mac", Some(DisplayMode::new(2560, 1440, 120)), Instant::now());
+    assert_eq!(s.state, VirtualDisplayState::Failed);
+    assert_eq!(s.reason.as_deref(), Some(reason::LAYOUT_CHANGED));
+    assert!(!mock.state().enabled);
+    assert_eq!(m.owner(), None);
+    // With the display gone the status says so, so no Remove is offered for nothing.
+    assert_eq!(s.display_id, None);
+}
+
+#[test]
+fn a_failed_mode_change_keeps_reporting_the_display_that_is_still_there() {
+    let mock = MockBackend::default();
+    let mut m = manager(&mock);
+    let first = m.request("mac", Some(DisplayMode::new(2560, 1440, 120)), Instant::now());
+    let s = m.request("mac", Some(DisplayMode::new(3440, 1440, 100)), Instant::now());
+    assert_eq!(s.state, VirtualDisplayState::Failed);
+    // Still attached: the client keeps offering Remove from these fields.
+    assert_eq!(s.display_id, first.display_id);
+    assert!(s.actual.is_some());
+    assert!(mock.state().enabled);
+}

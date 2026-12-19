@@ -25,8 +25,12 @@ impl WindowsBackend {
         Self { state }
     }
 
+    /// The record, once the device it names is verified to still be ours.
     fn ownership(&self) -> Result<Ownership, Failure> {
-        driver::load_ownership(&self.state).ok_or_else(|| Failure::new(reason::DRIVER_MISSING, "no installation record"))
+        let owned = driver::load_ownership(&self.state);
+        let devices = driver::devices().map_err(Failure::from)?;
+        display_driver::install::verified(&devices, owned.as_ref()).map_err(|why| Failure::new(reason::DRIVER_MISSING, why))?;
+        owned.ok_or_else(|| Failure::new(reason::DRIVER_MISSING, "no installation record"))
     }
 }
 

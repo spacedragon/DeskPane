@@ -2931,6 +2931,10 @@ message!(vd_in_use,
     "The virtual display adapter was turned on outside DeskPane, so DeskPane does not use it.",
     "虚拟副屏适配器已在 DeskPane 之外被启用，DeskPane 不会使用它。",
     "虛擬副螢幕介面卡已在 DeskPane 之外啟用，DeskPane 不會使用它。");
+message!(vd_busy,
+    "Several display changes are still waiting. Try again in a moment.",
+    "还有多项副屏更改在等待处理，请稍后再试。",
+    "還有多項副螢幕變更在等待處理，請稍後再試。");
 message!(vd_failed,
     "The virtual display could not be changed.",
     "无法更改虚拟副屏。",
@@ -3005,6 +3009,18 @@ message!(vd_reuse_detail,
     "DeskPane adds its own display adapter on the driver another app installed, after checking the driver's publisher. Windows asks for administrator approval. Nothing is downloaded, and the other app's displays and settings stay unchanged. Adding an adapter can briefly interrupt other remote desktop apps such as GameViewer.",
     "DeskPane 将校验驱动发布者，然后在其他程序已安装的驱动上添加自己的显示适配器。Windows 会请求管理员批准。不会下载任何内容，也不会改动该程序的屏幕和设置。新增适配器可能短暂中断 GameViewer 等其他远程桌面软件。",
     "DeskPane 將驗證驅動程式發布者，然後在其他程式已安裝的驅動程式上新增自己的顯示介面卡。Windows 會要求管理員核准。不會下載任何內容，也不會變更該程式的螢幕與設定。新增介面卡可能短暫中斷 GameViewer 等其他遠端桌面軟體。");
+message!(vd_repair,
+    "Repair",
+    "修复",
+    "修復");
+message!(vd_repair_title,
+    "Repair the display adapter record?",
+    "修复显示适配器记录？",
+    "修復顯示介面卡記錄？");
+message!(vd_repair_detail,
+    "Use this if virtual displays stopped working after DeskPane's service lost its records. DeskPane checks that exactly one adapter carries its mark and that its driver comes from the approved publisher, then records it again. Windows asks for administrator approval. Nothing is downloaded, and no device, driver or setting changes.",
+    "如果 DeskPane 服务丢失记录后副屏无法使用，请使用此项。DeskPane 会确认只有一个适配器带有它的标记、其驱动来自认可的发布者，然后重新记录。Windows 会请求管理员批准。不会下载任何内容，也不会改动任何设备、驱动或设置。",
+    "如果 DeskPane 服務遺失記錄後副螢幕無法使用，請使用此項。DeskPane 會確認只有一個介面卡帶有它的標記、其驅動程式來自認可的發布者，然後重新記錄。Windows 會要求管理員核准。不會下載任何內容，也不會變更任何裝置、驅動程式或設定。");
 message!(vd_incompatible,
     "The driver another app installed cannot be shared: it is not from the approved publisher or is set up for several displays. DeskPane left it unchanged.",
     "其他程序安装的驱动无法共用：发布者未经核准，或已设置为多个屏幕。DeskPane 未作任何改动。",

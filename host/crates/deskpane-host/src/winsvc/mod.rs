@@ -143,6 +143,8 @@ fn run(role: &Role) -> Result<()> {
             // The application turns the code into a message.
             let outcome = if path == driver::REUSE_ARGUMENT {
                 driver::run_reuse()
+            } else if path == driver::REPAIR_ARGUMENT {
+                driver::run_repair()
             } else if driver::valid_archive_argument(path) {
                 driver::run_install(std::path::Path::new(path))
             } else {

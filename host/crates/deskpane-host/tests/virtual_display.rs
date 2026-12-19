@@ -201,3 +201,123 @@ async fn older_clients_never_see_the_capability() {
     assert!(!e.fatal);
     assert!(host.mock.state().toggles.is_empty());
 }
+
+/// The display is removed once the grace period of a session that ended
+/// without its normal cleanup is over. The guard releases on another
+/// thread if a request holds the manager, so wait a little.
+async fn eventually_removed(host: &Host) {
+    for _ in 0..50 {
+        host.vd.tick().await;
+        if !host.mock.state().enabled {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the display stayed: {:?}", host.mock.state().ours);
+}
+
+#[tokio::test]
+async fn a_cancelled_session_still_starts_the_grace_period() {
+    let host = host();
+    let (mut client, task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    // The session future is dropped without reaching its end.
+    task.abort();
+    let _ = task.await;
+    eventually_removed(&host).await;
+}
+
+#[tokio::test]
+async fn a_session_ending_on_a_write_error_still_starts_the_grace_period() {
+    let host = host();
+    let (mut client, task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    // The peer goes away while the Host still has updates to write.
+    drop(client);
+    host.mock.state().bounce();
+    host.vd.tick().await;
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("session ended").unwrap();
+    eventually_removed(&host).await;
+}
+
+#[tokio::test]
+async fn waiting_requests_are_void_once_control_ends() {
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    // Hold the manager so the requests wait in the queue.
+    let blocker = {
+        let vd = host.vd.clone();
+        tokio::spawn(async move { vd.request("other".into(), None).await })
+    };
+    let _ = blocker.await;
+    for mode in [DisplayMode::new(1920, 1080, 60), DisplayMode::new(2560, 1440, 120)] {
+        request(&mut client, Some(mode)).await;
+    }
+    send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: "paused".into() })).await;
+    // Whatever had not run yet is refused; nothing runs afterwards.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let toggles = host.mock.state().toggles.len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(host.mock.state().toggles.len(), toggles);
+    request(&mut client, Some(DisplayMode::new(3840, 2160, 60))).await;
+    let refused = status(&mut client, |s| s.reason.as_deref() == Some(reason::CONTROLLER_ONLY)).await;
+    assert_eq!(refused.state, VirtualDisplayState::Failed);
+}
+
+#[tokio::test]
+async fn the_queue_of_one_session_is_bounded() {
+    use deskpane_host::virtual_display::{SessionRequests, QUEUE};
+    let host = host();
+    let requests = SessionRequests::new(host.vd.clone(), "mac".into());
+    // Keep the simulated driver busy so the first request runs and waits.
+    let held = hold(&host.mock);
+    assert!(requests.submit(Some(DisplayMode::new(1920, 1080, 60))));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let accepted = (0..QUEUE + 3)
+        .take_while(|_| requests.submit(Some(DisplayMode::new(2560, 1440, 120))))
+        .count();
+    drop(held);
+    assert_eq!(accepted, QUEUE);
+}
+
+#[tokio::test]
+async fn requests_waiting_when_control_ends_never_run() {
+    use deskpane_host::virtual_display::SessionRequests;
+    let host = host();
+    let requests = SessionRequests::new(host.vd.clone(), "mac".into());
+    let held = hold(&host.mock);
+    // The first starts and waits for the driver; the others wait in line.
+    assert!(requests.submit(Some(DisplayMode::new(1920, 1080, 60))));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(requests.submit(Some(DisplayMode::new(2560, 1440, 120))));
+    assert!(requests.submit(Some(DisplayMode::new(3840, 2160, 60))));
+    requests.invalidate();
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let modes = host.mock.state().mode_sets.clone();
+    assert!(modes.iter().all(|(_, m)| m.width == 1920), "a waiting request ran: {modes:?}");
+    let now = host.vd.subscribe().borrow().status.clone();
+    assert_eq!(now.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
+    // The one that was already running gives its display back at once.
+    eventually_removed(&host).await;
+}
+
+/// Keeps the simulated driver busy, on its own thread, until the returned
+/// sender is dropped.
+fn hold(mock: &MockBackend) -> std::sync::mpsc::Sender<()> {
+    let state = mock.0.clone();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (ready, held) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _busy = state.lock().unwrap();
+        ready.send(()).unwrap();
+        let _ = wait.recv();
+    });
+    held.recv().unwrap();
+    release
+}

@@ -1709,7 +1709,7 @@ impl SessionWindowView {
         let controlling = ctrl.effective_control_state() == ControlState::Controlling;
         let state = status.map(|s| s.state);
         let busy = state == Some(State::Starting);
-        let shown = matches!(state, Some(State::Active | State::Starting));
+        let shown = virtual_display::removable(status);
         // Until the user picks chips, show the mode the Host last applied.
         let choice = self
             .vd_choice

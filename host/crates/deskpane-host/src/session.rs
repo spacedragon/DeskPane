@@ -1297,6 +1297,13 @@ async fn handle_control_session<S>(
         }
         outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
     }
+    // Ordered, bounded, and void once control ends. Dropping it on any exit,
+    // including errors and cancellation, starts the display's grace period.
+    // Created after the resume above, so its release is not mistaken for an
+    // older session's.
+    let virtual_requests = virtual_display
+        .as_ref()
+        .map(|vd| crate::virtual_display::SessionRequests::new(vd.clone(), hello.client_id.clone()));
 
     let (reader, mut writer) = tokio::io::split(stream);
     let next = deskpane_protocol::framing::read_next(reader);
@@ -1366,13 +1373,20 @@ async fn handle_control_session<S>(
                                     outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(refused)));
                                     continue;
                                 }
-                                vd.starting(&hello.client_id, request.mode);
-                                let (vd, client) = (vd.clone(), hello.client_id.clone());
                                 // Runs apart from this loop, which must keep
                                 // answering heartbeats. The result arrives as an update.
-                                tokio::spawn(async move { vd.request(client, request.mode).await; });
+                                if !virtual_requests.as_ref().is_some_and(|q| q.submit(request.mode)) {
+                                    let mut busy = vd.subscribe().borrow().status.clone();
+                                    busy.state = deskpane_protocol::VirtualDisplayState::Failed;
+                                    busy.requested = request.mode;
+                                    busy.reason = Some(diagnostic(crate::virtual_display::reason::BUSY));
+                                    outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(busy)));
+                                }
                             }
                             MessageBody::ControlState(state) => {
+                                if !state.active {
+                                    if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
+                                }
                                 client_control_active = state.active;
                                 control_confirmed = true;
                                 publish_control(host_control_enabled && state.active);
@@ -1827,6 +1841,9 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
+                            if !enabled {
+                                if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
+                            }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             if !enabled {
                                 slot_guard.held.release_all(desktop.as_ref());
@@ -2025,10 +2042,9 @@ async fn handle_control_session<S>(
     if released > 0 {
         tracing::info!(session_id = %session_id, released, "released all held inputs on session end");
     }
-    if let Some(vd) = virtual_display {
-        // Removed after the grace period unless the visitor returns.
-        vd.release(hello.client_id.clone()).await;
-    }
+    // Removed after the grace period unless the visitor returns. Dropping
+    // the handle does the same when the session ends any other way.
+    drop(virtual_requests);
 }
 
 /// The user session may not be ready yet, so the caller tries again later.

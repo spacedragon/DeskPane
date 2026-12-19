@@ -48,6 +48,23 @@ pub fn find_ours<'a>(devices: &'a [Device], owned: Option<&Ownership>) -> Option
         .or_else(|| devices.iter().find(|d| d.present && d.marked()))
 }
 
+/// DeskPane's device as recorded, before it is started, stopped or
+/// recovered: present under the recorded instance and carrying the recorded
+/// token. Anything less fails closed, even a device DeskPane marked.
+pub fn verified<'a>(devices: &'a [Device], owned: Option<&Ownership>) -> Result<&'a Device, &'static str> {
+    let owned = owned.ok_or("no installation record")?;
+    let token = owned.token.as_deref().ok_or("the installation record has no token")?;
+    let device = devices
+        .iter()
+        .find(|d| d.instance_id.eq_ignore_ascii_case(&owned.instance_id))
+        .filter(|d| d.present)
+        .ok_or("the recorded adapter is gone")?;
+    if device.owner.as_deref() != Some(token) {
+        return Err("the recorded adapter no longer carries DeskPane's token");
+    }
+    Ok(device)
+}
+
 fn new_token() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -56,6 +73,15 @@ fn new_token() -> String {
 pub struct Signer {
     pub thumbprint: String,
     pub subject: String,
+}
+
+/// The driver package Windows actually bound to a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// The published name, such as `oem70.inf`.
+    pub inf: String,
+    /// The publisher of the package's catalog in the driver store.
+    pub signer: Result<Signer, Outcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +114,8 @@ pub trait System {
     /// Installs the package on that one device. `Ok(true)` if Windows needs
     /// a restart.
     fn install_device(&mut self, instance_id: &str) -> Result<bool, Outcome>;
+    /// The package the device runs on after `install_device`.
+    fn bound_package(&mut self, instance_id: &str) -> io::Result<Option<Binding>>;
     fn remove_device(&mut self, instance_id: &str) -> io::Result<()>;
     fn config_state(&mut self) -> io::Result<ConfigState>;
     /// Creates the configuration folder with a protected ACL and writes the
@@ -132,6 +160,41 @@ impl Undo {
         }
         sys.clean_staging();
     }
+}
+
+/// Windows picks the best-ranked package for a device, which may be another
+/// copy of the driver than the one just verified. Success is only recorded
+/// for the expected package, if one is expected, by the approved publisher.
+fn check_binding(sys: &mut dyn System, instance_id: &str, release: &Release, expected: Option<&str>) -> Result<Binding, Outcome> {
+    let binding = match sys.bound_package(instance_id) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            tracing::warn!(instance_id, "the device runs on no driver package");
+            return Err(Outcome::DriverRejected);
+        }
+        Err(e) => {
+            tracing::warn!(instance_id, "cannot read the driver package of the device: {e}");
+            return Err(Outcome::DriverRejected);
+        }
+    };
+    if let Some(expected) = expected {
+        if !binding.inf.eq_ignore_ascii_case(expected) {
+            tracing::warn!(bound = %binding.inf, expected, "the device runs on another copy of the driver");
+            return Err(Outcome::DriverRejected);
+        }
+    }
+    match &binding.signer {
+        Ok(s) if s.thumbprint.eq_ignore_ascii_case(release.signer_thumbprint) && s.subject == release.signer_subject => {}
+        Ok(s) => {
+            tracing::warn!(bound = %binding.inf, ?s, "the bound package has another publisher");
+            return Err(Outcome::UnexpectedPublisher);
+        }
+        Err(o) => {
+            tracing::warn!(bound = %binding.inf, ?o, "the bound package has no valid signature");
+            return Err(*o);
+        }
+    }
+    Ok(binding)
 }
 
 pub fn install(sys: &mut dyn System, release: &Release, archive: &Path) -> Outcome {
@@ -206,11 +269,15 @@ fn run(sys: &mut dyn System, release: &Release, archive: &Path) -> Outcome {
     if let Err(o) = sys.add_package() {
         fail!(o);
     }
-    match sys.published_package() {
-        Ok(Some(name)) if before.is_none() => undo.package = Some(name),
-        Ok(Some(_)) => {}
+    let published = match sys.published_package() {
+        Ok(Some(name)) => {
+            if before.is_none() {
+                undo.package = Some(name.clone());
+            }
+            name
+        }
         Ok(None) | Err(_) => fail!(Outcome::DriverRejected),
-    }
+    };
 
     let instance = match repair {
         Some(id) => id,
@@ -226,6 +293,9 @@ fn run(sys: &mut dyn System, release: &Release, archive: &Path) -> Outcome {
         Ok(r) => r,
         Err(o) => fail!(o),
     };
+    if let Err(o) = check_binding(sys, &instance, release, Some(&published)) {
+        fail!(o);
+    }
     let token = owned.as_ref().and_then(|o| o.token.clone()).unwrap_or_else(new_token);
     if let Err(e) = sys.mark(&instance, &token) {
         tracing::error!("cannot mark the adapter: {e}");
@@ -355,6 +425,11 @@ fn run_reuse(sys: &mut dyn System, release: &Release) -> Outcome {
             return o;
         }
     };
+    // Any installed copy will do, as long as its publisher is approved.
+    if let Err(o) = check_binding(sys, &instance, release, None) {
+        undo.run(sys);
+        return o;
+    }
     let token = owned.as_ref().and_then(|o| o.token.clone()).unwrap_or_else(new_token);
     if let Err(e) = sys.mark(&instance, &token) {
         tracing::error!("cannot mark the adapter: {e}");
@@ -381,6 +456,63 @@ fn run_reuse(sys: &mut dyn System, release: &Release) -> Outcome {
     }
 }
 
+/// Writes the record again for DeskPane's marked adapter after it was lost,
+/// for example with the service's state folder. Changes no device, package
+/// or configuration: the adapter must be the only one carrying DeskPane's
+/// mark and run on a package by the approved publisher. The configuration is
+/// no longer claimed, so it is never removed and only its modes are offered.
+pub fn repair(sys: &mut dyn System, release: &Release) -> Outcome {
+    let outcome = run_repair(sys, release);
+    tracing::info!(?outcome, "repairing the display adapter record finished");
+    outcome
+}
+
+fn run_repair(sys: &mut dyn System, release: &Release) -> Outcome {
+    if !sys.service_installed() {
+        return Outcome::ServiceRequired;
+    }
+    let Ok(devices) = sys.devices() else {
+        return Outcome::Failed;
+    };
+    let owned = sys.ownership();
+    if verified(&devices, owned.as_ref()).is_ok() {
+        return Outcome::AlreadyInstalled;
+    }
+    let marked: Vec<_> = devices.iter().filter(|d| d.present && d.marked()).collect();
+    let device = match marked.as_slice() {
+        [d] if d.usable() => *d,
+        [_] => return Outcome::DeviceFailed,
+        [] => {
+            tracing::warn!("no adapter carries DeskPane's mark");
+            return Outcome::DeviceFailed;
+        }
+        _ => {
+            tracing::warn!(n = marked.len(), "several adapters carry DeskPane's mark");
+            return Outcome::Failed;
+        }
+    };
+    let binding = match check_binding(sys, &device.instance_id, release, None) {
+        Ok(b) => b,
+        Err(o) => return o,
+    };
+    // On the pinned package DeskPane installed; otherwise on another
+    // program's copy, as `reuse` would have set it up.
+    let pinned = sys.published_package().ok().flatten();
+    let shared = !pinned.is_some_and(|p| p.eq_ignore_ascii_case(&binding.inf));
+    let ownership = Ownership {
+        instance_id: device.instance_id.clone(),
+        driver_version: if shared { String::new() } else { release.driver_version.to_owned() },
+        config: None,
+        shared,
+        token: device.owner.clone(),
+    };
+    if let Err(e) = sys.save_ownership(&ownership) {
+        tracing::error!("cannot record the adapter: {e}");
+        return Outcome::Failed;
+    }
+    Outcome::Installed
+}
+
 #[cfg(test)]
 pub(crate) mod sim {
     use super::*;
@@ -404,6 +536,8 @@ pub(crate) mod sim {
         pub log: Vec<String>,
         pub stored: Vec<Result<Signer, Outcome>>,
         pub monitors: Option<u32>,
+        /// What the device runs on; by default the published package.
+        pub bound: Option<Binding>,
     }
 
     pub const TEMPLATE: &str = "<?xml version='1.0'?>\n<vdd_settings>\n<monitors><count>1</count></monitors>\n<global><g_refresh_rate>60</g_refresh_rate></global>\n<resolutions></resolutions>\n</vdd_settings>\n";
@@ -452,6 +586,7 @@ pub(crate) mod sim {
                 log: Vec::new(),
                 stored: Vec::new(),
                 monitors: None,
+                bound: None,
             }
         }
     }
@@ -506,6 +641,12 @@ pub(crate) mod sim {
         fn install_device(&mut self, id: &str) -> Result<bool, Outcome> {
             self.log.push(format!("install {id}"));
             self.install
+        }
+        fn bound_package(&mut self, _: &str) -> io::Result<Option<Binding>> {
+            Ok(Some(self.bound.clone().unwrap_or_else(|| Binding {
+                inf: self.published.clone().unwrap_or_else(|| "oem42.inf".into()),
+                signer: self.signer.clone(),
+            })))
         }
         fn remove_device(&mut self, id: &str) -> io::Result<()> {
             self.log.push(format!("remove device {id}"));
@@ -810,6 +951,125 @@ mod tests {
         let mut sim = Sim { service: false, ..sharing() };
         let release = sim.release();
         assert_eq!(reuse(&mut sim, &release), Outcome::ServiceRequired);
+    }
+
+    #[test]
+    fn success_is_recorded_only_for_the_verified_package_by_the_approved_publisher() {
+        let other = Ok(Signer { thumbprint: "00".repeat(20), subject: "Someone".into() });
+        // Windows chose another installed copy, one by another publisher,
+        // an unsigned one, or none at all.
+        for (bound, expected) in [
+            (Some(Binding { inf: "oem12.inf".into(), signer: Sim::default().signer }), Outcome::DriverRejected),
+            (Some(Binding { inf: "oem70.inf".into(), signer: other.clone() }), Outcome::UnexpectedPublisher),
+            (Some(Binding { inf: "oem70.inf".into(), signer: Err(Outcome::SignatureInvalid) }), Outcome::SignatureInvalid),
+        ] {
+            let mut sim = Sim { bound: bound.clone(), ..Sim::default() };
+            assert_eq!(go(&mut sim), expected, "{bound:?}");
+            assert!(sim.ownership.is_none(), "{bound:?}");
+            assert!(sim.devices.is_empty(), "the new device is removed: {:?}", sim.log);
+            assert!(sim.log.contains(&"delete package oem70.inf".to_string()), "{:?}", sim.log);
+            assert!(!sim.log.iter().any(|l| l.starts_with("mark")), "{:?}", sim.log);
+        }
+        // Reusing another program's driver accepts any of its copies, but
+        // only by the approved publisher, and removes only the new adapter.
+        let mut sim = Sim { bound: Some(Binding { inf: "oem9.inf".into(), signer: other }), ..sharing() };
+        let release = sim.release();
+        assert_eq!(reuse(&mut sim, &release), Outcome::UnexpectedPublisher);
+        assert!(sim.ownership.is_none());
+        assert_eq!(sim.devices, vec![theirs()]);
+        assert!(changes_to_theirs(&sim).is_empty(), "{:?}", sim.log);
+        let mut sim = Sim { bound: Some(Binding { inf: "oem9.inf".into(), signer: Sim::default().signer }), ..sharing() };
+        let release = sim.release();
+        assert_eq!(reuse(&mut sim, &release), Outcome::Installed);
+    }
+
+    #[test]
+    fn a_lost_record_is_written_again_for_the_one_marked_adapter_only() {
+        let mut sim = Sim::default();
+        assert_eq!(go(&mut sim), Outcome::Installed);
+        let before = sim.ownership.take().unwrap();
+        sim.log.clear();
+        let release = sim.release();
+        assert_eq!(repair(&mut sim, &release), Outcome::Installed);
+        let own = sim.ownership.clone().unwrap();
+        assert_eq!((own.instance_id.as_str(), own.token.as_deref()), (before.instance_id.as_str(), before.token.as_deref()));
+        assert!(!own.shared && own.config.is_none(), "the configuration is no longer claimed");
+        assert_eq!(sim.log, ["save ownership"], "nothing else changes");
+        assert!(verified(&sim.devices, Some(&own)).is_ok());
+        // Repairing an intact record changes nothing.
+        sim.log.clear();
+        assert_eq!(repair(&mut sim, &release), Outcome::AlreadyInstalled);
+        assert!(sim.log.is_empty());
+
+        // On another program's copy the adapter is recorded as shared.
+        let mut sim = sharing();
+        let release = sim.release();
+        assert_eq!(reuse(&mut sim, &release), Outcome::Installed);
+        sim.ownership = None;
+        assert_eq!(repair(&mut sim, &release), Outcome::Installed);
+        assert!(sim.ownership.clone().unwrap().shared);
+        assert!(changes_to_theirs(&sim).is_empty(), "{:?}", sim.log);
+    }
+
+    #[test]
+    fn a_repair_fails_closed() {
+        let marked = |id: &str, token: &str| Device {
+            instance_id: id.into(),
+            present: true,
+            owner: Some(token.into()),
+            problem: Some(PROBLEM_DISABLED),
+        };
+        let other = Ok(Signer { thumbprint: "00".repeat(20), subject: "Someone".into() });
+        for (sim, expected) in [
+            // Nothing marked, two marked, or a broken one.
+            (Sim { devices: vec![theirs()], ..sharing() }, Outcome::DeviceFailed),
+            (Sim { devices: vec![marked(r"ROOT\MTTVDD\0000", "a"), marked(r"ROOT\MTTVDD\0001", "b")], ..Sim::default() }, Outcome::Failed),
+            (Sim { devices: vec![Device { problem: Some(10), ..marked(r"ROOT\MTTVDD\0000", "a") }], ..Sim::default() }, Outcome::DeviceFailed),
+            // A package by another publisher.
+            (
+                Sim {
+                    devices: vec![marked(r"ROOT\MTTVDD\0000", "a")],
+                    bound: Some(Binding { inf: "oem9.inf".into(), signer: other }),
+                    ..Sim::default()
+                },
+                Outcome::UnexpectedPublisher,
+            ),
+            (Sim { service: false, ..Sim::default() }, Outcome::ServiceRequired),
+        ] {
+            let mut sim = sim;
+            let release = sim.release();
+            assert_eq!(repair(&mut sim, &release), expected);
+            assert!(sim.ownership.is_none());
+            assert!(sim.log.is_empty(), "{:?}", sim.log);
+        }
+    }
+
+    #[test]
+    fn only_the_recorded_device_with_its_token_may_be_switched() {
+        let device = |id: &str, owner: Option<&str>| Device {
+            instance_id: id.into(),
+            present: true,
+            owner: owner.map(str::to_owned),
+            problem: Some(PROBLEM_DISABLED),
+        };
+        let record = |token: Option<&str>| Ownership {
+            instance_id: r"ROOT\MTTVDD\0000".into(),
+            driver_version: String::new(),
+            config: None,
+            shared: false,
+            token: token.map(str::to_owned),
+        };
+        let ours = device(r"ROOT\MTTVDD\0000", Some("t1"));
+        assert_eq!(verified(std::slice::from_ref(&ours), Some(&record(Some("t1")))).map(|d| d.instance_id.clone()), Ok(ours.instance_id.clone()));
+        // Replaced by another device under the same instance ID.
+        assert!(verified(&[device(r"ROOT\MTTVDD\0000", Some("t2"))], Some(&record(Some("t1")))).is_err());
+        assert!(verified(&[device(r"ROOT\MTTVDD\0000", None)], Some(&record(Some("t1")))).is_err());
+        // Only a marked device elsewhere, no record, a record without token,
+        // or the device is gone.
+        assert!(verified(&[device(r"ROOT\MTTVDD\0001", Some("t1"))], Some(&record(Some("t1")))).is_err());
+        assert!(verified(std::slice::from_ref(&ours), None).is_err());
+        assert!(verified(std::slice::from_ref(&ours), Some(&record(None))).is_err());
+        assert!(verified(&[Device { present: false, ..ours }], Some(&record(Some("t1")))).is_err());
     }
 
     #[test]

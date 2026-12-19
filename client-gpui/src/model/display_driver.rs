@@ -30,6 +30,17 @@ pub struct Card {
     pub reuse: bool,
     /// The download can still be cancelled.
     pub cancel: bool,
+    /// DeskPane's adapter is installed; its record can be written again if
+    /// the service lost it. Changes nothing when the record is intact.
+    pub repair: bool,
+}
+
+/// The elevated helper a button of the card runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Helper {
+    Download,
+    Reuse,
+    Repair,
 }
 
 pub fn outcome_message(outcome: Outcome) -> &'static str {
@@ -59,6 +70,7 @@ pub fn card(detection: Option<Detection>, service: bool, job: Job) -> Option<Car
         install: None,
         reuse: false,
         cancel: false,
+        repair: false,
     };
     match job {
         Job::Downloading(percent) => {
@@ -88,9 +100,20 @@ pub fn card(detection: Option<Detection>, service: bool, job: Job) -> Option<Car
                 ..plain(tr::vd_local_foreign(), false)
             },
         },
+        Detection::Installed if !service => plain(tr::vd_local_installed(), false),
         Detection::Installed => match job {
-            Job::Finished(outcome) if outcome.succeeded() => plain(tr::vd_installed_now(), false),
-            _ => plain(tr::vd_local_installed(), false),
+            Job::Finished(outcome) if outcome.succeeded() => Card {
+                repair: true,
+                ..plain(tr::vd_installed_now(), false)
+            },
+            Job::Finished(outcome) => Card {
+                repair: true,
+                ..plain(outcome_message(outcome), true)
+            },
+            _ => Card {
+                repair: true,
+                ..plain(tr::vd_local_installed(), false)
+            },
         },
         Detection::Missing | Detection::Broken if !service => plain(tr::vd_local_service_first(), false),
         detection => {
@@ -193,5 +216,19 @@ mod tests {
         let c = card(Some(Detection::Missing), true, Job::Finished(Outcome::RestartRequired)).unwrap();
         assert_eq!(c.text, tr::vd_restart_required());
         assert_eq!(c.install, None);
+    }
+
+    #[test]
+    fn an_installed_adapter_can_have_its_record_repaired() {
+        let c = card(Some(Detection::Installed), true, Job::Idle).unwrap();
+        assert!(c.repair && c.install.is_none());
+        assert_eq!(c.text, tr::vd_local_installed());
+        // Only the service keeps the record.
+        assert!(!card(Some(Detection::Installed), false, Job::Idle).unwrap().repair);
+        // A failed repair says why and can be tried again.
+        let c = card(Some(Detection::Installed), true, Job::Finished(Outcome::UnexpectedPublisher)).unwrap();
+        assert!(c.repair && c.warning);
+        assert_eq!(c.text, tr::vd_unexpected_publisher());
+        assert!(!card(Some(Detection::Missing), true, Job::Idle).unwrap().repair);
     }
 }

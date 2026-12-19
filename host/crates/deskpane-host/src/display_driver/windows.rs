@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows_sys::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE, DEVPROP_TYPE_STRING};
+use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_DriverInfPath, DEVPROPKEY, DEVPROPTYPE, DEVPROP_TYPE_STRING};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::Security::Cryptography::*;
@@ -20,7 +20,7 @@ use windows_sys::Win32::Security::WinTrust::*;
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Registry::*;
 
-use super::install::{self, ConfigState, Device, Signer};
+use super::install::{self, Binding, ConfigState, Device, Signer};
 use super::{Ownership, Outcome, Release, CONFIG_FILE, CONFIG_REGISTRY_KEY, DEFAULT_CONFIG_DIR, FRIENDLY_NAME, OWNERSHIP_FILE, PINNED};
 use crate::local::windows::{checked, root, wide, Descriptor};
 
@@ -94,13 +94,17 @@ impl DevInfo {
     }
 
     fn owner(&self, data: &SP_DEVINFO_DATA) -> Option<String> {
-        let mut buf = vec![0u16; 128];
+        self.string(data, &OWNER_KEY)
+    }
+
+    fn string(&self, data: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<String> {
+        let mut buf = vec![0u16; 512];
         let (mut kind, mut needed): (DEVPROPTYPE, u32) = (0, 0);
         let ok = unsafe {
             SetupDiGetDevicePropertyW(
                 self.0,
                 data,
-                &OWNER_KEY,
+                key,
                 &mut kind,
                 buf.as_mut_ptr().cast(),
                 (buf.len() * 2) as u32,
@@ -169,6 +173,39 @@ pub fn devices() -> io::Result<Vec<Device>> {
         });
     }
     Ok(found)
+}
+
+/// The published package the device runs on, with the publisher of its copy
+/// in the driver store: the copy whose INF is identical to the published one.
+pub fn bound_package(instance_id: &str) -> io::Result<Option<Binding>> {
+    let set = DevInfo::empty()?;
+    let data = set.open(instance_id)?;
+    let Some(inf) = set.string(&data, &DEVPKEY_Device_DriverInfPath) else {
+        return Ok(None);
+    };
+    let windir = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("SystemRoot is not set"))?);
+    let published = std::fs::read(windir.join("INF").join(&inf))?;
+    let store = system32("DriverStore")?.join("FileRepository");
+    let mut copies = Vec::new();
+    for entry in std::fs::read_dir(store)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with("mttvdd.inf_") {
+            continue;
+        }
+        if std::fs::read(entry.path().join("mttvdd.inf")).is_ok_and(|b| b == published) {
+            copies.push(entry.path());
+        }
+    }
+    // Two identical INFs in the store would leave the bound copy ambiguous.
+    let signer = match copies.as_slice() {
+        [copy] => signer(&copy.join("mttvdd.cat")),
+        [] => Err(Outcome::SignatureInvalid),
+        _ => {
+            tracing::warn!(%inf, "several driver store copies match the bound package");
+            Err(Outcome::SignatureInvalid)
+        }
+    };
+    Ok(Some(Binding { inf: inf.to_ascii_lowercase(), signer }))
 }
 
 /// Starts or stops one device, by instance ID. Fails rather than reboots.
@@ -282,6 +319,22 @@ pub fn save_ownership(state: &Path, ownership: &Ownership) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(ownership)?)?;
     std::fs::rename(tmp, path)
+}
+
+/// Registers a device and returns its instance ID. Once registered, the
+/// device exists beyond this process, so it is removed again if its ID
+/// cannot be read and the caller would never learn which device to clean up.
+fn registered(
+    register: impl FnOnce() -> io::Result<()>,
+    instance_id: impl FnOnce() -> io::Result<String>,
+    remove: impl FnOnce() -> io::Result<()>,
+) -> io::Result<String> {
+    register()?;
+    instance_id().inspect_err(|_| {
+        if let Err(e) = remove() {
+            tracing::error!("cannot remove a device whose ID is unknown: {e}");
+        }
+    })
 }
 
 /// The verified signer of a file with an embedded or catalog signature of
@@ -579,8 +632,12 @@ impl install::System for WindowsSystem {
             set_property(&mut data, SPDRP_FRIENDLYNAME, &utf16(FRIENDLY_NAME, false))?;
             // Created disabled: no display appears until a visitor asks.
             set_property(&mut data, SPDRP_CONFIGFLAGS, &CONFIGFLAG_DISABLED.to_le_bytes())?;
-            unsafe { checked(SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, &data))? };
-            set.instance_id(&data)
+            let data = &data;
+            registered(
+                || unsafe { checked(SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, data)) },
+                || set.instance_id(data),
+                || unsafe { checked(SetupDiCallClassInstaller(DIF_REMOVE, set.0, data)) },
+            )
         })();
         match id {
             Ok(id) => Ok(id),
@@ -606,6 +663,10 @@ impl install::System for WindowsSystem {
             return Err(Outcome::DeviceFailed);
         }
         Ok(reboot != 0)
+    }
+
+    fn bound_package(&mut self, instance_id: &str) -> io::Result<Option<Binding>> {
+        bound_package(instance_id)
     }
 
     fn remove_device(&mut self, instance_id: &str) -> io::Result<()> {
@@ -758,7 +819,11 @@ pub fn run_reuse() -> Outcome {
 
 /// Asks UAC to run `run_reuse` through the installed service program.
 pub fn reuse_installed() -> Outcome {
-    let role = crate::role::Role::DisplayDriver(REUSE_ARGUMENT.into()).argument();
+    helper(REUSE_ARGUMENT)
+}
+
+fn helper(argument: &str) -> Outcome {
+    let role = crate::role::Role::DisplayDriver(argument.into()).argument();
     let me = match std::env::current_exe() {
         Ok(me) => me,
         Err(_) => return Outcome::Failed,
@@ -775,6 +840,25 @@ pub fn reuse_installed() -> Outcome {
 
 /// The helper argument for `run_reuse` instead of an archive path.
 pub const REUSE_ARGUMENT: &str = "reuse";
+
+/// The helper argument for `run_repair`.
+pub const REPAIR_ARGUMENT: &str = "repair";
+
+/// Records DeskPane's marked adapter again. Runs in the elevated helper.
+pub fn run_repair() -> Outcome {
+    match WindowsSystem::new(PINNED) {
+        Ok(mut sys) => install::repair(&mut sys, &PINNED),
+        Err(e) => {
+            tracing::error!("cannot prepare: {e}");
+            Outcome::Failed
+        }
+    }
+}
+
+/// Asks UAC to run `run_repair` through the installed service program.
+pub fn repair_installed() -> Outcome {
+    helper(REPAIR_ARGUMENT)
+}
 
 /// The argument of the elevated helper names the downloaded archive. Only
 /// an absolute local path to a file with the expected name is accepted.
@@ -833,13 +917,81 @@ mod tests {
         let _ = detection(&found);
     }
 
+    /// A registered device whose ID cannot be read is removed again; one
+    /// that never registered or whose ID is known is left to the caller.
+    #[test]
+    fn a_device_registered_without_a_readable_id_is_removed() {
+        use std::cell::Cell;
+        let removed = Cell::new(0);
+        let remove = || {
+            removed.set(removed.get() + 1);
+            Ok(())
+        };
+        let fail = || Err::<String, _>(io::Error::other("no ID"));
+        assert!(registered(|| Ok(()), fail, remove).is_err());
+        assert_eq!(removed.get(), 1, "removed after the ID failed");
+
+        assert!(registered(|| Err(io::Error::other("refused")), || Ok("x".into()), remove).is_err());
+        assert_eq!(removed.get(), 1, "nothing was registered");
+
+        assert_eq!(registered(|| Ok(()), || Ok(r"ROOT\MTTVDD\0001".into()), remove).unwrap(), r"ROOT\MTTVDD\0001");
+        assert_eq!(removed.get(), 1, "the caller owns a device it knows");
+
+        // A failed removal still reports the original failure.
+        let err = registered(|| Ok(()), fail, || Err(io::Error::other("busy"))).unwrap_err();
+        assert_eq!(err.to_string(), "no ID");
+    }
+
     /// An unsigned file is refused, without UI or trust changes.
+    ///
+    /// WinVerifyTrust loads the crypto providers into the process, and a
+    /// test thread that hangs while it exits holds the loader lock and stops
+    /// the whole test harness, as seen on a CI runner. The check therefore
+    /// runs in a child process with a time limit. Its verdict counts; a child
+    /// that then fails to exit is ended.
     #[test]
     fn an_unsigned_file_has_no_valid_signature() {
+        use std::io::BufRead as _;
+        use std::time::{Duration, Instant};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture", "--test-threads=1", "display_driver::windows::tests::unsigned_child"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                // The harness prints the test name on the same line.
+                if let Some((_, verdict)) = line.split_once(UNSIGNED_VERDICT) {
+                    let _ = tx.send(verdict.trim().to_owned());
+                }
+            }
+        });
+        let verdict = rx.recv_timeout(Duration::from_secs(60));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if child.try_wait().unwrap().is_none() {
+            eprintln!("the signature check process did not exit; ending it");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(verdict.expect("WinVerifyTrust answered within 60 s"), format!("{:?}", Err::<Signer, _>(Outcome::SignatureInvalid)));
+    }
+
+    const UNSIGNED_VERDICT: &str = "unsigned verdict:";
+
+    #[test]
+    #[ignore = "child of an_unsigned_file_has_no_valid_signature"]
+    fn unsigned_child() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("MttVDD.dll");
         std::fs::write(&path, b"MZ not really").unwrap();
-        assert_eq!(signer(&path), Err(Outcome::SignatureInvalid));
+        println!("{UNSIGNED_VERDICT} {:?}", signer(&path));
     }
 
     /// Set `DESKPANE_VDD_FILES` to a folder with the extracted archive.

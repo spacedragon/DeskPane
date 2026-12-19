@@ -351,6 +351,7 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
             .strip_prefix(crate::role::DISPLAY_DRIVER)
             .is_some_and(|a| {
                 a == crate::display_driver::windows::REUSE_ARGUMENT
+                    || a == crate::display_driver::windows::REPAIR_ARGUMENT
                     || crate::display_driver::windows::valid_archive_argument(a)
             }) =>
         {

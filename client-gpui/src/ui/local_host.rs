@@ -24,7 +24,7 @@ use gpui_kit::*;
 
 #[cfg(not(target_os = "linux"))]
 use crate::bridge::NativeBridge;
-use crate::model::display_driver::{self, Job};
+use crate::model::display_driver::{self, Helper, Job};
 use crate::model::local_host::{HostOwner, Incoming, RoleRouter};
 use crate::platform::local_host::{LocalHostControl, ServiceTask, Status};
 use crate::ui::theme::{format_duration_hms, status_dot, tokens};
@@ -42,6 +42,7 @@ enum Action {
     /// Run on their own, see `LocalHostPanel::install_driver`.
     InstallDisplayDriver,
     ReuseDisplayDriver,
+    RepairDisplayDriver,
 }
 
 impl Action {
@@ -59,7 +60,7 @@ impl Action {
                 control.stop_application();
                 Ok(())
             }
-            Self::InstallDisplayDriver | Self::ReuseDisplayDriver => Ok(()),
+            Self::InstallDisplayDriver | Self::ReuseDisplayDriver | Self::RepairDisplayDriver => Ok(()),
         }
     }
 }
@@ -821,13 +822,13 @@ impl LocalHostPanel {
 
     /// Downloads and installs the driver on a background thread. Progress
     /// goes through `driver_job`, which the next poll draws.
-    fn install_driver(&mut self, reuse: bool, cx: &mut Context<Self>) {
+    fn install_driver(&mut self, helper: Helper, cx: &mut Context<Self>) {
         if self.driver_job.lock().running() || self.busy {
             return;
         }
         self.busy = true;
         self.error = None;
-        *self.driver_job.lock() = if reuse { Job::WaitingForWindows } else { Job::Downloading(0) };
+        *self.driver_job.lock() = if helper == Helper::Download { Job::Downloading(0) } else { Job::WaitingForWindows };
         self.driver_cancel.store(false, Ordering::Relaxed);
         let (control, job, cancel) = (self.control.clone(), self.driver_job.clone(), self.driver_cancel.clone());
         cx.spawn(async move |this, cx| {
@@ -839,10 +840,10 @@ impl LocalHostPanel {
                             Step::WaitingForWindows => Job::WaitingForWindows,
                         };
                     };
-                    let outcome = if reuse {
-                        control.reuse_display_driver()
-                    } else {
-                        control.install_display_driver(&mut step, &cancel)
+                    let outcome = match helper {
+                        Helper::Reuse => control.reuse_display_driver(),
+                        Helper::Repair => control.repair_display_driver(),
+                        Helper::Download => control.install_display_driver(&mut step, &cancel),
                     };
                     *job.lock() = Job::Finished(outcome);
                     // Check what Windows actually has now.
@@ -892,6 +893,19 @@ impl LocalHostPanel {
                     this.ask(confirm, cx)
                 }))
         });
+        let repair = card_state.repair.then(|| {
+            self.button("local-driver-repair", tr::vd_repair(), cx, |this, cx| {
+                let confirm = Confirm {
+                    title: tr::vd_repair_title().into(),
+                    detail: tr::vd_repair_detail().into(),
+                    button: tr::vd_repair(),
+                    danger: false,
+                    action: Action::RepairDisplayDriver,
+                };
+                this.ask(confirm, cx)
+            })
+            .disabled(self.busy)
+        });
         let cancel = card_state.cancel.then(|| {
             self.button("local-driver-cancel", tr::cancel(), cx, |this, cx| {
                 this.driver_cancel.store(true, Ordering::Relaxed);
@@ -906,8 +920,8 @@ impl LocalHostPanel {
                         .text_color(rgb(if card_state.warning { tokens::WARNING_FG } else { tokens::MUTED_FG }))
                         .child(card_state.text),
                 )
-                .when(install.is_some() || cancel.is_some(), |c| {
-                    c.child(div().flex().gap(px(8.0)).children(install).children(cancel))
+                .when(install.is_some() || cancel.is_some() || repair.is_some(), |c| {
+                    c.child(div().flex().gap(px(8.0)).children(install).children(repair).children(cancel))
                 }),
         )
     }
@@ -1102,8 +1116,9 @@ impl LocalHostPanel {
             .small()
             .on_click(cx.listener(|this, _, _, cx| {
                 match this.confirm.take().map(|c| c.action) {
-                    Some(Action::InstallDisplayDriver) => this.install_driver(false, cx),
-                    Some(Action::ReuseDisplayDriver) => this.install_driver(true, cx),
+                    Some(Action::InstallDisplayDriver) => this.install_driver(Helper::Download, cx),
+                    Some(Action::ReuseDisplayDriver) => this.install_driver(Helper::Reuse, cx),
+                    Some(Action::RepairDisplayDriver) => this.install_driver(Helper::Repair, cx),
                     Some(action) => this.run(action, cx),
                     None => {}
                 }

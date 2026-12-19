@@ -187,6 +187,19 @@ impl LocalHostControl {
         }
     }
 
+    /// Records DeskPane's marked adapter again after the service lost the
+    /// record. Changes no device, package or configuration.
+    pub fn repair_display_driver(&self) -> deskpane_host::display_driver::Outcome {
+        use deskpane_host::display_driver::Outcome;
+        if Self::isolated() || !matches!(self.owner(), HostOwner::Service(_)) {
+            return Outcome::ServiceRequired;
+        }
+        #[cfg(windows)]
+        return deskpane_host::display_driver::windows::repair_installed();
+        #[cfg(not(windows))]
+        Outcome::Failed
+    }
+
     /// Adds DeskPane's adapter on a driver another program installed.
     pub fn reuse_display_driver(&self) -> deskpane_host::display_driver::Outcome {
         use deskpane_host::display_driver::Outcome;

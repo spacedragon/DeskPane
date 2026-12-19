@@ -40,6 +40,8 @@ pub struct State {
     pub becomes_primary: bool,
     pub moves_others: bool,
     pub ignores_mode: bool,
+    /// A mode change makes the display the main display.
+    pub primary_after_mode: bool,
     /// Calls to `set_enabled`, for assertions.
     pub toggles: Vec<bool>,
     pub mode_sets: Vec<(String, DisplayMode)>,
@@ -71,6 +73,7 @@ impl Default for State {
             becomes_primary: false,
             moves_others: false,
             ignores_mode: false,
+            primary_after_mode: false,
             toggles: Vec::new(),
             mode_sets: Vec::new(),
         }
@@ -192,9 +195,13 @@ impl Backend for MockBackend {
             return Err(Failure::new(reason::MODE_UNSUPPORTED, "not offered"));
         }
         let ignores = s.ignores_mode;
+        let primary = s.primary_after_mode;
         let Some(o) = s.ours.as_mut().filter(|o| o.id == id) else {
             return Err(Failure::new(reason::FAILED, "unknown display"));
         };
+        if primary {
+            o.primary = true;
+        }
         if !ignores {
             o.width = mode.width;
             o.height = mode.height;
