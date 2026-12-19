@@ -42,6 +42,18 @@ use super::region::{Changed, Placement};
 /// Video changes use a few; 512 keep the union under about 0.25 ms.
 const METADATA_RECTS: usize = 512;
 
+/// RECTs to reserve for `bytes` of frame metadata, or None when even the
+/// larger move records would exceed the budget.
+fn metadata_len(bytes: usize) -> Option<usize> {
+    let largest = METADATA_RECTS * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+    (bytes > 0 && bytes <= largest).then(|| bytes.div_ceil(std::mem::size_of::<RECT>()))
+}
+
+/// Whether a frame's parsed move and dirty rectangles fit the budget.
+fn attributable(moves: usize, dirty: usize) -> bool {
+    moves + dirty <= METADATA_RECTS
+}
+
 /// DXGI cursor shape tracker fed directly from `IDXGIOutputDuplication::AcquireNextFrame`
 /// without any extra Win32 cursor syscall.
 #[derive(Debug, Default)]
@@ -642,23 +654,20 @@ fn changed_in_foreground(
     changed: &mut Changed,
     info: &DXGI_OUTDUPL_FRAME_INFO,
 ) -> Option<(u32, u32)> {
-    let bytes = info.TotalMetadataBufferSize as usize;
     let rect = std::mem::size_of::<RECT>();
-    let len = bytes.div_ceil(rect);
-    if len == 0 || len > METADATA_RECTS {
-        return None;
-    }
+    let len = metadata_len(info.TotalMetadataBufferSize as usize)?;
     if metadata.len() < len {
         metadata.resize(len, RECT::default());
     }
     let buffer = (len * rect) as u32;
     let mut used = 0;
+    let moved;
     unsafe {
         // RECT and DXGI_OUTDUPL_MOVE_RECT are both 4-byte aligned.
         let moves = metadata.as_mut_ptr().cast::<DXGI_OUTDUPL_MOVE_RECT>();
         duplication.GetFrameMoveRects(buffer, moves, &mut used).ok()?;
-        let n = used as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-        for m in std::slice::from_raw_parts(moves, n) {
+        moved = used as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        for m in std::slice::from_raw_parts(moves, moved) {
             let d = m.DestinationRect;
             changed.add([d.left, d.top, d.right, d.bottom]);
         }
@@ -666,7 +675,11 @@ fn changed_in_foreground(
             .GetFrameDirtyRects(buffer, metadata.as_mut_ptr(), &mut used)
             .ok()?;
     }
-    for d in &metadata[..used as usize / rect] {
+    let dirty = used as usize / rect;
+    if !attributable(moved, dirty) {
+        return None;
+    }
+    for d in &metadata[..dirty] {
         changed.add([d.left, d.top, d.right, d.bottom]);
     }
     Some(changed.result())
@@ -829,4 +842,28 @@ fn create_bgra_gpu_texture(
             .map_err(|e| format!("CreateTexture2D BGRA failed: {e}"))?;
     }
     tex.ok_or_else(|| "CreateTexture2D BGRA returned null".into())
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn budget_counts_records_not_bytes() {
+        let mv = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        let rect = std::mem::size_of::<RECT>();
+        assert_eq!(metadata_len(0), None);
+        // Move records are larger than dirty ones; 341 and 342 both fit.
+        assert_eq!(metadata_len(341 * mv), Some((341 * mv).div_ceil(rect)));
+        assert_eq!(metadata_len(342 * mv), Some((342 * mv).div_ceil(rect)));
+        assert!(metadata_len(512 * mv).is_some());
+        assert_eq!(metadata_len(512 * mv + 1), None);
+        // Mixed batches are limited by their combined count.
+        assert!(metadata_len(256 * mv + 256 * rect).is_some());
+        assert!(attributable(342, 0));
+        assert!(attributable(256, 256));
+        assert!(attributable(0, 512));
+        assert!(!attributable(256, 257));
+        assert!(!attributable(0, 513));
+    }
 }
