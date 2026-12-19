@@ -34,18 +34,26 @@ impl Device {
 }
 
 /// DeskPane's device: the recorded instance, carrying the recorded token if
-/// the record has one. Without a matching record, a device that carries
-/// DeskPane's owner property, as after the service was reinstalled.
+/// the record has one. Only without any record, as after the service was
+/// reinstalled, the one present device carrying DeskPane's owner property.
+/// Conflicting evidence finds nothing: a record that matches no device never
+/// falls back to another marked device, and several marked devices without
+/// a record are ambiguous. Callers then leave every device alone.
 pub fn find_ours<'a>(devices: &'a [Device], owned: Option<&Ownership>) -> Option<&'a Device> {
-    owned
-        .and_then(|o| {
-            devices.iter().find(|d| {
-                d.present
-                    && d.instance_id.eq_ignore_ascii_case(&o.instance_id)
-                    && o.token.as_deref().is_none_or(|t| d.owner.as_deref() == Some(t))
-            })
-        })
-        .or_else(|| devices.iter().find(|d| d.present && d.marked()))
+    match owned {
+        Some(o) => devices.iter().find(|d| {
+            d.present
+                && d.instance_id.eq_ignore_ascii_case(&o.instance_id)
+                && o.token.as_deref().is_none_or(|t| d.owner.as_deref() == Some(t))
+        }),
+        None => {
+            let mut marked = devices.iter().filter(|d| d.present && d.marked());
+            match (marked.next(), marked.next()) {
+                (Some(d), None) => Some(d),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// DeskPane's device as recorded, before it is started, stopped or
@@ -373,6 +381,12 @@ fn run_reuse(sys: &mut dyn System, release: &Release) -> Outcome {
             return Outcome::AlreadyInstalled;
         }
     }
+    // A marked device that is not clearly DeskPane's is conflicting
+    // evidence: neither a new adapter nor a new record.
+    if ours.is_none() && devices.iter().any(|d| d.present && d.marked()) {
+        tracing::warn!("DeskPane's mark is on devices the record does not identify unambiguously");
+        return Outcome::Failed;
+    }
     let signers = match sys.stored_signers() {
         Ok(s) => s,
         Err(e) => {
@@ -477,6 +491,12 @@ fn run_repair(sys: &mut dyn System, release: &Release) -> Outcome {
     let owned = sys.ownership();
     if verified(&devices, owned.as_ref()).is_ok() {
         return Outcome::AlreadyInstalled;
+    }
+    // A record that names another device is conflicting evidence, not a
+    // lost record: nothing is changed.
+    if owned.is_some() {
+        tracing::warn!("the record names a device that no longer matches");
+        return Outcome::Failed;
     }
     let marked: Vec<_> = devices.iter().filter(|d| d.present && d.marked()).collect();
     let device = match marked.as_slice() {
@@ -1106,8 +1126,8 @@ mod tests {
         };
         // Same instance without DeskPane's property: someone else's device.
         assert!(find_ours(&[device(None)], Some(&record(Some("a")))).is_none());
-        // DeskPane's property from an earlier installation is DeskPane's.
-        assert!(find_ours(&[device(Some("b"))], Some(&record(Some("a")))).is_some());
+        // Another token than the record's is conflicting evidence.
+        assert!(find_ours(&[device(Some("b"))], Some(&record(Some("a")))).is_none());
         // A record of the first version identifies the instance alone.
         assert!(find_ours(&[device(None)], Some(&record(None))).is_some());
         // Without a record, only DeskPane's property counts.
@@ -1116,5 +1136,36 @@ mod tests {
         let mut sim = Sim { devices: vec![device(None)], ownership: Some(record(Some("a"))), ..Sim::default() };
         assert_eq!(go(&mut sim), Outcome::ForeignDriver);
         assert!(sim.log.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_or_replaced_devices_are_left_untouched() {
+        let marked = |id: &str, token: &str| Device {
+            instance_id: id.into(),
+            present: true,
+            owner: Some(token.into()),
+            problem: Some(PROBLEM_DISABLED),
+        };
+        let record = Ownership {
+            instance_id: r"ROOT\MTTVDD\0000".into(),
+            driver_version: String::new(),
+            config: None,
+            shared: false,
+            token: Some("a".into()),
+        };
+        let two = vec![marked(r"ROOT\MTTVDD\0000", "x"), marked(r"ROOT\MTTVDD\0001", "y")];
+        assert!(find_ours(&two, None).is_none(), "two marked devices without a record");
+        // The record's device was replaced, and another marked one exists.
+        let replaced = vec![marked(r"ROOT\MTTVDD\0000", "b"), marked(r"ROOT\MTTVDD\0001", "a")];
+        assert!(find_ours(&replaced, Some(&record)).is_none(), "no fallback past the record");
+        for (devices, ownership) in [(two, None), (replaced, Some(record))] {
+            for run in [go as fn(&mut Sim) -> Outcome, |s: &mut Sim| { let r = s.release(); reuse(s, &r) }, |s: &mut Sim| { let r = s.release(); repair(s, &r) }] {
+                let mut sim = Sim { devices: devices.clone(), ownership: ownership.clone(), stored: vec![Sim::default().signer], ..Sim::default() };
+                assert_ne!(run(&mut sim), Outcome::Installed);
+                assert_eq!(sim.devices, devices, "no device changed");
+                assert_eq!(sim.ownership, ownership, "the record is unchanged");
+                assert!(!sim.log.iter().any(|l| l.starts_with("mark") || l.starts_with("install") || l.starts_with("remove")), "{:?}", sim.log);
+            }
+        }
     }
 }
