@@ -39,7 +39,8 @@ use crate::color::d3d11_nv12::Plan1CursorOverlay;
 use super::region::{Changed, Placement};
 
 /// Dirty and move rectangles of one frame beyond this are not attributed.
-const METADATA_RECTS: usize = 4096;
+/// Video changes use a few; 512 keep the union under about 0.25 ms.
+const METADATA_RECTS: usize = 512;
 
 /// DXGI cursor shape tracker fed directly from `IDXGIOutputDuplication::AcquireNextFrame`
 /// without any extra Win32 cursor syscall.
@@ -293,6 +294,7 @@ pub struct DxgiCaptureBackend {
     placement: Option<Placement>,
     /// Reused for frame metadata, at most `METADATA_RECTS` rectangles.
     metadata: Vec<RECT>,
+    changed: Changed,
     pub(crate) foreground: Option<[i32; 4]>,
 }
 
@@ -348,6 +350,7 @@ impl DxgiCaptureBackend {
             sample: AcquireSample::default(),
             placement,
             metadata: Vec::new(),
+            changed: Changed::default(),
             foreground: None,
         })
     }
@@ -594,11 +597,13 @@ impl CaptureBackend for DxgiCaptureBackend {
             }
             Acquired::Image => (),
         }
-        self.sample.foreground = self
-            .placement
-            .zip(self.foreground)
-            .map(|(p, w)| Changed::new(p, w))
-            .and_then(|c| changed_in_foreground(&self.duplication, &mut self.metadata, c, &frame_info));
+        self.sample.foreground = match self.placement.zip(self.foreground) {
+            Some((placement, window)) => {
+                self.changed.start(placement, window);
+                changed_in_foreground(&self.duplication, &mut self.metadata, &mut self.changed, &frame_info)
+            }
+            None => None,
+        };
         let resource = desktop_resource.expect("classified as an image");
         let src_tex: ID3D11Texture2D = resource
             .cast()
@@ -634,7 +639,7 @@ impl CaptureBackend for DxgiCaptureBackend {
 fn changed_in_foreground(
     duplication: &IDXGIOutputDuplication,
     metadata: &mut Vec<RECT>,
-    mut changed: Changed,
+    changed: &mut Changed,
     info: &DXGI_OUTDUPL_FRAME_INFO,
 ) -> Option<(u32, u32)> {
     let bytes = info.TotalMetadataBufferSize as usize;

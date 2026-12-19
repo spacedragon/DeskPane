@@ -47,92 +47,118 @@ fn area(r: [i32; 4]) -> u64 {
     (r[2] - r[0]) as u64 * (r[3] - r[1]) as u64
 }
 
-const CELLS: usize = 128;
-
 /// Changed pixels inside the visible part of a window on one output.
 ///
-/// Move and dirty rectangles often overlap, so their areas cannot simply be
-/// added. The window is divided into at most 128 x 128 cells and a cell
-/// counts only when one rectangle covers it completely. No pixel counts
-/// twice, so the result never exceeds the union of the rectangles; it is
-/// exact for windows up to 128 pixels in each direction and otherwise misses
-/// at most one cell along each edge of a changed region. Fixed size, no
-/// allocation.
+/// Move and dirty rectangles often overlap, repeat, or split one change into
+/// strips, so their areas cannot simply be added. The result is the exact
+/// area of their union, found with a sweep over the rectangles' edges. The
+/// buffers are kept between images; with at most `n` rectangles they hold a
+/// few times `n` entries.
+#[derive(Default)]
 pub struct Changed {
     placement: Placement,
     window: [i32; 4],
-    cell: (i32, i32),
-    rows: [u128; CELLS],
+    rects: Vec<[i32; 4]>,
+    xs: Vec<i32>,
+    // (y, left, right, +1 at a top edge or -1 at a bottom edge)
+    edges: Vec<(i32, i32, i32, i32)>,
+    count: Vec<i32>,
+    covered: Vec<u64>,
 }
 
 impl Changed {
-    pub fn new(placement: Placement, window: [i32; 4]) -> Self {
-        let window = clip(window, placement.bounds());
-        let (w, h) = (window[2] - window[0], window[3] - window[1]);
-        let size = |px: i32| ((px.max(1) + CELLS as i32 - 1) / CELLS as i32).max(1);
-        Self {
-            placement,
-            window,
-            cell: (size(w), size(h)),
-            rows: [0; CELLS],
-        }
-    }
-
-    // Cells of one axis that [from, to) covers completely, as a range.
-    fn span(from: i32, to: i32, cell: i32, len: i32) -> (usize, usize) {
-        let count = (len + cell - 1) / cell;
-        let first = (from + cell - 1) / cell;
-        let end = if to >= len { count } else { to / cell };
-        (first as usize, end.max(first) as usize)
+    /// Starts a new image.
+    pub fn start(&mut self, placement: Placement, window: [i32; 4]) {
+        self.placement = placement;
+        self.window = clip(window, placement.bounds());
+        self.rects.clear();
     }
 
     /// Adds a dirty rectangle or the destination of a moved one, in surface coordinates.
     pub fn add(&mut self, surface: [i32; 4]) {
         let r = clip(self.placement.to_desktop(surface), self.window);
-        if area(r) == 0 {
-            return;
-        }
-        let [x, y, right, bottom] = self.window;
-        let (cw, ch) = self.cell;
-        let (c0, c1) = Self::span(r[0] - x, r[2] - x, cw, right - x);
-        let (r0, r1) = Self::span(r[1] - y, r[3] - y, ch, bottom - y);
-        if c0 >= c1 {
-            return;
-        }
-        let mask = (u128::MAX >> (CELLS - (c1 - c0))) << c0;
-        for row in &mut self.rows[r0..r1] {
-            *row |= mask;
+        if area(r) > 0 {
+            self.rects.push(r);
         }
     }
 
     /// Changed pixels and window pixels on this output.
-    pub fn result(&self) -> (u32, u32) {
-        let [x, y, right, bottom] = self.window;
+    pub fn result(&mut self) -> (u32, u32) {
         let window = area(self.window).min(u32::MAX as u64);
-        if window == 0 {
-            return (0, 0);
+        (self.union().min(window) as u32, window as u32)
+    }
+
+    fn union(&mut self) -> u64 {
+        if self.rects.is_empty() {
+            return 0;
         }
-        let (cw, ch) = self.cell;
-        let (w, h) = (right - x, bottom - y);
-        // Pixels in cell `i` of an axis; the last cell may be cut short.
-        let extent = |i: i32, cell: i32, len: i32| (len.min((i + 1) * cell) - i * cell).max(0) as u64;
-        let mut changed = 0;
-        for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| **row != 0) {
-            let height = extent(i as i32, ch, h);
-            let mut bits = *row;
-            while bits != 0 {
-                let c = bits.trailing_zeros() as i32;
-                bits &= bits - 1;
-                changed += extent(c, cw, w) * height;
-            }
+        self.xs.clear();
+        self.edges.clear();
+        for &[l, t, r, b] in &self.rects {
+            self.xs.extend([l, r]);
+            self.edges.extend([(t, l, r, 1), (b, l, r, -1)]);
         }
-        (changed.min(window) as u32, window as u32)
+        self.xs.sort_unstable();
+        self.xs.dedup();
+        self.edges.sort_unstable_by_key(|e| e.0);
+        // Every rectangle has width, so there are at least two x values.
+        let spans = self.xs.len() - 1;
+        self.count.clear();
+        self.count.resize(4 * spans, 0);
+        self.covered.clear();
+        self.covered.resize(4 * spans, 0);
+        let (mut total, mut last) = (0, self.edges[0].0);
+        for i in 0..self.edges.len() {
+            let (y, l, r, delta) = self.edges[i];
+            total += self.covered[1] * (y - last) as u64;
+            last = y;
+            let from = self.xs.partition_point(|&x| x < l);
+            let to = self.xs.partition_point(|&x| x < r);
+            self.update(1, 0, spans, from, to, delta);
+        }
+        total
+    }
+
+    // Segment tree over the spans between sorted x values: node `node`
+    // covers spans [lo, hi) and knows how much of that width is covered.
+    fn update(&mut self, node: usize, lo: usize, hi: usize, from: usize, to: usize, delta: i32) {
+        if to <= lo || hi <= from {
+            return;
+        }
+        if from <= lo && hi <= to {
+            self.count[node] += delta;
+        } else {
+            let mid = (lo + hi) / 2;
+            self.update(2 * node, lo, mid, from, to, delta);
+            self.update(2 * node + 1, mid, hi, from, to, delta);
+        }
+        self.covered[node] = if self.count[node] > 0 {
+            (self.xs[hi] - self.xs[lo]) as u64
+        } else if hi - lo == 1 {
+            0
+        } else {
+            self.covered[2 * node] + self.covered[2 * node + 1]
+        };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn changed(placement: Placement, window: [i32; 4]) -> Changed {
+        let mut c = Changed::default();
+        c.start(placement, window);
+        c
+    }
+
+    fn display(w: i32, h: i32) -> Placement {
+        Placement {
+            origin: (0, 0),
+            size: (w, h),
+            turns: 0,
+        }
+    }
 
     #[test]
     fn rotation_maps_surface_corners_to_desktop_corners() {
@@ -167,7 +193,7 @@ mod tests {
             turns: 0,
         };
         // Window spans the primary and this display; 100 px are on this one.
-        let mut c = Changed::new(p, [1000, 100, 2020, 300]);
+        let mut c = changed(p, [1000, 100, 2020, 300]);
         c.add([0, 0, 50, 1080]);
         c.add([500, 500, 600, 600]);
         assert_eq!(c.result(), (50 * 200, 100 * 200));
@@ -177,52 +203,79 @@ mod tests {
         c.add([0, 0, 100, 1080]);
         assert_eq!(c.result(), (100 * 200, 100 * 200));
         // A window entirely on another display.
-        let c = Changed::new(p, [0, 0, 800, 600]);
+        let mut c = changed(p, [0, 0, 800, 600]);
         assert_eq!(c.result(), (0, 0));
+        // The next image starts empty.
+        let mut c = changed(p, [1000, 100, 2020, 300]);
+        c.add([0, 0, 50, 1080]);
+        c.result();
+        c.start(p, [1000, 100, 2020, 300]);
+        assert_eq!(c.result(), (0, 100 * 200));
     }
 
     #[test]
     fn overlapping_rectangles_count_once() {
-        let p = Placement {
-            origin: (0, 0),
-            size: (1920, 1080),
-            turns: 0,
-        };
         let window = [0, 0, 1920, 1080];
-        // A move and a dirty rectangle one pixel apart: 45,180 distinct
-        // pixels, although their areas add up to 90,000.
-        let mut c = Changed::new(p, window);
+        // A move and a dirty rectangle one pixel apart.
+        let mut c = changed(display(1920, 1080), window);
         c.add([100, 100, 350, 280]);
         c.add([101, 100, 351, 280]);
-        let (changed, _) = c.result();
-        assert!((40_000..=45_180).contains(&changed), "{changed}");
-        // The same changes repeated many times in one image.
+        assert_eq!(c.result().0, 251 * 180);
         for _ in 0..50 {
             c.add([100, 100, 350, 280]);
             c.add([120, 110, 330, 270]);
         }
-        assert_eq!(c.result().0, changed);
-        // Two separate regions of the same size do add up.
-        let mut c = Changed::new(p, window);
+        assert_eq!(c.result().0, 251 * 180);
+        // Two separate regions add up.
+        let mut c = changed(display(1920, 1080), window);
         c.add([100, 100, 350, 280]);
         c.add([600, 400, 850, 580]);
-        let (changed, _) = c.result();
-        assert!((80_000..=90_000).contains(&changed), "{changed}");
+        assert_eq!(c.result().0, 2 * 250 * 180);
     }
 
     #[test]
-    fn a_small_video_in_a_large_window_keeps_most_of_its_area() {
-        // 426 x 240 at 200 % scaling in a 1600 x 1000 window, off the grid.
-        let p = Placement {
-            origin: (0, 0),
-            size: (3840, 2160),
-            turns: 0,
+    fn a_change_split_into_strips_keeps_its_area() {
+        // 426 x 240 at 200 % scaling in a 1600 x 1000 window.
+        let (x, y, w, h) = (413, 611, 852, 480);
+        let mut whole = changed(display(3840, 2160), [7, 3, 3207, 2003]);
+        whole.add([x, y, x + w, y + h]);
+        let mut strips = changed(display(3840, 2160), [7, 3, 3207, 2003]);
+        let mut gaps = changed(display(3840, 2160), [7, 3, 3207, 2003]);
+        for i in 0..8 {
+            let (l, r) = (x + i * w / 8, x + (i + 1) * w / 8);
+            strips.add([l, y, r, y + h]);
+            strips.add([x, y + i * h / 8, x + w, y + (i + 1) * h / 8]);
+            gaps.add([l + 1, y, r, y + h]);
+        }
+        assert_eq!(whole.result(), (852 * 480, 3200 * 2000));
+        assert_eq!(strips.result(), whole.result());
+        assert_eq!(gaps.result().0, (852 - 8) * 480);
+    }
+
+    #[test]
+    fn union_matches_a_pixel_count() {
+        // Deterministic pseudo-random rectangles in a small window,
+        // checked against a bitmap.
+        let mut seed = 7u32;
+        let mut next = |n: i32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as i32 % n
         };
-        let mut c = Changed::new(p, [7, 3, 3207, 2003]);
-        c.add([413, 611, 413 + 852, 611 + 480]);
-        let (changed, window) = c.result();
-        assert_eq!(window, 3200 * 2000);
-        // At least 80,000 logical pixels survive.
-        assert!((4 * 80_000..=852 * 480).contains(&changed), "{changed}");
+        for _ in 0..200 {
+            let mut c = changed(display(64, 48), [3, 2, 60, 45]);
+            let mut bitmap = [[false; 64]; 48];
+            for _ in 0..next(12) {
+                let (l, t) = (next(70) - 3, next(54) - 3);
+                let r = [l, t, l + next(30), t + next(30)];
+                c.add(r);
+                for row in bitmap.iter_mut().take(r[3].clamp(2, 45) as usize).skip(r[1].clamp(2, 45) as usize) {
+                    for px in row.iter_mut().take(r[2].clamp(3, 60) as usize).skip(r[0].clamp(3, 60) as usize) {
+                        *px = true;
+                    }
+                }
+            }
+            let expected = bitmap.iter().flatten().filter(|p| **p).count() as u32;
+            assert_eq!(c.result(), (expected, 57 * 43));
+        }
     }
 }
