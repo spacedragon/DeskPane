@@ -9,7 +9,7 @@ use std::os::windows::ffi::OsStringExt;
 
 use deskpane_protocol::CaptureTarget;
 use windows::core::Interface;
-use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HMODULE};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
@@ -35,6 +36,23 @@ use crate::capture::{
     CursorBitmapPayload, CursorPosition, CursorShapeDelta, CursorShapeProvider,
 };
 use crate::color::d3d11_nv12::Plan1CursorOverlay;
+use super::region::{Changed, Placement};
+
+/// Dirty and move rectangles of one frame beyond this are not attributed.
+/// Video changes use a few; 512 keep the union under about 0.25 ms.
+const METADATA_RECTS: usize = 512;
+
+/// RECTs to reserve for `bytes` of frame metadata, or None when even the
+/// larger move records would exceed the budget.
+fn metadata_len(bytes: usize) -> Option<usize> {
+    let largest = METADATA_RECTS * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+    (bytes > 0 && bytes <= largest).then(|| bytes.div_ceil(std::mem::size_of::<RECT>()))
+}
+
+/// Whether a frame's parsed move and dirty rectangles fit the budget.
+fn attributable(moves: usize, dirty: usize) -> bool {
+    moves + dirty <= METADATA_RECTS
+}
 
 /// DXGI cursor shape tracker fed directly from `IDXGIOutputDuplication::AcquireNextFrame`
 /// without any extra Win32 cursor syscall.
@@ -285,6 +303,11 @@ pub struct DxgiCaptureBackend {
     first: FirstImage,
     first_poll: Option<Instant>,
     pub(crate) sample: AcquireSample,
+    placement: Option<Placement>,
+    /// Reused for frame metadata, at most `METADATA_RECTS` rectangles.
+    metadata: Vec<RECT>,
+    changed: Changed,
+    pub(crate) foreground: Option<[i32; 4]>,
 }
 
 // `DxgiCaptureBackend` is constructed and driven on a single dedicated capture thread.
@@ -308,6 +331,15 @@ impl DxgiCaptureBackend {
         let (duplication, width, height) = create_duplication(&output1, &device)
             .map_err(|e| format!("DuplicateOutput failed: {e}"))?;
         let staging_gpu_tex = create_bgra_gpu_texture(&device, width, height)?;
+        let placement = unsafe { output.GetDesc() }.ok().map(|d| {
+            let r = d.DesktopCoordinates;
+            Placement {
+                origin: (r.left, r.top),
+                size: (r.right - r.left, r.bottom - r.top),
+                // IDENTITY = 1, ROTATE90 = 2, ROTATE180 = 3, ROTATE270 = 4.
+                turns: (d.Rotation.0 - 1).clamp(0, 3) as u8,
+            }
+        });
 
         Ok(Self {
             stream_id,
@@ -328,6 +360,10 @@ impl DxgiCaptureBackend {
             first: FirstImage::default(),
             first_poll: None,
             sample: AcquireSample::default(),
+            placement,
+            metadata: Vec::new(),
+            changed: Changed::default(),
+            foreground: None,
         })
     }
 
@@ -573,6 +609,13 @@ impl CaptureBackend for DxgiCaptureBackend {
             }
             Acquired::Image => (),
         }
+        self.sample.foreground = match self.placement.zip(self.foreground) {
+            Some((placement, window)) => {
+                self.changed.start(placement, window);
+                changed_in_foreground(&self.duplication, &mut self.metadata, &mut self.changed, &frame_info)
+            }
+            None => None,
+        };
         let resource = desktop_resource.expect("classified as an image");
         let src_tex: ID3D11Texture2D = resource
             .cast()
@@ -601,6 +644,45 @@ impl CaptureBackend for DxgiCaptureBackend {
             "display changed; recreate device".into(),
         ))
     }
+}
+
+/// Reads this frame's move and dirty rectangles. Failure only loses the
+/// attribution, never the frame.
+fn changed_in_foreground(
+    duplication: &IDXGIOutputDuplication,
+    metadata: &mut Vec<RECT>,
+    changed: &mut Changed,
+    info: &DXGI_OUTDUPL_FRAME_INFO,
+) -> Option<(u32, u32)> {
+    let rect = std::mem::size_of::<RECT>();
+    let len = metadata_len(info.TotalMetadataBufferSize as usize)?;
+    if metadata.len() < len {
+        metadata.resize(len, RECT::default());
+    }
+    let buffer = (len * rect) as u32;
+    let mut used = 0;
+    let moved;
+    unsafe {
+        // RECT and DXGI_OUTDUPL_MOVE_RECT are both 4-byte aligned.
+        let moves = metadata.as_mut_ptr().cast::<DXGI_OUTDUPL_MOVE_RECT>();
+        duplication.GetFrameMoveRects(buffer, moves, &mut used).ok()?;
+        moved = used as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        for m in std::slice::from_raw_parts(moves, moved) {
+            let d = m.DestinationRect;
+            changed.add([d.left, d.top, d.right, d.bottom]);
+        }
+        duplication
+            .GetFrameDirtyRects(buffer, metadata.as_mut_ptr(), &mut used)
+            .ok()?;
+    }
+    let dirty = used as usize / rect;
+    if !attributable(moved, dirty) {
+        return None;
+    }
+    for d in &metadata[..dirty] {
+        changed.add([d.left, d.top, d.right, d.bottom]);
+    }
+    Some(changed.result())
 }
 
 struct DxgiFrameGuard<'a> {
@@ -760,4 +842,28 @@ fn create_bgra_gpu_texture(
             .map_err(|e| format!("CreateTexture2D BGRA failed: {e}"))?;
     }
     tex.ok_or_else(|| "CreateTexture2D BGRA returned null".into())
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn budget_counts_records_not_bytes() {
+        let mv = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        let rect = std::mem::size_of::<RECT>();
+        assert_eq!(metadata_len(0), None);
+        // Move records are larger than dirty ones; 341 and 342 both fit.
+        assert_eq!(metadata_len(341 * mv), Some((341 * mv).div_ceil(rect)));
+        assert_eq!(metadata_len(342 * mv), Some((342 * mv).div_ceil(rect)));
+        assert!(metadata_len(512 * mv).is_some());
+        assert_eq!(metadata_len(512 * mv + 1), None);
+        // Mixed batches are limited by their combined count.
+        assert!(metadata_len(256 * mv + 256 * rect).is_some());
+        assert!(attributable(342, 0));
+        assert!(attributable(256, 256));
+        assert!(attributable(0, 512));
+        assert!(!attributable(256, 257));
+        assert!(!attributable(0, 513));
+    }
 }

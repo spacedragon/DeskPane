@@ -10,8 +10,11 @@ use windows::{
         MediaPlaybackType,
     },
     Win32::{
-        Foundation::{CloseHandle, RECT},
-        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+        Foundation::{CloseHandle, HWND, RECT},
+        Graphics::{
+            Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
+            Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+        },
         Storage::Packaging::Appx::GetApplicationUserModelId,
         System::{
             Threading::{
@@ -21,7 +24,9 @@ use windows::{
             WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
         },
         UI::{
+            HiDpi::GetDpiForWindow,
             Input::XboxController::{XInputGetState, XINPUT_STATE},
+            Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY},
             WindowsAndMessaging::*,
         },
     },
@@ -108,6 +113,33 @@ fn identity(pid: u32) -> Option<(String, String)> {
     }
 }
 
+// UWP apps such as Media Player draw inside a frame window owned by
+// ApplicationFrameHost. In full screen the frame has no child of the app at
+// all, but in both modes the frame carries the app's AppUserModelID, which is
+// also the id of its media session.
+fn framed(
+    path: String,
+    aumid: String,
+    window: impl FnOnce() -> Option<String>,
+) -> (String, String) {
+    if !aumid.is_empty() || !path.ends_with(r"\applicationframehost.exe") {
+        return (path, aumid);
+    }
+    let aumid = window().unwrap_or_default().to_lowercase();
+    (path, aumid)
+}
+
+fn window_aumid(hwnd: HWND) -> Option<String> {
+    // System.AppUserModel.ID
+    const KEY: PROPERTYKEY = PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    };
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    let id = unsafe { store.GetValue(&KEY) }.ok()?.to_string();
+    (!id.is_empty() && id.len() < 512).then_some(id)
+}
+
 fn foreground(manager: Option<&Manager>) -> Option<Snapshot> {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -127,6 +159,7 @@ fn foreground(manager: Option<&Manager>) -> Option<Snapshot> {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let (path, aumid) = identity(pid)?;
+        let (path, aumid) = framed(path, aumid, || window_aumid(hwnd));
         let mut class = [0u16; 256];
         let n = GetClassNameW(hwnd, &mut class);
         let class = String::from_utf16_lossy(&class[..n as usize]).to_lowercase();
@@ -140,6 +173,19 @@ fn foreground(manager: Option<&Manager>) -> Option<Snapshot> {
             ..Default::default()
         };
         s.identify(&path, &class);
+        // Physical pixels whatever the DPI awareness, like the capture.
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            s.window = [frame.left, frame.top, frame.right, frame.bottom];
+            s.dpi = GetDpiForWindow(hwnd) as u16;
+        }
         if !s.known && !s.blocked {
             if let Some(m) = manager {
                 let _ = media(m, path.rsplit('\\').next()?, &aumid, &mut s);
@@ -266,6 +312,33 @@ fn interactive_api_smoke() -> windows::core::Result<()> {
         RoUninitialize();
     }
     result
+}
+
+#[test]
+fn framed_uwp_app_is_matched_to_its_media_session() {
+    let frame = r"c:\windows\system32\applicationframehost.exe".to_string();
+    let session = "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic";
+    let (path, aumid) = framed(frame.clone(), String::new(), || Some(session.into()));
+    assert_eq!(path, frame);
+    let mut s = Snapshot::default();
+    s.identify(&path, "applicationframewindow");
+    assert!(!s.blocked && !s.known);
+    let exe = path.rsplit('\\').next().unwrap();
+    assert!(matches_app(&session.to_lowercase(), &aumid, exe));
+    apply_playback(&mut s, Status::Playing, Some(MediaPlaybackType::Video));
+    assert!(s.playing && s.video);
+    // Another framed app keeps its own key and does not match that session.
+    let (_, other) = framed(frame.clone(), String::new(), || {
+        Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into())
+    });
+    assert_ne!(super::app_key(&path, &aumid), super::app_key(&path, &other));
+    assert!(!matches_app(&session.to_lowercase(), &other, exe));
+    // Ordinary processes keep their own identity.
+    let edge = (r"c:\edge\msedge.exe".to_string(), String::new());
+    assert_eq!(
+        framed(edge.0.clone(), edge.1.clone(), || unreachable!()),
+        edge
+    );
 }
 
 #[test]

@@ -234,7 +234,7 @@ struct Gate {
     ticket: u32,
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
-    scene_frames: u64,
+    scene_frames: crate::scene::Frames,
     capture_alive: Instant,
     desktop_id: Option<u64>,
     input_epoch: Option<u32>,
@@ -278,7 +278,7 @@ impl Gate {
             ticket: 0,
             sent: Default::default(),
             presented: None,
-            scene_frames: 0,
+            scene_frames: Default::default(),
             capture_alive: Instant::now(),
             desktop_id: None,
             input_epoch: None,
@@ -887,7 +887,9 @@ impl VideoSink {
                 g.bind(Some(desktop_id));
                 g.publish_rate();
                 g.capture_alive = Instant::now();
-                if !idle && !reused && !acquire.pointer_only {g.scene_frames+=1;}
+                if !idle && !reused && !acquire.pointer_only {
+                    g.scene_frames.count(acquire.foreground);
+                }
                 let w = &mut g.stats;
                 w.pointer_updates += u32::from(acquire.pointer_only && !idle);
                 w.hold_skips += u32::from(acquire.hold_skip);
@@ -1520,8 +1522,17 @@ impl ActiveVideoStream {
         true
     }
 
-    pub fn scene_frames(&self) -> u64 {
+    pub fn scene_frames(&self) -> crate::scene::Frames {
         self.gate.lock().unwrap().scene_frames
+    }
+
+    /// Lets the capture attribute picture changes to this window.
+    pub fn set_foreground(&self, window: Option<[i32; 4]>, dpi: u16) {
+        let mut g = self.gate.lock().unwrap();
+        g.scene_frames.set_dpi(dpi);
+        if let Some(ctrl) = &g.recovery {
+            ctrl.set_foreground(window);
+        }
     }
 
     pub fn set_scene(&self, scene: deskpane_protocol::Scene) {
