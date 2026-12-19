@@ -280,6 +280,12 @@ impl Backend for WindowsBackend {
     }
 
     fn set_mode(&mut self, id: &str, mode: DisplayMode) -> Result<(), Failure> {
+        // Only a display of the verified adapter, looked up again now.
+        let owned = self.ownership()?;
+        let outputs = active_outputs(Some(&owned.instance_id))?;
+        if !outputs.iter().any(|o| o.ours && o.id == id) {
+            return Err(Failure::new(reason::MODE_FAILED, format!("{id} is not a display of DeskPane's adapter")));
+        }
         let mut dm = devmode();
         dm.dmPelsWidth = mode.width;
         dm.dmPelsHeight = mode.height;

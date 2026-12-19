@@ -102,7 +102,7 @@ fn reconnect_finds_the_renamed_display_and_restores_its_mode() {
     assert_eq!(s.display_id.as_deref(), Some("DISPLAY57"));
     assert!(s.actual.unwrap().matches(&mode), "{s:?}");
     // The visitor comes back within the grace period and gets it again.
-    let back = m.resume("mac").expect("kept");
+    let back = m.resume("mac", 0).expect("kept");
     assert_eq!(back.display_id.as_deref(), Some("DISPLAY57"));
     assert!(m.tick(start + Duration::from_secs(120)).is_none());
     assert!(mock.state().enabled);
@@ -166,7 +166,7 @@ fn another_visitor_leaving_does_not_start_the_grace_period() {
     m.release("someone-else", t);
     assert!(m.tick(t + GRACE * 2).is_none());
     assert!(mock.state().enabled);
-    assert!(m.resume("someone-else").is_none());
+    assert!(m.resume("someone-else", 0).is_none());
 }
 
 #[test]
@@ -475,4 +475,85 @@ fn a_failed_mode_change_keeps_reporting_the_display_that_is_still_there() {
     assert_eq!(s.display_id, first.display_id);
     assert!(s.actual.is_some());
     assert!(mock.state().enabled);
+}
+
+#[test]
+fn a_mode_windows_ignored_that_made_the_display_primary_removes_it() {
+    let mock = owned();
+    let mut m = manager(&mock);
+    let before = physical_before(&mock);
+    assert_eq!(m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now()).state, VirtualDisplayState::Active);
+    // The readback does not match, and the display became the main display.
+    {
+        let mut s = mock.state();
+        s.ignores_mode = true;
+        s.primary_after_mode = true;
+    }
+    let s = m.request("mac", Some(DisplayMode::new(2560, 1440, 120)), Instant::now());
+    assert_eq!((s.state, s.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED)));
+    assert!(!mock.state().enabled, "the display is removed");
+    assert_eq!(m.owner(), None);
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn a_reconnect_that_finds_a_broken_layout_removes_the_display() {
+    let mock = owned();
+    let mut m = manager(&mock);
+    assert_eq!(m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now()).state, VirtualDisplayState::Active);
+    m.release("mac", Instant::now());
+    // Meanwhile the display became the main display.
+    mock.state().ours.as_mut().unwrap().primary = true;
+    let back = m.resume("mac", 7).expect("an answer");
+    assert_eq!((back.state, back.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED)));
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn a_failed_removal_is_retried_and_can_be_asked_for_again() {
+    let mock = owned();
+    let mut m = manager(&mock);
+    m.grace = Duration::ZERO;
+    let t0 = Instant::now();
+    let active = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), t0);
+    m.release("mac", t0);
+    // The first attempt fails: the display stays known and removable.
+    mock.state().fail_disable = 1;
+    let s = m.tick(t0).expect("a status");
+    assert_eq!((s.state, s.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::CLEANUP_PENDING)));
+    assert_eq!(s.display_id, active.display_id, "the client keeps Remove");
+    assert_eq!(m.current().reason.as_deref(), Some(reason::CLEANUP_PENDING));
+    assert!(mock.state().enabled);
+    // Not before the retry is due, then it succeeds.
+    assert!(m.tick(t0 + CLEANUP_RETRY / 2).is_none());
+    let s = m.tick(Instant::now() + CLEANUP_RETRY).expect("a status");
+    assert_eq!(s.state, VirtualDisplayState::Off);
+    assert!(!mock.state().enabled);
+    assert_eq!(m.current().state, VirtualDisplayState::Off);
+
+    // The visitor's Remove fails once and works when asked again.
+    let mock = owned();
+    let mut m = manager(&mock);
+    m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    mock.state().fail_disable = 1;
+    let s = m.request("mac", None, Instant::now());
+    assert_eq!(s.reason.as_deref(), Some(reason::CLEANUP_PENDING));
+    assert!(s.display_id.is_some());
+    assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn the_end_of_an_older_session_does_not_release_a_display_taken_back() {
+    let mock = owned();
+    let mut m = manager(&mock);
+    m.grace = Duration::ZERO;
+    m.request_in("mac", 1, Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    assert!(m.resume("mac", 2).is_some());
+    m.release_session("mac", 1, Instant::now());
+    assert!(m.tick(Instant::now()).is_none_or(|s| s.state == VirtualDisplayState::Active));
+    assert!(mock.state().enabled, "session 2 is responsible now");
+    m.release_session("mac", 2, Instant::now());
+    m.tick(Instant::now());
+    assert!(!mock.state().enabled);
 }

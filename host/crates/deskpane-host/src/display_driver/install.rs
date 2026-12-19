@@ -323,9 +323,9 @@ fn run(sys: &mut dyn System, release: &Release, archive: &Path) -> Outcome {
                         Some(OwnedConfig { path, sha256: super::sha256_hex(xml.as_bytes()) })
                     }
                     Err(e) => {
-                        // The driver still works with its built-in modes.
-                        tracing::warn!("cannot write the configuration: {e}");
-                        None
+                        // Never a success with a configuration in doubt.
+                        tracing::error!("cannot write the configuration: {e}");
+                        fail!(Outcome::Failed);
                     }
                 },
                 _ => None,
@@ -558,6 +558,7 @@ pub(crate) mod sim {
         pub monitors: Option<u32>,
         /// What the device runs on; by default the published package.
         pub bound: Option<Binding>,
+        pub write_fails: bool,
     }
 
     pub const TEMPLATE: &str = "<?xml version='1.0'?>\n<vdd_settings>\n<monitors><count>1</count></monitors>\n<global><g_refresh_rate>60</g_refresh_rate></global>\n<resolutions></resolutions>\n</vdd_settings>\n";
@@ -607,6 +608,7 @@ pub(crate) mod sim {
                 stored: Vec::new(),
                 monitors: None,
                 bound: None,
+                write_fails: false,
             }
         }
     }
@@ -678,6 +680,10 @@ pub(crate) mod sim {
         }
         fn write_config(&mut self, xml: &str) -> io::Result<String> {
             self.log.push("write config".into());
+            if self.write_fails {
+                // Like Windows: the partial file is removed before the error.
+                return Err(io::Error::other("disk full"));
+            }
             self.config_written = Some(xml.into());
             Ok(r"C:\VirtualDisplayDriver\vdd_settings.xml".into())
         }
@@ -971,6 +977,16 @@ mod tests {
         let mut sim = Sim { service: false, ..sharing() };
         let release = sim.release();
         assert_eq!(reuse(&mut sim, &release), Outcome::ServiceRequired);
+    }
+
+    #[test]
+    fn a_failed_configuration_write_is_no_success() {
+        let mut sim = Sim { write_fails: true, ..Sim::default() };
+        assert_eq!(go(&mut sim), Outcome::Failed);
+        assert!(sim.ownership.is_none());
+        assert!(sim.config_written.is_none());
+        assert!(sim.devices.is_empty(), "{:?}", sim.log);
+        assert!(sim.log.contains(&"delete package oem70.inf".to_string()), "{:?}", sim.log);
     }
 
     #[test]

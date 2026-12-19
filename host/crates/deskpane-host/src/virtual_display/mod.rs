@@ -35,6 +35,8 @@ pub mod reason {
     pub const LOST: &str = "deskpane:vd_lost";
     pub const IN_USE: &str = "deskpane:vd_in_use";
     pub const BUSY: &str = "deskpane:vd_busy";
+    /// Removing the display failed; it is retried and can be removed again.
+    pub const CLEANUP_PENDING: &str = "deskpane:vd_cleanup_pending";
     pub const FAILED: &str = "deskpane:vd_failed";
     pub const INVALID: &str = "deskpane:invalid_request";
 }
@@ -48,6 +50,8 @@ pub const APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 pub const LOST_AFTER: Duration = Duration::from_secs(30);
 const RESTORE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_RESTORES: u32 = 5;
+/// How soon a removal that failed is tried again.
+pub const CLEANUP_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -194,8 +198,9 @@ struct Lease {
     next_restore: Instant,
     /// The other displays as they were when the display was set up.
     baseline: Vec<Output>,
-    /// When a reconnecting session took the display back.
-    resumed: Option<Instant>,
+    /// The session responsible for the display: the one that set it up or
+    /// last took it back. Only its end starts the grace period.
+    session: u64,
 }
 
 /// The current display and who asked for it.
@@ -224,6 +229,9 @@ pub struct Manager {
     backend: Box<dyn Backend>,
     ledger: Box<dyn Ledger>,
     lease: Option<Lease>,
+    /// A removal failed: the ledger still holds the display, and it is
+    /// tried again at this time.
+    cleanup_retry: Option<Instant>,
     pub grace: Duration,
     pub appear_timeout: Duration,
 }
@@ -245,6 +253,7 @@ impl Manager {
             backend,
             ledger,
             lease: None,
+            cleanup_retry: None,
             grace: GRACE,
             appear_timeout: APPEAR_TIMEOUT,
         }
@@ -260,7 +269,10 @@ impl Manager {
             return Ok(false);
         }
         tracing::warn!("removing the virtual display of an earlier run");
-        self.teardown()?;
+        if let Err(f) = self.teardown() {
+            self.cleanup_retry = Some(Instant::now() + CLEANUP_RETRY);
+            return Err(f);
+        }
         Ok(true)
     }
 
@@ -268,6 +280,9 @@ impl Manager {
     pub fn current(&mut self) -> VirtualDisplayStatus {
         if let Some(lease) = &self.lease {
             return self.active(lease);
+        }
+        if self.cleanup_retry.is_some() {
+            return self.pending();
         }
         match self.backend.adapter() {
             Ok(Adapter::Missing) => status(VirtualDisplayState::Unavailable, Some(reason::DRIVER_MISSING)),
@@ -295,24 +310,53 @@ impl Manager {
         }
     }
 
+    /// A removal that failed and is retried: the display, if Windows still
+    /// shows it, so its visitor can ask to remove it again.
+    fn pending(&mut self) -> VirtualDisplayStatus {
+        let mut s = status(VirtualDisplayState::Failed, Some(reason::CLEANUP_PENDING));
+        if let Ok(Some(o)) = self.backend.outputs().map(|all| all.into_iter().find(|o| o.ours)) {
+            s.actual = Some(o.actual());
+            s.display_id = Some(o.id);
+        }
+        s
+    }
+
+    /// Removes the display. A failure keeps it recorded and schedules a retry.
+    fn remove(&mut self, ok: VirtualDisplayStatus) -> VirtualDisplayStatus {
+        match self.teardown() {
+            Ok(()) => ok,
+            Err(f) => {
+                tracing::warn!("virtual display removal failed, retrying later: {}", f.detail);
+                self.cleanup_retry = Some(Instant::now() + CLEANUP_RETRY);
+                self.pending()
+            }
+        }
+    }
+
+    fn teardown_or_retry(&mut self) {
+        if let Err(e) = self.teardown() {
+            tracing::error!("virtual display cleanup failed, retrying later: {}", e.detail);
+            self.cleanup_retry = Some(Instant::now() + CLEANUP_RETRY);
+        }
+    }
+
     /// Carries out a request of the visitor with control. `None` removes the
     /// display. The caller has checked that `client` has control.
     pub fn request(&mut self, client: &str, mode: Option<DisplayMode>, now: Instant) -> VirtualDisplayStatus {
+        self.request_in(client, 0, mode, now)
+    }
+
+    /// Like `request`, for the session `session` of the visitor.
+    pub fn request_in(&mut self, client: &str, session: u64, mode: Option<DisplayMode>, now: Instant) -> VirtualDisplayStatus {
         let Some(mode) = mode else {
-            return match self.teardown() {
-                Ok(()) => status(VirtualDisplayState::Off, None),
-                Err(f) => {
-                    tracing::warn!("virtual display removal failed: {}", f.detail);
-                    status(VirtualDisplayState::Failed, Some(f.reason))
-                }
-            };
+            return self.remove(status(VirtualDisplayState::Off, None));
         };
         if mode.validate().is_err() {
             let mut s = status(VirtualDisplayState::Failed, Some(reason::INVALID));
             s.requested = Some(mode);
             return s;
         }
-        match self.apply(client, mode, now) {
+        match self.apply(client, session, mode, now) {
             Ok(s) => s,
             Err((f, modes)) => {
                 tracing::warn!(%mode, reason = f.reason, "virtual display request failed: {}", f.detail);
@@ -323,6 +367,8 @@ impl Manager {
                         s.state = VirtualDisplayState::Failed;
                         s
                     }
+                    // Removing the display failed too: it can be removed again.
+                    None if self.cleanup_retry.is_some() => return self.pending(),
                     None => status(VirtualDisplayState::Failed, None),
                 };
                 s.reason = Some(f.reason.to_owned());
@@ -336,6 +382,7 @@ impl Manager {
     fn apply(
         &mut self,
         client: &str,
+        session: u64,
         mode: DisplayMode,
         now: Instant,
     ) -> Result<VirtualDisplayStatus, (Failure, Vec<DisplayMode>)> {
@@ -365,19 +412,30 @@ impl Manager {
             // Recorded first, so a crash in between still cleans up.
             self.ledger.record(true).map_err(|e| plain(e.into()))?;
             if let Err(f) = self.backend.set_enabled(true) {
-                let _ = self.teardown();
+                self.teardown_or_retry();
                 return Err(plain(f));
             }
         }
         let undo = |this: &mut Self, f: Failure, modes: Vec<DisplayMode>| {
             // A layout that no longer holds is never left in place, also for
-            // the display of an earlier request.
-            if created || f.reason == reason::LAYOUT_CHANGED {
-                if let Err(e) = this.teardown() {
-                    tracing::error!("virtual display cleanup failed: {}", e.detail);
-                }
+            // the display of an earlier request. A display that stays is
+            // checked again whatever failed, and removed if the layout cannot
+            // be confirmed.
+            let broken = if created || f.reason == reason::LAYOUT_CHANGED {
+                None
+            } else {
+                this.protect(&baseline).err()
+            };
+            if created || f.reason == reason::LAYOUT_CHANGED || broken.is_some() {
+                this.teardown_or_retry();
             }
-            (f, modes)
+            match broken {
+                Some(b) => {
+                    tracing::warn!("the layout changed while {}: {}", f.detail, b.detail);
+                    (Failure::new(reason::LAYOUT_CHANGED, b.detail), modes)
+                }
+                None => (f, modes),
+            }
         };
         let mut output = match self.wait_for_output() {
             Ok(o) => o,
@@ -401,14 +459,14 @@ impl Manager {
                         Err(f) => {
                             // The display of an earlier request is gone now too.
                             if !created {
-                                let _ = self.teardown();
+                                self.teardown_or_retry();
                             }
                             return Err(undo(self, f, Vec::new()));
                         }
                     };
                     if let Err(f) = self.protect(&baseline) {
                         if !created {
-                            let _ = self.teardown();
+                            self.teardown_or_retry();
                         }
                         return Err(undo(self, f, Vec::new()));
                     }
@@ -432,11 +490,13 @@ impl Manager {
         if let Some(now_ours) = all.iter().find(|o| o.ours) {
             output = now_ours.clone();
         }
-        if !output.actual().matches(&mode) {
-            let f = Failure::new(reason::MODE_FAILED, format!("read back {:?}", output.actual()));
+        // The layout first: a mode Windows did not apply can still have made
+        // the display the main display.
+        if let Err(f) = self.protect(&baseline) {
             return Err(undo(self, f, offered));
         }
-        if let Err(f) = self.protect(&baseline) {
+        if !output.actual().matches(&mode) {
+            let f = Failure::new(reason::MODE_FAILED, format!("read back {:?}", output.actual()));
             return Err(undo(self, f, offered));
         }
         if let Some(previous) = self.lease.as_ref().filter(|l| l.client != client) {
@@ -451,8 +511,9 @@ impl Manager {
             restores: 0,
             next_restore: now,
             baseline,
-            resumed: None,
+            session,
         });
+        self.cleanup_retry = None;
         let mut s = self.active(self.lease.as_ref().expect("lease"));
         s.modes = offered;
         Ok(s)
@@ -480,6 +541,9 @@ impl Manager {
     fn protect(&mut self, baseline: &[Output]) -> Result<(), Failure> {
         let all = self.backend.outputs()?;
         let (ours, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|o| o.ours);
+        if ours.len() > 1 {
+            return Err(Failure::new(reason::LAYOUT_CHANGED, "more than one display on the adapter"));
+        }
         if let Some(o) = ours.iter().find(|o| o.primary || o.cloned) {
             return Err(Failure::new(
                 reason::LAYOUT_CHANGED,
@@ -502,6 +566,7 @@ impl Manager {
             self.backend.set_enabled(false)?;
             self.ledger.record(false)?;
         }
+        self.cleanup_retry = None;
         Ok(())
     }
 
@@ -512,20 +577,26 @@ impl Manager {
         }
     }
 
-    /// Like `release`, from a session that started at `since`. Ignored if a
-    /// newer session of the visitor took the display back meanwhile.
-    pub fn release_session(&mut self, client: &str, since: Instant, now: Instant) {
-        if self.lease.as_ref().is_some_and(|l| l.resumed.is_some_and(|r| r > since)) {
-            return;
+    /// Like `release`, from the end of session `session`. Ignored unless
+    /// that session is the one responsible for the display, so the end of an
+    /// older session never cuts short a reconnect that took it back.
+    pub fn release_session(&mut self, client: &str, session: u64, now: Instant) {
+        if self.lease.as_ref().is_some_and(|l| l.session == session) {
+            self.release(client, now);
         }
-        self.release(client, now);
     }
 
-    /// The same visitor is back. Returns its display, if any.
-    pub fn resume(&mut self, client: &str) -> Option<VirtualDisplayStatus> {
+    /// The same visitor is back in session `session`, which becomes
+    /// responsible for the display. Returns its display, if any, once the
+    /// layout is confirmed; otherwise the display is removed.
+    pub fn resume(&mut self, client: &str, session: u64) -> Option<VirtualDisplayStatus> {
         let lease = self.lease.as_mut().filter(|l| l.client == client)?;
         lease.released = None;
-        lease.resumed = Some(Instant::now());
+        lease.session = session;
+        let baseline = lease.baseline.clone();
+        if let Some(s) = self.revalidate(&baseline) {
+            return Some(s);
+        }
         let lease = self.lease.as_ref()?;
         Some(self.active(lease))
     }
@@ -534,13 +605,17 @@ impl Manager {
     /// requested mode and removes displays nobody came back for. Returns the
     /// new status if anything changed.
     pub fn tick(&mut self, now: Instant) -> Option<VirtualDisplayStatus> {
+        if self.lease.is_none() {
+            let due = self.cleanup_retry.is_some_and(|at| now >= at);
+            return due.then(|| {
+                tracing::info!("trying again to remove the virtual display");
+                self.remove(status(VirtualDisplayState::Off, None))
+            });
+        }
         let lease = self.lease.as_ref()?;
         if lease.released.is_some_and(|at| now.saturating_duration_since(at) >= self.grace) {
             tracing::info!(client = %lease.client, "removing the virtual display after the visitor left");
-            return Some(match self.teardown() {
-                Ok(()) => status(VirtualDisplayState::Off, None),
-                Err(f) => status(VirtualDisplayState::Failed, Some(f.reason)),
-            });
+            return Some(self.remove(status(VirtualDisplayState::Off, None)));
         }
         let outputs = match self.backend.outputs() {
             Ok(o) => o,
@@ -555,10 +630,7 @@ impl Manager {
             let since = *lease.missing_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= LOST_AFTER {
                 tracing::warn!("the virtual display did not come back");
-                return Some(match self.teardown() {
-                    Ok(()) => status(VirtualDisplayState::Failed, Some(reason::LOST)),
-                    Err(f) => status(VirtualDisplayState::Failed, Some(f.reason)),
-                });
+                return Some(self.remove(status(VirtualDisplayState::Failed, Some(reason::LOST))));
             }
             return (since == now).then(|| {
                 let lease = self.lease.as_ref().expect("lease");
@@ -615,10 +687,7 @@ impl Manager {
     fn revalidate(&mut self, baseline: &[Output]) -> Option<VirtualDisplayStatus> {
         let f = self.protect(baseline).err()?;
         tracing::warn!("the virtual display changed the layout, removing it: {}", f.detail);
-        Some(match self.teardown() {
-            Ok(()) => status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED)),
-            Err(e) => status(VirtualDisplayState::Failed, Some(e.reason)),
-        })
+        Some(self.remove(status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED))))
     }
 
     /// The agent stops. Removes the display of this application.
@@ -638,7 +707,7 @@ pub struct VirtualDisplays {
 impl VirtualDisplays {
     pub fn new(mut manager: Manager) -> Arc<Self> {
         if let Err(f) = manager.recover() {
-            tracing::error!("cannot remove an earlier virtual display: {}", f.detail);
+            tracing::error!("cannot remove an earlier virtual display, retrying: {}", f.detail);
         }
         let first = Update { owner: None, requester: None, status: manager.current() };
         Arc::new(Self {
@@ -687,6 +756,7 @@ impl VirtualDisplays {
     async fn request_at(
         &self,
         client: String,
+        session: u64,
         mode: Option<DisplayMode>,
         epoch: Arc<std::sync::atomic::AtomicU64>,
         at: u64,
@@ -698,9 +768,9 @@ impl VirtualDisplays {
                 if epoch.load(Ordering::SeqCst) != at {
                     return None;
                 }
-                let s = m.request(&client, mode, Instant::now());
+                let s = m.request_in(&client, session, mode, Instant::now());
                 if epoch.load(Ordering::SeqCst) != at {
-                    m.release(&client, Instant::now());
+                    m.release_session(&client, session, Instant::now());
                 }
                 Some((m.owner().map(str::to_owned), s))
             })
@@ -733,8 +803,23 @@ impl VirtualDisplays {
         self.run(move |m| m.release(&client, Instant::now())).await;
     }
 
-    pub async fn resume(&self, client: String) -> Option<VirtualDisplayStatus> {
-        self.run(move |m| m.resume(&client)).await
+    async fn resume_in(&self, client: String, session: u64, closed: Arc<std::sync::atomic::AtomicBool>) -> Option<VirtualDisplayStatus> {
+        let requester = client.clone();
+        let (owner, status) = self
+            .run(move |m| {
+                // A session that already ended never takes the display back:
+                // its end released it, or will once the manager is free.
+                if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (m.owner().map(str::to_owned), None);
+                }
+                let s = m.resume(&client, session);
+                (m.owner().map(str::to_owned), s)
+            })
+            .await;
+        if let Some(s) = status.as_ref().filter(|s| s.state != VirtualDisplayState::Active && s.state != VirtualDisplayState::Starting) {
+            self.publish(owner, Some(requester), s.clone());
+        }
+        status
     }
 
     /// Call about once a second for the lifetime of the Host.
@@ -777,15 +862,21 @@ pub const QUEUE: usize = 4;
 pub struct SessionRequests {
     vd: Arc<VirtualDisplays>,
     client: String,
+    /// Tells this session apart from the visitor's other sessions.
+    session: u64,
     epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Set when the session ends, before its release.
+    closed: Arc<std::sync::atomic::AtomicBool>,
     queue: tokio::sync::mpsc::Sender<(u64, Option<DisplayMode>)>,
     worker: tokio::task::JoinHandle<()>,
-    started: Instant,
 }
+
+static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl SessionRequests {
     pub fn new(vd: Arc<VirtualDisplays>, client: String) -> Self {
         use std::sync::atomic::Ordering;
+        let session = SESSIONS.fetch_add(1, Ordering::SeqCst);
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (queue, mut rx) = tokio::sync::mpsc::channel::<(u64, Option<DisplayMode>)>(QUEUE);
         let worker = {
@@ -796,11 +887,19 @@ impl SessionRequests {
                         vd.refuse(&client, mode);
                         continue;
                     }
-                    vd.request_at(client.clone(), mode, epoch.clone(), at).await;
+                    vd.request_at(client.clone(), session, mode, epoch.clone(), at).await;
                 }
             })
         };
-        Self { vd, client, epoch, queue, worker, started: Instant::now() }
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Self { vd, client, session, epoch, closed, queue, worker }
+    }
+
+    /// Takes back the visitor's display after a reconnect, once its layout
+    /// is confirmed. From then on this session's end starts its grace
+    /// period, also if the session is cancelled while this runs.
+    pub async fn resume(&self) -> Option<VirtualDisplayStatus> {
+        self.vd.resume_in(self.client.clone(), self.session, self.closed.clone()).await
     }
 
     /// Queues a request of the visitor, who has control right now. False if
@@ -822,18 +921,20 @@ impl SessionRequests {
 
 impl Drop for SessionRequests {
     fn drop(&mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.invalidate();
         self.worker.abort();
         // A request already running finishes, then sees the new epoch and
-        // releases its display itself. This covers everything else.
-        let (manager, client, since) = (self.vd.manager.clone(), self.client.clone(), self.started);
+        // releases its display itself. A resume already running finishes
+        // first and makes this session responsible. This covers the rest.
+        let (manager, client, session) = (self.vd.manager.clone(), self.client.clone(), self.session);
         let release = move || {
             let mut m = manager.lock().unwrap_or_else(|p| p.into_inner());
-            m.release_session(&client, since, Instant::now());
+            m.release_session(&client, session, Instant::now());
         };
-        // Never block a runtime thread on a request that holds the manager.
+        // Never block a runtime thread on work that holds the manager.
         match self.vd.manager.try_lock() {
-            Ok(mut m) => m.release_session(&self.client, since, Instant::now()),
+            Ok(mut m) => m.release_session(&self.client, session, Instant::now()),
             Err(_) => {
                 std::thread::spawn(release);
             }

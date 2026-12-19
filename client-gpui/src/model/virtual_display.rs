@@ -51,11 +51,16 @@ impl Choice {
 }
 
 /// One-line status for the panel.
+const CLEANUP_PENDING: &str = "deskpane:vd_cleanup_pending";
+
 /// Whether the panel offers Remove: while the display is being added or is
 /// there, including after a failed mode change that left it attached.
 pub fn removable(status: Option<&VirtualDisplayStatus>) -> bool {
     status.is_some_and(|s| {
-        matches!(s.state, VirtualDisplayState::Active | VirtualDisplayState::Starting) || s.display_id.is_some()
+        matches!(s.state, VirtualDisplayState::Active | VirtualDisplayState::Starting)
+            || s.display_id.is_some()
+            // A removal the Host could not finish yet can be asked for again.
+            || s.reason.as_deref() == Some(CLEANUP_PENDING)
     })
 }
 
@@ -196,5 +201,9 @@ mod tests {
         // A mode change failed but the display is still there.
         failed.display_id = Some("DISPLAY84".into());
         assert!(removable(Some(&failed)));
+        // A removal that failed, even with the display already off the desktop.
+        let mut pending = status(VirtualDisplayState::Failed);
+        pending.reason = Some(CLEANUP_PENDING.into());
+        assert!(removable(Some(&pending)));
     }
 }

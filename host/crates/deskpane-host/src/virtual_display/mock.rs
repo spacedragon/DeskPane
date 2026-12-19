@@ -42,6 +42,8 @@ pub struct State {
     pub ignores_mode: bool,
     /// A mode change makes the display the main display.
     pub primary_after_mode: bool,
+    /// The next this many attempts to stop the adapter fail.
+    pub fail_disable: u32,
     /// Calls to `set_enabled`, for assertions.
     pub toggles: Vec<bool>,
     pub mode_sets: Vec<(String, DisplayMode)>,
@@ -74,6 +76,7 @@ impl Default for State {
             moves_others: false,
             ignores_mode: false,
             primary_after_mode: false,
+            fail_disable: 0,
             toggles: Vec::new(),
             mode_sets: Vec::new(),
         }
@@ -154,6 +157,10 @@ impl Backend for MockBackend {
         }
         if enabled && s.fail_enable {
             return Err(Failure::new(reason::FAILED, "enable failed"));
+        }
+        if !enabled && s.fail_disable > 0 {
+            s.fail_disable -= 1;
+            return Err(Failure::new(reason::FAILED, "disable failed"));
         }
         if s.enabled == enabled {
             return Ok(());

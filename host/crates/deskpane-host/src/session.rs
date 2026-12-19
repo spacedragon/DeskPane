@@ -1267,11 +1267,22 @@ async fn handle_control_session<S>(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut display_poll = tokio::time::interval(Duration::from_secs(2));
 
+    // Ordered, bounded, and void once control ends. Dropping it on any exit,
+    // including errors and cancellation, starts the display's grace period.
+    // Created before the resume below, so a session cancelled while resuming
+    // still gives the display back.
+    let virtual_requests = virtual_display
+        .as_ref()
+        .map(|vd| crate::virtual_display::SessionRequests::new(vd.clone(), hello.client_id.clone()));
     // The dedicated display survives a reconnect within its grace period.
     let mut virtual_updates = virtual_display.as_ref().map(|vd| vd.subscribe());
     let mut virtual_id: Option<String> = None;
     if let Some(vd) = virtual_display.as_ref() {
-        let status = match vd.resume(hello.client_id.clone()).await {
+        let resumed = match virtual_requests.as_ref() {
+            Some(q) => q.resume().await,
+            None => None,
+        };
+        let status = match resumed {
             Some(kept) => kept,
             None => vd.current().await,
         };
@@ -1297,14 +1308,6 @@ async fn handle_control_session<S>(
         }
         outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
     }
-    // Ordered, bounded, and void once control ends. Dropping it on any exit,
-    // including errors and cancellation, starts the display's grace period.
-    // Created after the resume above, so its release is not mistaken for an
-    // older session's.
-    let virtual_requests = virtual_display
-        .as_ref()
-        .map(|vd| crate::virtual_display::SessionRequests::new(vd.clone(), hello.client_id.clone()));
-
     let (reader, mut writer) = tokio::io::split(stream);
     let next = deskpane_protocol::framing::read_next(reader);
     tokio::pin!(next);

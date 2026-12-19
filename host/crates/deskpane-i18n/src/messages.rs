@@ -2975,6 +2975,10 @@ message!(vd_busy,
     "Several display changes are still waiting. Try again in a moment.",
     "还有多项副屏更改在等待处理，请稍后再试。",
     "還有多項副螢幕變更在等待處理，請稍後再試。");
+message!(vd_cleanup_pending,
+    "The virtual display could not be removed yet. DeskPane keeps trying, or remove it again.",
+    "副屏暂时无法移除。DeskPane 会继续重试，你也可以再次移除。",
+    "副螢幕暫時無法移除。DeskPane 會繼續重試，你也可以再次移除。");
 message!(vd_failed,
     "The virtual display could not be changed.",
     "无法更改虚拟副屏。",

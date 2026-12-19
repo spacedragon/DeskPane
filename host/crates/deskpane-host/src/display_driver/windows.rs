@@ -208,6 +208,34 @@ pub fn bound_package(instance_id: &str) -> io::Result<Option<Binding>> {
     Ok(Some(Binding { inf: inf.to_ascii_lowercase(), signer }))
 }
 
+/// Writes a new file completely or not at all: into a temporary file next to
+/// it, synced, then renamed. A failed or interrupted write removes the
+/// temporary file, so the driver never reads a partial configuration.
+fn write_whole(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let path = dir.join(name);
+    if path.exists() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let tmp = dir.join(format!("{name}.tmp"));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        write(&mut file, bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(path)
+}
+
 /// Starts or stops one device, by instance ID. Fails rather than reboots.
 pub fn set_enabled(instance_id: &str, enabled: bool) -> io::Result<()> {
     let set = DevInfo::empty()?;
@@ -292,7 +320,10 @@ pub fn repair_mark(state: &Path) -> io::Result<()> {
     let Some(device) = install::find_ours(&all, Some(&owned)) else {
         return Ok(());
     };
-    let token = owned.token.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let Some(token) = migration_token(&owned, device) else {
+        tracing::warn!(device = %device.instance_id, "the recorded adapter carries another owner mark; leaving it alone");
+        return Ok(());
+    };
     if device.owner.as_deref() != Some(token.as_str()) {
         tracing::info!(device = %device.instance_id, "marking DeskPane's display adapter");
         mark(&device.instance_id, &token)?;
@@ -303,6 +334,19 @@ pub fn repair_mark(state: &Path) -> io::Result<()> {
         save_ownership(state, &owned)?;
     }
     Ok(())
+}
+
+/// The token to mark the recorded device with: the record's, or a new one
+/// for a record of the first version on an unmarked device. A mark the
+/// record does not know is never replaced.
+fn migration_token(owned: &Ownership, device: &Device) -> Option<String> {
+    match (&owned.token, &device.owner) {
+        (Some(t), Some(o)) if t == o => Some(t.clone()),
+        (Some(_), Some(_)) => None,
+        (Some(t), None) => Some(t.clone()),
+        (None, Some(_)) => None,
+        (None, None) => Some(uuid::Uuid::new_v4().to_string()),
+    }
 }
 
 pub fn state_dir() -> io::Result<PathBuf> {
@@ -691,11 +735,15 @@ impl install::System for WindowsSystem {
         // The driver host runs as LOCAL SERVICE and only needs to read it.
         let acl = Descriptor::new("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)(A;OICI;GRGX;;;LS)")?;
         unsafe { checked(CreateDirectoryW(wide(DEFAULT_CONFIG_DIR).as_ptr(), &acl.attributes()))? };
-        let path = Path::new(DEFAULT_CONFIG_DIR).join(CONFIG_FILE);
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-        file.write_all(xml.as_bytes())?;
-        file.sync_all()?;
-        Ok(path.to_string_lossy().into_owned())
+        let dir = Path::new(DEFAULT_CONFIG_DIR);
+        match write_whole(dir, CONFIG_FILE, xml.as_bytes(), |f, b| f.write_all(b)) {
+            Ok(path) => Ok(path.to_string_lossy().into_owned()),
+            Err(e) => {
+                // The folder is new and DeskPane's: nothing of it stays.
+                let _ = std::fs::remove_dir(dir);
+                Err(e)
+            }
+        }
     }
 
     fn remove_config(&mut self, path: &str) -> io::Result<()> {
@@ -915,6 +963,46 @@ mod tests {
             assert!(!d.instance_id.is_empty());
         }
         let _ = detection(&found);
+    }
+
+    #[test]
+    fn the_startup_migration_never_replaces_an_unknown_mark() {
+        let device = |owner: Option<&str>| Device {
+            instance_id: r"ROOT\MTTVDD\0000".into(),
+            present: true,
+            owner: owner.map(Into::into),
+            problem: Some(install::PROBLEM_DISABLED),
+        };
+        let record = |token: Option<&str>| Ownership {
+            instance_id: r"ROOT\MTTVDD\0000".into(),
+            driver_version: String::new(),
+            config: None,
+            shared: false,
+            token: token.map(Into::into),
+        };
+        assert_eq!(migration_token(&record(Some("a")), &device(Some("a"))).as_deref(), Some("a"));
+        assert_eq!(migration_token(&record(Some("a")), &device(None)).as_deref(), Some("a"));
+        assert!(migration_token(&record(None), &device(None)).is_some(), "a first-version record");
+        assert_eq!(migration_token(&record(None), &device(Some("b"))), None);
+        assert_eq!(migration_token(&record(Some("a")), &device(Some("b"))), None);
+    }
+
+    #[test]
+    fn an_interrupted_configuration_write_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = write_whole(dir.path(), "vdd_settings.xml", b"<vdd_settings>", |f, b| {
+            f.write_all(&b[..4])?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no partial file");
+        let path = write_whole(dir.path(), "vdd_settings.xml", b"<vdd_settings>", |f, b| f.write_all(b)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"<vdd_settings>");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // An existing file is never replaced.
+        assert!(write_whole(dir.path(), "vdd_settings.xml", b"x", |f, b| f.write_all(b)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"<vdd_settings>");
     }
 
     /// A registered device whose ID cannot be read is removed again; one

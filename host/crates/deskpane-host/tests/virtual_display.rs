@@ -321,3 +321,38 @@ fn hold(mock: &MockBackend) -> std::sync::mpsc::Sender<()> {
     held.recv().unwrap();
     release
 }
+
+#[tokio::test]
+async fn a_reconnect_cancelled_while_resuming_still_gives_the_display_back() {
+    use deskpane_host::virtual_display::SessionRequests;
+    let mock = MockBackend::with(|s| s.owned_config = true);
+    let mut manager = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
+    manager.grace = Duration::from_millis(300);
+    manager.appear_timeout = Duration::ZERO;
+    let vd = VirtualDisplays::new(manager);
+    let first = SessionRequests::new(vd.clone(), "mac".into());
+    assert!(first.submit(Some(DisplayMode::new(1920, 1080, 60))));
+    for _ in 0..50 {
+        if vd.subscribe().borrow().status.state == VirtualDisplayState::Active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(first);
+    // The visitor reconnects; the resume waits for the busy driver, and the
+    // new session is cancelled before it finishes.
+    let held = hold(&mock);
+    let second = SessionRequests::new(vd.clone(), "mac".into());
+    assert!(tokio::time::timeout(Duration::from_millis(100), second.resume()).await.is_err());
+    drop(second);
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..50 {
+        vd.tick().await;
+        if !mock.state().enabled {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the display stayed after the cancelled reconnect");
+}
