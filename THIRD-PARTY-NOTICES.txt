@@ -493,7 +493,7 @@ Components
   security-framework-sys 2.17.0  [macOS]  MIT
   seize 0.5.1  [Linux, Windows, macOS]  MIT
   self_cell 1.3.0  [Linux]  Apache-2.0
-  semver 1.0.28  [macOS]  MIT
+  semver 1.0.28  [Linux, Windows, macOS]  MIT
   serde 1.0.230  [Linux, Windows, macOS]  MIT
   serde_bytes 0.11.19  [Linux, Windows, macOS]  MIT
   serde_core 1.0.230  [Linux, Windows, macOS]  MIT
