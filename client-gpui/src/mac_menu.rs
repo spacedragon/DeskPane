@@ -103,6 +103,13 @@ pub(super) fn install(
         KeyBinding::new("cmd-alt-h", HideOthers, None),
     ]);
 
+    cx.subscribe(controller, |_, _: &deskpane_gpui::ui::controller::LanguageChanged, cx| {
+        set_menus(cx);
+    }).detach();
+    set_menus(cx);
+}
+
+fn set_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("DeskPane").items(vec![
             MenuItem::action(tr::menu_about(), About),

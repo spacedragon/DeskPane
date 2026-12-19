@@ -204,7 +204,7 @@ Below the title, the popover explains the reason in one line. Take the first mat
 
 Source: [Main.dc.html](mockups/Main.dc.html). Sidebar 248 on the left, content on the right.
 
-**Sidebar**, from top to bottom: 52 left free for the window buttons; logo and “DeskPane”; search box; “my devices” (我的设备) and “+” (pair a new device); device list; “connect by address” (通过地址连接) in the group “connection” (连接). The sidebar has **no** entry for capture cards or settings. Both belong to a specific device.
+**Sidebar**, from top to bottom: 52 left free for the window buttons; logo and “DeskPane”; search box; “my devices” (我的设备) and “+” (pair a new device); device list; “connect by address” (通过地址连接) in the group “connection” (连接). The **Settings** (设置) entry stays at the bottom, outside the scrolling device list. It opens language and About DeskPane in the main pane. **Check for updates** checks public GitHub releases, including prereleases, and offers a link to the release page. It never installs an update. Capture cards and device settings remain specific to the selected device.
 
 **Header** (height 56): status tag, device name, “…” menu (copy address or connection code, unpair…). On the right the notification button, and “return to session” (返回会话) while there is a session.
 
