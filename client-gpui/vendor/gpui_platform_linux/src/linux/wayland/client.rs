@@ -567,6 +567,9 @@ impl WaylandClientState {
         self.keymap_state = None;
         self.compose_state = None;
         self.pre_edit_text = None;
+        self.ime_pre_edit = None;
+        self.ime_pre_edit_range = None;
+        self.composing = false;
         self.modifiers = Modifiers::default();
         self.capslock = Capslock { on: false };
         self.repeat.current_id += 1;
@@ -579,9 +582,6 @@ impl WaylandClientState {
         self.enter_token = None;
         if let Some(text_input) = self.text_input.take() {
             text_input.destroy();
-            self.ime_pre_edit = None;
-            self.ime_pre_edit_range = None;
-            self.composing = false;
         }
         self.keyboard_focused_window.take()
     }
@@ -1668,6 +1668,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
                     drop(state);
                     if let Some(window) = focused {
+                        window.handle_ime(ImeInput::DeleteText);
                         window.set_focused(false);
                     }
                 }
@@ -2051,6 +2052,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             }
             drop(state);
             if let Some(window) = lost_focus {
+                window.handle_ime(ImeInput::DeleteText);
                 window.set_focused(false);
             }
         }
@@ -2077,34 +2079,40 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.repeat.delay = Duration::from_millis(delay as u64);
             }
             wl_keyboard::Event::Keymap { format, fd, size, .. } => {
+                let had_map = state.keymap_state.is_some();
                 state.clear_keymap();
-                if format != WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) || size == 0 {
-                    drop(state);
-                    this.handle_keyboard_layout_change();
-                    return;
-                }
-                let xkb_context = match new_xkb_context() {
-                    Ok(context) => context,
-                    Err(error) => {
-                        log::error!("Failed to process Wayland keymap: {error:#}");
-                        return;
+                if format == WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)
+                    && size > 0
+                    && let Some(context) = new_xkb_context().log_err()
+                {
+                    let keymap = unsafe {
+                        xkb::Keymap::new_from_fd(
+                            &context,
+                            fd,
+                            size as usize,
+                            XKB_KEYMAP_FORMAT_TEXT_V1,
+                            KEYMAP_COMPILE_NO_FLAGS,
+                        )
+                    };
+                    if let Some(keymap) = keymap.log_err().flatten() {
+                        state.keymap_state = Some(xkb::State::new(&keymap));
+                        state.compose_state = get_xkb_compose_state(&context);
                     }
-                };
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &xkb_context,
-                        fd,
-                        size as usize,
-                        XKB_KEYMAP_FORMAT_TEXT_V1,
-                        KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                };
-                if let Some(keymap) = keymap.log_err().flatten() {
-                    state.keymap_state = Some(xkb::State::new(&keymap));
-                    state.compose_state = get_xkb_compose_state(&xkb_context);
                 }
+                // No Leave is required when a keyboard loses its map. The next
+                // key-up cannot be decoded, so release held input immediately.
+                let lost_map = had_map && state.keymap_state.is_none();
+                let focused = state.keyboard_focused_window.clone();
                 drop(state);
-
+                if lost_map && let Some(window) = focused {
+                    window.handle_ime(ImeInput::DeleteText);
+                    crate::dispatch_keyboard(crate::KeyboardDispatch::KeymapLost, || {
+                        window.handle_input(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                            modifiers: Modifiers::default(),
+                            capslock: Capslock { on: false },
+                        }));
+                    });
+                }
                 this.handle_keyboard_layout_change();
             }
             wl_keyboard::Event::Enter { surface, .. } => {

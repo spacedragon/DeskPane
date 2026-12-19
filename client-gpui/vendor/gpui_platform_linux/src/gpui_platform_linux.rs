@@ -5,21 +5,39 @@ pub use linux::{current_platform, linux_platform};
 
 // DeskPane: keep hardware identity separate from composed text and key bindings.
 thread_local! {
-    static KEYCODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static DISPATCH: std::cell::Cell<Option<KeyboardDispatch>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+enum KeyboardDispatch {
+    Key(u32),
+    KeymapLost,
 }
 
 /// The XKB keycode during synchronous Wayland or X11 keyboard dispatch.
 pub fn current_keycode() -> Option<u32> {
-    KEYCODE.get()
+    match DISPATCH.get() {
+        Some(KeyboardDispatch::Key(code)) => Some(code),
+        _ => None,
+    }
+}
+
+/// True during the modifiers reset sent when Wayland loses its XKB map.
+pub fn keymap_lost() -> bool {
+    matches!(DISPATCH.get(), Some(KeyboardDispatch::KeymapLost))
 }
 
 fn dispatch_key(code: u32, dispatch: impl FnOnce()) {
-    struct Restore(Option<u32>);
+    dispatch_keyboard(KeyboardDispatch::Key(code), dispatch);
+}
+
+fn dispatch_keyboard(event: KeyboardDispatch, dispatch: impl FnOnce()) {
+    struct Restore(Option<KeyboardDispatch>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            KEYCODE.set(self.0);
+            DISPATCH.set(self.0);
         }
     }
-    let _restore = Restore(KEYCODE.replace(Some(code)));
+    let _restore = Restore(DISPATCH.replace(Some(event)));
     dispatch();
 }
