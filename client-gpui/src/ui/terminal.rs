@@ -75,14 +75,36 @@ impl TerminalStatus {
     }
 }
 
+// Translate persistent status text at render time. Keep shell output and peer text intact.
+enum TerminalDetail {
+    Label(fn() -> &'static str),
+    Exit(deskpane_protocol::TerminalExit),
+    Retry(String, u64),
+    Failure(Option<deskpane_protocol::ErrorCode>, String),
+}
+
+impl TerminalDetail {
+    fn text(&self) -> String {
+        match self {
+            Self::Label(label) => label().into(),
+            Self::Exit(exit) => match exit.exit_code {
+                Some(code) => tr::shell_exit(code),
+                None => tr::shell_ended(tr::peer_message(&exit.reason)),
+            },
+            Self::Retry(reason, seconds) => tr::resume_after(reason, seconds),
+            Self::Failure(Some(code), reason) => describe_refusal(*code, reason),
+            Self::Failure(None, reason) => reason.clone(),
+        }
+    }
+}
+
 struct TerminalTab {
     used: Instant,
     id: u64,
-    title: String,
     connection: TerminalConnection,
     emulator: TerminalEmulator,
     status: TerminalStatus,
-    detail: String,
+    detail: TerminalDetail,
     /// Present while the Host may still have this tab's shell.
     session_id: Option<String>,
     last_output_seq: u64,
@@ -134,7 +156,7 @@ pub struct TerminalWorkspaceView {
     font_size: f32,
     /// Text an input method is still composing. It has not been sent.
     marked_text: Option<String>,
-    notice: Option<String>,
+    notice: Option<fn() -> &'static str>,
     grid: Option<Grid>,
     selecting: bool,
     scroll_remainder: f32,
@@ -261,11 +283,10 @@ impl TerminalWorkspaceView {
         let mut tab = TerminalTab {
             used: Instant::now(),
             id,
-            title: tr::terminal_tab(id),
             connection,
             emulator: TerminalEmulator::new(cols, rows),
             status: TerminalStatus::Connecting,
-            detail: tr::terminal_connecting().into(),
+            detail: TerminalDetail::Label(tr::terminal_connecting),
             session_id: None,
             last_output_seq: 0,
             retention: Duration::ZERO,
@@ -355,7 +376,7 @@ impl TerminalWorkspaceView {
             TerminalClientEvent::Connecting => {
                 if tab.lost_at.is_none() {
                     tab.status = TerminalStatus::Connecting;
-                    tab.detail = tr::terminal_connecting().into();
+                    tab.detail = TerminalDetail::Label(tr::terminal_connecting);
                 }
             }
             TerminalClientEvent::Ready(welcome) => {
@@ -369,11 +390,11 @@ impl TerminalWorkspaceView {
                 tab.lost_at = None;
                 tab.attempts = 0;
                 tab.status = TerminalStatus::Online;
-                tab.detail = if welcome.resumed {
-                    tr::terminal_resumed().into()
+                tab.detail = TerminalDetail::Label(if welcome.resumed {
+                    tr::terminal_resumed
                 } else {
-                    tr::terminal_secure().into()
-                };
+                    tr::terminal_secure
+                });
                 // The window may have changed size during the handshake.
                 let (cols, rows) = tab.emulator.size();
                 if (cols, rows) != (welcome.cols, welcome.rows) {
@@ -392,7 +413,7 @@ impl TerminalWorkspaceView {
                 let selected = tab.selected_text();
                 if truncated {
                     tab.emulator.reset();
-                    tab.detail = tr::terminal_overflow().into();
+                    tab.detail = TerminalDetail::Label(tr::terminal_overflow);
                 }
                 let replies = tab.emulator.process(&bytes);
                 if !replies.is_empty() {
@@ -409,10 +430,7 @@ impl TerminalWorkspaceView {
             }
             TerminalClientEvent::Exit(exit) => {
                 tab.status = TerminalStatus::Exited;
-                tab.detail = match exit.exit_code {
-                    Some(code) => tr::shell_exit(code),
-                    None => tr::shell_ended(tr::peer_message(&exit.reason)),
-                };
+                tab.detail = TerminalDetail::Exit(exit);
                 tab.session_id = None;
                 tab.lost_at = None;
             }
@@ -427,12 +445,12 @@ impl TerminalWorkspaceView {
                 if retryable && tab.session_id.is_some() && in_time {
                     tab.attempts += 1;
                     tab.status = TerminalStatus::Reconnecting;
-                    tab.detail = tr::resume_after(&reason, delay.as_secs());
+                    tab.detail = TerminalDetail::Retry(reason, delay.as_secs());
                     tab.reconnect = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(delay).await;
                         let _ = this.update(cx, |view, cx| {
                             if let Some(tab) = view.tab_mut(id) {
-                                tab.detail = tr::auth_again().into();
+                                tab.detail = TerminalDetail::Label(tr::auth_again);
                                 tab.connect();
                                 cx.notify();
                             }
@@ -440,15 +458,10 @@ impl TerminalWorkspaceView {
                     }));
                 } else {
                     tab.status = TerminalStatus::Error;
-                    tab.detail = match code {
-                        Some(code) => {
-                            if refusal_ends_shell(code) {
-                                tab.session_id = None;
-                            }
-                            describe_refusal(code, &reason)
-                        }
-                        None => reason,
-                    };
+                    if code.is_some_and(refusal_ends_shell) {
+                        tab.session_id = None;
+                    }
+                    tab.detail = TerminalDetail::Failure(code, reason);
                 }
             }
         }
@@ -459,11 +472,11 @@ impl TerminalWorkspaceView {
         self.notice = None;
         if let Some(tab) = self.active_tab_mut() {
             tab.status = TerminalStatus::Connecting;
-            tab.detail = if tab.session_id.is_some() {
-                tr::resuming().into()
+            tab.detail = TerminalDetail::Label(if tab.session_id.is_some() {
+                tr::resuming
             } else {
-                tr::starting_shell().into()
-            };
+                tr::starting_shell
+            });
             // Counts as a new loss, so automatic recovery starts over.
             tab.lost_at = None;
             tab.attempts = 0;
@@ -538,17 +551,15 @@ impl TerminalWorkspaceView {
         }
         self.notice = match result {
             Ok(()) => None,
-            Err(InputRejected::NotConnected) => Some(tr::input_offline().into()),
-            Err(InputRejected::TooLarge) => {
-                Some(tr::input_large().into())
-            }
+            Err(InputRejected::NotConnected) => Some(tr::input_offline),
+            Err(InputRejected::TooLarge) => Some(tr::input_large),
         };
         cx.notify();
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = NativeBridge::clipboard_read_string() else {
-            self.notice = Some(tr::clipboard_empty().into());
+            self.notice = Some(tr::clipboard_empty);
             cx.notify();
             return;
         };
@@ -563,9 +574,9 @@ impl TerminalWorkspaceView {
         self.notice = Some(match text.filter(|text| !text.is_empty()) {
             Some(text) => {
                 NativeBridge::clipboard_write_string(&text);
-                tr::copied().into()
+                tr::copied
             }
-            None => tr::select_first().into(),
+            None => tr::select_first,
         });
         cx.notify();
     }
@@ -707,7 +718,7 @@ impl TerminalWorkspaceView {
                     .flex_1()
                     .text_size(px(12.0))
                     .truncate()
-                    .child(tab.title.clone()),
+                    .child(tr::terminal_tab(tab.id)),
             )
             .child(
                 div()
@@ -1028,7 +1039,7 @@ impl Render for TerminalWorkspaceView {
         window.set_window_title(&tr::terminal_window_title(&self.host.host_name));
         let (status, detail, resumable) = self
             .active_tab()
-            .map(|tab| (tab.status, tab.detail.clone(), tab.session_id.is_some()))
+            .map(|tab| (tab.status, tab.detail.text(), tab.session_id.is_some()))
             .unwrap_or((TerminalStatus::Exited, String::new(), false));
         let action = match status {
             TerminalStatus::Connecting | TerminalStatus::Online => None,
@@ -1130,7 +1141,7 @@ impl Render for TerminalWorkspaceView {
                             .truncate()
                             .text_size(px(12.0))
                             .text_color(rgb(tokens::WARNING_BRIGHT))
-                            .children(self.notice.clone()),
+                            .children(self.notice.map(|message| message())),
                     )
                     .when_some(action, |bar, label| {
                         bar.child(

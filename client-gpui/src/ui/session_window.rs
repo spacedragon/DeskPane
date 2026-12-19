@@ -248,6 +248,9 @@ impl SessionWindowView {
             height: (f64::from(vp.height) - TITLEBAR_HEIGHT).max(1.0),
         };
 
+        let language_sub = cx.subscribe_in(&controller, window, |_, _, _: &super::controller::LanguageChanged, window, _| {
+            window.set_window_title(tr::session_window_title());
+        });
         Self {
             controller,
             focus_handle,
@@ -257,6 +260,7 @@ impl SessionWindowView {
             corner: Default::default(),
             saved_hud,
             _subscriptions: vec![
+                language_sub,
                 ctrl_obs,
                 bright_sub,
                 vol_sub,

@@ -1,9 +1,47 @@
 use deskpane_i18n as tr;
-use super::{DeviceAction, device_actions};
+use super::{DeviceAction, SidebarNav, app_settings::sidebar_entry, device_actions};
+use gpui_kit::{ParentElement, Styled, div};
 use gpui_kit::{
     Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext,
     Window, point, px, size,
 };
+
+struct SidebarProbe(SidebarNav);
+
+impl Render for SidebarProbe {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().flex_col().child(div().flex_1()).child(
+            sidebar_entry(self.0 == SidebarNav::AppSettings, cx, |probe, cx| {
+                probe.0 = SidebarNav::AppSettings;
+                cx.notify();
+            }),
+        )
+    }
+}
+
+#[test]
+fn bottom_settings_entry_works_without_a_host_and_excludes_device_selection() {
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| SidebarProbe(SidebarNav::DeviceDetail));
+    for height in [640., 820.] {
+        view.update(cx, |probe, cx| {
+            probe.0 = SidebarNav::DeviceDetail;
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(248.), px(height)));
+        cx.run_until_parked();
+        cx.simulate_click(point(px(60.), px(height - 18.)), Modifiers::none());
+        view.read_with(cx, |probe, _| {
+            assert_eq!(probe.0, SidebarNav::AppSettings);
+            assert!(!probe.0.shows_device());
+        });
+    }
+    for page in [SidebarNav::DeviceDetail, SidebarNav::DeviceSettings, SidebarNav::CaptureCard] {
+        assert!(page.shows_device());
+    }
+    assert!(!SidebarNav::LocalHost.shows_device());
+}
 
 // Use the real action row with an event sink instead of opening a shell or session.
 #[derive(Default)]
