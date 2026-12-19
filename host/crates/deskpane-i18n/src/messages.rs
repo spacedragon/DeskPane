@@ -1039,6 +1039,22 @@ message!(deny_terminal,
     "Remove terminal permission",
     "取消终端权限",
     "取消終端機權限");
+message!(allow_gamepad,
+    "Allow gamepad",
+    "允许手柄",
+    "允許手把");
+message!(deny_gamepad,
+    "Disable gamepad",
+    "禁用手柄",
+    "停用手把");
+message!(allow_gamepad_question(name: Display, id: Display),
+    "Allow “{name}” ({id}) to control a virtual gamepad?",
+    "允许「{name}」（{id}）控制虚拟手柄？",
+    "允許「{name}」（{id}）控制虛擬手把？");
+message!(allow_gamepad_detail,
+    "Reconnect to use one gamepad while controlling the desktop. Windows requires ViGEmBus.",
+    "重新连接后，控制桌面时可使用一个手柄。Windows 需要安装 ViGEmBus。",
+    "重新連線後，控制桌面時可使用一個手把。Windows 需要安裝 ViGEmBus。");
 message!(allow_terminal,
     "Allow terminal",
     "允许终端",

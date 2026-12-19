@@ -3,6 +3,7 @@ pub mod capabilities;
 pub mod clipboard;
 pub mod cli;
 pub mod config;
+mod gamepad;
 pub mod desktop;
 pub mod elevation;
 pub mod input_state;

@@ -347,6 +347,7 @@ async fn service_gate_cancels_active_iroh_session_and_rejects_while_paused() {
             client_name: "ServiceTestMac".into(),
             auth_token: "service-iroh-token".into(),
             clipboard_enabled: false,
+            gamepad_enabled: false,
             terminal_enabled: true,
             paired_at_unix: 1,
         });
@@ -594,6 +595,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
             client_name: "VideoTestMac".into(),
             auth_token: "video-token".into(),
             clipboard_enabled: false,
+            gamepad_enabled: false,
             terminal_enabled: true,
             paired_at_unix: 1,
         });

@@ -88,3 +88,6 @@ gpui-pre-d3d11 = { path = "vendor/gpui-pre-d3d11" }
 xkbcommon = { path = "vendor/xkbcommon" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+gilrs = "0.11"

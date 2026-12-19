@@ -204,6 +204,7 @@ async fn stale_ticket_recovers_through_discovery_and_refreshes_after_authenticat
         client_id: device_id(deskpane_iroh::load_secret(&key).unwrap().public()),
         client_name: "Test".into(),
         auth_token: "fixture".into(),
+        gamepad_enabled: false,
         terminal_enabled: false,
         clipboard_enabled: false,
         paired_at_unix: 0,

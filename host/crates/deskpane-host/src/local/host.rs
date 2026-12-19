@@ -196,6 +196,16 @@ impl LocalHost {
                     })
                     .map_err(|_| denied())?;
             }
+            Request::AllowGamepad { ref id } | Request::DenyGamepad { ref id } => {
+                let allow = matches!(req, Request::AllowGamepad { .. });
+                if !rt
+                    .set_gamepad_enabled(id, allow)
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    return Err(denied());
+                }
+            }
             Request::AllowTerminal { ref id } | Request::DenyTerminal { ref id } => {
                 let allow = matches!(req, Request::AllowTerminal { .. });
                 if !rt
@@ -245,6 +255,7 @@ impl LocalHost {
                 .map(|c| Device {
                     id: c.client_id.clone(),
                     name: label(&c.client_name),
+                    gamepad: c.gamepad_enabled,
                     terminal: c.terminal_enabled,
                 })
                 .collect();

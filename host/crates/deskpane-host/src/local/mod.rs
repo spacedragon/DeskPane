@@ -51,6 +51,8 @@ pub struct Snapshot {
 pub struct Device {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub gamepad: bool,
     pub terminal: bool,
 }
 
@@ -180,6 +182,8 @@ pub enum Request {
         id: String,
     },
     Resume {},
+    AllowGamepad { id: String },
+    DenyGamepad { id: String },
     AllowTerminal {
         id: String,
     },
@@ -204,9 +208,10 @@ impl Request {
             | Self::Generate {}
             | Self::Pause {}
             | Self::Deny { .. }
+            | Self::DenyGamepad { .. }
             | Self::DenyTerminal { .. }
             | Self::Revoke { .. } => Channel::Operator,
-            Self::Approve { .. } | Self::Resume {} | Self::AllowTerminal { .. } => Channel::Admin,
+            Self::Approve { .. } | Self::Resume {} | Self::AllowGamepad { .. } | Self::AllowTerminal { .. } => Channel::Admin,
         }
     }
 }
@@ -319,6 +324,7 @@ mod tests {
                 Device {
                     id: "x".repeat(96),
                     name: "\u{8bbe}".repeat(48),
+                    gamepad: true,
                     terminal: true,
                 };
                 MAX_DEVICES

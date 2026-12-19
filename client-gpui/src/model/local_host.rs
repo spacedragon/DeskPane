@@ -158,6 +158,7 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
         HostOwner::Service(true) => match request {
             Request::Approve { id } => Route::Elevate(format!("--review={id}")),
             Request::Resume {} => Route::Elevate("--resume".into()),
+            Request::AllowGamepad { id } => Route::Elevate(format!("--allow-gamepad={id}")),
             Request::AllowTerminal { id } => Route::Elevate(format!("--allow-terminal={id}")),
             _ => Route::Refuse,
         },
@@ -291,6 +292,7 @@ mod tests {
         let grants = [
             Request::Approve { id: id.clone() },
             Request::Resume {},
+            Request::AllowGamepad { id: id.clone() },
             Request::AllowTerminal { id: id.clone() },
         ];
         let reductions = [
@@ -298,6 +300,7 @@ mod tests {
             Request::Disconnect {},
             Request::Pause {},
             Request::Deny { id: id.clone() },
+            Request::DenyGamepad { id: id.clone() },
             Request::DenyTerminal { id: id.clone() },
             Request::Revoke { id },
             Request::SetClipboard { allowed: false },

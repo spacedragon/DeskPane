@@ -75,6 +75,7 @@ New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "deskpane.exe")
 New-Item -ItemType Directory -Path (Join-Path $stageDir "docs") -Force | Out-Null
 Copy-Item "docs\windows-host.md", "docs\windows-client.md" -Destination (Join-Path $stageDir "docs")
+Copy-Item "scripts\install-gamepad-driver.cmd", "scripts\install-gamepad-driver.ps1" -Destination $stageDir
 Copy-Item "README.md", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt" -Destination $stageDir
 $files = (Get-ChildItem -LiteralPath $stageDir -Filter *.exe -Recurse).Name
 if (($files -join ',') -ne 'deskpane.exe') { throw "The package must contain only deskpane.exe, found: $files" }
