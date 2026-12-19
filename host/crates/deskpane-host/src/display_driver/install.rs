@@ -5,7 +5,7 @@
 use std::io;
 use std::path::Path;
 
-use super::{render_config, verify_archive, verify_files, OwnedConfig, Ownership, Outcome, Release, FRIENDLY_NAME};
+use super::{render_config, verify_archive, verify_files, OwnedConfig, Ownership, Outcome, Release};
 
 /// Problem code of a device that was disabled on purpose.
 pub const PROBLEM_DISABLED: u32 = 22;
@@ -15,7 +15,10 @@ pub const PROBLEM_DISABLED: u32 = 22;
 pub struct Device {
     pub instance_id: String,
     pub present: bool,
-    pub friendly_name: Option<String>,
+    /// DeskPane's owner property, set by the elevated installer only.
+    /// Windows clears the friendly name when it installs the driver, so the
+    /// name never identifies the device.
+    pub owner: Option<String>,
     /// Windows problem code, `None` when it runs without one.
     pub problem: Option<u32>,
 }
@@ -26,8 +29,27 @@ impl Device {
     }
 
     pub fn marked(&self) -> bool {
-        self.friendly_name.as_deref() == Some(FRIENDLY_NAME)
+        self.owner.as_deref().is_some_and(|t| !t.is_empty())
     }
+}
+
+/// DeskPane's device: the recorded instance, carrying the recorded token if
+/// the record has one. Without a matching record, a device that carries
+/// DeskPane's owner property, as after the service was reinstalled.
+pub fn find_ours<'a>(devices: &'a [Device], owned: Option<&Ownership>) -> Option<&'a Device> {
+    owned
+        .and_then(|o| {
+            devices.iter().find(|d| {
+                d.present
+                    && d.instance_id.eq_ignore_ascii_case(&o.instance_id)
+                    && o.token.as_deref().is_none_or(|t| d.owner.as_deref() == Some(t))
+            })
+        })
+        .or_else(|| devices.iter().find(|d| d.present && d.marked()))
+}
+
+fn new_token() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +83,7 @@ pub trait System {
     /// Adds the package to the driver store. Windows may ask the user.
     fn add_package(&mut self) -> Result<(), Outcome>;
     fn delete_package(&mut self, published: &str) -> io::Result<()>;
-    /// A new, disabled device marked with `FRIENDLY_NAME`.
+    /// A new, disabled device. `mark` identifies it afterwards.
     fn create_device(&mut self) -> Result<String, Outcome>;
     /// Installs the package on that one device. `Ok(true)` if Windows needs
     /// a restart.
@@ -73,6 +95,8 @@ pub trait System {
     fn write_config(&mut self, xml: &str) -> io::Result<String>;
     fn remove_config(&mut self, path: &str) -> io::Result<()>;
     fn save_ownership(&mut self, ownership: &Ownership) -> io::Result<()>;
+    /// Sets DeskPane's owner property and the friendly name of the device.
+    fn mark(&mut self, instance_id: &str, token: &str) -> io::Result<()>;
     fn clean_staging(&mut self);
     /// The verified signer of every copy of the driver in the driver store,
     /// whoever added it. Empty when there is none.
@@ -124,12 +148,7 @@ fn run(sys: &mut dyn System, release: &Release, archive: &Path) -> Outcome {
         return Outcome::Failed;
     };
     let owned = sys.ownership();
-    let ours = owned
-        .as_ref()
-        .and_then(|o| devices.iter().find(|d| d.present && d.instance_id.eq_ignore_ascii_case(&o.instance_id)))
-        // A device of an earlier installation whose record was removed
-        // together with the service.
-        .or_else(|| devices.iter().find(|d| d.present && d.marked()));
+    let ours = find_ours(&devices, owned.as_ref());
     if devices.iter().any(|d| d.present && Some(&d.instance_id) != ours.map(|o| &o.instance_id)) {
         return Outcome::ForeignDriver;
     }
@@ -207,6 +226,11 @@ fn run(sys: &mut dyn System, release: &Release, archive: &Path) -> Outcome {
         Ok(r) => r,
         Err(o) => fail!(o),
     };
+    let token = owned.as_ref().and_then(|o| o.token.clone()).unwrap_or_else(new_token);
+    if let Err(e) = sys.mark(&instance, &token) {
+        tracing::error!("cannot mark the adapter: {e}");
+        fail!(Outcome::DeviceFailed);
+    }
 
     let config = match sys.config_state() {
         Ok(ConfigState::Absent) => {
@@ -240,6 +264,7 @@ fn run(sys: &mut dyn System, release: &Release, archive: &Path) -> Outcome {
         driver_version: release.driver_version.to_owned(),
         config,
         shared: false,
+        token: Some(token),
     };
     if let Err(e) = sys.save_ownership(&ownership) {
         tracing::error!("cannot record the installation: {e}");
@@ -272,10 +297,7 @@ fn run_reuse(sys: &mut dyn System, release: &Release) -> Outcome {
         return Outcome::Failed;
     };
     let owned = sys.ownership();
-    let ours = devices
-        .iter()
-        .find(|d| d.present && owned.as_ref().is_some_and(|o| d.instance_id.eq_ignore_ascii_case(&o.instance_id)))
-        .or_else(|| devices.iter().find(|d| d.present && d.marked()));
+    let ours = find_ours(&devices, owned.as_ref());
     if let Some(device) = ours.filter(|d| d.usable()) {
         if owned.as_ref().is_some_and(|o| o.instance_id.eq_ignore_ascii_case(&device.instance_id)) {
             return Outcome::AlreadyInstalled;
@@ -333,11 +355,18 @@ fn run_reuse(sys: &mut dyn System, release: &Release) -> Outcome {
             return o;
         }
     };
+    let token = owned.as_ref().and_then(|o| o.token.clone()).unwrap_or_else(new_token);
+    if let Err(e) = sys.mark(&instance, &token) {
+        tracing::error!("cannot mark the adapter: {e}");
+        undo.run(sys);
+        return Outcome::DeviceFailed;
+    }
     let ownership = Ownership {
         instance_id: instance,
         driver_version: String::new(),
         config: None,
         shared: true,
+        token: Some(token),
     };
     if let Err(e) = sys.save_ownership(&ownership) {
         tracing::error!("cannot record the adapter: {e}");
@@ -464,10 +493,12 @@ pub(crate) mod sim {
         fn create_device(&mut self) -> Result<String, Outcome> {
             self.log.push("create device".into());
             let id = self.create.clone()?;
+            // Windows drops the friendly name during installation; only
+            // `mark` identifies the device.
             self.devices.push(Device {
                 instance_id: id.clone(),
                 present: true,
-                friendly_name: Some(FRIENDLY_NAME.into()),
+                owner: None,
                 problem: Some(PROBLEM_DISABLED),
             });
             Ok(id)
@@ -505,6 +536,12 @@ pub(crate) mod sim {
         fn clean_staging(&mut self) {
             self.log.push("clean".into());
         }
+        fn mark(&mut self, id: &str, token: &str) -> io::Result<()> {
+            self.log.push(format!("mark {id}"));
+            let device = self.devices.iter_mut().find(|d| d.instance_id == id).ok_or(io::ErrorKind::NotFound)?;
+            device.owner = Some(token.to_owned());
+            Ok(())
+        }
         fn stored_signers(&mut self) -> io::Result<Vec<Result<Signer, Outcome>>> {
             Ok(self.stored.clone())
         }
@@ -536,7 +573,7 @@ mod tests {
         assert!(written.contains("<width>3440</width>"));
         assert_eq!(
             sim.log,
-            ["stage", "add package", "create device", r"install ROOT\MTTVDD\0000", "write config", "save ownership", "clean"]
+            ["stage", "add package", "create device", r"install ROOT\MTTVDD\0000", r"mark ROOT\MTTVDD\0000", "write config", "save ownership", "clean"]
         );
         let device = &sim.devices[0];
         assert!(device.marked() && device.problem == Some(PROBLEM_DISABLED));
@@ -635,7 +672,7 @@ mod tests {
             devices: vec![Device {
                 instance_id: r"ROOT\MTTVDD\0000".into(),
                 present: true,
-                friendly_name: Some("Virtual Display Driver".into()),
+                owner: None,
                 problem: None,
             }],
             ..Sim::default()
@@ -652,7 +689,7 @@ mod tests {
         let device = Device {
             instance_id: r"ROOT\MTTVDD\0003".into(),
             present: true,
-            friendly_name: Some(FRIENDLY_NAME.into()),
+            owner: Some("token-3".into()),
             problem: Some(PROBLEM_DISABLED),
         };
         let owned = Ownership {
@@ -660,6 +697,7 @@ mod tests {
             driver_version: "26.12.3.103".into(),
             config: None,
             shared: false,
+            token: Some("token-3".into()),
         };
         let mut sim = Sim { devices: vec![device.clone()], ownership: Some(owned.clone()), ..Sim::default() };
         assert_eq!(go(&mut sim), Outcome::AlreadyInstalled);
@@ -696,7 +734,7 @@ mod tests {
         Device {
             instance_id: r"ROOT\MTTVDD\0000".into(),
             present: true,
-            friendly_name: Some("Virtual Display Driver".into()),
+            owner: None,
             problem: None,
         }
     }
@@ -772,5 +810,51 @@ mod tests {
         let mut sim = Sim { service: false, ..sharing() };
         let release = sim.release();
         assert_eq!(reuse(&mut sim, &release), Outcome::ServiceRequired);
+    }
+
+    #[test]
+    fn the_installed_device_is_found_by_its_owner_property_not_its_name() {
+        // Windows clears the friendly name during installation, as on the
+        // test computer. DeskPane's own property and record still match.
+        let mut sim = Sim::default();
+        assert_eq!(go(&mut sim), Outcome::Installed);
+        let own = sim.ownership.clone().unwrap();
+        let token = own.token.clone().unwrap();
+        assert_eq!(sim.devices[0].owner.as_deref(), Some(token.as_str()));
+        assert_eq!(crate::display_driver::detection(&sim.devices), crate::display_driver::Detection::Installed);
+        assert_eq!(find_ours(&sim.devices, Some(&own)).map(|d| d.instance_id.as_str()), Some(r"ROOT\MTTVDD\0000"));
+        // Installing again is a no-op.
+        sim.log.clear();
+        assert_eq!(go(&mut sim), Outcome::AlreadyInstalled);
+        assert!(sim.log.is_empty());
+    }
+
+    #[test]
+    fn devices_are_claimed_by_record_and_token_never_by_name() {
+        let device = |owner: Option<&str>| Device {
+            instance_id: r"ROOT\MTTVDD\0000".into(),
+            present: true,
+            owner: owner.map(Into::into),
+            problem: Some(PROBLEM_DISABLED),
+        };
+        let record = |token: Option<&str>| Ownership {
+            instance_id: r"ROOT\MTTVDD\0000".into(),
+            driver_version: String::new(),
+            config: None,
+            shared: false,
+            token: token.map(Into::into),
+        };
+        // Same instance without DeskPane's property: someone else's device.
+        assert!(find_ours(&[device(None)], Some(&record(Some("a")))).is_none());
+        // DeskPane's property from an earlier installation is DeskPane's.
+        assert!(find_ours(&[device(Some("b"))], Some(&record(Some("a")))).is_some());
+        // A record of the first version identifies the instance alone.
+        assert!(find_ours(&[device(None)], Some(&record(None))).is_some());
+        // Without a record, only DeskPane's property counts.
+        assert!(find_ours(&[device(None)], None).is_none());
+        assert!(find_ours(&[device(Some("a"))], None).is_some());
+        let mut sim = Sim { devices: vec![device(None)], ownership: Some(record(Some("a"))), ..Sim::default() };
+        assert_eq!(go(&mut sim), Outcome::ForeignDriver);
+        assert!(sim.log.is_empty());
     }
 }

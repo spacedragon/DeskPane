@@ -35,9 +35,14 @@ The archive digest equals the digest GitHub publishes for the release asset and 
 
 ### Coexisting With Other Programs
 
-- DeskPane only ever changes the device it created and recorded. A `Root\MttVDD` device of another program is left alone. In that case the page says so and virtual displays are unavailable, because the driver's configuration and monitor count are global and changing them would change the other program's displays.
-- A configuration in the registry location (`HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH`) or in `C:\VirtualDisplayDriver` that DeskPane did not write is never changed. Then DeskPane offers only the modes Windows lists for the display.
-- Removing a virtual display disables DeskPane's adapter. DeskPane never uninstalls the driver. Uninstalling the service removes its state files but leaves the driver installed; a later installation adopts the marked device again.
+- **Identity.** DeskPane's device is the instance in its record (`display_driver.json`) carrying DeskPane's owner property, a random token only the elevated installer or the service sets. Windows clears the friendly name when it installs the driver, so a name never identifies a device. The service marks a recorded device of an earlier version again when it starts.
+- **Other virtual display drivers**, such as the adapter of GameViewer, are a different brand. DeskPane installs its own adapter next to them with full control of resolution and refresh rate. Their displays count as existing displays and must keep their mode and position.
+- **The same driver installed by another program.** The driver keeps its configuration in one global place (`HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH` or `C:\VirtualDisplayDriver`), listens on one fixed control pipe whose commands rewrite that configuration and restart the driver, and all its devices share one driver host process (`DeviceGroupId = MttVDDGroup` in its INF). A second device of the same driver is therefore not independent. DeskPane offers "Use the installed driver" instead: after the local user confirms and approves, the helper checks that every copy of the driver in the driver store is signed by the approved publisher and that the configuration has one display per adapter, then adds DeskPane's own marked adapter on it. It never adds or removes a package, writes or reloads the configuration, or changes the other program's device or displays. That adapter offers only the modes the other program configured. Other requests fail with the list of available modes; nothing is substituted. Full control next to the same driver would need a different, separately reviewed driver.
+- A configuration that DeskPane did not write is never changed. DeskPane never uninstalls the driver. Uninstalling the service removes its state files but leaves the driver and the marked device; a later installation adopts the device by its owner property.
+
+### Stopping the Adapter
+
+Desktop Window Manager vetoes stopping an adapter whose display is still part of the desktop, and Windows then keeps the device waiting for a restart. Every stop (after installation, on removal, at the end of the grace period, at service stop and after a crash) therefore first takes DeskPane's display off the desktop with a display configuration that is not saved, waits until it is gone, and then stops the adapter. Success is decided by the device node: stopped, disabled, and not waiting for a restart. The next start joins the desktop as before.
 
 ## Sessions
 
@@ -56,6 +61,6 @@ See [section 8 of the protocol](../protocol/schema.md#8-virtual-display).
 
 ## Verification Status
 
-Automated tests cover the four reference modes (1920 × 1080 at 60 Hz, 2560 × 1440 at 120 Hz, 3440 × 1440 at 100 Hz, 3840 × 2160 at 60 Hz), damaged downloads, invalid signatures and publishers, cancelled prompts, reconnects with renumbering, layout protection, timeouts and cleanup, against a simulated driver and a simulated Windows. Read-only checks run against the real system: device enumeration, the display layout, the signature check and the official download.
+Automated tests cover the four reference modes, damaged downloads, invalid signatures and publishers, cancelled prompts, reconnects with renumbering, layout protection, timeouts, cleanup, device identity and reuse of another program's driver, against a simulated driver and Windows.
 
-Installing the driver, enabling the adapter and changing the display layout on a real computer have not been verified yet. They need an explicitly approved test computer.
+`tests/real_virtual_display.rs` is an opt-in check against real Windows (`DESKPANE_REAL_VD=1`, elevated, after installing). On a Windows 11 computer with a 4K main display and a GameViewer adapter it passed: the one-click installation from the official release; 1920 × 1080 at 60 Hz, 2560 × 1440 at 120 Hz, 3440 × 1440 at 100 Hz and 3840 × 2160 at 60 Hz read back exactly with a captured frame of each size; an adapter restart renamed the display and the mode was restored; cleanup stopped the adapter without a restart and left the main display unchanged.

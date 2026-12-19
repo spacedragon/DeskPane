@@ -136,6 +136,7 @@ fn ownership_records_reject_unknown_fields() {
         driver_version: PINNED.driver_version.into(),
         config: None,
         shared: false,
+        token: None,
     };
     let json = serde_json::to_string(&own).unwrap();
     // Records of the first version still read, sharing is off by default.

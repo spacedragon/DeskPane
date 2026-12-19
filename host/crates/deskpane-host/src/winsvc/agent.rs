@@ -63,6 +63,11 @@ pub fn run(id: u32) -> Result<()> {
     rt.service_clipboard = Some(relay);
     rt.service_gate = Some(gate.clone());
     let state_dir = root()?.join("state");
+    // Earlier versions marked the adapter only by its friendly name, which
+    // Windows clears when it installs the driver.
+    if let Err(e) = crate::display_driver::windows::repair_mark(&state_dir) {
+        tracing::warn!("cannot mark the display adapter: {e}");
+    }
     // Also removes a display that an earlier agent left behind.
     let virtual_display = crate::virtual_display::VirtualDisplays::new(crate::virtual_display::Manager::new(
         Box::new(crate::virtual_display::windows::WindowsBackend::new(state_dir.clone())),

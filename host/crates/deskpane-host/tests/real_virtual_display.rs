@@ -16,8 +16,10 @@ use deskpane_media_win::capture::CaptureBackend as _;
 use deskpane_media_win::capture::dxgi::DxgiCaptureBackend;
 use deskpane_protocol::{DisplayMode, VirtualDisplayState};
 
+/// Every display except DeskPane's.
 fn others() -> Vec<Output> {
-    let mut all: Vec<_> = active_outputs(None).unwrap().into_iter().filter(|o| !o.ours).collect();
+    let instance = driver::load_ownership(&driver::state_dir().unwrap()).map(|o| o.instance_id);
+    let mut all: Vec<_> = active_outputs(instance.as_deref()).unwrap().into_iter().filter(|o| !o.ours).collect();
     all.sort_by(|a, b| a.device_path.cmp(&b.device_path));
     all
 }
@@ -104,7 +106,8 @@ fn real_virtual_display_modes_reconnect_and_cleanup() {
     let s = m.request("real-test", Some(desired), Instant::now());
     if s.state == VirtualDisplayState::Active {
         let first = s.display_id.clone();
-        driver::set_enabled(&owned.instance_id, false).unwrap();
+        // As after a driver reset: the product's own stop path.
+        deskpane_host::virtual_display::windows::stop_adapter(&owned.instance_id).expect("stop");
         std::thread::sleep(Duration::from_secs(2));
         driver::set_enabled(&owned.instance_id, true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -152,4 +155,24 @@ fn real_virtual_display_modes_reconnect_and_cleanup() {
     m.shutdown();
     let _ = std::fs::remove_file(ledger);
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Takes DeskPane's display off the desktop and stops its adapter, as the
+/// product's cleanup does. Also recovers a test that stopped half-way.
+#[test]
+#[ignore = "changes the real display layout; set DESKPANE_REAL_VD=1 and run elevated"]
+fn real_detach_and_stop_deskpane_adapter() {
+    if std::env::var_os("DESKPANE_REAL_VD").is_none_or(|v| v != "1") {
+        return;
+    }
+    let state = driver::state_dir().expect("service state folder");
+    let owned = driver::load_ownership(&state).expect("DeskPane's adapter must be installed");
+    let before = others();
+    let stopped = deskpane_host::virtual_display::windows::stop_adapter(&owned.instance_id);
+    println!("STOP {:?}", stopped.as_ref().map_err(|f| &f.detail));
+    let detached = stopped.as_ref().map(|_| ());
+    std::thread::sleep(Duration::from_secs(1));
+    let ours_left = active_outputs(Some(&owned.instance_id)).unwrap().into_iter().any(|o| o.ours);
+    println!("ours_left={ours_left} layout_same={}", same_layout(&before, &others()));
+    assert!(detached.is_ok() && stopped.is_ok() && !ours_left);
 }

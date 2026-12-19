@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows_sys::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE, DEVPROP_TYPE_STRING};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::Security::Cryptography::*;
@@ -34,6 +35,14 @@ fn from_wide(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     OsString::from_wide(&buf[..n]).to_string_lossy().into_owned()
 }
+
+/// DeskPane's owner property on the device it created. Only an
+/// administrator can set it, and Windows keeps it across driver updates,
+/// unlike the friendly name.
+const OWNER_KEY: DEVPROPKEY = DEVPROPKEY {
+    fmtid: windows_sys::core::GUID::from_u128(0x6f1d3c2a_8b47_4e59_9a1c_3d5e7f9b2c41),
+    pid: 2,
+};
 
 struct DevInfo(HDEVINFO);
 
@@ -84,6 +93,39 @@ impl DevInfo {
         })
     }
 
+    fn owner(&self, data: &SP_DEVINFO_DATA) -> Option<String> {
+        let mut buf = vec![0u16; 128];
+        let (mut kind, mut needed): (DEVPROPTYPE, u32) = (0, 0);
+        let ok = unsafe {
+            SetupDiGetDevicePropertyW(
+                self.0,
+                data,
+                &OWNER_KEY,
+                &mut kind,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 2) as u32,
+                &mut needed,
+                0,
+            )
+        };
+        (ok != 0 && kind == DEVPROP_TYPE_STRING).then(|| from_wide(&buf)).filter(|t| !t.is_empty())
+    }
+
+    fn set_owner(&self, data: &SP_DEVINFO_DATA, token: &str) -> io::Result<()> {
+        let value: Vec<u16> = token.encode_utf16().chain([0]).collect();
+        unsafe {
+            checked(SetupDiSetDevicePropertyW(
+                self.0,
+                data,
+                &OWNER_KEY,
+                DEVPROP_TYPE_STRING,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+                0,
+            ))
+        }
+    }
+
     fn instance_id(&self, data: &SP_DEVINFO_DATA) -> io::Result<String> {
         let mut buf = [0u16; 512];
         unsafe {
@@ -122,7 +164,7 @@ pub fn devices() -> io::Result<Vec<Device>> {
         found.push(Device {
             instance_id: set.instance_id(&data)?,
             present: cr == CR_SUCCESS,
-            friendly_name: set.property(&data, SPDRP_FRIENDLYNAME).map(|b| from_wide(&b)),
+            owner: set.owner(&data),
             problem: (cr == CR_SUCCESS && status & DN_HAS_PROBLEM != 0).then_some(problem),
         });
     }
@@ -150,13 +192,78 @@ pub fn set_enabled(instance_id: &str, enabled: bool) -> io::Result<()> {
             size_of::<SP_PROPCHANGE_PARAMS>() as u32,
         ))?;
         checked(SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set.0, &data))?;
-        let mut install: SP_DEVINSTALL_PARAMS_W = zeroed();
-        install.cbSize = size_of::<SP_DEVINSTALL_PARAMS_W>() as u32;
-        if SetupDiGetDeviceInstallParamsW(set.0, &data, &mut install) != 0
-            && install.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART) != 0
-        {
-            return Err(io::Error::other("the device change needs a restart"));
+    }
+    // The installer flags can report a restart that is no longer needed.
+    // The device node tells what actually happened.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (status, problem) = devnode_status(instance_id)?;
+        let done = if enabled {
+            status & DN_STARTED != 0 && status & DN_HAS_PROBLEM == 0
+        } else {
+            status & DN_HAS_PROBLEM != 0 && problem == install::PROBLEM_DISABLED && status & DN_NEED_RESTART == 0
+        };
+        if done {
+            return Ok(());
         }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "the adapter did not {} (status {status:#x}, problem {problem})",
+                if enabled { "start" } else { "stop" }
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Status flags and problem code of one device node.
+pub fn devnode_status(instance_id: &str) -> io::Result<(u32, u32)> {
+    let mut node = 0;
+    let id = wide(instance_id);
+    let cr = unsafe { CM_Locate_DevNodeW(&mut node, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+    if cr != CR_SUCCESS {
+        return Err(io::Error::other(format!("device {instance_id} not found ({cr})")));
+    }
+    let (mut status, mut problem) = (0, 0);
+    let cr = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) };
+    if cr != CR_SUCCESS {
+        return Err(io::Error::other(format!("cannot read the device state ({cr})")));
+    }
+    Ok((status, problem))
+}
+
+/// Sets DeskPane's owner property and friendly name on one device.
+pub fn mark(instance_id: &str, token: &str) -> io::Result<()> {
+    let set = DevInfo::empty()?;
+    let mut data = set.open(instance_id)?;
+    set.set_owner(&data, token)?;
+    let name: Vec<u8> = FRIENDLY_NAME.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
+    // Only for people looking at Device Manager. Windows may clear it again.
+    unsafe {
+        let _ = SetupDiSetDeviceRegistryPropertyW(set.0, &mut data, SPDRP_FRIENDLYNAME, name.as_ptr(), name.len() as u32);
+    }
+    Ok(())
+}
+
+/// Marks the recorded device if an earlier version left it unmarked, and
+/// records the token. Runs in the service, which owns the record.
+pub fn repair_mark(state: &Path) -> io::Result<()> {
+    let Some(mut owned) = load_ownership(state) else {
+        return Ok(());
+    };
+    let all = devices()?;
+    let Some(device) = install::find_ours(&all, Some(&owned)) else {
+        return Ok(());
+    };
+    let token = owned.token.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if device.owner.as_deref() != Some(token.as_str()) {
+        tracing::info!(device = %device.instance_id, "marking DeskPane's display adapter");
+        mark(&device.instance_id, &token)?;
+    }
+    if owned.token.as_deref() != Some(token.as_str()) || owned.instance_id != device.instance_id {
+        owned.instance_id = device.instance_id.clone();
+        owned.token = Some(token);
+        save_ownership(state, &owned)?;
     }
     Ok(())
 }
@@ -492,9 +599,10 @@ impl install::System for WindowsSystem {
             tracing::warn!("cannot install the driver on the device: {}", io::Error::last_os_error());
             return Err(Outcome::DriverRejected);
         }
-        // Keep it stopped even if the installation started it.
-        if let Err(e) = set_enabled(instance_id, false) {
-            tracing::warn!("cannot keep the new adapter stopped: {e}");
+        // Keep it stopped even if the installation started it. Its display
+        // must leave the desktop first, or Windows refuses until a restart.
+        if let Err(e) = crate::virtual_display::windows::stop_adapter(instance_id) {
+            tracing::warn!("cannot keep the new adapter stopped: {}", e.detail);
             return Err(Outcome::DeviceFailed);
         }
         Ok(reboot != 0)
@@ -536,6 +644,10 @@ impl install::System for WindowsSystem {
 
     fn save_ownership(&mut self, ownership: &Ownership) -> io::Result<()> {
         save_ownership(&self.state, ownership)
+    }
+
+    fn mark(&mut self, instance_id: &str, token: &str) -> io::Result<()> {
+        mark(instance_id, token)
     }
 
     fn clean_staging(&mut self) {
@@ -685,7 +797,7 @@ mod tests {
         let ours = Device {
             instance_id: r"ROOT\MTTVDD\0000".into(),
             present: true,
-            friendly_name: Some(FRIENDLY_NAME.into()),
+            owner: Some("t".into()),
             problem: Some(PROBLEM_DISABLED),
         };
         assert_eq!(detection(&[]), Detection::Missing);
@@ -693,7 +805,7 @@ mod tests {
         assert_eq!(detection(&[Device { problem: None, ..ours.clone() }]), Detection::Installed);
         assert_eq!(detection(&[Device { problem: Some(10), ..ours.clone() }]), Detection::Broken);
         assert_eq!(detection(&[Device { present: false, ..ours.clone() }]), Detection::Missing);
-        let theirs = Device { friendly_name: Some("Virtual Display Driver".into()), ..ours.clone() };
+        let theirs = Device { owner: None, ..ours.clone() };
         assert_eq!(detection(std::slice::from_ref(&theirs)), Detection::Foreign);
         // DeskPane's own adapter decides next to another program's.
         assert_eq!(detection(&[ours.clone(), theirs.clone()]), Detection::Installed);

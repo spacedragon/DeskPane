@@ -219,6 +219,10 @@ pub struct Ownership {
     /// then never adds modes, restarts that driver or removes its package.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    /// The value of DeskPane's owner property on the device, see
+    /// `install::find_ours`. Records of the first version have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

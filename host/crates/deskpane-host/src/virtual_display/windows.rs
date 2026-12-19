@@ -49,9 +49,12 @@ fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-/// Every active path, with `ours` set for paths of `instance_id`.
-pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure> {
-    let fail = |what: &str, code: u32| Failure::new(reason::FAILED, format!("{what} failed with {code}"));
+fn fail(what: &str, code: u32) -> Failure {
+    Failure::new(reason::FAILED, format!("{what} failed with {code}"))
+}
+
+/// The active paths and their modes.
+fn query_active() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), Failure> {
     unsafe {
         let mut paths = Vec::new();
         let mut modes = Vec::new();
@@ -75,6 +78,89 @@ pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure>
             modes.truncate(nm as usize);
             break;
         }
+        Ok((paths, modes))
+    }
+}
+
+/// The device path of the adapter that drives a path's target.
+fn adapter_path(p: &DISPLAYCONFIG_PATH_INFO) -> String {
+    unsafe {
+        let mut adapter: DISPLAYCONFIG_ADAPTER_NAME = zeroed();
+        adapter.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+        adapter.header.size = size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32;
+        adapter.header.adapterId = p.targetInfo.adapterId;
+        DisplayConfigGetDeviceInfo(&mut adapter.header);
+        from_wide(&adapter.adapterDevicePath)
+    }
+}
+
+/// Takes the displays of `instance_id` off the desktop. Desktop Window
+/// Manager vetoes stopping an adapter whose display is still part of the
+/// desktop, which leaves the device waiting for a restart. The change is not
+/// saved to the display database, so the display joins the desktop again
+/// the next time the adapter starts. Returns how many were detached.
+pub fn detach(instance_id: &str) -> Result<usize, Failure> {
+    let (mut paths, mut modes) = query_active()?;
+    let mut detached = 0;
+    for p in &mut paths {
+        if adapter_path_matches(&adapter_path(p), instance_id) {
+            p.flags &= !DISPLAYCONFIG_PATH_ACTIVE;
+            p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            detached += 1;
+        }
+    }
+    if detached == 0 {
+        return Ok(0);
+    }
+    let r = unsafe {
+        SetDisplayConfig(
+            paths.len() as u32,
+            paths.as_mut_ptr(),
+            modes.len() as u32,
+            modes.as_mut_ptr(),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+        )
+    };
+    if r != ERROR_SUCCESS as i32 {
+        return Err(fail("SetDisplayConfig", r as u32));
+    }
+    Ok(detached)
+}
+
+/// Stops DeskPane's adapter the way Windows allows: its display leaves the
+/// desktop, then the adapter stops. A stop that Desktop Window Manager
+/// vetoed is retried after detaching again.
+pub fn stop_adapter(instance_id: &str) -> Result<(), Failure> {
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if let Err(f) = detach(instance_id) {
+            tracing::warn!("cannot detach the virtual display: {}", f.detail);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && active_outputs(Some(instance_id)).is_ok_and(|all| all.iter().any(|o| o.ours))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match driver::set_enabled(instance_id, false) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(attempt, "the adapter did not stop: {e}");
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.map(Failure::from).unwrap_or_else(|| Failure::new(reason::FAILED, "the adapter did not stop")))
+}
+
+/// Every active path, with `ours` set for paths of `instance_id`.
+pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure> {
+    let (paths, modes) = query_active()?;
+    unsafe {
         let mut out = Vec::with_capacity(paths.len());
         for p in &paths {
             let mut source: DISPLAYCONFIG_SOURCE_DEVICE_NAME = zeroed();
@@ -89,11 +175,6 @@ pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure>
             target.header.adapterId = p.targetInfo.adapterId;
             target.header.id = p.targetInfo.id;
             DisplayConfigGetDeviceInfo(&mut target.header);
-            let mut adapter: DISPLAYCONFIG_ADAPTER_NAME = zeroed();
-            adapter.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
-            adapter.header.size = size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32;
-            adapter.header.adapterId = p.targetInfo.adapterId;
-            DisplayConfigGetDeviceInfo(&mut adapter.header);
 
             let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
             let si = p.sourceInfo.Anonymous.modeInfoIdx as usize;
@@ -119,7 +200,7 @@ pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure>
             out.push(Output {
                 id: gdi.trim_start_matches(r"\\.\").to_owned(),
                 device_path: from_wide(&target.monitorDevicePath),
-                ours: instance_id.is_some_and(|id| adapter_path_matches(&from_wide(&adapter.adapterDevicePath), id)),
+                ours: instance_id.is_some_and(|id| adapter_path_matches(&adapter_path(p), id)),
                 x,
                 y,
                 width: w,
@@ -160,9 +241,11 @@ impl Backend for WindowsBackend {
     fn adapter(&mut self) -> Result<Adapter, Failure> {
         let devices = driver::devices().map_err(Failure::from)?;
         let owned = driver::load_ownership(&self.state);
-        let ours = owned
-            .as_ref()
-            .and_then(|o| devices.iter().find(|d| d.present && d.instance_id.eq_ignore_ascii_case(&o.instance_id)));
+        // The recorded instance, carrying the recorded token: never a name.
+        let ours = owned.as_ref().and_then(|o| {
+            display_driver::install::find_ours(&devices, Some(o))
+                .filter(|d| d.instance_id.eq_ignore_ascii_case(&o.instance_id))
+        });
         // Another program's adapters next to ours are left alone. Without
         // ours, the page offers to add one on the installed driver.
         Ok(match ours {
@@ -176,7 +259,11 @@ impl Backend for WindowsBackend {
 
     fn set_enabled(&mut self, enabled: bool) -> Result<(), Failure> {
         let owned = self.ownership()?;
-        driver::set_enabled(&owned.instance_id, enabled).map_err(Failure::from)
+        if enabled {
+            driver::set_enabled(&owned.instance_id, true).map_err(Failure::from)
+        } else {
+            stop_adapter(&owned.instance_id)
+        }
     }
 
     fn outputs(&mut self) -> Result<Vec<Output>, Failure> {
