@@ -106,6 +106,11 @@ impl Rate {
         self.cut(now, false);
     }
 
+    /// Frames had to wait for their turn, but none was lost.
+    pub fn queued(&mut self, now: Instant) {
+        self.cut(now, true);
+    }
+
     fn cut(&mut self, now: Instant, queue: bool) {
         if self
             .last_cut
@@ -126,6 +131,18 @@ impl Rate {
             } else {
                 next.min((u64::from(observed) * 85 / 100) as u32)
             };
+        }
+        // A test of a known bottleneck that just found it again needs no
+        // search. A second cut soon after means that the path got worse.
+        if let Some(old) = self.knee.filter(|old| {
+            queue
+                && now.duration_since(old.at) >= Duration::from_secs(2)
+                && current <= old.bps / 4 * 5
+                && self.samples >= 4
+                && observed >= old.bps / 2
+        }) {
+            knee = old.bps.min(current);
+            next = (u64::from(knee) * 80 / 100) as u32;
         }
         // A repair pauses encoding, so the measured window may include
         // intentional silence. Do not compound that pause into a 4x cut.
@@ -237,9 +254,9 @@ impl Rate {
         let step = (self.target / 8).max(750_000);
         self.target = match self.knee {
             Some(knee) if now.duration_since(knee.at) < knee.hold => {
-                (self.target + step).min(knee.bps / 10 * 9).max(self.target)
+                (self.target + step).min(knee.bps / 20 * 19).max(self.target)
             }
-            Some(knee) if self.target >= knee.bps / 10 * 8 => {
+            Some(knee) if self.target >= knee.bps / 10 * 9 => {
                 self.target + (self.target / 32).max(250_000)
             }
             _ => self.target + step,

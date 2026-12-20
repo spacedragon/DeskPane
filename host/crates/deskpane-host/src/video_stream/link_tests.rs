@@ -158,6 +158,8 @@ impl VideoStreamProvider for Encoder {
         std::thread::spawn(move || {
             let ctrl = config.recovery.unwrap();
             let start = Instant::now();
+            // An encoder that insists on its ten second GOP.
+            let periodic = std::env::var_os("LINK_KEYS").is_some();
             let hz = Some(source.round() as u32);
             let mut cadence = Cadence::new(config.max_fps, VideoCodec::Hevc, 3840, 2160, hz);
             let mut fps = cadence.budget_fps();
@@ -218,7 +220,7 @@ impl VideoStreamProvider for Encoder {
                 if sink.frames.is_closed() {
                     break;
                 }
-                let natural = since_key >= u64::from(fps) * 10 || idr.swap(false, Ordering::AcqRel);
+                let natural = (periodic && since_key >= u64::from(fps) * 10) || idr.swap(false, Ordering::AcqRel);
                 sink.push(StreamPipelineEvent::Capture {
                     acquire: deskpane_media_win::pipeline::AcquireSample { fps: cadence.fps(), ..Default::default() },
                     polled_at: now,

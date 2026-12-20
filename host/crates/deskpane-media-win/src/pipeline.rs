@@ -290,7 +290,11 @@ fn run_windows_display_pipeline<F>(
                 &crate::EncoderConfig::for_display(codec, width, height, fps, config.color_matrix), tier);
             let (mut native, mut ceiling) = rates(fps);
             let mut budget = budget::Budget::new(created, fps, ceiling);
-            let mut quality = quality::Quality::new(encoder.config().bitrate_bps, created).with_native(native);
+            let mut quality = quality::Quality::new(
+                cadence::programmed_bps(encoder.config().bitrate_bps, fps, encoder.config().fps),
+                created,
+            )
+            .with_native(native);
             let mut restarted = false;
             let mut intel_change = quality::IntelRateChange::default();
             let mut refresh = false;

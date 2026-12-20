@@ -403,7 +403,11 @@ impl Gate {
 
     fn congestion(&mut self, cause: &str) {
         let previous = self.rate.effective();
-        self.rate.pressure(Instant::now());
+        if cause == "queue" {
+            self.rate.queued(Instant::now());
+        } else {
+            self.rate.pressure(Instant::now());
+        }
         tracing::debug!(
             target: "video_feedback", ms=self.stream_start.elapsed().as_millis() as u64,
             cause, previous, next=self.rate.effective(), seq=self.seq,

@@ -378,11 +378,17 @@ impl MftHardwareEncoder {
                 &CODECAPI_AVEncCommonMeanBitRate,
                 config.bitrate_bps.into(),
             );
-            let _ = configure(
-                api,
-                &CODECAPI_AVEncMPVGOPSize,
-                config.delivered_fps.saturating_mul(10).max(300).into(),
-            );
+            // A key frame grows with the bitrate and shows as a gap. A client
+            // with recovery asks for one when it needs it, so spare it the
+            // periodic ones. Ten minutes fit into 16 bits up to 100 fps.
+            let usual = config.delivered_fps.saturating_mul(10).max(300);
+            let rare = config.delivered_fps.saturating_mul(600).min(60_000);
+            let spared = config.recovery
+                && configure(api, &CODECAPI_AVEncMPVGOPSize, rare.into()).is_ok()
+                && read_u32(api, &CODECAPI_AVEncMPVGOPSize).is_none_or(|gop| gop == rare);
+            if !spared {
+                let _ = configure(api, &CODECAPI_AVEncMPVGOPSize, usual.into());
+            }
             set
         });
 
