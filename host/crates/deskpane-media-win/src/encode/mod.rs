@@ -47,6 +47,9 @@ impl EncoderTier {
     }
 }
 
+/// HEVC level 5.2 High tier: 4K at 120 fps, the largest format the Host offers.
+pub const MAX_BITRATE_BPS: u32 = 240_000_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderConfig {
     pub recovery: bool,
@@ -56,7 +59,10 @@ pub struct EncoderConfig {
     /// Pre-allocated upper resolution bound for dynamic `nvEncReconfigureEncoder` (M4 resize).
     pub max_width: u32,
     pub max_height: u32,
+    /// Frame rate the encoder is opened with, see `pipeline::programmed_bps`.
     pub fps: u32,
+    /// Frames that will really be encoded per second.
+    pub delivered_fps: u32,
     pub bitrate_bps: u32,
     pub color_matrix: ColorMatrix,
 }
@@ -69,8 +75,10 @@ impl EncoderConfig {
         fps: u32,
         color_matrix: ColorMatrix,
     ) -> Self {
-        let clamped_fps = fps.clamp(15, 120);
-        // Sensible LAN CBR bitrate heuristic: 4K60 ~45 Mbps, 1440p60 ~24 Mbps, 1080p60 ~15 Mbps.
+        let clamped_fps = fps.clamp(crate::pipeline::MIN_FPS, crate::pipeline::MAX_FPS);
+        // Good quality for common desktop content, and the starting point before
+        // the path is known: 4K ~45 Mbps, 1440p ~24 Mbps, 1080p ~15 Mbps.
+        // Clients without rate control stay here. See also `max_bitrate_bps`.
         let pixels = u64::from(width) * u64::from(height);
         let default_bitrate = if pixels >= 3840 * 2160 {
             45_000_000
@@ -87,9 +95,50 @@ impl EncoderConfig {
             max_width: width.max(3840),
             max_height: height.max(2160),
             fps: clamped_fps,
+            delivered_fps: clamped_fps,
             bitrate_bps: default_bitrate,
             color_matrix,
         }
+    }
+
+    /// Highest bitrate that the network controller may request.
+    ///
+    /// For HEVC this is the High tier limit of the lowest level that fits the
+    /// picture and frame rate (H.265 tables A.8 and A.9). Every decoder for the
+    /// format must handle it, and at 0.3 to 0.5 bits per pixel more bits no
+    /// longer change the picture visibly. H.264 needs about half as much again
+    /// for the same quality, within its own High profile level (table A-1).
+    pub fn max_bitrate_bps(&self, tier: EncoderTier) -> u32 {
+        // Entropy coding time grows with the bitrate. The CPU fallbacks keep
+        // the rate they are known to sustain.
+        #[cfg(target_os = "linux")]
+        if tier == EncoderTier::X264 {
+            return self.bitrate_bps;
+        }
+        if tier == EncoderTier::MediaFoundationSw {
+            return self.bitrate_bps;
+        }
+        let picture = u64::from(self.width) * u64::from(self.height);
+        let rate = picture * u64::from(self.fps);
+        let hevc = [
+            (2_228_224, 66_846_720, 30),    // 4
+            (2_228_224, 133_693_440, 50),   // 4.1
+            (8_912_896, 267_386_880, 100),  // 5
+            (8_912_896, 534_773_760, 160),  // 5.1
+        ]
+        .into_iter()
+        .find(|&(size, samples, _)| picture <= size && rate <= samples)
+        .map_or(MAX_BITRATE_BPS, |(_, _, mbps)| mbps * 1_000_000);
+        if self.codec != VideoCodec::H264 {
+            return hevc;
+        }
+        let blocks = u64::from(self.width.div_ceil(16)) * u64::from(self.height.div_ceil(16));
+        let level = match blocks * u64::from(self.fps) {
+            ..=245_760 => 25_000_000, // 4
+            ..=522_240 => 62_500_000, // 4.2
+            _ => MAX_BITRATE_BPS,
+        };
+        level.min(hevc / 2 * 3)
     }
 
     /// Tight single-frame VBV buffer size in bits (`averageBitRate / fps`) to prevent encoder queuing.
@@ -195,6 +244,9 @@ pub(crate) fn create_encoder_at_rate(
     let config = |codec| {
         let mut cfg = EncoderConfig::for_display(codec, width, height, fps, color_matrix);
         cfg.bitrate_bps = cfg.bitrate_bps.min(initial_bps.max(2_000_000));
+        // Not every driver opens above 60 fps, and none needs to know: the
+        // programmed bitrate gives each sample its share at the real rate.
+        cfg.fps = cfg.fps.min(60);
         cfg
     };
     let prefs: Vec<VideoCodec> = if codec_prefs.is_empty() {
@@ -503,6 +555,30 @@ mod tests {
         );
         assert_eq!(cfg.bitrate_bps, 45_000_000);
         assert_eq!(cfg.single_frame_vbv_bits(), 750_000);
+    }
+
+    #[test]
+    fn bitrate_ceiling_follows_size_frame_rate_codec_and_encoder() {
+        use EncoderTier::*;
+        let max = |codec, w, h, fps, tier| {
+            EncoderConfig::for_display(codec, w, h, fps, ColorMatrix::Bt601FullRange)
+                .max_bitrate_bps(tier)
+                / 100_000
+        };
+        for (w, h, fps, hevc, h264) in [
+            (1280, 720, 60, 300, 250),
+            (1920, 1080, 30, 300, 250),
+            (1920, 1080, 60, 500, 625),
+            (1920, 1080, 120, 1000, 1500),
+            (2560, 1440, 60, 1000, 1500),
+            (3840, 2160, 30, 1000, 1500),
+            (3840, 2160, 60, 1600, 2400),
+            (3840, 2160, 120, 2400, 2400),
+        ] {
+            assert_eq!(max(VideoCodec::Hevc, w, h, fps, Nvenc), hevc, "{w}x{h}@{fps}");
+            assert_eq!(max(VideoCodec::H264, w, h, fps, MediaFoundationHw), h264, "{w}x{h}@{fps}");
+        }
+        assert_eq!(max(VideoCodec::Hevc, 3840, 2160, 60, MediaFoundationSw), 450);
     }
 
     #[test]

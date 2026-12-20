@@ -735,7 +735,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     let start_display = WireMessage::v1(MessageBody::StartStream(StartStream {
         policy: policy.then_some(deskpane_protocol::VideoPolicy {
             game: false,
-            max_mbps: Some(6),
+            max_mbps: Some(6), ..Default::default()
         }),
         stream_id: 0,
         target: CaptureTarget::Display {
@@ -874,7 +874,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
         }
         let next = deskpane_protocol::VideoPolicy {
             game: true,
-            max_mbps: Some(8),
+            max_mbps: Some(8), ..Default::default()
         };
         write_message(
             &mut send,

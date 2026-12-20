@@ -201,6 +201,14 @@ pub struct Capabilities {
     pub hevc_recovery: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_policy: bool,
+    /// Highest `VideoPolicy::max_mbps` that the Host accepts. Absent in older
+    /// Hosts, which accept `VideoPolicy::LEGACY_MAX`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_max_mbps: Option<u16>,
+    /// The Host samples the desktop at the requested frame rate, up to this
+    /// value, and accepts `VideoPolicy::max_fps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_max_fps: Option<u16>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
     /// The client resolves stable diagnostic IDs in session errors and status reasons.
@@ -228,6 +236,8 @@ impl Default for Capabilities {
             desktop_input: false,
             hevc_recovery: false,
             video_policy: false,
+            video_max_mbps: None,
+            video_max_fps: None,
             terminal: false,
             diagnostic_ids: false,
             control_state: false,
@@ -510,26 +520,36 @@ pub enum StreamCursorMode {
 pub struct VideoPolicy {
     pub game: bool,
     pub max_mbps: Option<u16>,
+    /// New frame rate for the running stream. Sent only to a Host that reports
+    /// `Capabilities::video_max_fps`. Other Hosts keep `StartStream::max_fps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u16>,
 }
 
 impl Default for VideoPolicy {
     fn default() -> Self {
-        Self { game: true, max_mbps: None }
+        Self { game: true, max_mbps: None, max_fps: None }
     }
 }
 
 impl VideoPolicy {
     pub const MIN: u16 = 2;
-    pub const MAX: u16 = 45;
+    /// HEVC level 5.2 High tier, the limit for 4K at 120 fps.
+    pub const MAX: u16 = 240;
+    /// A Host that does not report `Capabilities::video_max_mbps` ends the
+    /// session on any higher limit.
+    pub const LEGACY_MAX: u16 = 45;
 
+    /// A limit above `MAX` is no error. It just never takes effect, so that a
+    /// newer client cannot lose its session over it.
     pub fn valid(self) -> bool {
-        self.max_mbps.is_none_or(|v| (Self::MIN..=Self::MAX).contains(&v))
+        self.max_mbps.is_none_or(|v| v >= Self::MIN)
     }
 
     /// Manual caps leave 5% headroom for keyframe variation and control/audio.
-    /// Automatic mode relies on measured pressure and the native codec ceiling.
+    /// Automatic mode relies on the measured path and the limit of the codec.
     pub fn video_budget_bps(self) -> u32 {
-        self.max_mbps.map_or(u32::from(Self::MAX) * 1_000_000, |mbps| {
+        self.max_mbps.map_or(u32::MAX, |mbps| {
             (u32::from(mbps.clamp(Self::MIN, Self::MAX)) * 950_000).max(2_000_000)
         })
     }

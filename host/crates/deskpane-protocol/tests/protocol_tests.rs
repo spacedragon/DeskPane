@@ -457,12 +457,12 @@ fn negotiated_video_generation_roundtrip_does_not_change_legacy_headers() {
 fn limit_negotiation_and_validation() {
     use deskpane_protocol::{VideoPolicy, Capabilities};
     let legacy = serde_json::to_string(&Capabilities::default()).unwrap();
-    assert!(!legacy.contains("video_policy"));
+    assert!(!legacy.contains("video_policy") && !legacy.contains("video_max_mbps"));
     assert!(!serde_json::from_str::<Capabilities>(&legacy).unwrap().video_policy);
     for game in [true, false] {
-        for max_mbps in [None, Some(2), Some(45), Some(0), Some(46), Some(u16::MAX)] {
-            let msg = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy { game, max_mbps }));
-            if matches!(max_mbps, None | Some(2..=45)) {
+        for max_mbps in [None, Some(2), Some(45), Some(0), Some(1), Some(46), Some(240), Some(u16::MAX)] {
+            let msg = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy { game, max_mbps, ..Default::default() }));
+            if matches!(max_mbps, None | Some(2..)) {
                 assert_eq!(decode_frame(&encode_frame(&msg).unwrap()).unwrap(), msg);
             } else {
                 assert!(encode_frame(&msg).is_err());

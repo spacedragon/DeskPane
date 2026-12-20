@@ -381,7 +381,7 @@ impl MftHardwareEncoder {
             let _ = configure(
                 api,
                 &CODECAPI_AVEncMPVGOPSize,
-                config.fps.saturating_mul(10).max(300).into(),
+                config.delivered_fps.saturating_mul(10).max(300).into(),
             );
             set
         });
@@ -952,7 +952,7 @@ impl HardwareVideoEncoder for MftHardwareEncoder {
     }
 
     fn reconfigure_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), EncodeError> {
-        let clamped = new_bitrate_bps.clamp(1_000_000, 120_000_000);
+        let clamped = new_bitrate_bps.clamp(1_000_000, super::MAX_BITRATE_BPS);
         let api = self
             .codec_api
             .as_ref()
