@@ -2,13 +2,21 @@ use std::time::{Duration, Instant};
 
 /// Game changes bytes per frame. Media keeps the native sample quality and
 /// spends fewer samples per second via the same measured-byte input gate.
+/// Close below the native rate media gives up at most a quarter of the bits
+/// per sample first, because a path just short of it would otherwise cost
+/// frames all the time. From half the native rate down the quality is full.
 /// Beyond the native rate both use what the path offers, up to the ceiling,
 /// because more quality per sample would not be worth a lower frame rate.
 pub fn encoder_target(path_bps: u32, native_bps: u32, ceiling_bps: u32, media: bool) -> u32 {
     // Spend up to five frame periods on a media sample. Below the
     // corresponding ~12 fps, large P frames risk the delivery deadline.
     if media {
-        path_bps.saturating_mul(5).min(native_bps).max(path_bps).min(ceiling_bps)
+        let sample = if path_bps >= native_bps / 4 * 3 {
+            path_bps
+        } else {
+            native_bps - path_bps.saturating_sub(native_bps / 2)
+        };
+        path_bps.saturating_mul(5).min(sample).min(ceiling_bps)
     } else {
         path_bps.min(ceiling_bps)
     }
@@ -259,6 +267,10 @@ mod tests {
         for (path, game, media) in [
             (6_000_000, 6_000_000, 30_000_000),
             (12_000_000, 12_000_000, 45_000_000),
+            (22_500_000, 22_500_000, 45_000_000),
+            (28_000_000, 28_000_000, 39_500_000),
+            (33_750_000, 33_750_000, 33_750_000),
+            (40_000_000, 40_000_000, 40_000_000),
             (45_000_000, 45_000_000, 45_000_000),
             (90_000_000, 90_000_000, 90_000_000),
             (200_000_000, 160_000_000, 160_000_000),

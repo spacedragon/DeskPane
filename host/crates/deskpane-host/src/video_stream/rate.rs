@@ -10,6 +10,13 @@ pub(super) const WINDOW: Duration = Duration::from_millis(300);
 /// test costs a short queue, which input and audio notice, so the time doubles
 /// up to `MAX_HOLD` while the tests keep finding the same bottleneck.
 const HOLD: Duration = Duration::from_secs(8);
+/// The speed of a single frame is only a rough measure, and loss makes it too
+/// low. Search normally once the queue has certainly drained.
+const ROUGH_HOLD: Duration = Duration::from_secs(1);
+/// Above this rate a frame is so large that a sudden drop of the path turns
+/// one or two of them into a queue that input and audio have to wait behind.
+/// Streams below it keep the allowances that fit paths of their own speed.
+pub(super) const LARGE: u32 = 45_000_000;
 const MAX_HOLD: Duration = Duration::from_secs(32);
 
 /// Delivery rate of the path when it last showed congestion.
@@ -38,6 +45,14 @@ pub(super) struct Rate {
     floor_since: Instant,
     packets: (Instant, u64, u64),
     lossy: bool,
+    /// Usual delivery time beyond pacing and round trip, in ms.
+    lag_ms: f32,
+    /// Speed at which a large frame crossed a path that should be faster.
+    slow: Option<(u32, Instant)>,
+    last_ack: Option<Instant>,
+    /// Rate before a rough measurement, and whether frames have since crossed
+    /// the path faster than measured. Then it was a stall, not a bottleneck.
+    before: Option<(u32, bool)>,
 }
 
 impl Rate {
@@ -64,6 +79,10 @@ impl Rate {
             floor_since: now,
             packets: (now, 0, 0),
             lossy: false,
+            lag_ms: 5.,
+            slow: None,
+            last_ack: None,
+            before: None,
         }
     }
 
@@ -118,6 +137,11 @@ impl Rate {
         {
             return;
         }
+        // Something was lost right after a frame had measured the path.
+        if let Some((path, _)) = self.slow.filter(|s| now.duration_since(s.1) < WINDOW * 2) {
+            return self.settle(now, path);
+        }
+        self.before = None;
         let observed = self.goodput(now);
         let current = self.effective();
         let mut next = (u64::from(current) * 60 / 100) as u32;
@@ -149,10 +173,68 @@ impl Rate {
         self.target = next.max(FLOOR).max((u64::from(current) * 45 / 100) as u32);
         let knee = knee.max(FLOOR);
         let hold = match self.knee {
-            Some(old) if knee.abs_diff(old.bps) <= old.bps / 4 => (old.hold * 2).min(MAX_HOLD),
+            Some(old) if old.hold >= HOLD && knee.abs_diff(old.bps) <= old.bps / 4 => (old.hold * 2).min(MAX_HOLD),
             _ => HOLD,
         };
         self.knee = Some(Knee { bps: knee, at: now, hold });
+        self.last_cut = Some(now);
+        self.last_rise = now;
+        self.reset(now);
+    }
+
+    /// When the receipt of a frame is overdue, so that it must still be queued.
+    /// Follows the receipts that usually take long, because a client without
+    /// audio may send them up to 25 ms late.
+    pub fn due(&self, sent: Instant, paced_ms: u64) -> Instant {
+        sent + Duration::from_millis(self.base_ms + paced_ms + self.lag_ms.ceil() as u64 + 3)
+    }
+
+    /// Send the frame after a slow one no faster than the path may be now.
+    pub fn pace_limit(&self, now: Instant) -> u32 {
+        self.slow
+            .filter(|s| now.duration_since(s.1) < WINDOW)
+            .map_or(u32::MAX, |s| s.0 / 2 * 3)
+    }
+
+    /// `bytes` left for at least `elapsed` without a receipt, so the path is no
+    /// faster than that. Limits the next pace, and the rate if a frame is lost.
+    pub fn stalled(&mut self, now: Instant, bytes: u64, elapsed: Duration) {
+        let most = (bytes * 8000 / (elapsed.as_millis() as u64).max(1)).min(u64::from(u32::MAX));
+        if self.effective() > LARGE && most < u64::from(self.effective() / 2) {
+            self.slow = Some((most as u32, now));
+        }
+    }
+
+    /// Measures each large frame on its own. Two in a row at less than half
+    /// the target are a new bottleneck of known speed. Time behind earlier
+    /// frames does not count, so a single stall shows up only once: the
+    /// receipts of all frames it delayed arrive together.
+    fn collapse(&mut self, now: Instant, bytes: usize, total_ms: u64) -> bool {
+        let since_last = self.last_ack.replace(now).map_or(u64::MAX, |t| now.duration_since(t).as_millis() as u64);
+        let transfer = total_ms.saturating_sub(self.base_ms).min(since_last).max(1);
+        let measured = (bytes as u64 * 8000 / transfer).min(u64::from(u32::MAX)) as u32;
+        let current = self.effective();
+        if current <= LARGE || transfer < 40 || measured >= current / 2 {
+            self.slow = None;
+            return false;
+        }
+        let Some((old, _)) = self.slow.filter(|s| now.duration_since(s.1) < WINDOW) else {
+            self.slow = Some((measured, now));
+            return false;
+        };
+        if measured > old / 4 * 5 {
+            return false;
+        }
+        self.settle(now, old.max(measured));
+        true
+    }
+
+    fn settle(&mut self, now: Instant, path: u32) {
+        let path = path.max(FLOOR);
+        self.before = Some((self.effective(), false));
+        self.target = (u64::from(path) * 80 / 100).max(u64::from(FLOOR)) as u32;
+        self.knee = Some(Knee { bps: path, at: now, hold: ROUGH_HOLD });
+        self.slow = None;
         self.last_cut = Some(now);
         self.last_rise = now;
         self.reset(now);
@@ -209,6 +291,12 @@ impl Rate {
         self.bytes += bytes as u64;
         self.samples += 1;
         self.rebase(now, bytes, age_ms, rtt_ms);
+        if self.collapse(now, bytes, age_ms + paced_ms) {
+            return;
+        }
+        // Settles where four of five receipts are faster.
+        let usual = age_ms.saturating_sub(self.base_ms) as f32 <= self.lag_ms;
+        self.lag_ms = (self.lag_ms + if usual { -0.2 } else { 0.8 }).clamp(0., 30.);
         // A frame leaves faster than the average rate, so it is a packet train
         // that measures the bottleneck. At the old knee it would take longer.
         if let Some(knee) = self.knee {
@@ -235,10 +323,15 @@ impl Rate {
 
     fn rise(&mut self, now: Instant) {
         if let Some(knee) = self.knee {
+            if knee.hold == ROUGH_HOLD && self.fast * 4 >= self.samples * 3 {
+                self.before = self.before.map(|b| (b.0, true));
+            }
             // The bottleneck is gone or was never the path.
+            let age = now.duration_since(knee.at);
             if self.target > knee.bps / 10 * 11
+                || (knee.hold == ROUGH_HOLD && age >= ROUGH_HOLD)
                 || (self.fast * 4 >= self.samples * 3
-                    && now.duration_since(knee.at) >= Duration::from_secs(2))
+                    && age >= Duration::from_secs(2))
             {
                 self.knee = None;
             }
@@ -252,6 +345,14 @@ impl Rate {
             return;
         }
         let step = (self.target / 8).max(750_000);
+        if let Some((before, true)) = self.before {
+            // Still only as fast as real frames fill the target.
+            self.knee = None;
+            self.target = (self.target * 2).min(before).min(self.ceiling);
+            self.before = self.before.filter(|_| self.target < before);
+            self.last_rise = now;
+            return;
+        }
         self.target = match self.knee {
             Some(knee) if now.duration_since(knee.at) < knee.hold => {
                 (self.target + step).min(knee.bps / 20 * 19).max(self.target)
@@ -389,6 +490,70 @@ mod tests {
         path.bps = 400e6;
         path.run(&mut r, 20., f64::MAX);
         assert_eq!(r.target, K4.1);
+    }
+
+    #[test]
+    fn two_slow_large_frames_reveal_the_new_speed_but_one_stall_does_not() {
+        let fast = || {
+            let mut r = open(4);
+            let mut path = Path::new(&r, 1000., 4.);
+            path.run(&mut r, 10., f64::MAX);
+            assert_eq!(r.target, K4.1);
+            (r, path.now)
+        };
+        let ms = Duration::from_millis;
+        // 333 KB take 89 ms at 30 Mbps. The next frame is paced at 45 Mbps.
+        let (mut r, now) = fast();
+        assert_eq!(r.pace_limit(now), u32::MAX);
+        r.ack(now + ms(93), 333_000, (87, 6), 4, false);
+        assert_eq!(r.target, K4.1);
+        assert!((43_000_000..47_000_000).contains(&r.pace_limit(now + ms(93))));
+        r.ack(now + ms(186), 333_000, (34, 59), 4, false);
+        assert!((23_000_000..25_000_000).contains(&r.target), "{}", r.target);
+        // A loss right after the first slow frame uses its measurement.
+        let (mut r, now) = fast();
+        r.stalled(now + ms(70), 333_000, ms(60));
+        assert!(r.pace_limit(now + ms(70)) < 67_000_000 && r.target == K4.1);
+        r.ack(now + ms(93), 333_000, (87, 6), 4, false);
+        r.pressure(now + ms(200));
+        assert!((20_000_000..37_000_000).contains(&r.target), "{}", r.target);
+        // A stall of 90 ms releases all receipts at once.
+        let (mut r, now) = fast();
+        for i in 0..3 {
+            r.ack(now + ms(93 + i), 333_000, (87 - 16 * i, 6), 4, false);
+        }
+        assert!(r.target >= K4.1 / 2, "{}", r.target);
+        // The path is as fast as before. Only the pace of the test was lower.
+        let (mut r, now) = fast();
+        r.ack(now + ms(93), 333_000, (87, 6), 4, false);
+        r.ack(now + ms(160), 333_000, (4, 59), 4, false);
+        assert_eq!(r.target, K4.1);
+    }
+
+    #[test]
+    fn a_stall_mistaken_for_a_bottleneck_is_made_up_for_quickly() {
+        for (mbps, high) in [(1000., true), (30., false)] {
+            let mut r = open(4);
+            let mut path = Path::new(&r, 1000., 4.);
+            path.run(&mut r, 10., f64::MAX);
+            r.settle(path.now, 30_000_000);
+            path.bps = mbps * 1e6;
+            path.run(&mut r, 2.5, f64::MAX);
+            assert_eq!(r.target >= 150_000_000, high, "{}", r.target);
+            assert!(high || r.target < 35_000_000, "{}", r.target);
+        }
+    }
+
+    #[test]
+    fn receipts_that_are_always_late_are_not_overdue() {
+        let mut r = open(4);
+        let mut now = r.since;
+        assert_eq!(r.due(now, 6), now + Duration::from_millis(18));
+        for i in 0..200 {
+            now += Duration::from_millis(17);
+            r.ack(now, 90_000, (if i % 2 == 0 { 29 } else { 5 }, 6), 4, false);
+        }
+        assert!(r.due(now, 6) >= now + Duration::from_millis(36));
     }
 
     #[test]

@@ -122,6 +122,8 @@ const LEASE: Duration = Duration::from_secs(1);
 const START_BPS: u32 = 45_000_000;
 const KEY_SEND_MS: u64 = 410;
 const MAX_FLIGHT: Duration = Duration::from_millis(200);
+/// Longest wait behind an overdue frame. The encoder pauses meanwhile.
+const YIELD: Duration = Duration::from_millis(150);
 const MAX_DELTA: u64 = 1024 * 1024;
 
 /// Timers, thread wake-ups and Wi-Fi jitter do not shrink with the frame
@@ -239,6 +241,8 @@ struct Gate {
     fence: bool,
     compact_hevc: bool,
     planned_ms: std::collections::VecDeque<(u16, u64)>,
+    /// When the receipts of unconfirmed frames are overdue, oldest first.
+    due: std::collections::VecDeque<(u16, Instant)>,
     trace: TraceRing,
     rate: rate::Rate,
     policy: VideoPolicy,
@@ -284,6 +288,7 @@ impl Gate {
             fence: false,
             compact_hevc: false,
             planned_ms: Default::default(),
+            due: Default::default(),
             trace: TraceRing::default(),
             rate: rate::Rate::new(START_BPS, 20),
             policy: VideoPolicy::default(),
@@ -328,6 +333,18 @@ impl Gate {
             self.rate.set_limit(policy.video_budget_bps());
             self.publish_rate();
         }
+    }
+
+    /// The path may have become too slow for frames of this size: an earlier
+    /// one is overdue, and both together exceed what `LARGE` may have in
+    /// flight. Sending now could not show the frame earlier. It would only
+    /// put it in front of input and audio.
+    fn yields(&self, now: Instant, bytes: u64, rtt: Duration, period: Duration) -> bool {
+        self.recovery.is_some()
+            && self.due.front().is_some_and(|d| d.1 <= now)
+            && self.tracker.in_flight_frames() != 0
+            && self.tracker.in_flight_bytes() + bytes
+                > flight_limits(self.rate.effective().min(rate::LARGE), rtt, period, false).0
     }
 
     // The producer changed the frame rate of a running stream.
@@ -444,6 +461,7 @@ impl Gate {
         } else {
             self.cancel_write();
             let _ = self.tracker.cancel_non_key();
+            self.due.clear();
         }
         let Some(control) = &self.recovery else {
             return;
@@ -509,6 +527,7 @@ impl Gate {
             } else {
                 self.cancel_write();
                 self.tracker.cancel_all();
+                self.due.clear();
                 self.ticket = self.ticket.wrapping_add(1);
                 self.awaiting_key = true;
                 self.repair = None;
@@ -553,6 +572,12 @@ impl Gate {
     }
 
     fn delivery(&mut self, event: DeliveryEvent) {
+        let (DeliveryEvent::Acked { epoch, seq, .. }
+        | DeliveryEvent::Expired { epoch, seq, .. }
+        | DeliveryEvent::PeerStopped { epoch, seq, .. }) = event;
+        if epoch == self.epoch {
+            self.due.retain(|d| d.0 != seq);
+        }
         let (epoch, seq, ok) = match event {
             DeliveryEvent::Acked { epoch, seq, .. } => (epoch, seq, true),
             DeliveryEvent::Expired { epoch, seq, .. }
@@ -691,6 +716,7 @@ impl Gate {
         self.presented = None;
         self.sent.clear();
         self.planned_ms.clear();
+        self.due.clear();
     }
 
     // The first presentation binds this session to this input desktop. Only
@@ -875,6 +901,7 @@ impl VideoSink {
                     ColorMatrix::for_client_capabilities(true),
                 );
                 g.planned_ms.clear();
+                g.due.clear();
                 g.software = tier == deskpane_media_win::EncoderTier::MediaFoundationSw;
                 #[cfg(target_os = "linux")]
                 if tier == deskpane_media_win::EncoderTier::X264 {
@@ -1034,6 +1061,7 @@ impl VideoSink {
                         g.presented = None;
                         g.sent.clear();
                         g.planned_ms.clear();
+                g.due.clear();
                         r.plan = Recovery::Compact;
                         g.repair = Some(r);
                     }
@@ -1209,17 +1237,20 @@ impl ActiveVideoStream {
         let sender_task = tokio::spawn(async move {
             let mut stats = UniMediaSendStats::default();
             let mut key_written: Option<Instant> = None;
+            let delivered = |event| {
+                let packets = selected_path_packets(&conn);
+                let mut g = shared.lock().unwrap();
+                if let Some((sent, lost)) = packets {
+                    if g.rate.packets(Instant::now(), sent, lost) {
+                        g.congestion("loss");
+                    }
+                }
+                g.delivery(event);
+            };
             loop {
                 let next = tokio::select! {
                     Some(event) = delivery_rx.recv() => {
-                        let packets = selected_path_packets(&conn);
-                        let mut g = shared.lock().unwrap();
-                        if let Some((sent, lost)) = packets {
-                            if g.rate.packets(Instant::now(), sent, lost) {
-                                g.congestion("loss");
-                            }
-                        }
-                        g.delivery(event);
+                        delivered(event);
                         continue;
                     }
                     item = rx.recv() => item,
@@ -1237,8 +1268,40 @@ impl ActiveVideoStream {
                 };
                 let is_key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
                 let rtt = selected_path_rtt(&conn).unwrap_or(Duration::from_millis(20));
-                let (target_bps, software, chain, base_ms, media, at, period) = {
+                let bytes = (frame.annex_b.len() + deskpane_protocol::MEDIA_HEADER_LEN) as u64;
+                let waiting = Instant::now();
+                let mut yielded = false;
+                while !is_key && waiting.elapsed() < YIELD {
+                    {
+                        let mut g = shared.lock().unwrap();
+                        let period = frame_period(g.stats.target_fps);
+                        if g.epoch != epoch
+                            || g.ticket != ticket
+                            || !g.yields(Instant::now(), bytes, rtt, period)
+                        {
+                            break;
+                        }
+                        // Short waits are normal. Only then hold new pictures.
+                        yielded |= waiting.elapsed() >= Duration::from_millis(5);
+                        g.set_paced_media(yielded);
+                        let elapsed = waiting.elapsed();
+                        if elapsed >= Duration::from_millis(40) {
+                            let sent = tracker_task.in_flight_bytes();
+                            g.rate.stalled(Instant::now(), sent, elapsed);
+                        }
+                    }
+                    if let Ok(Some(event)) =
+                        tokio::time::timeout(Duration::from_millis(2), delivery_rx.recv()).await
+                    {
+                        delivered(event);
+                    }
+                }
+                let at = if yielded { Instant::now() } else { at };
+                let (target_bps, software, chain, base_ms, media, at, period, pace_limit) = {
                     let mut g = shared.lock().unwrap();
+                    if yielded {
+                        g.set_paced_media(false);
+                    }
                     let period = frame_period(g.stats.target_fps);
                     let queued_us = at.elapsed().as_micros() as u64;
                     if queued_us > g.stats.queue_max_us {
@@ -1280,6 +1343,7 @@ impl ActiveVideoStream {
                         !g.policy.game,
                         at,
                         period,
+                        if is_key { u32::MAX } else { g.rate.pace_limit(Instant::now()) },
                     )
                 };
                 let budget = if is_key {
@@ -1291,15 +1355,19 @@ impl ActiveVideoStream {
                 let factor = pacing_factor(is_key, target_bps, rtt, base_ms);
                 // Scaling the pace with the target keeps the time of a frame on
                 // the wire, and lets each frame probe the path above the average.
-                let pace = (u64::from(target_bps) * factor / 100).max(4_000_000) as u32;
+                let pace = (u64::from(target_bps) * factor / 100).min(u64::from(pace_limit)).max(4_000_000) as u32;
                 let (mut byte_cap, frame_cap) = flight_limits(target_bps, rtt, period, is_key);
                 if is_key && !recovery {
                     // Legacy producers have no compact repair contract.
                     byte_cap = 2 * 1024 * 1024;
                 }
-                let bytes = (frame.annex_b.len() + deskpane_protocol::MEDIA_HEADER_LEN) as u64;
                 if recovery && !is_key {
                     byte_cap = delta_window(byte_cap, bytes, software, pace);
+                    // Encoded before the rate fell. It may go alone if it
+                    // fits into the deadline for large frames.
+                    if yielded && bytes * 8000 / u64::from(pace) <= DELTA_SEND_MS {
+                        byte_cap = byte_cap.max(bytes);
+                    }
                 }
                 let fits = || {
                     tracker_task.in_flight_bytes().saturating_add(bytes) <= byte_cap
@@ -1471,6 +1539,11 @@ impl ActiveVideoStream {
                                 g.planned_ms.pop_front();
                             }
                             g.planned_ms.push_back((seq, planned));
+                            let due = g.rate.due(start, planned);
+                            if g.due.len() == 128 {
+                                g.due.pop_front();
+                            }
+                            g.due.push_back((seq, due));
                         }
                         tracker_task.register(
                             stream,
