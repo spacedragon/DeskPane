@@ -66,7 +66,10 @@ try {
 $reported = (& $exePath --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host $reported
-if ($version -and -not $GnuSmokeDirectory -and $reported -ne "deskpane $version") {
+# The commit follows the version. It is exact when the release job names it.
+$expected = "deskpane $version ("
+if ($env:DESKPANE_COMMIT) { $expected += $env:DESKPANE_COMMIT.Substring(0, 7).ToLowerInvariant() + ")" }
+if ($version -and -not $GnuSmokeDirectory -and -not $reported.StartsWith($expected, [StringComparison]::Ordinal)) {
     throw "Built program reports '$reported', expected version $version"
 }
 

@@ -25,6 +25,14 @@ DeskPane asks GitHub for the newest release at launch and about once a day. **Se
 
 Builds from source do not replace themselves.
 
+## Version, commit and release time
+
+About, the native macOS About panel and `--version` show the commit behind the version, for example `0.2.3 (7eef636)`. The button beside it copies the text. Only the plain version is compared, sent to other computers and used in file names and bundle fields.
+
+About also shows when the version was released, in the local time zone and language. The release workflow passes the commit and one time for all packages as `DESKPANE_COMMIT` and `DESKPANE_RELEASE_TIME` (Unix seconds), so the same inputs build the same text and no network is needed. GitHub's own publishing time is some minutes later. For an available update the time comes from GitHub.
+
+Without a release time it is a development build: About shows the time of the commit and whether there were uncommitted changes, `--version` adds `modified`, and nothing is checked or replaced automatically. A source archive without Git builds as well and says `unknown`.
+
 ## What the checksum does not prove
 
 The checksum file comes from the same release as the package. It shows that the download is complete and unchanged since publishing. It does not prove who built it: whoever can publish a release can publish matching checksums.
@@ -35,4 +43,4 @@ Signing releases with one Developer ID certificate, with notarization, would sol
 
 ## Testing
 
-Debug builds accept `DESKPANE_UPDATE_SERVER=http://127.0.0.1:<port>`. The server answers `/releases` like the GitHub API and serves files under `/download/<tag>/`. Release builds ignore the variable and only accept HTTPS.
+Set `DESKPANE_VERSION` and `DESKPANE_RELEASE_TIME` to build a package that updates like a release. Debug builds accept `DESKPANE_UPDATE_SERVER=http://127.0.0.1:<port>`. The server answers `/releases` like the GitHub API and serves files under `/download/<tag>/`. Release builds ignore the variable and only accept HTTPS.

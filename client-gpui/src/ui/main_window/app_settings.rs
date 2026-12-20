@@ -1,5 +1,6 @@
 use super::*;
 use crate::ui::updates::{Phase, explain};
+use crate::ui::theme::{build_details, format_date_time};
 use crate::update::{self, Release};
 
 pub(super) fn sidebar_entry<V: 'static>(
@@ -191,8 +192,25 @@ impl MainWindowView {
         settings_card()
             .child(
                 section_title(LucideIcon::Info, tr::about_deskpane())
-                    .child(setting_hint(tr::app_version(deskpane_host::VERSION))),
+                    .child(setting_hint(tr::app_version(deskpane_host::FULL_VERSION)))
+                    .child(
+                        Button::new("copy-version")
+                            .icon(Icon::new(LucideIcon::Copy).size(px(13.)))
+                            .ghost()
+                            .xsmall()
+                            .accessibility_label(tr::copy_version())
+                            .tooltip(tr::copy_version())
+                            .on_click(|_, _, cx| {
+                                let text = format!("DeskPane {}", deskpane_host::FULL_VERSION);
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }),
+                    ),
             )
+            .child(setting_hint(build_details(
+                deskpane_host::released(),
+                deskpane_host::committed(),
+                deskpane_host::MODIFIED,
+            )))
             .child(self.update_status(cx))
             .child(setting_switch(
                 "automatic-updates",
@@ -257,6 +275,11 @@ impl MainWindowView {
                 .child(
                     row()
                         .child(text(tr::update_available(&release.version)))
+                        .children(
+                            release
+                                .published
+                                .map(|at| setting_hint(tr::released_at(format_date_time(at)))),
+                        )
                         .child(page(release)),
                 )
                 .child(match &updates.blocked {

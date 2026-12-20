@@ -138,8 +138,10 @@ impl Updater {
             let wait = if worked { DAY } else { RETRY };
             at.elapsed().map_or(true, |passed| passed >= wait)
         });
-        // Isolated runs stay off the internet.
-        if self.automatic && due && !(deskpane_iroh::loopback_only() && self.source.is_public()) {
+        // Isolated runs stay off the internet, and the version of a development
+        // build says nothing about what is newer.
+        let release = deskpane_host::released().is_some();
+        if self.automatic && release && due && !(deskpane_iroh::loopback_only() && self.source.is_public()) {
             self.check(false, cx);
         }
     }

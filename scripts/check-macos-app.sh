@@ -61,5 +61,7 @@ else
   done
   version="$(plutil -extract CFBundleShortVersionString raw "$plist")"
   reported="$(DESKPANE_PROFILE_DIR="$work/profile" "$binary" --version)"
-  [[ "$reported" == "deskpane $version" ]] || fail "unexpected program version '$reported'"
+  # The commit follows the version. It is exact when the release job names it.
+  expected="deskpane $version (${DESKPANE_COMMIT:+${DESKPANE_COMMIT:0:7})}"
+  [[ "$reported" == "$expected"* ]] || fail "unexpected program version '$reported'"
 fi

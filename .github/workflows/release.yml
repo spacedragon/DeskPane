@@ -38,6 +38,7 @@ jobs:
       tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
+      time: ${{ steps.check.outputs.time }}
     steps:
       - name: Validate inputs and refuse existing versions
         id: check
@@ -74,6 +75,9 @@ jobs:
             }
             core.setOutput('tag', tag);
             core.setOutput('version', version);
+            // One time for all packages, shown in About. A rerun of a failed
+            // job keeps it. The release is published some minutes later.
+            core.setOutput('time', String(Math.floor(Date.now() / 1000)));
             core.setOutput('prerelease', String(process.env.PRERELEASE === 'true' || version.includes('-')));
             core.info(`${tag} from ${context.sha}`);
 
@@ -84,6 +88,10 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    # Compiled into the programs, see host/crates/deskpane-host/build_info.rs.
+    env:
+      DESKPANE_COMMIT: ${{ github.sha }}
+      DESKPANE_RELEASE_TIME: ${{ needs.prepare.outputs.time }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -132,6 +140,9 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    env:
+      DESKPANE_COMMIT: ${{ github.sha }}
+      DESKPANE_RELEASE_TIME: ${{ needs.prepare.outputs.time }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,6 +176,8 @@ jobs:
     permissions:
       contents: read
     env:
+      DESKPANE_COMMIT: ${{ github.sha }}
+      DESKPANE_RELEASE_TIME: ${{ needs.prepare.outputs.time }}
       ZIG_VERSION: 0.15.2
       ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
       ZIGBUILD_VERSION: 0.25.0

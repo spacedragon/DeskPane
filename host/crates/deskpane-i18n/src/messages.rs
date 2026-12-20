@@ -1396,9 +1396,9 @@ message!(not_found_detail,
     "已知地址没有回应。设备可能已关机、休眠、在其他网络，或被防火墙拦截。",
     "已知位址沒有回應。裝置可能已關機、休眠、在其他網路，或被防火牆阻擋。");
 message!(unknown_state_detail,
-    "This computer has no usable network right now, so the state of the device is not known.",
-    "本机现在没有可用的网络，无法得知设备状态。",
-    "這台電腦目前沒有可用的網路，無法得知裝置狀態。");
+    "This device cannot be checked right now. This computer has no network or cannot reach the relay.",
+    "现在无法检查这台设备，本机没有网络或连不上中继。",
+    "目前無法檢查這台裝置，本機沒有網路或連不上中繼。");
 message!(nearby_devices,
     "Nearby, not paired",
     "附近未配对的设备",
@@ -2946,6 +2946,26 @@ message!(app_settings,
     "Settings",
     "设置",
     "設定");
+message!(development_committed(time: Display),
+    "Development build · committed {time}",
+    "开发版本 · 提交于 {time}",
+    "開發版本 · 提交於 {time}");
+message!(development_modified(time: Display),
+    "Development build · committed {time} · with uncommitted changes",
+    "开发版本 · 提交于 {time} · 有未提交的修改",
+    "開發版本 · 提交於 {time} · 有未提交的修改");
+message!(released_at(time: Display),
+    "Released {time}",
+    "发布于 {time}",
+    "發布於 {time}");
+message!(date_time(year: Display, month: Display, day: Display, time: Display),
+    "{month} {day}, {year}, {time}",
+    "{year}年{month}月{day}日 {time}",
+    "{year}年{month}月{day}日 {time}");
+message!(copy_version,
+    "Copy version",
+    "复制版本信息",
+    "複製版本資訊");
 message!(about_deskpane,
     "About DeskPane",
     "关于 DeskPane",

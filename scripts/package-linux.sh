@@ -16,7 +16,9 @@ DESKPANE_VERSION="$VERSION" cargo zigbuild --locked --release \
 BIN="${CARGO_TARGET_DIR:-target}/$TARGET/release/deskpane-gpui"
 
 reported="$("$BIN" --version)"
-if [[ "$reported" != "deskpane $VERSION" ]]; then
+# The commit follows the version. It is exact when the release job names it.
+DETAIL="$VERSION (${DESKPANE_COMMIT:+${DESKPANE_COMMIT:0:7})}"
+if [[ "$reported" != "deskpane $DETAIL"* ]]; then
   echo "ERROR: built program reports '$reported', expected version $VERSION" >&2
   exit 1
 fi
@@ -51,6 +53,6 @@ test "$(readlink "$app-host")" = deskpane
 env -i "$app" --host --state-dir "$work/profile" capabilities > "$work/direct"
 env -i "$app-host" --state-dir "$work/profile" capabilities > "$work/legacy"
 cmp "$work/direct" "$work/legacy"
-test "$(env -i "$app" --host --version)" = "deskpane-host $VERSION"
-test "$(env -i "$app-host" --version)" = "deskpane-host $VERSION"
+test "$(env -i "$app" --host --version)" = "${reported/#deskpane /deskpane-host }"
+test "$(env -i "$app-host" --version)" = "${reported/#deskpane /deskpane-host }"
 (cd "$DIST_DIR" && sha256sum "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256")

@@ -47,6 +47,10 @@ pub enum Started {
 
 impl Installation {
     pub fn current() -> Result<Self, Error> {
+        // A package made from source has no release to continue from.
+        if deskpane_host::released().is_none() {
+            return Err(Error::NotInstalled);
+        }
         Self::of(&std::env::current_exe()?)
     }
 
@@ -537,7 +541,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let current = make(&dir.path().join("Applications"), "test.app", "1.0.0", "1.0.0");
             let installation = Installation { target: current.clone(), service: false };
-            let release = Release { version: "2.0.0".parse().unwrap(), tag: "v2.0.0".into() };
+            let release = Release { version: "2.0.0".parse().unwrap(), published: None, tag: "v2.0.0".into() };
             let package = dir.path().join("package.zip");
             let cases = [
                 ("test.app", "2.0.0", "2.0.0 (abc1234)", false, None),

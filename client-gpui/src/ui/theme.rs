@@ -166,3 +166,31 @@ pub fn format_relative_time(unix_secs: i64) -> String {
         dt.format("%m-%d %H:%M").to_string()
     }
 }
+
+/// Date and time in the time zone of this computer and the chosen language.
+pub fn format_date_time(unix_secs: i64) -> String {
+    Local
+        .timestamp_opt(unix_secs, 0)
+        .single()
+        .map_or_else(String::new, |at| date_time(&at))
+}
+
+pub fn date_time<Z: TimeZone>(at: &chrono::DateTime<Z>) -> String
+where
+    Z::Offset: std::fmt::Display,
+{
+    // English names the month, Chinese numbers it.
+    let month = if tr::current() == tr::Language::English { "%b" } else { "%-m" };
+    tr::date_time(at.format("%Y"), at.format(month), at.format("%-d"), at.format("%H:%M"))
+}
+
+/// What stands behind the version in About.
+pub fn build_details(released: Option<i64>, committed: Option<i64>, modified: bool) -> String {
+    let when = |at: i64| format_date_time(at);
+    match (released, committed) {
+        (Some(at), _) => tr::released_at(when(at)),
+        (None, Some(at)) if modified => tr::development_modified(when(at)),
+        (None, Some(at)) => tr::development_committed(when(at)),
+        (None, None) => tr::development_build().into(),
+    }
+}

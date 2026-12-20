@@ -59,6 +59,8 @@ impl From<io::Error> for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
+    /// Unix time, as GitHub reports it.
+    pub published: Option<i64>,
     tag: String,
 }
 
@@ -160,13 +162,23 @@ fn newest(current: &str, body: &[u8]) -> Result<Option<Release>, Error> {
     struct Listed {
         tag_name: String,
         draft: bool,
+        published_at: Option<String>,
     }
     let current = version(current).ok_or(Error::Release)?;
     let listed: Vec<Listed> = serde_json::from_slice(body).map_err(|_| Error::Release)?;
     let releases: Vec<_> = listed
         .into_iter()
         .filter(|r| !r.draft)
-        .filter_map(|r| Some(Release { version: version(&r.tag_name)?, tag: r.tag_name }))
+        .filter_map(|r| {
+            let published = r.published_at.as_deref();
+            Some(Release {
+                version: version(&r.tag_name)?,
+                published: published
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                    .map(|at| at.timestamp()),
+                tag: r.tag_name,
+            })
+        })
         .collect();
     if releases.is_empty() {
         return Err(Error::Release);
@@ -388,6 +400,8 @@ mod tests {
         ] {
             assert_eq!(offered(current, body).as_deref(), expected, "{current}");
         }
+        let dated = br#"[{"tag_name":"v2.0.0","draft":false,"published_at":"2026-12-19T08:19:03Z"}]"#;
+        assert_eq!(newest("1.0.0", dated).unwrap().unwrap().published, Some(1_797_668_343));
         let stable = br#"[{"tag_name":"v1.10.0","draft":false}]"#;
         assert_eq!(offered("1.10.0-beta.10", stable).as_deref(), Some("1.10.0"));
         assert_eq!(offered("1.10.0+a", br#"[{"tag_name":"v1.10.0+b","draft":false}]"#), None);
@@ -472,7 +486,7 @@ mod tests {
     ))]
     #[tokio::test]
     async fn an_interrupted_download_continues_and_is_verified() {
-        let release = Release { version: Version::new(9, 0, 0), tag: "v9.0.0".into() };
+        let release = Release { version: Version::new(9, 0, 0), published: None, tag: "v9.0.0".into() };
         let name = release.package().unwrap();
         let body: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
         let sum = |bytes: &[u8]| {

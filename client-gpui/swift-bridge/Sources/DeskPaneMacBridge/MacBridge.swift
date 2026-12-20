@@ -1726,17 +1726,27 @@ public func dp_mac_window_menu(
 }
 
 @_cdecl("dp_mac_about")
-public func dp_mac_about(_ fallback: UnsafePointer<CChar>) {
-    let development = String(cString: fallback)
+public func dp_mac_about(
+    _ version: UnsafePointer<CChar>,
+    _ build: UnsafePointer<CChar>,
+    _ details: UnsafePointer<CChar>
+) {
+    let (version, build) = (String(cString: version), String(cString: build))
+    let centered = NSMutableParagraphStyle()
+    centered.alignment = .center
+    let credits = NSAttributedString(string: String(cString: details), attributes: [
+        .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+        .foregroundColor: NSColor.secondaryLabelColor,
+        .paragraphStyle: centered
+    ])
     // Leave the GPUI action callback before AppKit changes key windows.
     DispatchQueue.main.async {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? ""
-        let build = info?["CFBundleVersion"] as? String ?? ""
+        // The commit stands in for CFBundleVersion, which has to be a number.
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "DeskPane",
-            .applicationVersion: version.isEmpty ? development : version,
-            .version: build == version ? "" : build,
+            .applicationVersion: version,
+            .version: build,
+            .credits: credits
         ])
     }
 }
