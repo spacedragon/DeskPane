@@ -1832,7 +1832,9 @@ dependencies = [
  "parking_lot",
  "raw-window-handle",
  "rcgen 0.13.2",
+ "reqwest 0.13.5",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1844,6 +1846,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vt100",
+ "webpki-roots",
  "windows 0.62.2",
  "x11rb",
 ]

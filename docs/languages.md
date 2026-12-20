@@ -1,6 +1,6 @@
 # Language
 
-Open **Device settings → Language**. The choice applies to the entire app, including other devices. Quit and reopen DeskPane to apply it. On Windows, restart the tray too if it is running. The service can keep running. The tray, pairing review and setup use the preferences of the Windows account running each program.
+Open **Settings → Language** at the bottom of the sidebar, even with no paired devices. DeskPane saves the choice and applies it immediately to open and future app windows. If the change cannot be saved, the previous language stays in use. On Windows, a separately running service tray reads the preference when it next starts. The service can keep running. The tray, pairing review and setup use the preferences of the Windows account running each program.
 
 **Follow system** is the default. DeskPane reads the preferred languages on macOS and Windows. On Linux it checks `LC_ALL`, `LC_MESSAGES`, `LANGUAGE` and `LANG` in order, including colon-separated lists. It uses the first supported language, with English as the fallback.
 
@@ -10,6 +10,7 @@ An explicit Chinese script takes precedence over region. Taiwan, Hong Kong and M
 
 | English | Simplified Chinese | Traditional Chinese |
 | --- | --- | --- |
+| Settings | 设置 | 設定 |
 | Language | 语言 | 語言 |
 | Follow system | 跟随系统 | 跟隨系統 |
 | Device settings | 设备设置 | 裝置設定 |
