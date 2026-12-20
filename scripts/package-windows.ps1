@@ -66,7 +66,8 @@ try {
 $reported = (& $exePath --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host $reported
-# The commit follows the version. It is exact when the release job names it.
+# Only the start is compared. Without DESKPANE_COMMIT it ends at the "(", so
+# any commit or "unknown" passes. With it the start includes "<7 digits>)".
 $expected = "deskpane $version ("
 if ($env:DESKPANE_COMMIT) { $expected += $env:DESKPANE_COMMIT.Substring(0, 7).ToLowerInvariant() + ")" }
 if ($version -and -not $GnuSmokeDirectory -and -not $reported.StartsWith($expected, [StringComparison]::Ordinal)) {

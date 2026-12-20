@@ -16,7 +16,8 @@ DESKPANE_VERSION="$VERSION" cargo zigbuild --locked --release \
 BIN="${CARGO_TARGET_DIR:-target}/$TARGET/release/deskpane-gpui"
 
 reported="$("$BIN" --version)"
-# The commit follows the version. It is exact when the release job names it.
+# Only the start is compared. Without DESKPANE_COMMIT it ends at the "(", so
+# any commit or "unknown" passes. With it the start includes "<7 digits>)".
 DETAIL="$VERSION (${DESKPANE_COMMIT:+${DESKPANE_COMMIT:0:7})}"
 if [[ "$reported" != "deskpane $DETAIL"* ]]; then
   echo "ERROR: built program reports '$reported', expected version $VERSION" >&2
