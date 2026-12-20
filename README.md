@@ -26,6 +26,10 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 
 The desktop app supports English, Simplified Chinese and Traditional Chinese. It follows your preferred system languages and falls back to English. Open **Settings** at the bottom of the sidebar to change the language immediately, even before pairing a device. The same page shows the running version and lets you check for updates manually. See the [language guide and glossary](docs/languages.md).
 
+### Device states and nearby devices
+
+Each paired device shows **Connected**, **Online** (it answers, but you are not connected), **Not found** or **Unknown**. DeskPane checks while its main window is visible, without opening a session. Unpaired DeskPane Hosts on the same LAN appear under **Nearby, not paired**. macOS asks for local network access when DeskPane starts, because the search now begins there instead of in the pairing sheet.
+
 ### Desktop previews and connection details
 
 Network video starts when you open a desktop and ends when you leave it. The device page shows the live picture while connected. Otherwise it shows the last picture of the previous session, dimmed and labeled **Last session** with its time. Looking at the page never opens a connection.

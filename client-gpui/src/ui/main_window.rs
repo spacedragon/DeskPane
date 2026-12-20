@@ -1,4 +1,5 @@
 mod app_settings;
+mod presence;
 
 use deskpane_i18n as tr;
 use super::updates::Update;
@@ -19,6 +20,7 @@ use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, Vide
 use crate::model::store::{CaptureInput, PairedHostRecord, format_fingerprint_short};
 use crate::ui::controller::{AppController, HomePicture, NoticeLevel, transport_kind_for_host};
 use crate::ui::local_host::{LocalHostEvent, LocalHostPanel};
+use presence::HostStatus;
 use crate::ui::theme::{
     deskpane_logo, format_duration, format_relative_time, status_dot, tokens,
 };
@@ -69,7 +71,7 @@ pub struct MainWindowView {
     lan_hosts: std::collections::BTreeMap<deskpane_iroh::EndpointId, deskpane_iroh::LanHost>,
     lan_selection: Option<deskpane_iroh::EndpointId>,
     lan_error: Option<String>,
-    discovery: Option<Task<()>>,
+    presence: presence::Presence,
     pair_addr_input: Entity<InputState>,
     pair_port_input: Entity<InputState>,
     pair_code_input: Entity<InputState>,
@@ -327,7 +329,14 @@ impl MainWindowView {
                 ctrl.bridge.set_window_active(active);
                 cx.notify();
             });
+            if active {
+                this.refresh_presence(cx);
+            }
         });
+        let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            this.watch_network(visibility.is_visible(), cx);
+        });
+
         // Incoming control is a separate role. It never touches the outgoing
         // session, only tells its window that somebody arrived.
         let host_obs = cx.observe(&local_host, |_, _, cx| cx.notify());
@@ -368,7 +377,7 @@ impl MainWindowView {
             lan_hosts: Default::default(),
             lan_selection: None,
             lan_error: None,
-            discovery: None,
+            presence: presence::Presence::start(window, cx),
             pair_addr_input,
             pair_port_input,
             pair_code_input,
@@ -376,7 +385,7 @@ impl MainWindowView {
             confirm_unpair_host: None,
             audio_volume_slider,
             _subscriptions: vec![
-                ctrl_obs, search_sub, vol_sub, focus_sub, release_sub, host_obs, host_sub,
+                ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub,
             ],
         }
     }
@@ -423,35 +432,6 @@ impl MainWindowView {
         self.pair_method = PairMethod::Lan;
         self.pair_modal_open = true;
         self.lan_selection = None;
-        self.lan_hosts.clear();
-        self.lan_error = None;
-        let rx = crate::transport::discover();
-        self.discovery = Some(cx.spawn(async move |this, cx| {
-            while let Ok(update) = rx.recv().await {
-                if this
-                    .update(cx, |view, cx| {
-                        match update {
-                            Ok((id, Some(host))) => {
-                                if view.lan_hosts.len() < 128 || view.lan_hosts.contains_key(&id) {
-                                    view.lan_hosts.insert(id, host);
-                                }
-                            }
-                            Ok((id, None)) => {
-                                view.lan_hosts.remove(&id);
-                                if view.lan_selection == Some(id) {
-                                    view.lan_selection = None;
-                                }
-                            }
-                            Err(err) => view.lan_error = Some(err),
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
         self.controller.update(cx, |ctrl, _| {
             ctrl.pairing_status = None;
         });
@@ -611,19 +591,14 @@ impl MainWindowView {
                     })
                     .children(hosts.into_iter().map(|host| {
                         let is_selected = selected_id == Some(host.host_id.as_str());
-                        let is_online = ctrl.is_host_connected_for(&host.host_id);
-                        let is_connecting = ctrl.is_host_connecting_for(&host.host_id);
-                        let is_error = ctrl.is_host_error_for(&host.host_id)
-                            || ctrl
-                                .last_connect_error
-                                .as_ref()
-                                .is_some_and(|(id, _)| id == &host.host_id);
+                        let status = self.host_status(&host.host_id, ctrl);
                         let host_id = host.host_id.clone();
 
                         div()
                             .id(SharedString::from(format!("sidebar-host-{}", host.host_id)))
                             .role(Role::Button)
                             .aria_label(host.host_name.clone())
+                            .aria_description(status.label())
                             .tab_index(0)
                             .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
                             .flex_shrink_0()
@@ -640,7 +615,7 @@ impl MainWindowView {
                                     .text_color(rgb(tokens::FG))
                             })
                             .when(!is_selected, |el| {
-                                el.text_color(rgb(if is_online || is_connecting {
+                                el.text_color(rgb(if status.reachable() {
                                     tokens::FG
                                 } else {
                                     tokens::SECONDARY_FG
@@ -666,20 +641,20 @@ impl MainWindowView {
                                     })),
                             )
                             .child(div().flex_1().truncate().child(host.host_name.clone()))
-                            .child(if is_online {
-                                status_dot(tokens::SUCCESS, 7.0).into_any_element()
-                            } else if is_connecting {
-                                status_dot(tokens::WARNING, 7.0).into_any_element()
-                            } else if is_error {
-                                status_dot(tokens::DANGER, 7.0).into_any_element()
-                            } else {
+                            .child(
                                 div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .text_size(px(12.0))
-                                    .text_color(rgb(tokens::MUTED_FG))
-                                    .child(tr::standby())
-                                    .into_any_element()
-                            })
-                    })),
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(rgb(status.colors().1))
+                                    .child(status_dot(status.colors().2, 7.0))
+                                    .child(status.label()),
+                            )
+                    }))
+                    .children(self.render_nearby(&query, cx)),
             )
             .children(self.render_local_group(cx))
             // 6. Connection group
@@ -825,29 +800,10 @@ impl MainWindowView {
         let session_open = ctrl.is_session_open();
         let last_error = ctrl.last_error_for_selected_host().map(ToString::to_string);
 
-        let (status_bg, status_fg, status_dot_hex, status_text) = match (&selected_host, &host_link)
-        {
-            (None, _) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, tr::unpaired()),
-            (Some(_), HostLink::Connected { .. }) => (
-                tokens::SUCCESS_TAG_BG,
-                tokens::SUCCESS_TAG_FG,
-                tokens::SUCCESS,
-                tr::online(),
-            ),
-            (Some(_), HostLink::Connecting) => (
-                tokens::WARNING_BG,
-                tokens::WARNING_FG,
-                tokens::WARNING,
-                tr::connecting(),
-            ),
-            (Some(_), HostLink::Disconnected) if last_error.is_some() => {
-                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, tr::connection_failed())
-            }
-            (Some(_), HostLink::Disconnected) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, tr::standby()),
-            (Some(_), HostLink::Error(_)) => {
-                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, tr::connection_failed())
-            }
-        };
+        let status = selected_host.as_ref().map(|h| self.host_status(&h.host_id, ctrl));
+        let (status_bg, status_fg, status_dot_hex) =
+            status.map_or(HostStatus::Unknown.colors(), HostStatus::colors);
+        let status_text = status.map_or(tr::unpaired(), HostStatus::label);
 
         let host_title = selected_host
             .as_ref()
@@ -1137,6 +1093,7 @@ impl MainWindowView {
                             .child(self.render_connection_info_card(
                                 selected_host.as_ref(),
                                 &host_link,
+                                status,
                                 last_error.as_deref(),
                                 &audio,
                                 (
@@ -1159,6 +1116,7 @@ impl MainWindowView {
         &self,
         host: Option<&PairedHostRecord>,
         link: &HostLink,
+        status: Option<HostStatus>,
         last_error: Option<&str>,
         audio: &crate::bridge::AudioSnapshot,
         audio_row: (&'static str, &str),
@@ -1172,7 +1130,9 @@ impl MainWindowView {
                         .map_or_else(|| tr::connected_suffix().to_string(), tr::latency_suffix),
                     HostLink::Connecting => tr::connecting_suffix().to_string(),
                     HostLink::Disconnected if last_error.is_some() => tr::failed_suffix().to_string(),
-                    HostLink::Disconnected => tr::standby_suffix().to_string(),
+                    HostLink::Disconnected => {
+                        status.map(|s| format!(" · {}", s.label())).unwrap_or_default()
+                    }
                     HostLink::Error(_) => tr::failed_suffix().to_string(),
                 };
                 if kind == crate::model::state::TransportKind::Iroh {
@@ -1249,6 +1209,7 @@ impl MainWindowView {
                     .child(row(audio_row.0, audio_row.1.to_string(), false))
                     .child(row(tr::protocol(), proto_val, false)),
             )
+            .children(status.and_then(HostStatus::detail).map(setting_hint))
             .when_some(last_err_owned, |card, err_msg| {
                 card.child(
                     div()
@@ -2375,7 +2336,6 @@ impl MainWindowView {
                                         .xsmall()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.controller.update(cx, |ctrl, _| ctrl.cancel_pairing());
-                                            this.discovery = None;
                                             this.pair_modal_open = false;
                                             cx.notify();
                                         })),
@@ -2513,7 +2473,6 @@ impl MainWindowView {
                                         .small()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.controller.update(cx, |ctrl, _| ctrl.cancel_pairing());
-                                            this.discovery = None;
                                             this.pair_modal_open = false;
                                             cx.notify();
                                         })),

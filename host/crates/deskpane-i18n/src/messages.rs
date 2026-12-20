@@ -1311,10 +1311,6 @@ message!(no_devices,
     "Click + to pair a device",
     "暂无已配对设备，点击 + 配对",
     "目前沒有配對的裝置，按一下 + 配對");
-message!(standby,
-    "Standby",
-    "待机",
-    "待機");
 message!(standby_video_hint,
     "Open the desktop to start video",
     "进入桌面后开始显示画面",
@@ -1379,6 +1375,46 @@ message!(online,
     "Online",
     "在线",
     "線上");
+message!(not_found,
+    "Not found",
+    "未找到",
+    "找不到");
+message!(unknown_state,
+    "Unknown",
+    "状态未知",
+    "狀態未知");
+message!(checking_state,
+    "Checking",
+    "检查中",
+    "檢查中");
+message!(online_detail,
+    "This device answers right now. You are not connected to it.",
+    "设备现在可以连接，目前没有连接。",
+    "裝置目前可以連線，尚未連線。");
+message!(not_found_detail,
+    "No answer on the known addresses. The device may be off, asleep, on another network or blocked by a firewall.",
+    "已知地址没有回应。设备可能已关机、休眠、在其他网络，或被防火墙拦截。",
+    "已知位址沒有回應。裝置可能已關機、休眠、在其他網路，或被防火牆阻擋。");
+message!(unknown_state_detail,
+    "This computer has no usable network right now, so the state of the device is not known.",
+    "本机现在没有可用的网络，无法得知设备状态。",
+    "這台電腦目前沒有可用的網路，無法得知裝置狀態。");
+message!(nearby_devices,
+    "Nearby, not paired",
+    "附近未配对的设备",
+    "附近未配對的裝置");
+message!(pair_nearby(name: Display),
+    "Pair with {name}",
+    "配对 {name}",
+    "配對 {name}");
+message!(pair_short,
+    "Pair",
+    "配对",
+    "配對");
+message!(unnamed_device,
+    "Unnamed device",
+    "未命名设备",
+    "未命名裝置");
 message!(connecting,
     "Connecting",
     "连接中",
@@ -1467,10 +1503,6 @@ message!(failed_suffix,
     " · Failed",
     " · 连接失败",
     " · 連線失敗");
-message!(standby_suffix,
-    " · Standby",
-    " · 待机",
-    " · 待機");
 message!(unpaired_label,
     "Unpaired device",
     "未配对设备",
