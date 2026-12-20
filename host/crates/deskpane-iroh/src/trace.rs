@@ -1,4 +1,4 @@
-use crate::{iroh::Watcher, Connection};
+use crate::Connection;
 use deskpane_protocol::messages::{QuicDelta, TraceStage, VideoTrace};
 use std::{
     collections::VecDeque,
@@ -58,11 +58,8 @@ impl TraceRing {
                     .is_none_or(|(at, _)| now.duration_since(at) >= Duration::from_millis(80))
         }) {
             let s = c.stats();
-            let p = c.paths().get();
-            let path = p
-                .iter()
-                .find(|p| p.is_selected() && !p.is_closed())
-                .and_then(|p| p.stats());
+            let p = c.paths();
+            let path = p.iter().find(|p| p.is_selected()).map(|p| p.stats());
             let cur = QuicDelta {
                 sample_us: row.at_us,
                 loss: s.lost_packets,
