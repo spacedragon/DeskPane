@@ -973,3 +973,33 @@ fn the_mode_is_not_restored_while_the_visitor_has_no_control() {
     assert_eq!(mock.state().mode_sets.len(), sets + 1);
     assert!(mock.state().ours.as_ref().unwrap().actual().matches(&mode));
 }
+
+#[test]
+fn a_recorded_only_display_survives_a_stop_of_a_run_that_never_held_it() {
+    // Started by an earlier run and recorded, but not taken over by this
+    // one (for example a run that started while a monitor was briefly on).
+    let mock = headless();
+    {
+        let mut s = mock.state();
+        s.enabled = true;
+        s.appear();
+    }
+    let ledger = FlakyLedger::default();
+    ledger.get().enabled = true;
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    m.presence_confirm = Duration::from_millis(50);
+    m.shutdown();
+    assert!(mock.state().enabled, "kept");
+    assert!(ledger.get().enabled, "still recorded");
+    // Not recorded: not DeskPane's to keep or remove.
+    let unrecorded = FlakyLedger::default();
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(unrecorded));
+    m.shutdown();
+    assert!(mock.state().enabled);
+    // With a monitor, the recorded display goes as before.
+    mock.state().physical.push(monitor());
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    m.shutdown();
+    assert!(!mock.state().enabled);
+    assert!(!ledger.get().enabled);
+}

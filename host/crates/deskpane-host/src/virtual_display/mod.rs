@@ -962,18 +962,34 @@ impl Manager {
         Some(self.remove(status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED))))
     }
 
-    /// The agent stops. Removes the display of this application.
-    pub fn shutdown(&mut self) {
-        let keep = self.lease.is_some()
-            && match self.backend.outputs() {
-                Ok(all) => {
-                    let now = Instant::now();
-                    self.observe(&all, now);
-                    Self::only_display(&all) && self.settled(true, now)
-                }
-                Err(_) => false,
+    /// Whether a display of DeskPane is the only display at shutdown, also
+    /// one this run only knows from the record. Without readings from
+    /// `tick`, the absence of a monitor is confirmed here first.
+    fn keep_at_shutdown(&mut self) -> bool {
+        if self.lease.is_none() && !matches!(self.ledger.enabled(), Ok(true)) {
+            return false;
+        }
+        let deadline = Instant::now() + self.presence_confirm;
+        loop {
+            let Ok(all) = self.backend.outputs() else {
+                return false;
             };
-        if keep {
+            let now = Instant::now();
+            self.observe(&all, now);
+            if !Self::only_display(&all) {
+                return false;
+            }
+            if self.settled(true, now) || now >= deadline {
+                return true;
+            }
+            self.backend.pause(Duration::from_millis(250));
+        }
+    }
+
+    /// The agent stops. Removes the display of this application, unless it
+    /// is the only display.
+    pub fn shutdown(&mut self) {
+        if self.keep_at_shutdown() {
             // Stays recorded: the next start takes it over, or removes it if
             // a monitor appeared meanwhile.
             tracing::info!("keeping the virtual display at shutdown: it is the only display");

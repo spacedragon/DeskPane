@@ -37,16 +37,35 @@ fn same_layout(a: &[Output], b: &[Output]) -> bool {
         })
 }
 
-/// One frame of the display, as the stream would capture it.
+/// One frame of the display, as the stream would capture it. Like the
+/// stream, capture starts again when Windows reports lost access, as after
+/// a mode change of the main display.
 fn capture(id: &str) -> Result<(u32, u32), String> {
-    let mut capture = DxgiCaptureBackend::new(0, id.to_owned())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last = String::from("no frame within 10 s");
     while Instant::now() < deadline {
-        if let Some(frame) = capture.acquire_frame(500).map_err(|e| format!("{e:?}"))? {
-            return Ok((frame.width, frame.height));
+        let mut capture = match DxgiCaptureBackend::new(0, id.to_owned()) {
+            Ok(c) => c,
+            Err(e) => {
+                last = e;
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+        while Instant::now() < deadline {
+            match capture.acquire_frame(500) {
+                Ok(Some(frame)) => return Ok((frame.width, frame.height)),
+                Ok(None) => {}
+                Err(deskpane_media_win::capture::CaptureError::AccessLost(e)) => {
+                    println!("  capture restarts: {e}");
+                    last = e;
+                    break;
+                }
+                Err(e) => return Err(format!("{e:?}")),
+            }
         }
     }
-    Err("no frame within 5 s".into())
+    Err(last)
 }
 
 #[test]
