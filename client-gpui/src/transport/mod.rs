@@ -4,6 +4,7 @@ pub mod media;
 pub mod terminal;
 pub mod tls;
 mod iroh;
+pub mod presence;
 mod routes;
 pub use routes::RouteRefresh;
 pub use iroh::{DeskPaneTransport, IrohTransport, discover};

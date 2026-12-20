@@ -29,6 +29,17 @@ fn usable(ip: IpAddr) -> bool {
         && !matches!(ip, IpAddr::V4(v) if v.is_broadcast() || matches!(v.octets(), [198, 18 | 19, _, _]))
 }
 
+/// Addresses of every network this computer is on, without proxies' placeholder
+/// ranges. They differ after a change of network. Blocks briefly.
+pub fn networks() -> BTreeSet<IpAddr> {
+    netdev::get_interfaces()
+        .into_iter()
+        .filter(|i| i.is_up() && !i.is_loopback())
+        .flat_map(|i| i.ip_addrs())
+        .filter(|ip| usable(*ip) && !link_local(*ip))
+        .collect()
+}
+
 fn link_local(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local())
 }

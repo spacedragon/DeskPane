@@ -17,7 +17,7 @@ pub use iroh::endpoint::{
 };
 pub use iroh::{self, Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 pub use iroh_tickets::endpoint::EndpointTicket;
-pub use lan::{advertise, browse, mdns, public_routes, LanHost, LanPublisher};
+pub use lan::{advertise, browse, mdns, networks, public_routes, LanHost, LanPublisher};
 use std::time::{Duration, Instant};
 
 pub mod approval;

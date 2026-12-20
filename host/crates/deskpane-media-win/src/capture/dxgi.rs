@@ -399,6 +399,10 @@ impl DxgiCaptureBackend {
         self.desktop.id
     }
 
+    pub fn ordinary(&self) -> bool {
+        self.desktop.ordinary
+    }
+
     /// Called only after successful DXGI binding and a no-change observation.
     /// Keep the duplication alive while sampling the very same display once.
     fn initial_snapshot(&mut self) -> Result<Option<CapturedGpuFrame>, CaptureError> {

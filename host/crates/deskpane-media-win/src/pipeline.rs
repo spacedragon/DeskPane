@@ -71,6 +71,8 @@ pub struct AcquireSample {
     pub pointer_only: bool,
     pub missing_texture: bool,
     pub protected: bool,
+    /// The ordinary desktop without masked content. None if unknown.
+    pub ordinary: Option<bool>,
     pub snapshot: SnapshotResult,
     /// Changed pixels inside the foreground window and the window's pixels on
     /// this display. None when the image update cannot be attributed.
@@ -311,6 +313,7 @@ fn run_windows_display_pipeline<F>(
                     use crate::encode::Recovery;
                     let now = std::time::Instant::now();
                     let mut acquire = capture.sample;
+                    acquire.ordinary = Some(capture.ordinary() && !masked);
                     let mut held = false;
                     let mut pressure = false;
                     let mut blocked = false;

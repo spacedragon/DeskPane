@@ -508,9 +508,10 @@ impl Stream {
 
     /// Only a live generation that actually reached this window qualifies.
     /// A replacement frame can already be decoded while Metal presents its predecessor.
-    #[cfg(any(target_os = "macos", test))]
+    /// The Host must also have confirmed an ordinary desktop without masked content.
     pub fn can_preview(&mut self, sequence: u64) -> bool {
         sequence >> 63 != 0 && !self.holding
+            && self.health.is_some_and(|(h, _)| h.ordinary == Some(true))
             && self.receipt().is_some_and(|shown| shown.epoch == (sequence >> 16) as u32)
     }
 
@@ -855,6 +856,7 @@ mod tests {
             epoch,
             repair: false,
             input_epoch: None,
+            ordinary: Some(true),
             latest: Some(seq),
             window: None,
         }
@@ -1176,6 +1178,13 @@ mod tests {
         assert!(s.can_preview(tag));
         assert!(!s.can_preview((9 << 16) | 10)); // Local capture.
         assert!(!s.can_preview(tag + (1 << 16)));
+        // A lock screen, masked content or a Host that cannot tell.
+        for ordinary in [Some(false), None] {
+            s.update(VideoHealth { ordinary, ..health(9, 10) }, Instant::now(), 0);
+            assert!(!s.can_preview(tag));
+        }
+        s.update(health(9, 10), Instant::now(), 0);
+        assert!(s.can_preview(tag));
         s.holding = true;
         assert!(!s.can_preview(tag));
         s.holding = false;
@@ -1195,6 +1204,7 @@ mod tests {
             epoch: 9,
             repair: false,
             input_epoch: None,
+            ordinary: Some(true),
             latest: Some(10),
             window: None,
         };

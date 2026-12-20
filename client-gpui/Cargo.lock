@@ -1815,6 +1815,7 @@ dependencies = [
  "deskpane-iroh",
  "deskpane-media-win",
  "deskpane-protocol",
+ "flate2",
  "gpui",
  "gpui-kit",
  "gpui_platform_apple",

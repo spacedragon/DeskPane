@@ -67,7 +67,6 @@ unsafe extern "C" {
     fn dp_mac_list_video_devices(handle: *mut c_void) -> *mut c_char;
     fn dp_mac_select_video_device(handle: *mut c_void, device_id: *const c_char) -> i32;
     fn dp_mac_stop_video(handle: *mut c_void);
-    fn dp_mac_standby_thumbnail(frame: *const CVPixelBuffer) -> *mut CVPixelBuffer;
     fn dp_mac_network_video_open(
         handle: *mut c_void,
         stream_id: u16,
@@ -253,12 +252,42 @@ unsafe impl Send for NativeBridge {}
 unsafe impl Sync for NativeBridge {}
 
 impl NativeBridge {
-    pub(crate) fn standby_thumbnail(frame: &PixelBuffer) -> Option<PixelBuffer> {
-        // Swift borrows the decoder surface only for this call. It transfers
-        // a +1 reference to an independent, downscaled CVPixelBuffer.
+    /// An independent, downscaled copy. The decoder surface is only read here.
+    pub(crate) fn still(frame: &PixelBuffer) -> Option<image::RgbImage> {
+        use objc2_core_video::*;
+        let limited = match CVPixelBufferGetPixelFormatType(frame) {
+            n if n == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => false,
+            n if n == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => true,
+            _ => return None,
+        };
+        let flags = CVPixelBufferLockFlags::ReadOnly;
+        // SAFETY: the planes are only read while the buffer is locked, within
+        // the row size and height that CoreVideo reports for them.
         unsafe {
-            NonNull::new(dp_mac_standby_thumbnail(&**frame))
-                .map(|thumbnail| CFRetained::from_raw(thumbnail))
+            if CVPixelBufferLockBaseAddress(frame, flags) != kCVReturnSuccess {
+                return None;
+            }
+            let plane = |index| {
+                let start = NonNull::new(CVPixelBufferGetBaseAddressOfPlane(frame, index))?;
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(frame, index);
+                let len = stride * CVPixelBufferGetHeightOfPlane(frame, index);
+                Some((std::slice::from_raw_parts(start.as_ptr().cast::<u8>(), len), stride))
+            };
+            let still = plane(0).zip(plane(1)).and_then(|((luma, luma_stride), (chroma, chroma_stride))| {
+                still::nv12(&still::Nv12 {
+                    width: CVPixelBufferGetWidth(frame) as u32,
+                    height: CVPixelBufferGetHeight(frame) as u32,
+                    luma,
+                    luma_stride,
+                    chroma,
+                    chroma_stride,
+                    // The same matrix the Metal renderer uses.
+                    bt709: false,
+                    limited,
+                })
+            });
+            CVPixelBufferUnlockBaseAddress(frame, flags);
+            still
         }
     }
 

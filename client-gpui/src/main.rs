@@ -8,6 +8,7 @@ use deskpane_gpui::ui::controller::AppController;
 use deskpane_gpui::ui::local_host::LocalHostPanel;
 use deskpane_gpui::ui::main_window::MainWindowView;
 use deskpane_gpui::ui::theme::apply_deskpane_theme;
+use deskpane_gpui::update::install;
 use gpui_kit::*;
 
 #[cfg(target_os = "macos")]
@@ -75,6 +76,12 @@ fn main() {
         .init();
 
     let cli = CliOptions::parse();
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == install::UPDATE_SERVICE) {
+        install::update_service();
+    }
+    let arrival = install::Arrival::of_process();
+    let updated = arrival.is_some();
 
     #[cfg(target_os = "linux")]
     let connected = deskpane_gpui::platform::display::begin();
@@ -82,7 +89,18 @@ fn main() {
     #[cfg(windows)]
     let (tray, tray_events) = {
         use deskpane_gpui::platform::tray::{self, Instance};
-        match tray::start() {
+        // After an update the previous version waits for this one and then quits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        arrival.map(install::Arrival::ready);
+        let started = loop {
+            match tray::start() {
+                Ok((Instance::Running, _)) if updated && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                other => break other,
+            }
+        };
+        match started {
             Ok((Instance::First(tray), events)) => (Some(std::rc::Rc::new(tray)), Some(events)),
             // The running one comes to the front instead.
             Ok((Instance::Running, _)) => return,
@@ -127,6 +145,10 @@ fn main() {
             let controller = cx.new(|cx| {
                 AppController::new(cli.source_override.clone(), cli.auto_exit_secs, cx)
             });
+
+            if updated {
+                controller.update(cx, |ctrl, cx| ctrl.updated(cx));
+            }
 
             #[cfg(target_os = "macos")]
             deskpane_gpui::ui::dock::install(&controller, cx);
@@ -226,6 +248,11 @@ fn main() {
                     ctrl_main.clone(),
                     tray,
                 );
+                // The previous version quits once this one shows its window.
+                #[cfg(not(windows))]
+                if let Some(arrival) = arrival {
+                    window.on_next_frame(move |_, _| arrival.ready());
+                }
                 build_main_window(ctrl_main, local_host, window, cx)
             });
             #[cfg(not(target_os = "linux"))]

@@ -255,7 +255,7 @@ impl ConnectedTransport {
 pub type DiscoveryUpdate =
     Result<(deskpane_iroh::EndpointId, Option<deskpane_iroh::LanHost>), String>;
 
-/// The multicast browser runs only while the pairing sheet holds the receiver.
+/// The multicast browser runs only while the main window holds the receiver.
 pub fn discover() -> async_channel::Receiver<DiscoveryUpdate> {
     let (tx, rx) = async_channel::bounded(128);
     super::client::shared_runtime().spawn(async move {
