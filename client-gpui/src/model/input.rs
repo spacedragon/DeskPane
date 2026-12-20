@@ -351,6 +351,20 @@ impl InputSessionController {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn linux_keymap_lost(&mut self) -> Vec<WireMessage> {
+        // NoKeymap does not blur the window or stop a pointer drag. The
+        // keyboard can no longer supply the releases for earlier presses.
+        let keys = std::mem::take(&mut self.held_keys);
+        self.clear_keyboard_state();
+        if !self.is_forwarding_active() {
+            return Vec::new();
+        }
+        keys.into_iter()
+            .map(|key| self.emit_key(key, false, false))
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn linux_transition(&mut self, key: KeyCode, down: bool, repeat: bool) -> (bool, ChordOutcome) {
         // X11 can coalesce the synthetic release and omit the repeat flag.
         if down && (repeat || self.key_held(key)) {
@@ -620,13 +634,17 @@ impl InputSessionController {
     }
 
     fn clear_local_held_state(&mut self) {
+        self.clear_keyboard_state();
+        self.held_buttons.clear();
+    }
+
+    fn clear_keyboard_state(&mut self) {
         #[cfg(target_os = "linux")]
         {
             self.linux_chord = ReleaseChord::default();
             self.linux_keys.clear();
         }
         self.held_keys.clear();
-        self.held_buttons.clear();
         self.command_held_locally = false;
         self.control_held_locally = false;
         self.synthetic_control_for_command = false;
@@ -645,6 +663,36 @@ mod linux_tests {
             host_control_enabled: true,
             video_signal_active: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_keymap_releases_keys_without_blur_and_restored_presses_are_fresh() {
+        let mut input = active();
+        input.handle_mouse_button(MouseButton::Left, true, Some((0.5, 0.5)));
+        let code = input.linux_keycode(38, Some(KeyCode::KeyA), true, false).unwrap();
+        input.linux_transition(code, true, false);
+        input.handle_key(code, true, false);
+
+        let released = input.linux_keymap_lost();
+        assert_eq!(released.len(), 1);
+        let MessageBody::InputEvent(event) = &released[0].body else {
+            panic!("expected a key release");
+        };
+        assert!(matches!(event.event, InputEvent::Key {
+            key: KeyCode::KeyA, pressed: false, repeat: false,
+        }));
+        assert!(input.window_focused && input.pointer_down());
+        assert!(input.linux_keymap_lost().is_empty());
+        assert_eq!(input.linux_keycode(38, None, false, false), None);
+
+        for down in [true, false] {
+            let key = input.linux_keycode(38, Some(KeyCode::KeyA), down, false).unwrap();
+            let (repeat, _) = input.linux_transition(key, down, false);
+            assert!(!repeat);
+            let (messages, _) = input.handle_key(key, down, repeat);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(input.key_held(key), down);
         }
     }
 

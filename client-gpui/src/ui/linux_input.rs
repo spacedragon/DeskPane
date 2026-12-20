@@ -95,6 +95,10 @@ impl AppController {
         event: Option<(&str, bool, bool)>,
         cx: &mut Context<Self>,
     ) {
+        if gpui_linux::keymap_lost() {
+            self.host_client.send_batch(self.input_controller.linux_keymap_lost());
+            return;
+        }
         if self.hud_visible || self.status_open || !self.input_controller.is_forwarding_active() {
             return;
         }

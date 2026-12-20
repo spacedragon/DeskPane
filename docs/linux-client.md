@@ -1,6 +1,6 @@
 # Linux Client (Preview)
 
-`client-gpui`, the application shared by macOS and Windows, also builds and runs on Linux. It uses GPUI's own Linux platform (`gpui-pre-linux` from the same Zed snapshot as the other backends) with Wayland or X11 and draws through wgpu, normally on Vulkan.
+`client-gpui`, the application shared by macOS and Windows, also builds and runs on Linux. It uses GPUI's own Linux platform (`gpui_platform_linux` 0.3.0) with Wayland or X11 and draws through wgpu, normally on Vulkan.
 
 The main window, device list, pairing, connection management, independent terminals, remote video and audio work. The local Host panel starts an optional foreground Host for pairing and independent terminals. It keeps a separate identity under the client profile in Host/. Closing DeskPane stops the Host. Desktop sharing still requires explicit consent via the Host command line. There is no Linux tray.
 
@@ -27,6 +27,8 @@ The program links only glibc. libxkbcommon, libwayland-client, libxcb, Vulkan an
 ```text
 deskpane: cannot open a window: neither WAYLAND_DISPLAY nor DISPLAY is set. Use deskpane-host for a Host without a desktop.
 ```
+
+Setting `GPUI_HEADLESS`, or its older name `ZED_HEADLESS`, to any value including an empty one also makes the application exit this way, even when a display is available. It never runs with an invisible window.
 
 Two dependencies were changed for this. `client-gpui/vendor/xkbcommon` is the `xkbcommon` crate with its functions loaded by `dlopen` (see `DESKPANE.md` there), and the build enables x11rb's `dl-libxcb` and fontconfig's `RUST_FONTCONFIG_DLOPEN` (in `client-gpui/.cargo/config.toml`). After a dependency update, check that nothing else is linked:
 

@@ -4,7 +4,7 @@ pub mod d3d11_nv12;
 /// Target YCbCr color matrix for BGRA -> NV12 Full-Range (`420f`) GPU conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorMatrix {
-    /// BT.601 Full-Range (`420f`): exact inverse of `gpui-pre-apple`'s hardcoded BT.601 Metal shader
+    /// BT.601 Full-Range (`420f`): exact inverse of `gpui_platform_apple`'s hardcoded BT.601 Metal shader
     /// for 100% color-accurate RGB text/UI reproduction without forking `gpui-kit`.
     #[default]
     Bt601FullRange,

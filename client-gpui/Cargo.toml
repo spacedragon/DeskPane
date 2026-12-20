@@ -15,7 +15,7 @@ tempfile = "3"
 deskpane-iroh = { path = "../host/crates/deskpane-iroh" }
 deskpane-host = { path = "../host/crates/deskpane-host" }
 deskpane-media-win = { path = "../host/crates/deskpane-media-win" }
-gpui-kit = "0.13.0"
+gpui-kit = "=1.0.0"
 deskpane-protocol = { path = "../host/crates/deskpane-protocol" }
 async-channel = "2.5"
 parking_lot = "0.12"
@@ -37,12 +37,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle = "0.6"
-gpui_apple = { package = "gpui-pre-apple", version = "=0.3.16" }
+gpui_apple = { package = "gpui_platform_apple", version = "=0.3.0" }
 objc2-core-foundation = { version = "0.3.2", default-features = false }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 
 [target.'cfg(windows)'.dependencies]
-gpui_d3d11 = { package = "gpui-pre-d3d11", version = "=0.3.16" }
+gpui_d3d11 = { package = "gpui_renderer_d3d11", version = "=0.3.0" }
 image = { version = "0.25", default-features = false }
 mousiki = "0.2.1"
 raw-window-handle = "0.6"
@@ -71,8 +71,8 @@ windows = { version = "0.62", features = [
 # start without any window system libraries (see vendor/xkbcommon/DESKPANE.md).
 x11rb = { version = "0.13", default-features = false, features = ["dl-libxcb"] }
 libc = "0.2"
-gpui_linux = { package = "gpui-pre-linux", version = "=0.3.16" }
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
+gpui_linux = { package = "gpui_platform_linux", version = "=0.3.0" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 # Software H.264 decoding, built from the bundled Cisco source.
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
 image = { version = "0.25", default-features = false }
@@ -80,14 +80,14 @@ image = { version = "0.25", default-features = false }
 mousiki = "0.2.1"
 
 [dev-dependencies]
-gpui-pre = { version = "0.3.16", default-features = false, features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 noq = { version = "1.7", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
 iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
 
 [patch.crates-io]
-gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
-gpui-pre-d3d11 = { path = "vendor/gpui-pre-d3d11" }
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 xkbcommon = { path = "vendor/xkbcommon" }
-gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
-gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

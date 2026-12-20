@@ -4,7 +4,7 @@
 //! server or over SSH. GPUI would then either fall back to an invisible
 //! headless platform, where the application waits for nothing, or panic when
 //! the display server cannot be reached. This check makes the same choice of
-//! display server as GPUI 0.3.16 and bounds the real connection
+//! display server as GPUI 0.3.0 and bounds the real connection
 //! including the display server handshake.
 
 use std::ffi::{CStr, OsString, c_void};
@@ -15,12 +15,17 @@ enum Server {
     X11,
 }
 
+/// Variables that ask for a headless application, even when empty. GPUI reads
+/// `GPUI_HEADLESS`. `ZED_HEADLESS` is its name before GPUI 0.3.0, which GPUI now
+/// ignores. It still refuses a window here, so existing setups keep working.
+const HEADLESS: [&str; 2] = ["GPUI_HEADLESS", "ZED_HEADLESS"];
+
 /// The display server GPUI will connect to, from `gpui_linux::current_platform`
-/// and `select_backend`: `ZED_HEADLESS` in any form means headless, then a
-/// non-empty `WAYLAND_DISPLAY` means Wayland and a non-empty `DISPLAY` X11.
+/// and `select_backend`: a [`HEADLESS`] variable means none, then a non-empty
+/// `WAYLAND_DISPLAY` means Wayland and a non-empty `DISPLAY` X11.
 fn choose(var: impl Fn(&str) -> Option<OsString>) -> Result<Server, String> {
-    if var("ZED_HEADLESS").is_some() {
-        return Err("ZED_HEADLESS is set, which makes GPUI headless".into());
+    if let Some(name) = HEADLESS.into_iter().find(|name| var(name).is_some()) {
+        return Err(format!("{name} is set, which asks for no window"));
     }
     let set = |name| var(name).is_some_and(|value| !value.is_empty());
     if set("WAYLAND_DISPLAY") {
@@ -64,7 +69,7 @@ pub fn refuse(reason: &str) -> ! {
     std::process::exit(1)
 }
 
-/// GPUI 0.3.16 panics in connect_initially on a failed registry or X11
+/// GPUI 0.3.0 panics in connect_initially on a failed registry or X11
 /// handshake. Leave inherited sockets entirely to GPUI, and handle failure
 /// on the startup thread even in builds with panic=abort.
 pub fn begin() -> impl FnOnce() {
@@ -140,11 +145,14 @@ mod tests {
     }
 
     #[test]
-    fn zed_headless_wins_even_when_empty() {
-        for value in ["", "1"] {
-            let reason =
-                with(&[("ZED_HEADLESS", value), ("WAYLAND_DISPLAY", "wayland-0")]).unwrap_err();
-            assert!(reason.contains("ZED_HEADLESS"), "{reason}");
+    fn headless_variables_win_even_when_empty() {
+        for name in ["GPUI_HEADLESS", "ZED_HEADLESS"] {
+            for value in ["", "1"] {
+                for display in [("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")] {
+                    let reason = with(&[(name, value), display]).unwrap_err();
+                    assert!(reason.contains(name), "{reason}");
+                }
+            }
         }
     }
 
