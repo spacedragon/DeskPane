@@ -134,8 +134,8 @@ impl EncoderConfig {
         }
         let blocks = u64::from(self.width.div_ceil(16)) * u64::from(self.height.div_ceil(16));
         let level = match blocks * u64::from(self.fps) {
-            ..=245_760 => 25_000_000, // 4
-            ..=522_240 => 62_500_000, // 4.2
+            0..=245_760 => 25_000_000,       // 4
+            245_761..=522_240 => 62_500_000, // 4.2
             _ => MAX_BITRATE_BPS,
         };
         level.min(hevc / 2 * 3)
