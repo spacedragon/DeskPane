@@ -1269,6 +1269,15 @@ async fn handle_control_session<S>(
             q.control(active);
         }
     };
+    // Input pauses while the displays change, so that a moved or resized
+    // display never receives input meant for the old layout. The visitor
+    // keeps control of the virtual display meanwhile: the change may be the
+    // virtual display itself, or a monitor coming back next to it.
+    let pause_input_for_display_change = || {
+        if let Some(session) = runtime.desktop_session.lock().unwrap().as_mut() {
+            session.control(false, Instant::now());
+        }
+    };
     publish_control(host_control_enabled && control_confirmed);
     let mut control_paused_for_display_change = false;
     let mut last_activity = Instant::now();
@@ -1852,6 +1861,11 @@ async fn handle_control_session<S>(
                                 if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
                             }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
+                            if control_paused_for_display_change {
+                                if let Some(q) = virtual_requests.as_ref() {
+                                    q.control(enabled && client_control_active && control_confirmed);
+                                }
+                            }
                             if !enabled {
                                 slot_guard.held.release_all(desktop.as_ref());
                             }
@@ -1897,7 +1911,7 @@ async fn handle_control_session<S>(
                                     selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
                                     layout_revision += 1;
                                     control_paused_for_display_change = true;
-                                    publish_control(false);
+                                    pause_input_for_display_change();
                                     slot_guard.held.release_all(desktop.as_ref());
                                     outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                                         active: false,
@@ -1963,7 +1977,7 @@ async fn handle_control_session<S>(
                         selected_display_id = resolve_selected_display_id(&displays, preferred.as_deref());
                         layout_revision += 1;
                         control_paused_for_display_change = true;
-                        publish_control(false);
+                        pause_input_for_display_change();
                         slot_guard.held.release_all(desktop.as_ref());
                         outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                             active: false,

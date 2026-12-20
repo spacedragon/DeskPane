@@ -69,6 +69,7 @@ impl Default for State {
                 refresh_millihz: 60_000,
                 primary: true,
                 cloned: false,
+                hardware: Some(true),
             }],
             next_gdi: 46,
             ours: None,
@@ -109,6 +110,7 @@ impl State {
                 refresh_millihz: 60_000,
                 primary: true,
                 cloned: false,
+                hardware: Some(true),
             }],
             ..Self::default()
         }
@@ -122,9 +124,10 @@ impl State {
         self.next_gdi += 11;
         // Without a monitor, the display replaces the fallback output and
         // becomes the main display. The fallback does not come back.
-        let alone = !self.physical.iter().any(Output::is_monitor);
+        let alone = !self.physical.iter().any(|o| o.is_monitor() && o.hardware != Some(false));
         if alone {
-            self.physical.clear();
+            // Only the fallback goes; virtual displays of others stay.
+            self.physical.retain(Output::is_monitor);
         }
         self.ours = Some(Output {
             id,
@@ -137,6 +140,7 @@ impl State {
             refresh_millihz: 60_000,
             primary: self.becomes_primary || alone,
             cloned: false,
+            hardware: Some(false),
         });
         if self.moves_others {
             for o in &mut self.physical {

@@ -25,6 +25,7 @@ fn monitor() -> Output {
         refresh_millihz: 60_000,
         primary: true,
         cloned: false,
+        hardware: Some(true),
     }
 }
 
@@ -601,6 +602,7 @@ fn shared() -> MockBackend {
             refresh_millihz: 60_000,
             primary: false,
             cloned: false,
+            hardware: Some(false),
         });
         s.offered = vec![DisplayMode::new(1920, 1080, 60), DisplayMode::new(2560, 1440, 60)];
     })
@@ -1002,4 +1004,85 @@ fn a_recorded_only_display_survives_a_stop_of_a_run_that_never_held_it() {
     m.shutdown();
     assert!(!mock.state().enabled);
     assert!(!ledger.get().enabled);
+}
+
+/// Another program's virtual display, such as GameViewer's when its remote
+/// view connects: on a software adapter, with a monitor of its own.
+fn virtual_monitor(hardware: Option<bool>) -> Output {
+    Output {
+        id: "DISPLAY7".into(),
+        device_path: r"\\?\DISPLAY#GVD0001#1&2b3c4d5e&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+        ours: false,
+        x: 1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        refresh_millihz: 60_000,
+        primary: false,
+        cloned: false,
+        hardware,
+    }
+}
+
+#[test]
+fn virtual_displays_of_other_programs_never_end_the_only_display() {
+    // Known virtual, and unknown kind: neither counts as a real monitor.
+    for hardware in [Some(false), None] {
+        let mock = headless();
+        let mut m = manager(&mock);
+        let t = Instant::now();
+        m.request_in("mac", 1, Some(DisplayMode::new(1920, 1080, 60)), t);
+        m.release_session("mac", 1, t);
+        m.tick(t + GRACE);
+        assert!(mock.state().enabled, "kept");
+        // It appears, stays, and goes again: DeskPane's display stays, and
+        // the other display is left as it is.
+        mock.state().physical.push(virtual_monitor(hardware));
+        for s in 1..20 {
+            assert!(m.tick(t + GRACE + Duration::from_secs(s)).is_none(), "{hardware:?}");
+        }
+        assert!(mock.state().enabled, "{hardware:?}");
+        assert!(mock.state().mode_sets.iter().all(|(id, _)| id != "DISPLAY7"));
+        assert_eq!(mock.state().physical, vec![virtual_monitor(hardware)]);
+        // Still refused for removal: the virtual display is no real monitor.
+        let s = m.request("mac", None, t + GRACE * 2);
+        assert_eq!(s.reason.as_deref(), Some(reason::ONLY_DISPLAY), "{hardware:?}");
+        mock.state().physical.clear();
+        assert!(m.tick(t + GRACE * 3).is_none());
+        assert!(mock.state().enabled);
+        // It survives a stop and is taken over again.
+        m.shutdown();
+        assert!(mock.state().enabled);
+    }
+}
+
+#[test]
+fn an_output_of_unknown_kind_counts_as_a_monitor_when_adding() {
+    // Might be a real monitor: the display must not take its place.
+    let mock = MockBackend::with(|s| s.physical[0].hardware = None);
+    let mut m = manager(&mock);
+    let s = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+    assert!(!mock.state().ours.as_ref().unwrap().primary);
+    // And making it the main display is a layout change, as with a monitor.
+    let mock = MockBackend::with(|s| {
+        s.physical[0].hardware = None;
+        s.becomes_primary = true;
+    });
+    let mut m = manager(&mock);
+    let s = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    assert_eq!(s.reason.as_deref(), Some(reason::LAYOUT_CHANGED), "{s:?}");
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn only_a_virtual_display_next_to_ours_still_lets_ours_be_the_main_display() {
+    // GameViewer's display is there, but no monitor: still a computer
+    // without a monitor.
+    let mock = headless();
+    mock.state().physical = vec![virtual_monitor(Some(false))];
+    let mut m = manager(&mock);
+    let s = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+    assert_eq!(mock.state().physical, vec![virtual_monitor(Some(false))], "left as it was");
 }

@@ -40,6 +40,17 @@ pub fn adapter_path_matches(adapter_path: &str, instance_id: &str) -> bool {
     adapter_path.to_ascii_uppercase().starts_with(&wanted)
 }
 
+/// Whether an adapter path names a hardware adapter. Software adapters,
+/// such as indirect display drivers of virtual displays, are enumerated by
+/// Windows under `ROOT` or as software devices (`SWD`). `None` if the path
+/// could not be read.
+pub fn hardware_adapter(adapter_path: &str) -> Option<bool> {
+    let path = adapter_path.to_ascii_uppercase();
+    let rest = path.strip_prefix(r"\\?\")?;
+    let bus = rest.split('#').next().filter(|b| !b.is_empty())?;
+    Some(!matches!(bus, "ROOT" | "SWD"))
+}
+
 fn millihz(num: u32, den: u32) -> u32 {
     if den == 0 {
         0
@@ -206,10 +217,12 @@ pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure>
                 })
                 .count();
             let gdi = from_wide(&source.viewGdiDeviceName);
+            let adapter = adapter_path(p);
             out.push(Output {
                 id: gdi.trim_start_matches(r"\\.\").to_owned(),
                 device_path: from_wide(&target.monitorDevicePath),
-                ours: instance_id.is_some_and(|id| adapter_path_matches(&adapter_path(p), id)),
+                ours: instance_id.is_some_and(|id| adapter_path_matches(&adapter, id)),
+                hardware: hardware_adapter(&adapter),
                 x,
                 y,
                 width: w,
@@ -451,6 +464,18 @@ mod tests {
         assert_ne!(after, before);
         assert_eq!(saved.as_ref(), Some(&owned));
         assert_eq!(display_driver::sha256_hex(&after), owned.config.as_ref().unwrap().sha256);
+    }
+
+    #[test]
+    fn virtual_displays_are_told_apart_by_their_adapter() {
+        // As read on the test computer, and the usual forms of GPUs.
+        assert_eq!(hardware_adapter(r"\\?\ROOT#MttVDD#0000#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(false));
+        assert_eq!(hardware_adapter(r"\\?\ROOT#DISPLAY#0000#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(false));
+        assert_eq!(hardware_adapter(r"\\?\SWD#RemoteDisplayEnum#1&2#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(false));
+        assert_eq!(hardware_adapter(r"\\?\PCI#VEN_10DE&DEV_2684&SUBSYS_00000000&REV_A1#4&1#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(true));
+        assert_eq!(hardware_adapter(r"\\?\USB#VID_17E9&PID_6000#0#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(true));
+        assert_eq!(hardware_adapter(""), None);
+        assert_eq!(hardware_adapter("garbage"), None);
     }
 
     #[test]

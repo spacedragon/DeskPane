@@ -109,6 +109,12 @@ pub struct Output {
     pub primary: bool,
     /// Shares its source with another path, so it duplicates a display.
     pub cloned: bool,
+    /// Driven by a hardware adapter (PCI, USB) rather than a software one,
+    /// such as the virtual displays of DeskPane, GameViewer and similar
+    /// programs, which Windows creates under `ROOT`. `None` if unknown.
+    /// Windows reports their connector type as HDMI too, so it does not
+    /// tell them apart.
+    pub hardware: Option<bool>,
 }
 
 impl Output {
@@ -125,6 +131,17 @@ impl Output {
     /// soon as any monitor appears, the virtual display included.
     pub fn is_monitor(&self) -> bool {
         !self.device_path.is_empty()
+    }
+
+    /// Possibly a real monitor: everything with a monitor except DeskPane's
+    /// display and known virtual displays.
+    fn may_be_monitor(&self) -> bool {
+        !self.ours && self.is_monitor() && self.hardware != Some(false)
+    }
+
+    /// Certainly a real monitor.
+    fn is_hardware_monitor(&self) -> bool {
+        !self.ours && self.is_monitor() && self.hardware == Some(true)
     }
 
     /// Everything the user would notice if it changed.
@@ -230,6 +247,8 @@ struct Lease {
     /// Kept beyond the grace period because it is the only display, see
     /// `headless`.
     kept: bool,
+    /// Set up, or kept, as the only display: no real monitor to protect.
+    alone: bool,
 }
 
 impl Lease {
@@ -287,10 +306,18 @@ fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplaySta
     }
 }
 
-/// No monitor other than DeskPane's display: Windows shows nothing, or only
-/// a fallback output, which the virtual display replaces.
+/// Nothing that may be a real monitor: Windows shows nothing, a fallback
+/// output, or only virtual displays. Strict, for letting DeskPane's display
+/// become the main display: an output of unknown kind counts as a monitor.
 pub fn headless(outputs: &[Output]) -> bool {
-    !outputs.iter().any(|o| !o.ours && o.is_monitor())
+    !outputs.iter().any(Output::may_be_monitor)
+}
+
+/// A real monitor is certainly there. Only this ends a display kept as the
+/// only display: virtual displays of other programs and outputs of unknown
+/// kind never remove it.
+pub fn monitor_present(outputs: &[Output]) -> bool {
+    outputs.iter().any(Output::is_hardware_monitor)
 }
 
 /// A monitor came back next to the display and Windows kept it as before:
@@ -298,18 +325,21 @@ pub fn headless(outputs: &[Output]) -> bool {
 fn beside_monitor(all: &[Output]) -> bool {
     let ours: Vec<&Output> = all.iter().filter(|o| o.ours).collect();
     matches!(ours.as_slice(), [o] if !o.primary && !o.cloned)
-        && all.iter().any(|o| !o.ours && o.is_monitor() && o.primary)
+        && all.iter().any(|o| o.is_hardware_monitor() && o.primary)
 }
 
 /// `protect` for the layout `all`, read once.
-fn check_layout(all: &[Output], baseline: &[Output]) -> Result<(), Failure> {
+/// `alone`: the display was set up, or kept, as the only display.
+fn check_layout(all: &[Output], baseline: &[Output], alone: bool) -> Result<(), Failure> {
     let (ours, others): (Vec<&Output>, Vec<&Output>) = all.iter().partition(|o| o.ours);
     if ours.len() > 1 {
         return Err(Failure::new(reason::LAYOUT_CHANGED, "more than one display on the adapter"));
     }
-    if headless(baseline) {
+    if alone {
         // Without a monitor there is no layout to keep: the display may be
-        // the only, and so the main, display. It never mirrors.
+        // the only, and so the main, display. It never mirrors. Virtual
+        // displays of other programs may come and go; they are never
+        // changed.
         // A monitor that appears is handled by `tick` once it stays.
         if let Some(o) = ours.iter().find(|o| o.cloned) {
             return Err(Failure::new(reason::LAYOUT_CHANGED, format!("{} mirrors another display", o.id)));
@@ -385,7 +415,7 @@ impl Manager {
         let [output] = ours.as_slice() else {
             return false;
         };
-        if !headless(&all) || output.cloned {
+        if monitor_present(&all) || output.cloned {
             return false;
         }
         tracing::info!(display = %output.id, "keeping the virtual display of an earlier run: it is the only display");
@@ -403,19 +433,21 @@ impl Manager {
             session: 0,
             control: None,
             kept: true,
+            alone: true,
         });
         true
     }
 
     /// Notes whether `all` shows a monitor besides DeskPane's display.
     fn observe(&mut self, all: &[Output], now: Instant) {
-        let h = headless(all);
+        let h = !monitor_present(all);
         if self.presence.is_none_or(|(was, _)| was != h) {
             self.presence = Some((h, now));
         }
     }
 
-    /// Whether the last readings showed `headless` for `presence_confirm`.
+    /// Whether the last readings showed no real monitor (`headless` true)
+    /// or one (false) for `presence_confirm`.
     fn settled(&self, headless: bool, now: Instant) -> bool {
         self.presence
             .is_some_and(|(h, since)| h == headless && now.saturating_duration_since(since) >= self.presence_confirm)
@@ -424,7 +456,7 @@ impl Manager {
     /// DeskPane's display is the only display: removing it would leave
     /// Windows without any, and the Host without anything to show.
     fn only_display(all: &[Output]) -> bool {
-        headless(all) && all.iter().filter(|o| o.ours).count() == 1
+        !monitor_present(all) && all.iter().filter(|o| o.ours).count() == 1
     }
 
     /// What a new visitor can expect, without changing anything.
@@ -577,6 +609,7 @@ impl Manager {
             }
         }
         let baseline: Vec<Output> = all.into_iter().filter(|o| !o.ours).collect();
+        let alone = headless(&baseline);
         let created = !existing;
         if created {
             // Recorded first, so a crash in between still cleans up.
@@ -594,7 +627,7 @@ impl Manager {
             let broken = if created || f.reason == reason::LAYOUT_CHANGED {
                 None
             } else {
-                this.protect(&baseline).err()
+                this.protect(&baseline, alone).err()
             };
             if created || f.reason == reason::LAYOUT_CHANGED || broken.is_some() {
                 this.teardown_or_retry();
@@ -611,7 +644,7 @@ impl Manager {
             Ok(o) => o,
             Err(f) => return Err(undo(self, f, Vec::new())),
         };
-        if let Err(f) = self.protect(&baseline) {
+        if let Err(f) = self.protect(&baseline, alone) {
             return Err(undo(self, f, Vec::new()));
         }
         let mut offered = self.backend.modes(&output.id).unwrap_or_default();
@@ -634,7 +667,7 @@ impl Manager {
                             return Err(undo(self, f, Vec::new()));
                         }
                     };
-                    if let Err(f) = self.protect(&baseline) {
+                    if let Err(f) = self.protect(&baseline, alone) {
                         if !created {
                             self.teardown_or_retry();
                         }
@@ -660,7 +693,7 @@ impl Manager {
         };
         // The layout first: a mode Windows did not apply can still have made
         // the display the main display.
-        if let Err(f) = check_layout(&all, &baseline) {
+        if let Err(f) = check_layout(&all, &baseline, alone) {
             return Err(undo(self, f, offered));
         }
         output = match all.into_iter().find(|o| o.ours) {
@@ -695,6 +728,7 @@ impl Manager {
             session,
             control: None,
             kept: false,
+            alone,
         });
         self.cleanup_retry = None;
         let mut s = self.active(self.lease.as_ref().expect("lease"));
@@ -721,8 +755,8 @@ impl Manager {
 
     /// The main display, the other displays and their arrangement are as
     /// before, and the new display only extends the desktop.
-    fn protect(&mut self, baseline: &[Output]) -> Result<(), Failure> {
-        check_layout(&self.backend.outputs()?, baseline)
+    fn protect(&mut self, baseline: &[Output], alone: bool) -> Result<(), Failure> {
+        check_layout(&self.backend.outputs()?, baseline, alone)
     }
 
     /// Stops DeskPane's adapter if it may still run a display of DeskPane,
@@ -797,7 +831,7 @@ impl Manager {
         let lease = self.lease.as_mut().filter(|l| l.client == client)?;
         lease.released = None;
         lease.session = session;
-        let baseline = lease.baseline.clone();
+        let (baseline, alone) = (lease.baseline.clone(), lease.alone);
         let all = match self.backend.outputs() {
             Ok(all) => all,
             Err(f) => {
@@ -807,7 +841,7 @@ impl Manager {
                 return Some(self.active(self.lease.as_ref()?));
             }
         };
-        if let Err(f) = check_layout(&all, &baseline) {
+        if let Err(f) = check_layout(&all, &baseline, alone) {
             tracing::warn!("the virtual display changed the layout, removing it: {}", f.detail);
             return Some(self.remove(status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED))));
         }
@@ -868,6 +902,7 @@ impl Manager {
                 lease.kept = true;
             }
             lease.baseline = others;
+            lease.alone = true;
         }
         let outputs = match read {
             Ok(o) => o,
@@ -877,7 +912,7 @@ impl Manager {
             }
         };
         let lease = self.lease.as_ref()?;
-        if headless(&lease.baseline) && !headless(&outputs) {
+        if lease.alone && monitor_present(&outputs) {
             if !self.settled(false, now) {
                 // Wait until the monitor stays.
                 return None;
@@ -890,6 +925,7 @@ impl Manager {
                 let lease = self.lease.as_mut()?;
                 lease.baseline = outputs.iter().filter(|o| !o.ours).cloned().collect();
                 lease.kept = false;
+                lease.alone = false;
             } else {
                 tracing::info!("a monitor was connected, removing the virtual display so Windows restores its layout");
                 return Some(self.remove(status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED))));
@@ -918,9 +954,9 @@ impl Manager {
         if returned {
             lease.restores = 0;
         }
-        let baseline = lease.baseline.clone();
+        let (baseline, alone) = (lease.baseline.clone(), lease.alone);
         if returned || renamed {
-            if let Some(s) = self.revalidate(&baseline) {
+            if let Some(s) = self.revalidate(&baseline, alone) {
                 return Some(s);
             }
         }
@@ -941,7 +977,7 @@ impl Manager {
                         lease.output = again;
                         changed = true;
                     }
-                    if let Some(s) = self.revalidate(&baseline) {
+                    if let Some(s) = self.revalidate(&baseline, alone) {
                         return Some(s);
                     }
                 }
@@ -956,8 +992,8 @@ impl Manager {
 
     /// Removes the display if the layout no longer matches `baseline`, after
     /// Windows brought the display back or its mode was restored.
-    fn revalidate(&mut self, baseline: &[Output]) -> Option<VirtualDisplayStatus> {
-        let f = self.protect(baseline).err()?;
+    fn revalidate(&mut self, baseline: &[Output], alone: bool) -> Option<VirtualDisplayStatus> {
+        let f = self.protect(baseline, alone).err()?;
         tracing::warn!("the virtual display changed the layout, removing it: {}", f.detail);
         Some(self.remove(status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED))))
     }
