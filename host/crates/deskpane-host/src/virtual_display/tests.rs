@@ -102,7 +102,7 @@ fn reconnect_finds_the_renamed_display_and_restores_its_mode() {
     assert_eq!(s.display_id.as_deref(), Some("DISPLAY57"));
     assert!(s.actual.unwrap().matches(&mode), "{s:?}");
     // The visitor comes back within the grace period and gets it again.
-    let back = m.resume("mac", 0).expect("kept");
+    let back = m.resume("mac", 0, Instant::now()).expect("kept");
     assert_eq!(back.display_id.as_deref(), Some("DISPLAY57"));
     assert!(m.tick(start + Duration::from_secs(120)).is_none());
     assert!(mock.state().enabled);
@@ -166,7 +166,7 @@ fn another_visitor_leaving_does_not_start_the_grace_period() {
     m.release("someone-else", t);
     assert!(m.tick(t + GRACE * 2).is_none());
     assert!(mock.state().enabled);
-    assert!(m.resume("someone-else", 0).is_none());
+    assert!(m.resume("someone-else", 0, Instant::now()).is_none());
 }
 
 #[test]
@@ -210,11 +210,201 @@ fn file_ledger_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("virtual_display.json");
     let mut ledger = FileLedger(path.clone());
-    assert!(!ledger.enabled());
+    assert!(!ledger.enabled().unwrap());
     ledger.record(true).unwrap();
-    assert!(FileLedger(path.clone()).enabled());
+    assert!(FileLedger(path.clone()).enabled().unwrap());
     ledger.record(false).unwrap();
-    assert!(!FileLedger(path).enabled());
+    assert!(!FileLedger(path.clone()).enabled().unwrap());
+    // Content that cannot be read never counts as off.
+    std::fs::write(&path, b"{\"enab").unwrap();
+    assert!(FileLedger(path.clone()).enabled().is_err());
+    std::fs::write(&path, b"{}").unwrap();
+    assert!(FileLedger(path).enabled().is_err());
+}
+
+/// A record that can be made unreadable or unwritable for a few calls.
+#[derive(Clone, Default)]
+struct FlakyLedger(Arc<Mutex<FlakyState>>);
+
+#[derive(Default)]
+struct FlakyState {
+    enabled: bool,
+    unreadable: u32,
+    unwritable: u32,
+}
+
+impl FlakyLedger {
+    fn get(&self) -> std::sync::MutexGuard<'_, FlakyState> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl Ledger for FlakyLedger {
+    fn enabled(&mut self) -> io::Result<bool> {
+        let mut s = self.get();
+        if s.unreadable > 0 {
+            s.unreadable -= 1;
+            return Err(io::Error::other("record unreadable"));
+        }
+        Ok(s.enabled)
+    }
+
+    fn record(&mut self, enabled: bool) -> io::Result<()> {
+        let mut s = self.get();
+        if s.unwritable > 0 {
+            s.unwritable -= 1;
+            return Err(io::Error::other("record unwritable"));
+        }
+        s.enabled = enabled;
+        Ok(())
+    }
+}
+
+#[test]
+fn an_unreadable_record_at_startup_is_cleaned_up_once_it_can_be_read() {
+    let mock = MockBackend::with(|s| s.enabled = true);
+    mock.state().appear();
+    let ledger = FlakyLedger::default();
+    {
+        let mut l = ledger.get();
+        l.enabled = true;
+        // Temporarily inaccessible: neither read nor written.
+        l.unreadable = 1;
+        l.unwritable = 1;
+    }
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    m.appear_timeout = Duration::from_millis(0);
+    assert!(m.recover().is_err(), "nothing is confirmed yet");
+    let s = m.current();
+    assert_eq!(s.reason.as_deref(), Some(reason::CLEANUP_PENDING), "{s:?}");
+    assert!(ledger.get().enabled, "the record still holds the display");
+    let s = m.tick(Instant::now() + CLEANUP_RETRY).expect("retried");
+    assert_eq!(s.state, VirtualDisplayState::Off, "{s:?}");
+    assert!(!mock.state().enabled);
+    assert!(!ledger.get().enabled);
+    assert_eq!(m.current().state, VirtualDisplayState::Off);
+    assert!(m.tick(Instant::now() + CLEANUP_RETRY * 3).is_none());
+}
+
+#[test]
+fn an_unreadable_record_is_never_taken_as_a_display_that_is_off() {
+    // At startup, with the adapter still on.
+    let mock = MockBackend::with(|s| s.enabled = true);
+    mock.state().appear();
+    let ledger = FlakyLedger::default();
+    ledger.get().unreadable = 1;
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    assert!(m.recover().unwrap());
+    assert!(!mock.state().enabled, "stopped although the record could not tell");
+    assert!(!ledger.get().enabled);
+    assert_eq!(ledger.get().unreadable, 0);
+
+    // With the adapter off already, nothing is switched; the record is
+    // rewritten so it can be read again.
+    let mock = MockBackend::default();
+    let ledger = FlakyLedger::default();
+    ledger.get().unreadable = 1;
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    assert!(m.recover().unwrap());
+    assert!(mock.state().toggles.is_empty());
+
+    // While a display is in use, its removal does not depend on the record.
+    let mock = MockBackend::default();
+    let ledger = FlakyLedger::default();
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    m.appear_timeout = Duration::from_millis(0);
+    let t = Instant::now();
+    assert_eq!(m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), t).state, VirtualDisplayState::Active);
+    ledger.get().unreadable = 1;
+    let s = m.request("mac", None, t);
+    assert_eq!(s.state, VirtualDisplayState::Off, "{s:?}");
+    assert!(!mock.state().enabled);
+    assert!(!ledger.get().enabled);
+}
+
+#[test]
+fn a_request_is_refused_while_the_record_cannot_be_read() {
+    let mock = MockBackend::default();
+    let ledger = FlakyLedger::default();
+    ledger.get().unreadable = 1;
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    m.appear_timeout = Duration::from_millis(0);
+    let s = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    assert_eq!(s.state, VirtualDisplayState::Failed, "{s:?}");
+    assert!(mock.state().toggles.is_empty());
+    assert!(!ledger.get().enabled);
+}
+
+#[test]
+fn a_reconnect_never_reports_a_display_that_disappeared_as_active() {
+    let mock = MockBackend::default();
+    let mut m = manager(&mock);
+    let t = Instant::now();
+    let mode = DisplayMode::new(1920, 1080, 60);
+    assert_eq!(m.request_in("mac", 1, Some(mode), t).state, VirtualDisplayState::Active);
+    m.release("mac", t);
+    // Gone between the disconnect and the reconnect, unseen by `tick`.
+    mock.state().ours = None;
+    let s = m.resume("mac", 2, t + Duration::from_secs(1)).expect("kept");
+    assert_eq!(s.state, VirtualDisplayState::Starting, "{s:?}");
+    assert_eq!(s.display_id, None);
+    assert_eq!(s.actual, None);
+    // Back under a new name: reported under that one.
+    mock.state().appear();
+    let s = m.tick(t + Duration::from_secs(2)).expect("changed");
+    assert_eq!(s.state, VirtualDisplayState::Active);
+    assert_eq!(s.display_id.as_deref(), Some("DISPLAY57"));
+    // Never back: given up as lost.
+    mock.state().ours = None;
+    let s = m.resume("mac", 3, t + Duration::from_secs(3)).expect("kept");
+    assert_eq!(s.state, VirtualDisplayState::Starting);
+    let s = m.tick(t + Duration::from_secs(3) + LOST_AFTER).expect("lost");
+    assert_eq!(s.reason.as_deref(), Some(reason::LOST), "{s:?}");
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn a_reconnect_reports_a_renumbered_display_under_its_new_name() {
+    let mock = MockBackend::default();
+    let mut m = manager(&mock);
+    let t = Instant::now();
+    let s = m.request_in("mac", 1, Some(DisplayMode::new(1920, 1080, 60)), t);
+    assert_eq!(s.display_id.as_deref(), Some("DISPLAY46"));
+    m.release("mac", t);
+    mock.state().bounce();
+    let s = m.resume("mac", 2, t).expect("kept");
+    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+    assert_eq!(s.display_id.as_deref(), Some("DISPLAY57"));
+    // A second display on the adapter is never reported as the one.
+    let mut extra = mock.state().ours.clone().unwrap();
+    extra.id = "DISPLAY99".into();
+    extra.x += 1920;
+    mock.state().physical.push(extra);
+    let s = m.resume("mac", 3, t).expect("answered");
+    assert_eq!(s.reason.as_deref(), Some(reason::LAYOUT_CHANGED), "{s:?}");
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn a_display_that_disappears_after_a_mode_change_is_not_reported_active() {
+    // A new display: removed.
+    let mock = MockBackend::with(|s| s.vanishes_after_mode = true);
+    let mut m = manager(&mock);
+    let t = Instant::now();
+    let s = m.request("mac", Some(DisplayMode::new(2560, 1440, 120)), t);
+    assert_eq!(s.state, VirtualDisplayState::Failed, "{s:?}");
+    assert_eq!(s.display_id, None);
+    assert!(!mock.state().enabled);
+
+    // The display of an earlier request: no longer reported under its name.
+    let mock = MockBackend::default();
+    let mut m = manager(&mock);
+    assert_eq!(m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), t).state, VirtualDisplayState::Active);
+    mock.state().vanishes_after_mode = true;
+    let s = m.request("mac", Some(DisplayMode::new(2560, 1440, 120)), t);
+    assert_eq!(s.state, VirtualDisplayState::Failed, "{s:?}");
+    assert_eq!(s.display_id, None);
+    assert_eq!(s.reason.as_deref(), Some(reason::MODE_FAILED));
 }
 
 #[test]
@@ -504,7 +694,7 @@ fn a_reconnect_that_finds_a_broken_layout_removes_the_display() {
     m.release("mac", Instant::now());
     // Meanwhile the display became the main display.
     mock.state().ours.as_mut().unwrap().primary = true;
-    let back = m.resume("mac", 7).expect("an answer");
+    let back = m.resume("mac", 7, Instant::now()).expect("an answer");
     assert_eq!((back.state, back.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED)));
     assert!(!mock.state().enabled);
 }
@@ -549,7 +739,7 @@ fn the_end_of_an_older_session_does_not_release_a_display_taken_back() {
     let mut m = manager(&mock);
     m.grace = Duration::ZERO;
     m.request_in("mac", 1, Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
-    assert!(m.resume("mac", 2).is_some());
+    assert!(m.resume("mac", 2, Instant::now()).is_some());
     m.release_session("mac", 1, Instant::now());
     assert!(m.tick(Instant::now()).is_none_or(|s| s.state == VirtualDisplayState::Active));
     assert!(mock.state().enabled, "session 2 is responsible now");

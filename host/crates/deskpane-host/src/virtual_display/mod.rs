@@ -152,7 +152,9 @@ pub trait Backend: Send {
 /// Remembers across crashes that DeskPane started its adapter, so that the
 /// next agent can remove a display that nobody uses any more.
 pub trait Ledger: Send {
-    fn enabled(&mut self) -> bool;
+    /// Whether DeskPane's display was left on. An error means the record
+    /// cannot tell, which never counts as off.
+    fn enabled(&mut self) -> io::Result<bool>;
     fn record(&mut self, enabled: bool) -> io::Result<()>;
 }
 
@@ -160,11 +162,17 @@ pub trait Ledger: Send {
 pub struct FileLedger(pub PathBuf);
 
 impl Ledger for FileLedger {
-    fn enabled(&mut self) -> bool {
-        std::fs::read(&self.0)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|v| v["enabled"].as_bool() == Some(true))
+    fn enabled(&mut self) -> io::Result<bool> {
+        let bytes = match std::fs::read(&self.0) {
+            Ok(b) => b,
+            // Never written: no display was ever started.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        v["enabled"]
+            .as_bool()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no enabled field"))
     }
 
     fn record(&mut self, enabled: bool) -> io::Result<()> {
@@ -178,8 +186,8 @@ impl Ledger for FileLedger {
 pub struct MemoryLedger(pub bool);
 
 impl Ledger for MemoryLedger {
-    fn enabled(&mut self) -> bool {
-        self.0
+    fn enabled(&mut self) -> io::Result<bool> {
+        Ok(self.0)
     }
 
     fn record(&mut self, enabled: bool) -> io::Result<()> {
@@ -247,6 +255,28 @@ fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplaySta
     }
 }
 
+/// `protect` for the layout `all`, read once.
+fn check_layout(all: &[Output], baseline: &[Output]) -> Result<(), Failure> {
+    let (ours, others): (Vec<&Output>, Vec<&Output>) = all.iter().partition(|o| o.ours);
+    if ours.len() > 1 {
+        return Err(Failure::new(reason::LAYOUT_CHANGED, "more than one display on the adapter"));
+    }
+    if let Some(o) = ours.iter().find(|o| o.primary || o.cloned) {
+        return Err(Failure::new(
+            reason::LAYOUT_CHANGED,
+            format!("the new display is primary={} cloned={}", o.primary, o.cloned),
+        ));
+    }
+    let mut before: Vec<_> = baseline.iter().map(Output::placement).collect();
+    let mut after: Vec<_> = others.iter().map(|o| o.placement()).collect();
+    before.sort();
+    after.sort();
+    if before != after {
+        return Err(Failure::new(reason::LAYOUT_CHANGED, format!("{before:?} became {after:?}")));
+    }
+    Ok(())
+}
+
 impl Manager {
     pub fn new(backend: Box<dyn Backend>, ledger: Box<dyn Ledger>) -> Self {
         Self {
@@ -265,11 +295,13 @@ impl Manager {
 
     /// Removes a display left behind by an agent that ended without cleanup.
     pub fn recover(&mut self) -> Result<bool, Failure> {
-        if !self.ledger.enabled() {
-            return Ok(false);
+        let recorded = self.ledger.enabled();
+        match &recorded {
+            Ok(false) => return Ok(false),
+            Ok(true) => tracing::warn!("removing the virtual display of an earlier run"),
+            Err(_) => {}
         }
-        tracing::warn!("removing the virtual display of an earlier run");
-        if let Err(f) = self.teardown() {
+        if let Err(f) = self.teardown_as(recorded) {
             self.cleanup_retry = Some(Instant::now() + CLEANUP_RETRY);
             return Err(f);
         }
@@ -290,7 +322,7 @@ impl Manager {
             Ok(Adapter::Broken) => status(VirtualDisplayState::Unavailable, Some(reason::DRIVER_BROKEN)),
             Ok(Adapter::Disabled) => status(VirtualDisplayState::Off, None),
             // Started by hand, so it is not a display of this application.
-            Ok(Adapter::Enabled) if !self.ledger.enabled() => {
+            Ok(Adapter::Enabled) if !matches!(self.ledger.enabled(), Ok(true)) => {
                 status(VirtualDisplayState::Unavailable, Some(reason::IN_USE))
             }
             Ok(Adapter::Enabled) => status(VirtualDisplayState::Off, None),
@@ -387,13 +419,14 @@ impl Manager {
         now: Instant,
     ) -> Result<VirtualDisplayStatus, (Failure, Vec<DisplayMode>)> {
         let plain = |f: Failure| (f, Vec::new());
-        let existing = self.lease.is_some() && self.ledger.enabled();
+        let recorded = self.ledger.enabled().map_err(|e| plain(e.into()))?;
+        let existing = self.lease.is_some() && recorded;
         if !existing {
             match self.backend.adapter().map_err(plain)? {
                 Adapter::Missing => return Err(plain(Failure::new(reason::DRIVER_MISSING, "no adapter"))),
                 Adapter::Foreign => return Err(plain(Failure::new(reason::DRIVER_FOREIGN, "foreign adapter"))),
                 Adapter::Broken => return Err(plain(Failure::new(reason::DRIVER_BROKEN, "adapter problem"))),
-                Adapter::Enabled if !self.ledger.enabled() => {
+                Adapter::Enabled if !recorded => {
                     return Err(plain(Failure::new(reason::IN_USE, "adapter started outside DeskPane")))
                 }
                 Adapter::Enabled | Adapter::Disabled => {}
@@ -483,18 +516,29 @@ impl Manager {
         if let Err(f) = self.backend.set_mode(&output.id, mode) {
             return Err(undo(self, Failure::new(reason::MODE_FAILED, f.detail), offered));
         }
+        // One fresh reading decides the layout and what is reported.
         let all = match self.backend.outputs() {
             Ok(all) => all,
             Err(f) => return Err(undo(self, f, offered)),
         };
-        if let Some(now_ours) = all.iter().find(|o| o.ours) {
-            output = now_ours.clone();
-        }
         // The layout first: a mode Windows did not apply can still have made
         // the display the main display.
-        if let Err(f) = self.protect(&baseline) {
+        if let Err(f) = check_layout(&all, &baseline) {
             return Err(undo(self, f, offered));
         }
+        output = match all.into_iter().find(|o| o.ours) {
+            Some(o) => o,
+            None => {
+                let f = Failure::new(reason::MODE_FAILED, "the display disappeared after the mode change");
+                let r = undo(self, f, offered);
+                // A display kept from an earlier request is not reported
+                // under its old name; `tick` finds it again or gives it up.
+                if let Some(lease) = self.lease.as_mut() {
+                    lease.missing_since.get_or_insert(now);
+                }
+                return Err(r);
+            }
+        };
         if !output.actual().matches(&mode) {
             let f = Failure::new(reason::MODE_FAILED, format!("read back {:?}", output.actual()));
             return Err(undo(self, f, offered));
@@ -539,31 +583,39 @@ impl Manager {
     /// The main display, the other displays and their arrangement are as
     /// before, and the new display only extends the desktop.
     fn protect(&mut self, baseline: &[Output]) -> Result<(), Failure> {
-        let all = self.backend.outputs()?;
-        let (ours, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|o| o.ours);
-        if ours.len() > 1 {
-            return Err(Failure::new(reason::LAYOUT_CHANGED, "more than one display on the adapter"));
-        }
-        if let Some(o) = ours.iter().find(|o| o.primary || o.cloned) {
-            return Err(Failure::new(
-                reason::LAYOUT_CHANGED,
-                format!("the new display is primary={} cloned={}", o.primary, o.cloned),
-            ));
-        }
-        let mut before: Vec<_> = baseline.iter().map(Output::placement).collect();
-        let mut after: Vec<_> = others.iter().map(Output::placement).collect();
-        before.sort();
-        after.sort();
-        if before != after {
-            return Err(Failure::new(reason::LAYOUT_CHANGED, format!("{before:?} became {after:?}")));
-        }
-        Ok(())
+        check_layout(&self.backend.outputs()?, baseline)
     }
 
+    /// Stops DeskPane's adapter if it may still run a display of DeskPane,
+    /// and records that it is off. Done only once both succeeded; until then
+    /// the caller keeps the cleanup pending.
     fn teardown(&mut self) -> Result<(), Failure> {
-        self.lease = None;
-        if self.ledger.enabled() {
+        let recorded = self.ledger.enabled();
+        self.teardown_as(recorded)
+    }
+
+    /// `teardown` with the record as just read.
+    fn teardown_as(&mut self, recorded: io::Result<bool>) -> Result<(), Failure> {
+        let held = self.lease.take().is_some();
+        let (stop, rewrite) = match recorded {
+            Ok(recorded) => (held || recorded, held || recorded),
+            Err(e) => {
+                // An unreadable record never shows that the display is off.
+                // The adapter does: only one that is plainly off, absent or
+                // not DeskPane's is left as it is. The record is rewritten
+                // either way, so it can be read again.
+                tracing::warn!("cannot read the virtual display record, cleaning up to be safe: {e}");
+                let off = matches!(
+                    self.backend.adapter(),
+                    Ok(Adapter::Disabled | Adapter::Missing | Adapter::Foreign)
+                );
+                (held || !off, true)
+            }
+        };
+        if stop {
             self.backend.set_enabled(false)?;
+        }
+        if rewrite {
             self.ledger.record(false)?;
         }
         self.cleanup_retry = None;
@@ -589,16 +641,47 @@ impl Manager {
     /// The same visitor is back in session `session`, which becomes
     /// responsible for the display. Returns its display, if any, once the
     /// layout is confirmed; otherwise the display is removed.
-    pub fn resume(&mut self, client: &str, session: u64) -> Option<VirtualDisplayStatus> {
+    ///
+    /// The status comes from one fresh reading of the layout, never from what
+    /// the display was before: a display that disappeared meanwhile is
+    /// reported as starting, without a display ID, until `tick` finds it
+    /// again or gives it up.
+    pub fn resume(&mut self, client: &str, session: u64, now: Instant) -> Option<VirtualDisplayStatus> {
         let lease = self.lease.as_mut().filter(|l| l.client == client)?;
         lease.released = None;
         lease.session = session;
         let baseline = lease.baseline.clone();
-        if let Some(s) = self.revalidate(&baseline) {
-            return Some(s);
+        let all = match self.backend.outputs() {
+            Ok(all) => all,
+            Err(f) => {
+                tracing::warn!("cannot read displays on reconnect: {}", f.detail);
+                let lease = self.lease.as_mut()?;
+                lease.missing_since.get_or_insert(now);
+                return Some(self.active(self.lease.as_ref()?));
+            }
+        };
+        if let Err(f) = check_layout(&all, &baseline) {
+            tracing::warn!("the virtual display changed the layout, removing it: {}", f.detail);
+            return Some(self.remove(status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED))));
         }
-        let lease = self.lease.as_ref()?;
-        Some(self.active(lease))
+        let lease = self.lease.as_mut()?;
+        // At most one, as the layout check confirmed.
+        match all.into_iter().find(|o| o.ours) {
+            Some(found) => {
+                if found.id != lease.output.id {
+                    tracing::info!(from = %lease.output.id, to = %found.id, "the virtual display has a new name");
+                }
+                if lease.missing_since.take().is_some() {
+                    lease.restores = 0;
+                }
+                lease.output = found;
+            }
+            None => {
+                tracing::info!("the virtual display is gone on reconnect, waiting for it");
+                lease.missing_since.get_or_insert(now);
+            }
+        }
+        Some(self.active(self.lease.as_ref()?))
     }
 
     /// Follows the display when Windows renumbers or resets it, restores the
@@ -812,7 +895,7 @@ impl VirtualDisplays {
                 if closed.load(std::sync::atomic::Ordering::SeqCst) {
                     return (m.owner().map(str::to_owned), None);
                 }
-                let s = m.resume(&client, session);
+                let s = m.resume(&client, session, Instant::now());
                 (m.owner().map(str::to_owned), s)
             })
             .await;

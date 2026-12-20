@@ -42,6 +42,8 @@ pub struct State {
     pub ignores_mode: bool,
     /// A mode change makes the display the main display.
     pub primary_after_mode: bool,
+    /// A mode change makes the display disappear.
+    pub vanishes_after_mode: bool,
     /// The next this many attempts to stop the adapter fail.
     pub fail_disable: u32,
     /// Calls to `set_enabled`, for assertions.
@@ -76,6 +78,7 @@ impl Default for State {
             moves_others: false,
             ignores_mode: false,
             primary_after_mode: false,
+            vanishes_after_mode: false,
             fail_disable: 0,
             toggles: Vec::new(),
             mode_sets: Vec::new(),
@@ -213,6 +216,9 @@ impl Backend for MockBackend {
             o.width = mode.width;
             o.height = mode.height;
             o.refresh_millihz = mode.refresh_hz * 1000;
+        }
+        if s.vanishes_after_mode {
+            s.ours = None;
         }
         Ok(())
     }

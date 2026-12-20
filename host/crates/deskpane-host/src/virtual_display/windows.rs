@@ -302,29 +302,72 @@ impl Backend for WindowsBackend {
 
     fn add_mode(&mut self, mode: DisplayMode) -> Result<bool, Failure> {
         let mut owned = self.ownership()?;
-        // Another program's configuration offers what it offers.
-        if owned.shared {
-            return Ok(false);
-        }
-        let Some(config) = owned.config.as_mut() else {
-            return Ok(false);
-        };
-        let bytes = std::fs::read(&config.path).map_err(Failure::from)?;
-        if display_driver::sha256_hex(&bytes) != config.sha256 {
-            tracing::info!("the driver configuration was changed by someone else, leaving it alone");
-            return Ok(false);
-        }
-        let text = String::from_utf8(bytes).map_err(|_| Failure::new(reason::FAILED, "configuration is not UTF-8"))?;
-        let Some(updated) = display_driver::add_mode(&text, mode).map_err(|e| Failure::new(reason::FAILED, e.0))? else {
-            return Ok(false);
-        };
-        let tmp = format!("{}.tmp", config.path);
-        std::fs::write(&tmp, updated.as_bytes()).map_err(Failure::from)?;
-        std::fs::rename(&tmp, &config.path).map_err(Failure::from)?;
-        config.sha256 = display_driver::sha256_hex(updated.as_bytes());
-        driver::save_ownership(&self.state, &owned).map_err(Failure::from)?;
-        Ok(true)
+        let state = self.state.clone();
+        update_config(&mut owned, mode, |o| driver::save_ownership(&state, o))
     }
+}
+
+/// Adds `mode` to the configuration DeskPane wrote, then records its new
+/// digest with `save`. The file and the record always agree afterwards: if
+/// the record cannot be saved, the previous content is put back, so the
+/// recorded digest still matches and later updates are not refused as
+/// changes by someone else.
+fn update_config(
+    owned: &mut Ownership,
+    mode: DisplayMode,
+    save: impl FnOnce(&Ownership) -> std::io::Result<()>,
+) -> Result<bool, Failure> {
+    // Another program's configuration offers what it offers.
+    if owned.shared {
+        return Ok(false);
+    }
+    let Some(config) = owned.config.as_ref() else {
+        return Ok(false);
+    };
+    let path = std::path::Path::new(&config.path).to_owned();
+    let before = std::fs::read(&path).map_err(Failure::from)?;
+    if display_driver::sha256_hex(&before) != config.sha256 {
+        tracing::info!("the driver configuration was changed by someone else, leaving it alone");
+        return Ok(false);
+    }
+    let text = std::str::from_utf8(&before).map_err(|_| Failure::new(reason::FAILED, "configuration is not UTF-8"))?;
+    let Some(updated) = display_driver::add_mode(text, mode).map_err(|e| Failure::new(reason::FAILED, e.0))? else {
+        return Ok(false);
+    };
+    replace_file(&path, updated.as_bytes()).map_err(Failure::from)?;
+    let mut next = owned.clone();
+    if let Some(c) = next.config.as_mut() {
+        c.sha256 = display_driver::sha256_hex(updated.as_bytes());
+    }
+    if let Err(e) = save(&next) {
+        tracing::warn!("cannot record the new configuration, restoring the previous one: {e}");
+        if let Err(r) = replace_file(&path, &before) {
+            tracing::error!("cannot restore the driver configuration {}: {r}", path.display());
+        }
+        return Err(Failure::from(e));
+    }
+    *owned = next;
+    Ok(true)
+}
+
+/// Replaces `path` with `bytes` in one step: the file holds either the old
+/// or the new content, also after a crash.
+fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -339,6 +382,52 @@ mod tests {
         assert!(!adapter_path_matches(path, r"ROOT\MTTVDD\000"));
         assert!(!adapter_path_matches(r"\\?\ROOT#DISPLAY#0000#{x}", r"ROOT\MTTVDD\0000"));
         assert!(!adapter_path_matches("", r"ROOT\MTTVDD\0000"));
+    }
+
+    fn owned_config(dir: &std::path::Path) -> Ownership {
+        let path = dir.join("vdd_settings.xml");
+        let template = "<?xml version='1.0' encoding='utf-8'?>\n<vdd_settings>\n    <monitors>\n        <count>1</count>\n    </monitors>\n    <global>\n        <g_refresh_rate>60</g_refresh_rate>\n    </global>\n    <resolutions>\n    </resolutions>\n</vdd_settings>\n";
+        let text = display_driver::render_config(template).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        Ownership {
+            instance_id: r"ROOT\MTTVDD\0000".into(),
+            driver_version: "test".into(),
+            config: Some(display_driver::OwnedConfig {
+                path: path.display().to_string(),
+                sha256: display_driver::sha256_hex(text.as_bytes()),
+            }),
+            shared: false,
+            token: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_record_of_a_new_mode_restores_the_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut owned = owned_config(dir);
+        let path = PathBuf::from(&owned.config.as_ref().unwrap().path);
+        let before = std::fs::read(&path).unwrap();
+        let recorded = owned.clone();
+        let mode = DisplayMode { width: 1366, height: 768, refresh_hz: 75 };
+
+        let r = update_config(&mut owned, mode, |_| Err(std::io::Error::other("disk full")));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the previous configuration is back");
+        assert_eq!(owned, recorded, "the record is unchanged");
+        assert_eq!(display_driver::sha256_hex(&before), owned.config.as_ref().unwrap().sha256);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "no temporary file is left");
+
+        // The next attempt is not mistaken for someone else's change.
+        let mut saved = None;
+        assert_eq!(update_config(&mut owned, mode, |o| {
+            saved = Some(o.clone());
+            Ok(())
+        }), Ok(true));
+        let after = std::fs::read(&path).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(saved.as_ref(), Some(&owned));
+        assert_eq!(display_driver::sha256_hex(&after), owned.config.as_ref().unwrap().sha256);
     }
 
     #[test]
