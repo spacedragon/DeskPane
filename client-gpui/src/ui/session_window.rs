@@ -1532,6 +1532,7 @@ impl SessionWindowView {
                                         .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                         .flex_1()
                                         .h(px(26.0))
+                                        .text_size(px(12.0))
                                         .rounded(px(6.0))
                                         .flex()
                                         .items_center()
