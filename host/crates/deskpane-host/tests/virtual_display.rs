@@ -177,8 +177,20 @@ async fn reconnect_finds_the_renamed_display_restores_the_mode_and_cleanup_follo
 
     // Windows renumbers the display and resets its mode, as measured.
     host.mock.state().bounce();
-    host.vd.tick().await;
-    let followed = status(&mut client, |s| s.display_id != created.display_id).await;
+    // The control message is handled by the session in its own time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        host.vd.tick().await;
+        if host.mock.state().ours.as_ref().is_some_and(|o| o.actual().matches(&mode)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the mode was not restored");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let followed = status(&mut client, |s| {
+        s.display_id != created.display_id && s.actual.as_ref().is_some_and(|a| a.matches(&mode))
+    })
+    .await;
     assert_ne!(followed.display_id, created.display_id);
     assert!(followed.actual.unwrap().matches(&mode), "{followed:?}");
 
