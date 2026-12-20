@@ -24,6 +24,7 @@ use crate::sync::{
     AvSyncEngine, AvSyncSnapshot, EffectiveSyncMode, ModeClassifier, SyncModePolicy,
     VideoPacingQueue,
 };
+use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
 use crate::model::clipboard::ClipboardSyncController;
 use crate::model::input::InputSessionController;
 use crate::model::state::{
@@ -119,6 +120,10 @@ pub struct AppController {
     prefs: ClientPrefsData,
     media_host_id: Option<String>,
     pub host_video_policy: bool,
+    pub host_limits: HostLimits,
+    /// Refresh rate of the display that shows the session window.
+    display_hz: u32,
+    decoder_limit: DecoderLimit,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
     pub host_scene: bool,
     /// Foreground application on the Host, while its rule can be edited.
@@ -292,6 +297,9 @@ impl AppController {
             prefs: saved_prefs,
             media_host_id: None,
             host_video_policy: false,
+            host_limits: HostLimits::default(),
+            display_hz: DEFAULT_HZ,
+            decoder_limit: DecoderLimit::default(),
             host_scene: false,
             app_scene: None,
             local_pcm: false,
@@ -624,12 +632,57 @@ impl AppController {
 
     pub fn video_policy(&self) -> VideoPolicy {
         let max_mbps = self.session_host_id()
-            .and_then(|id| self.prefs.video_limits_mbps.get(id).copied())
-            .map(|n| n.clamp(VideoPolicy::MIN, VideoPolicy::MAX));
-        VideoPolicy {
-            game: self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            .and_then(|id| self.prefs.video_limits_mbps.get(id).copied());
+        self.host_limits.policy(
+            self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             max_mbps,
+            self.decoder_limit.current(self.target_fps()),
+        )
+    }
+
+    pub fn frame_rate(&self) -> FrameRate {
+        self.session_host_id()
+            .and_then(|id| self.prefs.frame_rates.get(id).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn display_hz(&self) -> u32 {
+        self.display_hz
+    }
+
+    fn target_fps(&self) -> u32 {
+        self.frame_rate().on(self.display_hz)
+    }
+
+    /// The rate the Host reports for the running stream.
+    pub fn effective_fps(&self) -> Option<u32> {
+        self.stream.target_fps().filter(|_| self.network_video_active())
+    }
+
+    pub fn set_frame_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
+        let Some(id) = self.session_host_id().map(str::to_owned) else { return };
+        if rate == FrameRate::Auto {
+            self.prefs.frame_rates.remove(&id);
+        } else {
+            self.prefs.frame_rates.insert(id, rate);
         }
+        self.save_preferences();
+        self.follow_frame_rate();
+        cx.notify();
+    }
+
+    /// The session window moved to another display, or its mode changed.
+    pub fn set_display_hz(&mut self, hz: u32) {
+        if hz != self.display_hz {
+            self.display_hz = hz;
+            self.video_pacer.set_refresh(Duration::from_secs(1) / hz);
+            self.follow_frame_rate();
+        }
+    }
+
+    fn follow_frame_rate(&mut self) {
+        self.decoder_limit.target(self.target_fps());
+        self.send_video_policy();
     }
 
     fn send_video_policy(&self) {
@@ -641,7 +694,7 @@ impl AppController {
     pub fn set_video_limit(&mut self, limit: Option<u16>, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
         match limit {
-            Some(v) => { self.prefs.video_limits_mbps.insert(id, v.clamp(VideoPolicy::MIN, VideoPolicy::MAX)); }
+            Some(v) => { self.prefs.video_limits_mbps.insert(id, v.clamp(VideoPolicy::MIN, self.host_limits.max_mbps)); }
             None => { self.prefs.video_limits_mbps.remove(&id); }
         }
         self.save_preferences();
@@ -1197,6 +1250,11 @@ impl AppController {
                     self.network_video_encoder.as_deref(),
                     self.sync_snapshot,
                 );
+                if let Some((received, decoded)) = self.stream.decoder_load()
+                    && self.decoder_limit.observe(received, decoded)
+                {
+                    self.send_video_policy();
+                }
             }
         }
         // 1. Poll local clipboard every 200ms while connected & enabled.
@@ -1459,6 +1517,7 @@ impl AppController {
                 self.mode_classifier.use_host(self.host_scene);
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
+                self.host_limits = HostLimits::from(&welcome.capabilities);
                 self.host_supports_video_stream =
                     self.desktop_access.available && transport == TransportKind::Iroh && welcome.capabilities.video_stream;
                 self.host_supports_audio_stream =
@@ -2348,6 +2407,7 @@ impl AppController {
             self.sync_selected_host_standby_prefs();
             self.reconcile_standby_preview_for_selected_host();
             self.prefs.video_limits_mbps.remove(host_id);
+            self.prefs.frame_rates.remove(host_id);
             self.prefs.host_profiles.remove(host_id);
             self.save_preferences();
             self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
@@ -2516,6 +2576,7 @@ impl AppController {
             .or_else(|| self.remote_displays.first().map(|d| d.id.clone()))
             .unwrap_or_else(|| "DISPLAY1".to_string());
         self.preview_display = Some(display_id.clone());
+        self.decoder_limit.target(self.target_fps());
         self.host_client
             .send(WireMessage::v1(MessageBody::StartStream(StartStream {
                 stream_id: 0,
@@ -2524,7 +2585,7 @@ impl AppController {
                 max_width: 3840,
                 max_height: 2160,
                 scale_factor: 2.0,
-                max_fps: 60,
+                max_fps: self.host_limits.start_fps(self.target_fps()),
                 policy: self.host_video_policy.then(|| self.video_policy()),
                 cursor_mode: StreamCursorMode::RemoteOnly,
             })));

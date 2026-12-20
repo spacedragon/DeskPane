@@ -751,6 +751,13 @@ pub struct PacedVideoFrame<T> {
 pub struct VideoPacingQueue<T> {
     queue: VecDeque<PacedVideoFrame<T>>,
     dropped_overflow: u64,
+    refresh: Duration,
+    /// Recent arrivals, to tell a stream faster than the display from jitter.
+    arrivals: VecDeque<Instant>,
+    /// Release time from which the next frame of a faster stream is kept.
+    slot: Option<Instant>,
+    /// Newest frame between two slots. Shown if nothing follows it.
+    spare: Option<PacedVideoFrame<T>>,
 }
 
 impl<T> Default for VideoPacingQueue<T> {
@@ -758,17 +765,68 @@ impl<T> Default for VideoPacingQueue<T> {
         Self {
             queue: VecDeque::with_capacity(MAX_PACED_VIDEO_FRAMES + 1),
             dropped_overflow: 0,
+            refresh: Duration::from_secs(1) / 60,
+            arrivals: VecDeque::with_capacity(ARRIVALS),
+            slot: None,
+            spare: None,
         }
     }
 }
 
+/// Measures a rate over at least 130 ms at 120 fps.
+const ARRIVALS: usize = 16;
+
 impl<T> VideoPacingQueue<T> {
+    pub fn set_refresh(&mut self, refresh: Duration) {
+        self.refresh = refresh;
+        self.slot = None;
+    }
+
+    /// Above 60 fps or 60 Hz the longest hold needs more frames. Releasing
+    /// them early instead would lose the sync with the sound. The rest holds
+    /// the surplus that arrives before the rate of a stream is known.
+    fn capacity(&self) -> usize {
+        let hz = 1. / self.refresh.as_secs_f64();
+        if self.slot.is_none() && hz < 61. {
+            return MAX_PACED_VIDEO_FRAMES;
+        }
+        ((MAX_MEDIA_VIDEO_HOLD_MS / 1e3 * hz).ceil() as usize + ARRIVALS / 2)
+            .max(MAX_PACED_VIDEO_FRAMES)
+    }
+
+    /// Applies the same spacing to what arrived before the rate was known.
+    /// Returns the next slot.
+    fn thin(&mut self) -> Instant {
+        let (refresh, mut slot) = (self.refresh, None::<Instant>);
+        self.queue.retain(|item| {
+            let keep = slot.is_none_or(|slot| item.release_at + refresh / 32 >= slot);
+            if keep {
+                slot = Some(slot.unwrap_or(item.release_at) + refresh);
+            }
+            keep
+        });
+        slot.unwrap_or_else(Instant::now)
+    }
+
+    /// True if more frames arrive than the display can show.
+    fn surplus(&mut self, now: Instant) -> bool {
+        if self.arrivals.back().is_some_and(|last| now.saturating_duration_since(*last) > Duration::from_millis(100)) {
+            self.arrivals.clear();
+        }
+        if self.arrivals.len() == ARRIVALS {
+            self.arrivals.pop_front();
+        }
+        self.arrivals.push_back(now);
+        let span = now.saturating_duration_since(self.arrivals[0]);
+        self.arrivals.len() == ARRIVALS && span.mul_f64(1.15) < self.refresh * (ARRIVALS as u32 - 1)
+    }
+
     pub fn len(&self) -> usize {
         self.queue.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.queue.is_empty() && self.spare.is_none()
     }
 
     pub fn dropped_overflow(&self) -> u64 {
@@ -777,11 +835,15 @@ impl<T> VideoPacingQueue<T> {
 
     pub fn clear(&mut self) {
         self.queue.clear();
+        self.spare = None;
+        self.slot = None;
+        self.arrivals.clear();
     }
 
     /// Discards any held frames that do not belong to `keep_epoch`.
     pub fn retain_epoch(&mut self, keep_epoch: u32) {
         self.queue.retain(|item| item.epoch == keep_epoch);
+        self.spare = self.spare.take().filter(|item| item.epoch == keep_epoch);
     }
 
     /// Enqueues a decoded frame with bounded hold delay `hold_ms`.
@@ -796,34 +858,58 @@ impl<T> VideoPacingQueue<T> {
             .map(|back| release_at.max(back.release_at))
             .unwrap_or(release_at);
 
-        while self.queue.len() >= MAX_PACED_VIDEO_FRAMES {
-            self.queue.pop_front();
-            self.dropped_overflow = self.dropped_overflow.saturating_add(1);
-        }
-        self.queue.push_back(PacedVideoFrame {
+        let item = PacedVideoFrame {
             frame,
             epoch,
             enqueued_at: now,
             release_at: adjusted_release,
-        });
+        };
+        // Thin before queueing, evenly and at one frame per refresh. Otherwise
+        // surplus frames fill the queue and everything behind them gets late.
+        if self.surplus(now) {
+            let slot = self.slot.unwrap_or_else(|| self.thin());
+            if adjusted_release + self.refresh / 32 < slot {
+                self.spare = Some(item);
+                return;
+            }
+            let next = slot + self.refresh;
+            self.slot = Some(if next < adjusted_release { adjusted_release + self.refresh } else { next });
+        } else {
+            self.slot = None;
+        }
+        self.spare = None;
+        while self.queue.len() >= self.capacity() {
+            self.queue.pop_front();
+            self.dropped_overflow = self.dropped_overflow.saturating_add(1);
+        }
+        self.queue.push_back(item);
     }
 
     /// Select once per draw, never once per decoder wakeup. Quantize the
-    /// requested hold to the closest 60 Hz tick. Keep distinct frames for
+    /// requested hold to the closest refresh. Keep distinct frames for
     /// adjacent refreshes, but retire stale work after a stall.
     pub fn pop_for_display(&mut self, now: Instant) -> Option<(T, f64)> {
-        let near = now + Duration::from_micros(8_333);
+        let near = now + self.refresh / 2;
+        // Surplus frames leave enough choice to stay closer to the sound.
+        let (late, extra) = if self.slot.is_some() {
+            (self.refresh, self.refresh)
+        } else {
+            (self.refresh * 3 / 2, Duration::ZERO)
+        };
+        if self.queue.is_empty() && self.spare.as_ref().is_some_and(|s| s.release_at <= near) {
+            self.queue.extend(self.spare.take());
+        }
         while self.queue.len() > 1
             && self.queue[1].release_at <= near
-            && (now.saturating_duration_since(self.queue[0].release_at) > Duration::from_millis(25)
+            && (now.saturating_duration_since(self.queue[0].release_at) > late
                 || now.saturating_duration_since(self.queue[0].enqueued_at)
-                    > Duration::from_millis(MAX_MEDIA_VIDEO_HOLD_MS as u64))
+                    > Duration::from_millis(MAX_MEDIA_VIDEO_HOLD_MS as u64) + extra)
         {
             self.queue.pop_front();
         }
-        // A 150 ms target can exceed the eight-surface budget at 60 Hz.
+        // A 150 ms target can exceed the surface budget.
         // Release at capacity instead of evicting every frame before its due time.
-        if self.queue.front()?.release_at > near && self.queue.len() < MAX_PACED_VIDEO_FRAMES {
+        if self.queue.front()?.release_at > near && self.queue.len() < self.capacity() {
             return None;
         }
         let item = self.queue.pop_front()?;
@@ -852,8 +938,8 @@ impl<T> VideoPacingQueue<T> {
 
     /// Immediately flushes the queue and returns the freshest held frame (used on fast Game switch).
     pub fn flush_to_latest(&mut self, now: Instant) -> Option<(T, f64)> {
-        let latest = self.queue.pop_back();
-        self.queue.clear();
+        let latest = self.spare.take().or_else(|| self.queue.pop_back());
+        self.clear();
         latest.map(|item| {
             let held_ms = now
                 .saturating_duration_since(item.enqueued_at)

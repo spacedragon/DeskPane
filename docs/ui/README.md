@@ -303,7 +303,7 @@ The keyboard and mouse tag of the former title bar could be clicked to toggle co
 3. Video source: network video, capture cards.
 4. Picture: fit to window or 1 : 1 original pixels, brightness.
 5. Audio: mute, volume. For network video only, audio quality (automatic, PCM, Opus 128, Opus 256) and the actual current format.
-6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 45, −1, +1. Network video only.
+6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 50, 100, −, +, up to 240 Mbps. The steps are 1 Mbps below 20, 5 below 60 and 10 above. An older Host accepts 45 at most, so 45 replaces 50 and 100. Frame rate: automatic (the refresh rate of the display the window is on), 1.5× and 2×, labelled with the resulting number such as “120 fps”. The heading shows the rate the Host really uses. Both are saved per Host and apply to the running stream. Network video only.
 7. Input: forward system shortcuts, hide the local cursor, relative mouse.
 8. Show performance statistics (network video only), Ctrl + Alt + Del (only while controlling).
 9. “Leave the desktop and disconnect the Host” (退出桌面并断开主机), **fixed at the bottom**, does not scroll with the content.

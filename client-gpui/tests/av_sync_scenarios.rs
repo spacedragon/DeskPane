@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
 use deskpane_gpui::{
-    model::store::{ClientPrefsData, ClientPrefsStore},
+    model::{
+        frame_rate::FrameRate,
+        store::{ClientPrefsData, ClientPrefsStore},
+    },
     sync::{
         AudioClockObservation, AvSyncEngine, BASE_AUDIO_TARGET_LATENCY_MS, EffectiveSyncMode,
         MAX_MEDIA_AUDIO_EXTRA_MS, MAX_MEDIA_VIDEO_HOLD_MS, ModeClassifier, SharedQpcUnwrapper,
@@ -546,8 +549,13 @@ fn per_host_ceiling_survives_restart_and_does_not_leak() {
     let mut prefs = store.load();
     prefs.video_limits_mbps.insert("first".into(), 6);
     prefs.video_limits_mbps.insert("second".into(), 12);
+    prefs.frame_rates.insert("second".into(), FrameRate::Double);
     store.save(&prefs).unwrap();
     let mut loaded = store.load();
+    assert_eq!(loaded.frame_rates.get("first"), None);
+    assert_eq!(loaded.frame_rates.get("second"), Some(&FrameRate::Double));
+    // Preferences of an older version have no frame rate.
+    assert!(serde_json::from_str::<ClientPrefsData>("{}").unwrap().frame_rates.is_empty());
     assert_eq!(loaded.video_limits_mbps.get("first"), Some(&6));
     loaded.video_limits_mbps.remove("first");
     store.save(&loaded).unwrap();
@@ -598,6 +606,77 @@ fn media_60hz_audio_alignment_and_long_target_do_not_starve() {
             assert_eq!(queue.dropped_overflow(), 0);
         }
     }
+}
+
+/// Streams at `fps` through the media queue of a display at `hz`. Returns the
+/// shown frames with their hold, and the longest queue.
+fn play(fps: f64, hz: u32, hold: f64, frames: u32, jitter_us: u64) -> (Vec<(u32, f64, f64)>, usize) {
+    let start = Instant::now();
+    let refresh = Duration::from_secs(1) / hz;
+    let mut queue = VideoPacingQueue::default();
+    queue.set_refresh(refresh);
+    let mut shown = Vec::new();
+    let (mut next, mut longest, mut random) = (0, 0, 1u64);
+    let secs = f64::from(frames) / fps + 0.5;
+    for tick in 0..(secs * f64::from(hz)) as u32 {
+        let now = start + Duration::from_secs_f64(f64::from(tick) / f64::from(hz) + 0.003);
+        while next < frames {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let late = Duration::from_micros((random >> 33) % (jitter_us + 1));
+            let at = start + Duration::from_secs_f64(f64::from(next) / fps) + late;
+            if at > now {
+                break;
+            }
+            queue.push(next, 1, at, hold);
+            next += 1;
+            longest = longest.max(queue.len());
+        }
+        if let Some((seq, held)) = queue.pop_for_display(now) {
+            shown.push((seq, (now - start).as_secs_f64(), held));
+        }
+    }
+    assert!(queue.is_empty());
+    (shown, longest)
+}
+
+#[test]
+fn media_above_the_refresh_rate_stays_even_in_sync_and_bounded() {
+    println!("| stream fps | display Hz | hold ms | shown fps | hold error ms | frame step | longest queue |");
+    for (fps, hz) in [(90., 60), (120., 60), (180., 120), (240., 120), (288., 144), (120., 120), (60., 120)] {
+        for hold in [20., 80., 150.] {
+            let frames = (fps * 10.) as u32;
+            let (shown, longest) = play(fps, hz, hold, frames, 500);
+            // The rate is known after a few frames. Skip the first half second.
+            let steady: Vec<_> = shown.iter().filter(|s| (0.5..9.5).contains(&s.1)).collect();
+            let rate = steady.len() as f64 / 9.;
+            let tick = 1e3 / f64::from(hz);
+            let error = steady.iter().map(|s| (s.2 - hold).abs()).fold(0., f64::max);
+            let steps: Vec<_> = steady.windows(2).map(|w| w[1].0 - w[0].0).collect();
+            let (low, high) = (steps.iter().min().unwrap(), steps.iter().max().unwrap());
+            println!("| {fps} | {hz} | {hold} | {rate:.1} | {error:.1} | {low}-{high} | {longest} |");
+            assert!((rate - fps.min(f64::from(hz))).abs() < 1.5, "{fps}/{hz}/{hold}: {rate}");
+            assert!(error <= tick * 1.5 + 1., "{fps}/{hz}/{hold}: {error}");
+            assert!(*low >= 1 && f64::from(*high) <= (fps / f64::from(hz)).ceil() + 1.);
+            assert!(longest <= hz as usize * 3 / 20 + 9);
+            // The last picture of a movement is the one that stays.
+            assert_eq!(shown.last().unwrap().0, frames - 1);
+        }
+    }
+}
+
+#[test]
+fn game_mode_above_the_refresh_rate_shows_the_newest_frame_without_a_queue() {
+    let t = Instant::now();
+    let mut queue = VideoPacingQueue::default();
+    for i in 0..64 {
+        queue.push(i, 1, t + Duration::from_micros(i * 8_333), 40.);
+    }
+    // A switch from media drops everything that was held.
+    assert_eq!(queue.flush_to_latest(t + Duration::from_millis(540)).unwrap().0, 63);
+    assert!(queue.is_empty());
+    queue.push(64, 1, t + Duration::from_millis(541), 40.);
+    queue.retain_epoch(2);
+    assert!(queue.is_empty());
 }
 
 #[test]
