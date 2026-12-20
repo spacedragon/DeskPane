@@ -656,9 +656,9 @@ message!(audio_on_connect,
     "48 kHz · 连接后启用",
     "48 kHz · 連線後啟用");
 message!(network_video_armed,
-    "Network video is selected. The 4K60 stream starts when you open the desktop",
-    "已选网络视频，进入桌面后开始 4K60 串流",
-    "已選擇網路視訊，開啟桌面後開始 4K60 串流");
+    "Network video is selected. The stream starts when you open the desktop",
+    "已选网络视频，进入桌面后开始串流",
+    "已選擇網路視訊，開啟桌面後開始串流");
 message!(no_shared_display,
     "No shared display",
     "未共享显示器",
@@ -824,9 +824,9 @@ message!(unpaired_device,
     "已取消配对该设备",
     "已取消配對該裝置");
 message!(network_video_chosen,
-    "Network video is selected. The 4K60 stream and network audio start when you open the desktop",
-    "已选择网络视频，进入桌面后自动开始 4K60 串流与网络音频",
-    "已選擇網路視訊，開啟桌面後自動開始 4K60 串流與網路音訊");
+    "Network video is selected. The stream and network audio start when you open the desktop",
+    "已选择网络视频，进入桌面后自动开始串流与网络音频",
+    "已選擇網路視訊，開啟桌面後自動開始串流與網路音訊");
 message!(host_input_disabled,
     "This Host does not allow keyboard and mouse control",
     "当前主机未开放键鼠控制",
@@ -2500,17 +2500,17 @@ message!(connecting_av,
     "正在连接视频和音频…",
     "正在連線視訊和音訊…");
 message!(start_connected,
-    "Network video · 4K60 starts on connection",
-    "已选网络视频，连接主机后自动开始 4K60 串流",
-    "已選網路視訊，連線主機後自動開始 4K60 串流");
+    "Network video · Starts on connection",
+    "已选网络视频，连接主机后自动开始串流",
+    "已選網路視訊，連線主機後自動開始串流");
 message!(switch_source,
     "Connected · Switch video sources anytime",
     "已连接主机，可随时在采集卡与网络视频间切换",
     "已連線主機，可隨時在擷取卡與網路視訊間切換");
 message!(click_video,
-    "Choose “Network video” to start 4K60",
-    "点击「网络视频」将自动连接并开始 4K60 串流",
-    "按一下「網路視訊」將自動連線並開始 4K60 串流");
+    "Choose “Network video” to start the stream",
+    "点击「网络视频」将自动连接并开始串流",
+    "按一下「網路視訊」將自動連線並開始串流");
 message!(picture,
     "Picture",
     "画面",
@@ -2583,10 +2583,34 @@ message!(bitrate_label(label: Display),
     "Max video bitrate {label}",
     "最大视频码率 {label}",
     "最大視訊位元率 {label}");
-message!(bitrate_hint,
-    "Per Host · 2–45 Mbps · Adapts to bandwidth",
-    "按主机保存 · 2–45 Mbps · 可用带宽低时自动下调",
-    "依主機儲存 · 2–45 Mbps · 可用頻寬低時自動下調");
+message!(bitrate_hint(max: Display),
+    "Per Host · 2–{max} Mbps · Adapts to bandwidth",
+    "按主机保存 · 2–{max} Mbps · 随可用带宽自动调整",
+    "依主機儲存 · 2–{max} Mbps · 隨可用頻寬自動調整");
+message!(frame_rate,
+    "Frame rate",
+    "帧率",
+    "影格速率");
+message!(frame_rate_label(label: Display),
+    "Frame rate {label}",
+    "帧率 {label}",
+    "影格速率 {label}");
+message!(fps_value(fps: Display),
+    "{fps} fps",
+    "{fps} fps",
+    "{fps} fps");
+message!(effective_fps(fps: Display),
+    "Now {fps} fps",
+    "当前 {fps} fps",
+    "目前 {fps} fps");
+message!(frame_rate_hint(hz: Display),
+    "Per Host · Auto follows this display ({hz} Hz)",
+    "按主机保存 · 自动跟随当前显示器（{hz} Hz）",
+    "依主機儲存 · 自動跟隨目前顯示器（{hz} Hz）");
+message!(frame_rate_unsupported,
+    "Host version cannot change its frame rate",
+    "主机版本不支持调整帧率",
+    "主機版本不支援調整影格速率");
 message!(input,
     "Input",
     "输入",
@@ -2648,9 +2672,9 @@ message!(connected_no_desktop,
     "已连接主机，当前未共享桌面",
     "已連線到主機，目前未分享桌面");
 message!(starting_video(host_name: Display),
-    "Connecting to {host_name} and starting 4K60 network video…",
-    "正在连接 {host_name} 并启动 4K60 网络视频…",
-    "正在連線 {host_name} 並啟動 4K60 網路視訊…");
+    "Connecting to {host_name} and starting network video…",
+    "正在连接 {host_name} 并启动网络视频…",
+    "正在連線 {host_name} 並啟動網路視訊…");
 message!(waiting_host,
     "Waiting for Host video…",
     "正在等待主机画面…",

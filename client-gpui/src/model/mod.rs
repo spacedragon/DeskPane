@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod frame_rate;
 pub mod input;
 pub mod last_picture;
 pub mod link;

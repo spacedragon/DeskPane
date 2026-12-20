@@ -1,4 +1,4 @@
-use super::{quality::Quality, RecoveryControl, StreamPipelineEvent, KEY_LIMIT};
+use super::{key_limit, quality::Quality, RecoveryControl, StreamPipelineEvent};
 use crate::{encode::Recovery, EncodedVideoFrame};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -27,6 +27,13 @@ impl Budget {
             period: Duration::from_secs_f64(1. / f64::from(fps.max(1))),
             target: target.max(1),
         }
+    }
+
+    /// Debt is time on the wire and stays valid. Samples observed at the old
+    /// rate do not.
+    pub fn set_fps(&mut self, now: Instant, fps: u32) {
+        self.period = Duration::from_secs_f64(1. / f64::from(fps.max(1)));
+        self.change(now, self.target);
     }
 
     pub fn target_bps(&self) -> u32 {
@@ -86,7 +93,7 @@ impl Budget {
         }
         // A forced key may bypass admission, but still occupies the link.
         // Count once, even if a cold switch and a scene cut coincide.
-        if (self.charge_seed && frame.is_idr || limit != 0 && key) && bytes <= KEY_LIMIT {
+        if (self.charge_seed && frame.is_idr || limit != 0 && key) && bytes <= key_limit(self.target) {
             self.charge_bytes(now, bytes);
             if frame.is_idr {
                 self.charge_seed = false;
@@ -125,7 +132,7 @@ impl Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::KEY_LIMIT, *};
 
     #[test]
     fn confirming_a_game_rate_change_keeps_charging_each_delta() {
@@ -275,6 +282,21 @@ mod tests {
         }
         let normalized = b.charge(t + Duration::from_millis(501), 25_000).unwrap();
         assert!(normalized.abs_diff(12_000_000) <= 1);
+    }
+
+    #[test]
+    fn a_new_frame_rate_keeps_the_debt_and_renormalizes_samples() {
+        let t = Instant::now();
+        let mut b = Budget::new(t, 60, 12_000_000);
+        b.charge_bytes(t, 150_000);
+        b.set_fps(t, 120);
+        assert!(b.blocked(t + Duration::from_millis(80)));
+        assert!(!b.blocked(t + Duration::from_millis(100)));
+        let mut rate = None;
+        for i in 0..70 {
+            rate = b.charge(t + Duration::from_secs_f64(f64::from(i) / 120.), 12_500).or(rate);
+        }
+        assert!(rate.unwrap().abs_diff(12_000_000) < 10);
     }
 
     #[test]

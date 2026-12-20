@@ -333,6 +333,15 @@ impl Stream {
         self.metrics = metrics;
     }
 
+    pub fn target_fps(&self) -> Option<u32> {
+        self.target.map(|(fps, _)| fps)
+    }
+
+    /// Frames per second received and decoded in the last report.
+    pub fn decoder_load(&self) -> Option<(f64, f64)> {
+        self.frame_rates.as_ref().map(|r| (self.metrics.rx_fps, r.decoded))
+    }
+
     pub fn received_mbps(&self) -> Option<f64> {
         // Receiver samples every 500 ms. Do not show its startup default or
         // leave an old rate on screen when the receiver stops reporting.

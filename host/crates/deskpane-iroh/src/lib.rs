@@ -97,6 +97,15 @@ pub fn selected_path_rtt(conn: &Connection) -> Option<Duration> {
         .and_then(|p| conn.rtt(p.id()))
 }
 
+/// Packets sent and lost so far on the active selected path of `conn`.
+pub fn selected_path_packets(conn: &Connection) -> Option<(u64, u64)> {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| p.stats())
+        .map(|s| (s.sent_packets, s.lost_packets))
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DatagramMediaSendStats {
     pub packets_sent: u64,
