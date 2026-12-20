@@ -14,6 +14,7 @@ use deskpane_host::{
     config::{HostStore, PairedClient},
     desktop::mock::{MockDesktopBackend, RecordedInput},
     iroh_server::IrohServer,
+    server::{start_tls_server, RunningHostServer},
     session::HostRuntime,
     video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider},
 };
@@ -136,6 +137,8 @@ struct Visit {
     runtime: Arc<HostRuntime>,
     desktop: Arc<MockDesktopBackend>,
     screen: Arc<AtomicU16>,
+    /// While set, plugging in a device does not finish.
+    slow_setup: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     client: String,
     send: deskpane_iroh::iroh::endpoint::SendStream,
@@ -144,8 +147,10 @@ struct Visit {
     seq: u64,
     endpoint: Endpoint,
     server: IrohServer,
+    /// Also watches the saved state, as in every Host.
+    tls: RunningHostServer,
     _conn: Connection,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Visit {
@@ -168,19 +173,26 @@ impl Visit {
             auth_token: "token".into(),
             clipboard_enabled: false,
             gamepad_enabled: true,
+            gamepad_revision: 0,
             terminal_enabled: false,
             paired_at_unix: 1,
         });
         store.save_state(&state).unwrap();
         let desktop = Arc::new(MockDesktopBackend::default());
+        let identity = store.load_or_generate_tls("test").unwrap();
         let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
         let screen = Arc::new(AtomicU16::new(7));
         runtime.video_stream_provider = Some(Arc::new(Screen(screen.clone())));
         let (tx, events) = mpsc::channel();
         let tx = Mutex::new(tx);
+        let slow_setup = Arc::new(AtomicBool::new(false));
+        let slow = slow_setup.clone();
         runtime.gamepad_source = Some(Arc::new(move || {
             let device = Device(tx.lock().unwrap().clone());
             device.0.send(Event::Plugged)?;
+            while slow.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             Ok(Box::new(move |s: GamepadState| {
                 device.0.send(Event::Sent(s.buttons))?;
                 Ok(())
@@ -190,6 +202,9 @@ impl Visit {
         let server = IrohServer::start_with_default_port(runtime.clone(), 0)
             .await
             .unwrap()
+            .unwrap();
+        let tls = start_tls_server("127.0.0.1:0", &identity, runtime.clone())
+            .await
             .unwrap();
         let ticket = timeout(SOON, async {
             loop {
@@ -251,6 +266,7 @@ impl Visit {
             runtime,
             desktop,
             screen,
+            slow_setup,
             events,
             client,
             send,
@@ -259,8 +275,9 @@ impl Visit {
             seq: 0,
             endpoint,
             server,
+            tls,
             _conn: conn,
-            _dir: dir,
+            dir,
         };
         visit
             .send(MessageBody::ControlState(deskpane_protocol::ControlState {
@@ -403,6 +420,7 @@ impl Visit {
     async fn end(self) {
         self.endpoint.close().await;
         self.server.shutdown().await;
+        self.tls.shutdown().await;
     }
 }
 
@@ -508,6 +526,106 @@ async fn updates_racing_with_a_revocation_never_restore_the_gamepad() {
         sleep(Duration::from_millis(1)).await;
     }
     assert!(revoke.await.unwrap().unwrap());
+    let events: Vec<_> = visit.events.try_iter().collect();
+    let end = events.iter().position(|e| *e == Event::Unplugged);
+    assert_eq!(end, Some(events.len() - 1), "{events:?}");
+    visit.end().await;
+}
+
+#[tokio::test]
+async fn a_press_queued_during_setup_never_reaches_a_device_after_its_desktop_ended() {
+    let mut visit = Visit::start().await;
+    let mut token = visit.token(None).await;
+    for end in ["desktop", "display", "stream"] {
+        visit.slow_setup.store(true, Ordering::Release);
+        timeout(SOON, async {
+            while visit.events.try_recv() != Ok(Event::Plugged) {
+                visit.present().await;
+                visit.pad(token, 1).await;
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no device was opened");
+        // The last input before the end. It is still fresh afterwards.
+        visit.pad(token, 2).await;
+        match end {
+            "desktop" => visit.screen.store(8, Ordering::Release),
+            "display" => {
+                let display_id = "DISPLAY2".into();
+                visit
+                    .send(MessageBody::SelectDisplay(SelectDisplay { display_id }))
+                    .await;
+            }
+            _ => {
+                let stop = deskpane_protocol::StopStream { stream_id: 0 };
+                visit.send(MessageBody::StopStream(stop)).await;
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+        visit.slow_setup.store(false, Ordering::Release);
+        let event = visit.events.recv_timeout(SOON).unwrap();
+        assert_eq!(event, Event::Unplugged, "{end}");
+        if end != "stream" {
+            token = visit.token(token).await;
+        }
+    }
+    visit.end().await;
+}
+
+/// What a separate Host process on the same saved state would do.
+fn other_runtime(visit: &Visit) -> HostRuntime {
+    let store = HostStore::new(visit.dir.path()).unwrap();
+    let state = store.load_state().unwrap();
+    HostRuntime::new(store, state, visit.desktop.clone(), false, None)
+}
+
+#[tokio::test]
+async fn a_withdrawal_by_another_runtime_releases_the_gamepad_without_further_input() {
+    let mut visit = Visit::start().await;
+    let token = visit.token(None).await;
+    let other = other_runtime(&visit);
+    // The session has been watched closely since it claimed the gamepad.
+    sleep(Duration::from_millis(1100)).await;
+    visit.hold(token, 1).await;
+    sleep(Duration::from_millis(20)).await;
+    let revoked = Instant::now();
+    assert!(other.set_gamepad_enabled(&visit.client, false).await.unwrap());
+    visit.unplugged(1).await;
+    assert!(revoked.elapsed() < AT_ONCE, "waited for expiry");
+    visit.end().await;
+}
+
+#[tokio::test]
+async fn a_new_grant_by_another_process_never_revives_a_withdrawn_claim() {
+    let mut visit = Visit::start().await;
+    let token = visit.token(None).await;
+    visit.hold(token, 1).await;
+    let (dir, client) = (visit.dir.path().to_owned(), visit.client.clone());
+    let commands = tokio::spawn(async move {
+        for access in ["deny", "allow"] {
+            let done = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskpane-host"))
+                .arg("--state-dir")
+                .arg(&dir)
+                .args(["gamepad", access, &client])
+                .output()
+                .await
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+    });
+    // Long enough for every replug delay to pass after both commands.
+    let mut until = None;
+    while until.is_none_or(|until| Instant::now() < until) {
+        visit.pad(token, 1).await;
+        sleep(Duration::from_millis(2)).await;
+        if until.is_none() && commands.is_finished() {
+            until = Some(Instant::now() + Duration::from_millis(2500));
+        }
+    }
+    commands.await.unwrap();
+    let granted = visit.runtime.store.load_state().unwrap().paired_clients[0].gamepad_enabled;
+    assert!(granted);
     let events: Vec<_> = visit.events.try_iter().collect();
     let end = events.iter().position(|e| *e == Event::Unplugged);
     assert_eq!(end, Some(events.len() - 1), "{events:?}");

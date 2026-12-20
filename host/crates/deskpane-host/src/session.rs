@@ -114,6 +114,7 @@ mod control_notice_tests {
                 auth_token: "token".into(),
                 clipboard_enabled: false,
                 gamepad_enabled: false,
+                gamepad_revision: 0,
                 terminal_enabled: false,
                 paired_at_unix: 1,
             });
@@ -893,6 +894,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             auth_token: token.clone(),
             clipboard_enabled: false,
             gamepad_enabled: false,
+            gamepad_revision: 0,
             terminal_enabled: false,
             paired_at_unix: now_unix_secs(),
         };
@@ -1400,15 +1402,19 @@ async fn handle_control_session<S>(
                                 // Held until the update is handed over, so that a
                                 // withdrawal comes either before or after it.
                                 let mut st = runtime.state.lock().await;
+                                let permit = slot_guard.active_video.as_ref()
+                                    .map(|video| video.permit(report.video_epoch, independent))
+                                    .filter(|permit| network_selected && permit.valid());
                                 let allowed = st.control_enabled && host_control_enabled
                                     && client_control_active && control_confirmed
                                     && !control_paused_for_display_change
-                                    && paired(&mut st, &hello).is_some_and(|c| c.gamepad_enabled)
-                                    && network_selected && slot_guard.active_video.as_ref()
-                                        .is_some_and(|video| video.permits(report.video_epoch, independent));
-                                if allowed { slot_guard.hold(report.video_epoch); }
-                                runtime.gamepad.lock().unwrap()
-                                    .update(report.state.filter(|_| allowed), last_activity);
+                                    && paired(&mut st, &hello).is_some_and(|c| c.gamepad_enabled);
+                                let permit = permit.filter(|_| allowed);
+                                if permit.is_some() { slot_guard.hold(report.video_epoch); }
+                                let next = report.state.zip(permit).map(|(state, permit)| {
+                                    crate::gamepad::Snapshot { state, received: last_activity, permit }
+                                });
+                                runtime.gamepad.lock().unwrap().update(next);
                             }
                             MessageBody::InputEvent(ev) => {
                                 if last_input.is_some_and(|last| ev.seq <= last) { continue; }
@@ -1630,6 +1636,7 @@ async fn handle_control_session<S>(
                                 if let Some(active) = slot_guard.active_video.take() {
                                     if active.stream_id == stop.stream_id {
                                         active.stop();
+                                        slot_guard.release_input();
                                     } else {
                                         slot_guard.active_video = Some(active);
                                     }

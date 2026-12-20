@@ -1,3 +1,4 @@
+use crate::video_stream::Permit;
 use deskpane_protocol::GamepadState;
 use std::{
     sync::{Arc, Condvar, Mutex},
@@ -22,24 +23,30 @@ pub(crate) fn source() -> Option<Open> {
     None
 }
 
+pub(crate) struct Snapshot {
+    pub state: GamepadState,
+    pub received: Instant,
+    pub permit: Permit,
+}
+
 #[derive(Default)]
 struct Slot {
     closed: bool,
-    /// Only the newest snapshot, with the time it was received.
-    next: Option<(GamepadState, Instant)>,
+    /// Only the newest one.
+    next: Option<Snapshot>,
 }
 
 /// Connects the session to one worker. Once closed it never opens again, so
 /// nothing accepted before a reset can reach a later device.
 #[derive(Default)]
-struct Link {
+pub(crate) struct Link {
     slot: Mutex<Slot>,
     wake: Condvar,
 }
 
 impl Link {
     /// Returns whether it was still open.
-    fn close(&self) -> bool {
+    pub fn close(&self) -> bool {
         let mut slot = self.slot.lock().unwrap();
         slot.next = None;
         self.wake.notify_one();
@@ -47,7 +54,7 @@ impl Link {
     }
 
     /// The next snapshot, or `None` once the link is closed or `until` passed.
-    fn next(&self, until: Option<Instant>) -> Option<(GamepadState, Instant)> {
+    fn next(&self, until: Option<Instant>) -> Option<Snapshot> {
         let mut slot = self.slot.lock().unwrap();
         loop {
             if slot.closed {
@@ -83,6 +90,10 @@ impl Pad {
         self.reset();
     }
 
+    pub fn claimed(&self) -> bool {
+        self.owner.is_some()
+    }
+
     pub fn revoke(&mut self, client_id: &str) {
         if self.owner.as_ref().is_some_and(|(id, _)| id == client_id) {
             self.release();
@@ -100,8 +111,8 @@ impl Pad {
         }
     }
 
-    pub fn update(&mut self, state: Option<GamepadState>, received: Instant) {
-        let Some(state) = state else {
+    pub fn update(&mut self, next: Option<Snapshot>) {
+        let Some(next) = next else {
             return self.reset();
         };
         let Some((_, open)) = &self.owner else {
@@ -110,7 +121,7 @@ impl Pad {
         if let Some((link, worker)) = &self.worker {
             let mut slot = link.slot.lock().unwrap();
             if !slot.closed {
-                slot.next = Some((state, received));
+                slot.next = Some(next);
                 link.wake.notify_one();
                 return;
             }
@@ -122,9 +133,12 @@ impl Pad {
         if self.retry.is_some_and(|until| Instant::now() < until) {
             return;
         }
-        self.retry = Some(Instant::now() + Duration::from_secs(2));
         let link = Arc::new(Link::default());
-        link.slot.lock().unwrap().next = Some((state, received));
+        if !next.permit.bind(&link) {
+            return;
+        }
+        self.retry = Some(Instant::now() + Duration::from_secs(2));
+        link.slot.lock().unwrap().next = Some(next);
         let (shared, open) = (link.clone(), open.clone());
         // Driver setup may block. Never block the session on it.
         self.worker = std::thread::Builder::new()
@@ -149,13 +163,14 @@ impl Drop for Pad {
 fn run(link: &Link, open: &Open) -> Result<()> {
     let mut send = open()?;
     let mut until = None;
-    while let Some((state, received)) = link.next(until) {
-        // Device setup or a slow driver call may have used up its lifetime.
-        if received.elapsed() >= LIFETIME {
+    while let Some(next) = link.next(until) {
+        // Device setup or a slow driver call may have used up its lifetime,
+        // and the desktop it was meant for may be gone.
+        if !next.permit.valid() || next.received.elapsed() >= LIFETIME {
             break;
         }
-        send(state)?;
-        until = Some(received + LIFETIME);
+        send(next.state)?;
+        until = Some(next.received + LIFETIME);
     }
     Ok(())
 }
@@ -294,10 +309,14 @@ mod tests {
         (pad, rx)
     }
 
-    fn held(buttons: u16) -> Option<GamepadState> {
-        Some(GamepadState {
-            buttons,
-            ..Default::default()
+    fn held(buttons: u16, received: Instant, permit: &Permit) -> Option<Snapshot> {
+        Some(Snapshot {
+            state: GamepadState {
+                buttons,
+                ..Default::default()
+            },
+            received,
+            permit: permit.clone(),
         })
     }
 
@@ -314,17 +333,19 @@ mod tests {
 
     #[test]
     fn slow_setup_discards_a_press_that_expired_meanwhile() {
+        let permit = Permit::confirmed();
         let (mut pad, rx) = pad(|| std::thread::sleep(LIFETIME + Duration::from_millis(50)));
-        pad.update(held(1), Instant::now());
+        pad.update(held(1, Instant::now(), &permit));
         assert_eq!(next(&rx), Event::Opening);
         assert_eq!(next(&rx), Event::Unplugged);
     }
 
     #[test]
     fn setup_time_counts_towards_the_lifetime_of_a_press() {
+        let permit = Permit::confirmed();
         let (mut pad, rx) = pad(|| std::thread::sleep(Duration::from_millis(300)));
         let received = Instant::now();
-        pad.update(held(1), received);
+        pad.update(held(1, received, &permit));
         assert_eq!(next(&rx), Event::Opening);
         assert_eq!(next(&rx), Event::Sent(1));
         assert_eq!(next(&rx), Event::Unplugged);
@@ -336,14 +357,15 @@ mod tests {
     #[test]
     fn slow_setup_applies_only_the_newest_snapshot() {
         let (go, ready) = blocked();
+        let permit = Permit::confirmed();
         let (mut pad, rx) = pad(ready);
         let stale = Instant::now().checked_sub(LIFETIME).unwrap();
-        pad.update(held(1), stale);
+        pad.update(held(1, stale, &permit));
         assert_eq!(next(&rx), Event::Opening);
         for buttons in 2..40 {
-            pad.update(held(buttons), stale);
+            pad.update(held(buttons, stale, &permit));
         }
-        pad.update(held(40), Instant::now());
+        pad.update(held(40, Instant::now(), &permit));
         go.send(()).unwrap();
         assert_eq!(next(&rx), Event::Sent(40));
     }
@@ -351,36 +373,38 @@ mod tests {
     #[test]
     fn revocation_cancels_queued_input_and_outlives_later_updates() {
         let (go, ready) = blocked();
+        let permit = Permit::confirmed();
         let (mut pad, rx) = pad(ready);
-        pad.update(held(1), Instant::now());
+        pad.update(held(1, Instant::now(), &permit));
         assert_eq!(next(&rx), Event::Opening);
         pad.revoke("two");
         assert!(pad.owner.is_some(), "another device was revoked");
         pad.revoke("one");
-        pad.update(held(2), Instant::now());
+        pad.update(held(2, Instant::now(), &permit));
         go.send(()).unwrap();
         assert_eq!(next(&rx), Event::Unplugged);
         std::thread::sleep(Duration::from_millis(250));
-        pad.update(held(3), Instant::now());
+        pad.update(held(3, Instant::now(), &permit));
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
 
     #[test]
     fn a_reset_unplugs_at_once_and_never_overlaps_the_next_device() {
         let (go, ready) = blocked();
+        let permit = Permit::confirmed();
         let (mut pad, rx) = pad(ready);
-        pad.update(held(1), Instant::now());
+        pad.update(held(1, Instant::now(), &permit));
         assert_eq!(next(&rx), Event::Opening);
         pad.reset();
         std::thread::sleep(Duration::from_millis(250));
         // The first setup still blocks, so this must not start another one.
-        pad.update(held(2), Instant::now());
+        pad.update(held(2, Instant::now(), &permit));
         go.send(()).unwrap();
         assert_eq!(next(&rx), Event::Unplugged);
         go.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            pad.update(held(3), Instant::now());
+            pad.update(held(3, Instant::now(), &permit));
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(event) => break assert_eq!(event, Event::Opening),
                 Err(_) => assert!(Instant::now() < deadline),
@@ -391,5 +415,51 @@ mod tests {
         pad.reset();
         while next(&rx) != Event::Unplugged {}
         assert!(reset.elapsed() < LIFETIME, "waited for expiry");
+    }
+
+    #[test]
+    fn a_desktop_switch_during_setup_discards_the_press_without_the_session() {
+        let (go, ready) = blocked();
+        let old = Permit::confirmed();
+        let (mut pad, rx) = pad(ready);
+        pad.update(held(1, Instant::now(), &old));
+        assert_eq!(next(&rx), Event::Opening);
+        old.switch_desktop(8);
+        // Neither the queued press nor a late one for the old desktop.
+        pad.update(held(2, Instant::now(), &old));
+        go.send(()).unwrap();
+        assert_eq!(next(&rx), Event::Unplugged);
+        std::thread::sleep(Duration::from_millis(50));
+        pad.retry = None;
+        pad.update(held(3, Instant::now(), &old));
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        go.send(()).unwrap();
+        pad.update(held(4, Instant::now(), &Permit::confirmed()));
+        assert_eq!(next(&rx), Event::Opening);
+        assert_eq!(next(&rx), Event::Sent(4));
+    }
+
+    #[test]
+    fn a_desktop_switch_unplugs_a_held_press_without_the_session() {
+        let permit = Permit::confirmed();
+        let (mut pad, rx) = pad(|| ());
+        pad.update(held(1, Instant::now(), &permit));
+        assert_eq!(next(&rx), Event::Opening);
+        assert_eq!(next(&rx), Event::Sent(1));
+        let switched = Instant::now();
+        permit.switch_desktop(8);
+        assert_eq!(next(&rx), Event::Unplugged);
+        assert!(switched.elapsed() < Duration::from_millis(300), "waited for expiry");
+    }
+
+    #[test]
+    fn every_update_is_checked_against_its_own_desktop() {
+        // Even if nothing has closed the link.
+        let link = Link::default();
+        let ended = Permit::confirmed();
+        ended.switch_desktop(8);
+        link.slot.lock().unwrap().next = held(1, Instant::now(), &ended);
+        let open: Open = Arc::new(|| Ok(Box::new(|_| panic!("applied"))));
+        run(&link, &open).unwrap();
     }
 }

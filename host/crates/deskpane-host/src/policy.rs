@@ -8,6 +8,9 @@ use crate::config::{HostState, PairedClient};
 use crate::session::{HostControlCommand, HostRuntime};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// How soon a change by another process is noticed while a session may use the
+/// gamepad. Only the time stamp of the file is read that often.
+const GAMEPAD_INTERVAL: Duration = Duration::from_millis(100);
 /// The lock may be held for as long as another Host shares on demand.
 #[cfg(target_os = "linux")]
 const SWEEP_RETRY: Duration = Duration::from_secs(60);
@@ -62,9 +65,11 @@ impl Withdrawal {
                 state.paired_clients.retain(|c| !credential.matches(c));
                 state.paired_clients.len() != before
             }
-            Self::Gamepad(credential) => credential
-                .find(state)
-                .is_some_and(|c| std::mem::take(&mut c.gamepad_enabled)),
+            Self::Gamepad(credential) => credential.find(state).is_some_and(|c| {
+                let granted = std::mem::take(&mut c.gamepad_enabled);
+                c.gamepad_revision = c.gamepad_revision.wrapping_add(granted.into());
+                granted
+            }),
             Self::Terminal(credential) => credential
                 .find(state)
                 .is_some_and(|c| std::mem::take(&mut c.terminal_enabled)),
@@ -236,7 +241,10 @@ impl HostRuntime {
                 .iter()
                 .find(|c| c.client_id == old.client_id && c.auth_token == old.auth_token);
             // Directly, so it never waits for the session to read a command.
-            if old.gamepad_enabled && !kept.is_some_and(|c| c.gamepad_enabled) {
+            let same_grant = kept.is_some_and(|c| {
+                c.gamepad_enabled && c.gamepad_revision == old.gamepad_revision
+            });
+            if old.gamepad_enabled && !same_grant {
                 self.gamepad.lock().unwrap().revoke(&old.client_id);
             }
             match kept {
@@ -300,10 +308,22 @@ impl HostRuntime {
     /// state themselves. This ends the ones that are already open.
     pub(crate) async fn watch_state(&self) {
         let mut failing = false;
+        let mut seen = None;
         #[cfg(target_os = "linux")]
         let mut sweep_at = Some(Instant::now());
         loop {
-            tokio::time::sleep(WATCH_INTERVAL).await;
+            let mut waited = Duration::ZERO;
+            while waited < WATCH_INTERVAL {
+                let claimed = self.gamepad.lock().unwrap().claimed();
+                let step = if claimed { GAMEPAD_INTERVAL } else { WATCH_INTERVAL };
+                tokio::time::sleep(step).await;
+                waited += step;
+                if claimed && self.store.modified() != seen {
+                    break;
+                }
+            }
+            // Before reading, so that a later change is noticed next time.
+            seen = self.store.modified();
             let mut state = self.state.lock().await;
             let result = self.synchronize(&mut state);
             #[cfg(target_os = "linux")]
@@ -318,6 +338,50 @@ impl HostRuntime {
                 tracing::warn!("cannot synchronize the saved policy: {e}");
             }
             failing = result.is_err();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::HostStore, desktop::mock::MockDesktopBackend};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_claim_ends_even_if_both_the_withdrawal_and_a_new_grant_were_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = || {
+            let store = HostStore::new(dir.path()).unwrap();
+            let state = store.load_state().unwrap();
+            let desktop = Arc::new(MockDesktopBackend::default());
+            HostRuntime::new(store, state, desktop, false, None)
+        };
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        for id in ["one", "two"] {
+            state.paired_clients.push(PairedClient {
+                client_id: id.into(),
+                client_name: id.into(),
+                auth_token: "token".into(),
+                clipboard_enabled: false,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                terminal_enabled: false,
+                paired_at_unix: 1,
+            });
+        }
+        store.save_state(&state).unwrap();
+        let (host, other) = (runtime(), runtime());
+        let open: crate::gamepad::Open = Arc::new(|| Err("unused".into()));
+        host.gamepad.lock().unwrap().claim("one", open);
+        for (id, claimed) in [("two", true), ("one", false)] {
+            other.set_gamepad_enabled(id, false).await.unwrap();
+            other.set_gamepad_enabled(id, true).await.unwrap();
+            let mut state = host.state.lock().await;
+            host.refresh_state(&mut state).unwrap();
+            assert!(state.paired_clients.iter().all(|c| c.gamepad_enabled));
+            assert_eq!(host.gamepad.lock().unwrap().claimed(), claimed, "{id}");
         }
     }
 }

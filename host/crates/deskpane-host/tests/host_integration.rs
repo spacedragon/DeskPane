@@ -102,6 +102,7 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
         auth_token: "token".into(),
         clipboard_enabled: true,
         gamepad_enabled: false,
+        gamepad_revision: 0,
         terminal_enabled: true,
         paired_at_unix: 1,
     });
@@ -515,6 +516,7 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
             auth_token: format!("{id}-token"),
             clipboard_enabled: true,
             gamepad_enabled: false,
+            gamepad_revision: 0,
             terminal_enabled: false,
             paired_at_unix: 1,
         });
@@ -687,6 +689,7 @@ mod processes {
                 auth_token: format!("{id}-token"),
                 clipboard_enabled: false,
                 gamepad_enabled: false,
+                gamepad_revision: 0,
                 terminal_enabled: true,
                 paired_at_unix: 1,
             })

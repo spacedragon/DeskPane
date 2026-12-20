@@ -58,6 +58,7 @@ impl Fixture {
                 auth_token: format!("{id}-token"),
                 clipboard_enabled: false,
                 gamepad_enabled: false,
+                gamepad_revision: 0,
                 terminal_enabled,
                 paired_at_unix: 1,
             })

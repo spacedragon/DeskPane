@@ -464,6 +464,7 @@ mod tests {
                 paired_at_unix: 1,
                 clipboard_enabled: false,
                 gamepad_enabled: false,
+                gamepad_revision: 0,
                 terminal_enabled: false,
             });
         }
@@ -760,6 +761,7 @@ mod tests {
                 paired_at_unix: 2,
                 clipboard_enabled: false,
                 gamepad_enabled: false,
+                gamepad_revision: 0,
                 terminal_enabled: false,
             });
         }

@@ -30,6 +30,10 @@ pub struct PairedClient {
     pub terminal_enabled: bool,
     #[serde(default)]
     pub gamepad_enabled: bool,
+    /// Counts withdrawals, so that one followed by a new grant is still seen
+    /// by a running Host and ends the session that had the old one.
+    #[serde(default)]
+    pub gamepad_revision: u64,
     pub paired_at_unix: u64,
 }
 
@@ -200,6 +204,11 @@ impl HostStore {
             self.write_state(&state)?;
         }
         Ok((state, result))
+    }
+
+    /// When any process last saved the state.
+    pub(crate) fn modified(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(self.state_path()).ok()?.modified().ok()
     }
 
     /// Never creates the state, unlike `load_state`.

@@ -88,6 +88,7 @@ fn fixture(id: &str) -> (tempfile::TempDir, HostRuntime) {
         auth_token: "fixture-token".into(),
         clipboard_enabled: false,
         gamepad_enabled: false,
+        gamepad_revision: 0,
         terminal_enabled: false,
     });
     store.save_state(&state).unwrap();

@@ -24,7 +24,7 @@ use deskpane_protocol::{
 use std::sync::{atomic::AtomicU32, Mutex};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Weak,
 };
 use std::time::{Duration, Instant};
 
@@ -239,6 +239,8 @@ struct Gate {
     desktop_id: Option<u64>,
     input_epoch: Option<u32>,
     confirmed: bool,
+    /// Driven by input accepted with `input_epoch`. Ends together with it.
+    gamepad: Weak<crate::gamepad::Link>,
     format: Option<VideoStreamStatus>,
     last_request: Option<Instant>,
     stats: HostWindow,
@@ -283,6 +285,7 @@ impl Gate {
             desktop_id: None,
             input_epoch: None,
             confirmed: false,
+            gamepad: Weak::new(),
             format: None,
             last_request: None,
             start: Instant::now(),
@@ -653,6 +656,10 @@ impl Gate {
             if self.desktop_id.is_some() {
                 self.invalidate();
             }
+            // Here and not in the session, which looks only now and then.
+            if let Some(link) = std::mem::take(&mut self.gamepad).upgrade() {
+                link.close();
+            }
             self.failures = 0;
             self.desktop_id = desktop;
             self.input_epoch = desktop.map(|_| new_epoch());
@@ -762,6 +769,50 @@ impl Gate {
         }
         self.stats.startup = Some(self.startup);
         Some(std::mem::replace(&mut self.stats, keep))
+    }
+}
+
+/// The exact input token that a gamepad snapshot was accepted with.
+#[derive(Clone)]
+pub(crate) struct Permit {
+    gate: Arc<Mutex<Gate>>,
+    epoch: Option<u32>,
+    independent: bool,
+}
+
+impl Permit {
+    pub(crate) fn valid(&self) -> bool {
+        let mut g = self.gate.lock().unwrap();
+        g.refresh_desktop();
+        g.accepts_input(self.epoch, self.independent)
+    }
+
+    /// Closes the link as soon as the token ends. Returns whether it is valid.
+    pub(crate) fn bind(&self, link: &Arc<crate::gamepad::Link>) -> bool {
+        let mut g = self.gate.lock().unwrap();
+        g.refresh_desktop();
+        let valid = g.accepts_input(self.epoch, self.independent);
+        if valid {
+            g.gamepad = Arc::downgrade(link);
+        }
+        valid
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirmed() -> Self {
+        let mut g = Gate::new(60);
+        g.input_epoch = Some(new_epoch());
+        g.confirmed = true;
+        Self {
+            epoch: g.input_epoch,
+            gate: Arc::new(Mutex::new(g)),
+            independent: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn switch_desktop(&self, id: u64) {
+        self.gate.lock().unwrap().bind(Some(id));
     }
 }
 
@@ -1559,9 +1610,15 @@ impl ActiveVideoStream {
     }
 
     pub fn permits(&self, epoch: Option<u32>, independent: bool) -> bool {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        g.accepts_input(epoch, independent)
+        self.permit(epoch, independent).valid()
+    }
+
+    pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
+        Permit {
+            gate: self.gate.clone(),
+            epoch,
+            independent,
+        }
     }
 
     #[cfg(windows)]
@@ -1615,7 +1672,11 @@ impl ActiveVideoStream {
     pub fn stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             if let Ok(mut g) = self.gate.lock() {
-                g.invalidate();
+                if g.desktop_id.is_some() {
+                    g.bind(None);
+                } else {
+                    g.invalidate();
+                }
             }
             let _ = self.tracker.cancel_all();
             self.sender_task.abort();
