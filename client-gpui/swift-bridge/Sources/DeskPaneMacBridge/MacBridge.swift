@@ -1261,13 +1261,6 @@ public func dp_mac_stop_video(_ handle: UnsafeMutableRawPointer?) {
     controller.stopVideo(streamId: 0)
 }
 
-@_cdecl("dp_mac_standby_thumbnail")
-public func dp_mac_standby_thumbnail(_ frame: UnsafeRawPointer) -> UnsafeMutableRawPointer? {
-    let source = Unmanaged<CVPixelBuffer>.fromOpaque(frame).takeUnretainedValue()
-    guard let thumbnail = standbyThumbnail(from: source) else { return nil }
-    return Unmanaged.passRetained(thumbnail).toOpaque()
-}
-
 @_cdecl("dp_mac_network_video_open")
 public func dp_mac_network_video_open(
     _ handle: UnsafeMutableRawPointer?,

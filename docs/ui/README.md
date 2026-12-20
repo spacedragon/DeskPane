@@ -204,11 +204,19 @@ Below the title, the popover explains the reason in one line. Take the first mat
 
 Source: [Main.dc.html](mockups/Main.dc.html). Sidebar 248 on the left, content on the right.
 
-**Sidebar**, from top to bottom: 52 left free for the window buttons; logo and “DeskPane”; search box; “my devices” (我的设备) and “+” (pair a new device); device list; “connect by address” (通过地址连接) in the group “connection” (连接). The **Settings** (设置) entry stays at the bottom, outside the scrolling device list. It opens language and About DeskPane in the main pane. **Check for updates** checks public GitHub releases, including prereleases, and offers a link to the release page. It never installs an update. Capture cards and device settings remain specific to the selected device.
+**Sidebar**, from top to bottom: 52 left free for the window buttons; logo and “DeskPane”; search box; “my devices” (我的设备) and “+” (pair a new device); device list; “connect by address” (通过地址连接) in the group “connection” (连接). The **Settings** (设置) entry stays at the bottom, outside the scrolling device list. It opens language, privacy and About DeskPane in the main pane. **Check for updates** checks public GitHub releases, including prereleases, and offers a link to the release page. It never installs an update. Capture cards and device settings remain specific to the selected device.
 
 **Header** (height 56): status tag, device name, “…” menu (copy address or connection code, unpair…). On the right the notification button, and “return to session” (返回会话) while there is a session.
 
-**Preview card**: the video area is at most 336 high and covered by a `rgba(9,11,16,0.55)` mask. In the middle “enter desktop →” (进入桌面 →), below it one line about the video source, for example “network video · 3840 × 2160 · 60 Hz” (网络视频 · 3840 × 2160 · 60 Hz).
+**Preview card**: the video area is at most 336 high and covered by a `rgba(9,11,16,0.55)` mask. In the middle “enter desktop →” (进入桌面 →), below it one line about the video source, for example “network video · 3840 × 2160 · 60 Hz” (网络视频 · 3840 × 2160 · 60 Hz). The card never starts a connection by itself. It shows the first of these that applies, with a tag at the top left:
+
+| Picture | Tag |
+| --- | --- |
+| Live picture of the open session, or of a local capture card | “Live” (实时画面) for network video, none for a capture card |
+| Last picture of this Host's previous session, under the same mask | “Last session · today 10:41” (上次画面 · 今天 10:41) |
+| None. Background `#203453` and one line that says why | Not opened yet (还没有打开过), nothing saved (没有保存的画面) or saving is off |
+
+The last picture comes from a private file per device. The Host must confirm an ordinary desktop before one is saved (`VideoHealth.ordinary`). Settings › Privacy turns it off.
 
 **Main action row**: height 64, four equal parts, icon and text centered, separated by vertical lines 24 high. From left to right:
 

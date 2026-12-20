@@ -19,6 +19,7 @@ use crate::sync::{AudioClockObservation, MAX_PACED_VIDEO_FRAMES};
 pub mod annexb;
 #[cfg(any(windows, target_os = "linux"))]
 mod playout;
+mod still;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

@@ -17,7 +17,7 @@ use gpui_kit::*;
 use crate::bridge::{NativeBridge, display::video_surface};
 use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, VideoSignal};
 use crate::model::store::{CaptureInput, PairedHostRecord, format_fingerprint_short};
-use crate::ui::controller::{AppController, NoticeLevel, transport_kind_for_host};
+use crate::ui::controller::{AppController, HomePicture, NoticeLevel, transport_kind_for_host};
 use crate::ui::local_host::{LocalHostEvent, LocalHostPanel};
 use crate::ui::theme::{
     deskpane_logo, format_duration, format_relative_time, status_dot, tokens,
@@ -206,6 +206,21 @@ fn device_actions<V: 'static>(
         ))
 }
 
+/// Fitted like the live picture. `img` would grow past the card instead.
+fn still_picture(image: std::sync::Arc<RenderImage>) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let target = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            if let Err(error) =
+                window.paint_image(target, target, Corners::default(), image, 0, false)
+            {
+                tracing::warn!(%error, "the last picture was not drawn");
+            }
+        },
+    )
+}
+
 fn settings_card() -> Div {
     div()
         .flex_shrink_0()
@@ -309,22 +324,10 @@ impl MainWindowView {
         let focus_sub = cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             this.controller.update(cx, |ctrl, cx| {
-                if !active {
-                    ctrl.clear_preview();
-                }
                 ctrl.bridge.set_window_active(active);
                 cx.notify();
             });
         });
-        let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _, cx| {
-            if !visibility.is_visible() {
-                this.controller.update(cx, |ctrl, cx| {
-                    ctrl.clear_preview();
-                    cx.notify();
-                });
-            }
-        });
-
         // Incoming control is a separate role. It never touches the outgoing
         // session, only tells its window that somebody arrived.
         let host_obs = cx.observe(&local_host, |_, _, cx| cx.notify());
@@ -373,7 +376,7 @@ impl MainWindowView {
             confirm_unpair_host: None,
             audio_volume_slider,
             _subscriptions: vec![
-                ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub,
+                ctrl_obs, search_sub, vol_sub, focus_sub, release_sub, host_obs, host_sub,
             ],
         }
     }
@@ -879,20 +882,25 @@ impl MainWindowView {
             tr::waiting_signal(&source)
         };
 
-        let network_standby = network_selected && ctrl.network_preview_available();
-        let preview_pb = if network_selected {
-            if network_standby && window.is_visible() && window.is_window_active() {
-                ctrl.standby_image()
-            } else {
-                None
+        let picture = ctrl.home_picture();
+        // Why there is no picture. A local source says so in its own line.
+        let empty_hint = (picture.is_none() && network_selected && selected_host.is_some())
+            .then(|| {
+                if !ctrl.selected_was_opened() {
+                    tr::never_opened_hint()
+                } else if ctrl.keeps_last_picture() {
+                    tr::no_last_picture_hint()
+                } else {
+                    tr::standby_video_hint()
+                }
+            });
+        let picture_tag = match &picture {
+            Some(HomePicture::Live(_)) if network_selected => Some(tr::live_picture().to_string()),
+            Some(HomePicture::Last(_, at)) => {
+                Some(tr::last_session_image(format_relative_time(*at)))
             }
-        } else if !ctrl.selected_is_live() {
-            None
-        } else {
-            ctrl.current_frame.as_ref().map(|f| f.pixel_buffer.clone())
+            _ => None,
         };
-        let last_picture = network_standby && preview_pb.is_some();
-        let awaiting_video = network_standby && !last_picture;
         let recent_sessions: Vec<_> = ctrl
             .session_history
             .iter()
@@ -1015,13 +1023,15 @@ impl MainWindowView {
                                     .w_full()
                                     .bg(rgb(tokens::VIDEO_SURFACE))
                                     .overflow_hidden()
-                                    // A local capture surface or an independent, static thumbnail.
-                                    .when_some(preview_pb, |box_el, pb| {
-                                        box_el.child(
-                                            video_surface(pb)
+                                    .when_some(picture, |box_el, picture| match picture {
+                                        HomePicture::Live(frame) => box_el.child(
+                                            video_surface(frame)
                                                 .object_fit(ObjectFit::Contain)
                                                 .size_full(),
-                                        )
+                                        ),
+                                        HomePicture::Last(image, _) => {
+                                            box_el.child(still_picture(image).size_full())
+                                        }
                                     })
                                     // Scrim overlay rgba(9,11,16,0.55)
                                     .child(
@@ -1029,13 +1039,13 @@ impl MainWindowView {
                                             .absolute()
                                             .inset_0()
                                             .rounded_t(px(11.)).bg(tokens::hero_scrim())
-                                            .when(awaiting_video, |el| el.bg(rgb(0x203453))),
+                                            .when(empty_hint.is_some(), |el| el.bg(rgb(0x203453))),
                                     )
-                                    .when(last_picture, |el| el.child(
+                                    .when_some(picture_tag, |el, tag| el.child(
                                         div().absolute().top(px(14.)).left(px(14.))
                                             .rounded(px(6.)).px(px(10.)).py(px(5.))
                                             .bg(tokens::hud_bg()).text_color(rgb(tokens::BG))
-                                            .text_size(px(13.)).child(tr::last_session_image()),
+                                            .text_size(px(13.)).child(tag),
                                     ))
                                     // Center CTA: enter the desktop + display/capture subtitle
                                     .child(
@@ -1047,12 +1057,12 @@ impl MainWindowView {
                                             .items_center()
                                             .justify_center()
                                             .gap(px(12.0))
-                                            .when(awaiting_video, |el| el.child(
+                                            .when_some(empty_hint, |el, hint| el.child(
                                                 div().flex().items_center().gap(px(8.))
                                                     .text_color(rgb(tokens::CONTROL_TAG_BG))
                                                     .text_size(px(14.))
                                                     .child(Icon::new(LucideIcon::Monitor).size(px(20.)))
-                                                    .child(tr::standby_video_hint()),
+                                                    .child(div().min_w_0().child(hint)),
                                             ))
                                             .child(
                                                 div()

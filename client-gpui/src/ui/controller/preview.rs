@@ -1,203 +1,154 @@
-//! A single short-lived, local copy. Standby never opens a connection or
-//! sends a stream request, and never borrows the live network surface.
-#[cfg(target_os = "macos")]
-use super::NativeBridge;
-use super::{AppController, DisplayInfo, HostLink, PairedHostRecord, PixelBuffer};
-use std::time::{Duration, SystemTime};
+//! What the device page shows: the live picture of an open session, otherwise
+//! the last picture of that Host's previous session. Showing it never opens a
+//! connection or asks for a stream.
+use super::{AppController, NativeBridge, PairedHostRecord, PixelBuffer};
+use crate::model::last_picture::LastPictureStore;
+use gpui_kit::{App, RenderImage};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-const LIFETIME: Duration = Duration::from_secs(60);
-
-/// A session may return its last picture only to the window that opened it.
-/// Losing focus clears the current picture, closing also revokes pending writes.
-pub(super) struct PreviewSlot<W, T> {
-    owner: Option<W>,
-    image: Option<T>,
+pub(super) struct LastPictures {
+    store: LastPictureStore,
+    /// Only the selected Host's picture is in memory.
+    shown: Option<(String, Arc<RenderImage>, SystemTime)>,
+    /// Replaced pictures, still in the image atlas of each window.
+    replaced: Vec<Arc<RenderImage>>,
 }
 
-impl<W: Copy + Eq, T> PreviewSlot<W, T> {
-    pub(super) fn new() -> Self {
+impl LastPictures {
+    pub(super) fn open(hosts: &[PairedHostRecord]) -> Self {
+        let dir = crate::platform::profile_dir().join("last_pictures");
+        let store = LastPictureStore::new(dir);
+        store.retain(hosts.iter().map(|h| h.host_id.as_str()));
         Self {
-            owner: None,
-            image: None,
+            store,
+            shown: None,
+            replaced: Vec::new(),
         }
     }
 
-    pub(super) fn begin(&mut self, window: Option<W>) {
-        self.owner = window;
-        self.image = None;
+    fn show(&mut self, host_id: Option<&str>) {
+        self.replaced.extend(self.shown.take().map(|(_, image, _)| image));
+        self.shown = host_id.and_then(|id| {
+            let (picture, at) = self.store.load(id)?;
+            let mut pixels = image::DynamicImage::ImageRgb8(picture).into_rgba8();
+            // GPUI expects BGRA.
+            pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
+            Some((id.to_owned(), Arc::new(RenderImage::new([image::Frame::new(pixels)])), at))
+        });
     }
 
-    pub(super) fn finish(&mut self, window: Option<W>, live: &[W], image: Option<T>) {
-        self.image = self
-            .owner
-            .take()
-            .filter(|owner| Some(*owner) == window && live.contains(owner))
-            .and(image);
+    pub(super) fn release(&mut self, cx: &mut App) {
+        for image in self.replaced.drain(..) {
+            cx.drop_image(image, None);
+        }
     }
 }
 
-pub(super) struct StandbyPreview {
-    host: String,
-    display: String,
-    created: SystemTime,
-    image: PixelBuffer,
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn clean_return(reason: &str) -> bool {
-    matches!(
-        reason,
-        "return_to_main" | "hud_exit_desktop" | "cmd_w_close" | "session_window_closed"
-    )
-}
-
-fn fresh(created: SystemTime, now: SystemTime) -> bool {
-    // Include time spent asleep. Discard on clock rollback too.
-    now.duration_since(created).is_ok_and(|age| age < LIFETIME)
-}
-
-fn matches_selection(
-    host: &str,
-    display: &str,
-    selected: &PairedHostRecord,
-    displays: &[DisplayInfo],
-) -> bool {
-    // Match display_label_for's fallback if the saved output was unplugged.
-    let target = displays
-        .iter()
-        .find(|d| Some(d.id.as_str()) == selected.selected_display_id.as_deref())
-        .or_else(|| displays.first());
-    host == selected.host_id && target.is_some_and(|d| d.id == display)
+pub(in crate::ui) enum HomePicture {
+    Live(PixelBuffer),
+    /// With the Unix time it was shown.
+    Last(Arc<RenderImage>, i64),
 }
 
 impl AppController {
-    pub(in crate::ui) fn clear_preview(&mut self) {
-        self.standby_preview.image = None;
+    pub(in crate::ui) fn keeps_last_picture(&self) -> bool {
+        !self.prefs.skip_last_picture
+    }
+
+    pub(in crate::ui) fn set_keeps_last_picture(&mut self, keep: bool) -> std::io::Result<()> {
+        self.prefs_store
+            .update(&mut self.prefs, |prefs| prefs.skip_last_picture = !keep)?;
+        if !keep {
+            self.pictures.store.retain(std::iter::empty());
+        }
+        self.load_last_picture();
+        Ok(())
     }
 
     pub(in crate::ui) fn release_main_window(&mut self, handle: gpui_kit::AnyWindowHandle) {
         if self.main_window == Some(handle) {
             self.main_window = None;
-            self.standby_preview.begin(None);
         }
     }
 
-    pub(super) fn expire_preview(&mut self) {
-        if self
-            .standby_preview
-            .image
-            .as_ref()
-            .is_some_and(|p| !fresh(p.created, SystemTime::now()))
-        {
-            self.clear_preview();
-        }
+    pub(super) fn load_last_picture(&mut self) {
+        let host = self.selected_host_id.as_deref();
+        self.pictures.show(host.filter(|_| !self.prefs.skip_last_picture));
     }
 
-    pub(in crate::ui) fn network_preview_available(&self) -> bool {
-        !self.is_session_open()
-            && self.selected_is_live()
-            && self.is_network_video_armed_standby()
-            && matches!(self.host_link(), HostLink::Disconnected)
-            && self.last_error_for_selected_host().is_none()
-            && self.selected_host().is_some_and(|host| {
-                !self
-                    .cached_displays_by_host
-                    .get(&host.host_id)
-                    .is_some_and(Vec::is_empty)
-            })
+    pub(super) fn forget_last_picture(&mut self, host_id: &str) {
+        self.pictures.store.remove(host_id);
+        self.load_last_picture();
     }
 
-    pub(in crate::ui) fn standby_image(&self) -> Option<PixelBuffer> {
-        let preview = self.standby_preview.image.as_ref()?;
-        if !self.network_preview_available() || !fresh(preview.created, SystemTime::now()) {
-            return None;
-        }
-        let host = self.selected_host()?;
-        matches_selection(
-            &preview.host,
-            &preview.display,
-            host,
-            self.displays_for(host),
-        )
-        .then(|| preview.image.clone())
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn returning_preview(&mut self, reason: &str) -> Option<StandbyPreview> {
-        if !clean_return(reason)
-            || !self.selected_is_live()
+    /// Call while the session still runs. Anything the Host has not confirmed
+    /// as its ordinary desktop, on screen here right now, is left out, and the
+    /// picture kept before stays.
+    pub(super) fn keep_last_picture(&mut self) {
+        if self.prefs.skip_last_picture
             || !self.network_video_active()
             || !self.desktop_access.available
             || (self.desktop_access.input && !self.host_control_enabled)
             || self.network_video_status_note.is_some()
         {
-            return None;
+            return;
         }
-        let frame = self.current_frame.as_ref()?;
+        let Some(frame) = self.current_frame.as_ref() else {
+            return;
+        };
         if !self.stream.can_preview(frame.sequence) {
-            return None;
+            return;
         }
-        let host = self.session_host()?;
-        let display = self.preview_display.as_ref()?;
-        if !self.is_host_connected_for(&host.host_id)
-            || self.selected_display_id.as_ref() != Some(display)
-            || !matches_selection(&host.host_id, display, host, &self.remote_displays)
-        {
-            return None;
+        let Some(host_id) = self.session_host().map(|h| h.host_id.clone()) else {
+            return;
+        };
+        if !self.is_host_connected_for(&host_id) {
+            return;
         }
-        Some(StandbyPreview {
-            host: host.host_id.clone(),
-            display: display.clone(),
-            image: NativeBridge::standby_thumbnail(&frame.pixel_buffer)?,
-            created: SystemTime::now(),
-        })
+        let Some(picture) = NativeBridge::still(&frame.pixel_buffer) else {
+            return;
+        };
+        match self.pictures.store.save(&host_id, &picture) {
+            Ok(()) if self.selected_host_id.as_ref() == Some(&host_id) => self.load_last_picture(),
+            Ok(()) => {}
+            Err(error) => tracing::warn!(%error, "could not keep the last picture"),
+        }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub(super) fn returning_preview(&mut self, _reason: &str) -> Option<StandbyPreview> {
-        None
+    pub(in crate::ui) fn home_picture(&self) -> Option<HomePicture> {
+        if self.selected_is_live()
+            && let Some(frame) = &self.current_frame
+        {
+            return Some(HomePicture::Live(frame.pixel_buffer.clone()));
+        }
+        let (host, image, at) = self.pictures.shown.as_ref()?;
+        if self.selected_host_id.as_ref() != Some(host) {
+            return None;
+        }
+        let at = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        Some(HomePicture::Last(image.clone(), at))
+    }
+
+    /// Whether the desktop of the selected Host was ever entered from here.
+    pub(in crate::ui) fn selected_was_opened(&self) -> bool {
+        self.session_history
+            .iter()
+            .any(|entry| Some(&entry.host_id) == self.selected_host_id.as_ref())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_video::*;
+    use std::ptr::{self, NonNull};
 
     #[test]
-    fn closing_the_main_window_revokes_pending_and_cached_pictures() {
-        let mut slot = PreviewSlot::new();
-        slot.begin(Some(1));
-        slot.finish(Some(1), &[1], Some("first"));
-        assert_eq!(slot.image, Some("first"));
-        slot.begin(None);
-        assert!(slot.image.is_none());
-
-        slot.begin(Some(1));
-        slot.begin(None); // Released while the session is still closing.
-        slot.finish(Some(2), &[2], Some("late"));
-        assert!(slot.image.is_none());
-
-        for (current, live) in [(Some(2), vec![1, 2]), (Some(1), vec![]), (None, vec![])] {
-            slot.begin(Some(1));
-            slot.finish(current, &live, Some("stale"));
-            assert!(slot.image.is_none());
-        }
-        slot.begin(Some(2));
-        slot.finish(Some(2), &[2], Some("new"));
-        assert_eq!(slot.image, Some("new"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn thumbnail_survives_release_of_the_original_surface() {
-        use objc2_core_foundation::CFRetained;
-        use objc2_core_video::{
-            CVPixelBufferCreate, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
-            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
-        };
-        use std::ptr::{self, NonNull};
-
+    fn a_still_is_independent_of_the_decoder_surface() {
         let mut raw = ptr::null_mut();
         // Synthetic allocation only. No device, permissions or decoder required.
         let status = unsafe {
@@ -212,71 +163,20 @@ mod tests {
         };
         assert_eq!(status, kCVReturnSuccess);
         let source = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
-        let thumb = NativeBridge::standby_thumbnail(&source).unwrap();
+        unsafe {
+            CVPixelBufferLockBaseAddress(&source, CVPixelBufferLockFlags::empty());
+            for (plane, value) in [(0, 235), (1, 128)] {
+                CVPixelBufferGetBaseAddressOfPlane(&source, plane).cast::<u8>().write_bytes(
+                    value,
+                    CVPixelBufferGetBytesPerRowOfPlane(&source, plane)
+                        * CVPixelBufferGetHeightOfPlane(&source, plane),
+                );
+            }
+            CVPixelBufferUnlockBaseAddress(&source, CVPixelBufferLockFlags::empty());
+        }
+        let still = NativeBridge::still(&source).unwrap();
         drop(source);
-        assert_eq!(CVPixelBufferGetWidth(&thumb), 480);
-        assert_eq!(CVPixelBufferGetHeight(&thumb), 270);
-    }
-
-    #[test]
-    fn only_an_explicit_return_can_leave_a_preview() {
-        for reason in [
-            "session_window_closed",
-            "return_to_main",
-            "cmd_w_close",
-            "hud_exit_desktop",
-        ] {
-            assert!(clean_return(reason));
-        }
-        for reason in [
-            "session_window_released",
-            "unpair",
-            "app_quit",
-            "cancel_desktop",
-            "desktop_connect_failed",
-            "no_shared_display",
-            "unexpected",
-        ] {
-            assert!(!clean_return(reason));
-        }
-    }
-
-    #[test]
-    fn sleep_timeout_and_clock_rollback_hide_the_preview() {
-        let created = UNIX_EPOCH + LIFETIME;
-        assert!(fresh(created, created));
-        assert!(!fresh(created, created + LIFETIME));
-        assert!(!fresh(created, UNIX_EPOCH));
-    }
-
-    #[test]
-    fn a_preview_cannot_cross_hosts_or_displays() {
-        let mut host = PairedHostRecord {
-            host_id: "a".into(),
-            host_name: "Test".into(),
-            address: String::new(),
-            port: 0,
-            cert_fingerprint: String::new(),
-            auth_token: String::new(),
-            clipboard_enabled: false,
-            selected_display_id: None,
-        };
-        let displays = ["one", "two"].map(|id| DisplayInfo {
-            id: id.into(),
-            name: id.into(),
-            width: 800,
-            height: 600,
-            x: 0,
-            y: 0,
-            is_primary: id == "one",
-            dpi_scale: 1.0,
-        });
-        assert!(matches_selection("a", "one", &host, &displays));
-        assert!(!matches_selection("a", "two", &host, &displays));
-        assert!(!matches_selection("b", "one", &host, &displays));
-        host.selected_display_id = Some("two".into());
-        assert!(matches_selection("a", "two", &host, &displays));
-        assert!(!matches_selection("a", "one", &host, &displays));
-        assert!(!matches_selection("a", "two", &host, &[]));
+        assert_eq!(still.dimensions(), (960, 540));
+        assert!(still.pixels().all(|p| p.0 == [235; 3]));
     }
 }

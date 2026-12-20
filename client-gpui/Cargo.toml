@@ -18,6 +18,7 @@ deskpane-media-win = { path = "../host/crates/deskpane-media-win" }
 gpui-kit = "0.13.0"
 deskpane-protocol = { path = "../host/crates/deskpane-protocol" }
 async-channel = "2.5"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -43,7 +44,6 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = ["C
 
 [target.'cfg(windows)'.dependencies]
 gpui_d3d11 = { package = "gpui-pre-d3d11", version = "=0.3.16" }
-image = { version = "0.25", default-features = false }
 mousiki = "0.2.1"
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
@@ -75,7 +75,6 @@ gpui_linux = { package = "gpui-pre-linux", version = "=0.3.16" }
 gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
 # Software H.264 decoding, built from the bundled Cisco source.
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
-image = { version = "0.25", default-features = false }
 # Opus decoding, as on Windows.
 mousiki = "0.2.1"
 

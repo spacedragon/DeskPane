@@ -1001,6 +1001,11 @@ pub struct VideoHealth {
     pub repair: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_epoch: Option<u32>,
+    /// Whether this epoch shows the user's ordinary desktop, with nothing masked
+    /// as protected. False on lock, login and elevation screens. Absent when the
+    /// Host cannot tell. Clients keep a picture only when it is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary: Option<bool>,
     pub epoch: u32,
     pub latest: Option<u16>,
     pub window: Option<HostWindow>,

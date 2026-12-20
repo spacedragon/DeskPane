@@ -50,6 +50,38 @@ pub(super) enum LanguageSave {
     Failed,
 }
 
+fn setting_switch(
+    id: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    on: bool,
+    change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .text_size(px(13.))
+                .child(label)
+                .child(setting_hint(hint)),
+        )
+        .child(
+            Switch::new(id)
+                .accessibility_label(label)
+                .checked(on)
+                .color(rgb(0x3B82F6))
+                .on_change(change),
+        )
+}
+
 impl MainWindowView {
     fn choose_language(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self
@@ -129,6 +161,32 @@ impl MainWindowView {
                             }),
                     ),
             )
+    }
+
+    fn privacy_card(&self, cx: &Context<Self>) -> Div {
+        let on = self.controller.read(cx).keeps_last_picture();
+        settings_card()
+            .child(section_title(LucideIcon::Image, tr::privacy()))
+            .child(setting_switch(
+                "keep-last-picture",
+                tr::keep_last_picture(),
+                tr::keep_last_picture_hint(),
+                on,
+                cx.listener(|this, keep: &bool, _, cx| {
+                    let saved = this.controller.update(cx, |ctrl, _| ctrl.set_keeps_last_picture(*keep));
+                    this.report_saved(saved, cx);
+                }),
+            ))
+    }
+
+    fn report_saved(&mut self, saved: std::io::Result<()>, cx: &mut Context<Self>) {
+        if let Err(error) = saved {
+            tracing::warn!(%error, "failed to save a setting");
+            self.controller.update(cx, |ctrl, _| {
+                ctrl.push_notice(NoticeLevel::Error, tr::preferences_save_failed().into())
+            });
+        }
+        cx.notify();
     }
 
     fn about_card(&self, cx: &Context<Self>) -> Div {
@@ -215,6 +273,7 @@ impl MainWindowView {
                     .flex_col()
                     .gap(px(20.))
                     .child(self.language_card(cx))
+                    .child(self.privacy_card(cx))
                     .child(self.about_card(cx)),
             )
     }

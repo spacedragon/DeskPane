@@ -28,7 +28,9 @@ The desktop app supports English, Simplified Chinese and Traditional Chinese. It
 
 ### Desktop previews and connection details
 
-Network video starts when you open a desktop. On macOS, leaving a healthy desktop session normally can show a thumbnail labeled **Last session · Not live** on the device page. DeskPane keeps it in memory for up to 60 seconds and clears it when the main window loses focus or is hidden. Without a matching thumbnail, including on Windows and Linux, the standby page explains how to start video.
+Network video starts when you open a desktop and ends when you leave it. The device page shows the live picture while connected. Otherwise it shows the last picture of the previous session, dimmed and labeled **Last session** with its time. Looking at the page never opens a connection.
+
+DeskPane keeps one picture per device, at most 960 pixels wide, in `last_pictures` in the client's data folder (`~/.deskpane`, on Windows `%LOCALAPPDATA%\DeskPane\Client`). The folder and its files are readable by your account only. A picture is saved only while the Host confirms that it shows the ordinary desktop: never a lock, login or elevation screen, and never while protected content is masked. Hosts older than this feature cannot confirm it, so no picture appears until they are updated. Removing a device deletes its picture. **Settings → Privacy** turns the feature off and deletes all of them.
 
 Click the signal icon in a session to inspect round-trip time, video rates and, where available, the client's QUIC send losses since the last probe. A still desktop or a picture being repaired does not lower the connection rating. Press Esc to close the details.
 

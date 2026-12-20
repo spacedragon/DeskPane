@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod input;
+pub mod last_picture;
 pub mod link;
 pub mod local_host;
 pub mod state;
