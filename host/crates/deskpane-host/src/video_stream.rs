@@ -265,6 +265,7 @@ struct Gate {
     capture_alive: Instant,
     desktop_id: Option<u64>,
     input_epoch: Option<u32>,
+    ordinary: Option<bool>,
     confirmed: bool,
     format: Option<VideoStreamStatus>,
     tier: Option<deskpane_media_win::EncoderTier>,
@@ -311,6 +312,7 @@ impl Gate {
             capture_alive: Instant::now(),
             desktop_id: None,
             input_epoch: None,
+            ordinary: None,
             confirmed: false,
             format: None,
             tier: None,
@@ -729,6 +731,7 @@ impl Gate {
             self.failures = 0;
             self.desktop_id = desktop;
             self.input_epoch = desktop.map(|_| new_epoch());
+            self.ordinary = None;
             self.confirmed = false;
         }
     }
@@ -961,6 +964,7 @@ impl VideoSink {
                 }
                 g.bind(Some(desktop_id));
                 g.follow_fps(acquire.fps);
+                g.ordinary = acquire.ordinary;
                 g.publish_rate();
                 g.capture_alive = Instant::now();
                 // Scenes are told by all updates, not only by the sampled ones.
@@ -1734,6 +1738,7 @@ impl ActiveVideoStream {
         let health = VideoHealth {
             repair: g.repair.is_some_and(|r| r.plan == Recovery::Normal),
             input_epoch: if independent { g.input_epoch } else { None },
+            ordinary: g.ordinary,
             epoch: g.epoch,
             latest: g.sent.back().copied(),
             window: g.window(),
@@ -2332,6 +2337,47 @@ mod tests {
         g.bind(Some(8));
         assert!(!g.accepts_input(first, true));
         assert!(!g.accepts_input(g.input_epoch, true));
+    }
+
+    #[test]
+    fn an_ordinary_desktop_is_only_reported_for_the_bound_desktop() {
+        use deskpane_media_win::pipeline::AcquireSample;
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        let (frames, _rx) = mpsc::channel(2);
+        let (status, _control) = mpsc::unbounded_channel();
+        let sink = VideoSink {
+            frames,
+            status,
+            gate: gate.clone(),
+            token: 1,
+            release: None,
+        };
+        let poll = |desktop_id, ordinary| {
+            sink.push(StreamPipelineEvent::Capture {
+                acquire: AcquireSample {
+                    ordinary,
+                    ..Default::default()
+                },
+                polled_at: Instant::now(),
+                desktop_id,
+                idle: true,
+                reused: false,
+                wait_us: 0,
+                convert_us: 0,
+                encode_us: 0,
+                target_bps: 1,
+                rate: (false, None),
+            });
+            gate.lock().unwrap().ordinary
+        };
+        assert_eq!(gate.lock().unwrap().ordinary, None);
+        assert_eq!(poll(1, Some(true)), Some(true));
+        assert_eq!(poll(1, Some(false)), Some(false)); // Masked content.
+        assert_eq!(poll(2, Some(false)), Some(false)); // Lock screen.
+        assert_eq!(poll(1, Some(true)), Some(true));
+        gate.lock().unwrap().bind(None);
+        assert_eq!(gate.lock().unwrap().ordinary, None);
+        assert_eq!(poll(1, None), None); // Unknown is never a promise.
     }
 
     #[test]

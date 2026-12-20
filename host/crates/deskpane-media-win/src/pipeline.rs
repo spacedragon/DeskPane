@@ -89,6 +89,8 @@ pub struct AcquireSample {
     pub fps: u32,
     pub missing_texture: bool,
     pub protected: bool,
+    /// The ordinary desktop without masked content. None if unknown.
+    pub ordinary: Option<bool>,
     pub snapshot: SnapshotResult,
     /// Changed pixels inside the foreground window and the window's pixels on
     /// this display. None when the image update cannot be attributed.
@@ -285,6 +287,7 @@ fn run_windows_display_pipeline<F>(
             let mut fps = cadence.budget_fps();
             let mut sampler = cadence::Sampler::new(cadence.fps());
             let mut waiting = None;
+            let mut picture = cadence::PictureMask::default();
             let (codec, tier) = (encoder.codec(), encoder.tier());
             let rates = |fps| cadence::rates(
                 &crate::EncoderConfig::for_display(codec, width, height, fps, config.color_matrix), tier);
@@ -454,6 +457,7 @@ fn run_windows_display_pipeline<F>(
                         let tex = converter
                             .convert(&frame.texture, overlay.as_ref())
                             .map_err(|e| e.to_string())?;
+                        picture.converted(masked);
                         Some((tex, frame.capture_ts_us))
                     } else if force || ltr || (refresh && !hold) {
                         converter
@@ -479,6 +483,10 @@ fn run_windows_display_pipeline<F>(
                     } else {
                         refresh |= !idle;
                     }
+                    if !skip && sample.is_some() {
+                        picture.encoded();
+                    }
+                    acquire.ordinary = Some(capture.ordinary() && picture.clear(masked));
                     let frames = match sample {
                         Some(_) if skip => encoder.drain_ready().map_err(|e| e.to_string())?,
                         Some((tex, ts)) => encoder

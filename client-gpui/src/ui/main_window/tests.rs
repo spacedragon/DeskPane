@@ -11,7 +11,7 @@ struct SidebarProbe(SidebarNav);
 impl Render for SidebarProbe {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().flex().flex_col().child(div().flex_1()).child(
-            sidebar_entry(self.0 == SidebarNav::AppSettings, cx, |probe, cx| {
+            sidebar_entry(self.0 == SidebarNav::AppSettings, true, cx, |probe, cx| {
                 probe.0 = SidebarNav::AppSettings;
                 cx.notify();
             }),

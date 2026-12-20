@@ -72,6 +72,34 @@ fn period(fps: u32) -> Duration {
     Duration::from_secs(1) / fps.max(1)
 }
 
+/// Whether the picture the client has may be called unmasked. The desktop can
+/// change while its new image waits for a slot or for bandwidth, and a repeat
+/// of the last converted image says nothing about the newest one.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub struct PictureMask {
+    converted: bool,
+    encoded: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PictureMask {
+    /// The newest image was converted while the desktop was `masked` or not.
+    pub fn converted(&mut self, masked: bool) {
+        self.converted = masked;
+    }
+
+    /// The last converted image goes to the client.
+    pub fn encoded(&mut self) {
+        self.encoded = self.converted;
+    }
+
+    /// Both the desktop now and the picture sent last must be free of masks.
+    pub fn clear(&self, masked: bool) -> bool {
+        !masked && !self.encoded
+    }
+}
+
 /// Highest rate at this size in the highest level that consumer decoders
 /// support: 5.2 for both codecs (H.265 table A.9, H.264 table A-1).
 fn level_fps(codec: VideoCodec, width: u32, height: u32) -> u32 {
@@ -305,6 +333,33 @@ mod tests {
         assert!(!s.due(t + US * 40000) && s.wait(t + US * 40000).is_none());
         // Motion after a pause starts at once.
         assert!(s.offer(t + Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn a_waiting_image_neither_confirms_nor_outlives_a_masked_picture() {
+        let t = Instant::now();
+        let mut sampler = Sampler::new(60);
+        let mut picture = PictureMask::default();
+        // Masked content is shown and sent.
+        assert!(sampler.offer(t));
+        picture.converted(true);
+        picture.encoded();
+        assert!(!picture.clear(true));
+        // The mask goes away, but that image is surplus and still waits.
+        assert!(!sampler.offer(t + US * 6944));
+        assert!(!picture.clear(false));
+        // A forced key repeats the masked image.
+        picture.encoded();
+        assert!(!picture.clear(false));
+        // Its slot comes. Only what is really encoded counts.
+        assert!(sampler.due(t + US * 16667));
+        picture.converted(false);
+        assert!(!picture.clear(false));
+        picture.encoded();
+        assert!(picture.clear(false));
+        // A new mask counts at once, even if its image is dropped.
+        assert!(!sampler.offer(t + US * 20000));
+        assert!(!picture.clear(true));
     }
 
     #[test]

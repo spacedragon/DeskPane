@@ -38,6 +38,11 @@ pub struct NativeBridge {
 }
 
 impl NativeBridge {
+    pub(crate) fn still(frame: &PixelBuffer) -> Option<image::RgbImage> {
+        let size = frame.size(0);
+        still::bgra(frame.as_bytes(0)?, size.width.0 as u32, size.height.0 as u32)
+    }
+
     pub fn new() -> (
         Self,
         Arc<SharedBridgeState>,

@@ -415,6 +415,12 @@ pub struct ClientPrefsData {
     /// Empty follows the system. Other values are BCP 47 tags.
     #[serde(default)]
     pub language: String,
+    /// Do not keep the last picture of each Host.
+    #[serde(default)]
+    pub skip_last_picture: bool,
+    /// Only look for new releases when asked.
+    #[serde(default)]
+    pub skip_update_check: bool,
     #[serde(default)]
     pub video_source_preference: VideoSourcePreference,
     #[serde(default)]
@@ -531,9 +537,17 @@ impl ClientPrefsStore {
     }
 
     pub fn save_language(&self, prefs: &mut ClientPrefsData, tag: &str) -> std::io::Result<()> {
-        // Publish the new selection only after the atomic replacement succeeds.
+        self.update(prefs, |next| next.language = tag.to_owned())
+    }
+
+    /// Publishes a change only after the atomic replacement succeeds.
+    pub fn update(
+        &self,
+        prefs: &mut ClientPrefsData,
+        change: impl FnOnce(&mut ClientPrefsData),
+    ) -> std::io::Result<()> {
         let mut next = prefs.clone();
-        next.language = tag.to_owned();
+        change(&mut next);
         self.save(&next)?;
         *prefs = next;
         Ok(())
