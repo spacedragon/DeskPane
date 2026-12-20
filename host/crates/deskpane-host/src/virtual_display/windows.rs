@@ -69,6 +69,11 @@ fn query_active() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MOD
             if r != ERROR_SUCCESS {
                 return Err(fail("GetDisplayConfigBufferSizes", r));
             }
+            if np == 0 {
+                // No display at all, as without a monitor. QueryDisplayConfig
+                // would reject the empty buffers.
+                return Ok((Vec::new(), Vec::new()));
+            }
             paths = vec![zeroed::<DISPLAYCONFIG_PATH_INFO>(); np as usize];
             modes = vec![zeroed::<DISPLAYCONFIG_MODE_INFO>(); nm as usize];
             let r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), null_mut());
@@ -304,6 +309,24 @@ impl Backend for WindowsBackend {
         let mut owned = self.ownership()?;
         let state = self.state.clone();
         update_config(&mut owned, mode, |o| driver::save_ownership(&state, o))
+    }
+}
+
+/// Uninstalling DeskPane: stops a display the service kept because it was
+/// the only display, before the service's records are deleted. Nothing else
+/// would ever remove it. Errors are logged; the uninstallation goes on.
+pub fn stop_kept_display(state: &std::path::Path) {
+    let mut ledger = super::FileLedger(state.join("virtual_display.json"));
+    if !matches!(super::Ledger::enabled(&mut ledger), Ok(true)) {
+        return;
+    }
+    tracing::info!("stopping the virtual display before uninstalling");
+    if let Err(f) = WindowsBackend::new(state.to_owned()).set_enabled(false) {
+        tracing::warn!("cannot stop the virtual display: {}", f.detail);
+        return;
+    }
+    if let Err(e) = super::Ledger::record(&mut ledger, false) {
+        tracing::warn!("cannot record the stopped virtual display: {e}");
     }
 }
 

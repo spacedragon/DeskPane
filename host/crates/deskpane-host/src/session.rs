@@ -1253,9 +1253,20 @@ async fn handle_control_session<S>(
     // Older ones may never report, so they count as controlling at once.
     let mut control_confirmed =
         !(hello.capabilities.control_state || hello.capabilities.desktop_input);
+    // Ordered, bounded, and void once control ends. Dropping it on any exit,
+    // including errors and cancellation, starts the display's grace period.
+    // Created before the resume below, so a session cancelled while resuming
+    // still gives the display back.
+    let virtual_requests = virtual_display
+        .as_ref()
+        .map(|vd| crate::virtual_display::SessionRequests::new(vd.clone(), hello.client_id.clone()));
     let publish_control = |active| {
         if let Some(session) = runtime.desktop_session.lock().unwrap().as_mut() {
             session.control(active, Instant::now());
+        }
+        // The display's mode is only restored while the visitor has control.
+        if let Some(q) = virtual_requests.as_ref() {
+            q.control(active);
         }
     };
     publish_control(host_control_enabled && control_confirmed);
@@ -1267,13 +1278,6 @@ async fn handle_control_session<S>(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut display_poll = tokio::time::interval(Duration::from_secs(2));
 
-    // Ordered, bounded, and void once control ends. Dropping it on any exit,
-    // including errors and cancellation, starts the display's grace period.
-    // Created before the resume below, so a session cancelled while resuming
-    // still gives the display back.
-    let virtual_requests = virtual_display
-        .as_ref()
-        .map(|vd| crate::virtual_display::SessionRequests::new(vd.clone(), hello.client_id.clone()));
     // The dedicated display survives a reconnect within its grace period.
     let mut virtual_updates = virtual_display.as_ref().map(|vd| vd.subscribe());
     let mut virtual_id: Option<String> = None;

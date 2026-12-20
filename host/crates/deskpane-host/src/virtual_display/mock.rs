@@ -44,6 +44,8 @@ pub struct State {
     pub primary_after_mode: bool,
     /// A mode change makes the display disappear.
     pub vanishes_after_mode: bool,
+    /// This monitor appears at the next pause, as a monitor switching back.
+    pub connects_on_pause: Option<Output>,
     /// The next this many attempts to stop the adapter fail.
     pub fail_disable: u32,
     /// Calls to `set_enabled`, for assertions.
@@ -79,6 +81,7 @@ impl Default for State {
             ignores_mode: false,
             primary_after_mode: false,
             vanishes_after_mode: false,
+            connects_on_pause: None,
             fail_disable: 0,
             toggles: Vec::new(),
             mode_sets: Vec::new(),
@@ -91,12 +94,38 @@ impl State {
         self.physical.iter().map(|o| o.x + o.width as i32).max().unwrap_or(0)
     }
 
+    /// No monitor: Windows shows only a fallback output without a device
+    /// path, as measured on a computer whose monitor was switched off.
+    pub fn headless() -> Self {
+        Self {
+            physical: vec![Output {
+                id: "DISPLAY5".into(),
+                device_path: String::new(),
+                ours: false,
+                x: 0,
+                y: 0,
+                width: 1024,
+                height: 768,
+                refresh_millihz: 60_000,
+                primary: true,
+                cloned: false,
+            }],
+            ..Self::default()
+        }
+    }
+
     pub fn appear(&mut self) {
         if self.never_appears {
             return;
         }
         let id = format!("DISPLAY{}", self.next_gdi);
         self.next_gdi += 11;
+        // Without a monitor, the display replaces the fallback output and
+        // becomes the main display. The fallback does not come back.
+        let alone = !self.physical.iter().any(Output::is_monitor);
+        if alone {
+            self.physical.clear();
+        }
         self.ours = Some(Output {
             id,
             device_path: r"\\?\DISPLAY#MTT1337#1&5c6d7e8f&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
@@ -106,7 +135,7 @@ impl State {
             width: 1920,
             height: 1080,
             refresh_millihz: 60_000,
-            primary: self.becomes_primary,
+            primary: self.becomes_primary || alone,
             cloned: false,
         });
         if self.moves_others {
@@ -234,5 +263,10 @@ impl Backend for MockBackend {
         Ok(true)
     }
 
-    fn pause(&mut self, _: Duration) {}
+    fn pause(&mut self, _: Duration) {
+        let mut s = self.state();
+        if let Some(monitor) = s.connects_on_pause.take() {
+            s.physical.push(monitor);
+        }
+    }
 }

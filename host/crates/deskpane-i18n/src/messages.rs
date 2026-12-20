@@ -2979,6 +2979,10 @@ message!(vd_cleanup_pending,
     "The virtual display could not be removed yet. DeskPane keeps trying, or remove it again.",
     "副屏暂时无法移除。DeskPane 会继续重试，你也可以再次移除。",
     "副螢幕暫時無法移除。DeskPane 會繼續重試，你也可以再次移除。");
+message!(vd_only_display,
+    "This is the only display of the host, so it was not removed: the host would show nothing. Connect a monitor to the host first.",
+    "这是主机唯一的显示器，移除后主机将没有任何画面，因此未移除。请先为主机接上显示器。",
+    "這是主機唯一的顯示器，移除後主機將沒有任何畫面，因此未移除。請先為主機接上顯示器。");
 message!(vd_failed,
     "The virtual display could not be changed.",
     "无法更改虚拟副屏。",

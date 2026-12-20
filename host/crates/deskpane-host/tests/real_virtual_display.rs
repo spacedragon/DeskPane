@@ -5,13 +5,18 @@
 //! own ledger, adds the display for each reference mode, captures a frame,
 //! restarts the adapter to provoke a new `DISPLAYn` name, and checks that
 //! cleanup leaves every other display as it was.
+//!
+//! Without a monitor, the display becomes the only display instead, and the
+//! test checks that it is kept: a removal is refused, the grace period and a
+//! stop of the manager leave it, and a new manager takes it over. It then
+//! hands the display to the service, whose next start takes it over too.
 #![cfg(windows)]
 
 use std::time::{Duration, Instant};
 
 use deskpane_host::display_driver::windows as driver;
 use deskpane_host::virtual_display::windows::{active_outputs, WindowsBackend};
-use deskpane_host::virtual_display::{FileLedger, Manager, Output};
+use deskpane_host::virtual_display::{headless, reason, FileLedger, Ledger, Manager, Output};
 use deskpane_media_win::capture::CaptureBackend as _;
 use deskpane_media_win::capture::dxgi::DxgiCaptureBackend;
 use deskpane_protocol::{DisplayMode, VirtualDisplayState};
@@ -63,8 +68,10 @@ fn real_virtual_display_modes_reconnect_and_cleanup() {
     let devices = driver::devices().expect("devices");
     deskpane_host::display_driver::install::verified(&devices, Some(&owned)).expect("the recorded adapter is verified");
     let before = others();
-    println!("before: {before:#?}");
+    let alone = headless(&before);
+    println!("before (headless={alone}): {before:#?}");
     let ledger = std::env::temp_dir().join(format!("deskpane-real-vd-{}.json", uuid::Uuid::new_v4()));
+    let state_copy = state.clone();
     let mut m = Manager::new(Box::new(WindowsBackend::new(state)), Box::new(FileLedger(ledger.clone())));
     m.grace = Duration::ZERO;
     let mut failures = Vec::new();
@@ -103,7 +110,13 @@ fn real_virtual_display_modes_reconnect_and_cleanup() {
                 failures.push(format!("{mode}: capture {e}"));
             }
         }
-        if !same_layout(&before, &others()) {
+        if alone {
+            let all = active_outputs(Some(&owned.instance_id)).unwrap();
+            println!("  LAYOUT {all:?}");
+            if !headless(&all) || all.iter().filter(|o| o.ours).count() != 1 || all.iter().any(|o| o.ours && o.cloned) {
+                failures.push(format!("{mode}: not the only, extended display: {all:#?}"));
+            }
+        } else if !same_layout(&before, &others()) {
             failures.push(format!("{mode}: other displays changed: {:#?}", others()));
         }
     }
@@ -147,6 +160,12 @@ fn real_virtual_display_modes_reconnect_and_cleanup() {
         failures.push(format!("reconnect setup: {:?}", s.reason));
     }
 
+    if alone {
+        kept_without_monitor(m, &owned.instance_id, &state_copy, &ledger, &mut failures);
+        assert!(failures.is_empty(), "{failures:#?}");
+        return;
+    }
+
     // The visitor leaves: after the grace period only our adapter goes.
     m.release("real-test", Instant::now());
     m.tick(Instant::now() + Duration::from_secs(1));
@@ -163,6 +182,59 @@ fn real_virtual_display_modes_reconnect_and_cleanup() {
     m.shutdown();
     let _ = std::fs::remove_file(ledger);
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Without a monitor: the display stays through a removal request, the grace
+/// period and a stop, is taken over by a new manager, and is finally handed
+/// to the service by its record.
+fn kept_without_monitor(
+    mut m: Manager,
+    instance: &str,
+    state: &std::path::Path,
+    ledger: &std::path::Path,
+    failures: &mut Vec<String>,
+) {
+    let ours = || active_outputs(Some(instance)).unwrap().into_iter().filter(|o| o.ours).count();
+    let s = m.request("real-test", None, Instant::now());
+    println!("REMOVE: state={:?} reason={:?} display={:?}", s.state, s.reason, s.display_id);
+    if s.reason.as_deref() != Some(reason::ONLY_DISPLAY) || ours() != 1 {
+        failures.push(format!("remove: not refused: {s:?}"));
+    }
+    m.release("real-test", Instant::now());
+    // The absence of a monitor is confirmed over a few seconds first.
+    let until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < until {
+        m.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    println!("GRACE: ours={} current={:?}", ours(), m.current().state);
+    if ours() != 1 {
+        failures.push("grace: the only display was removed".into());
+    }
+    m.shutdown();
+    println!("SHUTDOWN: ours={}", ours());
+    if ours() != 1 {
+        failures.push("shutdown: the only display was removed".into());
+    }
+    let mut next = Manager::new(
+        Box::new(WindowsBackend::new(state.to_owned())),
+        Box::new(FileLedger(ledger.to_owned())),
+    );
+    let recovered = next.recover();
+    let current = next.current();
+    println!("TAKEOVER: recover={recovered:?} owner={:?} current={:?} display={:?}", next.owner(), current.state, current.display_id);
+    if !matches!(recovered, Ok(false)) || current.state != VirtualDisplayState::Active || ours() != 1 {
+        failures.push(format!("takeover: {recovered:?} {current:?}"));
+    }
+    // Handed to the service: its record says the display is DeskPane's, so
+    // its next start takes it over instead of seeing a foreign display.
+    if failures.is_empty() {
+        let mut service = FileLedger(state.join("virtual_display.json"));
+        service.record(true).expect("service record");
+        println!("HANDOVER: the service record now holds the display");
+    }
+    drop(next);
+    let _ = std::fs::remove_file(ledger);
 }
 
 /// Takes DeskPane's display off the desktop and stops its adapter, as the

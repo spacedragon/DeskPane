@@ -212,6 +212,7 @@ impl Language {
             "deskpane:vd_in_use" => self.vd_in_use(),
             "deskpane:vd_busy" => self.vd_busy(),
             "deskpane:vd_cleanup_pending" => self.vd_cleanup_pending(),
+            "deskpane:vd_only_display" => self.vd_only_display(),
             "deskpane:vd_failed" => self.vd_failed(),
             "deskpane:portal_video" => self.portal_video(),
             "deskpane:video_unavailable_host" => self.video_unavailable_host(),

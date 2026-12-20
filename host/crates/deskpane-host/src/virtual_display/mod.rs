@@ -37,6 +37,9 @@ pub mod reason {
     pub const BUSY: &str = "deskpane:vd_busy";
     /// Removing the display failed; it is retried and can be removed again.
     pub const CLEANUP_PENDING: &str = "deskpane:vd_cleanup_pending";
+    /// Not removed: it is the only display, and removing it would leave the
+    /// computer without any.
+    pub const ONLY_DISPLAY: &str = "deskpane:vd_only_display";
     pub const FAILED: &str = "deskpane:vd_failed";
     pub const INVALID: &str = "deskpane:invalid_request";
 }
@@ -52,6 +55,9 @@ const RESTORE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_RESTORES: u32 = 5;
 /// How soon a removal that failed is tried again.
 pub const CLEANUP_RETRY: Duration = Duration::from_secs(5);
+/// Whether Windows shows a monitor must hold this long before it counts:
+/// switching inputs or replugging a monitor briefly leaves no monitor.
+pub const PRESENCE_CONFIRM: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -112,6 +118,13 @@ impl Output {
             height: self.height,
             refresh_millihz: self.refresh_millihz,
         }
+    }
+
+    /// Backed by a monitor Windows detected. Without one, Windows may still
+    /// show a fallback output without a device path, which disappears as
+    /// soon as any monitor appears, the virtual display included.
+    pub fn is_monitor(&self) -> bool {
+        !self.device_path.is_empty()
     }
 
     /// Everything the user would notice if it changed.
@@ -209,6 +222,21 @@ struct Lease {
     /// The session responsible for the display: the one that set it up or
     /// last took it back. Only its end starts the grace period.
     session: u64,
+    /// Whether that session has control right now, as the session reports
+    /// it. Without control, Windows' display state is not changed on the
+    /// visitor's behalf, so the requested mode is not restored. `None` for
+    /// callers without sessions, which always have control.
+    control: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Kept beyond the grace period because it is the only display, see
+    /// `headless`.
+    kept: bool,
+}
+
+impl Lease {
+    fn controlled(&self) -> bool {
+        self.released.is_none()
+            && self.control.as_ref().is_none_or(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+    }
 }
 
 /// The current display and who asked for it.
@@ -240,8 +268,12 @@ pub struct Manager {
     /// A removal failed: the ledger still holds the display, and it is
     /// tried again at this time.
     cleanup_retry: Option<Instant>,
+    /// Whether Windows showed no monitor besides DeskPane's display at the
+    /// last reading, and since when.
+    presence: Option<(bool, Instant)>,
     pub grace: Duration,
     pub appear_timeout: Duration,
+    pub presence_confirm: Duration,
 }
 
 fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplayStatus {
@@ -255,11 +287,34 @@ fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplaySta
     }
 }
 
+/// No monitor other than DeskPane's display: Windows shows nothing, or only
+/// a fallback output, which the virtual display replaces.
+pub fn headless(outputs: &[Output]) -> bool {
+    !outputs.iter().any(|o| !o.ours && o.is_monitor())
+}
+
+/// A monitor came back next to the display and Windows kept it as before:
+/// the monitor is the main display and DeskPane's display only extends it.
+fn beside_monitor(all: &[Output]) -> bool {
+    let ours: Vec<&Output> = all.iter().filter(|o| o.ours).collect();
+    matches!(ours.as_slice(), [o] if !o.primary && !o.cloned)
+        && all.iter().any(|o| !o.ours && o.is_monitor() && o.primary)
+}
+
 /// `protect` for the layout `all`, read once.
 fn check_layout(all: &[Output], baseline: &[Output]) -> Result<(), Failure> {
     let (ours, others): (Vec<&Output>, Vec<&Output>) = all.iter().partition(|o| o.ours);
     if ours.len() > 1 {
         return Err(Failure::new(reason::LAYOUT_CHANGED, "more than one display on the adapter"));
+    }
+    if headless(baseline) {
+        // Without a monitor there is no layout to keep: the display may be
+        // the only, and so the main, display. It never mirrors.
+        // A monitor that appears is handled by `tick` once it stays.
+        if let Some(o) = ours.iter().find(|o| o.cloned) {
+            return Err(Failure::new(reason::LAYOUT_CHANGED, format!("{} mirrors another display", o.id)));
+        }
+        return Ok(());
     }
     if let Some(o) = ours.iter().find(|o| o.primary || o.cloned) {
         return Err(Failure::new(
@@ -284,13 +339,16 @@ impl Manager {
             ledger,
             lease: None,
             cleanup_retry: None,
+            presence: None,
             grace: GRACE,
             appear_timeout: APPEAR_TIMEOUT,
+            presence_confirm: PRESENCE_CONFIRM,
         }
     }
 
     pub fn owner(&self) -> Option<&str> {
-        self.lease.as_ref().map(|l| l.client.as_str())
+        // A display taken over at startup belongs to nobody yet.
+        self.lease.as_ref().map(|l| l.client.as_str()).filter(|c| !c.is_empty())
     }
 
     /// Removes a display left behind by an agent that ended without cleanup.
@@ -298,7 +356,12 @@ impl Manager {
         let recorded = self.ledger.enabled();
         match &recorded {
             Ok(false) => return Ok(false),
-            Ok(true) => tracing::warn!("removing the virtual display of an earlier run"),
+            Ok(true) => {
+                if self.adopt() {
+                    return Ok(false);
+                }
+                tracing::warn!("removing the virtual display of an earlier run");
+            }
             Err(_) => {}
         }
         if let Err(f) = self.teardown_as(recorded) {
@@ -306,6 +369,62 @@ impl Manager {
             return Err(f);
         }
         Ok(true)
+    }
+
+    /// Takes over a display an earlier run kept because it was the only
+    /// display, if it still is. It then waits for the next visitor, and is
+    /// removed once a monitor appears.
+    fn adopt(&mut self) -> bool {
+        if !matches!(self.backend.adapter(), Ok(Adapter::Enabled)) {
+            return false;
+        }
+        let Ok(all) = self.backend.outputs() else {
+            return false;
+        };
+        let ours: Vec<&Output> = all.iter().filter(|o| o.ours).collect();
+        let [output] = ours.as_slice() else {
+            return false;
+        };
+        if !headless(&all) || output.cloned {
+            return false;
+        }
+        tracing::info!(display = %output.id, "keeping the virtual display of an earlier run: it is the only display");
+        let actual = output.actual();
+        let now = Instant::now();
+        self.lease = Some(Lease {
+            client: String::new(),
+            desired: DisplayMode::new(actual.width, actual.height, (actual.refresh_millihz + 500) / 1000),
+            output: (*output).clone(),
+            released: Some(now),
+            missing_since: None,
+            restores: MAX_RESTORES,
+            next_restore: now,
+            baseline: all.iter().filter(|o| !o.ours).cloned().collect(),
+            session: 0,
+            control: None,
+            kept: true,
+        });
+        true
+    }
+
+    /// Notes whether `all` shows a monitor besides DeskPane's display.
+    fn observe(&mut self, all: &[Output], now: Instant) {
+        let h = headless(all);
+        if self.presence.is_none_or(|(was, _)| was != h) {
+            self.presence = Some((h, now));
+        }
+    }
+
+    /// Whether the last readings showed `headless` for `presence_confirm`.
+    fn settled(&self, headless: bool, now: Instant) -> bool {
+        self.presence
+            .is_some_and(|(h, since)| h == headless && now.saturating_duration_since(since) >= self.presence_confirm)
+    }
+
+    /// DeskPane's display is the only display: removing it would leave
+    /// Windows without any, and the Host without anything to show.
+    fn only_display(all: &[Output]) -> bool {
+        headless(all) && all.iter().filter(|o| o.ours).count() == 1
     }
 
     /// What a new visitor can expect, without changing anything.
@@ -381,6 +500,15 @@ impl Manager {
     /// Like `request`, for the session `session` of the visitor.
     pub fn request_in(&mut self, client: &str, session: u64, mode: Option<DisplayMode>, now: Instant) -> VirtualDisplayStatus {
         let Some(mode) = mode else {
+            if let Some(lease) = &self.lease {
+                if self.backend.outputs().is_ok_and(|all| Self::only_display(&all)) {
+                    tracing::info!("not removing the virtual display: it is the only display");
+                    let mut s = self.active(lease);
+                    s.state = VirtualDisplayState::Failed;
+                    s.reason = Some(reason::ONLY_DISPLAY.to_owned());
+                    return s;
+                }
+            }
             return self.remove(status(VirtualDisplayState::Off, None));
         };
         if mode.validate().is_err() {
@@ -433,13 +561,22 @@ impl Manager {
             }
         }
         // Everything that is not ours must look the same afterwards.
-        let baseline: Vec<Output> = self
-            .backend
-            .outputs()
-            .map_err(plain)?
-            .into_iter()
-            .filter(|o| !o.ours)
-            .collect();
+        let mut all = self.backend.outputs().map_err(plain)?;
+        self.observe(&all, Instant::now());
+        if headless(&all) && !self.settled(true, Instant::now()) {
+            // No monitor may be a monitor that is switching inputs: only a
+            // lasting absence lets the display be the only display.
+            let deadline = Instant::now() + self.presence_confirm;
+            loop {
+                self.backend.pause(Duration::from_millis(250));
+                all = self.backend.outputs().map_err(plain)?;
+                self.observe(&all, Instant::now());
+                if !headless(&all) || Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+        let baseline: Vec<Output> = all.into_iter().filter(|o| !o.ours).collect();
         let created = !existing;
         if created {
             // Recorded first, so a crash in between still cleans up.
@@ -556,6 +693,8 @@ impl Manager {
             next_restore: now,
             baseline,
             session,
+            control: None,
+            kept: false,
         });
         self.cleanup_retry = None;
         let mut s = self.active(self.lease.as_ref().expect("lease"));
@@ -620,6 +759,14 @@ impl Manager {
         }
         self.cleanup_retry = None;
         Ok(())
+    }
+
+    /// Session `session` reports whether it has control through `control`.
+    /// Only matters while that session is responsible for the display.
+    pub fn watch_control(&mut self, session: u64, control: Arc<std::sync::atomic::AtomicBool>) {
+        if let Some(lease) = self.lease.as_mut().filter(|l| l.session == session) {
+            lease.control = Some(control);
+        }
     }
 
     /// The visitor disconnected. Its display stays for `grace`.
@@ -696,17 +843,58 @@ impl Manager {
             });
         }
         let lease = self.lease.as_ref()?;
-        if lease.released.is_some_and(|at| now.saturating_duration_since(at) >= self.grace) {
-            tracing::info!(client = %lease.client, "removing the virtual display after the visitor left");
-            return Some(self.remove(status(VirtualDisplayState::Off, None)));
+        let expired = lease.released.is_some_and(|at| now.saturating_duration_since(at) >= self.grace);
+        let read = self.backend.outputs();
+        if let Ok(all) = &read {
+            self.observe(all, now);
         }
-        let outputs = match self.backend.outputs() {
+        if expired {
+            let only = matches!(&read, Ok(all) if Self::only_display(all));
+            if only && !self.settled(true, now) {
+                // Possibly a monitor switching inputs: decided once it holds.
+                return None;
+            }
+            if !only {
+                let lease = self.lease.as_ref()?;
+                tracing::info!(client = %lease.client, "removing the virtual display after the visitor left");
+                return Some(self.remove(status(VirtualDisplayState::Off, None)));
+            }
+            // Kept while it is the only display, from now on under the rules
+            // for a computer without a monitor.
+            let others: Vec<Output> = read.as_ref().map(|a| a.iter().filter(|o| !o.ours).cloned().collect()).unwrap_or_default();
+            let lease = self.lease.as_mut()?;
+            if !lease.kept {
+                tracing::info!("keeping the virtual display after the visitor left: it is the only display");
+                lease.kept = true;
+            }
+            lease.baseline = others;
+        }
+        let outputs = match read {
             Ok(o) => o,
             Err(f) => {
                 tracing::debug!("cannot read displays: {}", f.detail);
                 return None;
             }
         };
+        let lease = self.lease.as_ref()?;
+        if headless(&lease.baseline) && !headless(&outputs) {
+            if !self.settled(false, now) {
+                // Wait until the monitor stays.
+                return None;
+            }
+            if lease.controlled() && beside_monitor(&outputs) {
+                // The visitor still uses the display and Windows put the
+                // monitor back as the main display: the display stays, and
+                // the layout with the monitor is protected from now on.
+                tracing::info!("a monitor was connected, keeping the virtual display beside it");
+                let lease = self.lease.as_mut()?;
+                lease.baseline = outputs.iter().filter(|o| !o.ours).cloned().collect();
+                lease.kept = false;
+            } else {
+                tracing::info!("a monitor was connected, removing the virtual display so Windows restores its layout");
+                return Some(self.remove(status(VirtualDisplayState::Failed, Some(reason::LAYOUT_CHANGED))));
+            }
+        }
         let ours = outputs.into_iter().find(|o| o.ours);
         let lease = self.lease.as_mut()?;
         let Some(found) = ours else {
@@ -738,6 +926,7 @@ impl Manager {
         }
         let lease = self.lease.as_mut()?;
         if !lease.output.actual().matches(&lease.desired)
+            && lease.controlled()
             && lease.restores < MAX_RESTORES
             && now >= lease.next_restore
         {
@@ -775,6 +964,22 @@ impl Manager {
 
     /// The agent stops. Removes the display of this application.
     pub fn shutdown(&mut self) {
+        let keep = self.lease.is_some()
+            && match self.backend.outputs() {
+                Ok(all) => {
+                    let now = Instant::now();
+                    self.observe(&all, now);
+                    Self::only_display(&all) && self.settled(true, now)
+                }
+                Err(_) => false,
+            };
+        if keep {
+            // Stays recorded: the next start takes it over, or removes it if
+            // a monitor appeared meanwhile.
+            tracing::info!("keeping the virtual display at shutdown: it is the only display");
+            self.lease = None;
+            return;
+        }
         if let Err(f) = self.teardown() {
             tracing::error!("virtual display cleanup at shutdown failed: {}", f.detail);
         }
@@ -843,6 +1048,7 @@ impl VirtualDisplays {
         mode: Option<DisplayMode>,
         epoch: Arc<std::sync::atomic::AtomicU64>,
         at: u64,
+        control: Arc<std::sync::atomic::AtomicBool>,
     ) {
         use std::sync::atomic::Ordering;
         let requester = client.clone();
@@ -852,6 +1058,7 @@ impl VirtualDisplays {
                     return None;
                 }
                 let s = m.request_in(&client, session, mode, Instant::now());
+                m.watch_control(session, control);
                 if epoch.load(Ordering::SeqCst) != at {
                     m.release_session(&client, session, Instant::now());
                 }
@@ -886,7 +1093,13 @@ impl VirtualDisplays {
         self.run(move |m| m.release(&client, Instant::now())).await;
     }
 
-    async fn resume_in(&self, client: String, session: u64, closed: Arc<std::sync::atomic::AtomicBool>) -> Option<VirtualDisplayStatus> {
+    async fn resume_in(
+        &self,
+        client: String,
+        session: u64,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+        control: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<VirtualDisplayStatus> {
         let requester = client.clone();
         let (owner, status) = self
             .run(move |m| {
@@ -896,6 +1109,7 @@ impl VirtualDisplays {
                     return (m.owner().map(str::to_owned), None);
                 }
                 let s = m.resume(&client, session, Instant::now());
+                m.watch_control(session, control);
                 (m.owner().map(str::to_owned), s)
             })
             .await;
@@ -950,6 +1164,8 @@ pub struct SessionRequests {
     epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Set when the session ends, before its release.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the session has control, for the manager, see `control`.
+    control: Arc<std::sync::atomic::AtomicBool>,
     queue: tokio::sync::mpsc::Sender<(u64, Option<DisplayMode>)>,
     worker: tokio::task::JoinHandle<()>,
 }
@@ -962,27 +1178,30 @@ impl SessionRequests {
         let session = SESSIONS.fetch_add(1, Ordering::SeqCst);
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (queue, mut rx) = tokio::sync::mpsc::channel::<(u64, Option<DisplayMode>)>(QUEUE);
+        let control = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = {
-            let (vd, client, epoch) = (vd.clone(), client.clone(), epoch.clone());
+            let (vd, client, epoch, control) = (vd.clone(), client.clone(), epoch.clone(), control.clone());
             tokio::spawn(async move {
                 while let Some((at, mode)) = rx.recv().await {
                     if epoch.load(Ordering::SeqCst) != at {
                         vd.refuse(&client, mode);
                         continue;
                     }
-                    vd.request_at(client.clone(), session, mode, epoch.clone(), at).await;
+                    vd.request_at(client.clone(), session, mode, epoch.clone(), at, control.clone()).await;
                 }
             })
         };
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        Self { vd, client, session, epoch, closed, queue, worker }
+        Self { vd, client, session, epoch, closed, control, queue, worker }
     }
 
     /// Takes back the visitor's display after a reconnect, once its layout
     /// is confirmed. From then on this session's end starts its grace
     /// period, also if the session is cancelled while this runs.
     pub async fn resume(&self) -> Option<VirtualDisplayStatus> {
-        self.vd.resume_in(self.client.clone(), self.session, self.closed.clone()).await
+        self.vd
+            .resume_in(self.client.clone(), self.session, self.closed.clone(), self.control.clone())
+            .await
     }
 
     /// Queues a request of the visitor, who has control right now. False if
@@ -999,6 +1218,12 @@ impl SessionRequests {
     /// Control was lost or paused: nothing that is still waiting may run.
     pub fn invalidate(&self) {
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the session has control now. Without it, the display's mode
+    /// is not restored. Waiting requests are voided by `invalidate`.
+    pub fn control(&self, active: bool) {
+        self.control.store(active, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

@@ -172,6 +172,8 @@ async fn reconnect_finds_the_renamed_display_restores_the_mode_and_cleanup_follo
     let resumed = status(&mut client, |_| true).await;
     assert_eq!(resumed.state, VirtualDisplayState::Active);
     assert_eq!(resumed.display_id, created.display_id);
+    // The mode is only restored for a visitor with control.
+    take_control(&mut client).await;
 
     // Windows renumbers the display and resets its mode, as measured.
     host.mock.state().bounce();

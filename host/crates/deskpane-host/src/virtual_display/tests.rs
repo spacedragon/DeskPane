@@ -4,7 +4,45 @@ use super::*;
 fn manager(mock: &MockBackend) -> Manager {
     let mut m = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
     m.appear_timeout = Duration::from_millis(0);
+    m.presence_confirm = Duration::from_millis(0);
     m
+}
+
+fn headless() -> MockBackend {
+    MockBackend(Arc::new(Mutex::new(State::headless())))
+}
+
+/// A monitor as Windows shows it once connected again: the main display.
+fn monitor() -> Output {
+    Output {
+        id: "DISPLAY1".into(),
+        device_path: r"\\?\DISPLAY#JMG0030#7&3907da34&0&UID264#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+        ours: false,
+        x: 0,
+        y: 0,
+        width: 3840,
+        height: 2160,
+        refresh_millihz: 60_000,
+        primary: true,
+        cloned: false,
+    }
+}
+
+/// Connects `monitor()`. `beside`: Windows makes it the main display and
+/// moves DeskPane's display next to it; otherwise DeskPane's stays main.
+fn connect(mock: &MockBackend, beside: bool) {
+    let mut s = mock.state();
+    let mut m = monitor();
+    if let Some(o) = s.ours.as_mut() {
+        if beside {
+            o.primary = false;
+            o.x = 3840;
+        } else {
+            m.primary = false;
+            m.x = -3840;
+        }
+    }
+    s.physical.push(m);
 }
 
 fn owned() -> MockBackend {
@@ -97,13 +135,18 @@ fn reconnect_finds_the_renamed_display_and_restores_its_mode() {
         assert_eq!(s.ours.as_ref().unwrap().id, "DISPLAY57");
         assert_eq!(s.ours.as_ref().unwrap().width, 1920);
     }
+    // Followed under its new name, but the mode waits for the visitor:
+    // nobody has control while the visitor is away.
     let s = m.tick(start + Duration::from_secs(3)).expect("changed");
     assert_eq!(s.state, VirtualDisplayState::Active);
     assert_eq!(s.display_id.as_deref(), Some("DISPLAY57"));
-    assert!(s.actual.unwrap().matches(&mode), "{s:?}");
-    // The visitor comes back within the grace period and gets it again.
+    assert_eq!(s.actual.unwrap().width, 1920, "{s:?}");
+    // The visitor comes back within the grace period and gets it again,
+    // in its mode.
     let back = m.resume("mac", 0, Instant::now()).expect("kept");
     assert_eq!(back.display_id.as_deref(), Some("DISPLAY57"));
+    let s = m.tick(start + Duration::from_secs(6)).expect("restored");
+    assert!(s.actual.unwrap().matches(&mode), "{s:?}");
     assert!(m.tick(start + Duration::from_secs(120)).is_none());
     assert!(mock.state().enabled);
 }
@@ -746,4 +789,187 @@ fn the_end_of_an_older_session_does_not_release_a_display_taken_back() {
     m.release_session("mac", 2, Instant::now());
     m.tick(Instant::now());
     assert!(!mock.state().enabled);
+}
+
+#[test]
+fn without_a_monitor_the_display_becomes_the_only_display() {
+    let mock = headless();
+    let mut m = manager(&mock);
+    let s = m.request("mac", Some(DisplayMode::new(2560, 1440, 60)), Instant::now());
+    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+    let st = mock.state();
+    assert!(st.physical.is_empty(), "the fallback output is gone");
+    assert!(st.ours.as_ref().unwrap().primary);
+}
+
+#[test]
+fn a_computer_without_any_display_path_accepts_the_display() {
+    let mock = MockBackend::with(|s| s.physical.clear());
+    let mut m = manager(&mock);
+    let s = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+}
+
+#[test]
+fn a_monitor_that_is_only_briefly_absent_does_not_count_as_none() {
+    // The monitor is switching inputs and is back after a moment.
+    let mock = headless();
+    mock.state().connects_on_pause = Some(monitor());
+    let mut m = manager(&mock);
+    m.presence_confirm = Duration::from_millis(200);
+    let s = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
+    // Judged by the rules for a monitor: the display only extends it.
+    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+    assert!(!mock.state().ours.as_ref().unwrap().primary);
+    // Gone again: the absence must last before the display is kept alone.
+    let t = Instant::now();
+    m.release("mac", t);
+    mock.state().physical.retain(|o| !o.is_monitor());
+    assert!(m.tick(t + GRACE).is_none(), "waits while the absence is new");
+    assert!(mock.state().enabled);
+    assert!(m.tick(t + GRACE + Duration::from_millis(100)).is_none());
+    assert!(mock.state().enabled);
+    // Lasting: kept as the only display.
+    assert!(m.tick(t + GRACE + Duration::from_secs(1)).is_none());
+    assert!(mock.state().enabled, "kept as the only display");
+}
+
+#[test]
+fn the_only_display_outlives_the_grace_period_and_waits_for_the_next_visitor() {
+    let mock = headless();
+    let mut m = manager(&mock);
+    let t = Instant::now();
+    m.request_in("mac", 1, Some(DisplayMode::new(1920, 1080, 60)), t);
+    m.release_session("mac", 1, t);
+    assert!(m.tick(t + GRACE).is_none());
+    assert!(m.tick(t + GRACE * 10).is_none());
+    assert!(mock.state().enabled);
+    // Another visitor sees it and can take it over.
+    let s = m.current();
+    assert_eq!(s.state, VirtualDisplayState::Active);
+    let s = m.request_in("ipad", 2, Some(DisplayMode::new(2560, 1440, 60)), t + GRACE * 11);
+    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+    assert_eq!(m.owner(), Some("ipad"));
+}
+
+#[test]
+fn the_only_display_is_not_removed_on_request() {
+    let mock = headless();
+    let mut m = manager(&mock);
+    let t = Instant::now();
+    m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), t);
+    let s = m.request("mac", None, t);
+    assert_eq!(s.state, VirtualDisplayState::Failed);
+    assert_eq!(s.reason.as_deref(), Some(reason::ONLY_DISPLAY));
+    assert!(s.display_id.is_some(), "still there, and still offered for removal");
+    assert!(mock.state().enabled);
+    // With a monitor beside it, it can be removed.
+    connect(&mock, true);
+    m.tick(t + Duration::from_secs(1));
+    m.tick(t + Duration::from_secs(2));
+    assert!(mock.state().enabled, "kept beside the monitor while in use");
+    let s = m.request("mac", None, t + Duration::from_secs(3));
+    assert_eq!(s.state, VirtualDisplayState::Off, "{s:?}");
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn the_only_display_survives_a_service_stop_and_is_taken_over_at_the_next_start() {
+    let mock = headless();
+    let ledger = FlakyLedger::default();
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    m.appear_timeout = Duration::from_millis(0);
+    m.presence_confirm = Duration::from_millis(0);
+    let t = Instant::now();
+    m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), t);
+    m.tick(t + Duration::from_secs(1));
+    m.shutdown();
+    assert!(mock.state().enabled, "kept at shutdown");
+    assert!(ledger.get().enabled, "and still recorded");
+
+    let mut next = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+    next.presence_confirm = Duration::from_millis(0);
+    assert!(!next.recover().unwrap(), "taken over, not removed");
+    assert_eq!(next.owner(), None);
+    assert_eq!(next.current().state, VirtualDisplayState::Active);
+    assert!(next.tick(Instant::now() + GRACE * 2).is_none());
+    assert!(mock.state().enabled);
+    // A monitor appears while nobody uses it: removed, so Windows restores
+    // the layout it saved for the monitor.
+    connect(&mock, false);
+    let later = Instant::now() + GRACE * 3;
+    assert!(next.tick(later).is_some());
+    assert!(!mock.state().enabled);
+    assert!(!ledger.get().enabled);
+}
+
+#[test]
+fn a_kept_display_is_removed_at_start_if_a_monitor_is_back() {
+    let mock = MockBackend::with(|s| s.enabled = true);
+    mock.state().appear();
+    let mut next = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger(true)));
+    assert!(next.recover().unwrap());
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn a_returning_monitor_ends_a_display_nobody_controls() {
+    let mock = headless();
+    let mut m = manager(&mock);
+    let t = Instant::now();
+    let control = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    m.request_in("mac", 1, Some(DisplayMode::new(1920, 1080, 60)), t);
+    m.presence_confirm = Duration::from_secs(5);
+    m.watch_control(1, control);
+    connect(&mock, true);
+    assert!(m.tick(t + Duration::from_secs(1)).is_none(), "waits until the monitor stays");
+    assert!(mock.state().enabled);
+    let s = m.tick(t + Duration::from_secs(7)).expect("removed");
+    assert_eq!(s.reason.as_deref(), Some(reason::LAYOUT_CHANGED));
+    assert!(!mock.state().enabled);
+}
+
+#[test]
+fn a_returning_monitor_keeps_a_display_in_use_only_if_the_layout_is_right() {
+    for beside in [true, false] {
+        let mock = headless();
+        let mut m = manager(&mock);
+        let t = Instant::now();
+        let control = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        m.request_in("mac", 1, Some(DisplayMode::new(1920, 1080, 60)), t);
+        m.watch_control(1, control);
+        connect(&mock, beside);
+        m.tick(t + Duration::from_secs(1));
+        m.tick(t + Duration::from_secs(2));
+        assert_eq!(mock.state().enabled, beside, "beside={beside}");
+        if beside {
+            // From now on the layout with the monitor is protected.
+            mock.state().ours.as_mut().unwrap().primary = true;
+            mock.state().bounce();
+            mock.state().ours.as_mut().unwrap().primary = true;
+            let s = m.tick(t + Duration::from_secs(3)).expect("changed");
+            assert_eq!(s.reason.as_deref(), Some(reason::LAYOUT_CHANGED), "{s:?}");
+            assert!(!mock.state().enabled);
+        }
+    }
+}
+
+#[test]
+fn the_mode_is_not_restored_while_the_visitor_has_no_control() {
+    let mock = MockBackend::default();
+    let mut m = manager(&mock);
+    let t = Instant::now();
+    let mode = DisplayMode::new(2560, 1440, 120);
+    m.request_in("mac", 1, Some(mode), t);
+    let control = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    m.watch_control(1, control.clone());
+    let sets = mock.state().mode_sets.len();
+    mock.state().bounce();
+    m.tick(t + Duration::from_secs(1));
+    m.tick(t + Duration::from_secs(4));
+    assert_eq!(mock.state().mode_sets.len(), sets, "paused: Windows' state is not changed");
+    control.store(true, std::sync::atomic::Ordering::SeqCst);
+    m.tick(t + Duration::from_secs(7));
+    assert_eq!(mock.state().mode_sets.len(), sets + 1);
+    assert!(mock.state().ours.as_ref().unwrap().actual().matches(&mode));
 }
