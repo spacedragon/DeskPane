@@ -56,7 +56,7 @@ impl From<&Capabilities> for HostLimits {
         Self {
             max_mbps: caps
                 .video_max_mbps
-                .map_or(VideoPolicy::LEGACY_MAX, |n| n.clamp(VideoPolicy::LEGACY_MAX, VideoPolicy::MAX)),
+                .map_or(VideoPolicy::LEGACY_MAX, |n| n.clamp(VideoPolicy::MIN, VideoPolicy::MAX)),
             max_fps: caps.video_max_fps,
         }
     }
@@ -78,12 +78,13 @@ impl HostLimits {
         }
     }
 
-    pub fn presets(self) -> &'static [u16] {
-        if self.max_mbps > VideoPolicy::LEGACY_MAX {
+    pub fn presets(self) -> Vec<u16> {
+        let choices: &[u16] = if self.max_mbps > VideoPolicy::LEGACY_MAX {
             &[6, 12, 25, 50, 100]
         } else {
             &[6, 12, 25, 45]
-        }
+        };
+        choices.iter().copied().filter(|n| *n <= self.max_mbps).collect()
     }
 }
 
@@ -191,6 +192,31 @@ mod tests {
         // A future Host may accept more than this client can check.
         let future = Capabilities { video_max_mbps: Some(u16::MAX), ..Default::default() };
         assert_eq!(HostLimits::from(&future).max_mbps, VideoPolicy::MAX);
+    }
+
+    #[test]
+    fn an_advertised_ceiling_is_never_raised() {
+        for (advertised, max, presets) in [
+            (30, 30, &[6, 12, 25][..]),
+            (10, 10, &[6]),
+            (45, 45, &[6, 12, 25, 45]),
+            (80, 80, &[6, 12, 25, 50]),
+            (0, 2, &[]),
+        ] {
+            let caps = Capabilities {
+                video_policy: true,
+                video_max_mbps: Some(advertised),
+                ..Default::default()
+            };
+            let host = HostLimits::from(&caps);
+            assert_eq!((host.max_mbps, host.presets()), (max, presets.to_vec()));
+            for saved in [2, 25, 45, 240] {
+                let sent = host.policy(true, Some(saved), 60).max_mbps.unwrap();
+                assert_eq!(sent, saved.min(max));
+            }
+            // Automatic stays automatic.
+            assert_eq!(host.policy(true, None, 60).max_mbps, None);
+        }
     }
 
     #[test]

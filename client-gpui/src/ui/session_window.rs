@@ -1515,7 +1515,7 @@ impl SessionWindowView {
                             div().flex().gap(px(4.0)).children(
                                 std::iter::once((tr::auto().to_owned(), None))
                                 .chain(
-                                    host_limits.presets().iter().map(|n| (n.to_string(), Some(*n))),
+                                    host_limits.presets().into_iter().map(|n| (n.to_string(), Some(n))),
                                 )
                                 .chain([("−", false), ("+", true)].map(|(label, up)| {
                                     (label.to_owned(), Some(step_mbps(limit.unwrap_or(45), up)))
