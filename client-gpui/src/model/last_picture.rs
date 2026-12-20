@@ -129,6 +129,43 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_replacement_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LastPictureStore::new(dir.path().into());
+        // No system replaces a directory with a file.
+        let blocked = store.path("a");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("kept"), b"kept").unwrap();
+        assert!(store.save("a", &picture(90)).is_err());
+        assert_eq!(fs::read(blocked.join("kept")).unwrap(), b"kept");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_picture_in_use_stays_whole_and_is_replaced_later() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LastPictureStore::new(dir.path().into());
+        let shade = || store.load("a").unwrap().0.get_pixel(5, 5).0[0];
+        store.save("a", &picture(10)).unwrap();
+        // Others may read it, but neither replace nor delete it.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(store.path("a"))
+            .unwrap();
+        assert!(store.save("a", &picture(90)).is_err());
+        assert!(shade().abs_diff(10) < 3);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(reader);
+        store.save("a", &picture(90)).unwrap();
+        assert!(shade().abs_diff(90) < 3);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn damaged_files_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let store = LastPictureStore::new(dir.path().into());
