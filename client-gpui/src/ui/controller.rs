@@ -118,6 +118,7 @@ pub struct AppController {
     pub history_store: SessionHistoryStore,
     pub prefs_store: ClientPrefsStore,
     prefs: ClientPrefsData,
+    pub updates: Entity<super::updates::Updater>,
     media_host_id: Option<String>,
     pub host_video_policy: bool,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
@@ -288,6 +289,7 @@ impl AppController {
             pairing_store,
             history_store,
             prefs_store,
+            updates: cx.new(|cx| super::updates::Updater::new(!saved_prefs.skip_update_check, cx)),
             prefs: saved_prefs,
             media_host_id: None,
             host_video_policy: false,
@@ -610,6 +612,39 @@ impl AppController {
         cx.refresh_windows();
         cx.notify();
         Ok(())
+    }
+
+    pub(super) fn set_automatic_updates(&mut self, on: bool, cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.prefs_store.update(&mut self.prefs, |prefs| prefs.skip_update_check = !on)?;
+        self.updates.update(cx, |updates, cx| updates.set_automatic(on, cx));
+        Ok(())
+    }
+
+    /// This process was started by an update.
+    pub fn updated(&mut self, cx: &mut Context<Self>) {
+        self.updates.update(cx, |updates, _| updates.arrived());
+        self.push_notice(NoticeLevel::Success, tr::updated_to(deskpane_host::VERSION));
+        // The service runs its own copy. The same click covers it, with the
+        // usual administrator prompt.
+        #[cfg(windows)]
+        cx.background_spawn(async {
+            let control = crate::platform::local_host::LocalHostControl::default();
+            if control.status().upgrade
+                && let Err(error) =
+                    control.service(crate::platform::local_host::ServiceTask::Upgrade)
+            {
+                tracing::warn!(%error, "the service was not updated");
+            }
+        })
+        .detach();
+    }
+
+    /// Whether quitting would end something that runs or waits for an answer.
+    pub(super) fn in_use(&self, cx: &App) -> bool {
+        let open = cx.windows();
+        self.is_session_open()
+            || self.pairing_in_progress
+            || self.terminal_windows.values().any(|window| open.contains(window))
     }
 
     fn save_preferences(&self) {

@@ -2,7 +2,6 @@ mod app_settings;
 mod presence;
 
 use deskpane_i18n as tr;
-use super::updates::Update;
 use super::preferences::{self, Surface};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -58,7 +57,6 @@ pub struct MainWindowView {
     controller: Entity<AppController>,
     local_host: Entity<LocalHostPanel>,
     nav: SidebarNav,
-    update: Update,
     language_save: app_settings::LanguageSave,
     popover: OpenPopover,
     search_input: Entity<InputState>,
@@ -356,6 +354,17 @@ impl MainWindowView {
             },
         );
 
+        let updates = controller.read(cx).updates.clone();
+        let updates_obs = cx.observe(&updates, |_, _, cx| cx.notify());
+        updates.update(cx, |updates, _| {
+            // Visitors of this computer count as well.
+            let (ctrl, host) = (controller.downgrade(), local_host.clone());
+            updates.set_busy(move |cx| {
+                ctrl.upgrade().is_some_and(|ctrl| ctrl.read(cx).in_use(cx))
+                    || host.read(cx).incoming() != crate::model::local_host::Incoming::Idle
+            });
+        });
+
         let ctrl_release = controller.clone();
         let handle = window.window_handle();
         let release_sub = cx.on_release(move |_, cx| {
@@ -366,7 +375,6 @@ impl MainWindowView {
             controller,
             local_host,
             nav: SidebarNav::DeviceDetail,
-            update: Update::Idle,
             language_save: app_settings::LanguageSave::Idle,
             popover: OpenPopover::None,
             search_input,
@@ -385,7 +393,7 @@ impl MainWindowView {
             confirm_unpair_host: None,
             audio_volume_slider,
             _subscriptions: vec![
-                ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub,
+                ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub, updates_obs,
             ],
         }
     }
@@ -493,6 +501,7 @@ impl MainWindowView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ctrl = self.controller.read(cx);
+        let update_offered = ctrl.updates.read(cx).phase.offer().is_some();
         let query = self.search_query.trim().to_lowercase();
         let hosts: Vec<PairedHostRecord> = ctrl
             .store_data
@@ -697,7 +706,12 @@ impl MainWindowView {
                 ),
             )
             .child(div().flex_1())
-            .child(app_settings::sidebar_entry(self.nav == SidebarNav::AppSettings, cx, Self::show_settings))
+            .child(app_settings::sidebar_entry(
+                self.nav == SidebarNav::AppSettings,
+                update_offered,
+                cx,
+                Self::show_settings,
+            ))
     }
 
     /// Only where this computer can be controlled at all.

@@ -2970,6 +2970,122 @@ message!(update_available(version: Display),
     "DeskPane {version} is available",
     "有新版本 DeskPane {version}",
     "有新版本 DeskPane {version}");
+message!(update_badge,
+    "Update",
+    "有更新",
+    "有更新");
+message!(automatic_update_check,
+    "Check for updates automatically",
+    "自动检查更新",
+    "自動檢查更新");
+message!(automatic_update_check_hint,
+    "Asks GitHub for the latest version at launch and about once a day. Nothing is downloaded or installed without a click.",
+    "启动时和之后大约每天向 GitHub 查询一次最新版本。不点击就不会下载或安装。",
+    "啟動時和之後大約每天向 GitHub 查詢一次最新版本。不點擊就不會下載或安裝。");
+message!(update_and_restart,
+    "Update and restart",
+    "更新并重启",
+    "更新並重新啟動");
+message!(update_trust_hint,
+    "The download is checked against the checksum of the same release. That shows it is complete and unchanged, not who built it.",
+    "下载后会核对同一发布页的校验值。这能确认文件完整、没有变动，但不能证明是谁构建的。",
+    "下載後會核對同一發布頁的校驗值。這能確認檔案完整、沒有變動，但不能證明是誰建置的。");
+message!(update_permissions_hint,
+    "macOS may ask for camera, microphone and local network access again after the update.",
+    "更新后 macOS 可能会再次询问摄像头、麦克风和本地网络权限。",
+    "更新後 macOS 可能會再次詢問攝影機、麥克風和區域網路權限。");
+message!(update_downloading(version: Display),
+    "Downloading DeskPane {version}",
+    "正在下载 DeskPane {version}",
+    "正在下載 DeskPane {version}");
+message!(update_progress(done: Display, total: Display),
+    "{done} of {total} MB",
+    "{done} / {total} MB",
+    "{done} / {total} MB");
+message!(update_verifying(version: Display),
+    "Checking DeskPane {version}…",
+    "正在校验 DeskPane {version}…",
+    "正在驗證 DeskPane {version}…");
+message!(update_installing(version: Display),
+    "Installing DeskPane {version}. It restarts by itself…",
+    "正在安装 DeskPane {version}，完成后会自动重启…",
+    "正在安裝 DeskPane {version}，完成後會自動重新啟動…");
+message!(update_ready(version: Display),
+    "DeskPane {version} is ready to install",
+    "DeskPane {version} 已准备好安装",
+    "DeskPane {version} 已準備好安裝");
+message!(update_interrupts,
+    "A session, terminal, pairing or visitor is active. Restarting ends it.",
+    "当前有会话、终端、配对或访问者正在使用，重启会中断它们。",
+    "目前有工作階段、終端機、配對或訪客正在使用，重新啟動會中斷它們。");
+message!(update_interrupt_now,
+    "End them and restart",
+    "中断并重启",
+    "中斷並重新啟動");
+message!(update_later,
+    "Later",
+    "稍后",
+    "稍後");
+message!(updated_to(version: Display),
+    "Updated to {version}",
+    "已更新到 {version}",
+    "已更新到 {version}");
+message!(update_install_failed(version: Display),
+    "DeskPane {version} was not installed. This version keeps working",
+    "DeskPane {version} 没有安装成功，当前版本可以继续使用",
+    "DeskPane {version} 沒有安裝成功，目前版本可以繼續使用");
+message!(update_network,
+    "GitHub could not be reached. Check the network and try again.",
+    "无法连接 GitHub，请检查网络后重试。",
+    "無法連線到 GitHub，請檢查網路後重試。");
+message!(update_rate_limited,
+    "GitHub is limiting requests from this network. Try again later.",
+    "GitHub 限制了当前网络的请求次数，请稍后再试。",
+    "GitHub 限制了目前網路的要求次數，請稍後再試。");
+message!(update_rate_limited_until(time: Display),
+    "GitHub is limiting requests from this network until {time}.",
+    "GitHub 限制了当前网络的请求次数，{time} 后可以再试。",
+    "GitHub 限制了目前網路的要求次數，{time} 後可以再試。");
+message!(update_list_unusable,
+    "GitHub’s answer contained no usable release.",
+    "GitHub 返回的内容里没有可用的版本。",
+    "GitHub 傳回的內容裡沒有可用的版本。");
+message!(update_no_package,
+    "This release has no package for this system.",
+    "该版本没有适用于此系统的安装包。",
+    "該版本沒有適用於此系統的安裝套件。");
+message!(update_checksum,
+    "The download does not match its published checksum and was deleted.",
+    "下载的文件与公布的校验值不一致，已删除。",
+    "下載的檔案與公布的校驗值不一致，已刪除。");
+message!(update_package(detail: Display),
+    "The package is not the expected DeskPane version ({detail}).",
+    "安装包不是预期的 DeskPane 版本（{detail}）。",
+    "安裝套件不是預期的 DeskPane 版本（{detail}）。");
+message!(update_not_installed,
+    "This copy was not started from a release package, so it cannot replace itself.",
+    "当前程序不是从发布包启动的，无法自动替换。",
+    "目前程式不是從發布套件啟動的，無法自動取代。");
+message!(update_translocated,
+    "macOS is running DeskPane from a temporary location. Move it to Applications in Finder, open it again and then update.",
+    "macOS 正在从临时位置运行 DeskPane。请在访达里把它移到“应用程序”，重新打开后再更新。",
+    "macOS 正在從暫時位置執行 DeskPane。請在 Finder 裡把它移到「應用程式」，重新打開後再更新。");
+message!(update_read_only(path: Display),
+    "DeskPane may not change {path}. Download the new version and replace it by hand.",
+    "DeskPane 没有权限修改 {path}，请下载新版本后手动替换。",
+    "DeskPane 沒有權限修改 {path}，請下載新版本後手動取代。");
+message!(update_disk_full,
+    "There is not enough free disk space.",
+    "磁盘空间不足。",
+    "磁碟空間不足。");
+message!(update_rolled_back,
+    "The new version did not start, so the previous one was put back.",
+    "新版本没有正常启动，已恢复原来的版本。",
+    "新版本沒有正常啟動，已還原原來的版本。");
+message!(update_other(detail: Display),
+    "The system reported: {detail}",
+    "系统报告：{detail}",
+    "系統回報：{detail}");
 message!(open_release_page,
     "Open release page",
     "前往发布页面",

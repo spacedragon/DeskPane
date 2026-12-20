@@ -5,6 +5,7 @@ use image::{Rgb, RgbImage};
 /// The longest side. Sharp enough for the preview card, small enough to keep.
 pub const MAX_SIDE: u32 = 960;
 
+#[cfg(any(not(target_os = "linux"), test))]
 /// 8-bit NV12 in memory, as every platform decoder delivers it.
 pub struct Nv12<'a> {
     pub width: u32,
@@ -51,6 +52,7 @@ fn shrink(
     }))
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 pub fn nv12(frame: &Nv12) -> Option<RgbImage> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (cw, ch) = (w.div_ceil(2) * 2, h.div_ceil(2));

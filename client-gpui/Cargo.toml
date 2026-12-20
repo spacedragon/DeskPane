@@ -18,6 +18,7 @@ deskpane-media-win = { path = "../host/crates/deskpane-media-win" }
 gpui-kit = "=1.0.0"
 deskpane-protocol = { path = "../host/crates/deskpane-protocol" }
 async-channel = "2.5"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
@@ -30,7 +31,7 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 vt100 = "0.18"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
 semver = "1"
 webpki-roots = "1"
 tracing = "0.1"

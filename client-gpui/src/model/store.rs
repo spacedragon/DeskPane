@@ -418,6 +418,9 @@ pub struct ClientPrefsData {
     /// Do not keep the last picture of each Host.
     #[serde(default)]
     pub skip_last_picture: bool,
+    /// Only look for new releases when asked.
+    #[serde(default)]
+    pub skip_update_check: bool,
     #[serde(default)]
     pub video_source_preference: VideoSourcePreference,
     #[serde(default)]

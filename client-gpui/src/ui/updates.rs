@@ -1,155 +1,297 @@
-//! A manual check against public releases, including DeskPane's prerelease builds.
-use semver::Version;
-use serde::Deserialize;
-use std::time::Duration;
+//! Drives an update for the whole application, so that it continues without
+//! the main window. The check runs by itself; everything else needs a click.
+use crate::{
+    transport::client::shared_runtime,
+    update::{
+        self, Error, Release, Source,
+        install::{Installation, Staged, Started},
+    },
+};
+use deskpane_i18n as tr;
+use gpui_kit::*;
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
-const API: &str = "https://api.github.com/repos/spacedragon/DeskPane/releases?per_page=100";
-pub(super) const RELEASES: &str = "https://github.com/spacedragon/DeskPane/releases";
+const TICK: Duration = Duration::from_secs(300);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+/// After an automatic check that failed, for example without a network.
+const RETRY: Duration = Duration::from_secs(3600);
 
-#[derive(Debug, Default, PartialEq)]
-pub(super) enum Update {
+#[derive(Default)]
+pub(super) enum Phase {
     #[default]
     Idle,
     Checking,
     Current,
-    Available(Version),
-    Failed,
+    CheckFailed(Error),
+    Available(Release),
+    /// Bytes so far and in total.
+    Downloading(Release, u64, Option<u64>),
+    Verifying(Release),
+    /// Waits for the user, because installing would end a session.
+    Ready(Release, Staged),
+    Installing(Release),
+    Failed(Release, Error),
+    /// This is the new version, right after an update.
+    Updated,
 }
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-}
-
-fn version(tag: &str) -> Option<Version> {
-    Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
-}
-
-fn compare(current: &str, body: &[u8]) -> Update {
-    let (Some(current), Ok(releases)) = (
-        version(current),
-        serde_json::from_slice::<Vec<Release>>(body),
-    ) else {
-        return Update::Failed;
-    };
-    // The project also marks plain vX.Y.Z tags as prereleases on GitHub.
-    match releases
-        .iter()
-        .filter(|r| !r.draft)
-        .filter_map(|r| version(&r.tag_name))
-        .max_by(Version::cmp_precedence)
-    {
-        Some(latest) if latest.cmp_precedence(&current).is_gt() => Update::Available(latest),
-        Some(_) => Update::Current,
-        None => Update::Failed,
-    }
-}
-
-pub(super) async fn check() -> Update {
-    check_url(API).await
-}
-
-async fn check_url(url: &str) -> Update {
-    // Match the transport's ring provider without changing the process default.
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let Ok(builder) = rustls::ClientConfig::builder_with_provider(provider.into())
-        .with_safe_default_protocol_versions()
-    else {
-        return Update::Failed;
-    };
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls = builder.with_root_certificates(roots).with_no_client_auth();
-    let Ok(client) = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(format!("DeskPane/{}", deskpane_host::VERSION))
-        .timeout(Duration::from_secs(15))
-        .build()
-    else {
-        return Update::Failed;
-    };
-    let Ok(response) = client.get(url).send().await else {
-        return Update::Failed;
-    };
-    if !response.status().is_success() {
-        return Update::Failed;
-    }
-    match response.bytes().await {
-        Ok(body) => compare(deskpane_host::VERSION, &body),
-        Err(_) => Update::Failed,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn published_tags_include_previews_and_ignore_order_and_drafts() {
-        let body = br#"[
-            {"tag_name":"v1.0.0","draft":false},
-            {"tag_name":"v2.0.0","draft":true},
-            {"tag_name":"v1.10.0-beta.10","draft":false,"prerelease":true},
-            {"tag_name":"1.10.0-beta.2","draft":false},
-            {"tag_name":"nightly","draft":false}
-        ]"#;
-        for current in ["1.9.0", "v1.10.0-beta.2"] {
-            assert_eq!(
-                compare(current, body),
-                Update::Available(Version::parse("1.10.0-beta.10").unwrap())
-            );
+impl Phase {
+    /// The version to point out quietly, outside the settings page.
+    pub(super) fn offer(&self) -> Option<&Release> {
+        match self {
+            Self::Available(release)
+            | Self::Downloading(release, ..)
+            | Self::Verifying(release)
+            | Self::Ready(release, _)
+            | Self::Installing(release)
+            | Self::Failed(release, _) => Some(release),
+            _ => None,
         }
-        for current in ["1.10.0-beta.10", "1.10.0", "1.11.0"] {
-            assert_eq!(compare(current, body), Update::Current);
-        }
-        let release = br#"[{"tag_name":"v1.0.0+build.5","draft":false,"prerelease":true}]"#;
-        assert_eq!(compare("1.0.0+build.1", release), Update::Current);
-        assert!(matches!(
-            compare("1.0.0-rc.1", release),
-            Update::Available(_)
-        ));
     }
 
-    #[tokio::test]
-    async fn http_errors_and_closed_connections_allow_a_fresh_check() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            for status in ["403 Forbidden", "200 OK"] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0; 2048];
-                assert!(stream.read(&mut request).await.unwrap() > 0);
-                let body = r#"[{"tag_name":"v999.0.0","draft":false}]"#;
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
+    fn working(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking
+                | Self::Downloading(..)
+                | Self::Verifying(_)
+                | Self::Ready(..)
+                | Self::Installing(_)
+        )
+    }
+}
+
+pub struct Updater {
+    source: Source,
+    pub(super) phase: Phase,
+    /// Why a click cannot install, known before anything is downloaded.
+    pub(super) blocked: Option<Error>,
+    pub(super) loses_permissions: bool,
+    automatic: bool,
+    checked: Option<(SystemTime, bool)>,
+    busy: Option<Rc<dyn Fn(&App) -> bool>>,
+    work: Option<Task<()>>,
+    _clock: Task<()>,
+}
+
+impl Updater {
+    pub fn new(automatic: bool, cx: &mut Context<Self>) -> Self {
+        let clock = cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async {
+                    let found = Installation::current();
+                    if let Ok(installation) = &found {
+                        installation.sweep();
+                    }
+                    let loses = found.as_ref().is_ok_and(Installation::loses_permissions);
+                    (found.err(), loses)
+                })
+                .await;
+            let _ = this.update(cx, |this, _| (this.blocked, this.loses_permissions) = found);
+            // Let the first window come up before using the network.
+            let mut wait = Duration::from_secs(3);
+            loop {
+                cx.background_executor().timer(wait).await;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                    return;
+                }
+                wait = TICK;
             }
         });
-        assert_eq!(check_url(&url).await, Update::Failed);
-        assert!(matches!(check_url(&url).await, Update::Available(_)));
-        server.await.unwrap();
-        assert_eq!(check_url(&url).await, Update::Failed);
+        Self {
+            source: Source::default(),
+            phase: Phase::Idle,
+            blocked: None,
+            loses_permissions: false,
+            automatic,
+            checked: None,
+            busy: None,
+            work: None,
+            _clock: clock,
+        }
     }
 
-    #[test]
-    fn missing_or_invalid_version_data_never_claims_success() {
-        for response in [
-            "[]",
-            "bad json",
-            r#"{"message":"rate limited"}"#,
-            r#"[{"tag_name":"v2.0.0","draft":true}]"#,
-            r#"[{"tag_name":"oops","draft":false}]"#,
-        ] {
-            assert_eq!(compare("1.0.0", response.as_bytes()), Update::Failed);
+    pub fn arrived(&mut self) {
+        self.phase = Phase::Updated;
+    }
+
+    /// Tells whether installing now would interrupt anybody.
+    pub(super) fn set_busy(&mut self, busy: impl Fn(&App) -> bool + 'static) {
+        self.busy = Some(Rc::new(busy));
+    }
+
+    pub(super) fn automatic(&self) -> bool {
+        self.automatic
+    }
+
+    pub(super) fn set_automatic(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.automatic = on;
+        self.tick(cx);
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        // Wall time, so that a sleeping computer does not postpone the check.
+        let due = self.checked.is_none_or(|(at, worked)| {
+            let wait = if worked { DAY } else { RETRY };
+            at.elapsed().map_or(true, |passed| passed >= wait)
+        });
+        // Isolated runs stay off the internet.
+        if self.automatic && due && !(deskpane_iroh::loopback_only() && self.source.is_public()) {
+            self.check(false, cx);
         }
-        assert_eq!(
-            compare("unknown", br#"[{"tag_name":"v1.0.0","draft":false}]"#),
-            Update::Failed
-        );
+    }
+
+    pub(super) fn check(&mut self, asked: bool, cx: &mut Context<Self>) {
+        if self.phase.working() {
+            return;
+        }
+        let source = self.source.clone();
+        let result = shared_runtime().spawn(async move { update::check(&source).await });
+        let before = std::mem::replace(&mut self.phase, Phase::Checking);
+        cx.notify();
+        self.work = Some(cx.spawn(async move |this, cx| {
+            let result = result.await.unwrap_or(Err(Error::Network));
+            let _ = this.update(cx, |this, cx| {
+                this.checked = Some((SystemTime::now(), result.is_ok()));
+                this.phase = match result {
+                    Ok(Some(release)) => Phase::Available(release),
+                    // Keep what is more useful than "nothing new".
+                    Ok(None) if !asked && matches!(before, Phase::Updated) => before,
+                    Ok(None) => Phase::Current,
+                    // Nobody asked, so nobody is bothered.
+                    Err(_) if !asked => before,
+                    Err(error) => Phase::CheckFailed(error),
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The one click: download, check, replace and restart.
+    pub(super) fn install(&mut self, cx: &mut Context<Self>) {
+        let release = match &self.phase {
+            Phase::Available(release) | Phase::Failed(release, _) => release.clone(),
+            _ => return,
+        };
+        self.phase = Phase::Downloading(release.clone(), 0, None);
+        cx.notify();
+        let dir = update::downloads();
+        let (source, wanted, folder) = (self.source.clone(), release.clone(), dir.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        self.work = Some(cx.spawn(async move |this, cx| {
+            // Dropping this task, as cancelling does, also ends the download.
+            let download = AbortOnDrop(shared_runtime().spawn(async move {
+                let installation = tokio::task::spawn_blocking(Installation::current)
+                    .await
+                    .map_err(|e| Error::Other(e.to_string()))??;
+                let package = update::download(&source, &wanted, &folder, |done, total| {
+                    let _ = tx.force_send((done, total));
+                })
+                .await?;
+                Ok((installation, package))
+            }));
+            let mut download = download;
+            while let Ok((done, total)) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Phase::Downloading(_, d, t) = &mut this.phase {
+                        (*d, *t) = (done, total);
+                        cx.notify();
+                    }
+                });
+            }
+            let result: Result<_, Error> = (&mut download.0)
+                .await
+                .unwrap_or_else(|e| Err(Error::Other(e.to_string())));
+            let staged = match result {
+                Ok((installation, package)) => {
+                    let verifying = release.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        this.phase = Phase::Verifying(verifying);
+                        cx.notify();
+                    });
+                    let release = release.clone();
+                    cx.background_spawn(async move { installation.stage(&package, &release, &dir) })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |this, cx| match staged {
+                Ok(staged) if this.busy.clone().is_some_and(|busy| busy(cx)) => {
+                    this.phase = Phase::Ready(release, staged);
+                    cx.notify();
+                }
+                Ok(staged) => this.replace(release, staged, cx),
+                Err(error) => this.fail(release, error, cx),
+            });
+        }));
+    }
+
+    /// The user agreed to end what is running.
+    pub(super) fn install_now(&mut self, cx: &mut Context<Self>) {
+        match std::mem::take(&mut self.phase) {
+            Phase::Ready(release, staged) => self.replace(release, staged, cx),
+            other => self.phase = other,
+        }
+    }
+
+    pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
+        match std::mem::take(&mut self.phase) {
+            Phase::Downloading(release, ..) | Phase::Ready(release, _) => {
+                self.work = None;
+                self.phase = Phase::Available(release);
+            }
+            other => self.phase = other,
+        }
+        cx.notify();
+    }
+
+    fn replace(&mut self, release: Release, staged: Staged, cx: &mut Context<Self>) {
+        self.phase = Phase::Installing(release.clone());
+        cx.notify();
+        // Detached: from here on it either finishes or puts everything back.
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { staged.install() }).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Started::Replaced | Started::HandedOver) => cx.quit(),
+                Err(error) => this.fail(release, error, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn fail(&mut self, release: Release, error: Error, cx: &mut Context<Self>) {
+        tracing::warn!(?error, version = %release.version, "update failed");
+        self.phase = Phase::Failed(release, error);
+        cx.notify();
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) fn explain(error: &Error) -> String {
+    match error {
+        Error::Network => tr::update_network().into(),
+        Error::RateLimited(Some(at)) => {
+            tr::update_rate_limited_until(super::theme::format_relative_time(*at))
+        }
+        Error::RateLimited(None) => tr::update_rate_limited().into(),
+        Error::Release => tr::update_list_unusable().into(),
+        Error::NoPackage => tr::update_no_package().into(),
+        Error::Checksum => tr::update_checksum().into(),
+        Error::Package(detail) => tr::update_package(detail),
+        Error::NotInstalled => tr::update_not_installed().into(),
+        Error::Translocated => tr::update_translocated().into(),
+        Error::ReadOnly(path) => tr::update_read_only(path.display()),
+        Error::DiskFull => tr::update_disk_full().into(),
+        Error::RolledBack => tr::update_rolled_back().into(),
+        Error::Other(detail) => tr::update_other(detail),
     }
 }

@@ -24,7 +24,7 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - `scripts/package-windows.ps1` — Packages the single Windows program `deskpane.exe` (application, service, agent, tray and installer) and usage notes
 - [Windows service and tray](docs/windows-host.md) — Extract the ZIP to a trusted local directory and launch `deskpane.exe`. To install the system service, open “Remote access” (本机被控) and click **Install as system service** (安装为系统服务), then approve the standard UAC prompt. Service and foreground mode have independent identities. Use only one listener on TCP 39450.
 
-The desktop app supports English, Simplified Chinese and Traditional Chinese. It follows your preferred system languages and falls back to English. Open **Settings** at the bottom of the sidebar to change the language immediately, even before pairing a device. The same page shows the running version and lets you check for updates manually. See the [language guide and glossary](docs/languages.md).
+The desktop app supports English, Simplified Chinese and Traditional Chinese. It follows your preferred system languages and falls back to English. Open **Settings** at the bottom of the sidebar to change the language immediately, even before pairing a device. The same page shows the running version and [updates DeskPane](docs/updates.md). See the [language guide and glossary](docs/languages.md).
 
 ### Device states and nearby devices
 

@@ -1,9 +1,10 @@
 use super::*;
-use crate::transport::client::shared_runtime;
-use crate::ui::updates;
+use crate::ui::updates::{Phase, explain};
+use crate::update::{self, Release};
 
 pub(super) fn sidebar_entry<V: 'static>(
     selected: bool,
+    update: bool,
     cx: &Context<V>,
     activate: fn(&mut V, &mut Context<V>),
 ) -> Stateful<Div> {
@@ -11,6 +12,7 @@ pub(super) fn sidebar_entry<V: 'static>(
         .id("app-settings")
         .role(Role::Button)
         .aria_label(tr::app_settings())
+        .when(update, |row| row.aria_description(tr::update_badge()))
         .aria_toggled(if selected {
             Toggled::True
         } else {
@@ -41,7 +43,19 @@ pub(super) fn sidebar_entry<V: 'static>(
                     tokens::SECONDARY_FG
                 })),
         )
-        .child(tr::app_settings())
+        .child(div().flex_1().child(tr::app_settings()))
+        .when(update, |row| {
+            row.child(
+                div()
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded(px(8.))
+                    .bg(rgb(tokens::CONTROL_TAG_BG))
+                    .text_color(rgb(tokens::CONTROL_TAG_FG))
+                    .text_size(px(11.))
+                    .child(tr::update_badge()),
+            )
+        })
 }
 
 pub(super) enum LanguageSave {
@@ -104,23 +118,6 @@ impl MainWindowView {
             }
         }
         cx.notify();
-    }
-
-    fn check_updates(&mut self, cx: &mut Context<Self>) {
-        if self.update == Update::Checking {
-            return;
-        }
-        self.update = Update::Checking;
-        cx.notify();
-        let task = shared_runtime().spawn(updates::check());
-        cx.spawn(async move |this, cx| {
-            let result = task.await.unwrap_or(Update::Failed);
-            let _ = this.update(cx, |view, cx| {
-                view.update = result;
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn language_card(&self, cx: &Context<Self>) -> Div {
@@ -190,40 +187,146 @@ impl MainWindowView {
     }
 
     fn about_card(&self, cx: &Context<Self>) -> Div {
-        let label = match self.update {
-            Update::Failed => tr::retry_update_check(),
-            Update::Checking => tr::checking_for_updates(),
-            _ => tr::check_for_updates(),
-        };
-        let row = div().flex().items_center().flex_wrap().gap_2().child(
-            Button::new("check-updates")
-                .label(label)
-                .small()
-                .outline()
-                .disabled(self.update == Update::Checking)
-                .on_click(cx.listener(|this, _, _, cx| this.check_updates(cx))),
-        );
+        let updates = self.controller.read(cx).updates.read(cx);
         settings_card()
             .child(
                 section_title(LucideIcon::Info, tr::about_deskpane())
                     .child(setting_hint(tr::app_version(deskpane_host::VERSION))),
             )
-            .child(match &self.update {
-                Update::Idle | Update::Checking => row,
-                Update::Current => row.child(setting_hint(tr::updates_up_to_date())),
-                Update::Failed => row.child(
-                    setting_hint(tr::update_check_failed()).text_color(rgb(tokens::DANGER_FG)),
+            .child(self.update_status(cx))
+            .child(setting_switch(
+                "automatic-updates",
+                tr::automatic_update_check(),
+                tr::automatic_update_check_hint(),
+                updates.automatic(),
+                cx.listener(|this, on: &bool, _, cx| {
+                    let saved = this
+                        .controller
+                        .update(cx, |ctrl, cx| ctrl.set_automatic_updates(*on, cx));
+                    this.report_saved(saved, cx);
+                }),
+            ))
+    }
+
+    fn update_status(&self, cx: &Context<Self>) -> Div {
+        let entity = self.controller.read(cx).updates.clone();
+        let updates = entity.read(cx);
+        let button = |id: &'static str,
+                      label: &'static str,
+                      click: fn(&mut crate::ui::updates::Updater, &mut Context<crate::ui::updates::Updater>)| {
+            let entity = entity.clone();
+            Button::new(id)
+                .label(label)
+                .small()
+                .on_click(move |_, _, cx| entity.update(cx, click))
+        };
+        let check = |label| button("check-updates", label, |u, cx| u.check(true, cx)).outline();
+        let row = || div().flex().items_center().flex_wrap().gap_2();
+        let text = |text: String| div().text_size(px(13.)).child(text);
+        let danger = |message: String| setting_hint(message).text_color(rgb(tokens::DANGER_FG));
+        let page = |release: &Release| {
+            let url = release.page();
+            Button::new("open-release")
+                .small()
+                .link()
+                .label(tr::open_release_page())
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        };
+        let column = || div().flex().flex_col().gap(px(10.));
+        match &updates.phase {
+            Phase::Idle => row().child(check(tr::check_for_updates())),
+            Phase::Checking => row().child(check(tr::checking_for_updates()).disabled(true)),
+            Phase::Current => row()
+                .child(check(tr::check_for_updates()))
+                .child(setting_hint(tr::updates_up_to_date())),
+            Phase::Updated => row()
+                .child(check(tr::check_for_updates()))
+                .child(setting_hint(tr::updated_to(deskpane_host::VERSION))),
+            Phase::CheckFailed(error) => row()
+                .child(check(tr::retry_update_check()))
+                .child(danger(tr::update_check_failed().into()))
+                .child(setting_hint(explain(error)))
+                .child(
+                    Button::new("open-releases")
+                        .small()
+                        .link()
+                        .label(tr::open_release_page())
+                        .on_click(|_, _, cx| cx.open_url(update::RELEASES)),
                 ),
-                Update::Available(version) => row
-                    .child(setting_hint(tr::update_available(version)))
+            Phase::Available(release) => column()
+                .child(
+                    row()
+                        .child(text(tr::update_available(&release.version)))
+                        .child(page(release)),
+                )
+                .child(match &updates.blocked {
+                    // Say it before the download, not after.
+                    Some(error) => setting_hint(explain(error)),
+                    None => column()
+                        .child(row().child(
+                            button("install-update", tr::update_and_restart(), |u, cx| u.install(cx))
+                                .primary(),
+                        ))
+                        .child(setting_hint(tr::update_trust_hint()))
+                        .when(updates.loses_permissions, |c| {
+                            c.child(setting_hint(tr::update_permissions_hint()))
+                        }),
+                }),
+            Phase::Downloading(release, done, total) => {
+                let megabytes = |n: u64| n as f64 / 1e6;
+                let part = total.map_or(0., |total| *done as f32 / total.max(1) as f32).min(1.);
+                column()
                     .child(
-                        Button::new("open-releases")
-                            .small()
-                            .link()
-                            .label(tr::open_release_page())
-                            .on_click(|_, _, cx| cx.open_url(updates::RELEASES)),
-                    ),
-            })
+                        row()
+                            .child(text(tr::update_downloading(&release.version)))
+                            .child(setting_hint(match total {
+                                Some(total) => tr::update_progress(
+                                    format!("{:.1}", megabytes(*done)),
+                                    format!("{:.1}", megabytes(*total)),
+                                ),
+                                None => String::new(),
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("update-progress")
+                            .role(Role::ProgressIndicator)
+                            .aria_label(tr::update_downloading(&release.version))
+                            .aria_numeric_value(f64::from(part * 100.).round())
+                            .h(px(6.))
+                            .w_full()
+                            .rounded(px(3.))
+                            .bg(rgb(0xE4E4E7))
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(part)).bg(rgb(tokens::PRIMARY))),
+                    )
+                    .child(row().child(button("cancel-update", tr::cancel(), |u, cx| u.cancel(cx)).outline()))
+            }
+            Phase::Verifying(release) => row().child(text(tr::update_verifying(&release.version))),
+            Phase::Installing(release) => row().child(text(tr::update_installing(&release.version))),
+            Phase::Ready(release, _) => column()
+                .child(text(tr::update_ready(&release.version)))
+                .child(setting_hint(tr::update_interrupts()).text_color(rgb(tokens::WARNING_FG)))
+                .child(
+                    row()
+                        .child(
+                            button("install-now", tr::update_interrupt_now(), |u, cx| u.install_now(cx))
+                                .primary(),
+                        )
+                        .child(button("cancel-update", tr::update_later(), |u, cx| u.cancel(cx)).outline()),
+                ),
+            Phase::Failed(release, error) => column()
+                .child(danger(tr::update_install_failed(&release.version)))
+                .child(setting_hint(explain(error)))
+                .child(
+                    row()
+                        .child(
+                            button("install-update", tr::retry_update_check(), |u, cx| u.install(cx))
+                                .outline(),
+                        )
+                        .child(page(release)),
+                ),
+        }
     }
 
     pub(super) fn render_app_settings(&self, cx: &Context<Self>) -> Div {
