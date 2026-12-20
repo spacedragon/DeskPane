@@ -96,6 +96,17 @@ pub struct ActiveVideoFrame {
     pub hold_ms: f64,
 }
 
+pub struct LanguageChanged;
+impl EventEmitter<LanguageChanged> for AppController {}
+
+pub fn sync_component_locale() {
+    gpui_kit::component::set_locale(match tr::current() {
+        tr::Language::English => "en",
+        tr::Language::Simplified => "zh-CN",
+        tr::Language::Traditional => "zh-TW",
+    });
+}
+
 /// Central shared GPUI entity coordinating video capture, CoreAudio passthrough,
 /// TLS 1.3 Host session, input/clipboard/cursor controllers, and persistence across
 /// both the Main Window and the Remote Session Window.
@@ -107,7 +118,6 @@ pub struct AppController {
     pub history_store: SessionHistoryStore,
     pub prefs_store: ClientPrefsStore,
     prefs: ClientPrefsData,
-    pub language_save_failed: bool,
     media_host_id: Option<String>,
     pub host_video_policy: bool,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
@@ -282,7 +292,6 @@ impl AppController {
             history_store,
             prefs_store,
             prefs: saved_prefs,
-            language_save_failed: false,
             media_host_id: None,
             host_video_policy: false,
             host_scene: false,
@@ -596,14 +605,14 @@ impl AppController {
         &self.prefs.language
     }
 
-    pub fn set_language(&mut self, tag: &str) {
-        self.language_save_failed = match self.prefs_store.save_language(&mut self.prefs, tag) {
-            Ok(()) => false,
-            Err(err) => {
-                tracing::warn!(?err, "failed to persist language setting");
-                true
-            }
-        };
+    pub fn set_language(&mut self, tag: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.prefs_store.save_language(&mut self.prefs, tag)?;
+        tr::apply(tag);
+        sync_component_locale();
+        cx.emit(LanguageChanged);
+        cx.refresh_windows();
+        cx.notify();
+        Ok(())
     }
 
     fn save_preferences(&self) {

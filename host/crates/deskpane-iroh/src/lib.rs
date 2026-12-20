@@ -78,14 +78,13 @@ pub const CONTROL_STREAM_PRIORITY: i32 = 10;
 /// Base stream priority for per-frame video uni-streams.
 pub const VIDEO_STREAM_PRIORITY: i32 = 0;
 
-/// QUIC transport configuration enabling RFC 9221 Unreliable Datagrams for low-latency audio
-/// and FIFO same-priority stream scheduling (`send_fairness(false)`) so concurrent video
-/// uni-streams never split bandwidth round-robin while higher-priority control preempts video.
+/// QUIC transport configuration enabling RFC 9221 Unreliable Datagrams for low-latency audio.
+/// Video uni-streams opt out of round-robin scheduling per stream (`set_incremental(false)`),
+/// so they are sent in FIFO order while higher-priority control preempts video.
 pub fn media_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(64 * 1024))
         .datagram_send_buffer_size(64 * 1024)
-        .send_fairness(false)
         .send_window(4 * 1024 * 1024)
         .build()
 }
@@ -93,9 +92,8 @@ pub fn media_transport_config() -> QuicTransportConfig {
 /// Returns the current smoothed RTT of the active selected path on `conn`, if available.
 pub fn selected_path_rtt(conn: &Connection) -> Option<Duration> {
     conn.paths()
-        .get()
         .iter()
-        .find(|p| p.is_selected() && !p.is_closed())
+        .find(|p| p.is_selected())
         .and_then(|p| conn.rtt(p.id()))
 }
 
@@ -325,6 +323,9 @@ pub async fn send_media_uni_frame_tracked(
     };
 
     let _ = send.set_priority(VIDEO_STREAM_PRIORITY);
+    // Non-incremental streams of equal priority are sent in stream ID order,
+    // so frames never split bandwidth round-robin.
+    let _ = send.set_incremental(false);
     r.uni = Some(send.id().index());
 
     let mut pending = PendingWrite(Some(send));

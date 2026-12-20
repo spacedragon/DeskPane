@@ -8,7 +8,7 @@ use std::{
 use crate::model::store::{PairedHostRecord, PairingStore};
 use deskpane_iroh::{
     Connection, EndpointTicket, PREFIX, device_id,
-    iroh::{TransportAddr, Watcher},
+    iroh::TransportAddr,
     parse_ticket, public_routes,
 };
 
@@ -35,10 +35,9 @@ impl RouteRefresh {
         }
         let direct = conn
             .paths()
-            .get()
             .iter()
             .find_map(|p| match p.remote_addr() {
-                TransportAddr::Ip(sa) if p.is_selected() && !p.is_closed() => Some(*sa),
+                TransportAddr::Ip(sa) if p.is_selected() => Some(*sa),
                 _ => None,
             });
         Self::merge(record, direct, ticket)

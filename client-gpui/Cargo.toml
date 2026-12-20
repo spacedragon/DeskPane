@@ -29,6 +29,9 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 vt100 = "0.18"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+semver = "1"
+webpki-roots = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -78,9 +81,9 @@ mousiki = "0.2.1"
 
 [dev-dependencies]
 gpui-pre = { version = "0.3.16", default-features = false, features = ["test-support"] }
-noq = { version = "0.18", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+noq = { version = "1.7", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
-iroh-relay = { version = "0.98", default-features = false, features = ["server"] }
+iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
 
 [patch.crates-io]
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }

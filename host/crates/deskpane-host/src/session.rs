@@ -1951,6 +1951,7 @@ async fn handle_control_session<S>(
                     let display = displays.iter().find(|d| d.id == video.display_id);
                     let motion = cadence.observe(now, video.scene_frames());
                     let sample = crate::scene::visible(sample, display);
+                    video.set_foreground(sample.window(), sample.dpi());
                     if let Some(prefs)=preferences.as_mut() {
                         let app=prefs.focus(sample);
                         if last_app!=Some(app) {
@@ -1959,6 +1960,7 @@ async fn handle_control_session<S>(
                             last_app=Some(app);
                         }
                     }
+                    detector.held_keys(slot_guard.held.pressed_keys());
                     let next = detector.tick(now, sample, motion);
                     if reported != Some(next) {
                         video.set_scene(next);

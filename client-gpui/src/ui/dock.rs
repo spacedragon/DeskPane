@@ -131,6 +131,9 @@ fn menu_items(machines: &[(String, String, bool)]) -> Vec<MenuItem> {
 pub fn install(controller: &Entity<AppController>, cx: &mut App) {
     cx.set_global(Dock::default());
     cx.set_dock_menu(menu_items(&[]));
+    cx.subscribe(controller, |_, _: &super::controller::LanguageChanged, cx| {
+        cx.set_dock_menu(menu_items(&cx.global::<Dock>().last_menu));
+    }).detach();
     let ctrl = controller.clone();
     cx.on_action(move |action: &ShowMachine, cx| {
         let Some(machine) = entries(ctrl.read(cx), cx)

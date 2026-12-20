@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use deskpane_iroh::{
     Connection,
-    iroh::{TransportAddr, Watcher},
+    iroh::TransportAddr,
 };
 use deskpane_protocol::{MediaDatagramHeader, MediaKind, VideoCodec};
 use tokio::task::JoinSet;
@@ -230,6 +230,9 @@ pub fn spawn_iroh_media_receiver(
             loop {
                 let reorder_deadline = audio.deadline;
                 let packet = tokio::select! {
+                    // After a late wake-up the missing packet may already be here.
+                    // Read it before its deadline gives it up.
+                    biased;
                     bytes = conn.read_datagram() => {
                         let Ok(bytes) = bytes else { break };
                         match MediaDatagramHeader::decode_packet(&bytes) {
@@ -238,7 +241,7 @@ pub fn spawn_iroh_media_receiver(
                             }
                             _ => {
                                 audio.invalid += 1;
-                                continue;
+                                None
                             }
                         }
                     }
@@ -349,7 +352,7 @@ pub fn spawn_iroh_media_receiver(
                         if secs >= 0.4 {
                             order.metrics.rx_fps = count as f64 / secs;
                             order.metrics.bitrate_mbps = bytes as f64 * 8e-6 / secs;
-                            order.metrics.path = conn.paths().get().iter().find(|p|p.is_selected() && !p.is_closed())
+                            order.metrics.path = conn.paths().iter().find(|p|p.is_selected())
                                 .map(|p| match p.remote_addr(){
                                     TransportAddr::Ip(ip) if ip.is_ipv4() => "direct_ipv4",
                                     TransportAddr::Ip(_) => "direct_ipv6",

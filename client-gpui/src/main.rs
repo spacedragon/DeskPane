@@ -101,12 +101,7 @@ fn main() {
             #[cfg(target_os = "linux")]
             connected();
             gpui_kit::init(cx);
-            use deskpane_i18n::Language;
-            gpui_kit::component::set_locale(match deskpane_i18n::current() {
-                Language::English => "en",
-                Language::Simplified => "zh-CN",
-                Language::Traditional => "zh-TW",
-            });
+            deskpane_gpui::ui::controller::sync_component_locale();
             #[cfg(target_os = "linux")]
             deskpane_gpui::bridge::display::watch_windows(cx);
             apply_deskpane_theme(cx);
@@ -140,6 +135,10 @@ fn main() {
 
             #[cfg(windows)]
             if let Some(tray) = tray.clone() {
+                let panel = local_host.clone();
+                cx.subscribe(&controller, move |_, _: &deskpane_gpui::ui::controller::LanguageChanged, cx| {
+                    panel.update(cx, |_, cx| cx.notify());
+                }).detach();
                 cx.observe(&local_host, move |panel, cx| tray.set(panel.read(cx).tray()))
                     .detach();
             }

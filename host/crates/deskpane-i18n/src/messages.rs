@@ -2671,10 +2671,6 @@ message!(language_save_failed,
     "Couldn’t save the language setting",
     "无法保存语言设置",
     "無法儲存語言設定");
-message!(restart,
-    "Restart DeskPane to apply",
-    "重启 DeskPane 后生效",
-    "重新啟動 DeskPane 後生效");
 message!(terminal_only_host,
     "Terminal access only. Desktop sharing requires the Host CLI.",
     "仅提供终端。请通过主机的命令行界面共享桌面。",
@@ -2902,3 +2898,47 @@ message!(development_build,
     "Development build",
     "开发版本",
     "開發版本");
+message!(app_settings,
+    "Settings",
+    "设置",
+    "設定");
+message!(about_deskpane,
+    "About DeskPane",
+    "关于 DeskPane",
+    "關於 DeskPane");
+message!(app_version(version: Display),
+    "Version {version}",
+    "版本 {version}",
+    "版本 {version}");
+message!(check_for_updates,
+    "Check for updates",
+    "检查更新",
+    "檢查更新");
+message!(checking_for_updates,
+    "Checking…",
+    "正在检查…",
+    "正在檢查…");
+message!(updates_up_to_date,
+    "DeskPane is up to date",
+    "DeskPane 已是最新版本",
+    "DeskPane 已是最新版本");
+message!(update_available(version: Display),
+    "DeskPane {version} is available",
+    "有新版本 DeskPane {version}",
+    "有新版本 DeskPane {version}");
+message!(open_release_page,
+    "Open release page",
+    "前往发布页面",
+    "前往發布頁面");
+message!(update_check_failed,
+    "Couldn’t check for updates",
+    "无法检查更新",
+    "無法檢查更新");
+message!(retry_update_check,
+    "Retry",
+    "重试",
+    "重試");
+message!(language_applied,
+    "Saved",
+    "已保存",
+    "已儲存");
