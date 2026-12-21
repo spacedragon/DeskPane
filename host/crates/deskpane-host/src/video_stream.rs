@@ -16,6 +16,7 @@ struct Repair {
     seq: Option<u16>,
     delivered: bool,
     local_retries: u8,
+    local_game_cut: bool,
 }
 
 use deskpane_iroh::trace::TraceRing;
@@ -375,6 +376,9 @@ impl Gate {
     fn select_route(&mut self, route: Route) {
         self.last_rtt = Some(route.rtt);
         if self.route.replace(route.id).is_some_and(|old| old != route.id) {
+            if let Some(r) = &mut self.repair {
+                r.local_game_cut = false;
+            }
             self.planned_ms.clear();
             self.due.clear();
             self.rate.new_path(route.rtt.as_millis() as u64, route.sent, route.lost);
@@ -505,6 +509,9 @@ impl Gate {
     }
 
     fn congestion(&mut self, cause: &str) {
+        if let Some(r) = &mut self.repair {
+            r.local_game_cut = false;
+        }
         let previous = self.rate.effective();
         if cause == "queue" {
             self.rate.queued(Instant::now());
@@ -634,6 +641,7 @@ impl Gate {
             seq: None,
             delivered: false,
             local_retries: 0,
+            local_game_cut: false,
         });
         let mut pending = control.pending.lock().unwrap();
         control.hold.store(true, Ordering::Release);
@@ -753,6 +761,21 @@ impl Gate {
                 return;
             }
             r.delivered = fault.is_none();
+            // Only a locally discarded delta on a proven path can take this
+            // shortcut. Receipt of the independent key lets the encoder run
+            // while the display catches up. Never synthesize VideoPresented.
+            if r.local_game_cut && r.plan == Recovery::Compact && r.local_retries == 0
+                && self.policy.game && self.compact_hevc && !self.paced_media
+                && self.failures == 0 && r.started.elapsed() < rate::WINDOW
+                && matches!(event, DeliveryEvent::Acked {
+                    is_idr: true, bytes, delivery_ms, quic_rtt_ms: 0..=11, ..
+                } if bytes <= 350_000 + deskpane_protocol::MEDIA_HEADER_LEN
+                    && Duration::from_millis(delivery_ms) <= frame_period(self.stats.target_fps))
+            {
+                tracing::debug!(target: "video_feedback", epoch, seq, "local compact key received");
+                self.publish_rate();
+                self.resume();
+            }
         }
         if let DeliveryEvent::Acked {
             bytes,
@@ -1234,7 +1257,14 @@ impl VideoSink {
                 if g.retry_at.is_none() && g.repair.is_none_or(|r| r.seq.is_some()) {
                     let seq = g.seq;
                     g.trigger(RecoveryCause::OversizeDelta, seq, bytes, limit);
+                    // Snapshot the old path before arm clears the receipt history.
+                    let healthy = !g.awaiting_key && g.failures == 0 && !g.chain
+                        && g.tracker.in_flight_frames() == 0 && !g.paced_media
+                        && g.single_game_delta(Instant::now(), g.last_rtt.unwrap_or(MAX_FLIGHT)) > 0;
                     g.arm(Recovery::Compact);
+                    if let Some(r) = &mut g.repair {
+                        r.local_game_cut = healthy;
+                    }
                 }
                 return true;
             }
@@ -1294,6 +1324,7 @@ impl VideoSink {
                         seq: None,
                         delivered: false,
                         local_retries: 0,
+                        local_game_cut: false,
                     });
                 }
                 if let Some(mut r) = g.repair {
@@ -2321,6 +2352,79 @@ mod tests {
         assert_eq!(t.target_bps, target);
         assert!(g.rate.effective() <= 96_000_000);
         assert!(ctrl.hold.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn local_3803_resumes_on_fast_compact_receipt_without_faking_presentation() {
+        use deskpane_protocol::VideoCodec;
+        for case in ["fast", "slow", "loss", "large", "cold", "office", "late"] {
+            let ctrl = Arc::new(RecoveryControl::default());
+            let mut g = Gate::new(60);
+            g.recovery = Some(ctrl.clone());
+            g.bind(Some(9));
+            g.awaiting_key = false;
+            g.compact_hevc = true;
+            g.rate = rate::Rate::new(160_000_000, 2);
+            g.last_rtt = Some(Duration::from_micros(2329));
+            g.set_policy(VideoPolicy { game: true, max_fps: Some(60), ..Default::default() });
+            g.seq = 3802;
+            let old = g.epoch;
+            let now = Instant::now();
+            g.presented = Some((3802, now));
+            if case != "cold" {
+                for _ in 0..4 {
+                    g.rate.ack(now, 300_023, (8, 6), 2, false);
+                }
+            }
+            let gate = Arc::new(Mutex::new(g));
+            let (frames, mut rx) = mpsc::channel(2);
+            let (status, _control) = mpsc::unbounded_channel();
+            let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+            assert!(sink.push(StreamPipelineEvent::OversizeDelta {
+                bytes: 2_961_808, limit: 1_048_560, capture_ts_us: 38_328, marked_ltr: false,
+            }));
+            assert_eq!(std::mem::take(&mut *ctrl.pending.lock().unwrap()), Recovery::Compact);
+            let mut frame = EncodedVideoFrame {
+                codec: VideoCodec::Hevc, is_idr: true, recovery: Recovery::Compact,
+                capture_ts_us: 55_000, width: 3840, height: 2160,
+                annex_b: vec![0; if case == "large" { 450_000 } else { 89_369 }],
+            };
+            assert!(sink.push(StreamPipelineEvent::Frame(frame.clone())));
+            let key = rx.try_recv().unwrap();
+            let epoch = key.epoch;
+            assert_ne!(old, epoch);
+            assert_eq!(key.seq, 3804);
+            let mut g = gate.lock().unwrap();
+            g.sent.push_back(3804);
+            let receipt = |epoch| DeliveryEvent::Acked {
+                epoch, seq: 3804, bytes: frame.annex_b.len() + deskpane_protocol::MEDIA_HEADER_LEN,
+                is_idr: true, delivery_ms: if case == "late" { 40 } else { 6 },
+                quic_rtt_ms: if case == "slow" { 12 } else { 2 },
+            };
+            g.delivery(receipt(old));
+            assert!(ctrl.hold.load(Ordering::Acquire));
+            match case {
+                "loss" => g.congestion("loss"),
+                "office" => g.set_policy(VideoPolicy { game: false, ..Default::default() }),
+                _ => {}
+            }
+            g.delivery(receipt(epoch));
+            assert!(g.presented.is_none() && !g.permits(Some(epoch)));
+            assert_eq!(ctrl.hold.load(Ordering::Acquire), case != "fast", "{case}");
+            if case == "fast" {
+                drop(g);
+                frame.is_idr = false;
+                frame.recovery = Recovery::Normal;
+                frame.capture_ts_us += 16_667;
+                assert!(sink.push(StreamPipelineEvent::Frame(frame)));
+                let next = rx.try_recv().unwrap();
+                assert_eq!((next.epoch, next.seq), (epoch, 3805));
+                g = gate.lock().unwrap();
+                g.sent.push_back(next.seq);
+            }
+            g.ack(VideoPresented { epoch, seq: 3804 });
+            assert!(g.permits(Some(epoch)) && !ctrl.hold.load(Ordering::Acquire));
+        }
     }
 
     #[test]
