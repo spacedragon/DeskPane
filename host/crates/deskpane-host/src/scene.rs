@@ -459,6 +459,7 @@ impl Detector {
     pub fn reset(&mut self) {
         *self = Self {
             manual: self.manual,
+            current: self.manual.unwrap_or_default(),
             ..Default::default()
         };
     }
@@ -941,5 +942,16 @@ mod tests {
                 assert_eq!(last, Motion { screen: true, local: Some(video) }, "{rate} images/s, {changed} px");
             }
         }
+    }
+
+    #[test]
+    fn manual_game_lock_survives_reset_until_released() {
+        let mut detector = Detector::default();
+        detector.set_manual(Some(Scene::Game));
+        assert_eq!(detector.current, Scene::Game);
+        detector.reset();
+        assert_eq!(detector.current, Scene::Game);
+        detector.set_manual(None);
+        assert_eq!(detector.current, Scene::Office);
     }
 }
