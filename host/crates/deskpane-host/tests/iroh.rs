@@ -677,6 +677,8 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                 assert!(w.capabilities.gpui_bt601_surface);
                 assert_eq!(w.capabilities.desktop_input, independent);
                 assert_eq!(w.capabilities.video_policy, policy);
+                assert_eq!(w.capabilities.video_max_mbps, policy.then_some(240));
+                assert_eq!(w.capabilities.video_max_fps, policy.then_some(480));
                 assert_eq!(w.capabilities.host_scene, scene);
                 assert_eq!(w.capabilities.app_scene, scene);
             }
@@ -739,7 +741,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     let start_display = WireMessage::v1(MessageBody::StartStream(StartStream {
         policy: policy.then_some(deskpane_protocol::VideoPolicy {
             game: false,
-            max_mbps: Some(6),
+            max_mbps: Some(6), ..Default::default()
         }),
         stream_id: 0,
         target: CaptureTarget::Display {
@@ -878,7 +880,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
         }
         let next = deskpane_protocol::VideoPolicy {
             game: true,
-            max_mbps: Some(8),
+            max_mbps: Some(8), ..Default::default()
         };
         write_message(
             &mut send,
@@ -895,6 +897,30 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
         })
         .await
         .unwrap();
+        // An older client never mentions a frame rate.
+        assert_eq!(ctrl.target_fps.load(Ordering::Acquire), 0);
+        // A limit above the range and a new frame rate neither end the session
+        // nor restart the stream.
+        for (max_mbps, max_fps) in [(Some(u16::MAX), Some(120)), (None, Some(90)), (Some(100), None)] {
+            let next = deskpane_protocol::VideoPolicy { game: true, max_mbps, max_fps };
+            write_message(&mut send, &WireMessage::v1(MessageBody::SetVideoPolicy(next)))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if let MessageBody::VideoHealth(h) =
+                        read_message(&mut recv).await.unwrap().unwrap().body
+                    {
+                        if h.window.is_some_and(|w| w.policy == Some(next)) {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(ctrl.target_fps.load(Ordering::Acquire), max_fps.map_or(0, u32::from));
+        }
         assert!(!stop_flag.load(Ordering::Acquire));
         assert!(controls.try_recv().is_err());
         mac.close().await;

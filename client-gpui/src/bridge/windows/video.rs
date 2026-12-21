@@ -700,6 +700,55 @@ impl Decoder {
     }
 }
 
+/// A small copy of one frame. Textures are read back through a staging copy.
+pub(super) fn still(frame: &VideoFrame) -> windows::core::Result<Option<image::RgbImage>> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    let shrink = |bytes: &[u8], stride: usize, chroma: usize| {
+        super::still::nv12(&super::still::Nv12 {
+            width: frame.width,
+            height: frame.height,
+            luma: bytes,
+            luma_stride: stride,
+            chroma: bytes.get(chroma..)?,
+            chroma_stride: stride,
+            bt709: frame.encoding.bt709,
+            limited: frame.encoding.limited,
+        })
+    };
+    match &frame.pixels {
+        Pixels::Memory { bytes, stride, chroma } => Ok(shrink(bytes, *stride, *chroma)),
+        // SAFETY: the mapped staging texture holds `RowPitch` times the height
+        // of both NV12 planes, and is only read before it is unmapped.
+        Pixels::Texture(texture) => unsafe {
+            let device = texture.GetDevice()?;
+            let context = device.GetImmediateContext()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let Some(staging) = staging else {
+                return Ok(None);
+            };
+            context.CopyResource(&staging, texture);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let stride = map.RowPitch as usize;
+            let luma = stride * desc.Height as usize;
+            let bytes = std::slice::from_raw_parts(
+                map.pData.cast::<u8>(),
+                luma + stride * desc.Height.div_ceil(2) as usize,
+            );
+            let picture = shrink(bytes, stride, luma);
+            context.Unmap(&staging, 0);
+            Ok(picture)
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::synthetic::{self, CHROMA, LUMA};

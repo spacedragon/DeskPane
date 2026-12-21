@@ -244,7 +244,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-client0 libxkbcommon0 libxcb1 libxkbcommon-x11-0
+          sudo apt-get install -y libwayland-client0 libxkbcommon0 libxcb1 libxkbcommon-x11-0 xvfb xauth mesa-vulkan-drivers
 
       # Also builds the application, with the features that the tests need.
       - name: Build the client and its tests
@@ -274,3 +274,11 @@ jobs:
           --skip transport::media::resume::a_hole_must_not_hide_recovery_progress
           --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
           ${{ matrix.skip }}
+
+      # Mesa's software Vulkan driver draws the window on a virtual X server.
+      - name: Check that the window appears unless a headless variable is set
+        if: runner.os == 'Linux'
+        working-directory: client-gpui
+        run: >-
+          xvfb-run -a cargo test --locked --test linux_display --
+          --ignored --exact headless_variables_decide_whether_a_window_appears

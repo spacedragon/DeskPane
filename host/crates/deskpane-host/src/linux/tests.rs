@@ -125,6 +125,11 @@ async fn stale_and_ungranted_media_cannot_reach_new_audio_stream() {
     routes.deliver(b'A', 1, vec![1], (320, 200), 1);
     assert!(rx.try_recv().is_err());
     routes.deliver(b'A', 2, vec![2], (320, 200), 2);
+    assert_eq!(routes.ordinary, None);
+    for (locked, ordinary) in [(b"1", false), (b"0", true)] {
+        routes.deliver(b'L', 0, locked.to_vec(), (320, 200), 3);
+        assert_eq!(routes.ordinary, Some(ordinary));
+    }
     assert!(
         matches!(rx.try_recv(),Ok(AudioPipelineEvent::Frame(frame)) if frame.payload == [2])
     );

@@ -812,7 +812,7 @@ impl HardwareVideoEncoder for NvencEncoder {
     }
 
     fn reconfigure_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), EncodeError> {
-        let clamped = new_bitrate_bps.clamp(1_000_000, 120_000_000);
+        let clamped = new_bitrate_bps.clamp(1_000_000, super::MAX_BITRATE_BPS);
         let mut config = self.config.clone();
         let mut enc_config = self.enc_config.clone();
         config.bitrate_bps = clamped;

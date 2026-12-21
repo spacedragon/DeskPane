@@ -17,7 +17,7 @@ pub use iroh::endpoint::{
 };
 pub use iroh::{self, Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 pub use iroh_tickets::endpoint::EndpointTicket;
-pub use lan::{advertise, browse, mdns, public_routes, LanHost, LanPublisher};
+pub use lan::{advertise, browse, mdns, networks, public_routes, LanHost, LanPublisher};
 use std::time::{Duration, Instant};
 
 pub mod approval;
@@ -95,6 +95,15 @@ pub fn selected_path_rtt(conn: &Connection) -> Option<Duration> {
         .iter()
         .find(|p| p.is_selected())
         .and_then(|p| conn.rtt(p.id()))
+}
+
+/// Packets sent and lost so far on the active selected path of `conn`.
+pub fn selected_path_packets(conn: &Connection) -> Option<(u64, u64)> {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| p.stats())
+        .map(|s| (s.sent_packets, s.lost_packets))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

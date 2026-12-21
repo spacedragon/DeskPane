@@ -1,7 +1,7 @@
 mod app_settings;
+mod presence;
 
 use deskpane_i18n as tr;
-use super::updates::Update;
 use super::preferences::{self, Surface};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -17,8 +17,9 @@ use gpui_kit::*;
 use crate::bridge::{NativeBridge, display::video_surface};
 use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, VideoSignal};
 use crate::model::store::{CaptureInput, PairedHostRecord, format_fingerprint_short};
-use crate::ui::controller::{AppController, NoticeLevel, transport_kind_for_host};
+use crate::ui::controller::{AppController, HomePicture, NoticeLevel, transport_kind_for_host};
 use crate::ui::local_host::{LocalHostEvent, LocalHostPanel};
+use presence::HostStatus;
 use crate::ui::theme::{
     deskpane_logo, format_duration, format_relative_time, status_dot, tokens,
 };
@@ -56,7 +57,6 @@ pub struct MainWindowView {
     controller: Entity<AppController>,
     local_host: Entity<LocalHostPanel>,
     nav: SidebarNav,
-    update: Update,
     language_save: app_settings::LanguageSave,
     popover: OpenPopover,
     search_input: Entity<InputState>,
@@ -69,7 +69,7 @@ pub struct MainWindowView {
     lan_hosts: std::collections::BTreeMap<deskpane_iroh::EndpointId, deskpane_iroh::LanHost>,
     lan_selection: Option<deskpane_iroh::EndpointId>,
     lan_error: Option<String>,
-    discovery: Option<Task<()>>,
+    presence: presence::Presence,
     pair_addr_input: Entity<InputState>,
     pair_port_input: Entity<InputState>,
     pair_code_input: Entity<InputState>,
@@ -206,6 +206,21 @@ fn device_actions<V: 'static>(
         ))
 }
 
+/// Fitted like the live picture. `img` would grow past the card instead.
+fn still_picture(image: std::sync::Arc<RenderImage>) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let target = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            if let Err(error) =
+                window.paint_image(target, target, Corners::default(), image, 0, false)
+            {
+                tracing::warn!(%error, "the last picture was not drawn");
+            }
+        },
+    )
+}
+
 fn settings_card() -> Div {
     div()
         .flex_shrink_0()
@@ -309,20 +324,15 @@ impl MainWindowView {
         let focus_sub = cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             this.controller.update(cx, |ctrl, cx| {
-                if !active {
-                    ctrl.clear_preview();
-                }
                 ctrl.bridge.set_window_active(active);
                 cx.notify();
             });
+            if active {
+                this.refresh_presence(cx);
+            }
         });
         let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _, cx| {
-            if !visibility.is_visible() {
-                this.controller.update(cx, |ctrl, cx| {
-                    ctrl.clear_preview();
-                    cx.notify();
-                });
-            }
+            this.watch_network(visibility.is_visible(), cx);
         });
 
         // Incoming control is a separate role. It never touches the outgoing
@@ -344,6 +354,17 @@ impl MainWindowView {
             },
         );
 
+        let updates = controller.read(cx).updates.clone();
+        let updates_obs = cx.observe(&updates, |_, _, cx| cx.notify());
+        updates.update(cx, |updates, _| {
+            // Visitors of this computer count as well.
+            let (ctrl, host) = (controller.downgrade(), local_host.clone());
+            updates.set_busy(move |cx| {
+                ctrl.upgrade().is_some_and(|ctrl| ctrl.read(cx).in_use(cx))
+                    || host.read(cx).incoming() != crate::model::local_host::Incoming::Idle
+            });
+        });
+
         let ctrl_release = controller.clone();
         let handle = window.window_handle();
         let release_sub = cx.on_release(move |_, cx| {
@@ -354,7 +375,6 @@ impl MainWindowView {
             controller,
             local_host,
             nav: SidebarNav::DeviceDetail,
-            update: Update::Idle,
             language_save: app_settings::LanguageSave::Idle,
             popover: OpenPopover::None,
             search_input,
@@ -365,7 +385,7 @@ impl MainWindowView {
             lan_hosts: Default::default(),
             lan_selection: None,
             lan_error: None,
-            discovery: None,
+            presence: presence::Presence::start(window, cx),
             pair_addr_input,
             pair_port_input,
             pair_code_input,
@@ -373,7 +393,7 @@ impl MainWindowView {
             confirm_unpair_host: None,
             audio_volume_slider,
             _subscriptions: vec![
-                ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub,
+                ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub, updates_obs,
             ],
         }
     }
@@ -420,35 +440,6 @@ impl MainWindowView {
         self.pair_method = PairMethod::Lan;
         self.pair_modal_open = true;
         self.lan_selection = None;
-        self.lan_hosts.clear();
-        self.lan_error = None;
-        let rx = crate::transport::discover();
-        self.discovery = Some(cx.spawn(async move |this, cx| {
-            while let Ok(update) = rx.recv().await {
-                if this
-                    .update(cx, |view, cx| {
-                        match update {
-                            Ok((id, Some(host))) => {
-                                if view.lan_hosts.len() < 128 || view.lan_hosts.contains_key(&id) {
-                                    view.lan_hosts.insert(id, host);
-                                }
-                            }
-                            Ok((id, None)) => {
-                                view.lan_hosts.remove(&id);
-                                if view.lan_selection == Some(id) {
-                                    view.lan_selection = None;
-                                }
-                            }
-                            Err(err) => view.lan_error = Some(err),
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
         self.controller.update(cx, |ctrl, _| {
             ctrl.pairing_status = None;
         });
@@ -510,6 +501,7 @@ impl MainWindowView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ctrl = self.controller.read(cx);
+        let update_offered = ctrl.updates.read(cx).phase.offer().is_some();
         let query = self.search_query.trim().to_lowercase();
         let hosts: Vec<PairedHostRecord> = ctrl
             .store_data
@@ -608,19 +600,14 @@ impl MainWindowView {
                     })
                     .children(hosts.into_iter().map(|host| {
                         let is_selected = selected_id == Some(host.host_id.as_str());
-                        let is_online = ctrl.is_host_connected_for(&host.host_id);
-                        let is_connecting = ctrl.is_host_connecting_for(&host.host_id);
-                        let is_error = ctrl.is_host_error_for(&host.host_id)
-                            || ctrl
-                                .last_connect_error
-                                .as_ref()
-                                .is_some_and(|(id, _)| id == &host.host_id);
+                        let status = self.host_status(&host.host_id, ctrl);
                         let host_id = host.host_id.clone();
 
                         div()
                             .id(SharedString::from(format!("sidebar-host-{}", host.host_id)))
                             .role(Role::Button)
                             .aria_label(host.host_name.clone())
+                            .aria_description(status.label())
                             .tab_index(0)
                             .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
                             .flex_shrink_0()
@@ -637,7 +624,7 @@ impl MainWindowView {
                                     .text_color(rgb(tokens::FG))
                             })
                             .when(!is_selected, |el| {
-                                el.text_color(rgb(if is_online || is_connecting {
+                                el.text_color(rgb(if status.reachable() {
                                     tokens::FG
                                 } else {
                                     tokens::SECONDARY_FG
@@ -663,20 +650,20 @@ impl MainWindowView {
                                     })),
                             )
                             .child(div().flex_1().truncate().child(host.host_name.clone()))
-                            .child(if is_online {
-                                status_dot(tokens::SUCCESS, 7.0).into_any_element()
-                            } else if is_connecting {
-                                status_dot(tokens::WARNING, 7.0).into_any_element()
-                            } else if is_error {
-                                status_dot(tokens::DANGER, 7.0).into_any_element()
-                            } else {
+                            .child(
                                 div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .text_size(px(12.0))
-                                    .text_color(rgb(tokens::MUTED_FG))
-                                    .child(tr::standby())
-                                    .into_any_element()
-                            })
-                    })),
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(rgb(status.colors().1))
+                                    .child(status_dot(status.colors().2, 7.0))
+                                    .child(status.label()),
+                            )
+                    }))
+                    .children(self.render_nearby(&query, cx)),
             )
             .children(self.render_local_group(cx))
             // 6. Connection group
@@ -719,7 +706,12 @@ impl MainWindowView {
                 ),
             )
             .child(div().flex_1())
-            .child(app_settings::sidebar_entry(self.nav == SidebarNav::AppSettings, cx, Self::show_settings))
+            .child(app_settings::sidebar_entry(
+                self.nav == SidebarNav::AppSettings,
+                update_offered,
+                cx,
+                Self::show_settings,
+            ))
     }
 
     /// Only where this computer can be controlled at all.
@@ -822,29 +814,10 @@ impl MainWindowView {
         let session_open = ctrl.is_session_open();
         let last_error = ctrl.last_error_for_selected_host().map(ToString::to_string);
 
-        let (status_bg, status_fg, status_dot_hex, status_text) = match (&selected_host, &host_link)
-        {
-            (None, _) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, tr::unpaired()),
-            (Some(_), HostLink::Connected { .. }) => (
-                tokens::SUCCESS_TAG_BG,
-                tokens::SUCCESS_TAG_FG,
-                tokens::SUCCESS,
-                tr::online(),
-            ),
-            (Some(_), HostLink::Connecting) => (
-                tokens::WARNING_BG,
-                tokens::WARNING_FG,
-                tokens::WARNING,
-                tr::connecting(),
-            ),
-            (Some(_), HostLink::Disconnected) if last_error.is_some() => {
-                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, tr::connection_failed())
-            }
-            (Some(_), HostLink::Disconnected) => (0xF4F4F5, tokens::SECONDARY_FG, 0xA1A1AA, tr::standby()),
-            (Some(_), HostLink::Error(_)) => {
-                (0xFEF2F2, tokens::DANGER_FG, tokens::DANGER, tr::connection_failed())
-            }
-        };
+        let status = selected_host.as_ref().map(|h| self.host_status(&h.host_id, ctrl));
+        let (status_bg, status_fg, status_dot_hex) =
+            status.map_or(HostStatus::Unknown.colors(), HostStatus::colors);
+        let status_text = status.map_or(tr::unpaired(), HostStatus::label);
 
         let host_title = selected_host
             .as_ref()
@@ -879,20 +852,25 @@ impl MainWindowView {
             tr::waiting_signal(&source)
         };
 
-        let network_standby = network_selected && ctrl.network_preview_available();
-        let preview_pb = if network_selected {
-            if network_standby && window.is_visible() && window.is_window_active() {
-                ctrl.standby_image()
-            } else {
-                None
+        let picture = ctrl.home_picture();
+        // Why there is no picture. A local source says so in its own line.
+        let empty_hint = (picture.is_none() && network_selected && selected_host.is_some())
+            .then(|| {
+                if !ctrl.selected_was_opened() {
+                    tr::never_opened_hint()
+                } else if ctrl.keeps_last_picture() {
+                    tr::no_last_picture_hint()
+                } else {
+                    tr::standby_video_hint()
+                }
+            });
+        let picture_tag = match &picture {
+            Some(HomePicture::Live(_)) if network_selected => Some(tr::live_picture().to_string()),
+            Some(HomePicture::Last(_, at)) => {
+                Some(tr::last_session_image(format_relative_time(*at)))
             }
-        } else if !ctrl.selected_is_live() {
-            None
-        } else {
-            ctrl.current_frame.as_ref().map(|f| f.pixel_buffer.clone())
+            _ => None,
         };
-        let last_picture = network_standby && preview_pb.is_some();
-        let awaiting_video = network_standby && !last_picture;
         let recent_sessions: Vec<_> = ctrl
             .session_history
             .iter()
@@ -1015,13 +993,15 @@ impl MainWindowView {
                                     .w_full()
                                     .bg(rgb(tokens::VIDEO_SURFACE))
                                     .overflow_hidden()
-                                    // A local capture surface or an independent, static thumbnail.
-                                    .when_some(preview_pb, |box_el, pb| {
-                                        box_el.child(
-                                            video_surface(pb)
+                                    .when_some(picture, |box_el, picture| match picture {
+                                        HomePicture::Live(frame) => box_el.child(
+                                            video_surface(frame)
                                                 .object_fit(ObjectFit::Contain)
                                                 .size_full(),
-                                        )
+                                        ),
+                                        HomePicture::Last(image, _) => {
+                                            box_el.child(still_picture(image).size_full())
+                                        }
                                     })
                                     // Scrim overlay rgba(9,11,16,0.55)
                                     .child(
@@ -1029,13 +1009,13 @@ impl MainWindowView {
                                             .absolute()
                                             .inset_0()
                                             .rounded_t(px(11.)).bg(tokens::hero_scrim())
-                                            .when(awaiting_video, |el| el.bg(rgb(0x203453))),
+                                            .when(empty_hint.is_some(), |el| el.bg(rgb(0x203453))),
                                     )
-                                    .when(last_picture, |el| el.child(
+                                    .when_some(picture_tag, |el, tag| el.child(
                                         div().absolute().top(px(14.)).left(px(14.))
                                             .rounded(px(6.)).px(px(10.)).py(px(5.))
                                             .bg(tokens::hud_bg()).text_color(rgb(tokens::BG))
-                                            .text_size(px(13.)).child(tr::last_session_image()),
+                                            .text_size(px(13.)).child(tag),
                                     ))
                                     // Center CTA: enter the desktop + display/capture subtitle
                                     .child(
@@ -1047,12 +1027,12 @@ impl MainWindowView {
                                             .items_center()
                                             .justify_center()
                                             .gap(px(12.0))
-                                            .when(awaiting_video, |el| el.child(
+                                            .when_some(empty_hint, |el, hint| el.child(
                                                 div().flex().items_center().gap(px(8.))
                                                     .text_color(rgb(tokens::CONTROL_TAG_BG))
                                                     .text_size(px(14.))
                                                     .child(Icon::new(LucideIcon::Monitor).size(px(20.)))
-                                                    .child(tr::standby_video_hint()),
+                                                    .child(div().min_w_0().child(hint)),
                                             ))
                                             .child(
                                                 div()
@@ -1127,6 +1107,7 @@ impl MainWindowView {
                             .child(self.render_connection_info_card(
                                 selected_host.as_ref(),
                                 &host_link,
+                                status,
                                 last_error.as_deref(),
                                 &audio,
                                 (
@@ -1149,6 +1130,7 @@ impl MainWindowView {
         &self,
         host: Option<&PairedHostRecord>,
         link: &HostLink,
+        status: Option<HostStatus>,
         last_error: Option<&str>,
         audio: &crate::bridge::AudioSnapshot,
         audio_row: (&'static str, &str),
@@ -1162,7 +1144,9 @@ impl MainWindowView {
                         .map_or_else(|| tr::connected_suffix().to_string(), tr::latency_suffix),
                     HostLink::Connecting => tr::connecting_suffix().to_string(),
                     HostLink::Disconnected if last_error.is_some() => tr::failed_suffix().to_string(),
-                    HostLink::Disconnected => tr::standby_suffix().to_string(),
+                    HostLink::Disconnected => {
+                        status.map(|s| format!(" · {}", s.label())).unwrap_or_default()
+                    }
                     HostLink::Error(_) => tr::failed_suffix().to_string(),
                 };
                 if kind == crate::model::state::TransportKind::Iroh {
@@ -1239,6 +1223,7 @@ impl MainWindowView {
                     .child(row(audio_row.0, audio_row.1.to_string(), false))
                     .child(row(tr::protocol(), proto_val, false)),
             )
+            .children(status.and_then(HostStatus::detail).map(setting_hint))
             .when_some(last_err_owned, |card, err_msg| {
                 card.child(
                     div()
@@ -2365,7 +2350,6 @@ impl MainWindowView {
                                         .xsmall()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.controller.update(cx, |ctrl, _| ctrl.cancel_pairing());
-                                            this.discovery = None;
                                             this.pair_modal_open = false;
                                             cx.notify();
                                         })),
@@ -2503,7 +2487,6 @@ impl MainWindowView {
                                         .small()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.controller.update(cx, |ctrl, _| ctrl.cancel_pairing());
-                                            this.discovery = None;
                                             this.pair_modal_open = false;
                                             cx.notify();
                                         })),
