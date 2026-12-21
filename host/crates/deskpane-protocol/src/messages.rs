@@ -988,9 +988,35 @@ pub struct RecoveryTrigger {
     pub additional: u32,
 }
 
+/// Largest game delta outside the normal flight window in this interval.
+/// Capture observations are from the latest poll, not a GPU completion fence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaSpike {
+    pub epoch: u32,
+    pub seq: u16,
+    pub bytes: u32,
+    pub previous_bytes: Option<u32>,
+    pub capture_gap_us: Option<i64>,
+    pub marked_ltr: bool,
+    pub changed_permille: Option<u16>,
+    pub encoder_bps: u32,
+    pub previous_encoder_bps: Option<u32>,
+    pub target_bps: u32,
+    pub rtt_us: Option<u64>,
+    pub receipt_bps: u64,
+    pub in_flight_bytes: u64,
+    pub window_bytes: u64,
+    pub single_bytes: u64,
+    pub preflight_cut: bool,
+    pub count: u32,
+    pub cuts: u32,
+}
+
 /// Sent only after negotiation. No wall time or input contents.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_spike: Option<DeltaSpike>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_trigger: Option<RecoveryTrigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

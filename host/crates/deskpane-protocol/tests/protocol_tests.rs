@@ -620,7 +620,12 @@ fn recovery_trigger_is_optional_and_tolerates_new_causes() {
     use deskpane_protocol::messages::{HostWindow, RecoveryCause, RecoveryTrigger};
     let old = serde_json::to_value(HostWindow::default()).unwrap();
     assert!(old.get("recovery_trigger").is_none());
+    assert!(old.get("delta_spike").is_none());
     let mut window: HostWindow = serde_json::from_value(old).unwrap();
+    window.delta_spike = Some(deskpane_protocol::messages::DeltaSpike {
+        seq: 949, bytes: 2_377_094, count: 1, cuts: 1, preflight_cut: true,
+        capture_gap_us: Some(-5), ..Default::default()
+    });
     window.recovery_trigger = Some(RecoveryTrigger {
         cause: RecoveryCause::OversizeDelta,
         epoch: 54,

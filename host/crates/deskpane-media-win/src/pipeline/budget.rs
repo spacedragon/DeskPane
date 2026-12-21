@@ -89,7 +89,10 @@ impl Budget {
         let key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
         if !key && limit != 0 && bytes > limit {
             self.charge_next_key();
-            return StreamPipelineEvent::OversizeDelta { bytes, limit };
+            return StreamPipelineEvent::OversizeDelta {
+                bytes, limit, capture_ts_us: frame.capture_ts_us,
+                marked_ltr: frame.recovery == Recovery::Mark,
+            };
         }
         // A forced key may bypass admission, but still occupies the link.
         // Count once, even if a cold switch and a scene cut coincide.
@@ -190,7 +193,7 @@ mod tests {
         for bytes in [1_620_877, 618_171, 284_985] {
             assert!(matches!(
                 b.stream_event(t, frame(bytes, false), &ctrl, &mut q),
-                StreamPipelineEvent::OversizeDelta { bytes: n, limit: 284_984 } if n == bytes
+                StreamPipelineEvent::OversizeDelta { bytes: n, limit: 284_984, .. } if n == bytes
             ));
             assert_eq!(b.due, due);
         }

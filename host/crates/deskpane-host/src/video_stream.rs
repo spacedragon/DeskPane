@@ -179,6 +179,12 @@ fn delta_window(cap: u64, bytes: u64, software: bool, pace: u32) -> u64 {
     }
 }
 
+// A borrowed window has exactly enough room for this frame and no
+// outstanding payload. The normal admission loop still enforces expiry.
+fn single_delta_window(normal: u64, bytes: u64, single: u64) -> u64 {
+    if bytes <= single { normal.max(bytes) } else { normal }
+}
+
 /// The sender may fall behind by two frame periods at 60 fps.
 fn queue_slots(fps: u32) -> usize {
     fps.div_ceil(30).max(2) as usize
@@ -260,6 +266,8 @@ struct Gate {
     // The client saw that loss. Start a new epoch once `key` has arrived.
     fence: bool,
     compact_hevc: bool,
+    previous_output: Option<(u32, u64, u32, u32)>,
+    changed_permille: Option<u16>,
     pcm: bool,
     route: Option<PathId>,
     last_rtt: Option<Duration>,
@@ -313,6 +321,8 @@ impl Gate {
             lost: None,
             fence: false,
             compact_hevc: false,
+            previous_output: None,
+            changed_permille: None,
             pcm: false,
             route: None,
             last_rtt: None,
@@ -413,6 +423,21 @@ impl Gate {
         }
     }
 
+    // One reference may travel alone if recent receipts support sending
+    // it in 50 ms. Never enlarge the shared window or the average budget.
+    fn single_game_delta(&self, now: Instant, rtt: Duration) -> u64 {
+        if !self.policy.game || !self.compact_hevc || self.repair.is_some()
+            || rtt >= Duration::from_millis(12)
+            || !self.presented.is_some_and(|(_, at)| now.saturating_duration_since(at) < rate::WINDOW)
+        {
+            return 0;
+        }
+        let target = self.rate.effective();
+        let pace = u64::from(target) * pacing_factor(false, target, rtt, self.rate.base_ms) / 100;
+        let max = flight_limits(target, MAX_FLIGHT, frame_period(self.stats.target_fps), false).0;
+        (self.rate.burst_bps(now).min(pace) * 50 / 8000).min(max)
+    }
+
     fn publish_rate(&self) {
         if let Some(ctrl) = &self.recovery {
             ctrl.media.store(!self.policy.game, Ordering::Release);
@@ -421,7 +446,8 @@ impl Gate {
             let period = frame_period(self.stats.target_fps);
             let limit = if self.policy.game && self.compact_hevc {
                 let (max, _) = flight_limits(self.rate.effective(), MAX_FLIGHT, period, false);
-                max.min(MAX_DELTA) as u32 - deskpane_protocol::MEDIA_HEADER_LEN as u32
+                let single = self.single_game_delta(Instant::now(), self.last_rtt.unwrap_or(MAX_FLIGHT));
+                max.min(MAX_DELTA).max(single) as u32 - deskpane_protocol::MEDIA_HEADER_LEN as u32
             } else {
                 0
             };
@@ -481,6 +507,58 @@ impl Gate {
             "pressure"
         );
         self.publish_rate();
+    }
+
+    fn observe_delta(&mut self, bytes: usize, ts: u64, marked: bool, cut: bool) {
+        if !self.policy.game || !self.compact_hevc {
+            self.previous_output = None;
+            return;
+        }
+        let encoder_bps = self.stats.encoder_bps;
+        let previous = self.previous_output.replace((self.epoch, ts, bytes as u32, encoder_bps))
+            .filter(|v| v.0 == self.epoch);
+        let target = self.rate.effective();
+        let rtt = self.last_rtt.unwrap_or(MAX_FLIGHT);
+        let window = flight_limits(target, rtt, frame_period(self.stats.target_fps), false).0;
+        let wire = (bytes + deskpane_protocol::MEDIA_HEADER_LEN) as u64;
+        if !cut && wire <= window.min(MAX_DELTA) {
+            return;
+        }
+        let now = Instant::now();
+        let single = self.single_game_delta(now, rtt);
+        tracing::info!(
+            target: "video_feedback", epoch=self.epoch, seq=self.seq, bytes, marked, cut,
+            previous_bytes=?previous.map(|v| v.2), encoder_bps, target,
+            capture_gap_us=?previous.map(|v| (ts as i64).saturating_sub(v.1 as i64)),
+            changed_permille=?self.changed_permille, window, single,
+            receipt_bps=self.rate.burst_bps(now), in_flight=self.tracker.in_flight_bytes(),
+            "game delta spike"
+        );
+        let spike = self.stats.delta_spike.get_or_insert_default();
+        spike.count += 1;
+        spike.cuts += u32::from(cut);
+        if spike.bytes >= bytes as u32 {
+            return;
+        }
+        *spike = deskpane_protocol::messages::DeltaSpike {
+            epoch: self.epoch,
+            seq: self.seq,
+            bytes: bytes as u32,
+            previous_bytes: previous.map(|v| v.2),
+            capture_gap_us: previous.map(|v| (ts as i64).saturating_sub(v.1 as i64)),
+            marked_ltr: marked,
+            changed_permille: self.changed_permille,
+            encoder_bps,
+            previous_encoder_bps: previous.map(|v| v.3),
+            target_bps: target,
+            rtt_us: self.last_rtt.map(|t| t.as_micros() as u64),
+            receipt_bps: self.rate.burst_bps(now),
+            in_flight_bytes: self.tracker.in_flight_bytes(),
+            window_bytes: window,
+            single_bytes: single,
+            preflight_cut: cut,
+            ..*spike
+        };
     }
 
     // Keep the initiating event even when a retry also fails. No per-frame
@@ -1111,6 +1189,10 @@ impl VideoSink {
                 {
                     g.scene_frames.count(acquire.foreground);
                 }
+                g.changed_permille = acquire.foreground.and_then(|(changed, total)| {
+                    (u64::from(changed) * 1000).checked_div(u64::from(total))
+                        .map(|n| n.min(1000) as u16)
+                });
                 let w = &mut g.stats;
                 w.pointer_updates += u32::from(acquire.pointer_only && !idle);
                 w.hold_skips += u32::from(acquire.hold_skip);
@@ -1128,11 +1210,12 @@ impl VideoSink {
                 (w.rate_set, w.rate_readback) = rate;
                 return true;
             }
-            StreamPipelineEvent::OversizeDelta { bytes, limit } => {
+            StreamPipelineEvent::OversizeDelta { bytes, limit, capture_ts_us, marked_ltr } => {
                 g.capture_alive = Instant::now();
                 g.stats.encoded += 1;
                 g.stats.skipped += 1;
                 g.seq = g.seq.wrapping_add(1);
+                g.observe_delta(bytes, capture_ts_us, marked_ltr, true);
                 g.incident(TraceStage::Oversize, bytes);
                 // Nothing entered QUIC. A local size violation neither
                 // measures path congestion nor permits another dependent P.
@@ -1151,6 +1234,12 @@ impl VideoSink {
                 g.startup.first_encoded_ms.get_or_insert(elapsed);
                 g.stats.encoded += 1;
                 g.seq = g.seq.wrapping_add(1);
+                if frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_)) {
+                    g.previous_output = None;
+                } else {
+                    g.observe_delta(frame.annex_b.len(), frame.capture_ts_us,
+                        frame.recovery == Recovery::Mark, false);
+                }
                 let ltr = matches!(frame.recovery, Recovery::Ltr(_))
                     && g.repair
                         .is_some_and(|r| r.plan == frame.recovery && r.seq.is_none());
@@ -1455,7 +1544,7 @@ impl ActiveVideoStream {
                     }
                 }
                 let at = if yielded { Instant::now() } else { at };
-                let (target_bps, software, chain, base_ms, media, at, period, pace_limit) = {
+                let (target_bps, software, chain, base_ms, media, at, period, pace_limit, single) = {
                     let mut g = shared.lock().unwrap();
                     if yielded {
                         g.set_paced_media(false);
@@ -1502,6 +1591,7 @@ impl ActiveVideoStream {
                         at,
                         period,
                         if is_key { u32::MAX } else { g.rate.pace_limit(Instant::now()) },
+                        if recovery && !is_key { g.single_game_delta(Instant::now(), rtt) } else { 0 },
                     )
                 };
                 let budget = if is_key {
@@ -1521,6 +1611,7 @@ impl ActiveVideoStream {
                 }
                 if recovery && !is_key {
                     byte_cap = delta_window(byte_cap, bytes, software, pace);
+                    byte_cap = single_delta_window(byte_cap, bytes, single);
                     // Encoded before the rate fell. It may go alone if it
                     // fits into the deadline for large frames.
                     if yielded && bytes * 8000 / u64::from(pace) <= DELTA_SEND_MS {
@@ -2043,6 +2134,87 @@ mod tests {
     }
 
     #[test]
+    fn isolated_game_spike_keeps_reference_on_a_proven_fast_path() {
+        use deskpane_media_win::pipeline::{quality::Quality, EncodeBudget};
+        let now = Instant::now();
+        let target = 160_000_000;
+        let mut g = Gate::new(60);
+        let ctrl = Arc::new(RecoveryControl::default());
+        g.recovery = Some(ctrl.clone());
+        g.awaiting_key = false;
+        g.compact_hevc = true;
+        g.rate = rate::Rate::new(target, 2);
+        g.last_rtt = Some(Duration::from_millis(2));
+        g.set_policy(VideoPolicy { game: true, max_fps: Some(60), ..Default::default() });
+        for _ in 0..3 {
+            g.rate.ack(Instant::now(), 320_000, (2, 5), 2, false);
+        }
+        assert_eq!(g.rate.burst_bps(Instant::now()), 0);
+        g.rate.ack(Instant::now(), 320_000, (2, 5), 2, false);
+        assert_eq!(g.single_game_delta(Instant::now(), g.last_rtt.unwrap()), 0);
+        g.presented = Some((3400, now));
+        for _ in 0..2 {
+            g.rate.ack(Instant::now(), 320_000, (2, 5), 2, false);
+        }
+        g.publish_rate();
+        let mut budget = EncodeBudget::new(now, 60, target);
+        let mut quality = Quality::new(128_000_000, now);
+        let frame = EncodedVideoFrame {
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            recovery: Recovery::Normal,
+            is_idr: false,
+            width: 3840,
+            height: 2160,
+            capture_ts_us: 16_667,
+            annex_b: vec![0; 1_051_367],
+        };
+        let event = budget.stream_event(now, frame, &ctrl, &mut quality);
+        assert!(matches!(event, StreamPipelineEvent::Frame(_)), "frame 3401 was cut before transport");
+        assert!(budget.blocked(now));
+        assert!(!budget.blocked(now + frame_period(60)));
+        let rtt = g.last_rtt.unwrap();
+        let single = g.single_game_delta(Instant::now(), rtt);
+        let normal = flight_limits(target, rtt, frame_period(60), false).0;
+        let wire = 1_051_367 + deskpane_protocol::MEDIA_HEADER_LEN as u64;
+        assert_eq!(normal, 1_020_000);
+        assert_eq!(single, 2_000_000);
+        // A second spike still pays the first frame's remaining debt.
+        budget.charge_bytes(now + frame_period(60), 1_051_367);
+        assert!(budget.blocked(now + frame_period(60) * 2));
+        assert_eq!(single_delta_window(normal, wire, single), wire);
+        assert_eq!(single_delta_window(normal, single + 1, single), normal);
+        assert_eq!(g.single_game_delta(Instant::now(), Duration::from_millis(20)), 0);
+        assert_eq!(g.single_game_delta(now + rate::WINDOW, rtt), 0);
+        g.seq = 3400;
+        g.stats.encoder_bps = 128_000_000;
+        g.observe_delta(260_000, 0, false, false);
+        let old = g.epoch;
+        let gate = Arc::new(Mutex::new(g));
+        let (frames, mut rx) = mpsc::channel(2);
+        let (status, _control) = mpsc::unbounded_channel();
+        let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+        assert!(sink.push(event));
+        let queued = rx.try_recv().unwrap();
+        assert_eq!((queued.epoch, queued.seq), (old, 3401));
+        assert!(!ctrl.hold.load(Ordering::Acquire));
+        let mut g = gate.lock().unwrap();
+        assert!(g.repair.is_none());
+        g.start -= LEASE;
+        let w = g.window().unwrap();
+        let spike = w.delta_spike.unwrap();
+        assert_eq!((spike.seq, spike.bytes, spike.previous_bytes), (3401, 1_051_367, Some(260_000)));
+        assert_eq!((spike.count, spike.cuts, spike.capture_gap_us), (1, 0, Some(16_667)));
+        assert!(!spike.preflight_cut);
+        assert!(g.stats.delta_spike.is_none());
+        g.rate.ack(Instant::now(), 320_000, (24, 5), 2, false);
+        assert!(g.single_game_delta(Instant::now(), rtt) < normal);
+        g.publish_rate();
+        assert_eq!(ctrl.game_delta_limit.load(Ordering::Acquire), 1_048_560);
+        g.rate.pressure(Instant::now());
+        assert_eq!(g.single_game_delta(Instant::now(), rtt), 0);
+    }
+
+    #[test]
     fn classify_local_game_cuts_before_the_replacement_changes_epoch() {
         use deskpane_media_win::pipeline::{quality::Quality, EncodeBudget};
         let now = Instant::now();
@@ -2089,6 +2261,11 @@ mod tests {
             g.start -= LEASE;
             let w = g.window().unwrap();
             assert_eq!((w.skipped, w.expired, w.target_bps), (1, 0, target));
+            if cause == RecoveryCause::OversizeDelta {
+                let spike = w.delta_spike.unwrap();
+                assert!(spike.preflight_cut);
+                assert_eq!((spike.count, spike.cuts), (1, 1));
+            }
             let t = w.recovery_trigger.unwrap();
             assert_eq!((t.epoch, t.seq, t.cause), (old, 949, cause));
             assert_eq!((t.bytes, t.limit), (size as u32, limit));
@@ -2157,7 +2334,8 @@ mod tests {
             });
             assert_eq!(ctrl.game_delta_limit.load(Ordering::Acquire), max);
         }
-        assert!(sink.push(StreamPipelineEvent::OversizeDelta { bytes: 1_620_877, limit: 284_984 }));
+        assert!(sink.push(StreamPipelineEvent::OversizeDelta { bytes: 1_620_877, limit: 284_984,
+            capture_ts_us: 1, marked_ltr: false }));
         let epoch = gate.lock().unwrap().epoch;
         assert_ne!(old, epoch);
         assert_eq!(ctrl.target_bps.load(Ordering::Acquire), 11_400_000);

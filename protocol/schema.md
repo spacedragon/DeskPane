@@ -190,6 +190,10 @@ Automatic bitrate continues rising in small steps while real frames fill at leas
 
 In game mode the Windows Host can set a hardware encoder below the path budget to preserve frame rate. It leaves room for bursts at startup, combines small bitrate increases, and reduces the encoder target after repeated oversized samples and budget skips. Each five percentage point increase requires at least 30 consecutive half-second windows with no budget skips and room for the projected output. If a new setting causes overshoot and skips within eight windows, the Host returns to the last stable setting and waits longer before retrying. The network budget, congestion response and user limit still apply to actual encoded bytes.
 
+A game HEVC delta from the Windows hardware MFT may exceed the usual in-flight byte window only as a single frame. The exception requires recent presentation progress, RTT below 12 ms and four recent delivery receipts. It allows at most 50 ms at the lower of the measured and paced rates, subject to the maximum flight allowance. The sender checks again before writing. The normal byte charge, congestion response and expiry still apply.
+
+Optional `video_health.window.delta_spike` records the largest game delta above the smaller of the current flight window and 1 MiB, or a preflight rejection. `count` counts such deltas and `cuts` counts preflight rejections. The sample includes epoch, sequence, payload bytes, previous payload and capture gap, LTR marking, current and previous encoder settings, target rate, RTT, conservative receipt rate and in-flight bytes. Window and single-frame allowances include the header. `changed_permille` is the latest available foreground dirty-area fraction at the poll, not guaranteed to correspond to asynchronous encoder output. A pass through preflight does not guarantee delivery. Correlate with `recovery_trigger` and presentation by epoch and sequence.
+
 ### 8. Host Scenes
 
 `host_scene` is an optional capability that also requires `video_policy`.
