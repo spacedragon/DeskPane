@@ -1065,10 +1065,10 @@ impl AppController {
     pub(super) fn draw_paced_frame(&mut self, window: &mut Window) {
         self.stream.game_draw.observe(window, self.can_draw_game());
         if self.pace_game() {
-            if self.stream.game_draw.pacing.waiting() && !self.stream.awaiting_draw() {
-                if let Some((frame, held_ms)) = self.stream.game_draw.pacing.draw(Instant::now()) {
-                    self.present_incoming_frame(frame, held_ms);
-                }
+            if self.stream.game_draw.pacing.waiting() && !self.stream.awaiting_draw()
+                && let Some((frame, held_ms)) = self.stream.game_draw.pacing.draw(Instant::now())
+            {
+                self.present_incoming_frame(frame, held_ms);
             }
             if self.stream.game_draw.pacing.waiting() {
                 window.request_animation_frame();
