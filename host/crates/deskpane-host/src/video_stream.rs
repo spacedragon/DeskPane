@@ -185,6 +185,10 @@ fn single_delta_window(normal: u64, bytes: u64, single: u64) -> u64 {
     if bytes <= single { normal.max(bytes) } else { normal }
 }
 
+fn delta_deadline(period: Duration) -> Duration {
+    (slack(period) * 4).clamp(Duration::from_millis(50), Duration::from_millis(140))
+}
+
 /// The sender may fall behind by two frame periods at 60 fps.
 fn queue_slots(fps: u32) -> usize {
     fps.div_ceil(30).max(2) as usize
@@ -424,7 +428,7 @@ impl Gate {
     }
 
     // One reference may travel alone if recent receipts support sending
-    // it in 50 ms. Never enlarge the shared window or the average budget.
+    // it before expiry. Never enlarge the shared window or the average budget.
     fn single_game_delta(&self, now: Instant, rtt: Duration) -> u64 {
         if !self.policy.game || !self.compact_hevc || self.repair.is_some()
             || rtt >= Duration::from_millis(12)
@@ -434,8 +438,14 @@ impl Gate {
         }
         let target = self.rate.effective();
         let pace = u64::from(target) * pacing_factor(false, target, rtt, self.rate.base_ms) / 100;
-        let max = flight_limits(target, MAX_FLIGHT, frame_period(self.stats.target_fps), false).0;
-        (self.rate.burst_bps(now).min(pace) * 50 / 8000).min(max)
+        let period = frame_period(self.stats.target_fps);
+        let max = flight_limits(target, MAX_FLIGHT, period, false).0;
+        // Reserve up to one refresh for queueing and timing jitter. Never
+        // grant more time to a low-refresh source than to a 60 Hz source.
+        let period = period.min(frame_period(60));
+        let reserve = (rtt * 2).min(slack(period));
+        let time = (delta_deadline(period) - reserve).as_micros() as u64;
+        (self.rate.burst_bps(now).min(pace) * time / 8_000_000).min(max)
     }
 
     fn publish_rate(&self) {
@@ -1597,7 +1607,7 @@ impl ActiveVideoStream {
                 let budget = if is_key {
                     Duration::from_millis(480)
                 } else {
-                    (slack(period) * 4).clamp(Duration::from_millis(50), Duration::from_millis(140))
+                    delta_deadline(period)
                 };
 
                 let factor = pacing_factor(is_key, target_bps, rtt, base_ms);
@@ -2131,6 +2141,31 @@ mod tests {
             max_mbps: Some(45), ..Default::default()
         });
         assert_eq!(ctrl.target_bps.load(Ordering::Acquire), 6_840_000);
+    }
+
+    #[test]
+    fn measured_delta_1445_fits_the_existing_frame_deadline() {
+        let mut g = Gate::new(60);
+        g.compact_hevc = true;
+        g.rate = rate::Rate::new(160_000_000, 2);
+        g.set_policy(VideoPolicy { game: true, max_fps: Some(60), ..Default::default() });
+        let now = Instant::now();
+        g.presented = Some((1444, now));
+        for _ in 0..4 {
+            g.rate.ack(now, 266_689, (5, 4), 2, false);
+        }
+        assert_eq!(g.rate.burst_bps(now), 213_351_200);
+        let cap = g.single_game_delta(now, Duration::from_micros(2053));
+        assert!(cap >= 1_338_104 + deskpane_protocol::MEDIA_HEADER_LEN as u64, "{cap}");
+        assert!(cap < 2_961_808);
+        // A new path, slow feedback or loss must not inherit the allowance.
+        g.rate.reset(now);
+        assert_eq!(g.single_game_delta(now, Duration::from_micros(2053)), 0);
+        for _ in 0..4 {
+            g.rate.ack(now, 300_023, (8, 6), 2, false);
+        }
+        assert_eq!(g.rate.burst_bps(now), 160_012_266);
+        assert!(g.single_game_delta(now, Duration::from_micros(2329)) < 2_961_808);
     }
 
     #[test]
