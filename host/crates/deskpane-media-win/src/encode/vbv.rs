@@ -7,6 +7,7 @@ pub(super) struct Buffer {
     last: Option<u32>,
     original: Option<u32>,
     active: Option<u32>,
+    writes_bytes: bool,
     disabled: bool,
 }
 
@@ -23,7 +24,8 @@ impl Buffer {
         self.last = target;
         let Some(goal) = target else {
             if let Some(old) = self.original.take() {
-                if write(old) != Some(old) {
+                let restore = if self.writes_bytes { old / 8 } else { old };
+                if write(restore) != Some(old) {
                     self.disabled = true;
                     tracing::warn!("could not restore AMD CBR buffer");
                 }
@@ -42,21 +44,35 @@ impl Buffer {
             let old = self.original.unwrap_or(current);
             let steps = goal.saturating_sub(lo).div_ceil(step);
             let value = lo.saturating_add(steps.saturating_mul(step)).min(old);
-            if current != value {
+            if !self.writes_bytes {
+                if current == value {
+                    return Some(value);
+                }
                 self.original = Some(old);
-                if write(value) != Some(value) {
+                let actual = write(value)?;
+                if actual == value {
+                    return Some(value);
+                }
+                // AMD MFT can take bytes on SetValue and return bits on
+                // GetValue. Require an exact 8:1 echo before converting.
+                if value.checked_mul(8) != Some(actual) || !old.is_multiple_of(8) {
                     return None;
                 }
+                self.writes_bytes = true;
             }
-            Some(value)
+            let bytes = value.div_ceil(8);
+            let expected = bytes.checked_mul(8)?;
+            if bytes < lo || !(bytes - lo).is_multiple_of(step) || expected > old {
+                return None;
+            }
+            self.original = Some(old);
+            (write(bytes) == Some(expected)).then_some(expected)
         });
         if selected.is_none() {
             self.disabled = true;
-            if self
-                .original
-                .take()
-                .is_some_and(|old| write(old) != Some(old))
-            {
+            if self.original.take().is_some_and(|old| {
+                write(if self.writes_bytes { old / 8 } else { old }) != Some(old)
+            }) {
                 tracing::warn!("could not roll back AMD CBR buffer");
             }
         }
@@ -69,6 +85,27 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amd_byte_write_bit_readback_and_restore() {
+        let mut b = Buffer::default();
+        let mut writes = vec![];
+        let mut write = |v: u32| {
+            writes.push(v);
+            v.checked_mul(8)
+        };
+        let limits = |current| move || Some((current, 0, 500_000_000, 1));
+        assert_eq!(
+            b.update(Some(2_666_667), limits(480_000_000), &mut write),
+            Some(2_666_672)
+        );
+        assert_eq!(
+            b.update(Some(2_133_334), limits(2_666_672), &mut write),
+            Some(2_133_336)
+        );
+        assert_eq!(b.update(None, || panic!(), &mut write), None);
+        assert_eq!(writes, [2_666_667, 333_334, 266_667, 60_000_000]);
+    }
 
     #[test]
     fn changes_only_on_transitions_and_restores() {

@@ -930,15 +930,25 @@ impl HardwareVideoEncoder for MftHardwareEncoder {
         let cbr = self.rate == (true, Some(eAVEncCommonRateControlMode_CBR.0 as u32));
         let target = (game && cbr).then_some(self.config.bitrate_bps.div_ceil(self.config.fps.max(1)));
         self.vbv.update(target, || {
-            if unsafe { (api.vtable().IsSupported)(api.as_raw(), &SIZE) }.0 != 0
-                || unsafe { api.IsModifiable(&SIZE) }.0 != 0
-            {
+            if unsafe { (api.vtable().IsSupported)(api.as_raw(), &SIZE) }.0 != 0 {
+                return None;
+            }
+            let writable = unsafe { api.IsModifiable(&SIZE) };
+            if writable.0 != 0 && writable != windows::Win32::Foundation::E_NOTIMPL {
                 return None;
             }
             let (mut lo, mut hi, mut step) = (VARIANT::new(), VARIANT::new(), VARIANT::new());
             unsafe { api.GetParameterRange(&SIZE, &mut lo, &mut hi, &mut step) }.ok()?;
-            Some((read_u32(api, &SIZE)?, u32::try_from(&lo).ok()?,
-                u32::try_from(&hi).ok()?, u32::try_from(&step).ok()?))
+            let current = read_u32(api, &SIZE)?;
+            let (lo, hi, step) = (u32::try_from(&lo).ok()?, u32::try_from(&hi).ok()?,
+                u32::try_from(&step).ok()?);
+            // A missing capability query is distinct from a read-only
+            // property. Limit that exception to the tested AMD range.
+            if writable.0 != 0 && ((lo, hi, step) != (0, 500_000_000, 1)
+                || !current.is_multiple_of(8)) {
+                return None;
+            }
+            Some((current, lo, hi, step))
         }, |value| {
             configure(api, &SIZE, value.into()).ok()?;
             read_u32(api, &SIZE)
