@@ -1,5 +1,7 @@
 //! Stable application keys never leave the Host.
 mod preferences;
+#[cfg(test)]
+mod replay;
 use deskpane_protocol::{InputEvent, Scene};
 pub(crate) use preferences::Preferences;
 use std::time::{Duration, Instant};
@@ -21,16 +23,33 @@ fn app_key(path: &str, aumid: &str) -> u64 {
     u64::from_le_bytes(h.finalize()[..8].try_into().unwrap()).max(1)
 }
 
+#[cfg(any(windows, test))]
+fn engine_load(instance: &str, prefix: &str, value: f64) -> Option<u8> {
+    // Match a complete PID field, not e.g. pid_123 when looking for pid_12.
+    let (_, engine) = instance.strip_prefix(prefix)?.rsplit_once("_engtype_")?;
+    (engine.eq_ignore_ascii_case("3d") && (0.0..=100.0).contains(&value)).then_some(value as u8)
+}
+
+#[cfg(any(windows, test))]
+fn fresh_load(pid: u32, sampled: u32, age: Duration, load: Option<u8>) -> Option<u8> {
+    load.filter(|_| pid != 0 && pid == sampled && age < Duration::from_millis(1400))
+}
+
 pub type Source = Box<dyn Fn() -> Snapshot + Send + Sync>;
 
 #[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Snapshot {
+    // Only app can identify a persisted preference. focus is a random nonce
+    // for one foreground window, available even if OpenProcess fails.
     app: u64,
+    focus: u64,
+    #[serde(skip)]
+    off_display: bool,
     monitor: (i32, i32),
-    known: bool,
-    engine: bool,
-    blocked: bool,
+    // Peak 3D utilization on any one engine of the foreground process.
+    gpu_3d: Option<u8>,
+    borderless: bool,
     browser: bool,
     player: bool,
     fullscreen: bool,
@@ -47,10 +66,73 @@ pub struct Snapshot {
     dpi: u16,
 }
 
+// Keep Win32 handles and PIDs in the user probe. A temporary path lookup
+// failure on the same window should not drop an explicit preference.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Foreground {
+    window: (usize, u32),
+    nonce: u64,
+    app: u64,
+}
+
+#[cfg(any(windows, test))]
+impl Foreground {
+    fn tag(&mut self, hwnd: usize, pid: u32, s: &mut Snapshot) {
+        if self.window != (hwnd, pid) || (self.app != 0 && s.app != 0 && self.app != s.app) {
+            self.window = (hwnd, pid);
+            self.nonce = rand::random::<u64>().max(1);
+            self.app = 0;
+        }
+        if s.app != 0 {
+            self.app = s.app;
+        }
+        s.app = self.app;
+        s.focus = self.nonce;
+    }
+}
+
 impl Snapshot {
+    fn active_3d(&self) -> bool {
+        self.gpu_3d.is_some_and(|load| load >= 10)
+    }
+
+    fn busy_3d(&self) -> bool {
+        self.gpu_3d.is_some_and(|load| load >= 50)
+    }
+
+    // Game evidence takes precedence over browser and playback hints.
+    // All times are in milliseconds from the first qualifying sample.
+    fn game_dwell(&self, motion: Motion, input: bool) -> Option<u64> {
+        if self.fullscreen && motion.screen {
+            Some(300)
+        } else if self.busy_3d() {
+            Some(400)
+        } else if input && (motion.screen || self.active_3d()) {
+            Some(600)
+        } else if self.fullscreen {
+            Some(if self.borderless { 800 } else { 1200 })
+        } else if motion.screen
+            && motion.local != Some(false)
+            && (motion.rapid || self.active_3d() || self.borderless)
+        {
+            Some(900)
+        } else {
+            None
+        }
+    }
+
+    fn focus(&self) -> u64 {
+        if self.focus != 0 {
+            self.focus
+        } else {
+            self.app
+        }
+    }
+
     pub fn window(&self) -> Option<[i32; 4]> {
         let w = self.window;
-        (self.app != 0 && w[2] > w[0] && w[3] > w[1]).then_some(w)
+        (self.focus() != 0 && w[2] > w[0] && w[3] > w[1]).then_some(w)
     }
 
     pub fn dpi(&self) -> u16 {
@@ -89,7 +171,11 @@ impl Frames {
 /// video 102,000. Small windows count once most of them changes.
 fn significant(changed: u32, window: u32, dpi: u16) -> bool {
     // Logical pixels, so the threshold holds at any display scaling.
-    let dpi = if dpi == 0 { 96 } else { u64::from(dpi.clamp(48, 480)) };
+    let dpi = if dpi == 0 {
+        96
+    } else {
+        u64::from(dpi.clamp(48, 480))
+    };
     let logical = |px: u32| u64::from(px) * 96 * 96 / (dpi * dpi);
     let needed = (logical(window) * 6 / 10).min(VIDEO_PIXELS);
     window > 0 && logical(changed) >= needed.max(1)
@@ -101,6 +187,8 @@ const VIDEO_PIXELS: u64 = 80_000;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Motion {
     pub screen: bool,
+    // Sustained capture activity fast enough for windowed play on its own.
+    pub rapid: bool,
     pub local: Option<bool>,
 }
 
@@ -108,6 +196,7 @@ impl From<bool> for Motion {
     fn from(moving: bool) -> Self {
         Self {
             screen: moving,
+            rapid: false,
             local: Some(moving),
         }
     }
@@ -143,70 +232,27 @@ impl Snapshot {
             class,
             "mpv" | "potplayer64" | "mediaplayerclassicw" | "vlc video output"
         );
-        self.blocked = [
-            "launcher",
-            "updater",
-            "bootstrap",
-            "crashreport",
-            "steamwebhelper",
-            "anticheat",
-            "unins",
-            "setup.exe",
-            "overlay",
-            "wallpaper",
-        ]
-        .iter()
-        .any(|s| exe.contains(s))
-            || matches!(
-                exe,
-                "steam.exe"
-                    | "battle.net.exe"
-                    | "riotclientservices.exe"
-                    | "explorer.exe"
-                    | "devenv.exe"
-                    | "code.exe"
-                    | "winword.exe"
-                    | "powerpnt.exe"
-                    | "excel.exe"
-                    | "mstsc.exe"
-                    | "windowsterminal.exe"
-                    | "spotify.exe"
-                    | "discord.exe"
-                    | "obs64.exe"
-            );
-        self.engine = matches!(
-            class,
-            "unitywndclass" | "unrealwindow" | "sdl_app" | "glfw30" | "valve001"
-        ) || exe.ends_with("-win64-shipping.exe");
-        self.known = matches!(
-            exe,
-            "cs2.exe"
-                | "dota2.exe"
-                | "eldenring.exe"
-                | "cyberpunk2077.exe"
-                | "league of legends.exe"
-                | "valorant-win64-shipping.exe"
-                | "overwatch.exe"
-                | "genshinimpact.exe"
-                | "yuanshen.exe"
-                | "starrail.exe"
-                | "wow.exe"
-                | "gta5.exe"
-                | "rdr2.exe"
-                | "b1-win64-shipping.exe"
-                | "fortniteclient-win64-shipping.exe"
-                | "minecraft.windows.exe"
-        ) || [
-            r"\steamapps\common\",
-            r"\epic games\",
-            r"\xboxgames\",
-            r"\gog games\",
-            r"\riot games\",
-            r"\ubisoft game launcher\games\",
-        ]
-        .iter()
-        .any(|s| path.contains(s));
     }
+}
+
+// Use monitor bounds, including negative origins. A captionless game can
+// leave a narrow strip around the edges. Ordinary maximized windows usually
+// stop at the taskbar, so use the tighter tolerance for framed windows.
+#[cfg(any(windows, test))]
+fn covers_monitor(window: [i32; 4], monitor: [i32; 4], borderless: bool) -> bool {
+    let [l, t, r, b] = window.map(i64::from);
+    let [x, y, right, bottom] = monitor.map(i64::from);
+    let tolerance = |span: i64| if borderless { (span / 50).max(3) } else { 3 };
+    let dx = tolerance(right - x);
+    let dy = tolerance(bottom - y);
+    l < r
+        && t < b
+        && x < right
+        && y < bottom
+        && l <= x + dx
+        && t <= y + dy
+        && r >= right - dx
+        && b >= bottom - dy
 }
 
 #[derive(Default)]
@@ -214,13 +260,14 @@ pub struct Detector {
     pub current: Scene,
     pub manual: Option<Scene>,
     pub remembered: Option<Scene>,
-    app: u64,
-    games: std::collections::HashSet<u64>,
+    focus: u64,
+    last_visible: Option<Instant>,
+    last_game: Option<Instant>,
     pending: Option<(Scene, Instant)>,
     last_scroll: Option<Instant>,
     last_action: Option<Instant>,
     last_pad: Option<Instant>,
-    direction: Option<Instant>,
+    steering: bool,
     transitions: u64,
     evidence: Option<(u16, Scene)>,
     // A page navigation key is held down, and the last change of one.
@@ -231,23 +278,14 @@ pub struct Detector {
 }
 fn paging_key(key: deskpane_protocol::KeyCode) -> bool {
     use deskpane_protocol::KeyCode::*;
-    matches!(key, PageUp | PageDown | Home | End | ArrowUp | ArrowDown | Space)
+    matches!(
+        key,
+        PageUp | PageDown | Home | End | ArrowUp | ArrowDown | Space
+    )
 }
 
 impl Detector {
     pub fn input(&mut self, event: &InputEvent) {
-        // Retain only the time of a navigation pulse, no key history.
-        use deskpane_protocol::KeyCode::*;
-        if matches!(
-            event,
-            InputEvent::Key {
-                pressed: true,
-                key: KeyW | KeyA | KeyS | KeyD | ArrowUp | ArrowDown | ArrowLeft | ArrowRight,
-                ..
-            }
-        ) {
-            self.direction = Some(Instant::now());
-        }
         if let InputEvent::Key { key, .. } = event {
             self.page(*key, Instant::now());
         }
@@ -271,53 +309,83 @@ impl Detector {
     /// Keys the injector holds down right now. It forgets them on release,
     /// pause and failed injection, so a lost key-up cannot stick.
     pub fn held_keys(&mut self, keys: &[deskpane_protocol::KeyCode]) {
+        use deskpane_protocol::KeyCode::*;
         self.paging = keys.iter().copied().any(paging_key);
+        self.steering = keys.iter().any(|key| {
+            matches!(
+                key,
+                KeyW | KeyA | KeyS | KeyD | ArrowUp | ArrowDown | ArrowLeft | ArrowRight
+            )
+        });
     }
 
     pub fn tick(&mut self, now: Instant, s: Snapshot, motion: impl Into<Motion>) -> Scene {
         use Scene::*;
-        let Motion {
-            screen: motion,
-            local,
-        } = motion.into();
-        let switched = self.app != s.app;
-        if switched {
-            self.app = s.app;
+        let mut motion = motion.into();
+        let recent = |t: Option<Instant>, ms| {
+            t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(ms))
+        };
+        let forced = self.manual.or(self.remembered);
+        let focus = s.focus();
+        let pending_game =
+            self.pending.is_some_and(|(m, _)| m == Game) && recent(self.last_game, 300);
+        // An empty probe heartbeat has no successor identity. Bridge a short
+        // outage, but never bridge a known switch or a different monitor.
+        if focus == 0
+            && !s.off_display
+            && forced.is_none()
+            && ((self.current == Game
+                && self.last_game.is_some()
+                && recent(self.last_visible, 500))
+                || pending_game)
+        {
+            return self.current;
+        }
+        let switched = self.focus != focus;
+        if switched || !recent(self.last_visible, 600) {
+            self.focus = focus;
             self.last_pad = None;
-            self.direction = None;
             self.last_action = None;
             self.last_scroll = None;
             self.last_page = None;
-            if self.pending.is_some_and(|(m, _)| m != Office) {
-                self.pending = None;
-            }
+            self.last_game = None;
+            self.pending = None;
+            self.current = forced.unwrap_or(Office);
+        }
+        if focus != 0 {
+            self.last_visible = Some(now);
         }
         if s.pad {
             self.last_pad = Some(now);
         }
-        let recent = |t: Option<Instant>, ms| {
-            t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(ms))
-        };
         // Dragging or resizing the window changes its whole area.
-        if self.window != s.window {
+        if switched || self.window != s.window {
             self.window = s.window;
-            self.moved = Some(now);
+            self.moved = (!switched).then_some(now);
         }
-        let local = local.map(|m| m && !recent(self.moved, 600));
+        motion.local = motion.local.map(|m| m && !recent(self.moved, 600));
+        let local = motion.local;
         // Without attribution, whole-display motion as before, except for the
         // weak evidence of a music label or a browser's paused session.
-        let seen = local.unwrap_or(motion);
-        let action = recent(self.last_action, 650);
+        let seen = local.unwrap_or(motion.screen);
         let pad = recent(self.last_pad, 1500);
-        // Arrows and Space also steer games and players, so keys count only in browsers.
+        // Treat paging keys as scroll hints only for browser media detection.
         let scroll = recent(self.last_scroll, 900)
             || s.browser && (self.paging || recent(self.last_page, 900));
-        let (desired, dwell) = if let Some(mode) = self.manual.or(self.remembered) {
+        let (desired, dwell) = if let Some(mode) = forced {
+            self.last_game = None;
             (mode, 0)
-        } else if s.app == 0 || s.blocked {
-            (Office, 2100)
-        } else if !s.browser && !s.player && (s.known || self.games.contains(&s.app)) {
-            (Game, 200)
+        } else if focus == 0 {
+            (Office, 0)
+        } else if let Some(ms) = s.game_dwell(motion, pad || self.steering) {
+            self.last_game = Some(now);
+            (Game, ms)
+        } else if self.current == Game && recent(self.last_game, 3000) {
+            // Keep menus and brief gaps in the same game responsive.
+            (Game, 0)
+        } else if pending_game && !switched {
+            // A gap can preserve a candidate but cannot confirm it.
+            return self.current;
         } else if scroll {
             (Office, 2100)
         } else if s.playing
@@ -331,14 +399,6 @@ impl Detector {
                 _ => 550,
             };
             (Media, dwell)
-        } else if !s.browser
-            && !s.player
-            && motion
-            && (pad
-                || s.engine && (s.fullscreen || action)
-                || s.fullscreen && recent(self.direction, 650) && !s.playing)
-        {
-            (Game, 1200)
         } else if (s.browser || s.player)
             && seen
             && !(s.player && s.paused)
@@ -352,11 +412,13 @@ impl Detector {
         } else {
             (Office, 2100)
         };
-        self.log_evidence(&s, motion, local, switched, desired);
+        self.log_evidence(&s, motion, switched, desired);
         if desired == self.current {
             self.pending = None;
             return self.current;
         }
+        // The game hold has already paid the exit delay.
+        let dwell = if self.current == Game { 0 } else { dwell };
         let since = match self.pending {
             Some((m, t)) if m == desired => t,
             _ => {
@@ -365,14 +427,6 @@ impl Detector {
             }
         };
         if now.duration_since(since) >= Duration::from_millis(dwell) {
-            if desired == Game
-                && self.manual.is_none()
-                && self.remembered.is_none()
-                && !s.known
-                && self.games.len() < 128
-            {
-                self.games.insert(s.app);
-            }
             self.current = desired;
             self.pending = None;
             self.transitions += 1;
@@ -384,19 +438,17 @@ impl Detector {
 
 impl Detector {
     // Flags only: no application key, title or media metadata.
-    fn log_evidence(
-        &mut self,
-        s: &Snapshot,
-        motion: bool,
-        local: Option<bool>,
-        switched: bool,
-        desired: Scene,
-    ) {
+    fn log_evidence(&mut self, s: &Snapshot, motion: Motion, switched: bool, desired: Scene) {
+        let Motion {
+            screen,
+            rapid,
+            local,
+        } = motion;
         let bits = [
-            s.app != 0,
-            s.known,
-            s.engine,
-            s.blocked,
+            s.focus() != 0,
+            s.active_3d(),
+            s.busy_3d(),
+            s.borderless,
             s.browser,
             s.player,
             s.fullscreen,
@@ -405,7 +457,8 @@ impl Detector {
             s.video,
             s.music,
             s.paused,
-            motion,
+            screen,
+            rapid,
             local.is_some(),
             local == Some(true),
         ]
@@ -418,10 +471,10 @@ impl Detector {
         self.evidence = Some((bits, desired));
         tracing::debug!(
             switched,
-            foreground = s.app != 0,
-            known = s.known,
-            engine = s.engine,
-            blocked = s.blocked,
+            foreground = s.focus() != 0,
+            active_3d = s.active_3d(),
+            busy_3d = s.busy_3d(),
+            borderless = s.borderless,
             browser = s.browser,
             player = s.player,
             fullscreen = s.fullscreen,
@@ -430,7 +483,10 @@ impl Detector {
             video = s.video,
             music = s.music,
             paused = s.paused,
-            motion,
+            motion = screen,
+            rapid,
+            manual = ?self.manual,
+            remembered = ?self.remembered,
             ?local,
             ?desired,
             current = ?self.current,
@@ -439,9 +495,12 @@ impl Detector {
     }
 }
 
-pub fn visible(mut sample: Snapshot, display: Option<&deskpane_protocol::DisplayInfo>) -> Snapshot {
+pub fn visible(sample: Snapshot, display: Option<&deskpane_protocol::DisplayInfo>) -> Snapshot {
     if display.is_none_or(|d| (d.x, d.y) != sample.monitor) {
-        sample.app = 0;
+        return Snapshot {
+            off_display: sample.focus() != 0,
+            ..Default::default()
+        };
     }
     sample
 }
@@ -451,6 +510,7 @@ impl Detector {
         if self.manual != mode {
             self.pending = None;
             self.manual = mode;
+            self.last_game = None;
             // Do not treat a previous manual lock as automatic evidence.
             self.current = mode.unwrap_or_default();
         }
@@ -459,29 +519,54 @@ impl Detector {
     pub fn reset(&mut self) {
         *self = Self {
             manual: self.manual,
+            current: self.manual.unwrap_or_default(),
             ..Default::default()
         };
     }
 }
 
 #[derive(Default)]
-pub struct Cadence(std::collections::VecDeque<(Instant, Frames)>);
+pub struct Cadence {
+    focus: u64,
+    samples: std::collections::VecDeque<(Instant, Frames)>,
+}
 impl Cadence {
-    pub fn observe(&mut self, now: Instant, frames: Frames) -> Motion {
-        self.0.push_back((now, frames));
-        while self.0.len() > 4 {
-            self.0.pop_front();
+    pub fn observe_for(&mut self, sample: Snapshot, now: Instant, frames: Frames) -> Motion {
+        if self.focus != sample.focus() {
+            self.focus = sample.focus();
+            self.samples.clear();
         }
-        let (start, base) = self.0[0];
+        self.observe(now, frames)
+    }
+
+    pub fn observe(&mut self, now: Instant, frames: Frames) -> Motion {
+        self.samples.push_back((now, frames));
+        while self.samples.len() > 4 {
+            self.samples.pop_front();
+        }
+        let (start, base) = self.samples[0];
         let elapsed = now.duration_since(start).as_secs_f64();
-        let moving = |n: u64, base: u64| {
-            (0.18..0.55).contains(&elapsed) && n.saturating_sub(base) as f64 / elapsed >= 14.0
+        let moving =
+            |n: u64, rate: f64| (0.18..0.55).contains(&elapsed) && n as f64 / elapsed >= rate;
+        let images = frames.all.saturating_sub(base.all);
+        let attributed = frames.seen.saturating_sub(base.seen);
+        let changes = frames.local.saturating_sub(base.local);
+        // Unknown images cannot establish a static foreground. Four large
+        // changes among four attributed images out of 18 are inconclusive,
+        // while four out of 18 fully attributed images are below threshold.
+        let local = if moving(changes, 14.0) {
+            Some(true)
+        } else if attributed < images
+            && (attributed == 0 || moving(changes + (images - attributed), 14.0))
+        {
+            None
+        } else {
+            Some(false)
         };
-        // An image that cannot be attributed simply does not count as local.
-        let attributed = frames.seen > base.seen || frames.all == base.all;
         Motion {
-            screen: moving(frames.all, base.all),
-            local: attributed.then(|| moving(frames.local, base.local)),
+            screen: moving(images, 14.0),
+            rapid: moving(images, 28.0),
+            local,
         }
     }
 }
@@ -517,52 +602,174 @@ mod tests {
         panic!("no transition to {mode:?}");
     }
     #[test]
-    fn foreground_library_windowed_and_launcher_exit() {
+    fn gpu_readings_are_specific_to_the_foreground_pid_engine_and_interval() {
+        let prefix = "pid_12_";
+        let instance = "pid_12_luid_0x00000000_0x00000123_phys_0_eng_0_engtype_3D";
+        assert_eq!(engine_load(instance, prefix, 97.8), Some(97));
+        assert_eq!(engine_load(instance, "pid_1_", 97.8), None);
+        assert_eq!(
+            engine_load("pid_12_eng_2_engtype_VideoDecode", prefix, 99.0),
+            None
+        );
+        assert_eq!(engine_load(instance, prefix, f64::NAN), None);
+        assert_eq!(
+            fresh_load(12, 12, Duration::from_secs(1), Some(97)),
+            Some(97)
+        );
+        assert_eq!(
+            fresh_load(12, 12, Duration::from_millis(1400), Some(97)),
+            None
+        );
+        assert_eq!(fresh_load(12, 123, Duration::ZERO, Some(97)), None);
+        assert_eq!(fresh_load(0, 0, Duration::ZERO, Some(97)), None);
+    }
+
+    fn rendering() -> Snapshot {
+        Snapshot {
+            fullscreen: true,
+            gpu_3d: Some(97),
+            ..app("unknown.exe")
+        }
+    }
+
+    #[test]
+    fn names_install_locations_and_classes_never_imply_game() {
         for name in [
             "cs2.exe",
             r"d:\steamapps\common\title\foo.exe",
-            r"d:\xboxgames\foo.exe",
+            r"d:\xboxgames\title-win64-shipping.exe",
         ] {
-            let t = Instant::now();
+            let mut s = app(name);
+            s.identify(name, "unitywndclass");
             let mut d = Detector::default();
-            assert_eq!(transition(&mut d, t, app(name), false, Game), 200);
-            let mut launcher = app(r"d:\steamapps\common\title\launcher.exe");
-            launcher.app = 2;
-            assert_eq!(
-                transition(&mut d, after(t, 300), launcher, true, Office),
-                2100
-            );
-        }
-    }
-    #[test]
-    fn controller_and_windowed_engine_learn_per_app_without_mouse_lock() {
-        for pad in [true, false] {
             let t = Instant::now();
-            let mut d = Detector::default();
-            let mut s = app("unknown.exe");
-            s.pad = pad;
-            s.engine = !pad;
-            d.tick(t, s, false);
-            for i in 0..=12 {
-                let now = after(t, i * 100);
-                if !pad {
-                    d.last_action = Some(now);
-                }
-                let mode = d.tick(now, s, true);
-                assert_eq!(mode, if i == 12 { Game } else { Office });
+            for n in 0..40 {
+                assert_eq!(d.tick(after(t, n * 100), s, true), Office);
             }
-            assert_eq!(
-                transition(&mut d, after(t, 1400), Snapshot::default(), false, Office),
-                2100
-            );
-            assert_eq!(
-                transition(&mut d, after(t, 4000), app("unknown.exe"), false, Game),
-                200
-            );
-            d.reset();
-            assert_eq!(d.tick(after(t, 4400), app("unknown.exe"), true), Office);
         }
     }
+
+    #[test]
+    fn game_entry_routes_are_independent_of_labels_and_input() {
+        let windowed = Snapshot {
+            fullscreen: false,
+            ..rendering()
+        };
+        let full = Snapshot {
+            gpu_3d: None,
+            ..rendering()
+        };
+        for (s, moving, ms) in [
+            (full, true, 300),
+            (full, false, 1200),
+            (
+                Snapshot {
+                    borderless: true,
+                    ..full
+                },
+                false,
+                800,
+            ),
+            (
+                Snapshot {
+                    paused: true,
+                    browser: true,
+                    ..full
+                },
+                true,
+                300,
+            ),
+            (
+                Snapshot {
+                    player: true,
+                    playing: true,
+                    music: true,
+                    ..full
+                },
+                true,
+                300,
+            ),
+            (
+                Snapshot {
+                    playing: true,
+                    video: true,
+                    ..windowed
+                },
+                false,
+                400,
+            ),
+            (windowed, true, 400),
+            (
+                Snapshot {
+                    gpu_3d: Some(16),
+                    ..windowed
+                },
+                true,
+                900,
+            ),
+            (
+                Snapshot {
+                    borderless: true,
+                    ..app("unknown.exe")
+                },
+                true,
+                900,
+            ),
+            (
+                Snapshot {
+                    pad: true,
+                    ..app("unknown.exe")
+                },
+                true,
+                600,
+            ),
+        ] {
+            let mut d = Detector::default();
+            assert_eq!(transition(&mut d, Instant::now(), s, moving, Game), ms);
+        }
+        let mut d = Detector::default();
+        d.held_keys(&[deskpane_protocol::KeyCode::KeyW]);
+        assert_eq!(
+            transition(&mut d, Instant::now(), app("code.exe"), true, Game),
+            600
+        );
+    }
+
+    #[test]
+    fn game_bridges_missing_samples_and_menus_but_never_a_focus_change() {
+        let s = Snapshot {
+            fullscreen: false,
+            focus: 10,
+            ..rendering()
+        };
+        let menu = Snapshot { gpu_3d: None, ..s };
+        let mut d = Detector::default();
+        let t = Instant::now();
+        for ms in (0..=400).step_by(100) {
+            let sample = if ms == 200 { menu } else { s };
+            assert_eq!(
+                d.tick(after(t, ms), sample, false),
+                if ms == 400 { Game } else { Office }
+            );
+        }
+        for ms in (500..3400).step_by(100) {
+            let sample = if ms < 900 { Snapshot::default() } else { menu };
+            assert_eq!(d.tick(after(t, ms), sample, false), Game);
+        }
+        assert_eq!(d.tick(after(t, 3400), menu, false), Office);
+        assert_eq!(transition(&mut d, after(t, 3500), s, false, Game), 400);
+        let other = Snapshot { focus: 11, ..s };
+        assert_eq!(transition(&mut d, after(t, 4000), other, false, Game), 400);
+        assert_eq!(d.tick(after(t, 4500), visible(s, None), true), Office);
+        assert_eq!(transition(&mut d, after(t, 4600), s, false, Game), 400);
+        assert_eq!(
+            transition(&mut d, after(t, 5100), Snapshot::default(), false, Office),
+            400
+        );
+        assert_eq!(d.tick(after(t, 5600), s, true), Office);
+        assert_eq!(d.tick(after(t, 8000), s, true), Office);
+    }
+
     #[test]
     fn muted_video_browser_player_and_manual_priority() {
         let t = Instant::now();
@@ -605,7 +812,7 @@ mod tests {
         }
     }
     #[test]
-    fn rejects_scroll_static_web_background_music_and_plain_fullscreen() {
+    fn rejects_scroll_static_web_and_background_music() {
         let t = Instant::now();
         for (s, scroll, motion) in [
             (
@@ -637,14 +844,6 @@ mod tests {
                 false,
                 false,
             ),
-            (
-                Snapshot {
-                    fullscreen: true,
-                    ..app("notes.exe")
-                },
-                false,
-                true,
-            ),
             (app("chrome.exe"), true, true),
             (visible(app("cs2.exe"), None), false, true),
             (
@@ -657,7 +856,8 @@ mod tests {
             ),
         ] {
             let mut d = Detector {
-                app: s.app,
+                focus: s.focus(),
+                last_visible: Some(t),
                 ..Default::default()
             };
             for n in 0..45 {
@@ -670,7 +870,7 @@ mod tests {
         }
     }
     #[test]
-    fn video_with_sound_is_media_whatever_the_session_says() {
+    fn windowed_video_with_sound_tolerates_incorrect_session_labels() {
         let t = Instant::now();
         let media_player = r"c:\windows\system32\applicationframehost.exe";
         for (s, motion, expected) in [
@@ -688,7 +888,6 @@ mod tests {
                 Snapshot {
                     playing: true,
                     music: true,
-                    fullscreen: true,
                     ..app("potplayermini64.exe")
                 },
                 true,
@@ -723,7 +922,7 @@ mod tests {
                 ..app("notes.exe")
             };
             let back = after(t, expected + 10_100);
-            assert_eq!(transition(&mut d, back, office, true, Office), 2100);
+            assert_eq!(transition(&mut d, back, office, true, Office), 0);
         }
     }
     #[test]
@@ -768,7 +967,7 @@ mod tests {
             d.held_keys(if down { &[PageDown] } else { &[] });
             assert_eq!(d.tick(now, s, true), Office);
         }
-        // A player keeps the arrows for seeking, a game for steering.
+        // A held direction with motion can be game input in a player too.
         let mut d = Detector::default();
         let player = Snapshot {
             app: 2,
@@ -777,7 +976,7 @@ mod tests {
         d.tick(t, player, false);
         d.page(deskpane_protocol::KeyCode::ArrowUp, t);
         d.held_keys(&[deskpane_protocol::KeyCode::ArrowUp]);
-        assert_eq!(transition(&mut d, after(t, 100), player, true, Media), 500);
+        assert_eq!(transition(&mut d, after(t, 100), player, true, Game), 600);
     }
     #[test]
     fn paging_ends_when_the_injector_lets_go() {
@@ -823,10 +1022,12 @@ mod tests {
         let t = Instant::now();
         let beside = Motion {
             screen: true,
+            rapid: false,
             local: Some(false),
         };
         let unattributed = Motion {
             screen: true,
+            rapid: false,
             local: None,
         };
         let music = Snapshot {
@@ -919,6 +1120,27 @@ mod tests {
     }
 
     #[test]
+    fn cadence_discards_the_last_windows_frames_on_switch() {
+        let mut cadence = Cadence::default();
+        let s = Snapshot {
+            focus: 1,
+            ..rendering()
+        };
+        let now = Instant::now();
+        let mut frames = Frames::default();
+        cadence.observe_for(s, now, frames);
+        for _ in 0..12 {
+            frames.count(None);
+        }
+        assert!(cadence.observe_for(s, after(now, 200), frames).rapid);
+        let next = Snapshot { focus: 2, ..s };
+        assert_eq!(
+            cadence.observe_for(next, after(now, 300), frames),
+            false.into()
+        );
+    }
+
+    #[test]
     fn area_threshold_holds_at_any_capture_rate() {
         // Each captured image is judged by its own area, so the result does
         // not depend on the video's frame rate or the display's refresh rate.
@@ -938,8 +1160,27 @@ mod tests {
                     }
                     last = c.observe(after(t, tick * 100), f);
                 }
-                assert_eq!(last, Motion { screen: true, local: Some(video) }, "{rate} images/s, {changed} px");
+                assert_eq!(
+                    last,
+                    Motion {
+                        screen: true,
+                        rapid: rate >= 28,
+                        local: Some(video)
+                    },
+                    "{rate} images/s, {changed} px"
+                );
             }
         }
+    }
+
+    #[test]
+    fn manual_game_lock_survives_reset_until_released() {
+        let mut detector = Detector::default();
+        detector.set_manual(Some(Scene::Game));
+        assert_eq!(detector.current, Scene::Game);
+        detector.reset();
+        assert_eq!(detector.current, Scene::Game);
+        detector.set_manual(None);
+        assert_eq!(detector.current, Scene::Office);
     }
 }

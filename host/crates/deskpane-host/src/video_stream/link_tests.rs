@@ -19,11 +19,6 @@ use tokio::time::{sleep, timeout};
 const TIER: EncoderTier = EncoderTier::MediaFoundationHw;
 const AUDIO_BYTES: usize = 960;
 
-fn encoder_bps(target: u32, fps: u32, media: bool) -> u32 {
-    let (native, ceiling) = rates(&format(fps), TIER);
-    quality::encoder_target(target, native, ceiling, media)
-}
-
 fn clamp_target(target: u32, fps: u32) -> u32 {
     target.clamp(2_000_000, rates(&format(fps), TIER).1)
 }
@@ -174,7 +169,10 @@ impl VideoStreamProvider for Encoder {
                 fps,
             });
             let mut budget = EncodeBudget::new(start, fps, clamp_target(u32::MAX, fps));
-            let mut quality = Quality::new(format(fps).bitrate_bps, start);
+            let initial = quality::initial_target(
+                ctrl.target_bps.load(Ordering::Acquire), TIER, ctrl.media.load(Ordering::Acquire),
+            );
+            let mut quality = Quality::new(initial, start);
             let mut since_key = u64::MAX;
             let mut random = 7u64;
             while !stop.load(Ordering::Acquire) {
@@ -210,12 +208,22 @@ impl VideoStreamProvider for Encoder {
                     budget.change(now, target);
                 }
                 let media = ctrl.media.load(Ordering::Acquire);
-                let bps = encoder_bps(target, fps, media);
+                let (native, ceiling) = rates(&format(fps), TIER);
+                quality.set_native(native);
+                let bps = quality.target(target, ceiling, TIER, media, now);
+                if quality.request(bps, now) {
+                    quality.accepted(true);
+                }
                 let plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
                 let explicit = plan != Recovery::Normal;
                 let skip = ctrl.hold.load(Ordering::Acquire)
                     || ctrl.backpressure.load(Ordering::Acquire)
                     || budget.blocked(now);
+                if !explicit && !ctrl.hold.load(Ordering::Acquire)
+                    && !ctrl.backpressure.load(Ordering::Acquire) && budget.blocked(now)
+                {
+                    quality.budget_skip();
+                }
                 let demand = content(start.elapsed());
                 if sink.frames.is_closed() {
                     break;
@@ -538,6 +546,11 @@ fn summary(seen: &Seen, from: u64, to: u64) -> Summary {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes, see the module comment"]
 async fn link_matrix() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("video_feedback=info")
+        .without_time()
+        .with_ansi(false)
+        .try_init();
     const DESKTOP: Content = |t| if t.as_secs() % 20 < 14 { 100_000 } else { u64::MAX };
     const CAPPED: Content = |_| 10_000_000;
     let cases = [

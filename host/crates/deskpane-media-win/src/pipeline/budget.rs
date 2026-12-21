@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 /// after encoding to enforce the average. Repairs bypass the input gate.
 pub struct Budget {
     due: Instant,
+    credit: Duration,
+    last_charge: Instant,
     since: Instant,
     bytes: u64,
     frames: u64,
@@ -20,6 +22,8 @@ impl Budget {
     pub fn new(now: Instant, fps: u32, target: u32) -> Self {
         Self {
             due: now,
+            credit: Duration::ZERO,
+            last_charge: now,
             since: now,
             bytes: 0,
             frames: 0,
@@ -32,6 +36,7 @@ impl Budget {
     /// Debt is time on the wire and stays valid. Samples observed at the old
     /// rate do not.
     pub fn set_fps(&mut self, now: Instant, fps: u32) {
+        self.credit = Duration::ZERO;
         self.period = Duration::from_secs_f64(1. / f64::from(fps.max(1)));
         self.change(now, self.target);
     }
@@ -46,6 +51,9 @@ impl Budget {
         // rate increase immediately releases obsolete waiting time.
         let debt = self.due.saturating_duration_since(now);
         self.due = now + debt.mul_f64(f64::from(self.target) / f64::from(target));
+        if self.target != target {
+            self.credit = Duration::ZERO;
+        }
         self.target = target;
         self.since = now;
         self.bytes = 0;
@@ -87,9 +95,40 @@ impl Budget {
         let bytes = frame.annex_b.len();
         let limit = ctrl.game_delta_limit.load(Ordering::Acquire) as usize;
         let key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
+        // Only previously unused budget can pay for an exceptional frame.
+        // Do not turn a large admission into a long pause on the next input.
+        let ordinary = (self.target / 80).max(1_048_576) as usize;
+        let mut limit = limit;
+        if limit == 0 || key || self.target < 20_000_000 {
+            self.credit = Duration::ZERO;
+        } else {
+            if now.saturating_duration_since(self.last_charge) > self.period * 4 {
+                self.credit = Duration::ZERO;
+            } else {
+                self.credit = (self.credit + now.saturating_duration_since(self.due).min(self.period))
+                    .min(Duration::from_millis(200));
+            }
+            let available = (self.credit + self.period * 3).saturating_sub(self.due.saturating_duration_since(now));
+            let affordable = (available.as_secs_f64() * f64::from(self.target) / 8.) as usize;
+            limit = limit.min(ordinary.max(affordable));
+            if bytes <= limit && bytes > 1_048_560 {
+                let cost = Duration::from_secs_f64(bytes as f64 * 8. / f64::from(self.target));
+                let paid = self.credit.min(cost.saturating_sub(self.period));
+                self.credit -= paid;
+                self.due = self.due.max(now) + (cost - paid);
+                if let Some(normalized) = self.observe_bytes(now, bytes) {
+                    quality.observe_sample(normalized, ctrl.media.load(Ordering::Acquire));
+                }
+                self.last_charge = now;
+                return StreamPipelineEvent::Frame(frame);
+            }
+        }
         if !key && limit != 0 && bytes > limit {
             self.charge_next_key();
-            return StreamPipelineEvent::OversizeDelta { bytes };
+            return StreamPipelineEvent::OversizeDelta {
+                bytes, limit, capture_ts_us: frame.capture_ts_us,
+                marked_ltr: frame.recovery == Recovery::Mark,
+            };
         }
         // A forced key may bypass admission, but still occupies the link.
         // Count once, even if a cold switch and a scene cut coincide.
@@ -109,6 +148,7 @@ impl Budget {
     // against the next admissions, but keep it out of normalized delta size.
     pub fn charge_bytes(&mut self, now: Instant, bytes: usize) {
         let cost = Duration::from_secs_f64(bytes as f64 * 8. / f64::from(self.target));
+        self.last_charge = now;
         self.due = self.due.max(now) + cost;
     }
 
@@ -119,6 +159,10 @@ impl Budget {
         // At 2 Mbps a single 278 KB software P frame costs >1 s.
         // Do not silently forgive debt after 500 ms.
         self.charge_bytes(now, bytes);
+        self.observe_bytes(now, bytes)
+    }
+
+    fn observe_bytes(&mut self, now: Instant, bytes: usize) -> Option<u64> {
         self.bytes += bytes as u64;
         self.frames += 1;
         if self.frames < 4 || now.duration_since(self.since) < Duration::from_millis(500) {
@@ -190,7 +234,7 @@ mod tests {
         for bytes in [1_620_877, 618_171, 284_985] {
             assert!(matches!(
                 b.stream_event(t, frame(bytes, false), &ctrl, &mut q),
-                StreamPipelineEvent::OversizeDelta { bytes: n } if n == bytes
+                StreamPipelineEvent::OversizeDelta { bytes: n, limit: 284_984, .. } if n == bytes
             ));
             assert_eq!(b.due, due);
         }

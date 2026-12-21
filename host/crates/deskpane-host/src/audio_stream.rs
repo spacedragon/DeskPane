@@ -104,6 +104,7 @@ pub fn default_audio_stream_provider() -> Option<Arc<dyn AudioStreamProvider>> {
 /// Active session audio stream with RAII cleanup of WASAPI capture thread and QUIC datagram sender.
 pub struct ActiveAudioStream {
     pub stream_id: u16,
+    pub(crate) pcm: bool,
     producer: Box<dyn AudioStreamProducerHandle>,
     sender_task: tokio::task::JoinHandle<()>,
     stopped: AtomicBool,
@@ -332,6 +333,7 @@ impl ActiveAudioStream {
 
         Ok(Self {
             stream_id,
+            pcm,
             producer,
             sender_task,
             stopped: AtomicBool::new(false),

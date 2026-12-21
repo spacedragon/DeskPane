@@ -7,6 +7,91 @@ import VideoToolbox
 
 @Suite("NetworkVideoSource VideoToolbox Hardware Decode")
 struct NetworkVideoSourceTests {
+    private func keyTag(_ epoch: UInt32) -> UInt64 {
+        (1 << 63) | (1 << 60) | (UInt64(epoch) << 16) | 1
+    }
+
+    @Test("An independent HEVC IDR keeps VT warm in either arrival order and fences old callbacks")
+    func warmEpochFence() throws {
+        let frames = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 640, height: 360, frameCount: 2)
+        let first = try #require(frames.first)
+        for controlFirst in [true, false] {
+            let source = NetworkVideoSource()
+            source.start()
+            defer { source.stop() }
+            var tags: [UInt64] = []
+            source.onFrame = { tags.append($0.sequence) }
+            let old = keyTag(0xff_ffff)
+            let next = keyTag(1) | (UInt64(1) << 44)
+            // Retire the old generation between decode and frame delivery.
+            source.onSignalStateChange = { [weak source] state in
+                guard case .active = state, let source else { return }
+                source.onSignalStateChange = nil
+                if controlFirst { source.discardNetworkFrames(keeping: 1) }
+                source.pushAccessUnit(first.data, ptsUs: 2, isIdr: true, frameTag: next)
+                if !controlFirst { source.discardNetworkFrames(keeping: 1) }
+            }
+            source.pushAccessUnit(first.data, ptsUs: 1, isIdr: true, frameTag: old)
+            source.flushAndWait()
+            source.flushAndWait() // The callback queued the second IDR.
+            #expect(tags == [next])
+            #expect(source.sessionCreations == 1)
+            source.discardNetworkFrames(keeping: 0xff_ffff)
+            #expect(!source.pushAccessUnit(first.data, ptsUs: 3, isIdr: true, frameTag: old))
+            source.pushAccessUnit(first.data, ptsUs: 4, isIdr: true, frameTag: keyTag(2))
+            source.flushAndWait()
+            #expect(tags == [next, keyTag(2)])
+            #expect(source.sessionCreations == 1)
+            let delta = try #require(frames.last)
+            let deltaTag: UInt64 = (2 << 16) | 2
+            source.pushAccessUnit(delta.data, ptsUs: 5, isIdr: false, frameTag: deltaTag)
+            source.flushAndWait()
+            #expect(tags == [next, keyTag(2), deltaTag])
+        }
+    }
+
+    @Test("A warm decoder cannot lend references or parameter sets to another epoch")
+    func warmEpochColdFallback() throws {
+        let frames = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 640, height: 360, frameCount: 2)
+        let first = try #require(frames.first)
+        let delta = try #require(frames.last)
+        let source = NetworkVideoSource()
+        source.start()
+        defer { source.stop() }
+        var tags: [UInt64] = []
+        source.onFrame = { tags.append($0.sequence) }
+        func submit(_ data: Data, _ tag: UInt64, key: Bool = true) {
+            source.pushAccessUnit(data, ptsUs: UInt64(tags.count + 1), isIdr: key, frameTag: tag)
+            source.flushAndWait()
+        }
+        submit(first.data, keyTag(1))
+        submit(delta.data, (1 << 62) | (1 << 16) | 2, key: false)
+        #expect(tags.count == 2)
+        source.discardNetworkFrames(keeping: 2)
+        submit(delta.data, (1 << 61) | (2 << 16) | 3, key: false)
+        #expect(tags.count == 2)
+        submit(first.data, keyTag(2))
+        #expect(source.sessionCreations == 2)
+        let slices = NetworkVideoSource.splitAnnexBNALUs(first.data).filter { ($0[0] >> 1) & 63 < 32 }
+        let incomplete = slices.reduce(Data()) { $0 + Data([0, 0, 0, 1]) + $1 }
+        submit(incomplete, keyTag(3))
+        #expect(tags.count == 3)
+        submit(first.data, keyTag(3))
+        #expect(source.sessionCreations == 3)
+        source.discardNetworkFrames(keeping: 0)
+        submit(first.data, keyTag(4))
+        #expect(source.sessionCreations == 4)
+        let resized = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 1280, height: 720, frameCount: 1)
+        submit(try #require(resized.first).data, keyTag(5))
+        #expect(tags.count == 6)
+        #expect(source.sessionCreations == 5)
+        // A failed decoder must be retired even for a matching IDR.
+        submit(Data([0]), (5 << 16) | 2, key: false)
+        submit(try #require(resized.first).data, keyTag(6))
+        #expect(tags.count == 7)
+        #expect(source.sessionCreations == 6)
+    }
+
     @Test("A new decoder must never accept a long-term P frame without its marked reference")
     func missingLongTermReference() throws {
         let frames = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 640, height: 360, frameCount: 2)
