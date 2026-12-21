@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use deskpane_protocol::{DisplayMode, VirtualDisplayLayout};
 
-use super::{reason, Adapter, Backend, Failure, Output};
+use super::{reason, Adapter, Backend, Failure, Output, SavedDisplay};
 
 /// Modes the driver offers without a configuration file.
 pub fn fallback_modes() -> Vec<DisplayMode> {
@@ -27,8 +27,14 @@ pub fn fallback_modes() -> Vec<DisplayMode> {
 pub struct State {
     pub adapter: Adapter,
     pub enabled: bool,
-    /// The displays that are not ours.
+    /// The displays that are not ours and are on the desktop.
     pub physical: Vec<Output>,
+    /// Monitors that are connected but off.
+    pub off: Vec<Output>,
+    /// The layout the user saved in Windows, by monitor.
+    pub database: Vec<Output>,
+    /// What the main display supports.
+    pub main_modes: Vec<DisplayMode>,
     pub next_gdi: u32,
     pub ours: Option<Output>,
     pub offered: Vec<DisplayMode>,
@@ -48,41 +54,55 @@ pub struct State {
     pub connects_on_pause: Option<Output>,
     /// Windows refuses to mirror the main display.
     pub refuses_mirror: bool,
-    /// Mirroring would change the other displays, as Windows does when it
-    /// picks a common mode for all of them. The backend puts them back.
-    pub mirror_moves_others: bool,
-    /// Mirroring changes only the scale of the other displays, too late for
-    /// the backend to notice. Extending gives it back.
+    /// Windows accepts a mirror and shrinks both displays, as measured with
+    /// a clone group and no modes.
+    pub mirror_shrinks: bool,
+    /// Mirroring changes the scale of the other displays.
     pub mirror_scales_others: bool,
-    /// Mirroring changes the other displays and the backend cannot put them
-    /// back.
-    pub restore_fails: bool,
+    /// Windows refuses to turn the other displays off.
+    pub refuses_replace: bool,
+    /// Windows accepts to turn the other displays off and leaves them on.
+    pub ignores_replace: bool,
+    /// The next this many attempts to put the other displays back fail.
+    pub fail_restore: u32,
+    /// The next this many attempts to use the layout saved in Windows fail.
+    pub fail_database: u32,
     /// The next this many attempts to stop the adapter fail.
     pub fail_disable: u32,
     /// Calls to `set_enabled`, for assertions.
     pub toggles: Vec<bool>,
     pub layouts: Vec<VirtualDisplayLayout>,
+    /// Attempts to put the other displays back, and how.
+    pub restores: Vec<&'static str>,
+    /// At some moment a monitor was connected and nothing showed a picture.
+    pub went_dark: bool,
     pub mode_sets: Vec<(String, DisplayMode)>,
 }
 
 impl Default for State {
     fn default() -> Self {
+        let physical = vec![Output {
+            id: "DISPLAY5".into(),
+            device_path: r"\\?\DISPLAY#ABC1234#5&1f2e3d4c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+            ours: false,
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            refresh_millihz: 60_000,
+            scale: 150,
+            primary: true,
+            cloned: false,
+        }];
         Self {
             adapter: Adapter::Disabled,
             enabled: false,
-            physical: vec![Output {
-                id: "DISPLAY5".into(),
-                device_path: r"\\?\DISPLAY#ABC1234#5&1f2e3d4c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
-                ours: false,
-                x: 0,
-                y: 0,
-                width: 3840,
-                height: 2160,
-                refresh_millihz: 60_000,
-                scale: 150,
-                primary: true,
-                cloned: false,
-            }],
+            database: physical.clone(),
+            physical,
+            off: Vec::new(),
+            main_modes: [(3840, 2160, 60), (3840, 2160, 30), (2560, 1440, 60), (1920, 1080, 60), (1280, 720, 60)]
+                .map(|(w, h, hz)| DisplayMode::new(w, h, hz))
+                .to_vec(),
             next_gdi: 46,
             ours: None,
             offered: fallback_modes(),
@@ -96,12 +116,17 @@ impl Default for State {
             vanishes_after_mode: false,
             connects_on_pause: None,
             refuses_mirror: false,
-            mirror_moves_others: false,
+            mirror_shrinks: false,
             mirror_scales_others: false,
-            restore_fails: false,
+            refuses_replace: false,
+            ignores_replace: false,
+            fail_restore: 0,
+            fail_database: 0,
             fail_disable: 0,
             toggles: Vec::new(),
             layouts: Vec::new(),
+            restores: Vec::new(),
+            went_dark: false,
             mode_sets: Vec::new(),
         }
     }
@@ -116,6 +141,7 @@ impl State {
     /// path, as measured on a computer whose monitor was switched off.
     pub fn headless() -> Self {
         Self {
+            database: Vec::new(),
             physical: vec![Output {
                 id: "DISPLAY5".into(),
                 device_path: String::new(),
@@ -162,6 +188,23 @@ impl State {
             for o in &mut self.physical {
                 o.x += 1;
             }
+        }
+    }
+
+    fn note_dark(&mut self) {
+        let shown = self.physical.iter().any(Output::is_monitor) || self.ours.is_some();
+        self.went_dark |= !shown && !self.off.is_empty();
+    }
+
+    /// Our display gets its own part of the desktop, under a new name.
+    fn put_ours_beside(&mut self) {
+        let (id, x) = (format!("DISPLAY{}", self.next_gdi), self.right_edge());
+        if let Some(o) = self.ours.as_mut() {
+            if o.cloned {
+                o.id = id;
+                self.next_gdi += 11;
+            }
+            (o.x, o.y, o.primary, o.cloned) = (x, 0, false, false);
         }
     }
 
@@ -233,6 +276,7 @@ impl Backend for MockBackend {
             s.appear();
         } else {
             s.ours = None;
+            s.note_dark();
             if s.moves_others {
                 for o in &mut s.physical {
                     o.x -= 1;
@@ -253,6 +297,8 @@ impl Backend for MockBackend {
         let s = self.state();
         if s.ours.as_ref().is_some_and(|o| o.id == id) {
             Ok(s.offered.clone())
+        } else if s.main().is_some_and(|o| o.id == id) {
+            Ok(s.main_modes.clone())
         } else {
             Err(Failure::new(reason::FAILED, "unknown display"))
         }
@@ -290,54 +336,135 @@ impl Backend for MockBackend {
             return Err(Failure::new(reason::FAILED, "no display"));
         }
         match layout {
+            VirtualDisplayLayout::Replace | VirtualDisplayLayout::ReplaceOnly => {
+                if s.refuses_replace {
+                    return Err(Failure::new(reason::FAILED, "SetDisplayConfig refused a single display"));
+                }
+                if s.ignores_replace {
+                    return Ok(());
+                }
+                let mut kept = Vec::new();
+                for o in std::mem::take(&mut s.physical) {
+                    if o.primary && o.is_monitor() {
+                        s.off.push(o);
+                    } else {
+                        kept.push(o);
+                    }
+                }
+                s.physical = kept;
+                let o = s.ours.as_mut().expect("ours");
+                (o.x, o.y, o.primary) = (0, 0, true);
+            }
             VirtualDisplayLayout::Mirror => {
                 let main = s.main().cloned();
                 let Some(main) = main.filter(|_| !s.refuses_mirror) else {
                     return Err(Failure::new(reason::FAILED, "SetDisplayConfig refused the clone path"));
                 };
-                // Measured with an 800x600 virtual display: Windows shrank
-                // the main display to a size both support.
                 let fits = s.ours.as_ref().is_some_and(|o| (o.width, o.height) == (main.width, main.height));
-                if s.restore_fails {
-                    for o in &mut s.physical {
-                        (o.width, o.height, o.scale) = (1280, 720, 100);
-                    }
-                    return Err(Failure::new(reason::RESTORE_FAILED, "other displays changed and are not as before"));
+                if !fits {
+                    return Err(Failure::new(reason::FAILED, "the displays have different sizes"));
                 }
-                if s.mirror_moves_others || !fits {
-                    return Err(Failure::new(reason::FAILED, "the layout would change other displays"));
-                }
-                if s.mirror_scales_others {
-                    for o in &mut s.physical {
-                        o.scale = 100;
+                let (shrinks, scales) = (s.mirror_shrinks, s.mirror_scales_others);
+                for o in s.physical.iter_mut().filter(|_| shrinks || scales) {
+                    o.scale = 100;
+                    if shrinks {
+                        (o.width, o.height) = (1280, 720);
                     }
                 }
                 let o = s.ours.as_mut().expect("ours");
                 // One monitor to applications, under the main display's name.
                 o.id = main.id.clone();
-                (o.x, o.y, o.width, o.height) = (main.x, main.y, main.width, main.height);
-                o.primary = true;
-                o.cloned = true;
+                (o.x, o.y, o.primary, o.cloned) = (main.x, main.y, true, true);
+                if shrinks {
+                    (o.width, o.height) = (1280, 720);
+                }
             }
             VirtualDisplayLayout::Extend => {
-                if s.ours.as_ref().is_some_and(|o| !o.cloned) {
-                    return Ok(());
+                if s.ours.as_ref().is_some_and(|o| o.cloned) {
+                    s.put_ours_beside();
                 }
-                let id = format!("DISPLAY{}", s.next_gdi);
-                s.next_gdi += 11;
-                if s.mirror_scales_others {
-                    for o in &mut s.physical {
-                        o.scale = 150;
-                    }
-                }
-                let x = s.right_edge();
-                let o = s.ours.as_mut().expect("ours");
-                o.id = id;
-                (o.x, o.y, o.width, o.height, o.refresh_millihz) = (x, 0, 1920, 1080, 60_000);
-                o.primary = false;
-                o.cloned = false;
             }
         }
+        Ok(())
+    }
+
+    fn set_main_mode(&mut self, id: &str, mode: DisplayMode) -> Result<(), Failure> {
+        let mut s = self.state();
+        if !s.main_modes.contains(&mode) {
+            return Err(Failure::new(reason::MODE_FAILED, "the main display does not support it"));
+        }
+        let Some(o) = s.physical.iter_mut().find(|o| o.id == id) else {
+            return Err(Failure::new(reason::FAILED, "unknown display"));
+        };
+        (o.width, o.height, o.refresh_millihz) = (mode.width, mode.height, mode.refresh_hz * 1000);
+        Ok(())
+    }
+
+    fn connected(&mut self) -> Result<Vec<String>, Failure> {
+        let s = self.state();
+        Ok(s.physical.iter().chain(&s.off).filter(|o| o.is_monitor()).map(|o| o.device_path.clone()).collect())
+    }
+
+    fn capture(&mut self) -> Result<Vec<SavedDisplay>, Failure> {
+        let s = self.state();
+        let saved = |o: &Output| SavedDisplay { output: o.clone(), native: serde_json::Value::Null };
+        Ok(s.physical.iter().filter(|o| o.is_monitor()).map(saved).collect())
+    }
+
+    fn restore(&mut self, displays: &[SavedDisplay], keep: bool) -> Result<(), Failure> {
+        let mut s = self.state();
+        s.restores.push("record");
+        if s.fail_restore > 0 {
+            s.fail_restore -= 1;
+            return Err(Failure::new(reason::FAILED, "SetDisplayConfig refused the recorded layout"));
+        }
+        let mut connected = std::mem::take(&mut s.physical);
+        connected.append(&mut s.off);
+        let mut leftover = Vec::new();
+        for o in &connected {
+            if !displays.iter().any(|d| d.output.device_path == o.device_path) && o.is_monitor() {
+                leftover.push(o.clone());
+            }
+        }
+        // Restore in the recorded order so primary/secondary order matches `displays`.
+        for d in displays {
+            if connected.iter().any(|o| o.device_path == d.output.device_path) {
+                s.physical.push(d.output.clone());
+            }
+        }
+        s.off = leftover;
+        if keep {
+            s.put_ours_beside();
+        } else {
+            s.ours = None;
+        }
+        s.note_dark();
+        Ok(())
+    }
+
+    fn restore_database(&mut self) -> Result<(), Failure> {
+        let mut s = self.state();
+        s.restores.push("database");
+        if s.fail_database > 0 {
+            s.fail_database -= 1;
+            return Err(Failure::new(reason::FAILED, "SetDisplayConfig refused the saved layout"));
+        }
+        let connected = std::mem::take(&mut s.physical)
+            .into_iter()
+            .chain(std::mem::take(&mut s.off))
+            .collect::<Vec<_>>();
+        let database = s.database.clone();
+        for user in &database {
+            if connected.iter().any(|o| o.device_path == user.device_path) {
+                s.physical.push(user.clone());
+            }
+        }
+        for o in connected {
+            if !s.physical.iter().any(|p| p.device_path == o.device_path) {
+                s.physical.push(o);
+            }
+        }
+        s.put_ours_beside();
         Ok(())
     }
 

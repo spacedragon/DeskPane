@@ -137,6 +137,10 @@ pub struct AppController {
     pub virtual_display: Option<deskpane_protocol::VirtualDisplayStatus>,
     /// The display ID this client last followed, which Windows can change.
     followed_virtual_id: Option<String>,
+    /// Display ID reported by VirtualDisplayStatus before DisplayState lists it.
+    pending_follow_virtual_id: Option<String>,
+    /// Ensures saved virtual display intent is auto-applied at most once per connection.
+    vd_auto_apply_done: bool,
     /// This end and the Host each confirm that the current path is a LAN path.
     local_pcm: bool,
     remote_pcm: bool,
@@ -314,6 +318,8 @@ impl AppController {
             host_virtual_display: false,
             virtual_display: None,
             followed_virtual_id: None,
+            pending_follow_virtual_id: None,
+            vd_auto_apply_done: false,
             local_pcm: false,
             remote_pcm: false,
             audio_stream_id: BROADCAST_STREAM_ID,
@@ -1567,6 +1573,8 @@ impl AppController {
                 self.host_virtual_display = welcome.capabilities.virtual_display;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
+                self.pending_follow_virtual_id = None;
+                self.vd_auto_apply_done = false;
                 self.host_limits = HostLimits::from(&welcome.capabilities);
                 self.host_supports_video_stream =
                     self.desktop_access.available && transport == TransportKind::Iroh && welcome.capabilities.video_stream;
@@ -1704,6 +1712,17 @@ impl AppController {
                 self.selected_display_id = ds.selected_display_id;
                 let msgs = self.input_controller.release_all("display_changed");
                 self.host_client.send_batch(msgs);
+                // If VirtualDisplayStatus arrived before DisplayStateChanged listed the new ID, follow it now.
+                if let Some(pending_id) = self.pending_follow_virtual_id.clone()
+                    && self.remote_displays.iter().any(|d| d.id == pending_id)
+                {
+                    self.pending_follow_virtual_id = None;
+                    self.followed_virtual_id = Some(pending_id.clone());
+                    if self.selected_display_id.as_deref() != Some(&pending_id) {
+                        self.follow_remote_display(pending_id);
+                        return;
+                    }
+                }
                 // The Host chose another display, such as the virtual one or
                 // the main display after it was removed: stream that one.
                 if moved && self.video_router.network_video_active {
@@ -1715,13 +1734,19 @@ impl AppController {
                 use deskpane_protocol::VirtualDisplayState as State;
                 let follow = (status.state == State::Active).then(|| status.display_id.clone()).flatten();
                 if let Some(id) = follow.filter(|id| self.followed_virtual_id.as_ref() != Some(id)) {
-                    self.followed_virtual_id = Some(id.clone());
-                    if self.selected_display_id.as_ref() != Some(&id) && self.remote_displays.iter().any(|d| d.id == id) {
-                        self.follow_remote_display(id);
+                    if self.remote_displays.iter().any(|d| d.id == id) {
+                        self.pending_follow_virtual_id = None;
+                        self.followed_virtual_id = Some(id.clone());
+                        if self.selected_display_id.as_deref() != Some(&id) {
+                            self.follow_remote_display(id);
+                        }
+                    } else {
+                        self.pending_follow_virtual_id = Some(id);
                     }
                 }
                 if matches!(status.state, State::Off | State::Unavailable) {
                     self.followed_virtual_id = None;
+                    self.pending_follow_virtual_id = None;
                 }
                 if status.state == State::Failed
                     && let Some(reason) = status.reason.as_deref()
@@ -1729,6 +1754,7 @@ impl AppController {
                     self.push_session_toast(NoticeLevel::Warning, tr::peer_message(reason).to_owned());
                 }
                 self.virtual_display = Some(status);
+                self.maybe_auto_apply_virtual_display();
             }
             HostClientEvent::ControlStateChanged(cs) => {
                 if !self.desktop_access.input || !self.host_link().is_connected() {
@@ -1753,6 +1779,8 @@ impl AppController {
                         NoticeLevel::Warning,
                         tr::remote_paused_input(tr::peer_message(&cs.reason)),
                     );
+                } else {
+                    self.maybe_auto_apply_virtual_display();
                 }
                 self.sync_native_control_hooks();
             }
@@ -1987,6 +2015,8 @@ impl AppController {
                 self.app_scene = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
+                self.pending_follow_virtual_id = None;
+                self.vd_auto_apply_done = false;
                 self.record_active_session_history();
                 self.last_disconnect_at = Some(Instant::now());
                 let is_manual = self.manual_disconnect;
@@ -2282,17 +2312,34 @@ impl AppController {
         let cmd = self.lifecycle.exit_session(reason);
 
         self.manual_disconnect = true;
+        let remove_vd_on_exit = self.host_virtual_display
+            && self.can_manage_virtual_display()
+            && crate::model::virtual_display::removable(self.virtual_display.as_ref());
+        let vd_layout = self.virtual_display_layout();
         self.stop_network_video_stream(reason);
         let msgs = self.input_controller.release_all(reason);
         self.host_client.send_batch(msgs);
         self.host_supports_video_stream = false;
         self.host_supports_audio_stream = false;
         if matches!(cmd, Some(SessionCommand::DisconnectHost { .. })) {
-            self.host_client.disconnect();
+            if remove_vd_on_exit {
+                self.host_client.disconnect_after_sending(WireMessage::v1(
+                    MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest {
+                        mode: None,
+                        layout: vd_layout,
+                    }),
+                ));
+            } else {
+                self.host_client.disconnect();
+            }
             self.push_notice(NoticeLevel::Info, tr::left_desktop().to_string());
         } else {
             self.host_client.disconnect();
         }
+        self.virtual_display = None;
+        self.followed_virtual_id = None;
+        self.pending_follow_virtual_id = None;
+        self.vd_auto_apply_done = false;
 
         self.clear_desktop_access();
         let _ = self.input_controller.set_user_control_enabled(false);
@@ -2486,6 +2533,7 @@ impl AppController {
             self.prefs.video_limits_mbps.remove(host_id);
             self.prefs.frame_rates.remove(host_id);
             self.prefs.virtual_display_layouts.remove(host_id);
+            self.prefs.virtual_displays.remove(host_id);
             self.prefs.host_profiles.remove(host_id);
             self.save_preferences();
             self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
@@ -2741,10 +2789,27 @@ impl AppController {
 
     /// Asks the Host for its dedicated display in `mode`, or to remove it.
     pub fn request_virtual_display(&mut self, mode: Option<deskpane_protocol::DisplayMode>) {
+        let layout = self.virtual_display_layout();
+        self.request_virtual_display_in(mode, layout);
+    }
+
+    /// Asks the Host for its dedicated display in `mode` and `layout`.
+    pub fn request_virtual_display_in(
+        &mut self,
+        mode: Option<deskpane_protocol::DisplayMode>,
+        layout: deskpane_protocol::VirtualDisplayLayout,
+    ) {
         if !self.host_virtual_display || !self.host_link().is_connected() {
             return;
         }
-        let layout = self.virtual_display_layout();
+        if crate::model::virtual_display::is_unavailable(self.virtual_display.as_ref()) {
+            return;
+        }
+        if self.virtual_display.as_ref().map(|s| s.state)
+            == Some(deskpane_protocol::VirtualDisplayState::Starting)
+        {
+            return;
+        }
         self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
             deskpane_protocol::VirtualDisplayRequest { mode, layout },
         )));
@@ -2760,30 +2825,162 @@ impl AppController {
             && self.host_control_enabled
     }
 
-    /// The layout chosen for the virtual display of this Host. Mirroring
-    /// unless the user chose to extend the desktop.
+    /// Saved virtual display preference for `host_id` (shared by Settings and Control Center).
+    pub fn virtual_display_pref(
+        &self,
+        host_id: &str,
+    ) -> crate::model::store::VirtualDisplayPreference {
+        self.prefs.virtual_display_pref(host_id)
+    }
+
+    fn save_virtual_display_pref(
+        &mut self,
+        host_id: &str,
+        pref: crate::model::store::VirtualDisplayPreference,
+    ) {
+        self.prefs.virtual_displays.insert(host_id.to_owned(), pref);
+        if pref.layout == deskpane_protocol::VirtualDisplayLayout::default() {
+            self.prefs.virtual_display_layouts.remove(host_id);
+        } else {
+            self.prefs.virtual_display_layouts.insert(host_id.to_owned(), pref.layout);
+        }
+        self.save_preferences();
+    }
+
+    /// Toggles the per-host enable virtual display switch from either Settings or Control Center.
+    pub fn set_virtual_display_enabled(&mut self, host_id: &str, enabled: bool) {
+        let mut pref = self.virtual_display_pref(host_id);
+        pref.enabled = enabled;
+        self.save_virtual_display_pref(host_id, pref);
+        if !self.is_host_connected_for(host_id) || !self.host_virtual_display {
+            return;
+        }
+        if !self.can_manage_virtual_display() {
+            return;
+        }
+        self.vd_auto_apply_done = true;
+        if enabled {
+            if !crate::model::virtual_display::is_unavailable(self.virtual_display.as_ref()) {
+                self.request_virtual_display_in(Some(pref.mode), pref.layout);
+            }
+        } else if crate::model::virtual_display::removable(self.virtual_display.as_ref()) {
+            self.request_virtual_display_in(None, pref.layout);
+        }
+    }
+
+    /// Saves the preferred resolution and refresh rate for `host_id`, applying
+    /// it immediately if connected and the virtual display is currently active.
+    pub fn set_virtual_display_mode(
+        &mut self,
+        host_id: &str,
+        mode: deskpane_protocol::DisplayMode,
+    ) {
+        let mut pref = self.virtual_display_pref(host_id);
+        pref.mode = mode;
+        self.save_virtual_display_pref(host_id, pref);
+        if self.is_host_connected_for(host_id)
+            && self.can_manage_virtual_display()
+            && self.virtual_display.as_ref().is_some_and(|s| {
+                s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached")
+            })
+        {
+            self.request_virtual_display_in(Some(mode), pref.layout);
+        }
+    }
+
+    /// The layout chosen for the virtual display of this Host.
     pub fn virtual_display_layout(&self) -> deskpane_protocol::VirtualDisplayLayout {
         self.session_host_id()
-            .and_then(|id| self.prefs.virtual_display_layouts.get(id).copied())
+            .map(|id| self.virtual_display_pref(id).layout)
             .unwrap_or_default()
     }
 
-    /// Remembers `layout` for this Host. Applies it to a display that exists.
+    /// Remembers `layout` for `host_id`. Applies it to a display that exists.
+    pub fn set_virtual_display_layout_for(
+        &mut self,
+        host_id: &str,
+        layout: deskpane_protocol::VirtualDisplayLayout,
+    ) {
+        let mut pref = self.virtual_display_pref(host_id);
+        pref.layout = layout;
+        self.save_virtual_display_pref(host_id, pref);
+        if self.is_host_connected_for(host_id)
+            && self.can_manage_virtual_display()
+            && self.virtual_display.as_ref().is_some_and(|s| {
+                s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached")
+            })
+        {
+            self.request_virtual_display_in(Some(pref.mode), layout);
+        }
+    }
+
+    /// Remembers `layout` for the active session Host. Applies it to a display that exists.
     pub fn set_virtual_display_layout(&mut self, layout: deskpane_protocol::VirtualDisplayLayout) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
-        if layout == deskpane_protocol::VirtualDisplayLayout::default() {
-            self.prefs.virtual_display_layouts.remove(&id);
-        } else {
-            self.prefs.virtual_display_layouts.insert(id, layout);
+        self.set_virtual_display_layout_for(&id, layout);
+    }
+
+    /// Removes the virtual display and clears the persisted enable switch so
+    /// it does not immediately re-enable itself.
+    pub fn remove_virtual_display(&mut self, host_id: &str) {
+        let mut pref = self.virtual_display_pref(host_id);
+        pref.enabled = false;
+        self.save_virtual_display_pref(host_id, pref);
+        if self.is_host_connected_for(host_id) && self.can_manage_virtual_display() {
+            self.request_virtual_display_in(None, pref.layout);
         }
-        self.save_preferences();
-        let current = self
-            .virtual_display
-            .as_ref()
-            .filter(|s| s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached"))
-            .and_then(|s| s.requested);
-        if let Some(mode) = current {
-            self.request_virtual_display(Some(mode));
+    }
+
+    /// Toolbar `+` button: creates and selects an extended virtual display
+    /// using the saved per-host mode, respecting driver capacity (1) and
+    /// preventing duplicate clicks while a request is in flight.
+    pub fn add_extended_virtual_display(&mut self) {
+        let Some(host_id) = self.session_host_id().map(str::to_owned) else { return };
+        let (enabled, _) = crate::model::virtual_display::add_extend_button(
+            self.host_link().is_connected(),
+            self.host_virtual_display,
+            self.virtual_display.as_ref(),
+            self.can_manage_virtual_display(),
+        );
+        if !enabled {
+            return;
+        }
+        let pref = self.virtual_display_pref(&host_id);
+        self.vd_auto_apply_done = true;
+        self.request_virtual_display_in(
+            Some(pref.mode),
+            deskpane_protocol::VirtualDisplayLayout::Extend,
+        );
+    }
+
+    /// Applies saved virtual display intent once per connection when the Host
+    /// is capable, reports `Off`, and this client holds authorized control.
+    /// Never loops on `Unavailable` or `Failed`, and never duplicates an
+    /// already-active display resumed within the grace period.
+    fn maybe_auto_apply_virtual_display(&mut self) {
+        use deskpane_protocol::VirtualDisplayState as State;
+        if self.vd_auto_apply_done || !self.host_link().is_connected() || !self.host_virtual_display {
+            return;
+        }
+        let Some(status) = self.virtual_display.as_ref() else {
+            return;
+        };
+        match status.state {
+            State::Active | State::Unavailable | State::Failed => {
+                self.vd_auto_apply_done = true;
+                return;
+            }
+            State::Starting => return,
+            State::Off => {}
+        }
+        if !self.can_manage_virtual_display() {
+            return;
+        }
+        let Some(host_id) = self.session_host_id().map(str::to_owned) else { return };
+        let pref = self.virtual_display_pref(&host_id);
+        self.vd_auto_apply_done = true;
+        if pref.enabled {
+            self.request_virtual_display_in(Some(pref.mode), pref.layout);
         }
     }
 

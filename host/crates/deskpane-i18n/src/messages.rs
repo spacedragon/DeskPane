@@ -3260,6 +3260,14 @@ message!(vd_modes_available(modes: Display),
     "Available: {modes}",
     "可用：{modes}",
     "可用：{modes}");
+message!(vd_layout_replace,
+    "Replace main",
+    "替代主屏",
+    "取代主螢幕");
+message!(vd_layout_replace_only,
+    "Turn off main",
+    "仅关闭主屏",
+    "僅關閉主螢幕");
 message!(vd_layout_mirror,
     "Mirror",
     "复制",
@@ -3268,10 +3276,42 @@ message!(vd_layout_extend,
     "Extend",
     "扩展",
     "延伸");
+message!(vd_enable,
+    "Enable virtual display",
+    "启用虚拟副屏",
+    "啟用虛擬副螢幕");
+message!(vd_resolution,
+    "Resolution",
+    "分辨率",
+    "解析度");
+message!(vd_refresh_rate,
+    "Refresh rate (Hz)",
+    "刷新率（Hz）",
+    "更新率（Hz）");
+message!(vd_replacing,
+    "The original main display is temporarily turned off and will be restored on exit.",
+    "原主屏已暂时关闭，退出时自动恢复。",
+    "原主螢幕已暫時關閉，結束時自動恢復。");
+message!(vd_replace_unavailable,
+    "Windows could not replace the main display without affecting other displays. Nothing was changed.",
+    "Windows 无法在不影响其他屏幕的情况下替代主屏，未做更改。",
+    "Windows 無法在不影響其他螢幕的情況下取代主螢幕，未做變更。");
+message!(vd_add_extend,
+    "Add extended virtual display",
+    "新增扩展虚拟屏",
+    "新增延伸虛擬螢幕");
+message!(vd_capacity_reached,
+    "An extended virtual display is already active (driver limit: 1).",
+    "已有一块扩展虚拟屏（驱动上限：1 块）。",
+    "已有一個延伸虛擬螢幕（驅動程式上限：1 個）。");
+message!(vd_apply_on_connect,
+    "Applies automatically on connect once the Host has the driver and you have control.",
+    "连接后在主机已安装驱动且你拥有控制权时自动应用。",
+    "連線後在主機已安裝驅動程式且你擁有控制權時自動套用。");
 message!(vd_mirroring(width: Display, height: Display),
-    "Mirrors the main display at {width} × {height}, the main display's resolution. The chosen size applies when extending.",
-    "以主屏分辨率 {width} × {height} 复制主屏。所选尺寸在扩展模式下生效。",
-    "以主螢幕解析度 {width} × {height} 複製主螢幕。所選尺寸在延伸模式下生效。");
+    "Mirrors the main display at {width} × {height}.",
+    "以 {width} × {height} 复制主屏。",
+    "以 {width} × {height} 複製主螢幕。");
 message!(vd_alone,
     "The Host has no other display, so there is nothing to mirror: the virtual display is used on its own.",
     "主机没有其他屏幕，无可复制：虚拟副屏单独使用。",

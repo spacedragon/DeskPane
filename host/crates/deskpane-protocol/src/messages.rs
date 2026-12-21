@@ -950,9 +950,18 @@ pub struct VirtualDisplayRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VirtualDisplayLayout {
-    /// Shows the same picture as the main display, at the main display's
-    /// resolution, which never changes for it.
+    /// Replaces the original main display: mirrors it when it supports the
+    /// exact requested mode, otherwise temporarily turns it off while the
+    /// virtual display becomes main at the requested mode. Never silently
+    /// downgrades or switches to extend.
     #[default]
+    Replace,
+    /// Always temporarily turns off the original main display and runs the
+    /// virtual display as main at the requested mode, leaving unrelated
+    /// displays untouched.
+    ReplaceOnly,
+    /// Shows the same picture as the main display, which gets the requested
+    /// mode, or the closest shared mode it supports, for the visit.
     Mirror,
     /// Extends the desktop as one more display in the requested mode.
     Extend,
@@ -993,8 +1002,8 @@ pub struct VirtualDisplayStatus {
     /// How the display is part of the desktop now, while it is on the desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<VirtualDisplayLayout>,
-    /// No other display is on the desktop: there is nothing to mirror, and
-    /// the virtual display is used on its own.
+    /// No other monitor is connected: there is nothing to replace or mirror,
+    /// and the virtual display is used on its own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub alone: bool,
 }

@@ -91,7 +91,6 @@ pub struct SessionWindowView {
     canvas_size: SizeF,
     corner: corner::Corner,
     saved_hud: bool,
-    vd_choice: Option<virtual_display::Choice>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -283,7 +282,6 @@ impl SessionWindowView {
             canvas_size,
             corner: Default::default(),
             saved_hud,
-            vd_choice: None,
             _subscriptions: vec![
                 language_sub,
                 ctrl_obs,
@@ -617,70 +615,101 @@ impl SessionWindowView {
                     }),
             )
             .when_some(host, |row, host| {
+                let (add_enabled, add_tip) = virtual_display::add_extend_button(
+                    ctrl.host_link().is_connected(),
+                    ctrl.host_virtual_display,
+                    ctrl.virtual_display.as_ref(),
+                    ctrl.can_manage_virtual_display(),
+                );
                 row.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .when(displays.is_empty(), |bar| {
-                            bar.child(
-                                div()
-                                    .h(px(32.0))
-                                    .px(px(12.0))
-                                    .rounded(px(8.0))
-                                    .bg(rgb(tokens::BG))
-                                    .border_1()
-                                    .border_color(rgb(tokens::BORDER))
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(tokens::FG))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(Icon::new(LucideIcon::Monitor).size(px(14.0)))
-                                    .child(fallback_disp_label),
-                            )
-                        })
-                        .children(displays.iter().enumerate().map(|(i, disp)| {
-                            let host_id = host.host_id.clone();
-                            let is_active = selected_disp_id == Some(disp.id.as_str())
-                                || (selected_disp_id.is_none() && i == 0);
-                            let disp_id = disp.id.clone();
-                            let label = tr::display_number(i + 1);
+                        .child(
                             div()
-                                .id(SharedString::from(format!("sess-tab-disp-{i}")))
-                                .role(Role::Button)
-                                .aria_label(label.clone())
-                                .tab_index(0)
-                                .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
-                                .h(px(32.0))
-                                .px(px(12.0))
-                                .rounded(px(8.0))
-                                .cursor_pointer()
-                                .text_size(px(13.0))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .when(is_active, |t| {
-                                    t.bg(rgb(tokens::BG))
-                                        .border_1()
-                                        .border_color(rgb(tokens::BORDER))
-                                        .text_color(rgb(tokens::FG))
+                                .gap(px(4.0))
+                                .when(displays.is_empty(), |bar| {
+                                    bar.child(
+                                        div()
+                                            .h(px(32.0))
+                                            .px(px(12.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(tokens::BG))
+                                            .border_1()
+                                            .border_color(rgb(tokens::BORDER))
+                                            .text_size(px(13.0))
+                                            .text_color(rgb(tokens::FG))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(Icon::new(LucideIcon::Monitor).size(px(14.0)))
+                                            .child(fallback_disp_label),
+                                    )
                                 })
-                                .when(!is_active, |t| {
-                                    t.text_color(rgb(tokens::SECONDARY_FG))
-                                        .hover(|h| h.bg(rgb(0xE4E4E7)))
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .children(displays.iter().enumerate().map(|(i, disp)| {
+                                    let host_id = host.host_id.clone();
+                                    let is_active = selected_disp_id == Some(disp.id.as_str())
+                                        || (selected_disp_id.is_none() && i == 0);
+                                    let disp_id = disp.id.clone();
+                                    let label = tr::display_number(i + 1);
+                                    div()
+                                        .id(SharedString::from(format!("sess-tab-disp-{i}")))
+                                        .role(Role::Button)
+                                        .aria_label(label.clone())
+                                        .tab_index(0)
+                                        .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
+                                        .h(px(32.0))
+                                        .px(px(12.0))
+                                        .rounded(px(8.0))
+                                        .cursor_pointer()
+                                        .text_size(px(13.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .when(is_active, |t| {
+                                            t.bg(rgb(tokens::BG))
+                                                .border_1()
+                                                .border_color(rgb(tokens::BORDER))
+                                                .text_color(rgb(tokens::FG))
+                                        })
+                                        .when(!is_active, |t| {
+                                            t.text_color(rgb(tokens::SECONDARY_FG))
+                                                .hover(|h| h.bg(rgb(0xE4E4E7)))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.select_remote_display(&host_id, disp_id.clone());
+                                                cx.notify();
+                                            });
+                                        }))
+                                        .child(Icon::new(LucideIcon::Monitor).size(px(14.0)))
+                                        .child(label)
+                                }))
+                                .min_w_0()
+                                .overflow_hidden(),
+                        )
+                        .child(
+                            Button::new("sess-btn-add-virtual-display")
+                                .accessibility_label(tr::vd_add_extend())
+                                .icon(Icon::new(LucideIcon::Plus).size(px(14.0)))
+                                .ghost()
+                                .small()
+                                .h(px(32.0))
+                                .w(px(32.0))
+                                .flex_shrink_0()
+                                .disabled(!add_enabled)
+                                .tooltip(add_tip)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.controller.update(cx, |ctrl, cx| {
-                                        ctrl.select_remote_display(&host_id, disp_id.clone());
+                                        ctrl.add_extended_virtual_display();
                                         cx.notify();
                                     });
-                                }))
-                                .child(Icon::new(LucideIcon::Monitor).size(px(14.0)))
-                                .child(label)
-                        }))
-                        .min_w_0()
-                        .overflow_hidden(),
+                                })),
+                        )
+                        .min_w_0(),
                 )
             })
             .child(div().flex_1())
@@ -1039,9 +1068,12 @@ impl SessionWindowView {
                                 cx,
                             )),
                     )
-            })
-            .when(ctrl.host_virtual_display && host_connected, |panel| {
-                panel.child(self.virtual_display_section(cx))
+                    .child(preferences::virtual_display_panel(
+                        &self.controller,
+                        host,
+                        Surface::Session,
+                        cx,
+                    ))
             })
             // Video source
             .child(
@@ -1782,130 +1814,6 @@ impl SessionWindowView {
                             })),
                     )
                 },
-            )
-    }
-
-    /// The Host's dedicated virtual display: size and refresh-rate chips.
-    fn virtual_display_section(&self, cx: &Context<Self>) -> Div {
-        use deskpane_protocol::VirtualDisplayState as State;
-        let ctrl = self.controller.read(cx);
-        let status = ctrl.virtual_display.as_ref();
-        let can_manage = ctrl.can_manage_virtual_display();
-        let state = status.map(|s| s.state);
-        let busy = state == Some(State::Starting);
-        let shown = virtual_display::removable(status);
-        // Until the user picks chips, show the mode the Host last applied.
-        let choice = self
-            .vd_choice
-            .or_else(|| {
-                status
-                    .and_then(|s| s.requested.as_ref())
-                    .and_then(virtual_display::Choice::from_mode)
-            })
-            .unwrap_or_default();
-        let sizes = virtual_display::SIZES.chunks(4).enumerate().fold(
-            div().flex().flex_col().gap(px(4.)),
-            |column, (row, chunk)| {
-                column.child(chunk.iter().enumerate().fold(
-                    div().flex().gap(px(4.)),
-                    |line, (offset, (_, _, label))| {
-                        let index = row * 4 + offset;
-                        line.child(
-                            hud_choice(("vd-size", index), (*label).to_owned(), *label, choice.size == index)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.vd_choice = Some(virtual_display::Choice { size: index, ..choice });
-                                    cx.notify();
-                                })),
-                        )
-                    },
-                ))
-            },
-        );
-        let rates = virtual_display::RATES.iter().enumerate().fold(
-            div().flex().gap(px(4.)),
-            |line, (index, (_, label))| {
-                line.child(
-                    hud_choice(("vd-rate", index), format!("{label} Hz"), *label, choice.rate == index)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.vd_choice = Some(virtual_display::Choice { rate: index, ..choice });
-                            cx.notify();
-                        })),
-                )
-            },
-        );
-        let mode = choice.mode();
-        let chosen = virtual_display::shown_layout(status, ctrl.virtual_display_layout());
-        let layouts = [
-            (deskpane_protocol::VirtualDisplayLayout::Mirror, tr::vd_layout_mirror()),
-            (deskpane_protocol::VirtualDisplayLayout::Extend, tr::vd_layout_extend()),
-        ]
-        .into_iter()
-        .enumerate()
-        .fold(div().flex().gap(px(4.)), |line, (index, (layout, label))| {
-            line.child(
-                hud_choice(("vd-layout", index), label.to_owned(), label, chosen == layout)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if can_manage {
-                            this.controller.update(cx, |ctrl, _| ctrl.set_virtual_display_layout(layout));
-                        }
-                        cx.notify();
-                    })),
-            )
-        });
-        let note = virtual_display::note(status);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(12.)).text_color(rgb(0xA1A1AA)).child(tr::virtual_display()))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(0xD4D4D8))
-                            .child(virtual_display::status_line(status)),
-                    ),
-            )
-            .children(note.map(|note| div().text_size(px(11.)).text_color(rgb(0xA1A1AA)).child(note)))
-            .child(layouts)
-            .child(sizes)
-            .child(rates)
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(
-                        Button::new("vd-apply")
-                            .label(tr::vd_apply())
-                            .small()
-                            .flex_1()
-                            .disabled(!can_manage || busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.controller.update(cx, |ctrl, _| ctrl.request_virtual_display(Some(mode)));
-                            })),
-                    )
-                    .child(
-                        Button::new("vd-remove")
-                            .label(tr::vd_remove())
-                            .small()
-                            .ghost()
-                            .flex_1()
-                            .disabled(!can_manage || !shown)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.vd_choice = None;
-                                this.controller.update(cx, |ctrl, _| ctrl.request_virtual_display(None));
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(0xA1A1AA))
-                    .child(if can_manage { tr::vd_hz_hint() } else { tr::vd_controller_hint() }),
             )
     }
 

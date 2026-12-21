@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use deskpane_protocol::{DisplayMode, VirtualDisplayLayout};
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Devices::Display::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::USER_DEFAULT_SCREEN_DPI;
 
-use super::{reason, Adapter, Backend, Failure, Output};
+use super::{reason, Adapter, Backend, Failure, Output, SavedDisplay};
 use crate::display_driver::{self, windows as driver, Ownership};
 use crate::local::windows::wide;
 
@@ -65,10 +66,6 @@ const PATH_SUPPORT_VIRTUAL_MODE: u32 = 0x8;
 /// No clone group, and no mode, in such a half.
 const HALF_INVALID: u32 = 0xffff;
 
-/// Whether the way `plan_layout` mirrors is proven on real hardware to leave
-/// the main display alone. Until then the display always extends the desktop.
-const MIRROR_PROVEN: bool = false;
-
 /// Windows describes displays that show the same picture as one clone group,
 /// also across adapters. Only callers aware of virtual modes see and set the
 /// groups, so every query and every change here is.
@@ -90,6 +87,13 @@ fn target_mode_index(p: &DISPLAYCONFIG_PATH_INFO) -> usize {
     (if has_virtual_mode(p) { raw >> 16 } else { raw }) as usize
 }
 
+fn has_valid_source_and_target(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    let si = source_mode_index(p);
+    let ti = target_mode_index(p);
+    modes.get(si).is_some_and(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        && modes.get(ti).is_some_and(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+}
+
 fn clone_group(p: &DISPLAYCONFIG_PATH_INFO) -> Option<u32> {
     let group = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } & HALF_INVALID;
     (has_virtual_mode(p) && group != HALF_INVALID).then_some(group)
@@ -104,16 +108,27 @@ fn same_picture(a: &DISPLAYCONFIG_PATH_INFO, b: &DISPLAYCONFIG_PATH_INFO, modes:
         || source_rect(a, modes).is_some_and(|r| source_rect(b, modes) == Some(r))
 }
 
+type Config = (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>);
+
 /// The active paths and their modes.
-fn query_active() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), Failure> {
-    const QUERY: u32 = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
+fn query_active() -> Result<Config, Failure> {
+    query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)
+}
+
+/// The same without virtual modes: one source and one target mode for each
+/// path, which is all it takes to describe a display and put it back.
+fn query_plain() -> Result<Config, Failure> {
+    query(QDC_ONLY_ACTIVE_PATHS)
+}
+
+fn query(what: u32) -> Result<Config, Failure> {
     unsafe {
         let mut paths = Vec::new();
         let mut modes = Vec::new();
         // The topology can change between the two calls.
         for _ in 0..3 {
             let (mut np, mut nm) = (0u32, 0u32);
-            let r = GetDisplayConfigBufferSizes(QUERY, &mut np, &mut nm);
+            let r = GetDisplayConfigBufferSizes(what, &mut np, &mut nm);
             if r != ERROR_SUCCESS {
                 return Err(fail("GetDisplayConfigBufferSizes", r));
             }
@@ -124,7 +139,7 @@ fn query_active() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MOD
             }
             paths = vec![zeroed::<DISPLAYCONFIG_PATH_INFO>(); np as usize];
             modes = vec![zeroed::<DISPLAYCONFIG_MODE_INFO>(); nm as usize];
-            let r = QueryDisplayConfig(QUERY, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), null_mut());
+            let r = QueryDisplayConfig(what, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), null_mut());
             if r == ERROR_INSUFFICIENT_BUFFER {
                 continue;
             }
@@ -148,6 +163,19 @@ fn adapter_path(p: &DISPLAYCONFIG_PATH_INFO) -> String {
         adapter.header.adapterId = p.targetInfo.adapterId;
         DisplayConfigGetDeviceInfo(&mut adapter.header);
         from_wide(&adapter.adapterDevicePath)
+    }
+}
+
+/// The device path of the monitor on a path's target.
+fn monitor_path(p: &DISPLAYCONFIG_PATH_INFO) -> String {
+    unsafe {
+        let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = zeroed();
+        target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+        target.header.adapterId = p.targetInfo.adapterId;
+        target.header.id = p.targetInfo.id;
+        DisplayConfigGetDeviceInfo(&mut target.header);
+        from_wide(&target.monitorDevicePath)
     }
 }
 
@@ -302,13 +330,6 @@ pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure>
             source.header.adapterId = named.sourceInfo.adapterId;
             source.header.id = named.sourceInfo.id;
             DisplayConfigGetDeviceInfo(&mut source.header);
-            let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = zeroed();
-            target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-            target.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
-            target.header.adapterId = p.targetInfo.adapterId;
-            target.header.id = p.targetInfo.id;
-            DisplayConfigGetDeviceInfo(&mut target.header);
-
             let (x, y, w, h) = source_rect(p, &modes).unwrap_or_default();
             let mut refresh = millihz(p.targetInfo.refreshRate.Numerator, p.targetInfo.refreshRate.Denominator);
             let ti = target_mode_index(p);
@@ -326,7 +347,7 @@ pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure>
             }
             out.push(Output {
                 id: gdi.trim_start_matches(r"\\.\").to_owned(),
-                device_path: from_wide(&target.monitorDevicePath),
+                device_path: monitor_path(p),
                 ours,
                 x,
                 y,
@@ -364,66 +385,84 @@ fn source_rect(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -
     source_mode(p, modes).map(|m| (m.position.x, m.position.y, m.width, m.height))
 }
 
-/// Changes path `ours` so that it shows `layout`. The other paths keep their
+/// Changes path `ours` so that it mirrors or extends. The other paths keep their
 /// sources, targets and modes. Returns false if nothing needs to change.
 ///
-/// Mirroring puts the source of DeskPane's display at the place of the main
-/// display, the one at the origin, with the same size and format. It keeps
-/// its own source: a source belongs to one adapter, so Windows refuses a path
-/// from the GPU's source to DeskPane's target. Every mode is given, and the
-/// display already has the size of the main display. Left a choice, Windows
-/// picks a size that all displays of the picture share, and changes the main
-/// display. In extend mode the source is to the right of all others.
+/// Mirroring follows the verified cross-adapter `clone2` sequence: both paths
+/// keep their own adapter, source ID, valid `sourceModeInfoIdx`, target mode
+/// and desktop image info index. Only the source mode position of DeskPane's
+/// display moves to the origin of the main display, once both displays are
+/// already set to the same target width, height and refresh rate via
+/// `ChangeDisplaySettingsExW`. Setting mode indices invalid is never used,
+/// because Windows then shrinks the main display to a fallback mode.
+/// In extend mode the source moves to the right of all others.
 fn plan_layout(
     paths: &mut [DISPLAYCONFIG_PATH_INFO],
     modes: &mut Vec<DISPLAYCONFIG_MODE_INFO>,
     ours: usize,
-    layout: VirtualDisplayLayout,
+    mirror: bool,
 ) -> Result<bool, Failure> {
     let others = |i: &usize| *i != ours;
     let mirroring = (0..paths.len()).filter(others).any(|i| same_picture(&paths[i], &paths[ours], modes));
-    if mirroring == (layout == VirtualDisplayLayout::Mirror) {
+    if mirroring == mirror {
         return Ok(false);
     }
     let own = source_mode(&paths[ours], modes).map(|m| (m.width, m.height));
-    let place = match layout {
-        VirtualDisplayLayout::Mirror => {
-            let main = (0..paths.len())
-                .filter(others)
-                .filter_map(|i| source_mode(&paths[i], modes))
-                .find(|m| (m.position.x, m.position.y) == (0, 0))
-                .ok_or_else(|| Failure::new(reason::FAILED, "no main display to mirror"))?;
-            if own != Some((main.width, main.height)) {
-                return Err(Failure::new(reason::FAILED, format!("{own:?} is not the size of the main display")));
-            }
-            main
+    if mirror {
+        let main_idx = (0..paths.len())
+            .filter(others)
+            .find(|&i| source_rect(&paths[i], modes).is_some_and(|(x, y, _, _)| (x, y) == (0, 0)))
+            .ok_or_else(|| Failure::new(reason::FAILED, "no main display to mirror"))?;
+        if !has_valid_source_and_target(&paths[main_idx], modes) {
+            return Err(Failure::new(reason::FAILED, "main display is missing valid source or target mode"));
         }
-        VirtualDisplayLayout::Extend => {
-            let (width, height) = own.unwrap_or((1920, 1080));
-            let right = (0..paths.len())
-                .filter(others)
-                .filter_map(|i| source_rect(&paths[i], modes))
-                .map(|(x, _, w, _)| x + w as i32)
-                .max()
-                .unwrap_or(0);
-            DISPLAYCONFIG_SOURCE_MODE {
-                width,
-                height,
-                pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
-                position: POINTL { x: right, y: 0 },
-            }
+        if !has_valid_source_and_target(&paths[ours], modes) {
+            return Err(Failure::new(reason::FAILED, "virtual display is missing valid source or target mode"));
         }
-    };
+        let main = source_mode(&paths[main_idx], modes).expect("validated main source mode");
+        if own != Some((main.width, main.height)) {
+            return Err(Failure::new(reason::FAILED, format!("{own:?} is not the size of the main display")));
+        }
+        if same_source(&paths[main_idx], &paths[ours]) {
+            return Err(Failure::new(reason::FAILED, "cannot share the main display's source across adapters"));
+        }
+        let si = source_mode_index(&paths[ours]);
+        // Preserve adapter, source id, valid sourceModeInfoIdx (including clone group),
+        // target mode index and desktop image index; align only the source origin.
+        modes[si].Anonymous.sourceMode.position = main.position;
+        modes[si].Anonymous.sourceMode.width = main.width;
+        modes[si].Anonymous.sourceMode.height = main.height;
+        modes[si].Anonymous.sourceMode.pixelFormat = main.pixelFormat;
+        return Ok(true);
+    }
+    let (width, height) = own.unwrap_or((1920, 1080));
+    let right = (0..paths.len())
+        .filter(others)
+        .filter_map(|i| source_rect(&paths[i], modes))
+        .map(|(x, _, w, _)| x + w as i32)
+        .max()
+        .unwrap_or(0);
+    let shares_source = (0..paths.len()).filter(others).any(|i| same_source(&paths[i], &paths[ours]));
+    let shares_group = clone_group(&paths[ours])
+        .is_some_and(|g| (0..paths.len()).filter(others).any(|i| clone_group(&paths[i]) == Some(g)));
     let adapter = paths[ours].targetInfo.adapterId;
+    let source_id = if shares_source { 0 } else { paths[ours].sourceInfo.id };
+    let source_adapter = if shares_source { adapter } else { paths[ours].sourceInfo.adapterId };
     let mut mode: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
     mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-    mode.adapterId = adapter;
-    // The driver offers one display, so its adapter has one source.
-    mode.id = 0;
-    mode.Anonymous.sourceMode = place;
-    // Its previous mode, if any, belongs to the same source: a source has one.
+    mode.adapterId = source_adapter;
+    mode.id = source_id;
+    mode.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+        width,
+        height,
+        pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+        position: POINTL { x: right, y: 0 },
+    };
     let index = match source_mode_index(&paths[ours]) {
-        i if i < modes.len() && modes[i].id == mode.id && same_luid(modes[i].adapterId, adapter)
+        i if !shares_source
+            && i < modes.len()
+            && modes[i].id == source_id
+            && same_luid(modes[i].adapterId, source_adapter)
             && modes[i].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE =>
         {
             modes[i] = mode;
@@ -435,69 +474,297 @@ fn plan_layout(
         }
     };
     let p = &mut paths[ours];
-    p.sourceInfo.adapterId = adapter;
-    p.sourceInfo.id = 0;
-    p.sourceInfo.Anonymous.modeInfoIdx =
-        if has_virtual_mode(p) { (index as u32) << 16 | HALF_INVALID } else { index as u32 };
+    p.sourceInfo.adapterId = source_adapter;
+    p.sourceInfo.id = source_id;
+    if has_virtual_mode(p) {
+        let group = if shares_group {
+            HALF_INVALID
+        } else {
+            (unsafe { p.sourceInfo.Anonymous.modeInfoIdx }) & HALF_INVALID
+        };
+        p.sourceInfo.Anonymous.modeInfoIdx = (index as u32) << 16 | group;
+    } else {
+        p.sourceInfo.Anonymous.modeInfoIdx = index as u32;
+    }
     Ok(true)
 }
 
 /// Applies or validates `paths` and `modes`, as `query_active` returns them.
 fn set_config(paths: &mut [DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO], flags: u32) -> i32 {
-    let flags = flags | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE;
+    set_plain(paths, modes, flags | SDC_VIRTUAL_MODE_AWARE)
+}
+
+/// The same for paths and modes as `query_plain` returns them.
+fn set_plain(paths: &mut [DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO], flags: u32) -> i32 {
+    let flags = flags | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
     unsafe { SetDisplayConfig(paths.len() as u32, paths.as_mut_ptr(), modes.len() as u32, modes.as_mut_ptr(), flags) }
 }
 
-/// Puts DeskPane's display in `layout`, see `Backend::set_layout`. If any
-/// other display changed, the configuration read before is put back, and that
-/// is checked too.
+/// Validates, then applies. Not saved to the display database, and without
+/// SDC_ALLOW_CHANGES: Windows applies exactly this or refuses.
+fn apply(
+    (mut paths, mut modes): Config,
+    set: fn(&mut [DISPLAYCONFIG_PATH_INFO], &mut [DISPLAYCONFIG_MODE_INFO], u32) -> i32,
+) -> Result<(), Failure> {
+    for (what, flags) in [("SetDisplayConfig validation", SDC_VALIDATE), ("SetDisplayConfig", SDC_APPLY)] {
+        let r = set(&mut paths, &mut modes, flags);
+        if r != ERROR_SUCCESS as i32 {
+            return Err(fail(what, r as u32));
+        }
+    }
+    Ok(())
+}
+
+/// Puts DeskPane's display in `layout`, see `Backend::set_layout`.
 pub fn set_layout(instance_id: &str, layout: VirtualDisplayLayout) -> Result<(), Failure> {
-    if layout == VirtualDisplayLayout::Mirror && !MIRROR_PROVEN {
-        return Err(Failure::new(reason::FAILED, "mirroring is not proven on real hardware yet"));
+    let ours = |paths: &[DISPLAYCONFIG_PATH_INFO]| {
+        paths
+            .iter()
+            .position(|p| adapter_path_matches(&adapter_path(p), instance_id))
+            .ok_or_else(|| Failure::new(reason::FAILED, "the display is not on the desktop"))
+    };
+    if matches!(layout, VirtualDisplayLayout::Replace | VirtualDisplayLayout::ReplaceOnly) {
+        let (paths, modes) = query_plain()?;
+        let ours = ours(&paths)?;
+        return apply(plan_replace_primary(&paths, &modes, ours)?, set_plain);
     }
-    let (original_paths, original_modes) = query_active()?;
-    let ours = original_paths
+    let (mut paths, mut modes) = query_active()?;
+    let ours = ours(&paths)?;
+    if plan_layout(&mut paths, &mut modes, ours, layout == VirtualDisplayLayout::Mirror)? {
+        apply((paths, modes), set_config)?;
+    }
+    Ok(())
+}
+
+/// A configuration with `ours` as the primary display at `(0, 0)` in its
+/// present mode. Turns off only the original primary display (and any path
+/// showing the same picture as that primary), keeping unrelated secondary
+/// displays and third-party virtual displays untouched with their own modes.
+///
+/// With a single physical monitor this emits only `ours` with source mode 0
+/// and target mode 1, matching the verified `sole` probe sequence.
+fn plan_replace_primary(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    ours_idx: usize,
+) -> Result<Config, Failure> {
+    let mode = |index: usize, kind| {
+        modes
+            .get(index)
+            .filter(|m| m.infoType == kind)
+            .copied()
+            .ok_or_else(|| Failure::new(reason::FAILED, "Windows did not report the mode of the display"))
+    };
+    let ours = &paths[ours_idx];
+    let mut own_source = mode(source_mode_index(ours), DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)?;
+    let own_target = mode(target_mode_index(ours), DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)?;
+    own_source.Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
+    let mut own_path = *ours;
+    own_path.sourceInfo.Anonymous.modeInfoIdx = 0;
+    own_path.targetInfo.Anonymous.modeInfoIdx = 1;
+    let mut out_paths = vec![own_path];
+    let mut out_modes = vec![own_source, own_target];
+
+    let primary_idx = paths
         .iter()
-        .position(|p| adapter_path_matches(&adapter_path(p), instance_id))
-        .ok_or_else(|| Failure::new(reason::FAILED, "the display is not on the desktop"))?;
-    let (mut paths, mut modes) = (original_paths.clone(), original_modes.clone());
-    if !plan_layout(&mut paths, &mut modes, ours, layout)? {
-        return Ok(());
-    }
-    let before = active_outputs(Some(instance_id))?;
-    // Not saved to the display database, and without SDC_ALLOW_CHANGES:
-    // Windows applies exactly this or refuses.
-    let r = set_config(&mut paths, &mut modes, SDC_VALIDATE);
-    if r != ERROR_SUCCESS as i32 {
-        return Err(fail("SetDisplayConfig validation", r as u32));
-    }
-    let r = set_config(&mut paths, &mut modes, SDC_APPLY);
-    if r != ERROR_SUCCESS as i32 {
-        return Err(fail("SetDisplayConfig", r as u32));
-    }
-    // Success says nothing about the other displays: Windows has reported it
-    // after shrinking the main display. Look at once, and again once late
-    // changes such as the scale have arrived.
-    let mut intact = true;
-    for wait in [0, 700] {
-        std::thread::sleep(std::time::Duration::from_millis(wait));
-        intact = active_outputs(Some(instance_id)).is_ok_and(|now| super::placements(&now) == super::placements(&before));
-        if !intact {
-            break;
+        .enumerate()
+        .filter(|(i, _)| *i != ours_idx)
+        .find(|(_, p)| source_rect(p, modes).is_some_and(|(x, y, _, _)| (x, y) == (0, 0)))
+        .map(|(i, _)| i);
+
+    for (i, p) in paths.iter().enumerate() {
+        if i == ours_idx {
+            continue;
         }
-    }
-    if intact {
-        return Ok(());
-    }
-    tracing::warn!("other displays changed, putting the previous configuration back");
-    for _ in 0..2 {
-        let r = set_config(&mut original_paths.clone(), &mut original_modes.clone(), SDC_APPLY);
-        if r == ERROR_SUCCESS as i32 && settled(instance_id, &before) {
-            return Err(Failure::new(reason::FAILED, "the layout would change other displays"));
+        if let Some(prim) = primary_idx {
+            if i == prim || same_picture(p, &paths[prim], modes) {
+                continue;
+            }
         }
-        tracing::error!("the previous display configuration is not back: {r}");
+        let source = mode(source_mode_index(p), DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)?;
+        let target = mode(target_mode_index(p), DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)?;
+        // Preserve shared source mode for unrelated cloned secondary displays.
+        let shared = out_modes.iter().position(|m| {
+            m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                && m.id == source.id
+                && same_luid(m.adapterId, source.adapterId)
+        });
+        let si = shared.unwrap_or_else(|| {
+            out_modes.push(source);
+            out_modes.len() - 1
+        });
+        let ti = out_modes.len();
+        out_modes.push(target);
+        let mut kept = *p;
+        kept.sourceInfo.Anonymous.modeInfoIdx = si as u32;
+        kept.targetInfo.Anonymous.modeInfoIdx = ti as u32;
+        out_paths.push(kept);
     }
-    Err(Failure::new(reason::RESTORE_FAILED, "other displays changed and are not as before"))
+
+    Ok((out_paths, out_modes))
+}
+
+/// A configuration with `ours` as the only display, in its present mode.
+/// Displays that are not mentioned are turned off.
+fn plan_replace(ours: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Result<Config, Failure> {
+    plan_replace_primary(std::slice::from_ref(ours), modes, 0)
+}
+
+/// What `Output` does not say about a display, to put it back. Kept without
+/// the adapter's LUID, which is another one after a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Native {
+    /// The source on the adapter. Displays with the same one are duplicates.
+    source: u32,
+    pixel_format: i32,
+    technology: i32,
+    rotation: i32,
+    scaling: i32,
+    refresh: (u32, u32),
+    scan_line: i32,
+    pixel_rate: u64,
+    h_sync: (u32, u32),
+    v_sync: (u32, u32),
+    active: (u32, u32),
+    total: (u32, u32),
+    standard: u32,
+    signal_scan_line: i32,
+}
+
+impl Native {
+    fn of(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<Self> {
+        let source = source_mode(p, modes)?;
+        let target = modes.get(target_mode_index(p)).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)?;
+        let signal = unsafe { target.Anonymous.targetMode.targetVideoSignalInfo };
+        let ratio = |r: DISPLAYCONFIG_RATIONAL| (r.Numerator, r.Denominator);
+        Some(Self {
+            source: p.sourceInfo.id,
+            pixel_format: source.pixelFormat,
+            technology: p.targetInfo.outputTechnology,
+            rotation: p.targetInfo.rotation,
+            scaling: p.targetInfo.scaling,
+            refresh: ratio(p.targetInfo.refreshRate),
+            scan_line: p.targetInfo.scanLineOrdering,
+            pixel_rate: signal.pixelRate,
+            h_sync: ratio(signal.hSyncFreq),
+            v_sync: ratio(signal.vSyncFreq),
+            active: (signal.activeSize.cx, signal.activeSize.cy),
+            total: (signal.totalSize.cx, signal.totalSize.cy),
+            standard: unsafe { signal.Anonymous.videoStandard },
+            signal_scan_line: signal.scanLineOrdering,
+        })
+    }
+
+    fn target_mode(&self, adapter: LUID, id: u32) -> DISPLAYCONFIG_MODE_INFO {
+        let ratio = |r: (u32, u32)| DISPLAYCONFIG_RATIONAL { Numerator: r.0, Denominator: r.1 };
+        let mut m: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+        m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+        m.adapterId = adapter;
+        m.id = id;
+        let mut signal: DISPLAYCONFIG_VIDEO_SIGNAL_INFO = unsafe { zeroed() };
+        signal.pixelRate = self.pixel_rate;
+        signal.hSyncFreq = ratio(self.h_sync);
+        signal.vSyncFreq = ratio(self.v_sync);
+        signal.activeSize = DISPLAYCONFIG_2DREGION { cx: self.active.0, cy: self.active.1 };
+        signal.totalSize = DISPLAYCONFIG_2DREGION { cx: self.total.0, cy: self.total.1 };
+        signal.Anonymous.videoStandard = self.standard;
+        signal.scanLineOrdering = self.signal_scan_line;
+        m.Anonymous.targetMode.targetVideoSignalInfo = signal;
+        m
+    }
+}
+
+/// A monitor Windows could show, by the target it is connected to now.
+struct Target {
+    adapter: LUID,
+    id: u32,
+    /// The monitor device path.
+    path: String,
+    ours: bool,
+}
+
+/// All connected monitors, on or off.
+fn targets(instance_id: Option<&str>) -> Result<Vec<Target>, Failure> {
+    let (paths, _) = query(QDC_ALL_PATHS)?;
+    let mut found: Vec<Target> = Vec::new();
+    for p in paths.iter().filter(|p| p.targetInfo.targetAvailable != 0) {
+        let t = &p.targetInfo;
+        if found.iter().any(|f| f.id == t.id && same_luid(f.adapter, t.adapterId)) {
+            continue;
+        }
+        let ours = instance_id.is_some_and(|id| adapter_path_matches(&adapter_path(p), id));
+        found.push(Target { adapter: t.adapterId, id: t.id, path: monitor_path(p), ours });
+    }
+    found.retain(|t| !t.path.is_empty());
+    Ok(found)
+}
+
+/// The configuration that shows `displays` as recorded, on the targets they
+/// are connected to now, and `keep` to the right of them.
+fn plan_restore(
+    displays: &[SavedDisplay],
+    targets: &[Target],
+    keep: Option<(DISPLAYCONFIG_PATH_INFO, Vec<DISPLAYCONFIG_MODE_INFO>)>,
+) -> Result<Config, Failure> {
+    let (mut paths, mut modes) = (Vec::new(), Vec::new());
+    for d in displays {
+        let o = &d.output;
+        let broken = |what: &str| Failure::new(reason::FAILED, format!("{}: {what}", o.device_path));
+        let native: Native = serde_json::from_value(d.native.clone()).map_err(|e| broken(&e.to_string()))?;
+        let target =
+            targets.iter().find(|t| t.path == o.device_path && !t.ours).ok_or_else(|| broken("not connected"))?;
+        let mut source: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+        source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        source.adapterId = target.adapter;
+        source.id = native.source;
+        source.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+            width: o.width,
+            height: o.height,
+            pixelFormat: native.pixel_format,
+            position: POINTL { x: o.x, y: o.y },
+        };
+        // Duplicated displays share one source and its mode.
+        let shared = modes.iter().position(|m: &DISPLAYCONFIG_MODE_INFO| {
+            m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && m.id == source.id && same_luid(m.adapterId, source.adapterId)
+        });
+        let source_index = shared.unwrap_or_else(|| {
+            modes.push(source);
+            modes.len() - 1
+        });
+        modes.push(native.target_mode(target.adapter, target.id));
+        let mut p: DISPLAYCONFIG_PATH_INFO = unsafe { zeroed() };
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p.sourceInfo.adapterId = target.adapter;
+        p.sourceInfo.id = native.source;
+        p.sourceInfo.Anonymous.modeInfoIdx = source_index as u32;
+        p.targetInfo.adapterId = target.adapter;
+        p.targetInfo.id = target.id;
+        p.targetInfo.Anonymous.modeInfoIdx = modes.len() as u32 - 1;
+        p.targetInfo.outputTechnology = native.technology;
+        p.targetInfo.rotation = native.rotation;
+        p.targetInfo.scaling = native.scaling;
+        p.targetInfo.refreshRate =
+            DISPLAYCONFIG_RATIONAL { Numerator: native.refresh.0, Denominator: native.refresh.1 };
+        p.targetInfo.scanLineOrdering = native.scan_line;
+        p.targetInfo.targetAvailable = 1;
+        paths.push(p);
+    }
+    if let Some((ours, own)) = keep {
+        let (p, m) = plan_replace(&ours, &own)?;
+        let (mut p, mut m) = (p[0], m);
+        let right = displays.iter().map(|d| d.output.x + d.output.width as i32).max().unwrap_or(0);
+        m[0].Anonymous.sourceMode.position = POINTL { x: right, y: 0 };
+        // Its own source, also if Windows had it on another one.
+        m[0].adapterId = p.targetInfo.adapterId;
+        m[0].id = 0;
+        p.sourceInfo.adapterId = p.targetInfo.adapterId;
+        p.sourceInfo.id = 0;
+        p.sourceInfo.Anonymous.modeInfoIdx = modes.len() as u32;
+        p.targetInfo.Anonymous.modeInfoIdx = modes.len() as u32 + 1;
+        paths.push(p);
+        modes.extend(m);
+    }
+    Ok((paths, modes))
 }
 
 fn devmode() -> DEVMODEW {
@@ -520,6 +787,22 @@ pub fn display_modes(id: &str) -> Vec<DisplayMode> {
         }
     }
     found
+}
+
+/// Changes the mode of one display on the desktop.
+fn change_mode(id: &str, mode: DisplayMode) -> Result<(), Failure> {
+    let mut dm = devmode();
+    dm.dmPelsWidth = mode.width;
+    dm.dmPelsHeight = mode.height;
+    dm.dmDisplayFrequency = mode.refresh_hz;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    let name = wide(format!(r"\\.\{id}"));
+    // No CDS_UPDATEREGISTRY: the change is not saved as a preference.
+    let r = unsafe { ChangeDisplaySettingsExW(name.as_ptr(), &dm, null_mut(), 0, null()) };
+    if r != DISP_CHANGE_SUCCESSFUL {
+        return Err(Failure::new(reason::MODE_FAILED, format!("ChangeDisplaySettingsExW returned {r}")));
+    }
+    Ok(())
 }
 
 impl Backend for WindowsBackend {
@@ -567,16 +850,50 @@ impl Backend for WindowsBackend {
         if !outputs.iter().any(|o| o.ours && o.id == id) {
             return Err(Failure::new(reason::MODE_FAILED, format!("{id} is not a display of DeskPane's adapter")));
         }
-        let mut dm = devmode();
-        dm.dmPelsWidth = mode.width;
-        dm.dmPelsHeight = mode.height;
-        dm.dmDisplayFrequency = mode.refresh_hz;
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        let name = wide(format!(r"\\.\{id}"));
-        // No CDS_UPDATEREGISTRY: the change is not saved as a preference.
-        let r = unsafe { ChangeDisplaySettingsExW(name.as_ptr(), &dm, null_mut(), 0, null()) };
-        if r != DISP_CHANGE_SUCCESSFUL {
-            return Err(Failure::new(reason::MODE_FAILED, format!("ChangeDisplaySettingsExW returned {r}")));
+        change_mode(id, mode)
+    }
+
+    fn set_main_mode(&mut self, id: &str, mode: DisplayMode) -> Result<(), Failure> {
+        change_mode(id, mode)
+    }
+
+    fn connected(&mut self) -> Result<Vec<String>, Failure> {
+        let owned = driver::load_ownership(&self.state);
+        let all = targets(owned.as_ref().map(|o| o.instance_id.as_str()))?;
+        Ok(all.into_iter().filter(|t| !t.ours).map(|t| t.path).collect())
+    }
+
+    fn capture(&mut self) -> Result<Vec<SavedDisplay>, Failure> {
+        let owned = self.ownership()?;
+        let outputs = active_outputs(Some(&owned.instance_id))?;
+        let (paths, modes) = query_plain()?;
+        Ok(super::others(&outputs)
+            .filter_map(|o| {
+                let p = paths.iter().find(|p| monitor_path(p) == o.device_path)?;
+                let native = serde_json::to_value(Native::of(p, &modes)?).ok()?;
+                Some(SavedDisplay { output: o.clone(), native })
+            })
+            .collect())
+    }
+
+    fn restore(&mut self, displays: &[SavedDisplay], keep: bool) -> Result<(), Failure> {
+        let owned = driver::load_ownership(&self.state);
+        let id = owned.as_ref().map(|o| o.instance_id.as_str());
+        let mut ours = None;
+        if keep {
+            let (paths, modes) = query_plain()?;
+            ours = paths
+                .into_iter()
+                .find(|p| id.is_some_and(|id| adapter_path_matches(&adapter_path(p), id)))
+                .map(|p| (p, modes));
+        }
+        apply(plan_restore(displays, &targets(id)?, ours)?, set_plain)
+    }
+
+    fn restore_database(&mut self) -> Result<(), Failure> {
+        let r = unsafe { SetDisplayConfig(0, null_mut(), 0, null_mut(), SDC_APPLY | SDC_USE_DATABASE_CURRENT) };
+        if r != ERROR_SUCCESS as i32 {
+            return Err(fail("SetDisplayConfig for the saved layout", r as u32));
         }
         Ok(())
     }
@@ -602,12 +919,10 @@ pub fn stop_recorded_display(state: &std::path::Path) {
         return;
     }
     tracing::info!("stopping the virtual display before uninstalling");
-    if let Err(f) = WindowsBackend::new(state.to_owned()).set_enabled(false) {
+    // Puts displays that are off for a visit back first, like any other end.
+    let mut manager = super::Manager::new(Box::new(WindowsBackend::new(state.to_owned())), Box::new(ledger));
+    if let Err(f) = manager.recover() {
         tracing::warn!("cannot stop the virtual display: {}", f.detail);
-        return;
-    }
-    if let Err(e) = super::Ledger::record(&mut ledger, false) {
-        tracing::warn!("cannot record the stopped virtual display: {e}");
     }
 }
 
@@ -786,33 +1101,65 @@ mod tests {
         assert_eq!((clone_group(&p), source_mode_index(&p), target_mode_index(&p)), (None, 2, 4));
     }
 
+    fn target_mode(adapter: u32, id: u32) -> DISPLAYCONFIG_MODE_INFO {
+        let mut m: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+        m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+        m.adapterId = luid(adapter);
+        m.id = id;
+        m
+    }
+
     #[test]
     fn mirroring_names_every_mode_and_leaves_the_other_displays_alone() {
         // Two displays on a GPU, the main one second, and DeskPane's adapter.
         let mut paths = vec![path(1, 0), path(1, 1), path(2, 2)];
         paths[1].sourceInfo.id = 1;
-        let mut modes = vec![source(1, 3840, 1920, 1080), source(1, 0, 3840, 2160), source(2, 5760, 3840, 2160)];
+        paths[2].sourceInfo.id = 3; // Non-zero source id must be preserved.
+        paths[0].targetInfo.Anonymous.modeInfoIdx = 3 << 16 | 8;
+        paths[1].targetInfo.Anonymous.modeInfoIdx = 4 << 16 | 9;
+        paths[2].targetInfo.Anonymous.modeInfoIdx = 5 << 16 | 10;
+        let mut modes = vec![
+            source(1, 3840, 1920, 1080),
+            source(1, 0, 3840, 2160),
+            source(2, 5760, 3840, 2160),
+            target_mode(1, 7),
+            target_mode(1, 7),
+            target_mode(2, 7),
+        ];
+        modes[1].id = 1;
+        modes[2].id = 3;
         let fixed = |paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]| {
             (paths[..2].iter().map(bytes).collect::<Vec<_>>(), modes[..2].iter().map(bytes).collect::<Vec<_>>())
         };
         let before = fixed(&paths, &modes);
-        assert!(!plan_layout(&mut paths, &mut modes, 2, VirtualDisplayLayout::Extend).unwrap(), "extends already");
+        assert!(!plan_layout(&mut paths, &mut modes, 2, false).unwrap(), "extends already");
 
-        assert!(plan_layout(&mut paths, &mut modes, 2, VirtualDisplayLayout::Mirror).unwrap());
+        assert!(plan_layout(&mut paths, &mut modes, 2, true).unwrap());
         assert!(same_picture(&paths[1], &paths[2], &modes) && !same_picture(&paths[0], &paths[2], &modes));
         assert!(same_luid(paths[2].sourceInfo.adapterId, luid(2)), "the source stays on DeskPane's adapter");
+        assert_eq!(paths[2].sourceInfo.id, 3, "the source id is preserved");
         assert_eq!(source_rect(&paths[2], &modes), Some((0, 0, 3840, 2160)), "the size and place of the main display");
-        // Windows shrank the main display when it could pick a mode.
-        assert_eq!((source_mode_index(&paths[2]), target_mode_index(&paths[2])), (2, 9), "nothing left to pick");
-        assert_eq!(modes.len(), 3, "one mode for each source");
+        // Both target mode index and desktop image index are preserved (clone2).
+        assert_eq!((source_mode_index(&paths[2]), target_mode_index(&paths[2])), (2, 5), "nothing left to pick");
+        assert_eq!(unsafe { paths[2].targetInfo.Anonymous.modeInfoIdx } & HALF_INVALID, 10, "desktop image index kept");
+        assert_eq!(modes.len(), 6, "no duplicate mode entries added");
         assert_eq!(fixed(&paths, &modes), before, "nothing of the other displays changes");
-        assert!(!plan_layout(&mut paths, &mut modes, 2, VirtualDisplayLayout::Mirror).unwrap(), "mirrors already");
+        assert!(!plan_layout(&mut paths, &mut modes, 2, true).unwrap(), "mirrors already");
 
-        assert!(plan_layout(&mut paths, &mut modes, 2, VirtualDisplayLayout::Extend).unwrap());
+        assert!(plan_layout(&mut paths, &mut modes, 2, false).unwrap());
         assert!(paths[..2].iter().all(|p| !same_picture(p, &paths[2], &modes)));
         assert_eq!(source_rect(&paths[2], &modes), Some((5760, 0, 3840, 2160)), "right of all others");
-        assert_eq!(modes.len(), 3);
+        assert_eq!(modes.len(), 6);
         assert_eq!(fixed(&paths, &modes), before);
+    }
+
+    #[test]
+    fn mirroring_refuses_missing_target_modes() {
+        let mut paths = vec![path(1, 0), path(2, 1)];
+        let mut modes = vec![source(1, 0, 3840, 2160), source(2, 3840, 3840, 2160)];
+        // Target mode index 9 is out of bounds: must refuse instead of letting Windows drop to 720p.
+        assert!(plan_layout(&mut paths, &mut modes, 1, true).is_err());
+        assert_eq!(source_rect(&paths[1], &modes), Some((3840, 0, 3840, 2160)));
     }
 
     #[test]
@@ -820,7 +1167,7 @@ mod tests {
         // As measured: an 800x600 display made Windows shrink the main one.
         let mut paths = vec![path(1, 0), path(2, 1)];
         let mut modes = vec![source(1, 0, 3840, 2160), source(2, 3840, 800, 600)];
-        assert!(plan_layout(&mut paths, &mut modes, 1, VirtualDisplayLayout::Mirror).is_err());
+        assert!(plan_layout(&mut paths, &mut modes, 1, true).is_err());
         assert_eq!(source_rect(&paths[1], &modes), Some((3840, 0, 800, 600)), "nothing was planned");
     }
 
@@ -836,7 +1183,7 @@ mod tests {
         paths[1].sourceInfo = paths[0].sourceInfo;
         let mut modes = vec![source(1, 0, 3840, 2160)];
         let main = (bytes(&paths[0]), bytes(&modes[0]));
-        assert!(plan_layout(&mut paths, &mut modes, 1, VirtualDisplayLayout::Extend).unwrap());
+        assert!(plan_layout(&mut paths, &mut modes, 1, false).unwrap());
         assert!(!same_picture(&paths[0], &paths[1], &modes));
         assert!(same_luid(paths[1].sourceInfo.adapterId, luid(2)));
         assert_eq!(source_rect(&paths[1], &modes), Some((3840, 0, 3840, 2160)));
@@ -846,7 +1193,97 @@ mod tests {
     #[test]
     fn mirroring_needs_a_main_display() {
         let mut paths = [path(2, 0)];
-        assert!(plan_layout(&mut paths, &mut vec![source(2, 0, 1920, 1080)], 0, VirtualDisplayLayout::Mirror).is_err());
+        assert!(plan_layout(&mut paths, &mut vec![source(2, 0, 1920, 1080)], 0, true).is_err());
+    }
+
+    /// One source and one target mode for each display, as `query_plain`.
+    fn plain(adapter: u32, target: u32, x: i32, width: u32, height: u32) -> (DISPLAYCONFIG_PATH_INFO, Vec<DISPLAYCONFIG_MODE_INFO>) {
+        let mut p = path(adapter, 0);
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p.targetInfo.id = target;
+        p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL { Numerator: 60_000, Denominator: 1001 };
+        p.sourceInfo.Anonymous.modeInfoIdx = 1;
+        p.targetInfo.Anonymous.modeInfoIdx = 0;
+        let native = Native {
+            source: 0, pixel_format: DISPLAYCONFIG_PIXELFORMAT_32BPP, technology: 5, rotation: 1, scaling: 1,
+            refresh: (60_000, 1001), scan_line: 1, pixel_rate: 594_000_000, h_sync: (135_000, 1), v_sync: (60_000, 1001),
+            active: (width, height), total: (width + 560, height + 90), standard: 0xff, signal_scan_line: 1,
+        };
+        (p, vec![native.target_mode(luid(adapter), target), source(adapter, x, width, height)])
+    }
+
+    #[test]
+    fn replacing_primary_keeps_unrelated_secondary_displays() {
+        let (mut p_main, m_main) = plain(1, 520, 0, 3840, 2160);
+        let (mut p_sec, m_sec) = plain(3, 777, 3840, 1920, 1080);
+        let (mut p_ours, m_ours) = plain(2, 256, 5760, 2560, 1440);
+        p_main.targetInfo.Anonymous.modeInfoIdx = 0;
+        p_main.sourceInfo.Anonymous.modeInfoIdx = 1;
+        p_sec.targetInfo.Anonymous.modeInfoIdx = 2;
+        p_sec.sourceInfo.Anonymous.modeInfoIdx = 3;
+        p_ours.targetInfo.Anonymous.modeInfoIdx = 4;
+        p_ours.sourceInfo.Anonymous.modeInfoIdx = 5;
+        let modes: Vec<_> = m_main.into_iter().chain(m_sec).chain(m_ours).collect();
+        let (paths, planned) = plan_replace_primary(&[p_main, p_sec, p_ours], &modes, 2).unwrap();
+        assert_eq!(paths.len(), 2, "only original primary is turned off");
+        assert_eq!(planned.len(), 4, "source and target mode for ours and secondary");
+        assert_eq!(source_rect(&paths[0], &planned), Some((0, 0, 2560, 1440)), "ours is main");
+        assert_eq!(source_rect(&paths[1], &planned), Some((3840, 0, 1920, 1080)), "secondary untouched");
+        assert!(same_luid(paths[1].targetInfo.adapterId, luid(3)) && paths[1].targetInfo.id == 777);
+    }
+
+    #[test]
+    fn replacing_passes_only_the_virtual_display_in_its_own_mode() {
+        let (p, modes) = plain(2, 256, 3840, 2560, 1440);
+        let (paths, planned) = plan_replace(&p, &modes).unwrap();
+        assert_eq!((paths.len(), planned.len()), (1, 2), "displays that are not mentioned go off");
+        assert_eq!(source_rect(&paths[0], &planned), Some((0, 0, 2560, 1440)), "the main display now");
+        assert_eq!(bytes(&planned[target_mode_index(&paths[0])]), bytes(&modes[0]), "the signal is kept");
+        assert!(plan_replace(&p, &modes[..1]).is_err(), "nothing is left for Windows to choose");
+    }
+
+    #[test]
+    fn displays_come_back_exactly_also_after_a_restart_with_other_adapter_ids() {
+        let (p, modes) = plain(1, 520, 0, 3840, 2160);
+        let native = Native::of(&p, &modes).unwrap();
+        let saved = SavedDisplay {
+            output: Output {
+                id: "DISPLAY1".into(), device_path: "PHL".into(), ours: false, x: 0, y: 0, width: 3840, height: 2160,
+                refresh_millihz: 59_940, scale: 150, primary: true, cloned: false,
+            },
+            // As read back from the record on disk.
+            native: serde_json::from_str(&serde_json::to_string(&native).unwrap()).unwrap(),
+        };
+        let target = |adapter, id, path: &str, ours| Target { adapter: luid(adapter), id, path: path.into(), ours };
+        let displays = std::slice::from_ref(&saved);
+
+        // The same session: byte for byte what Windows reported.
+        let (paths, planned) = plan_restore(displays, &[target(1, 520, "PHL", false)], None).unwrap();
+        assert_eq!(paths.len(), 1);
+        let (s, t) = (source_mode_index(&paths[0]), target_mode_index(&paths[0]));
+        assert_eq!((bytes(&planned[s]), bytes(&planned[t])), (bytes(&modes[1]), bytes(&modes[0])));
+        assert_eq!(Native::of(&paths[0], &planned), Some(native));
+
+        // After a restart the adapter has another LUID, and the monitor may be
+        // on another target. DeskPane's display stays to the right.
+        let now = [target(2, 256, "MTT", true), target(9, 521, "PHL", false)];
+        let (paths, planned) = plan_restore(displays, &now, Some(plain(2, 256, 0, 2560, 1440))).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(same_luid(paths[0].sourceInfo.adapterId, luid(9)) && paths[0].targetInfo.id == 521);
+        assert_eq!(source_rect(&paths[0], &planned), Some((0, 0, 3840, 2160)));
+        assert_eq!(source_rect(&paths[1], &planned), Some((3840, 0, 2560, 1440)));
+        assert!(planned[target_mode_index(&paths[1])].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET);
+
+        assert!(plan_restore(displays, &now[..1], None).is_err(), "not connected");
+        // Two monitors that duplicated each other share their source again.
+        let mut twin = saved.clone();
+        twin.output.device_path = "TWIN".into();
+        let both = [saved.clone(), twin];
+        let now = [target(1, 520, "PHL", false), target(1, 521, "TWIN", false)];
+        let (paths, planned) = plan_restore(&both, &now, None).unwrap();
+        assert_eq!(planned.len(), 3);
+        assert!(same_source(&paths[0], &paths[1]) && source_mode_index(&paths[0]) == source_mode_index(&paths[1]));
     }
 
     #[test]
@@ -867,6 +1304,30 @@ mod tests {
         assert_eq!(millihz(60000, 1001), 59_940);
         assert_eq!(millihz(100, 1), 100_000);
         assert_eq!(millihz(1, 0), 0);
+    }
+
+    /// Reads the current displays, records them and lets Windows validate the
+    /// configuration that would put them back. Changes nothing.
+    #[test]
+    fn windows_accepts_the_recorded_displays() {
+        let outputs = active_outputs(None).expect("QueryDisplayConfig");
+        let (paths, modes) = query_plain().unwrap();
+        let displays: Vec<SavedDisplay> = super::super::others(&outputs)
+            .filter_map(|o| {
+                let p = paths.iter().find(|p| monitor_path(p) == o.device_path)?;
+                let native = serde_json::to_value(Native::of(p, &modes)?).unwrap();
+                Some(SavedDisplay { output: o.clone(), native })
+            })
+            .collect();
+        if displays.is_empty() {
+            return; // A session without a monitor, such as a service.
+        }
+        let connected = targets(None).unwrap();
+        assert!(displays.iter().all(|d| connected.iter().any(|t| t.path == d.output.device_path)));
+        let (mut paths, mut modes) = plan_restore(&displays, &connected, None).unwrap();
+        let r = set_plain(&mut paths, &mut modes, SDC_VALIDATE);
+        // Access is denied without an interactive desktop, as in CI.
+        assert!(r == ERROR_SUCCESS as i32 || r == ERROR_ACCESS_DENIED as i32, "{r}");
     }
 
     /// Reads the current layout. Changes nothing.

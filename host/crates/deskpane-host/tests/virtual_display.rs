@@ -516,18 +516,26 @@ async fn losing_control_still_stops_restoring_the_mode() {
 }
 
 #[tokio::test]
-async fn the_display_mirrors_the_main_display_unless_asked_to_extend() {
+async fn the_display_replaces_the_main_display_unless_asked_to_extend() {
     let host = host();
     let (mut client, _task) = connect(&host, true).await;
     take_control(&mut client).await;
-    let mode = DisplayMode::new(2560, 1440, 120);
+    // Omitted layout defaults to Replace: incompatible 120 Hz detaches primary without downgrading.
+    let mode_120 = DisplayMode::new(2560, 1440, 120);
     send(&mut client, MessageBody::VirtualDisplay(serde_json::from_str(r#"{"mode":{"width":2560,"height":1440,"refresh_hz":120}}"#).unwrap())).await;
     let s = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
-    assert_eq!(s.layout, Some(VirtualDisplayLayout::Mirror), "{s:?}");
-    assert_eq!(s.requested, Some(mode));
-    request_as(&mut client, Some(mode), VirtualDisplayLayout::Extend).await;
+    assert_eq!(s.layout, Some(VirtualDisplayLayout::Replace), "{s:?}");
+    assert_eq!(s.requested, Some(mode_120));
+    assert!(s.actual.unwrap().matches(&mode_120));
+    // Compatible 60 Hz under default Replace mirrors the primary directly.
+    let mode_60 = DisplayMode::new(2560, 1440, 60);
+    send(&mut client, MessageBody::VirtualDisplay(serde_json::from_str(r#"{"mode":{"width":2560,"height":1440,"refresh_hz":60}}"#).unwrap())).await;
+    let s = status(&mut client, |s| s.layout == Some(VirtualDisplayLayout::Mirror)).await;
+    assert!(s.actual.unwrap().matches(&mode_60));
+    // Switching to Extend restores the original primary untouched.
+    request_as(&mut client, Some(mode_120), VirtualDisplayLayout::Extend).await;
     let s = status(&mut client, |s| s.layout == Some(VirtualDisplayLayout::Extend)).await;
-    assert!(s.actual.unwrap().matches(&mode));
+    assert!(s.actual.unwrap().matches(&mode_120));
     assert_eq!(host.mock.state().physical, deskpane_host::virtual_display::mock::State::default().physical);
 }
 

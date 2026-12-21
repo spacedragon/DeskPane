@@ -616,12 +616,19 @@ mod virtual_display {
                 layout: VirtualDisplayLayout::Extend,
             })
         );
-        let remove = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"mirror"}}"#);
+        let remove = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"replace"}}"#);
         assert_eq!(
             remove.body,
-            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: None, layout: VirtualDisplayLayout::Mirror })
+            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: None, layout: VirtualDisplayLayout::Replace })
         );
-        // Without a layout, the display mirrors the main display.
+        let mirror = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"mirror"}}"#);
+        assert_ne!(mirror.body, remove.body);
+        let replace_only = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"replace_only"}}"#);
+        assert_eq!(
+            replace_only.body,
+            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: None, layout: VirtualDisplayLayout::ReplaceOnly })
+        );
+        // Without a layout, the display replaces the main display.
         let plain: WireMessage = serde_json::from_str(r#"{"version":1,"type":"virtual_display","payload":{"mode":null}}"#).unwrap();
         assert_eq!(plain.body, remove.body);
         let status = roundtrip(

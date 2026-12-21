@@ -63,6 +63,63 @@ pub fn removable(status: Option<&VirtualDisplayStatus>) -> bool {
     })
 }
 
+/// Whether the Host currently has an active extended virtual display (capacity 1).
+pub fn is_extended(status: Option<&VirtualDisplayStatus>) -> bool {
+    status.is_some_and(|s| {
+        s.state == VirtualDisplayState::Active
+            && s.display_id.is_some()
+            && s.layout == Some(VirtualDisplayLayout::Extend)
+    })
+}
+
+/// Whether the Host explicitly reports virtual displays unavailable (missing/foreign/broken driver, etc.).
+pub fn is_unavailable(status: Option<&VirtualDisplayStatus>) -> bool {
+    status.is_some_and(|s| s.state == VirtualDisplayState::Unavailable)
+}
+
+/// Whether the visitor can activate or apply virtual display changes right now.
+pub fn can_activate(
+    connected: bool,
+    host_supported: bool,
+    status: Option<&VirtualDisplayStatus>,
+    can_manage: bool,
+) -> bool {
+    connected
+        && host_supported
+        && can_manage
+        && !is_unavailable(status)
+        && status.map(|s| s.state) != Some(VirtualDisplayState::Starting)
+}
+
+/// Enabled state and localized tooltip for the session titlebar `+` button.
+pub fn add_extend_button(
+    connected: bool,
+    host_supported: bool,
+    status: Option<&VirtualDisplayStatus>,
+    can_manage: bool,
+) -> (bool, String) {
+    if !connected || !host_supported {
+        return (false, tr::vd_unavailable().to_owned());
+    }
+    if is_unavailable(status) {
+        let msg = status
+            .and_then(|s| s.reason.as_deref())
+            .map(|r| tr::peer_message(r).to_owned())
+            .unwrap_or_else(|| tr::vd_unavailable().to_owned());
+        return (false, msg);
+    }
+    if status.map(|s| s.state) == Some(VirtualDisplayState::Starting) {
+        return (false, tr::vd_applying().to_owned());
+    }
+    if !can_manage {
+        return (false, tr::vd_controller_hint().to_owned());
+    }
+    if is_extended(status) {
+        return (false, tr::vd_capacity_reached().to_owned());
+    }
+    (true, tr::vd_add_extend().to_owned())
+}
+
 /// The layout the panel marks: the one the display really has, or the user's
 /// preference while there is none. The preference itself never changes, so a
 /// mirror that had to extend is tried again next time.
@@ -123,6 +180,9 @@ pub fn note(status: Option<&VirtualDisplayStatus>) -> Option<String> {
     }
     match (status.layout, &status.actual) {
         (Some(VirtualDisplayLayout::Mirror), Some(actual)) => Some(tr::vd_mirroring(actual.width, actual.height)),
+        (Some(VirtualDisplayLayout::Replace | VirtualDisplayLayout::ReplaceOnly), _) => {
+            Some(tr::vd_replacing().to_owned())
+        }
         _ if status.alone => Some(tr::vd_alone().to_owned()),
         _ => None,
     }
@@ -241,6 +301,34 @@ mod tests {
         let mut failed = status(VirtualDisplayState::Failed);
         failed.reason = Some("deskpane:vd_only_display".into());
         assert_eq!(note(Some(&failed)), None);
+        // Replaced primary explains that original main display is temporarily off.
+        active.reason = None;
+        active.layout = Some(VirtualDisplayLayout::Replace);
+        assert_eq!(note(Some(&active)).as_deref(), Some(tr::vd_replacing()));
+        active.layout = Some(VirtualDisplayLayout::ReplaceOnly);
+        assert_eq!(note(Some(&active)).as_deref(), Some(tr::vd_replacing()));
+    }
+
+    #[test]
+    fn add_extend_button_gates_on_capability_control_busy_and_capacity() {
+        assert!(!add_extend_button(false, true, None, true).0);
+        assert!(!add_extend_button(true, false, None, true).0);
+        let mut unavail = status(VirtualDisplayState::Unavailable);
+        unavail.reason = Some("deskpane:vd_driver_missing".into());
+        let (enabled, tip) = add_extend_button(true, true, Some(&unavail), true);
+        assert!(!enabled && tip == tr::vd_driver_missing());
+        assert!(!add_extend_button(true, true, Some(&status(VirtualDisplayState::Starting)), true).0);
+        assert!(!add_extend_button(true, true, Some(&status(VirtualDisplayState::Off)), false).0);
+        assert!(add_extend_button(true, true, Some(&status(VirtualDisplayState::Off)), true).0);
+        // Extended active hits driver capacity (1).
+        let mut ext = status(VirtualDisplayState::Active);
+        ext.display_id = Some("DISPLAY57".into());
+        ext.layout = Some(VirtualDisplayLayout::Extend);
+        let (enabled, tip) = add_extend_button(true, true, Some(&ext), true);
+        assert!(!enabled && tip == tr::vd_capacity_reached());
+        // Mirroring active can still switch to Extend via +.
+        ext.layout = Some(VirtualDisplayLayout::Mirror);
+        assert!(add_extend_button(true, true, Some(&ext), true).0);
     }
 
     #[test]

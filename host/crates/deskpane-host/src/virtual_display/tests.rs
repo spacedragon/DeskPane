@@ -257,11 +257,11 @@ fn a_crash_leaves_a_record_that_the_next_run_cleans_up() {
     m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
     // The agent dies here. A new one starts with the same record.
     drop(m);
-    let mut next = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger(true)));
+    let mut next = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger(true, None)));
     assert!(next.recover().unwrap());
     assert!(!mock.state().enabled);
     // Nothing to do when the last run cleaned up.
-    let mut clean = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger(false)));
+    let mut clean = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger(false, None)));
     assert!(!clean.recover().unwrap());
     assert_eq!(mock.state().toggles, vec![true, false]);
 }
@@ -290,6 +290,9 @@ struct FlakyLedger(Arc<Mutex<FlakyState>>);
 #[derive(Default)]
 struct FlakyState {
     enabled: bool,
+    saved: Option<Saved>,
+    /// Attempts to write what the other displays were that fail.
+    unsavable: u32,
     unreadable: u32,
     unwritable: u32,
 }
@@ -317,6 +320,23 @@ impl Ledger for FlakyLedger {
             return Err(io::Error::other("record unwritable"));
         }
         s.enabled = enabled;
+        if !enabled {
+            s.saved = None;
+        }
+        Ok(())
+    }
+
+    fn saved(&mut self) -> io::Result<Option<Saved>> {
+        Ok(self.get().saved.clone())
+    }
+
+    fn save(&mut self, saved: Option<&Saved>) -> io::Result<()> {
+        let mut s = self.get();
+        if s.unsavable > 0 {
+            s.unsavable -= 1;
+            return Err(io::Error::other("record unwritable"));
+        }
+        s.saved = saved.cloned();
         Ok(())
     }
 }
@@ -501,18 +521,33 @@ fn missing_foreign_or_broken_drivers_are_explained_and_never_touched() {
 }
 
 #[test]
-fn an_adapter_started_outside_deskpane_is_not_claimed() {
+fn deskpanes_own_adapter_started_outside_deskpane_is_taken_over() {
     let mock = MockBackend::with(|s| {
         s.enabled = true;
         s.appear();
     });
     let mut m = manager(&mock);
-    assert_eq!(m.current().reason.as_deref(), Some(reason::IN_USE));
-    let s = m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
-    assert_eq!(s.reason.as_deref(), Some(reason::IN_USE));
-    assert!(mock.state().toggles.is_empty());
+    assert_eq!(m.current().state, VirtualDisplayState::Off, "the visitor can ask for it");
+    // Until somebody does, it stays as it was turned on.
     m.shutdown();
     assert!(mock.state().enabled);
+    let s = m.request("mac", Some(DisplayMode::new(2560, 1440, 120)), Instant::now());
+    assert_eq!((s.state, s.reason), (VirtualDisplayState::Active, None));
+    assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
+    assert!(!mock.state().enabled, "from then on it goes like any other");
+
+    // An adapter without DeskPane's mark and record is reported as foreign
+    // and stays untouched, also while it is on.
+    let mock = MockBackend::with(|s| {
+        s.enabled = true;
+        s.appear();
+        s.adapter = Adapter::Foreign;
+    });
+    let mut m = manager(&mock);
+    let s = m.request("mac", Some(DisplayMode::new(2560, 1440, 120)), Instant::now());
+    assert_eq!(s.reason.as_deref(), Some(reason::DRIVER_FOREIGN));
+    m.shutdown();
+    assert!(mock.state().enabled && mock.state().toggles.is_empty() && mock.state().mode_sets.is_empty());
 }
 
 #[test]
@@ -703,59 +738,487 @@ fn mirror(m: &mut Manager, mode: DisplayMode) -> VirtualDisplayStatus {
     m.request_in("mac", 1, Some(mode), VirtualDisplayLayout::Mirror, Instant::now())
 }
 
-#[test]
-fn mirroring_is_the_default_and_never_changes_the_main_display() {
-    let default: deskpane_protocol::VirtualDisplayRequest = serde_json::from_str(r#"{"mode":null}"#).unwrap();
-    assert_eq!(default.layout, VirtualDisplayLayout::Mirror);
-    let mock = owned();
-    let before = physical_before(&mock);
-    let mut m = manager(&mock);
-    let s = mirror(&mut m, DisplayMode::new(2560, 1440, 120));
-    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
-    assert_eq!((s.layout, s.alone, s.reason.as_deref()), (Some(VirtualDisplayLayout::Mirror), false, None));
-    // It shows the main display at the main display's resolution, and the
-    // chosen mode is kept for when the display extends the desktop.
-    assert_eq!(s.display_id.as_deref(), Some("DISPLAY5"));
-    assert_eq!(s.requested, Some(DisplayMode::new(2560, 1440, 120)));
-    assert_eq!((s.actual.unwrap().width, s.actual.unwrap().height), (3840, 2160));
-    assert_eq!(mock.state().physical, before);
-    // Windows would shrink the main display to the size of a smaller virtual
-    // one, so that takes the main display's size first. Nothing else is set.
-    assert_eq!(mock.state().mode_sets, vec![("DISPLAY46".into(), DisplayMode::new(3840, 2160, 60))]);
+fn replace(m: &mut Manager, mode: DisplayMode) -> VirtualDisplayStatus {
+    m.request_in("mac", 1, Some(mode), VirtualDisplayLayout::Replace, Instant::now())
+}
+
+/// A second monitor, to the right of the first and with its own scale.
+fn two_monitors() -> MockBackend {
+    MockBackend::with(|s| {
+        s.owned_config = true;
+        s.physical.push(Output { x: 3840, width: 2560, height: 1440, scale: 100, primary: false, ..monitor() });
+        s.database = s.physical.clone();
+    })
 }
 
 #[test]
-fn switching_between_mirror_and_extend_applies_the_chosen_mode_only_when_extending() {
-    let mock = owned();
+fn replacing_is_the_default_and_detaches_only_the_primary_when_mode_is_incompatible() {
+    let default: deskpane_protocol::VirtualDisplayRequest = serde_json::from_str(r#"{"mode":null}"#).unwrap();
+    assert_eq!(default.layout, VirtualDisplayLayout::Replace);
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let secondary = before[1].clone();
+    let mut m = manager(&mock);
+    // Primary does not support 2560x1440@120 (only 60 Hz): must detach primary,
+    // keep secondary untouched, and never silently downgrade or extend.
+    let mode = DisplayMode::new(2560, 1440, 120);
+    let s = replace(&mut m, mode);
+    assert_eq!((s.state, s.layout, s.reason.as_deref()), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::Replace), None));
+    assert!(!s.alone, "the monitors are off, not gone: there is a layout to choose");
+    assert!(s.actual.unwrap().matches(&mode));
+    assert_eq!(s.display_id.as_deref(), Some("DISPLAY46"));
+    {
+        let s = mock.state();
+        assert_eq!(s.physical, vec![secondary.clone()], "unrelated secondary stays untouched");
+        assert_eq!(s.off.len(), 1);
+        assert!(s.off[0].primary);
+        let ours = s.ours.as_ref().unwrap();
+        assert!(ours.primary && (ours.x, ours.y) == (0, 0));
+    }
+    // It stays, and nothing is asked of Windows again.
+    for secs in [1, 30, 600] {
+        assert!(m.tick(Instant::now() + Duration::from_secs(secs)).is_none());
+    }
+    assert_eq!(mock.state().layouts, vec![VirtualDisplayLayout::Replace]);
+    // The original primary comes back first, so it is not the only display.
+    let s = m.request("mac", None, Instant::now());
+    assert_eq!((s.state, s.reason), (VirtualDisplayState::Off, None));
+    assert_eq!(mock.state().physical, before);
+    assert_eq!(mock.state().restores, vec!["record"]);
+    assert!(!mock.state().went_dark && !mock.state().enabled);
+}
+
+#[test]
+fn replacing_mirrors_when_primary_supports_exact_mode_and_falls_back_to_detach_not_extend() {
+    let mode = DisplayMode::new(2560, 1440, 60);
+    // Compatible: primary supports exact 2560x1440@60 -> clone2 mirror, secondary untouched.
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let s = replace(&mut m, mode);
+    assert_eq!((s.state, s.layout, s.reason.as_deref()), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::Mirror), None));
+    assert!(s.actual.unwrap().matches(&mode));
+    assert_eq!(mock.state().physical[1], before[1], "secondary untouched during clone");
+    assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
+    assert_eq!(mock.state().physical, before);
+
+    // Mirror fails (refused or shrinks) -> rolls back and detaches original primary, NEVER extends!
+    for fault in ["refused", "shrinks"] {
+        let mock = two_monitors();
+        if fault == "refused" {
+            mock.state().refuses_mirror = true;
+        } else {
+            mock.state().mirror_shrinks = true;
+        }
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let s = replace(&mut m, mode);
+        assert_eq!((s.state, s.layout, s.reason.as_deref()), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::Replace), None), "{fault}");
+        assert!(s.actual.unwrap().matches(&mode), "{fault}");
+        assert_eq!(mock.state().physical, vec![before[1].clone()], "{fault}: secondary untouched");
+        assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off, "{fault}");
+        assert_eq!(mock.state().physical, before, "{fault}: fully restored");
+    }
+}
+
+#[test]
+fn replace_only_always_detaches_primary_even_when_compatible() {
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let mode = DisplayMode::new(1920, 1080, 60);
+    let s = m.request_in("mac", 1, Some(mode), VirtualDisplayLayout::ReplaceOnly, Instant::now());
+    assert_eq!((s.state, s.layout, s.reason.as_deref()), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::ReplaceOnly), None));
+    assert!(s.actual.unwrap().matches(&mode));
+    assert_eq!(mock.state().layouts, vec![VirtualDisplayLayout::ReplaceOnly], "never tried mirror");
+    assert_eq!(mock.state().physical, vec![before[1].clone()], "secondary stays on");
+    let s = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)), VirtualDisplayLayout::ReplaceOnly, Instant::now());
+    assert_eq!(s.layout, Some(VirtualDisplayLayout::ReplaceOnly));
+    assert_eq!(mock.state().physical, vec![before[1].clone()]);
+    assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn every_way_a_visit_ends_puts_the_displays_back_first() {
+    let t = Instant::now();
+    let mode = DisplayMode::new(1920, 1080, 60);
+    for layout in [VirtualDisplayLayout::ReplaceOnly, VirtualDisplayLayout::Replace, VirtualDisplayLayout::Mirror] {
+        for how in ["removed", "a minute after leaving", "shutdown", "extend", "crash"] {
+            let mock = two_monitors();
+            let before = physical_before(&mock);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("virtual_display.json");
+            let start = || {
+                let mut m = Manager::new(Box::new(mock.clone()), Box::new(FileLedger(path.clone())));
+                m.appear_timeout = Duration::ZERO;
+                m
+            };
+            let mut m = start();
+            let s = m.request_in("mac", 1, Some(mode), layout, t);
+            let expected_layout = if layout == VirtualDisplayLayout::Replace {
+                VirtualDisplayLayout::Mirror
+            } else {
+                layout
+            };
+            assert_eq!((s.layout, s.reason), (Some(expected_layout), None), "{layout:?}, {how}");
+            assert_ne!(mock.state().physical, before);
+            match how {
+                "removed" => assert_eq!(m.request("mac", None, t).state, VirtualDisplayState::Off),
+                "a minute after leaving" => {
+                    m.release("mac", t);
+                    assert!(m.tick(t + GRACE - Duration::from_secs(1)).is_none());
+                    assert_ne!(mock.state().physical, before, "a reconnect finds everything as it was");
+                    assert_eq!(m.tick(t + GRACE).unwrap().state, VirtualDisplayState::Off);
+                }
+                "shutdown" => m.shutdown(),
+                "extend" => {
+                    let s = m.request_in("mac", 1, Some(mode), VirtualDisplayLayout::Extend, t);
+                    assert_eq!((s.layout, s.reason), (Some(VirtualDisplayLayout::Extend), None));
+                    assert!(s.actual.unwrap().matches(&mode));
+                    assert_eq!(FileLedger(path.clone()).saved().unwrap(), None);
+                }
+                _ => {
+                    // The process is gone; the next one reads the record.
+                    drop(m);
+                    assert!(start().recover().unwrap());
+                }
+            }
+            assert_eq!(mock.state().physical, before, "{layout:?}, {how}");
+            assert_eq!(mock.state().enabled, how == "extend", "{layout:?}, {how}");
+            assert!(!mock.state().went_dark, "{layout:?}, {how}");
+            assert_eq!(FileLedger(path).enabled().unwrap(), how == "extend");
+        }
+    }
+}
+
+#[test]
+fn nothing_changes_unless_the_displays_are_recorded() {
+    for layout in [VirtualDisplayLayout::Replace, VirtualDisplayLayout::ReplaceOnly, VirtualDisplayLayout::Mirror] {
+        let mock = two_monitors();
+        let before = physical_before(&mock);
+        let ledger = FlakyLedger::default();
+        ledger.get().unsavable = 1;
+        let mut m = Manager::new(Box::new(mock.clone()), Box::new(ledger.clone()));
+        m.appear_timeout = Duration::ZERO;
+        let s = m.request_in("mac", 1, Some(DisplayMode::new(1920, 1080, 60)), layout, Instant::now());
+        if layout == VirtualDisplayLayout::Mirror {
+            assert_eq!((s.state, s.layout), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::Extend)), "{s:?}");
+            assert!(s.reason.is_some());
+        } else {
+            // Replace / ReplaceOnly never silently switch to Extend.
+            assert_eq!(s.state, VirtualDisplayState::Failed, "{layout:?}: {s:?}");
+            assert_eq!(s.reason.as_deref(), Some(reason::REPLACE_UNAVAILABLE));
+        }
+        assert_eq!(mock.state().physical, before);
+        assert!(mock.state().layouts.is_empty() && mock.state().restores.is_empty());
+    }
+}
+
+#[test]
+fn a_change_of_the_resolution_leaves_the_other_displays_off() {
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let mode_lo = DisplayMode::new(1920, 1080, 60);
+    let s = m.request_in("mac", 1, Some(mode_lo), VirtualDisplayLayout::ReplaceOnly, Instant::now());
+    assert_eq!(s.layout, Some(VirtualDisplayLayout::ReplaceOnly));
+    let s = m.request_in("mac", 1, Some(DisplayMode::new(3840, 2160, 60)), VirtualDisplayLayout::ReplaceOnly, Instant::now());
+    assert_eq!(s.layout, Some(VirtualDisplayLayout::ReplaceOnly));
+    assert_eq!(mock.state().layouts.len(), 1);
+    assert!(mock.state().restores.is_empty());
+    // One the driver does not offer yet restarts the adapter. The monitors
+    // are on meanwhile, or nothing would show a picture.
+    let mode = DisplayMode::new(3440, 1440, 100);
+    let s = replace(&mut m, mode);
+    assert_eq!((s.layout, s.reason.as_deref()), (Some(VirtualDisplayLayout::Replace), None), "{s:?}");
+    assert!(s.actual.unwrap().matches(&mode));
+    assert!(!mock.state().went_dark);
+    assert_eq!(mock.state().restores.len(), 1);
+    m.shutdown();
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn if_the_primary_cannot_be_replaced_it_fails_cleanly_without_extending() {
+    for refuses in [true, false] {
+        let mock = MockBackend::with(|s| {
+            s.refuses_replace = refuses;
+            s.ignores_replace = !refuses;
+        });
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let mode = DisplayMode::new(2560, 1440, 120);
+        let s = replace(&mut m, mode);
+        assert_eq!(s.state, VirtualDisplayState::Failed);
+        assert_eq!(s.reason.as_deref(), Some(reason::REPLACE_UNAVAILABLE));
+        assert_eq!(mock.state().physical, before, "original primary restored, never extended");
+        assert!(!mock.state().enabled, "cleaned up after failed initial request");
+    }
+}
+
+#[test]
+fn a_layout_the_user_made_meanwhile_is_kept() {
+    let mock = two_monitors();
+    let mut m = manager(&mock);
+    replace(&mut m, DisplayMode::new(2560, 1440, 120));
+    // The user turns the original primary back on in another resolution.
+    let theirs = {
+        let mut s = mock.state();
+        let mut o = s.off.remove(0);
+        (o.x, o.width, o.height, o.primary) = (0, 1920, 1080, true);
+        s.physical.insert(0, o);
+        s.physical.clone()
+    };
+    let s = m.tick(Instant::now()).expect("changed");
+    assert_eq!(s.layout, Some(VirtualDisplayLayout::Extend));
+    assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
+    assert_eq!(mock.state().physical, theirs);
+    assert!(mock.state().restores.is_empty());
+
+    // The same while it mirrors.
+    let mock = two_monitors();
+    let mut m = manager(&mock);
+    mirror(&mut m, DisplayMode::new(1920, 1080, 60));
+    mock.state().physical[0].scale = 125;
+    let theirs = physical_before(&mock);
+    m.shutdown();
+    assert_eq!(mock.state().physical, theirs);
+}
+
+#[test]
+fn monitors_that_came_or_went_meanwhile_are_not_forced_into_the_old_layout() {
+    // The main one was unplugged: the other comes back, now as the main one.
+    let mock = two_monitors();
+    let mut m = manager(&mock);
+    let mode = DisplayMode::new(2560, 1440, 120);
+    replace(&mut m, mode);
+    let gone = mock.state().off.remove(0);
+    assert!(gone.primary);
+    assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
+    {
+        let s = mock.state();
+        assert_eq!(s.physical.len(), 1);
+        let left = &s.physical[0];
+        assert_eq!((left.x, left.y, left.width, left.primary), (0, 0, 2560, true));
+        assert!(!s.went_dark);
+    }
+    // All were unplugged: the virtual display is the only one now.
+    let mock = two_monitors();
+    let mut m = manager(&mock);
+    replace(&mut m, mode);
+    mock.state().off.clear();
+    mock.state().physical.clear();
+    assert!(m.tick(Instant::now()).expect("changed").alone);
+    let s = m.request("mac", None, Instant::now());
+    assert_eq!(s.reason.as_deref(), Some(reason::ONLY_DISPLAY));
+    assert!(mock.state().enabled);
+    // Another one was connected instead: Windows knows the layout for it.
+    let mock = MockBackend::default();
+    let mut m = manager(&mock);
+    replace(&mut m, mode);
+    mock.state().off = vec![monitor()];
+    assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
+    assert_eq!(mock.state().restores, vec!["database"]);
+    assert_eq!(mock.state().physical.len(), 1);
+}
+
+#[test]
+fn if_the_recorded_layout_is_refused_the_one_saved_in_windows_is_used() {
+    let mock = two_monitors();
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    replace(&mut m, DisplayMode::new(2560, 1440, 120));
+    mock.state().fail_restore = 9;
+    assert_eq!(m.request("mac", None, Instant::now()).state, VirtualDisplayState::Off);
+    assert_eq!(mock.state().restores, vec!["record", "record", "database"]);
+    assert_eq!(mock.state().physical, before);
+    assert!(!mock.state().went_dark);
+}
+
+#[test]
+fn if_nothing_brings_the_displays_back_the_virtual_display_stays_and_it_is_tried_again() {
+    let mode = DisplayMode::new(2560, 1440, 120);
+    for how in ["remove", "leave", "extend"] {
+        let mock = two_monitors();
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let t = Instant::now();
+        let shown = replace(&mut m, mode).display_id;
+        {
+            let mut s = mock.state();
+            (s.fail_restore, s.fail_database) = (2, 1);
+        }
+        let s = match how {
+            "remove" => m.request("mac", None, t),
+            "leave" => {
+                m.release("mac", t);
+                m.tick(t + GRACE).expect("a status")
+            }
+            _ => m.request_in("mac", 1, Some(mode), VirtualDisplayLayout::Extend, t),
+        };
+        assert_eq!((s.state, s.reason.as_deref()), (VirtualDisplayState::Failed, Some(reason::RESTORE_FAILED)), "{how}");
+        assert_eq!(s.display_id, shown, "{how}: there is a picture, and it can be removed again");
+        assert!(mock.state().enabled && !mock.state().went_dark, "{how}");
+        // Windows accepts it later.
+        if how == "extend" {
+            let s = m.request_in("mac", 1, Some(mode), VirtualDisplayLayout::Extend, t);
+            assert_eq!((s.state, s.layout), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::Extend)));
+        } else {
+            let s = m.tick(Instant::now() + GRACE + CLEANUP_RETRY).expect("tried again");
+            assert_eq!(s.state, VirtualDisplayState::Off, "{how}");
+        }
+        assert_eq!(mock.state().physical, before, "{how}");
+        assert!(!mock.state().went_dark, "{how}");
+    }
+}
+
+#[test]
+fn what_a_failed_change_left_behind_is_put_back_by_itself_during_the_visit() {
+    // Windows shrinks both displays and then refuses to undo it.
+    let mock = MockBackend::with(|s| {
+        s.mirror_shrinks = true;
+        (s.fail_restore, s.fail_database) = (2, 1);
+    });
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let s = mirror(&mut m, DisplayMode::new(1920, 1080, 60));
+    assert_eq!((s.state, s.reason.as_deref()), (VirtualDisplayState::Active, Some(reason::RESTORE_FAILED)), "{s:?}");
+    assert_ne!(mock.state().physical, before);
+    let s = m.tick(Instant::now() + CLEANUP_RETRY).expect("changed");
+    assert_eq!((s.reason, s.layout), (None, Some(VirtualDisplayLayout::Extend)));
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn the_end_of_a_change_is_planned_from_what_is_there_now() {
+    let main = State::default().physical.remove(0);
+    let second = Output { x: 3840, primary: false, ..monitor() };
+    let display = |o: &Output| SavedDisplay { output: o.clone(), native: serde_json::Value::Null };
+    let paths = |all: &[&Output]| all.iter().map(|o| o.device_path.clone()).collect::<Vec<_>>();
+    let mut saved = Saved {
+        layout: VirtualDisplayLayout::Replace,
+        displays: vec![display(&main), display(&second)],
+        applied: None,
+    };
+    let both = paths(&[&main, &second]);
+    // Cut off before anything changed, and in the middle of the change.
+    assert_eq!(saved.plan(&[main.clone(), second.clone()], &both), Restore::Leave);
+    assert_eq!(saved.plan(&[], &both), Restore::Put(saved.displays.clone()));
+    let half = Output { width: 1280, height: 720, ..main.clone() };
+    assert_eq!(saved.plan(&[half, second.clone()], &both), Restore::Put(saved.displays.clone()));
+    // Done, and nobody touched it.
+    saved.applied = Some(Vec::new());
+    assert_eq!(saved.plan(&[], &both), Restore::Put(saved.displays.clone()));
+    // Someone turned one on.
+    assert_eq!(saved.plan(std::slice::from_ref(&second), &both), Restore::Leave);
+    // One of them is gone.
+    let Restore::Put(left) = saved.plan(&[], &paths(&[&second])) else { panic!("put") };
+    assert_eq!((left.len(), left[0].output.x, left[0].output.primary), (1, 0, true));
+    // Nothing to put back on, and a monitor nobody recorded.
+    assert_eq!(saved.plan(&[], &[]), Restore::Leave);
+    let new = Output { device_path: "new".into(), ..main.clone() };
+    assert_eq!(saved.plan(std::slice::from_ref(&new), &paths(&[&new])), Restore::Database);
+    assert_eq!(saved.plan(&[], &paths(&[&new])), Restore::Database);
+}
+
+#[test]
+fn a_record_from_before_layouts_were_saved_is_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("virtual_display.json");
+    std::fs::write(&path, br#"{"enabled":true}"#).unwrap();
+    let mut ledger = FileLedger(path);
+    assert!(ledger.enabled().unwrap());
+    assert_eq!(ledger.saved().unwrap(), None);
+}
+
+#[test]
+fn mirroring_gives_the_main_display_the_chosen_resolution_for_the_visit() {
+    let mock = two_monitors();
     let before = physical_before(&mock);
     let mut m = manager(&mock);
     let mode = DisplayMode::new(2560, 1440, 120);
-    mirror(&mut m, mode);
-    let s = m.request_in("mac", 1, Some(mode), VirtualDisplayLayout::Extend, Instant::now());
-    assert_eq!(s.layout, Some(VirtualDisplayLayout::Extend), "{s:?}");
-    assert!(s.actual.unwrap().matches(&mode));
-    assert_ne!(s.display_id.as_deref(), Some("DISPLAY5"));
     let s = mirror(&mut m, mode);
-    assert_eq!(s.layout, Some(VirtualDisplayLayout::Mirror), "{s:?}");
-    assert_eq!(s.display_id.as_deref(), Some("DISPLAY5"));
-    // One display all along, and the others never changed.
-    assert_eq!(mock.state().toggles, vec![true]);
-    assert_eq!(mock.state().physical, before);
-    // A mirroring display has no mode of its own to restore.
+    assert_eq!((s.state, s.layout, s.reason.as_deref()), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::Mirror), None));
+    assert_eq!((s.requested, s.display_id.as_deref()), (Some(mode), Some("DISPLAY5")));
+    assert_eq!((s.actual.unwrap().width, s.actual.unwrap().height), (2560, 1440));
+    {
+        let s = mock.state();
+        assert_eq!((s.physical[0].width, s.physical[0].height), (2560, 1440));
+        assert_eq!(s.physical[1], before[1], "only the main display takes part");
+    }
+    // The display has no mode of its own to restore.
     let sets = mock.state().mode_sets.len();
     for secs in [1, 4, 7] {
         m.tick(Instant::now() + Duration::from_secs(secs));
     }
     assert_eq!(mock.state().mode_sets.len(), sets);
+    // Another size while mirroring, starting again from the original.
+    let s = mirror(&mut m, DisplayMode::new(1920, 1080, 60));
+    assert_eq!((s.layout, s.actual.unwrap().width), (Some(VirtualDisplayLayout::Mirror), 1920));
+    let s = m.request_in("mac", 1, Some(mode), VirtualDisplayLayout::Extend, Instant::now());
+    assert_eq!(s.layout, Some(VirtualDisplayLayout::Extend));
+    assert!(s.actual.unwrap().matches(&mode));
+    assert_ne!(s.display_id.as_deref(), Some("DISPLAY5"));
+    assert_eq!(mock.state().physical, before);
+    assert_eq!(mock.state().toggles, vec![true], "one display all along");
 }
 
 #[test]
-fn a_mirror_windows_refuses_or_that_changes_other_displays_extends_instead() {
-    for fault in ["refused", "moves", "scales"] {
+fn mirroring_at_the_present_size_changes_no_mode_of_the_main_display() {
+    let mock = MockBackend::default();
+    mock.state().physical[0].refresh_millihz = 59_940;
+    let before = physical_before(&mock);
+    let mut m = manager(&mock);
+    let s = mirror(&mut m, DisplayMode::new(3840, 2160, 120));
+    assert_eq!((s.layout, s.reason), (Some(VirtualDisplayLayout::Mirror), None));
+    assert_eq!(mock.state().physical, before);
+}
+
+#[test]
+fn mirroring_uses_the_closest_mode_that_both_displays_support() {
+    for (owned_config, main_modes, wanted, expected) in [
+        // The monitor has no 21:9 mode.
+        (true, vec![(3840, 2160, 60), (2560, 1440, 60)], (3440, 1440), Some((2560, 1440))),
+        // Its closest one is added to DeskPane's own configuration.
+        (true, vec![(3440, 1440, 100), (1280, 720, 60)], (3440, 1440), Some((3440, 1440))),
+        // Another program's configuration is never changed.
+        (false, vec![(3440, 1440, 100), (2560, 1440, 60)], (3440, 1440), Some((2560, 1440))),
+        (false, vec![(3440, 1440, 100)], (1920, 1080), None),
+    ] {
+        let mock = MockBackend::with(|s| {
+            s.owned_config = owned_config;
+            s.main_modes = main_modes.into_iter().map(|(w, h, hz)| DisplayMode::new(w, h, hz)).collect();
+        });
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let s = mirror(&mut m, DisplayMode::new(wanted.0, wanted.1, 60));
+        assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+        match expected {
+            Some(size) => {
+                assert_eq!((s.layout, s.reason), (Some(VirtualDisplayLayout::Mirror), None));
+                assert_eq!(s.actual.map(|a| (a.width, a.height)), Some(size), "the real mode is reported");
+            }
+            None => {
+                assert_eq!(s.layout, Some(VirtualDisplayLayout::Extend));
+                assert_eq!(s.reason.as_deref(), Some(reason::MIRROR_UNAVAILABLE));
+            }
+        }
+        m.shutdown();
+        assert_eq!(mock.state().physical, before);
+    }
+}
+
+#[test]
+fn a_mirror_windows_refuses_or_does_differently_is_undone_and_extends() {
+    for fault in ["refused", "shrinks", "scales"] {
         let mock = MockBackend::with(|s| match fault {
             "refused" => s.refuses_mirror = true,
-            "moves" => s.mirror_moves_others = true,
-            _ => s.mirror_scales_others = true,
+            "shrinks" => s.mirror_shrinks = true,
+            _ => {
+                s.mirror_scales_others = true;
+                s.physical.push(Output { x: 3840, primary: false, ..monitor() });
+            }
         });
         let before = physical_before(&mock);
         let mut m = manager(&mock);
@@ -766,39 +1229,6 @@ fn a_mirror_windows_refuses_or_that_changes_other_displays_extends_instead() {
         assert_eq!(s.reason.as_deref(), Some(reason::MIRROR_UNAVAILABLE), "{fault}");
         assert!(s.actual.unwrap().matches(&mode), "{fault}");
         assert_eq!(mock.state().physical, before, "{fault}");
-    }
-}
-
-#[test]
-fn another_display_that_could_not_be_put_back_is_reported() {
-    let mock = MockBackend::with(|s| s.restore_fails = true);
-    let mut m = manager(&mock);
-    let mode = DisplayMode::new(2560, 1440, 120);
-    let s = mirror(&mut m, mode);
-    assert_eq!((s.state, s.layout), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::Extend)), "{s:?}");
-    assert_eq!(s.reason.as_deref(), Some(reason::RESTORE_FAILED));
-}
-
-#[test]
-fn mirroring_a_main_display_of_an_unusual_size_adds_that_size_or_extends() {
-    for owned_config in [true, false] {
-        let mock = MockBackend::with(|s| {
-            s.owned_config = owned_config;
-            (s.physical[0].width, s.physical[0].height) = (3440, 1440);
-        });
-        let before = physical_before(&mock);
-        let mut m = manager(&mock);
-        let mode = DisplayMode::new(1920, 1080, 60);
-        let s = mirror(&mut m, mode);
-        assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
-        let expected = if owned_config {
-            (Some(VirtualDisplayLayout::Mirror), None)
-        } else {
-            // Another program's configuration is never changed.
-            (Some(VirtualDisplayLayout::Extend), Some(reason::MIRROR_UNAVAILABLE))
-        };
-        assert_eq!((s.layout, s.reason.as_deref()), expected);
-        assert_eq!(mock.state().physical, before);
     }
 }
 
@@ -824,7 +1254,7 @@ fn a_restart_that_fails_while_preparing_to_mirror_leaves_nothing_behind() {
     m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), t);
     {
         let mut s = mock.state();
-        (s.physical[0].width, s.physical[0].height) = (3440, 1440);
+        s.main_modes = vec![DisplayMode::new(3440, 1440, 60)];
         s.never_appears = true;
     }
     let s = mirror(&mut m, DisplayMode::new(1920, 1080, 60));
@@ -834,39 +1264,19 @@ fn a_restart_that_fails_while_preparing_to_mirror_leaves_nothing_behind() {
 }
 
 #[test]
-fn a_mirroring_display_goes_like_any_other() {
-    let t = Instant::now();
-    let mode = DisplayMode::new(2560, 1440, 120);
-    for how in ["removed", "released", "shutdown"] {
-        let mock = owned();
-        let before = physical_before(&mock);
-        let mut m = manager(&mock);
-        assert_eq!(mirror(&mut m, mode).layout, Some(VirtualDisplayLayout::Mirror));
-        match how {
-            "removed" => assert_eq!(m.request("mac", None, t).state, VirtualDisplayState::Off),
-            "released" => {
-                m.release("mac", t);
-                assert_eq!(m.tick(t + GRACE).unwrap().state, VirtualDisplayState::Off);
-            }
-            _ => m.shutdown(),
-        }
-        assert!(!mock.state().enabled, "{how}");
-        assert_eq!(mock.state().physical, before, "{how}");
-    }
-}
-
-#[test]
 fn without_another_display_it_is_used_on_its_own() {
-    let mock = headless();
-    let mut m = manager(&mock);
-    let mode = DisplayMode::new(2560, 1440, 120);
-    let s = mirror(&mut m, mode);
-    assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
-    assert!(s.alone);
-    assert_eq!((s.layout, s.reason.as_deref()), (Some(VirtualDisplayLayout::Extend), None));
-    assert!(s.actual.unwrap().matches(&mode));
-    assert!(mock.state().layouts.is_empty(), "nothing to mirror, nothing asked of Windows");
-    assert!(mock.state().ours.as_ref().unwrap().primary);
+    for layout in [VirtualDisplayLayout::Replace, VirtualDisplayLayout::Mirror] {
+        let mock = headless();
+        let mut m = manager(&mock);
+        let mode = DisplayMode::new(2560, 1440, 120);
+        let s = m.request_in("mac", 1, Some(mode), layout, Instant::now());
+        assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+        assert!(s.alone);
+        assert_eq!((s.layout, s.reason.as_deref()), (Some(VirtualDisplayLayout::Extend), None));
+        assert!(s.actual.unwrap().matches(&mode));
+        assert!(mock.state().layouts.is_empty(), "nothing to replace or mirror, nothing asked of Windows");
+        assert!(mock.state().ours.as_ref().unwrap().primary);
+    }
 }
 
 #[test]
@@ -948,9 +1358,38 @@ fn stopping_and_restarting_the_service_remove_the_display_whatever_else_is_there
     m.appear_timeout = Duration::ZERO;
     m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), Instant::now());
     drop(m);
-    let mut next = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger(true)));
+    let mut next = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger(true, None)));
     assert!(next.recover().unwrap());
     assert!(!mock.state().enabled);
     assert_eq!(next.current().state, VirtualDisplayState::Off);
+}
+
+#[tokio::test]
+async fn explicit_remove_before_disconnect_cleans_up_without_waiting_for_grace() {
+    let mock = MockBackend::with(|s| s.owned_config = true);
+    let mut m = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
+    m.grace = Duration::from_secs(60);
+    m.appear_timeout = Duration::ZERO;
+    let vd = VirtualDisplays::new(m);
+    let session = SessionRequests::new(vd.clone(), "mac".into());
+    assert!(session.submit(Some(DisplayMode::new(2560, 1440, 120)), VirtualDisplayLayout::Replace));
+    for _ in 0..50 {
+        if vd.subscribe().borrow().status.state == VirtualDisplayState::Active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(mock.state().enabled);
+    // Queue explicit removal and immediately drop the session (simulating exit right after sending).
+    assert!(session.submit(None, VirtualDisplayLayout::Replace));
+    drop(session);
+    for _ in 0..100 {
+        if !mock.state().enabled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!mock.state().enabled, "explicit removal should finish without waiting 60s");
+    assert_eq!(mock.state().physical, State::default().physical, "original primary restored");
 }
 
