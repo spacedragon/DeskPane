@@ -43,6 +43,7 @@ struct GameRate {
     hot: u8,
     clean: u8,
     backoff: u8,
+    stable: Option<(u32, u8)>,
     // An adjustment within an unchanged path is never a reason to force a key.
     tuning: bool,
 }
@@ -58,6 +59,7 @@ impl GameRate {
             self.hot = 0;
             self.skips = 0;
             self.backoff = 0;
+            self.stable = None;
             self.tuning = false;
             if self.path == 0 {
                 self.bps = Self::start(path);
@@ -93,6 +95,14 @@ impl GameRate {
         let path = u64::from(self.path);
         if skips >= 2 && normalized > path * 105 / 100 {
             self.clean = 0;
+            // A live increase can disturb an otherwise healthy encoder.
+            // Undo that experiment before attempting a deeper quality cut.
+            if let Some((previous, _)) = self.stable.take() {
+                self.bps = previous;
+                self.backoff = (self.backoff + 1).min(3);
+                self.hot = 0;
+                return;
+            }
             self.hot += 1;
             if self.hot == 2 {
                 let scaled = (u64::from(self.bps) * path / normalized * 96 / 100) as u32;
@@ -108,6 +118,11 @@ impl GameRate {
             }
         } else {
             self.hot = 0;
+            // Retire rollback state once this new setting has also held up.
+            // A later scene cut may need a fresh estimate.
+            self.stable = self.stable.and_then(|(rate, left)| {
+                (left > 1).then_some((rate, left - 1))
+            });
             // A driver may spend the whole path at an 80% request. Count
             // only windows whose observed bytes would still fit after the
             // next step, leaving a little slack until the final step.
@@ -117,7 +132,8 @@ impl GameRate {
                 && normalized.saturating_mul(u64::from(next)) <= allowance * u64::from(self.bps)
             {
                 self.clean += 1;
-                if self.clean >= 8 << self.backoff {
+                if self.clean >= 30 << self.backoff {
+                    self.stable = Some((self.bps, 8));
                     self.bps = next;
                     self.tuning = true;
                     self.clean = 0;
@@ -223,6 +239,7 @@ impl Quality {
             g.hot = 0;
             g.clean = 0;
             g.tuning = false;
+            g.stable = None;
         }
         let scale = |bps: u32| {
             (u64::from(bps) * u64::from(new) / u64::from(old.max(1))).min(u64::from(u32::MAX)) as u32
@@ -459,9 +476,9 @@ mod tests {
         assert!(q.request(96_000_000, t));
         q.accepted(false);
         assert!(!q.should_reopen(t + Duration::from_secs(10)));
-        for n in 1..=64 {
+        for n in 1..=240 {
             q.observe(96_000_000);
-            assert_eq!(target(&mut q), 96_000_000 + n / 16 * 6_000_000);
+            assert_eq!(target(&mut q), 96_000_000 + n / 60 * 6_000_000);
         }
         // A real path cut retains the ordinary rejection/recovery behavior.
         let next = q.target(20_000_000, path, MediaFoundationHw, false, t);
@@ -478,18 +495,21 @@ mod tests {
         for _ in 0..24 {
             game.observe(154_000_000);
         }
-        for _ in 0..7 {
+        for _ in 0..29 {
             game.observe(128_000_000);
         }
         game.skips = 1;
         game.observe(128_000_000);
-        for _ in 0..7 {
+        for _ in 0..29 {
             game.observe(128_000_000);
         }
         assert_eq!(game.bps, 128_000_000);
         game.observe(128_000_000);
         assert_eq!(game.bps, 136_000_000);
-        for _ in 0..24 {
+        game.skips = 4;
+        game.observe(204_000_000);
+        assert_eq!(game.bps, 128_000_000);
+        for _ in 0..240 {
             game.observe(u64::from(game.bps));
         }
         assert_eq!(game.bps, 160_000_000);
