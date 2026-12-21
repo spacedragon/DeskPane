@@ -1372,6 +1372,7 @@ async fn explicit_remove_before_disconnect_cleans_up_without_waiting_for_grace()
     m.appear_timeout = Duration::ZERO;
     let vd = VirtualDisplays::new(m);
     let session = SessionRequests::new(vd.clone(), "mac".into());
+    session.control(true);
     assert!(session.submit(Some(DisplayMode::new(2560, 1440, 120)), VirtualDisplayLayout::Replace));
     for _ in 0..50 {
         if vd.subscribe().borrow().status.state == VirtualDisplayState::Active {

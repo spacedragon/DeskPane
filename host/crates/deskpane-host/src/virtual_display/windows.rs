@@ -699,6 +699,30 @@ fn targets(instance_id: Option<&str>) -> Result<Vec<Target>, Failure> {
     Ok(found)
 }
 
+/// Builds `SavedDisplay` entries from a single consistent `query_plain()`
+/// snapshot so `output` geometry never mixes virtual-mode-aware coordinates
+/// with non-virtual-mode-aware `Native` source/target modes.
+fn capture_from(
+    outputs: &[Output],
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> Vec<SavedDisplay> {
+    super::others(outputs)
+        .filter_map(|o| {
+            let p = paths.iter().find(|p| monitor_path(p) == o.device_path)?;
+            let src = source_mode(p, modes)?;
+            let native = serde_json::to_value(Native::of(p, modes)?).ok()?;
+            let mut output = o.clone();
+            output.x = src.position.x;
+            output.y = src.position.y;
+            output.width = src.width;
+            output.height = src.height;
+            output.primary = (output.x, output.y) == (0, 0);
+            Some(SavedDisplay { output, native })
+        })
+        .collect()
+}
+
 /// The configuration that shows `displays` as recorded, on the targets they
 /// are connected to now, and `keep` to the right of them.
 fn plan_restore(
@@ -867,13 +891,7 @@ impl Backend for WindowsBackend {
         let owned = self.ownership()?;
         let outputs = active_outputs(Some(&owned.instance_id))?;
         let (paths, modes) = query_plain()?;
-        Ok(super::others(&outputs)
-            .filter_map(|o| {
-                let p = paths.iter().find(|p| monitor_path(p) == o.device_path)?;
-                let native = serde_json::to_value(Native::of(p, &modes)?).ok()?;
-                Some(SavedDisplay { output: o.clone(), native })
-            })
-            .collect())
+        Ok(capture_from(&outputs, &paths, &modes))
     }
 
     fn restore(&mut self, displays: &[SavedDisplay], keep: bool) -> Result<(), Failure> {
@@ -1306,28 +1324,199 @@ mod tests {
         assert_eq!(millihz(1, 0), 0);
     }
 
+    fn config_diffs(
+        raw_paths: &[DISPLAYCONFIG_PATH_INFO],
+        raw_modes: &[DISPLAYCONFIG_MODE_INFO],
+        restored_paths: &[DISPLAYCONFIG_PATH_INFO],
+        restored_modes: &[DISPLAYCONFIG_MODE_INFO],
+    ) -> Vec<String> {
+        let mut diffs = Vec::new();
+        if raw_paths.len() != restored_paths.len() {
+            diffs.push(format!("path count raw={} restored={}", raw_paths.len(), restored_paths.len()));
+            return diffs;
+        }
+        for (i, (r, p)) in raw_paths.iter().zip(restored_paths.iter()).enumerate() {
+            if r.flags != p.flags {
+                diffs.push(format!("path[{i}].flags raw={:#x} restored={:#x}", r.flags, p.flags));
+            }
+            if !same_luid(r.sourceInfo.adapterId, p.sourceInfo.adapterId)
+                || r.sourceInfo.id != p.sourceInfo.id
+            {
+                diffs.push(format!(
+                    "path[{i}].source raw=id:{} restored=id:{}",
+                    r.sourceInfo.id, p.sourceInfo.id
+                ));
+            }
+            if !same_luid(r.targetInfo.adapterId, p.targetInfo.adapterId)
+                || r.targetInfo.id != p.targetInfo.id
+            {
+                diffs.push(format!(
+                    "path[{i}].target raw=id:{} restored=id:{}",
+                    r.targetInfo.id, p.targetInfo.id
+                ));
+            }
+            if r.targetInfo.outputTechnology != p.targetInfo.outputTechnology
+                || r.targetInfo.rotation != p.targetInfo.rotation
+                || r.targetInfo.scaling != p.targetInfo.scaling
+                || r.targetInfo.scanLineOrdering != p.targetInfo.scanLineOrdering
+                || r.targetInfo.refreshRate.Numerator != p.targetInfo.refreshRate.Numerator
+                || r.targetInfo.refreshRate.Denominator != p.targetInfo.refreshRate.Denominator
+            {
+                diffs.push(format!(
+                    "path[{i}].targetInfo mismatch tech={}/{} rot={}/{} scale={}/{} scan={}/{} hz={}:{}/{}:{}",
+                    r.targetInfo.outputTechnology,
+                    p.targetInfo.outputTechnology,
+                    r.targetInfo.rotation,
+                    p.targetInfo.rotation,
+                    r.targetInfo.scaling,
+                    p.targetInfo.scaling,
+                    r.targetInfo.scanLineOrdering,
+                    p.targetInfo.scanLineOrdering,
+                    r.targetInfo.refreshRate.Numerator,
+                    r.targetInfo.refreshRate.Denominator,
+                    p.targetInfo.refreshRate.Numerator,
+                    p.targetInfo.refreshRate.Denominator,
+                ));
+            }
+            let r_src = raw_modes.get(source_mode_index(r));
+            let p_src = restored_modes.get(source_mode_index(p));
+            if r_src.map(bytes) != p_src.map(bytes) {
+                diffs.push(format!("path[{i}].sourceMode bytes differ"));
+            }
+            let r_tgt = raw_modes.get(target_mode_index(r));
+            let p_tgt = restored_modes.get(target_mode_index(p));
+            if r_tgt.map(bytes) != p_tgt.map(bytes) {
+                diffs.push(format!("path[{i}].targetMode bytes differ"));
+            }
+        }
+        diffs
+    }
+
+    #[test]
+    fn capture_from_uses_plain_source_geometry_consistently() {
+        // Simulate a virtual-mode-aware Output whose geometry differs from query_plain().
+        let (p, modes) = plain(1, 520, 0, 1920, 1080);
+        let outputs = vec![Output {
+            id: "DISPLAY1".into(),
+            device_path: String::new(), // matched via helper below with direct monitor_path check
+            ours: false,
+            x: 100,
+            y: 200,
+            width: 3840,
+            height: 2160,
+            refresh_millihz: 59_940,
+            scale: 150,
+            primary: false,
+            cloned: false,
+        }];
+        let mut plain_path = p;
+        plain_path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        let path_key = monitor_path(&plain_path);
+        let mut matched_outputs = outputs;
+        matched_outputs[0].device_path = path_key.clone();
+        // If there's no monitor path in the synthetic struct, verify direct Native + geometry consistency.
+        let captured = capture_from(&matched_outputs, &[plain_path], &modes);
+        if path_key.is_empty() {
+            assert!(captured.is_empty(), "empty monitor device paths are never recorded");
+        } else {
+            assert_eq!(captured.len(), 1);
+            assert_eq!(
+                (captured[0].output.x, captured[0].output.y, captured[0].output.width, captured[0].output.height),
+                (0, 0, 1920, 1080)
+            );
+            assert!(captured[0].output.primary);
+        }
+    }
+
+    #[test]
+    fn restore_plan_matches_plain_snapshot_fields_and_roundtrips() {
+        let (p1, m1) = plain(1, 520, 0, 3840, 2160);
+        let (mut p2, m2) = plain(1, 521, 3840, 2560, 1440);
+        p2.sourceInfo.id = 1;
+        p2.sourceInfo.Anonymous.modeInfoIdx = 3;
+        p2.targetInfo.Anonymous.modeInfoIdx = 2;
+        p2.targetInfo.scaling = DISPLAYCONFIG_SCALING_CENTERED;
+        p2.targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE90;
+        let mut m2 = m2;
+        m2[1].id = 1;
+        let raw_paths = vec![p1, p2];
+        let raw_modes: Vec<_> = m1.into_iter().chain(m2).collect();
+        let make_saved = |p: &DISPLAYCONFIG_PATH_INFO, path: &str, scale: u32| {
+            let src = source_mode(p, &raw_modes).unwrap();
+            let native = serde_json::to_value(Native::of(p, &raw_modes).unwrap()).unwrap();
+            SavedDisplay {
+                output: Output {
+                    id: "DISPLAY1".into(),
+                    device_path: path.into(),
+                    ours: false,
+                    x: src.position.x,
+                    y: src.position.y,
+                    width: src.width,
+                    height: src.height,
+                    refresh_millihz: 59_940,
+                    scale,
+                    primary: (src.position.x, src.position.y) == (0, 0),
+                    cloned: false,
+                },
+                native,
+            }
+        };
+        let displays = vec![
+            make_saved(&raw_paths[0], "MON1", 150),
+            make_saved(&raw_paths[1], "MON2", 100),
+        ];
+        let connected = vec![
+            Target { adapter: luid(1), id: 520, path: "MON1".into(), ours: false },
+            Target { adapter: luid(1), id: 521, path: "MON2".into(), ours: false },
+        ];
+        let (restored_paths, restored_modes) = plan_restore(&displays, &connected, None).unwrap();
+        let diffs = config_diffs(&raw_paths, &raw_modes, &restored_paths, &restored_modes);
+        assert!(diffs.is_empty(), "plan_restore diverged from plain snapshot: {diffs:?}");
+    }
+
     /// Reads the current displays, records them and lets Windows validate the
-    /// configuration that would put them back. Changes nothing.
+    /// unmodified plain snapshot against the configuration `plan_restore`
+    /// builds from it. Changes nothing.
     #[test]
     fn windows_accepts_the_recorded_displays() {
         let outputs = active_outputs(None).expect("QueryDisplayConfig");
-        let (paths, modes) = query_plain().unwrap();
-        let displays: Vec<SavedDisplay> = super::super::others(&outputs)
-            .filter_map(|o| {
-                let p = paths.iter().find(|p| monitor_path(p) == o.device_path)?;
-                let native = serde_json::to_value(Native::of(p, &modes)?).unwrap();
-                Some(SavedDisplay { output: o.clone(), native })
-            })
-            .collect();
+        let (raw_paths, raw_modes) = query_plain().unwrap();
+        let displays = capture_from(&outputs, &raw_paths, &raw_modes);
         if displays.is_empty() {
             return; // A session without a monitor, such as a service.
         }
         let connected = targets(None).unwrap();
         assert!(displays.iter().all(|d| connected.iter().any(|t| t.path == d.output.device_path)));
-        let (mut paths, mut modes) = plan_restore(&displays, &connected, None).unwrap();
-        let r = set_plain(&mut paths, &mut modes, SDC_VALIDATE);
-        // Access is denied without an interactive desktop, as in CI.
-        assert!(r == ERROR_SUCCESS as i32 || r == ERROR_ACCESS_DENIED as i32, "{r}");
+        let (mut restored_paths, mut restored_modes) = plan_restore(&displays, &connected, None).unwrap();
+        let diffs = config_diffs(&raw_paths, &raw_modes, &restored_paths, &restored_modes);
+        let mut raw_paths_v = raw_paths.clone();
+        let mut raw_modes_v = raw_modes.clone();
+        let raw_r = set_plain(&mut raw_paths_v, &mut raw_modes_v, SDC_VALIDATE);
+        let restored_r = set_plain(&mut restored_paths, &mut restored_modes, SDC_VALIDATE);
+        assert!(
+            diffs.is_empty() || displays.len() != raw_paths.len(),
+            "plan_restore diverged from raw query_plain (raw_r={raw_r}, restored_r={restored_r}): {diffs:?}"
+        );
+        if raw_r == ERROR_SUCCESS as i32 || raw_r == ERROR_ACCESS_DENIED as i32 {
+            assert_eq!(
+                restored_r, raw_r,
+                "plan_restore validation ({restored_r}) disagreed with raw query_plain ({raw_r}); diffs={diffs:?}"
+            );
+        } else {
+            // A virtual/non-interactive display driver rejected its own unmodified
+            // query_plain() snapshot. Prove plan_restore matches it identically
+            // and never turns a passing raw snapshot into a failure.
+            assert_eq!(
+                displays.len(),
+                raw_paths.len(),
+                "some active plain paths were omitted from capture (raw_r={raw_r}, restored_r={restored_r})"
+            );
+            assert!(diffs.is_empty(), "raw_r={raw_r} restored_r={restored_r} diffs={diffs:?}");
+            assert_eq!(
+                restored_r, raw_r,
+                "plan_restore validation ({restored_r}) disagreed with unmodified snapshot ({raw_r})"
+            );
+        }
     }
 
     /// Reads the current layout. Changes nothing.

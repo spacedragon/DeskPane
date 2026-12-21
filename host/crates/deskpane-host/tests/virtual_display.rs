@@ -584,3 +584,87 @@ async fn a_host_left_without_any_display_takes_the_next_visitor() {
     assert_eq!(state.displays[0].id, id);
     assert_eq!(state.selected_display_id.as_deref(), Some(id.as_str()));
 }
+
+#[tokio::test]
+async fn in_flight_control_loss_voids_queued_remove_and_blocks_mode_restore() {
+    use deskpane_host::virtual_display::SessionRequests;
+    let mock = MockBackend::with(|s| s.owned_config = true);
+    let mut manager = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
+    manager.grace = Duration::from_secs(60);
+    manager.appear_timeout = Duration::ZERO;
+    let vd = VirtualDisplays::new(manager);
+    let requests = SessionRequests::new(vd.clone(), "mac".into());
+    requests.control(true);
+
+    // Hold the simulated backend while the first request is in flight.
+    let held = hold(&mock);
+    let mode_first = DisplayMode::new(1920, 1080, 60);
+    assert!(requests.submit(Some(mode_first), VirtualDisplayLayout::Extend));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Queue another mode change and an explicit removal behind the in-flight call.
+    assert!(requests.submit(Some(DisplayMode::new(2560, 1440, 120)), VirtualDisplayLayout::Extend));
+    assert!(requests.submit(None, VirtualDisplayLayout::Extend));
+    // Control is lost while the first request is still blocked in flight.
+    requests.control(false);
+    requests.invalidate();
+    drop(requests);
+    drop(held);
+
+    // Wait for the in-flight request to finish and confirm queued items never ran.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(mock.state().enabled, "queued explicit removal must be voided after control loss");
+    assert!(
+        mock.state().mode_sets.iter().all(|(_, m)| m.width == 1920),
+        "queued mode change must never start after control loss: {:?}",
+        mock.state().mode_sets
+    );
+    // Because grace started on in-flight control loss, tick must not auto-restore a reset mode.
+    let sets = mock.state().mode_sets.len();
+    mock.state().bounce();
+    for _ in 0..5 {
+        vd.tick().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(mock.state().mode_sets.len(), sets, "tick must not restore mode after control loss");
+}
+
+#[tokio::test]
+async fn handoff_during_in_flight_request_never_lets_old_session_remove_new_owner() {
+    use deskpane_host::virtual_display::SessionRequests;
+    let mock = MockBackend::with(|s| s.owned_config = true);
+    let mut manager = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
+    manager.grace = Duration::from_secs(60);
+    manager.appear_timeout = Duration::ZERO;
+    let vd = VirtualDisplays::new(manager);
+
+    let old_session = SessionRequests::new(vd.clone(), "mac".into());
+    old_session.control(true);
+    assert!(old_session.submit(Some(DisplayMode::new(1920, 1080, 60)), VirtualDisplayLayout::Extend));
+    for _ in 0..50 {
+        if vd.subscribe().borrow().status.state == VirtualDisplayState::Active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Control hands off to another client ("pc") while old_session queues removal and drops.
+    let new_session = SessionRequests::new(vd.clone(), "pc".into());
+    new_session.control(true);
+    let held = hold(&mock);
+    assert!(old_session.submit(None, VirtualDisplayLayout::Extend));
+    old_session.control(false);
+    old_session.invalidate();
+    assert!(new_session.submit(Some(DisplayMode::new(2560, 1440, 120)), VirtualDisplayLayout::Extend));
+    drop(old_session);
+    drop(held);
+
+    for _ in 0..100 {
+        if mock.state().ours.as_ref().is_some_and(|o| o.width == 2560) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(mock.state().enabled, "old session must never remove new owner's display");
+    assert_eq!(vd.subscribe().borrow().owner.as_deref(), Some("pc"));
+    assert_eq!(mock.state().ours.as_ref().unwrap().width, 2560);
+    drop(new_session);
+}

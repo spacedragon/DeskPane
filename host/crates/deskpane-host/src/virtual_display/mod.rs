@@ -1649,8 +1649,10 @@ impl SessionRequests {
         true
     }
 
-    /// Control was lost or paused: nothing that is still waiting may run.
+    /// Control was lost or paused: nothing that is still waiting may run,
+    /// including a queued explicit removal.
     pub fn invalidate(&self) {
+        self.remove_requested.store(false, std::sync::atomic::Ordering::SeqCst);
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -1674,7 +1676,9 @@ impl Drop for SessionRequests {
         let finish = move || {
             let mut m = manager.lock().unwrap_or_else(|p| p.into_inner());
             if explicit_remove
-                && m.lease.as_ref().is_some_and(|l| l.session == session && l.client == client)
+                && m.lease
+                    .as_ref()
+                    .is_some_and(|l| l.session == session && l.client == client && l.controlled())
             {
                 let status = m.request_in(&client, session, None, VirtualDisplayLayout::Extend, Instant::now());
                 let owner = m.owner().map(str::to_owned);
