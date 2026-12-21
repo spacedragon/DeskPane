@@ -108,10 +108,17 @@ impl GameRate {
             }
         } else {
             self.hot = 0;
-            if skips == 0 && normalized <= path && self.bps < self.path {
+            // A driver may spend the whole path at an 80% request. Count
+            // only windows whose observed bytes would still fit after the
+            // next step, leaving a little slack until the final step.
+            let next = (self.bps + self.path / 20).min(self.path);
+            let allowance = if next == self.path { path } else { path * 97 / 100 };
+            if skips == 0 && self.bps < self.path
+                && normalized.saturating_mul(u64::from(next)) <= allowance * u64::from(self.bps)
+            {
                 self.clean += 1;
-                if self.clean >= 4 << self.backoff {
-                    self.bps = (self.bps + self.path / 20).min(self.path);
+                if self.clean >= 8 << self.backoff {
+                    self.bps = next;
                     self.tuning = true;
                     self.clean = 0;
                 }
@@ -452,15 +459,40 @@ mod tests {
         assert!(q.request(96_000_000, t));
         q.accepted(false);
         assert!(!q.should_reopen(t + Duration::from_secs(10)));
-        for n in 1..=32 {
+        for n in 1..=64 {
             q.observe(96_000_000);
-            assert_eq!(target(&mut q), 96_000_000 + n / 8 * 6_000_000);
+            assert_eq!(target(&mut q), 96_000_000 + n / 16 * 6_000_000);
         }
         // A real path cut retains the ordinary rejection/recovery behavior.
         let next = q.target(20_000_000, path, MediaFoundationHw, false, t);
         assert!(q.request(next, t));
         q.accepted(false);
         assert!(q.should_reopen(t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn game_recovery_prices_the_next_step_and_requires_unbroken_slack() {
+        let mut game = GameRate::default();
+        let t = Instant::now();
+        assert_eq!(game.target(160_000_000, t), 128_000_000);
+        for _ in 0..24 {
+            game.observe(154_000_000);
+        }
+        for _ in 0..7 {
+            game.observe(128_000_000);
+        }
+        game.skips = 1;
+        game.observe(128_000_000);
+        for _ in 0..7 {
+            game.observe(128_000_000);
+        }
+        assert_eq!(game.bps, 128_000_000);
+        game.observe(128_000_000);
+        assert_eq!(game.bps, 136_000_000);
+        for _ in 0..24 {
+            game.observe(u64::from(game.bps));
+        }
+        assert_eq!(game.bps, 160_000_000);
     }
 
     #[test]
