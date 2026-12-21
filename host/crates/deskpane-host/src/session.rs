@@ -2048,7 +2048,7 @@ async fn handle_control_session<S>(
                             // Follow the display, also after Windows renamed it.
                             selected_display_id = Some(id.clone());
                             layout_revision += 1;
-                            slot_guard.held.release_all(desktop.as_ref());
+                            slot_guard.retire_input();
                             outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
                                 displays: displays.clone(),
                                 selected_display_id: selected_display_id.clone(),

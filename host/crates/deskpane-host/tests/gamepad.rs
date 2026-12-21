@@ -17,6 +17,7 @@ use deskpane_host::{
     server::{start_tls_server, RunningHostServer},
     session::HostRuntime,
     video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider},
+    virtual_display::{mock::MockBackend, Manager, MemoryLedger, VirtualDisplays},
 };
 use deskpane_iroh::{
     device_id, iroh::endpoint::presets, parse_ticket, read_media_uni_frame, Connection, Endpoint,
@@ -28,7 +29,8 @@ use deskpane_media_win::{
 use deskpane_protocol::{
     read_message, write_message, CaptureTarget, Capabilities, GamepadMessage, GamepadState, Hello,
     InputEvent, InputEventMessage, KeyCode, MessageBody, SelectDisplay, StartStream,
-    StreamCursorMode, VideoCodec, VideoPresented, WireMessage,
+    StreamCursorMode, VideoCodec, VideoPresented, VirtualDisplayLayout, VirtualDisplayRequest,
+    WireMessage,
 };
 use tokio::time::{sleep, timeout};
 
@@ -183,6 +185,11 @@ impl Visit {
         let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
         let screen = Arc::new(AtomicU16::new(7));
         runtime.video_stream_provider = Some(Arc::new(Screen(screen.clone())));
+        // The virtual display appears as the second display of the desktop.
+        runtime.virtual_display = Some(VirtualDisplays::new(Manager::new(
+            Box::new(MockBackend::with(|s| s.next_gdi = 2)),
+            Box::new(MemoryLedger::default()),
+        )));
         let (tx, events) = mpsc::channel();
         let tx = Mutex::new(tx);
         let slow_setup = Arc::new(AtomicBool::new(false));
@@ -229,6 +236,7 @@ impl Visit {
                 video_stream: true,
                 video_visibility: true,
                 desktop_input: true,
+                virtual_display: true,
                 gamepad: true,
                 ..Default::default()
             },
@@ -449,6 +457,26 @@ async fn switching_displays_in_both_directions_releases_every_device() {
         token = visit.token(token).await;
     }
     visit.hold(token, 0x1000).await;
+    visit.end().await;
+}
+
+#[tokio::test]
+async fn following_the_virtual_display_releases_every_device() {
+    let mut visit = Visit::start().await;
+    let token = visit.token(None).await;
+    visit.hold(token, 1).await;
+    let asked = Instant::now();
+    visit
+        .send(MessageBody::VirtualDisplay(VirtualDisplayRequest {
+            mode: Some(deskpane_protocol::DisplayMode::new(1920, 1080, 60)),
+            layout: VirtualDisplayLayout::Extend,
+        }))
+        .await;
+    visit.unplugged(1).await;
+    assert!(asked.elapsed() < AT_ONCE, "waited for expiry");
+    visit.released(token).await;
+    let token = visit.token(token).await;
+    visit.hold(token, 2).await;
     visit.end().await;
 }
 
