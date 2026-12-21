@@ -9,6 +9,7 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - [Roadmap](docs/roadmap.md) — Existing features and plans for several sessions, remote applications, local MCP, file transfer and virtual desktops
 - [Glossary](CONTEXT.md) and architecture decisions — [graphical input control](docs/adr/0001-concurrent-host-sessions.md), [one connection per session](docs/adr/0002-connection-per-session.md)
 - [Windows unified client](docs/windows-client.md) — One application controls other devices and manages control of this computer: run modes, privilege boundaries, building and verification
+- [Releasing](docs/releasing.md) — Cut a release candidate or a final release
 - [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: permission, usage, reconnecting and security boundaries
 - `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`)
 - `host/` — Rust workspace:
@@ -185,8 +186,10 @@ swift run DeskPaneCLI smoke --host 127.0.0.1 --port 39450 --fingerprint <cert_fi
 Releases are built by GitHub Actions on GitHub-hosted macOS, Windows and Linux runners.
 
 1. Open **Actions → Cut Release → Run workflow** and keep the branch on `main`.
-2. Enter the version, for example `0.2.0`. A version with a suffix such as `0.2.0-beta.1` is always a pre-release.
+2. Enter the version, for example `0.2.0`. Tick **Release candidate** to publish the next `0.2.0-rc.N` tag, or enter a suffix such as `0.2.0-beta.1` directly. Any version with a suffix is always a pre-release.
 3. Tick **Dry run** to build and check the packages without a tag or release. They are attached to the run for 7 days. Dry runs also work on other branches.
+
+See [docs/releasing.md](docs/releasing.md) for the release candidate flow and CLI command.
 
 The version comes from this input and is compiled into the packages, so no version commit is needed. `0.1.0` in the Cargo files only labels development builds. An existing tag or release is never overwritten. The tag, which points at the built commit, and the public release appear only after every platform succeeded. If the publish job is killed, delete the leftover draft on the Releases page, and the `v…` tag if it exists, before trying again.
 
