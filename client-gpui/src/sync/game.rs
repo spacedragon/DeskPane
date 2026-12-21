@@ -1,11 +1,13 @@
-//! A game wake carries no pixel buffer. Rendering still picks the latest
-//! frame, including after a late decode, coalesced invalidation, or stall.
+//! A game wake carries no pixel buffer. Steady arrivals use the latest
+//! frame directly. A brief burst can instead be scheduled across refreshes.
+mod pacing;
 use crate::bridge::display::EarlyFrame;
 use gpui_kit::{App, PowerMode, ThermalState, Window};
 
 #[derive(Default)]
 pub struct GameDraw {
     link: Option<EarlyFrame>,
+    pub pacing: pacing::Pacing<crate::bridge::IncomingFrame>,
 }
 
 impl GameDraw {
@@ -19,6 +21,7 @@ impl GameDraw {
 
     pub fn clear(&mut self) {
         self.link = None;
+        self.pacing = Default::default();
     }
 
     pub fn after_update(&mut self, cx: &App, enabled: bool, changed: bool) -> Option<EarlyFrame> {

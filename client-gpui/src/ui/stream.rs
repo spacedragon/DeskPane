@@ -437,6 +437,10 @@ impl Stream {
         Some(health.epoch)
     }
 
+    pub fn awaiting_draw(&self) -> bool {
+        self.display.lock().picked.is_some()
+    }
+
     pub fn picked(&mut self, seq: u16) {
         self.last_decode = Some(seq);
         self.display.lock().pick(seq);
