@@ -1,17 +1,20 @@
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use deskpane_protocol::VideoCodec;
-use windows::core::{Interface, GUID, VARIANT};
+use windows::core::{implement, Interface, GUID, VARIANT};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFShutdown, IMFTransform, MEError, METransformHaveOutput, METransformNeedInput,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+    MFASYNC_CALLBACK_QUEUE_MULTITHREADED, MFASYNC_FAST_IO_PROCESSING_CALLBACK,
     MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -26,6 +29,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
+use super::async_wait::{AsyncWaitState, AsyncWaiter, WaitError};
 use super::Recovery;
 use crate::color::ColorMatrix;
 use windows::Win32::Media::MediaFoundation::{
@@ -47,8 +51,48 @@ use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
 };
+
+#[implement(IMFAsyncCallback)]
+struct MftEventCallback {
+    state: Arc<AsyncWaitState<Option<IMFAsyncResult>>>,
+}
+
+impl IMFAsyncCallback_Impl for MftEventCallback_Impl {
+    fn GetParameters(&self, pdwflags: *mut u32, pdwqueue: *mut u32) -> windows::core::Result<()> {
+        // `Invoke` only pushes into a mutex + condvar with zero MF re-entry or
+        // I/O, so mark it fast-IO on the multithreaded queue to avoid standard
+        // serial queue jitter.
+        if !pdwflags.is_null() {
+            unsafe {
+                *pdwflags = MFASYNC_FAST_IO_PROCESSING_CALLBACK;
+            }
+        }
+        if !pdwqueue.is_null() {
+            unsafe {
+                *pdwqueue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+            }
+        }
+        Ok(())
+    }
+
+    fn Invoke(&self, pasyncresult: Option<&IMFAsyncResult>) -> windows::core::Result<()> {
+        self.state.deliver(pasyncresult.cloned());
+        Ok(())
+    }
+}
+
+struct MfGuard(bool);
+
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+}
 
 // Diagnostic reads are opt-in. A successful SetValue (even accompanied by
 // matching GetValue) does not establish what the bitstream actually costs.
@@ -127,6 +171,7 @@ pub struct MftHardwareEncoder {
     sample_clock: Option<super::sample_clock::SampleClock>,
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
+    event_waiter: Option<(AsyncWaiter<Option<IMFAsyncResult>>, IMFAsyncCallback)>,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -141,12 +186,13 @@ pub struct MftHardwareEncoder {
     friendly_name: String,
     cached_ps: CachedParameterSets,
     config: EncoderConfig,
-    mf_started: bool,
     ltr: bool,
     slot: Option<(u64, u8)>,
     since_mark: u32,
     plan: Recovery,
     expected: Option<(u64, Recovery)>,
+    // Keep last so MFShutdown runs after all Media Foundation COM references drop.
+    _mf_guard: MfGuard,
 }
 
 unsafe impl Send for MftHardwareEncoder {}
@@ -531,6 +577,11 @@ impl MftHardwareEncoder {
             "configured Media Foundation video encoder"
         );
 
+        let event_waiter = is_async.then(|| {
+            let (waiter, state) = AsyncWaiter::new();
+            let callback: IMFAsyncCallback = MftEventCallback { state }.into();
+            (waiter, callback)
+        });
         let fixed_samples = config.recovery
             && mode == MftMode::Software
             && !is_async
@@ -541,6 +592,7 @@ impl MftHardwareEncoder {
             transform,
             codec_api,
             event_gen,
+            event_waiter,
             _dxgi_manager: dxgi_manager_opt,
             device: device.clone(),
             context: context.clone(),
@@ -560,7 +612,7 @@ impl MftHardwareEncoder {
             since_mark: 0,
             plan: Recovery::Normal,
             expected: None,
-            mf_started: true,
+            _mf_guard: MfGuard(true),
         })
     }
 
@@ -983,30 +1035,53 @@ impl MftHardwareEncoder {
         need_input: bool,
         wait: bool,
     ) -> Result<(), EncodeError> {
-        let start = std::time::Instant::now();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+        let mut seen = 0u32;
         loop {
-            if start.elapsed() > std::time::Duration::from_millis(350) || frames.len() >= 8 {
+            if frames.len() >= 8 || seen >= 64 {
                 return Err(EncodeError::Backend(
                     "MFT output stalled or excessive backlog".into(),
                 ));
             }
-            let generator = self
-                .event_gen
-                .as_ref()
-                .ok_or_else(|| EncodeError::Backend("missing event generator".into()))?;
-            let event = match unsafe { generator.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                Ok(ev) => ev,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                    if !wait {
-                        return Ok(());
+            let event = {
+                let generator = self
+                    .event_gen
+                    .as_ref()
+                    .ok_or_else(|| EncodeError::Backend("missing event generator".into()))?;
+                let (waiter, callback) = self
+                    .event_waiter
+                    .as_ref()
+                    .ok_or_else(|| EncodeError::Backend("missing event waiter".into()))?;
+                let async_res = match waiter.next(wait, deadline, || unsafe {
+                    generator.BeginGetEvent(callback, None)
+                }) {
+                    Ok(Some(res)) => res,
+                    Ok(None) => return Ok(()),
+                    Err(WaitError::Timeout) => {
+                        return Err(EncodeError::Backend(
+                            "MFT output stalled or excessive backlog".into(),
+                        ));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    continue;
-                }
-                Err(e) => return Err(EncodeError::Backend(e.to_string())),
+                    Err(WaitError::Closed) => {
+                        return Err(EncodeError::Backend("MFT event waiter closed".into()));
+                    }
+                    Err(WaitError::Arm(e)) => {
+                        return Err(EncodeError::Backend(format!("MFT BeginGetEvent: {e}")));
+                    }
+                };
+                let async_res = async_res.ok_or_else(|| {
+                    EncodeError::Backend("MFT Invoke missing IMFAsyncResult".into())
+                })?;
+                unsafe { generator.EndGetEvent(&async_res) }
+                    .map_err(|e| EncodeError::Backend(format!("MFT EndGetEvent: {e}")))?
             };
+            seen += 1;
             let kind =
                 unsafe { event.GetType() }.map_err(|e| EncodeError::Backend(e.to_string()))?;
+            if kind == MEError.0 as u32 {
+                let status = unsafe { event.GetStatus() };
+                return Err(EncodeError::Backend(format!("MFT MEError: {status:?}")));
+            }
             if kind == METransformNeedInput.0 as u32 {
                 self.pending_need_input = self.pending_need_input.saturating_add(1);
                 return Ok(());
@@ -1023,17 +1098,24 @@ impl MftHardwareEncoder {
 
 impl Drop for MftHardwareEncoder {
     fn drop(&mut self) {
+        if let Some((waiter, _)) = &self.event_waiter {
+            waiter.close();
+        }
         unsafe {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
-        if self.mf_started {
-            unsafe {
-                let _ = MFShutdown();
+        if self.is_async {
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = unsafe { shutdown.Shutdown() };
             }
         }
+        // Release event/codec COM references before `_mf_guard` calls MFShutdown.
+        self.event_waiter = None;
+        self.event_gen = None;
+        self.codec_api = None;
     }
 }
 
