@@ -1,15 +1,18 @@
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use deskpane_protocol::VideoCodec;
-use windows::core::{Interface, GUID, VARIANT};
+use windows::core::{implement, Interface, GUID, VARIANT};
+use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFShutdown, IMFTransform, METransformHaveOutput, METransformNeedInput,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
     MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
@@ -26,6 +29,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
+use super::async_wait::{AsyncWaitState, AsyncWaiter, WaitError};
 use super::Recovery;
 use crate::color::ColorMatrix;
 use windows::Win32::Media::MediaFoundation::{
@@ -47,8 +51,35 @@ use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
 };
+
+#[implement(IMFAsyncCallback)]
+struct MftEventCallback {
+    state: Arc<AsyncWaitState<Option<IMFAsyncResult>>>,
+}
+
+impl IMFAsyncCallback_Impl for MftEventCallback_Impl {
+    fn GetParameters(&self, _pdwflags: *mut u32, _pdwqueue: *mut u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, pasyncresult: Option<&IMFAsyncResult>) -> windows::core::Result<()> {
+        self.state.deliver(pasyncresult.cloned());
+        Ok(())
+    }
+}
+
+struct MfGuard(bool);
+
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+}
 
 // Diagnostic reads are opt-in. A successful SetValue (even accompanied by
 // matching GetValue) does not establish what the bitstream actually costs.
@@ -127,6 +158,7 @@ pub struct MftHardwareEncoder {
     sample_clock: Option<super::sample_clock::SampleClock>,
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
+    event_waiter: Option<(AsyncWaiter<Option<IMFAsyncResult>>, IMFAsyncCallback)>,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -141,12 +173,13 @@ pub struct MftHardwareEncoder {
     friendly_name: String,
     cached_ps: CachedParameterSets,
     config: EncoderConfig,
-    mf_started: bool,
     ltr: bool,
     slot: Option<(u64, u8)>,
     since_mark: u32,
     plan: Recovery,
     expected: Option<(u64, Recovery)>,
+    // Keep last so MFShutdown runs after all Media Foundation COM references drop.
+    _mf_guard: MfGuard,
 }
 
 unsafe impl Send for MftHardwareEncoder {}
@@ -531,6 +564,11 @@ impl MftHardwareEncoder {
             "configured Media Foundation video encoder"
         );
 
+        let event_waiter = is_async.then(|| {
+            let (waiter, state) = AsyncWaiter::new();
+            let callback: IMFAsyncCallback = MftEventCallback { state }.into();
+            (waiter, callback)
+        });
         let fixed_samples = config.recovery
             && mode == MftMode::Software
             && !is_async
@@ -541,6 +579,7 @@ impl MftHardwareEncoder {
             transform,
             codec_api,
             event_gen,
+            event_waiter,
             _dxgi_manager: dxgi_manager_opt,
             device: device.clone(),
             context: context.clone(),
@@ -560,7 +599,7 @@ impl MftHardwareEncoder {
             since_mark: 0,
             plan: Recovery::Normal,
             expected: None,
-            mf_started: true,
+            _mf_guard: MfGuard(true),
         })
     }
 
@@ -983,28 +1022,47 @@ impl MftHardwareEncoder {
         need_input: bool,
         wait: bool,
     ) -> Result<(), EncodeError> {
-        let start = std::time::Instant::now();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+        let mut seen = 0u32;
         loop {
-            if start.elapsed() > std::time::Duration::from_millis(350) || frames.len() >= 8 {
+            if frames.len() >= 8 || seen >= 64 {
                 return Err(EncodeError::Backend(
                     "MFT output stalled or excessive backlog".into(),
                 ));
             }
-            let generator = self
-                .event_gen
-                .as_ref()
-                .ok_or_else(|| EncodeError::Backend("missing event generator".into()))?;
-            let event = match unsafe { generator.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                Ok(ev) => ev,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                    if !wait {
-                        return Ok(());
+            let event = {
+                let generator = self
+                    .event_gen
+                    .as_ref()
+                    .ok_or_else(|| EncodeError::Backend("missing event generator".into()))?;
+                let (waiter, callback) = self
+                    .event_waiter
+                    .as_ref()
+                    .ok_or_else(|| EncodeError::Backend("missing event waiter".into()))?;
+                let async_res = match waiter.next(wait, deadline, || unsafe {
+                    generator.BeginGetEvent(callback, None)
+                }) {
+                    Ok(Some(res)) => res,
+                    Ok(None) => return Ok(()),
+                    Err(WaitError::Timeout) => {
+                        return Err(EncodeError::Backend(
+                            "MFT output stalled or excessive backlog".into(),
+                        ));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    continue;
-                }
-                Err(e) => return Err(EncodeError::Backend(e.to_string())),
+                    Err(WaitError::Closed) => {
+                        return Err(EncodeError::Backend("MFT event waiter closed".into()));
+                    }
+                    Err(WaitError::Arm(e)) => {
+                        return Err(EncodeError::Backend(format!("MFT BeginGetEvent: {e}")));
+                    }
+                };
+                let async_res = async_res.ok_or_else(|| {
+                    EncodeError::Backend("MFT Invoke missing IMFAsyncResult".into())
+                })?;
+                unsafe { generator.EndGetEvent(&async_res) }
+                    .map_err(|e| EncodeError::Backend(format!("MFT EndGetEvent: {e}")))?
             };
+            seen += 1;
             let kind =
                 unsafe { event.GetType() }.map_err(|e| EncodeError::Backend(e.to_string()))?;
             if kind == METransformNeedInput.0 as u32 {
@@ -1023,17 +1081,24 @@ impl MftHardwareEncoder {
 
 impl Drop for MftHardwareEncoder {
     fn drop(&mut self) {
+        if let Some((waiter, _)) = &self.event_waiter {
+            waiter.close();
+        }
         unsafe {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
-        if self.mf_started {
-            unsafe {
-                let _ = MFShutdown();
+        if self.is_async {
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = unsafe { shutdown.Shutdown() };
             }
         }
+        // Release event/codec COM references before `_mf_guard` calls MFShutdown.
+        self.event_waiter = None;
+        self.event_gen = None;
+        self.codec_api = None;
     }
 }
 
@@ -1133,4 +1198,155 @@ fn read_friendly_name(act: &IMFActivate) -> String {
         return String::from_utf16_lossy(&buf[..end]);
     }
     "Unknown MFT".to_string()
+}
+
+#[cfg(test)]
+mod hw_tests {
+    use super::*;
+    use crate::color::d3d11_nv12::D3d11Nv12Converter;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Multithread, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+        D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    fn make_bgra_frame(device: &ID3D11Device, w: u32, h: u32, seed: u32) -> ID3D11Texture2D {
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let row = (y * w * 4) as usize;
+            let shift = (seed.wrapping_mul(17) + y) & 0xff;
+            for x in 0..w {
+                let off = row + (x * 4) as usize;
+                let v = ((x.wrapping_mul(3) ^ y.wrapping_mul(5)).wrapping_add(shift)) as u8;
+                pixels[off] = v;
+                pixels[off + 1] = v.wrapping_add(seed as u8);
+                pixels[off + 2] = v.wrapping_mul(3);
+                pixels[off + 3] = 255;
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.unwrap();
+        tex.unwrap()
+    }
+
+    fn summarize(label: &str, samples_us: &mut [u64], frames_out: usize, elapsed: Duration) {
+        samples_us.sort_unstable();
+        let n = samples_us.len();
+        let pct = |p: usize| samples_us[(n.saturating_sub(1)) * p / 100];
+        let fps = frames_out as f64 / elapsed.as_secs_f64().max(1e-6);
+        println!(
+            "{label}: calls={n} out={frames_out} fps={fps:.1} encode_us[min={}, p50={}, p95={}, max={}]",
+            samples_us[0],
+            pct(50),
+            pct(95),
+            samples_us[n - 1]
+        );
+    }
+
+    /// Isolated hardware MFT 4K60 latency/throughput & shutdown probe for Windows.
+    /// Run with: `cargo test -p deskpane-media-win --lib hw_mft_4k60_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires Windows D3D11 hardware HEVC MFT"]
+    fn hw_mft_4k60_probe() {
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE(std::ptr::null_mut()),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .expect("D3D11CreateDevice hardware");
+        }
+        let device = device.unwrap();
+        let context = context.unwrap();
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        let (w, h) = (3840, 2160);
+        let mut conv =
+            D3d11Nv12Converter::new(&device, &context, w, h, ColorMatrix::Bt601FullRange)
+                .expect("NV12 converter");
+        let bgra: Vec<_> = (0..4).map(|i| make_bgra_frame(&device, w, h, i + 1)).collect();
+        let mut cfg =
+            EncoderConfig::for_display(VideoCodec::Hevc, w, h, 60, ColorMatrix::Bt601FullRange);
+        cfg.recovery = true;
+        let mut enc = MftHardwareEncoder::new_hardware(&device, cfg).expect("HW HEVC MFT");
+        println!(
+            "MFT: name={} is_async={} d3d11={} rate={:?}",
+            enc.friendly_name(),
+            enc.is_async,
+            enc.uses_d3d11_input,
+            enc.rate_control()
+        );
+        let mut ts_us = 1_000_000u64;
+        for &bps in &[45_000_000u32, 100_000_000, 160_000_000] {
+            let reconf = enc.reconfigure_bitrate(bps);
+            println!("=== bitrate={}M reconf={reconf:?} ===", bps / 1_000_000);
+            for (name, count, interval_us) in [
+                ("paced_60fps", 180usize, 16_667u64),
+                ("sparse_2fps", 12usize, 500_000u64),
+                ("unpaced_burst", 120usize, 0u64),
+            ] {
+                let start = Instant::now();
+                let mut times = Vec::with_capacity(count);
+                let mut produced = 0usize;
+                for i in 0..count {
+                    if interval_us > 0 && i > 0 {
+                        let target = start + Duration::from_micros(interval_us * i as u64);
+                        if let Some(wait) = target.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                    let nv12 = conv.convert(&bgra[i % bgra.len()], None).unwrap();
+                    let t0 = Instant::now();
+                    let out = enc.encode_nv12(&nv12, ts_us, i == 0).unwrap();
+                    times.push(t0.elapsed().as_micros() as u64);
+                    produced += out.len();
+                    ts_us += interval_us.max(16_667);
+                }
+                summarize(name, &mut times, produced, start.elapsed());
+            }
+        }
+        // Leave a non-blocking drain armed, then verify Drop shuts down cleanly without hanging.
+        let _ = enc.drain_ready();
+        drop(enc);
+        if com_ok {
+            unsafe { CoUninitialize() };
+        }
+    }
 }

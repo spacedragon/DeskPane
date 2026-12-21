@@ -3,6 +3,8 @@ use thiserror::Error;
 
 use crate::ColorMatrix;
 #[cfg(any(windows, test))]
+mod async_wait;
+#[cfg(any(windows, test))]
 mod ltr;
 #[cfg(any(windows, test))]
 mod sample_clock;
