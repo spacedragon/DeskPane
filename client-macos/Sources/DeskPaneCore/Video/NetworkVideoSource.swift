@@ -121,7 +121,11 @@ public final class NetworkVideoSource: VideoSource {
     private var pending = 0
     private var decodePeakUs: UInt64 = 0
     private var queuedEpoch: UInt32?
-    private var decoderEpoch: UInt64?
+    private var decoderEpoch: UInt32?
+    private var checkSessionForIDR = false
+    // Decode queue only. Tests read this after flushAndWait().
+    private(set) var sessionCreations: UInt64 = 0
+    private static let epochMask: UInt32 = 0xff_ffff
     private var needsIDR = true
     // Private bridge frame tags. Only a successful decode establishes slot 0.
     private var hasLTR = false
@@ -129,22 +133,35 @@ public final class NetworkVideoSource: VideoSource {
     private static let useLTR: UInt64 = 1 << 61
     private let queueKey = DispatchSpecificKey<Bool>()
 
-    /// Invalidate queued and in-flight work synchronously, release VT resources
-    /// on its own queue. An IDR may have beaten its control announcement.
+    // Control and media race. Both use the same 24-bit serial number, never
+    // the IDR/LTR bits in the frame tag. Called under stateLock.
+    private func isOlderEpoch(_ epoch: UInt32) -> Bool {
+        guard let queuedEpoch, queuedEpoch != 0, epoch != 0 else { return false }
+        return ((epoch &- queuedEpoch) & Self.epochMask) >= 0x80_0000
+    }
+
+    /// Fence old work immediately, including when the IDR precedes control.
     public func discardNetworkFrames(keeping epoch: UInt32) {
         stateLock.lock()
-        guard isRunning, queuedEpoch != epoch || epoch == 0 else {
-            stateLock.unlock()
-            return
-        }
+        defer { stateLock.unlock() }
+        let epoch = epoch & Self.epochMask
+        guard isRunning, !isOlderEpoch(epoch), queuedEpoch != epoch || epoch == 0 else { return }
         runGeneration &+= 1
-        queuedEpoch = nil
+        queuedEpoch = epoch == 0 ? nil : epoch
         decodeQueue.async { [weak self] in
-            self?.resetDecoderState()
-            self?.needsIDR = true
-            self?.decoderEpoch = nil
+            self?.beginEpoch(epoch == 0 ? nil : epoch)
         }
-        stateLock.unlock()
+    }
+
+    // The serial decoder submits synchronously. Only a healthy HEVC session
+    // can survive until the first AU proves the new picture is independent.
+    private func beginEpoch(_ epoch: UInt32?) {
+        checkSessionForIDR = codec == .hevc && !needsIDR && decompressionSession != nil
+            && (decoderEpoch ?? 0) != 0 && (epoch ?? 0) != 0
+        if !checkSessionForIDR { resetDecoderState() }
+        decoderEpoch = epoch
+        hasLTR = false
+        needsIDR = true
     }
 
     public func takeDecodeMetrics() -> (UInt64, UInt64) {
@@ -230,8 +247,16 @@ public final class NetworkVideoSource: VideoSource {
             stateLock.unlock()
             return false
         }
+        let epoch = frameTag.map { UInt32(truncatingIfNeeded: $0 >> 16) & Self.epochMask }
+        if let epoch, isOlderEpoch(epoch) {
+            stateLock.unlock()
+            return false
+        }
+        if epoch != queuedEpoch {
+            if queuedEpoch != nil { runGeneration &+= 1 }
+            queuedEpoch = epoch
+        }
         pending += 1
-        if let frameTag { queuedEpoch = UInt32(truncatingIfNeeded: frameTag >> 16) }
         let generation = runGeneration
         stateLock.unlock()
         decodeQueue.async { [weak self] in
@@ -242,12 +267,13 @@ public final class NetworkVideoSource: VideoSource {
                 self.stateLock.unlock()
             }
             guard self.isActive(generation: generation) else { return }
-            let epoch = frameTag.map { ($0 >> 16) & 0xff_ffff }
-            if epoch != self.decoderEpoch || (overrideCodec != nil && overrideCodec != self.codec) {
-                self.decoderEpoch = epoch
-                self.codec = overrideCodec ?? self.codec
+            if let overrideCodec, overrideCodec != self.codec {
+                self.codec = overrideCodec
                 self.resetDecoderState()
-                self.needsIDR = true
+            }
+            if epoch != self.decoderEpoch { self.beginEpoch(epoch) }
+            if self.checkSessionForIDR && (!isIdr || (frameTag ?? 0) & (Self.markLTR | Self.useLTR) != 0) {
+                self.resetDecoderState()
             }
             if isIdr { self.hasLTR = false }
             if (frameTag ?? 0) & Self.useLTR != 0 && !self.hasLTR {
@@ -259,8 +285,13 @@ public final class NetworkVideoSource: VideoSource {
                 self.notifyNeedKeyFrame("waiting_idr")
                 return
             }
-            self.decodeAccessUnitOnQueue(annexB: annexB, ptsUs: ptsUs, isIdr: isIdr,
+            let nalus = Self.splitAnnexBNALUs(annexB)
+            let reusing = self.checkSessionForIDR && self.matchesIndependentIDR(nalus)
+            if self.checkSessionForIDR && !reusing { self.resetDecoderState() }
+            self.checkSessionForIDR = false
+            self.decodeAccessUnitOnQueue(nalus: nalus, ptsUs: ptsUs, isIdr: isIdr,
                 generation: generation, frameTag: frameTag, queuedNs: queuedNs)
+            if reusing && self.needsIDR { self.resetDecoderState() }
         }
         return true
     }
@@ -286,6 +317,7 @@ public final class NetworkVideoSource: VideoSource {
         let callback: ((VideoSignalState) -> Void)?
         stateLock.lock()
         isRunning = false
+        queuedEpoch = nil
         runGeneration &+= 1
         if notifySignalState && _currentSignalState != .idle {
             _currentSignalState = .idle
@@ -295,18 +327,10 @@ public final class NetworkVideoSource: VideoSource {
         }
         stateLock.unlock()
 
-        // Capture session synchronously if not already on decodeQueue so deinit leaves no live VT session.
+        // Release resources synchronously so deinit leaves no live VT session.
         let invalidateBlock = {
-            if let session = self.decompressionSession {
-                VTDecompressionSessionWaitForAsynchronousFrames(session)
-                VTDecompressionSessionInvalidate(session)
-                self.decompressionSession = nil
-            }
-            self.formatDescription = nil
-            self.vps = nil
-            self.sps = nil
-            self.pps = nil
-            self.activeDimensions = nil
+            self.resetDecoderState()
+            self.decoderEpoch = nil
         }
         if DispatchQueue.getSpecific(key: queueKey) == true {
             invalidateBlock()
@@ -317,6 +341,8 @@ public final class NetworkVideoSource: VideoSource {
     }
 
     private func resetDecoderState() {
+        checkSessionForIDR = false
+        needsIDR = true
         hasLTR = false
         if let session = decompressionSession {
             VTDecompressionSessionWaitForAsynchronousFrames(session)
@@ -397,13 +423,38 @@ public final class NetworkVideoSource: VideoSource {
         return nalus
     }
 
+    // Require all three matching in-band parameter sets and only IDR slices.
+    // CRA pictures and partial configurations keep the cold path.
+    private func matchesIndependentIDR(_ nalus: [Data]) -> Bool {
+        guard let vps, let sps, let pps else { return false }
+        let expected = [vps, sps, pps]
+        var sets = 0
+        var idr: UInt8?
+        for nalu in nalus {
+            guard nalu.count >= 3, nalu[0] & 0x81 == 0, nalu[1] == 1 else { return false }
+            let type = (nalu[0] >> 1) & 63
+            switch type {
+            case 32...34:
+                guard idr == nil, sets < expected.count,
+                      Int(type) == 32 + sets, nalu == expected[sets] else { return false }
+                sets += 1
+            case 19, 20:
+                let firstSlice = nalu[2] & 0x80 != 0
+                guard sets == 3, firstSlice == (idr == nil), idr == nil || idr == type else { return false }
+                idr = type
+            case 35, 39, 40: continue
+            default: return false
+            }
+        }
+        return idr != nil
+    }
+
     private func decodeAccessUnitOnQueue(
-        annexB: Data,
+        nalus: [Data],
         ptsUs: UInt64,
         isIdr: Bool,
         generation: UInt64, frameTag: UInt64?, queuedNs: UInt64
     ) {
-        let nalus = Self.splitAnnexBNALUs(annexB)
         guard !nalus.isEmpty else { recordDroppedFrame(); return }
         if needsIDR {
             let randomAccess = nalus.contains { nalu in
@@ -716,6 +767,7 @@ public final class NetworkVideoSource: VideoSource {
 
         formatDescription = validDesc
         decompressionSession = validSession
+        sessionCreations &+= 1
         let dims = CMVideoFormatDescriptionGetDimensions(validDesc)
         activeDimensions = VideoDimensions(width: Int(dims.width), height: Int(dims.height))
         Self.logger.info(
@@ -801,7 +853,7 @@ public final class NetworkVideoSource: VideoSource {
             captureHostTimeNs: nowNs,
             dimensions: dims
         )
-        frameCallback?(frame)
+        if isActive(generation: generation) { frameCallback?(frame) }
     }
 
     private func recordDroppedFrame() {
