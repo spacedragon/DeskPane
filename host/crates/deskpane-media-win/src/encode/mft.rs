@@ -14,7 +14,7 @@ use windows::Win32::Media::MediaFoundation::{
     IMFShutdown, IMFTransform, MEError, METransformHaveOutput, METransformNeedInput,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
-    MFASYNC_CALLBACK_QUEUE_MULTITHREADED, MFASYNC_FAST_IO_PROCESSING_CALLBACK,
+    MFASYNC_CALLBACK_QUEUE_MULTITHREADED,
     MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -60,12 +60,11 @@ struct MftEventCallback {
 
 impl IMFAsyncCallback_Impl for MftEventCallback_Impl {
     fn GetParameters(&self, pdwflags: *mut u32, pdwqueue: *mut u32) -> windows::core::Result<()> {
-        // `Invoke` only pushes into a mutex + condvar with zero MF re-entry or
-        // I/O, so mark it fast-IO on the multithreaded queue to avoid standard
-        // serial queue jitter.
+        // GetParameters permits FAST_IO only on the IO and TIMER queues.
+        // Use normal callback flags on the multithreaded work queue.
         if !pdwflags.is_null() {
             unsafe {
-                *pdwflags = MFASYNC_FAST_IO_PROCESSING_CALLBACK;
+                *pdwflags = 0;
             }
         }
         if !pdwqueue.is_null() {
@@ -80,6 +79,15 @@ impl IMFAsyncCallback_Impl for MftEventCallback_Impl {
         self.state.deliver(pasyncresult.cloned());
         Ok(())
     }
+}
+
+#[test]
+fn mft_callback_uses_normal_flags_on_the_multithreaded_queue() {
+    let (_waiter, state) = AsyncWaiter::new();
+    let callback: IMFAsyncCallback = MftEventCallback { state }.into();
+    let (mut flags, mut queue) = (u32::MAX, 0);
+    unsafe { callback.GetParameters(&mut flags, &mut queue) }.unwrap();
+    assert_eq!((flags, queue), (0, MFASYNC_CALLBACK_QUEUE_MULTITHREADED));
 }
 
 struct MfGuard(bool);
@@ -1038,7 +1046,8 @@ impl MftHardwareEncoder {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
         let mut seen = 0u32;
         loop {
-            if frames.len() >= 8 || seen >= 64 {
+            // Ready events can bypass the condition-variable timeout.
+            if std::time::Instant::now() >= deadline || frames.len() >= 8 || seen >= 64 {
                 return Err(EncodeError::Backend(
                     "MFT output stalled or excessive backlog".into(),
                 ));
