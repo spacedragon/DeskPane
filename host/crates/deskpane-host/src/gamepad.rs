@@ -69,23 +69,53 @@ impl Link {
     }
 }
 
+/// Names one claim of one session. Never used again, not even by a later
+/// session of the same client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Claim(u64);
+
+struct Owner {
+    claim: Claim,
+    client_id: String,
+    open: Open,
+}
+
 /// The one virtual gamepad of a Host. It belongs to the desktop session that
 /// claimed it. The Host can take it away without waiting for that session.
 #[derive(Default)]
 pub(crate) struct Pad {
-    owner: Option<(String, Open)>,
+    owner: Option<Owner>,
+    claims: u64,
     worker: Option<(Arc<Link>, JoinHandle<()>)>,
     retry: Option<Instant>,
 }
 
 impl Pad {
-    pub fn claim(&mut self, client_id: &str, open: Open) {
+    pub fn claim(&mut self, client_id: &str, open: Open) -> Claim {
         self.reset();
-        self.owner = Some((client_id.into(), open));
+        self.claims += 1;
+        let claim = Claim(self.claims);
+        self.owner = Some(Owner {
+            claim,
+            client_id: client_id.into(),
+            open,
+        });
+        claim
     }
 
-    /// Ends the claim. Later updates do nothing until a session claims again.
-    pub fn release(&mut self) {
+    fn owned_by(&self, claim: Claim) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner.claim == claim)
+    }
+
+    /// Ends this claim, if it is still the current one. Later updates do
+    /// nothing until a session claims again.
+    pub fn release(&mut self, claim: Claim) {
+        if self.owned_by(claim) {
+            self.end();
+        }
+    }
+
+    fn end(&mut self) {
         self.owner = None;
         self.reset();
     }
@@ -95,8 +125,8 @@ impl Pad {
     }
 
     pub fn revoke(&mut self, client_id: &str) {
-        if self.owner.as_ref().is_some_and(|(id, _)| id == client_id) {
-            self.release();
+        if self.owner.as_ref().is_some_and(|owner| owner.client_id == client_id) {
+            self.end();
         }
     }
 
@@ -111,12 +141,14 @@ impl Pad {
         }
     }
 
-    pub fn update(&mut self, next: Option<Snapshot>) {
+    /// `None` unplugs the device. Does nothing for any but the current claim.
+    pub fn update(&mut self, claim: Claim, next: Option<Snapshot>) {
+        let Some(owner) = self.owner.as_ref().filter(|owner| owner.claim == claim) else {
+            return;
+        };
+        let open = owner.open.clone();
         let Some(next) = next else {
             return self.reset();
-        };
-        let Some((_, open)) = &self.owner else {
-            return;
         };
         if let Some((link, worker)) = &self.worker {
             let mut slot = link.slot.lock().unwrap();
@@ -139,7 +171,7 @@ impl Pad {
         }
         self.retry = Some(Instant::now() + Duration::from_secs(2));
         link.slot.lock().unwrap().next = Some(next);
-        let (shared, open) = (link.clone(), open.clone());
+        let shared = link.clone();
         // Driver setup may block. Never block the session on it.
         self.worker = std::thread::Builder::new()
             .name("gamepad".into())
@@ -277,6 +309,9 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{self, Receiver};
 
+    /// The one that `pad` makes.
+    const CLAIM: Claim = Claim(1);
+
     #[derive(Debug, PartialEq)]
     enum Event {
         Opening,
@@ -305,7 +340,7 @@ mod tests {
             }))
         });
         let mut pad = Pad::default();
-        pad.claim("one", open);
+        assert_eq!(pad.claim("one", open), CLAIM);
         (pad, rx)
     }
 
@@ -335,7 +370,7 @@ mod tests {
     fn slow_setup_discards_a_press_that_expired_meanwhile() {
         let permit = Permit::confirmed();
         let (mut pad, rx) = pad(|| std::thread::sleep(LIFETIME + Duration::from_millis(50)));
-        pad.update(held(1, Instant::now(), &permit));
+        pad.update(CLAIM, held(1, Instant::now(), &permit));
         assert_eq!(next(&rx), Event::Opening);
         assert_eq!(next(&rx), Event::Unplugged);
     }
@@ -345,7 +380,7 @@ mod tests {
         let permit = Permit::confirmed();
         let (mut pad, rx) = pad(|| std::thread::sleep(Duration::from_millis(300)));
         let received = Instant::now();
-        pad.update(held(1, received, &permit));
+        pad.update(CLAIM, held(1, received, &permit));
         assert_eq!(next(&rx), Event::Opening);
         assert_eq!(next(&rx), Event::Sent(1));
         assert_eq!(next(&rx), Event::Unplugged);
@@ -360,12 +395,12 @@ mod tests {
         let permit = Permit::confirmed();
         let (mut pad, rx) = pad(ready);
         let stale = Instant::now().checked_sub(LIFETIME).unwrap();
-        pad.update(held(1, stale, &permit));
+        pad.update(CLAIM, held(1, stale, &permit));
         assert_eq!(next(&rx), Event::Opening);
         for buttons in 2..40 {
-            pad.update(held(buttons, stale, &permit));
+            pad.update(CLAIM, held(buttons, stale, &permit));
         }
-        pad.update(held(40, Instant::now(), &permit));
+        pad.update(CLAIM, held(40, Instant::now(), &permit));
         go.send(()).unwrap();
         assert_eq!(next(&rx), Event::Sent(40));
     }
@@ -375,16 +410,16 @@ mod tests {
         let (go, ready) = blocked();
         let permit = Permit::confirmed();
         let (mut pad, rx) = pad(ready);
-        pad.update(held(1, Instant::now(), &permit));
+        pad.update(CLAIM, held(1, Instant::now(), &permit));
         assert_eq!(next(&rx), Event::Opening);
         pad.revoke("two");
         assert!(pad.owner.is_some(), "another device was revoked");
         pad.revoke("one");
-        pad.update(held(2, Instant::now(), &permit));
+        pad.update(CLAIM, held(2, Instant::now(), &permit));
         go.send(()).unwrap();
         assert_eq!(next(&rx), Event::Unplugged);
         std::thread::sleep(Duration::from_millis(250));
-        pad.update(held(3, Instant::now(), &permit));
+        pad.update(CLAIM, held(3, Instant::now(), &permit));
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
 
@@ -393,18 +428,18 @@ mod tests {
         let (go, ready) = blocked();
         let permit = Permit::confirmed();
         let (mut pad, rx) = pad(ready);
-        pad.update(held(1, Instant::now(), &permit));
+        pad.update(CLAIM, held(1, Instant::now(), &permit));
         assert_eq!(next(&rx), Event::Opening);
         pad.reset();
         std::thread::sleep(Duration::from_millis(250));
         // The first setup still blocks, so this must not start another one.
-        pad.update(held(2, Instant::now(), &permit));
+        pad.update(CLAIM, held(2, Instant::now(), &permit));
         go.send(()).unwrap();
         assert_eq!(next(&rx), Event::Unplugged);
         go.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            pad.update(held(3, Instant::now(), &permit));
+            pad.update(CLAIM, held(3, Instant::now(), &permit));
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(event) => break assert_eq!(event, Event::Opening),
                 Err(_) => assert!(Instant::now() < deadline),
@@ -422,19 +457,19 @@ mod tests {
         let (go, ready) = blocked();
         let old = Permit::confirmed();
         let (mut pad, rx) = pad(ready);
-        pad.update(held(1, Instant::now(), &old));
+        pad.update(CLAIM, held(1, Instant::now(), &old));
         assert_eq!(next(&rx), Event::Opening);
         old.switch_desktop(8);
         // Neither the queued press nor a late one for the old desktop.
-        pad.update(held(2, Instant::now(), &old));
+        pad.update(CLAIM, held(2, Instant::now(), &old));
         go.send(()).unwrap();
         assert_eq!(next(&rx), Event::Unplugged);
         std::thread::sleep(Duration::from_millis(50));
         pad.retry = None;
-        pad.update(held(3, Instant::now(), &old));
+        pad.update(CLAIM, held(3, Instant::now(), &old));
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         go.send(()).unwrap();
-        pad.update(held(4, Instant::now(), &Permit::confirmed()));
+        pad.update(CLAIM, held(4, Instant::now(), &Permit::confirmed()));
         assert_eq!(next(&rx), Event::Opening);
         assert_eq!(next(&rx), Event::Sent(4));
     }
@@ -443,7 +478,7 @@ mod tests {
     fn a_desktop_switch_unplugs_a_held_press_without_the_session() {
         let permit = Permit::confirmed();
         let (mut pad, rx) = pad(|| ());
-        pad.update(held(1, Instant::now(), &permit));
+        pad.update(CLAIM, held(1, Instant::now(), &permit));
         assert_eq!(next(&rx), Event::Opening);
         assert_eq!(next(&rx), Event::Sent(1));
         let switched = Instant::now();
@@ -461,5 +496,37 @@ mod tests {
         link.slot.lock().unwrap().next = held(1, Instant::now(), &ended);
         let open: Open = Arc::new(|| Ok(Box::new(|_| panic!("applied"))));
         run(&link, &open).unwrap();
+    }
+
+    #[test]
+    fn a_previous_session_neither_drives_nor_unplugs_the_newly_claimed_device() {
+        let permit = Permit::confirmed();
+        let (mut pad, first) = pad(|| ());
+        pad.update(CLAIM, held(1, Instant::now(), &permit));
+        assert_eq!(next(&first), Event::Opening);
+        assert_eq!(next(&first), Event::Sent(1));
+        // The same client again, so that its name cannot tell them apart.
+        let (mut other, second) = self::pad(|| ());
+        let open = other.owner.take().unwrap().open;
+        let claim = pad.claim("one", open);
+        assert_eq!(next(&first), Event::Unplugged);
+        // The old session can neither plug the new device in nor reach it.
+        pad.retry = None;
+        pad.update(CLAIM, held(2, Instant::now(), &permit));
+        assert!(second.recv_timeout(Duration::from_millis(50)).is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while second.try_recv() != Ok(Event::Opening) {
+            assert!(Instant::now() < deadline);
+            pad.update(claim, held(3, Instant::now(), &permit));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(next(&second), Event::Sent(3));
+        pad.update(CLAIM, held(4, Instant::now(), &permit));
+        pad.update(CLAIM, None);
+        pad.release(CLAIM);
+        pad.update(claim, held(5, Instant::now(), &permit));
+        // The loop may have sent the same press once more.
+        let event = std::iter::from_fn(|| Some(next(&second))).find(|e| *e != Event::Sent(3));
+        assert_eq!(event, Some(Event::Sent(5)));
     }
 }

@@ -1085,6 +1085,8 @@ async fn handle_control_session<S>(
         held: InputStateTracker,
         /// The video input token that everything held was accepted with.
         input_epoch: Option<u32>,
+        /// This session's own claim, if it may use the gamepad.
+        gamepad: Option<crate::gamepad::Claim>,
         active_video: Option<ActiveVideoStream>,
         active_audio: Option<ActiveAudioStream>,
     }
@@ -1099,7 +1101,9 @@ async fn handle_control_session<S>(
             if let Some(bridge) = &self.runtime.service_clipboard {
                 bridge.requested(false);
             }
-            self.runtime.gamepad.lock().unwrap().release();
+            if let Some(claim) = self.gamepad {
+                self.runtime.gamepad.lock().unwrap().release(claim);
+            }
             self.held.release_all(self.desktop.as_ref());
             #[cfg(target_os = "linux")]
             self.runtime.end_linux_share(None);
@@ -1122,7 +1126,9 @@ async fn handle_control_session<S>(
 
         /// Releases everything this session holds down, on every device.
         fn release_input(&mut self) -> usize {
-            self.runtime.gamepad.lock().unwrap().reset();
+            if let Some(claim) = self.gamepad {
+                self.runtime.gamepad.lock().unwrap().update(claim, None);
+            }
             self.held.release_all(self.desktop.as_ref())
         }
 
@@ -1139,6 +1145,7 @@ async fn handle_control_session<S>(
         desktop: runtime.desktop.clone(),
         held: InputStateTracker::default(),
         input_epoch: None,
+        gamepad: None,
         active_video: None,
         active_audio: None,
     };
@@ -1221,21 +1228,21 @@ async fn handle_control_session<S>(
                 .ok()
         });
     let mut last_app = None;
-    let gamepad = {
+    slot_guard.gamepad = {
         let mut st = runtime.state.lock().await;
         let allowed = independent
             && hello.capabilities.gamepad
             && paired(&mut st, &hello).is_some_and(|c| c.gamepad_enabled);
         match &runtime.gamepad_source {
             Some(open) if allowed => {
-                runtime.gamepad.lock().unwrap().claim(&hello.client_id, open.clone());
-                true
+                let mut pad = runtime.gamepad.lock().unwrap();
+                Some(pad.claim(&hello.client_id, open.clone()))
             }
-            _ => false,
+            _ => None,
         }
     };
     let negotiated_caps = Capabilities {
-        gamepad,
+        gamepad: slot_guard.gamepad.is_some(),
         app_scene: preferences.is_some(),
         host_scene,
         pcm_s16le: pcm,
@@ -1400,7 +1407,8 @@ async fn handle_control_session<S>(
                             MessageBody::VideoPresented(ack) if visibility => {
                                 if let Some(video) = &slot_guard.active_video { video.ack(ack); }
                             }
-                            MessageBody::Gamepad(report) if gamepad => {
+                            MessageBody::Gamepad(report) => {
+                                let Some(claim) = slot_guard.gamepad else { continue };
                                 // Held until the update is handed over, so that a
                                 // withdrawal comes either before or after it.
                                 let mut st = runtime.state.lock().await;
@@ -1416,7 +1424,7 @@ async fn handle_control_session<S>(
                                 let next = report.state.zip(permit).map(|(state, permit)| {
                                     crate::gamepad::Snapshot { state, received: last_activity, permit }
                                 });
-                                runtime.gamepad.lock().unwrap().update(next);
+                                runtime.gamepad.lock().unwrap().update(claim, next);
                             }
                             MessageBody::InputEvent(ev) => {
                                 if last_input.is_some_and(|last| ev.seq <= last) { continue; }
