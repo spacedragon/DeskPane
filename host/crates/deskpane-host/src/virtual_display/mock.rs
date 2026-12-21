@@ -48,9 +48,15 @@ pub struct State {
     pub connects_on_pause: Option<Output>,
     /// Windows refuses to mirror the main display.
     pub refuses_mirror: bool,
-    /// Mirroring moves the other displays, as Windows does when it picks a
-    /// common mode for all of them.
+    /// Mirroring would change the other displays, as Windows does when it
+    /// picks a common mode for all of them. The backend puts them back.
     pub mirror_moves_others: bool,
+    /// Mirroring changes only the scale of the other displays, too late for
+    /// the backend to notice. Extending gives it back.
+    pub mirror_scales_others: bool,
+    /// Mirroring changes the other displays and the backend cannot put them
+    /// back.
+    pub restore_fails: bool,
     /// The next this many attempts to stop the adapter fail.
     pub fail_disable: u32,
     /// Calls to `set_enabled`, for assertions.
@@ -73,6 +79,7 @@ impl Default for State {
                 width: 3840,
                 height: 2160,
                 refresh_millihz: 60_000,
+                scale: 150,
                 primary: true,
                 cloned: false,
             }],
@@ -90,6 +97,8 @@ impl Default for State {
             connects_on_pause: None,
             refuses_mirror: false,
             mirror_moves_others: false,
+            mirror_scales_others: false,
+            restore_fails: false,
             fail_disable: 0,
             toggles: Vec::new(),
             layouts: Vec::new(),
@@ -116,6 +125,7 @@ impl State {
                 width: 1024,
                 height: 768,
                 refresh_millihz: 60_000,
+                scale: 150,
                 primary: true,
                 cloned: false,
             }],
@@ -144,6 +154,7 @@ impl State {
             width: 1920,
             height: 1080,
             refresh_millihz: 60_000,
+            scale: 100,
             primary: self.becomes_primary || alone,
             cloned: false,
         });
@@ -284,14 +295,25 @@ impl Backend for MockBackend {
                 let Some(main) = main.filter(|_| !s.refuses_mirror) else {
                     return Err(Failure::new(reason::FAILED, "SetDisplayConfig refused the clone path"));
                 };
-                if s.mirror_moves_others {
+                // Measured with an 800x600 virtual display: Windows shrank
+                // the main display to a size both support.
+                let fits = s.ours.as_ref().is_some_and(|o| (o.width, o.height) == (main.width, main.height));
+                if s.restore_fails {
                     for o in &mut s.physical {
-                        o.width = 1920;
-                        o.height = 1080;
+                        (o.width, o.height, o.scale) = (1280, 720, 100);
+                    }
+                    return Err(Failure::new(reason::RESTORE_FAILED, "other displays changed and are not as before"));
+                }
+                if s.mirror_moves_others || !fits {
+                    return Err(Failure::new(reason::FAILED, "the layout would change other displays"));
+                }
+                if s.mirror_scales_others {
+                    for o in &mut s.physical {
+                        o.scale = 100;
                     }
                 }
                 let o = s.ours.as_mut().expect("ours");
-                // The source of the main display, so its name and mode.
+                // One monitor to applications, under the main display's name.
                 o.id = main.id.clone();
                 (o.x, o.y, o.width, o.height) = (main.x, main.y, main.width, main.height);
                 o.primary = true;
@@ -303,6 +325,11 @@ impl Backend for MockBackend {
                 }
                 let id = format!("DISPLAY{}", s.next_gdi);
                 s.next_gdi += 11;
+                if s.mirror_scales_others {
+                    for o in &mut s.physical {
+                        o.scale = 150;
+                    }
+                }
                 let x = s.right_edge();
                 let o = s.ours.as_mut().expect("ours");
                 o.id = id;

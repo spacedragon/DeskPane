@@ -703,6 +703,10 @@ message!(remote_paused_input(reason: Display),
     "The remote side paused keyboard and mouse control ({reason})",
     "远端暂停了键鼠控制 ({reason})",
     "遠端暫停了鍵盤與滑鼠控制（{reason}）");
+message!(displays_changed_input_paused,
+    "The displays on the Host changed. Click the picture if keyboard and mouse do not resume.",
+    "主机的屏幕发生变化。如果键鼠没有自动恢复，请点击画面。",
+    "主機的螢幕發生變化。如果鍵盤與滑鼠沒有自動恢復，請點擊畫面。");
 message!(update_host_for_control,
     "Update the Host before using control with network video",
     "请更新主机端后再使用网络画面控制",
@@ -3195,6 +3199,10 @@ message!(vd_mirror_unavailable,
     "Windows could not mirror the main display without changing it, so the virtual display extends the desktop instead.",
     "Windows 无法在不改动主屏的情况下复制主屏，虚拟副屏已改为扩展桌面。",
     "Windows 無法在不變更主螢幕的情況下複製主螢幕，虛擬副螢幕已改為延伸桌面。");
+message!(vd_restore_failed,
+    "Mirroring changed another display and Windows did not restore it completely. Check the display settings on the Host. The virtual display extends the desktop.",
+    "复制时其他屏幕的设置被改动，Windows 未能完全恢复。请检查主机的显示设置。虚拟副屏已改为扩展桌面。",
+    "複製時其他螢幕的設定遭到變更，Windows 未能完全恢復。請檢查主機的顯示設定。虛擬副螢幕已改為延伸桌面。");
 message!(vd_timeout,
     "The virtual display did not appear in time.",
     "虚拟副屏未能及时出现。",

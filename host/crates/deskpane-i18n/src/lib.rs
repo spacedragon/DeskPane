@@ -207,6 +207,7 @@ impl Language {
             "deskpane:vd_mode_unsupported" => self.vd_mode_unsupported(),
             "deskpane:vd_mode_failed" => self.vd_mode_failed(),
             "deskpane:vd_mirror_unavailable" => self.vd_mirror_unavailable(),
+            "deskpane:vd_restore_failed" => self.vd_restore_failed(),
             "deskpane:vd_timeout" => self.vd_timeout(),
             "deskpane:vd_detached" => self.vd_detached(),
             "deskpane:vd_in_use" => self.vd_in_use(),

@@ -22,6 +22,7 @@ fn monitor() -> Output {
         width: 3840,
         height: 2160,
         refresh_millihz: 60_000,
+        scale: 150,
         primary: true,
         cloned: false,
     }
@@ -581,6 +582,7 @@ fn shared() -> MockBackend {
             width: 2560,
             height: 1440,
             refresh_millihz: 60_000,
+            scale: 100,
             primary: false,
             cloned: false,
         });
@@ -717,7 +719,9 @@ fn mirroring_is_the_default_and_never_changes_the_main_display() {
     assert_eq!(s.requested, Some(DisplayMode::new(2560, 1440, 120)));
     assert_eq!((s.actual.unwrap().width, s.actual.unwrap().height), (3840, 2160));
     assert_eq!(mock.state().physical, before);
-    assert!(mock.state().mode_sets.is_empty(), "no mode is set on a shared source");
+    // Windows would shrink the main display to the size of a smaller virtual
+    // one, so that takes the main display's size first. Nothing else is set.
+    assert_eq!(mock.state().mode_sets, vec![("DISPLAY46".into(), DisplayMode::new(3840, 2160, 60))]);
 }
 
 #[test]
@@ -747,11 +751,13 @@ fn switching_between_mirror_and_extend_applies_the_chosen_mode_only_when_extendi
 
 #[test]
 fn a_mirror_windows_refuses_or_that_changes_other_displays_extends_instead() {
-    for fault in ["refused", "moves"] {
+    for fault in ["refused", "moves", "scales"] {
         let mock = MockBackend::with(|s| match fault {
             "refused" => s.refuses_mirror = true,
-            _ => s.mirror_moves_others = true,
+            "moves" => s.mirror_moves_others = true,
+            _ => s.mirror_scales_others = true,
         });
+        let before = physical_before(&mock);
         let mut m = manager(&mock);
         let mode = DisplayMode::new(2560, 1440, 120);
         let s = mirror(&mut m, mode);
@@ -759,6 +765,93 @@ fn a_mirror_windows_refuses_or_that_changes_other_displays_extends_instead() {
         assert_eq!(s.layout, Some(VirtualDisplayLayout::Extend), "{fault}");
         assert_eq!(s.reason.as_deref(), Some(reason::MIRROR_UNAVAILABLE), "{fault}");
         assert!(s.actual.unwrap().matches(&mode), "{fault}");
+        assert_eq!(mock.state().physical, before, "{fault}");
+    }
+}
+
+#[test]
+fn another_display_that_could_not_be_put_back_is_reported() {
+    let mock = MockBackend::with(|s| s.restore_fails = true);
+    let mut m = manager(&mock);
+    let mode = DisplayMode::new(2560, 1440, 120);
+    let s = mirror(&mut m, mode);
+    assert_eq!((s.state, s.layout), (VirtualDisplayState::Active, Some(VirtualDisplayLayout::Extend)), "{s:?}");
+    assert_eq!(s.reason.as_deref(), Some(reason::RESTORE_FAILED));
+}
+
+#[test]
+fn mirroring_a_main_display_of_an_unusual_size_adds_that_size_or_extends() {
+    for owned_config in [true, false] {
+        let mock = MockBackend::with(|s| {
+            s.owned_config = owned_config;
+            (s.physical[0].width, s.physical[0].height) = (3440, 1440);
+        });
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        let mode = DisplayMode::new(1920, 1080, 60);
+        let s = mirror(&mut m, mode);
+        assert_eq!(s.state, VirtualDisplayState::Active, "{s:?}");
+        let expected = if owned_config {
+            (Some(VirtualDisplayLayout::Mirror), None)
+        } else {
+            // Another program's configuration is never changed.
+            (Some(VirtualDisplayLayout::Extend), Some(reason::MIRROR_UNAVAILABLE))
+        };
+        assert_eq!((s.layout, s.reason.as_deref()), expected);
+        assert_eq!(mock.state().physical, before);
+    }
+}
+
+#[test]
+fn why_it_does_not_mirror_is_still_said_after_a_mode_was_added() {
+    let mock = MockBackend::with(|s| {
+        s.owned_config = true;
+        s.refuses_mirror = true;
+    });
+    let mut m = manager(&mock);
+    let mode = DisplayMode::new(3440, 1440, 100);
+    let s = mirror(&mut m, mode);
+    assert_eq!(s.layout, Some(VirtualDisplayLayout::Extend), "{s:?}");
+    assert!(s.actual.unwrap().matches(&mode));
+    assert_eq!(s.reason.as_deref(), Some(reason::MIRROR_UNAVAILABLE));
+}
+
+#[test]
+fn a_restart_that_fails_while_preparing_to_mirror_leaves_nothing_behind() {
+    let mock = owned();
+    let mut m = manager(&mock);
+    let t = Instant::now();
+    m.request("mac", Some(DisplayMode::new(1920, 1080, 60)), t);
+    {
+        let mut s = mock.state();
+        (s.physical[0].width, s.physical[0].height) = (3440, 1440);
+        s.never_appears = true;
+    }
+    let s = mirror(&mut m, DisplayMode::new(1920, 1080, 60));
+    assert_eq!((s.state, s.display_id), (VirtualDisplayState::Failed, None));
+    assert!(!mock.state().enabled);
+    assert_eq!(m.owner(), None);
+}
+
+#[test]
+fn a_mirroring_display_goes_like_any_other() {
+    let t = Instant::now();
+    let mode = DisplayMode::new(2560, 1440, 120);
+    for how in ["removed", "released", "shutdown"] {
+        let mock = owned();
+        let before = physical_before(&mock);
+        let mut m = manager(&mock);
+        assert_eq!(mirror(&mut m, mode).layout, Some(VirtualDisplayLayout::Mirror));
+        match how {
+            "removed" => assert_eq!(m.request("mac", None, t).state, VirtualDisplayState::Off),
+            "released" => {
+                m.release("mac", t);
+                assert_eq!(m.tick(t + GRACE).unwrap().state, VirtualDisplayState::Off);
+            }
+            _ => m.shutdown(),
+        }
+        assert!(!mock.state().enabled, "{how}");
+        assert_eq!(mock.state().physical, before, "{how}");
     }
 }
 

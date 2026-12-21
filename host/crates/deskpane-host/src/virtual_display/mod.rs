@@ -45,6 +45,9 @@ pub mod reason {
     /// Windows could not mirror the main display without changing it, so the
     /// display extends the desktop instead.
     pub const MIRROR_UNAVAILABLE: &str = "deskpane:vd_mirror_unavailable";
+    /// Trying to mirror changed another display, and Windows did not take the
+    /// previous configuration back completely.
+    pub const RESTORE_FAILED: &str = "deskpane:vd_restore_failed";
     /// Windows took the display off the desktop. It stays added and is shown
     /// again as soon as Windows puts it back.
     pub const DETACHED: &str = "deskpane:vd_detached";
@@ -95,6 +98,9 @@ pub enum Adapter {
     Enabled,
 }
 
+/// See `Output::placement`.
+pub(crate) type Placement<'a> = (&'a str, i32, i32, u32, u32, u32, u32, bool);
+
 /// One active display path, read back from Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -111,8 +117,10 @@ pub struct Output {
     pub width: u32,
     pub height: u32,
     pub refresh_millihz: u32,
+    /// The size of text and apps, in percent. 0 if unknown.
+    pub scale: u32,
     pub primary: bool,
-    /// Shares its source with another path, so it mirrors a display.
+    /// Shows the same picture as another path, so it mirrors a display.
     pub cloned: bool,
 }
 
@@ -134,7 +142,7 @@ impl Output {
     }
 
     /// Everything the user would notice if it changed.
-    fn placement(&self) -> (&str, i32, i32, u32, u32, u32, bool) {
+    fn placement(&self) -> Placement<'_> {
         (
             self.device_path.as_str(),
             self.x,
@@ -142,6 +150,7 @@ impl Output {
             self.width,
             self.height,
             self.refresh_millihz,
+            self.scale,
             self.primary,
         )
     }
@@ -162,8 +171,10 @@ pub trait Backend: Send {
     fn set_mode(&mut self, id: &str, mode: DisplayMode) -> Result<(), Failure>;
     /// Lets DeskPane's display mirror the main display, or gives it its own
     /// part of the desktop to the right of the others. Every other display
-    /// keeps its mode and position: Windows is asked to refuse rather than
-    /// adjust them. Not saved for later.
+    /// keeps its mode, position and scale: if Windows changes one anyway, the
+    /// previous configuration is put back and this fails. To mirror, the
+    /// display must have the size of the main display already. Not saved for
+    /// later.
     fn set_layout(&mut self, layout: VirtualDisplayLayout) -> Result<(), Failure>;
     /// Adds a mode to the driver configuration, but only if DeskPane created
     /// that configuration and nobody changed it since. `Ok(false)` otherwise.
@@ -303,7 +314,7 @@ pub fn alone(all: &[Output]) -> bool {
 }
 
 /// The other displays as the user sees them, in a fixed order.
-pub(crate) fn placements(all: &[Output]) -> Vec<(&str, i32, i32, u32, u32, u32, bool)> {
+pub(crate) fn placements(all: &[Output]) -> Vec<Placement<'_>> {
     let mut p: Vec<_> = all.iter().filter(|o| !o.ours && o.is_monitor()).map(Output::placement).collect();
     p.sort();
     p
@@ -507,7 +518,7 @@ impl Manager {
         if let Err(f) = self.wait_for_output() {
             return Err(undo(self, f, Vec::new()));
         }
-        let (mut output, mut note) = match self.arrange(layout) {
+        let (mut output, note) = match self.arrange(layout) {
             Ok(r) => r,
             Err(f) => return Err(undo(self, f, Vec::new())),
         };
@@ -521,20 +532,12 @@ impl Manager {
                     Ok(true) => {
                         tracing::info!(%mode, "restarting the virtual display to offer a new mode");
                         let restarted = self
-                            .backend
-                            .set_enabled(false)
-                            .and_then(|()| self.backend.set_enabled(true))
-                            .and_then(|()| self.wait_for_output())
-                            .and_then(|_| self.arrange(VirtualDisplayLayout::Extend));
-                        (output, note) = match restarted {
-                            Ok(r) => r,
-                            Err(f) => {
-                                // The display of an earlier request is gone now too.
-                                if !created {
-                                    self.teardown_or_retry();
-                                }
-                                return Err(undo(self, f, Vec::new()));
-                            }
+                            .restart()
+                            .and_then(|()| self.arrange(VirtualDisplayLayout::Extend));
+                        // Why it does not mirror still holds.
+                        output = match restarted {
+                            Ok((o, _)) => o,
+                            Err(f) => return Err(undo(self, f, Vec::new())),
                         };
                         offered = self.backend.modes(&output.id).unwrap_or_default();
                     }
@@ -595,38 +598,100 @@ impl Manager {
         Ok(s)
     }
 
+    /// Restarts the adapter so that it offers a mode just added. If that
+    /// fails, the display is gone, also one of an earlier request.
+    fn restart(&mut self) -> Result<(), Failure> {
+        let restarted = self
+            .backend
+            .set_enabled(false)
+            .and_then(|()| self.backend.set_enabled(true))
+            .and_then(|()| self.wait_for_output());
+        if restarted.is_err() {
+            self.teardown_or_retry();
+        }
+        restarted.map(|_| ())
+    }
+
     /// Puts the display in `layout` where possible. Mirroring needs another
     /// display, and must leave every other display as it was: if Windows
     /// changed one, the display extends the desktop instead. Returns the
     /// display and why it does not mirror as asked, if so.
     fn arrange(&mut self, layout: VirtualDisplayLayout) -> Result<(Output, Option<&'static str>), Failure> {
-        let mut note = None;
         let all = self.backend.outputs()?;
-        if layout == VirtualDisplayLayout::Mirror && !alone(&all) {
-            if all.iter().any(|o| o.ours && o.cloned) {
-                return self.ours().map(|o| (o, None));
-            }
-            let before: Vec<_> = placements(&all).into_iter().map(|p| format!("{p:?}")).collect();
-            match self.backend.set_layout(VirtualDisplayLayout::Mirror) {
-                Ok(()) => {
-                    let after = self.backend.outputs()?;
-                    let now: Vec<_> = placements(&after).into_iter().map(|p| format!("{p:?}")).collect();
-                    let mirrored = after.iter().any(|o| o.ours && o.cloned);
-                    if before == now && mirrored {
-                        return self.ours().map(|o| (o, None));
-                    }
-                    tracing::warn!(?before, ?now, mirrored, "mirroring changed other displays, extending instead");
+        if layout == VirtualDisplayLayout::Extend || alone(&all) {
+            return self.extend().map(|o| (o, None));
+        }
+        if all.iter().any(|o| o.ours && o.cloned) {
+            return self.ours().map(|o| (o, None));
+        }
+        let seen = |all: &[Output]| placements(all).into_iter().map(|p| format!("{p:?}")).collect::<Vec<_>>();
+        let before = seen(&all);
+        let mut note = reason::MIRROR_UNAVAILABLE;
+        match self.match_main(&all).and_then(|()| self.backend.set_layout(VirtualDisplayLayout::Mirror)) {
+            Ok(()) => {
+                let after = self.backend.outputs()?;
+                let mirrored = after.iter().any(|o| o.ours && o.cloned);
+                if before == seen(&after) && mirrored {
+                    return self.ours().map(|o| (o, None));
                 }
-                Err(f) => tracing::warn!("cannot mirror the main display: {}", f.detail),
+                tracing::warn!(?before, after = ?seen(&after), mirrored, "mirroring changed other displays, extending instead");
             }
-            note = Some(reason::MIRROR_UNAVAILABLE);
+            Err(f) => tracing::warn!("cannot mirror the main display: {}", f.detail),
         }
-        let ours = self.ours()?;
-        if ours.cloned {
+        let ours = self.extend()?;
+        let after = seen(&self.backend.outputs()?);
+        if before != after {
+            tracing::error!(?before, ?after, "the other displays are not as they were");
+            note = reason::RESTORE_FAILED;
+        }
+        Ok((ours, Some(note)))
+    }
+
+    /// Gives the display its own part of the desktop.
+    fn extend(&mut self) -> Result<Output, Failure> {
+        if self.ours()?.cloned {
             self.backend.set_layout(VirtualDisplayLayout::Extend)?;
-            return self.ours().map(|o| (o, note));
         }
-        Ok((ours, note))
+        self.ours()
+    }
+
+    /// Gives the display the size of the main display before it mirrors it.
+    /// Displays with one picture share its size, and Windows would rather
+    /// shrink the main display than enlarge the virtual one.
+    fn match_main(&mut self, all: &[Output]) -> Result<(), Failure> {
+        let main = all
+            .iter()
+            .find(|o| !o.ours && o.primary && o.is_monitor())
+            .ok_or_else(|| Failure::new(reason::FAILED, "no main display to mirror"))?;
+        let size = (main.width, main.height);
+        let hz = (main.refresh_millihz + 500) / 1000;
+        let mut ours = self.ours()?;
+        if (ours.width, ours.height) == size {
+            return Ok(());
+        }
+        // The refresh rate need not be the same, but close is smoother.
+        let closest = |modes: Vec<DisplayMode>| {
+            modes.into_iter().filter(|m| (m.width, m.height) == size).min_by_key(|m| m.refresh_hz.abs_diff(hz))
+        };
+        let mut mode = closest(self.backend.modes(&ours.id)?);
+        if mode.is_none() {
+            let wanted = DisplayMode::new(size.0, size.1, 60);
+            if wanted.validate().is_ok() && self.backend.add_mode(wanted)? {
+                self.restart()?;
+                ours = self.ours()?;
+                mode = closest(self.backend.modes(&ours.id)?);
+            }
+        }
+        let mode = mode.ok_or_else(|| {
+            Failure::new(reason::MODE_UNSUPPORTED, format!("the driver does not offer {}x{}", size.0, size.1))
+        })?;
+        self.backend.set_mode(&ours.id, mode)?;
+        let ours = self.ours()?;
+        if (ours.width, ours.height) == size {
+            Ok(())
+        } else {
+            Err(Failure::new(reason::MODE_FAILED, format!("read back {:?}", ours.actual())))
+        }
     }
 
     fn ours(&mut self) -> Result<Output, Failure> {
