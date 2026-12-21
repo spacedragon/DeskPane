@@ -225,7 +225,7 @@ impl Cadence {
         self.samples = 1;
     }
 
-    /// `busy` is what one sample costs the capture thread. Returns true when
+    /// `now` is sample completion, `busy` is its capture thread cost. Returns true when
     /// the rate changed. Single spikes and sparse desktop updates never do that.
     /// In game mode, only negotiated codec and display hard caps limit `fps()`.
     pub fn observe(&mut self, now: Instant, busy: Duration) -> bool {
@@ -253,10 +253,12 @@ impl Cadence {
                     since: prev.since,
                     last: now,
                     frames: prev.frames.saturating_add(1),
-                    busy: prev.busy.saturating_add(sample),
+                    // Cap spikes only in the moving average. For duty, count
+                    // the actual work inside this observation interval.
+                    busy: prev.busy.saturating_add(busy.min(now.saturating_duration_since(prev.last))),
                 }
             }
-            _ => Hold { slow, since: now, last: now, frames: 1, busy: sample },
+            _ => Hold { slow, since: now, last: now, frames: 1, busy: Duration::ZERO },
         };
         self.hold = Some(hold);
         let elapsed = now.saturating_duration_since(hold.since);
@@ -265,7 +267,7 @@ impl Cadence {
             return false;
         }
         if slow && hold.busy.as_micros() * SLOW_DUTY_DEN < elapsed.as_micros() * SLOW_DUTY_NUM {
-            self.hold = Some(Hold { slow: true, since: now, last: now, frames: 1, busy: sample });
+            self.hold = Some(Hold { slow: true, since: now, last: now, frames: 1, busy: Duration::ZERO });
             return false;
         }
         self.divisor = if slow { self.divisor + 1 } else { self.divisor - 1 };
@@ -556,6 +558,28 @@ mod tests {
             }
             assert_eq!(c.fps(), 60, "requested={requested}");
         }
+    }
+
+    #[test]
+    fn severe_overload_counts_actual_busy_time_and_recovers() {
+        let mut c = Cadence::new(120, VideoCodec::Hevc, 3840, 2160, Some(120));
+        let mut now = Instant::now();
+        let busy = Duration::from_millis(40);
+        // The same expensive frames at low duty should not lower the target.
+        for _ in 0..60 {
+            now += Duration::from_millis(100);
+            assert!(!c.observe(now, busy));
+        }
+        for _ in 0..60 {
+            now += busy;
+            c.observe(now, busy);
+        }
+        assert_eq!(c.fps(), 60);
+        for _ in 0..240 {
+            now += period(c.fps());
+            c.observe(now, Duration::from_millis(4));
+        }
+        assert_eq!(c.fps(), 120);
     }
 
     #[test]

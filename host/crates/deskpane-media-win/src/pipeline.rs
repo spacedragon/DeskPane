@@ -517,7 +517,10 @@ fn run_windows_display_pipeline<F>(
                         && !force
                         && tier != EncoderTier::MediaFoundationSw
                     {
-                        cadence.observe(now, Duration::from_micros(convert_us + encode_us));
+                        cadence.observe(
+                            std::time::Instant::now(),
+                            Duration::from_micros(convert_us + encode_us),
+                        );
                     }
                     if !skip && !idle && frames.is_empty() {
                         stalled_since.get_or_insert(before);
