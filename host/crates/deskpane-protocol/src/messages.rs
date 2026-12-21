@@ -1016,6 +1016,8 @@ pub struct DeltaSpike {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_buffer: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_spike: Option<DeltaSpike>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_trigger: Option<RecoveryTrigger>,

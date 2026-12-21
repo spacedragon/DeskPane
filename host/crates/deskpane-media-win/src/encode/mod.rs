@@ -5,6 +5,8 @@ use crate::ColorMatrix;
 #[cfg(any(windows, test))]
 mod async_wait;
 #[cfg(any(windows, test))]
+mod vbv;
+#[cfg(any(windows, test))]
 mod ltr;
 #[cfg(any(windows, test))]
 mod sample_clock;
@@ -189,6 +191,12 @@ pub trait HardwareVideoEncoder: Send {
     #[cfg(windows)]
     fn drain_ready(&mut self) -> Result<Vec<EncodedVideoFrame>, EncodeError> {
         Ok(Vec::new())
+    }
+
+    /// Raw verified buffer setting, or zero when unavailable on AMD.
+    #[cfg(windows)]
+    fn game_buffer(&mut self, _game: bool) -> Option<u32> {
+        None
     }
 
     fn intel_hevc(&self) -> bool {

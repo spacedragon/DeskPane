@@ -187,6 +187,7 @@ pub struct MftHardwareEncoder {
     uses_d3d11_input: bool,
     is_async: bool,
     pending_need_input: u32,
+    vbv: super::vbv::Buffer,
     rate: (bool, Option<u32>),
     output_provides_samples: bool,
     output_buffer_size: u32,
@@ -608,6 +609,7 @@ impl MftHardwareEncoder {
             uses_d3d11_input,
             is_async,
             pending_need_input: 0,
+            vbv: Default::default(),
             rate: (rate_set, actual),
             output_provides_samples,
             output_buffer_size,
@@ -915,6 +917,32 @@ impl HardwareVideoEncoder for MftHardwareEncoder {
             self.pump(&mut frames, false, false)?;
         }
         Ok(frames)
+    }
+
+    fn game_buffer(&mut self, game: bool) -> Option<u32> {
+        use windows::Win32::Media::MediaFoundation::CODECAPI_AVEncCommonBufferSize as SIZE;
+        if self.tier != EncoderTier::MediaFoundationHw || !self.config.recovery
+            || self.config.codec != VideoCodec::Hevc || self.friendly_name != "AMDh265Encoder"
+        {
+            return None;
+        }
+        let api = self.codec_api.as_ref()?;
+        let cbr = self.rate == (true, Some(eAVEncCommonRateControlMode_CBR.0 as u32));
+        let target = (game && cbr).then_some(self.config.bitrate_bps.div_ceil(self.config.fps.max(1)));
+        self.vbv.update(target, || {
+            if unsafe { (api.vtable().IsSupported)(api.as_raw(), &SIZE) }.0 != 0
+                || unsafe { api.IsModifiable(&SIZE) }.0 != 0
+            {
+                return None;
+            }
+            let (mut lo, mut hi, mut step) = (VARIANT::new(), VARIANT::new(), VARIANT::new());
+            unsafe { api.GetParameterRange(&SIZE, &mut lo, &mut hi, &mut step) }.ok()?;
+            Some((read_u32(api, &SIZE)?, u32::try_from(&lo).ok()?,
+                u32::try_from(&hi).ok()?, u32::try_from(&step).ok()?))
+        }, |value| {
+            configure(api, &SIZE, value.into()).ok()?;
+            read_u32(api, &SIZE)
+        })
     }
 
     fn intel_hevc(&self) -> bool {

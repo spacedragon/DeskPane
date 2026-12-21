@@ -83,6 +83,7 @@ pub enum SnapshotResult {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AcquireSample {
+    pub game_buffer: Option<u32>,
     pub hold_skip: bool,
     pub pressure_skip: bool,
     pub budget_skip: bool,
@@ -458,6 +459,7 @@ fn run_windows_display_pipeline<F>(
                                 quality.reopened();
                             }
                         }
+                        acquire.game_buffer = encoder.game_buffer(!media);
                     }
                     let hold = held || pressure || blocked;
                     let ltr = matches!(plan, Recovery::Ltr(_)) && encoder.prepare(plan);

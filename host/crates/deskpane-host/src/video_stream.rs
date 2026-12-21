@@ -1240,6 +1240,7 @@ impl VideoSink {
                 w.convert_max_us = w.convert_max_us.max(convert_us);
                 w.encode_max_us = w.encode_max_us.max(encode_us);
                 w.target_bps = target_bps;
+                w.game_buffer = acquire.game_buffer;
                 (w.rate_set, w.rate_readback) = rate;
                 return true;
             }
