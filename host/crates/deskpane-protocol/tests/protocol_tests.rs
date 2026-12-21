@@ -592,7 +592,7 @@ fn opt_in_scene_and_pcm_messages_are_bounded_and_legacy_safe() {
 
 mod virtual_display {
     use deskpane_protocol::{
-        ActualDisplayMode, Capabilities, DisplayMode, MessageBody, VirtualDisplayRequest,
+        ActualDisplayMode, Capabilities, DisplayMode, MessageBody, VirtualDisplayLayout, VirtualDisplayRequest,
         VirtualDisplayState, VirtualDisplayStatus, WireMessage,
     };
 
@@ -607,22 +607,32 @@ mod virtual_display {
     #[test]
     fn request_and_status_have_a_stable_wire_form() {
         let create = roundtrip(
-            r#"{"version":1,"type":"virtual_display","payload":{"mode":{"width":3440,"height":1440,"refresh_hz":100}}}"#,
+            r#"{"version":1,"type":"virtual_display","payload":{"mode":{"width":3440,"height":1440,"refresh_hz":100},"layout":"extend"}}"#,
         );
         assert_eq!(
             create.body,
-            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(DisplayMode::new(3440, 1440, 100)) })
+            MessageBody::VirtualDisplay(VirtualDisplayRequest {
+                mode: Some(DisplayMode::new(3440, 1440, 100)),
+                layout: VirtualDisplayLayout::Extend,
+            })
         );
-        let remove = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null}}"#);
-        assert_eq!(remove.body, MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: None }));
+        let remove = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"mirror"}}"#);
+        assert_eq!(
+            remove.body,
+            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: None, layout: VirtualDisplayLayout::Mirror })
+        );
+        // Without a layout, the display mirrors the main display.
+        let plain: WireMessage = serde_json::from_str(r#"{"version":1,"type":"virtual_display","payload":{"mode":null}}"#).unwrap();
+        assert_eq!(plain.body, remove.body);
         let status = roundtrip(
-            r#"{"version":1,"type":"virtual_display_status","payload":{"state":"active","requested":{"width":2560,"height":1440,"refresh_hz":120},"actual":{"width":2560,"height":1440,"refresh_millihz":120000},"display_id":"DISPLAY57","modes":[{"width":1920,"height":1080,"refresh_hz":60}]}}"#,
+            r#"{"version":1,"type":"virtual_display_status","payload":{"state":"active","requested":{"width":2560,"height":1440,"refresh_hz":120},"actual":{"width":2560,"height":1440,"refresh_millihz":120000},"display_id":"DISPLAY57","modes":[{"width":1920,"height":1080,"refresh_hz":60}],"layout":"extend","alone":true}}"#,
         );
-        let MessageBody::VirtualDisplayStatus(VirtualDisplayStatus { state, actual: Some(actual), requested: Some(requested), .. }) = status.body else {
+        let MessageBody::VirtualDisplayStatus(VirtualDisplayStatus { state, actual: Some(actual), requested: Some(requested), layout, alone, .. }) = status.body else {
             panic!("status")
         };
         assert_eq!(state, VirtualDisplayState::Active);
         assert!(actual.matches(&requested));
+        assert_eq!((layout, alone), (Some(VirtualDisplayLayout::Extend), true));
         // Older clients never see the capability, newer ones default to false.
         let caps: Capabilities = serde_json::from_str(
             r#"{"keyboard":true,"mouse_absolute":true,"mouse_relative":false,"clipboard_text":true}"#,
@@ -656,7 +666,7 @@ mod virtual_display {
             DisplayMode::new(7680, 4320, 120),
         ] {
             assert!(mode.validate().is_err(), "{mode}");
-            let msg = WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode) }));
+            let msg = WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode), layout: VirtualDisplayLayout::Extend }));
             assert!(msg.validate().is_err(), "{mode}");
         }
         for text in ["", "1920x1080", "1920@60", "axb@c", "1920x1080@60.5", "-1920x1080@60"] {

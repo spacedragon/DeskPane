@@ -34,7 +34,7 @@ pub use messages::{
     StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, TerminalClose,
     TerminalExit, TerminalInput, TerminalOutput, TerminalResize, TerminalResume, TerminalWelcome,
     VideoCodec, VideoStreamState, VideoStreamStatus, Welcome, WireMessage, ActualDisplayMode,
-    DisplayMode, VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus, AUDIO_CHANNELS,
+    DisplayMode, VirtualDisplayLayout, VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus, AUDIO_CHANNELS,
     AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_DURATION_MS, AUDIO_FRAME_SAMPLES_PER_CHANNEL,
     AUDIO_SAMPLE_RATE_HZ,
 };

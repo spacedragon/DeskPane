@@ -99,6 +99,12 @@ pub enum Outcome {
     /// Another program's installation cannot be shared: another publisher,
     /// or set up for more than one display per adapter.
     Incompatible,
+    /// Windows on ARM: the pinned driver is built for x64 only.
+    UnsupportedArm64,
+    /// Neither x64 nor ARM64.
+    UnsupportedArchitecture,
+    /// The processor architecture could not be read, so nothing is installed.
+    ArchitectureUnknown,
 }
 
 impl Outcome {
@@ -118,6 +124,9 @@ impl Outcome {
             Self::RestartRequired => 50,
             Self::Failed => 51,
             Self::Incompatible => 52,
+            Self::UnsupportedArm64 => 53,
+            Self::UnsupportedArchitecture => 54,
+            Self::ArchitectureUnknown => 55,
         }
     }
 
@@ -136,6 +145,9 @@ impl Outcome {
             Self::DeviceFailed,
             Self::RestartRequired,
             Self::Incompatible,
+            Self::UnsupportedArm64,
+            Self::UnsupportedArchitecture,
+            Self::ArchitectureUnknown,
         ]
         .into_iter()
         .find(|o| o.code() == code)
@@ -150,8 +162,36 @@ impl Outcome {
     pub fn retryable(self) -> bool {
         !matches!(
             self,
-            Self::Installed | Self::AlreadyInstalled | Self::ForeignDriver | Self::ServiceRequired | Self::Incompatible
+            Self::Installed
+                | Self::AlreadyInstalled
+                | Self::ForeignDriver
+                | Self::ServiceRequired
+                | Self::Incompatible
+                | Self::UnsupportedArm64
+                | Self::UnsupportedArchitecture
+                | Self::ArchitectureUnknown
         )
+    }
+}
+
+/// `IMAGE_FILE_MACHINE_AMD64`.
+pub const MACHINE_X64: u16 = 0x8664;
+/// `IMAGE_FILE_MACHINE_ARM64`.
+pub const MACHINE_ARM64: u16 = 0xAA64;
+
+/// Whether the pinned driver fits this computer, from the architecture of
+/// the system itself, never of this process: on Windows on ARM an x64 build
+/// of DeskPane runs emulated and would see x64. `Err` says why not. A machine
+/// that could not be read is refused too, so nothing is installed by mistake.
+pub fn platform_support(native_machine: Result<u16, String>) -> Result<(), Outcome> {
+    match native_machine {
+        Ok(MACHINE_X64) => Ok(()),
+        Ok(MACHINE_ARM64) => Err(Outcome::UnsupportedArm64),
+        Ok(_) => Err(Outcome::UnsupportedArchitecture),
+        Err(e) => {
+            tracing::warn!("cannot read the processor architecture: {e}");
+            Err(Outcome::ArchitectureUnknown)
+        }
     }
 }
 

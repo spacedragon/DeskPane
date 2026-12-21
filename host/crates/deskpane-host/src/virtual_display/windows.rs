@@ -6,7 +6,7 @@ use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
-use deskpane_protocol::DisplayMode;
+use deskpane_protocol::{DisplayMode, VirtualDisplayLayout};
 use windows_sys::Win32::Devices::Display::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -38,17 +38,6 @@ impl WindowsBackend {
 pub fn adapter_path_matches(adapter_path: &str, instance_id: &str) -> bool {
     let wanted = format!(r"\\?\{}#", instance_id.replace('\\', "#")).to_ascii_uppercase();
     adapter_path.to_ascii_uppercase().starts_with(&wanted)
-}
-
-/// Whether an adapter path names a hardware adapter. Software adapters,
-/// such as indirect display drivers of virtual displays, are enumerated by
-/// Windows under `ROOT` or as software devices (`SWD`). `None` if the path
-/// could not be read.
-pub fn hardware_adapter(adapter_path: &str) -> Option<bool> {
-    let path = adapter_path.to_ascii_uppercase();
-    let rest = path.strip_prefix(r"\\?\")?;
-    let bus = rest.split('#').next().filter(|b| !b.is_empty())?;
-    Some(!matches!(bus, "ROOT" | "SWD"))
 }
 
 fn millihz(num: u32, den: u32) -> u32 {
@@ -222,7 +211,6 @@ pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure>
                 id: gdi.trim_start_matches(r"\\.\").to_owned(),
                 device_path: from_wide(&target.monitorDevicePath),
                 ours: instance_id.is_some_and(|id| adapter_path_matches(&adapter, id)),
-                hardware: hardware_adapter(&adapter),
                 x,
                 y,
                 width: w,
@@ -235,6 +223,124 @@ pub fn active_outputs(instance_id: Option<&str>) -> Result<Vec<Output>, Failure>
         }
         Ok(out)
     }
+}
+
+fn same_luid(a: LUID, b: LUID) -> bool {
+    a.LowPart == b.LowPart && a.HighPart == b.HighPart
+}
+
+fn same_source(a: &DISPLAYCONFIG_PATH_INFO, b: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    a.sourceInfo.id == b.sourceInfo.id && same_luid(a.sourceInfo.adapterId, b.sourceInfo.adapterId)
+}
+
+/// Position and size of a path's source, if Windows reported its mode.
+fn source_rect(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<(i32, i32, u32, u32)> {
+    let i = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+    let m = modes.get(i).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)?;
+    let m = unsafe { m.Anonymous.sourceMode };
+    Some((m.position.x, m.position.y, m.width, m.height))
+}
+
+/// Changes path `ours` so that it shows `layout`. Every other path and mode
+/// stays exactly as read. Returns false if nothing needs to change.
+///
+/// Mirroring points the path at the source of the main display, the one at
+/// the origin, and keeps that source's mode: the desktop of the main display
+/// keeps its size, and Windows picks a signal for DeskPane's display. In
+/// extend mode the display gets its own source to the right of all others.
+fn plan_layout(
+    paths: &mut [DISPLAYCONFIG_PATH_INFO],
+    modes: &mut Vec<DISPLAYCONFIG_MODE_INFO>,
+    ours: usize,
+    layout: VirtualDisplayLayout,
+) -> Result<bool, Failure> {
+    let shared = (0..paths.len()).any(|i| i != ours && same_source(&paths[i], &paths[ours]));
+    match layout {
+        VirtualDisplayLayout::Mirror => {
+            if shared {
+                return Ok(false);
+            }
+            let main = (0..paths.len())
+                .find(|&i| i != ours && source_rect(&paths[i], modes).is_some_and(|(x, y, _, _)| (x, y) == (0, 0)))
+                .ok_or_else(|| Failure::new(reason::FAILED, "no main display to mirror"))?;
+            let source = paths[main].sourceInfo;
+            paths[ours].sourceInfo = source;
+            paths[ours].targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+        VirtualDisplayLayout::Extend => {
+            if !shared {
+                return Ok(false);
+            }
+            let (_, _, width, height) = source_rect(&paths[ours], modes).unwrap_or((0, 0, 1920, 1080));
+            let right = (0..paths.len())
+                .filter(|&i| i != ours)
+                .filter_map(|i| source_rect(&paths[i], modes))
+                .map(|(x, _, w, _)| x + w as i32)
+                .max()
+                .unwrap_or(0);
+            let adapter = paths[ours].targetInfo.adapterId;
+            let mut mode: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+            mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            mode.adapterId = adapter;
+            mode.id = 0;
+            mode.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+                width,
+                height,
+                pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+                position: POINTL { x: right, y: 0 },
+            };
+            modes.push(mode);
+            let p = &mut paths[ours];
+            p.sourceInfo.adapterId = adapter;
+            // The driver offers one display, so its adapter has one source.
+            p.sourceInfo.id = 0;
+            p.sourceInfo.Anonymous.modeInfoIdx = (modes.len() - 1) as u32;
+            p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+    }
+    Ok(true)
+}
+
+fn set_config(paths: &mut [DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO], flags: u32) -> i32 {
+    unsafe { SetDisplayConfig(paths.len() as u32, paths.as_mut_ptr(), modes.len() as u32, modes.as_mut_ptr(), flags) }
+}
+
+/// Puts DeskPane's display in `layout`, see `Backend::set_layout`. Windows
+/// may only add or drop the path of DeskPane's display. If any other display
+/// changed anyway, the configuration read before is put back.
+pub fn set_layout(instance_id: &str, layout: VirtualDisplayLayout) -> Result<(), Failure> {
+    let (original_paths, original_modes) = query_active()?;
+    let ours = original_paths
+        .iter()
+        .position(|p| adapter_path_matches(&adapter_path(p), instance_id))
+        .ok_or_else(|| Failure::new(reason::FAILED, "the display is not on the desktop"))?;
+    let (mut paths, mut modes) = (original_paths.clone(), original_modes.clone());
+    if !plan_layout(&mut paths, &mut modes, ours, layout)? {
+        return Ok(());
+    }
+    let before = active_outputs(Some(instance_id))?;
+    // Not saved to the display database, and without SDC_ALLOW_CHANGES:
+    // Windows applies exactly this or refuses.
+    let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    let r = set_config(&mut paths, &mut modes, flags | SDC_VALIDATE);
+    if r != ERROR_SUCCESS as i32 {
+        return Err(fail("SetDisplayConfig validation", r as u32));
+    }
+    let r = set_config(&mut paths, &mut modes, flags | SDC_APPLY);
+    if r != ERROR_SUCCESS as i32 {
+        return Err(fail("SetDisplayConfig", r as u32));
+    }
+    let after = active_outputs(Some(instance_id))?;
+    if super::placements(&before) != super::placements(&after) {
+        tracing::warn!("other displays changed, putting the previous configuration back");
+        let (mut paths, mut modes) = (original_paths, original_modes);
+        let r = set_config(&mut paths, &mut modes, flags | SDC_APPLY);
+        if r != ERROR_SUCCESS as i32 {
+            tracing::error!("cannot put the previous display configuration back: {r}");
+        }
+        return Err(Failure::new(reason::FAILED, "the layout would change other displays"));
+    }
+    Ok(())
 }
 
 fn devmode() -> DEVMODEW {
@@ -318,6 +424,11 @@ impl Backend for WindowsBackend {
         Ok(())
     }
 
+    fn set_layout(&mut self, layout: VirtualDisplayLayout) -> Result<(), Failure> {
+        let owned = self.ownership()?;
+        set_layout(&owned.instance_id, layout)
+    }
+
     fn add_mode(&mut self, mode: DisplayMode) -> Result<bool, Failure> {
         let mut owned = self.ownership()?;
         let state = self.state.clone();
@@ -325,10 +436,10 @@ impl Backend for WindowsBackend {
     }
 }
 
-/// Uninstalling DeskPane: stops a display the service kept because it was
-/// the only display, before the service's records are deleted. Nothing else
-/// would ever remove it. Errors are logged; the uninstallation goes on.
-pub fn stop_kept_display(state: &std::path::Path) {
+/// Uninstalling DeskPane: stops a display the service could not remove when
+/// it stopped, before the service's records are deleted. Nothing else would
+/// ever remove it. Errors are logged; the uninstallation goes on.
+pub fn stop_recorded_display(state: &std::path::Path) {
     let mut ledger = super::FileLedger(state.join("virtual_display.json"));
     if !matches!(super::Ledger::enabled(&mut ledger), Ok(true)) {
         return;
@@ -466,16 +577,69 @@ mod tests {
         assert_eq!(display_driver::sha256_hex(&after), owned.config.as_ref().unwrap().sha256);
     }
 
+    fn luid(low: u32) -> LUID {
+        LUID { LowPart: low, HighPart: 0 }
+    }
+
+    fn source_mode(adapter: u32, x: i32, width: u32, height: u32) -> DISPLAYCONFIG_MODE_INFO {
+        let mut m: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+        m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        m.adapterId = luid(adapter);
+        m.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+            width,
+            height,
+            pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+            position: POINTL { x, y: 0 },
+        };
+        m
+    }
+
+    fn path(adapter: u32, mode: u32) -> DISPLAYCONFIG_PATH_INFO {
+        let mut p: DISPLAYCONFIG_PATH_INFO = unsafe { zeroed() };
+        p.sourceInfo.adapterId = luid(adapter);
+        p.sourceInfo.Anonymous.modeInfoIdx = mode;
+        p.targetInfo.adapterId = luid(adapter);
+        p.targetInfo.id = 7;
+        p.targetInfo.Anonymous.modeInfoIdx = 9;
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p
+    }
+
+    fn bytes<T>(v: &T) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), size_of::<T>()) }.to_vec()
+    }
+
     #[test]
-    fn virtual_displays_are_told_apart_by_their_adapter() {
-        // As read on the test computer, and the usual forms of GPUs.
-        assert_eq!(hardware_adapter(r"\\?\ROOT#MttVDD#0000#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(false));
-        assert_eq!(hardware_adapter(r"\\?\ROOT#DISPLAY#0000#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(false));
-        assert_eq!(hardware_adapter(r"\\?\SWD#RemoteDisplayEnum#1&2#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(false));
-        assert_eq!(hardware_adapter(r"\\?\PCI#VEN_10DE&DEV_2684&SUBSYS_00000000&REV_A1#4&1#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(true));
-        assert_eq!(hardware_adapter(r"\\?\USB#VID_17E9&PID_6000#0#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"), Some(true));
-        assert_eq!(hardware_adapter(""), None);
-        assert_eq!(hardware_adapter("garbage"), None);
+    fn mirroring_points_only_our_path_at_the_main_source_and_extending_gives_it_its_own() {
+        // A GPU with the main display, and DeskPane's adapter to its right.
+        let mut paths = vec![path(1, 0), path(2, 1)];
+        let mut modes = vec![source_mode(1, 0, 3840, 2160), source_mode(2, 3840, 1920, 1080)];
+        let (main, all_modes) = (bytes(&paths[0]), modes.iter().map(bytes).collect::<Vec<_>>());
+        assert!(plan_layout(&mut paths, &mut modes, 1, VirtualDisplayLayout::Mirror).unwrap());
+        assert!(same_source(&paths[0], &paths[1]));
+        assert_eq!(unsafe { paths[1].sourceInfo.Anonymous.modeInfoIdx }, 0, "the main display's mode");
+        assert_eq!(unsafe { paths[1].targetInfo.Anonymous.modeInfoIdx }, DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
+        assert!(same_luid(paths[1].targetInfo.adapterId, luid(2)), "the target stays ours");
+        // Nothing of the main display changes.
+        assert_eq!(bytes(&paths[0]), main);
+        assert_eq!(modes.iter().map(bytes).collect::<Vec<_>>(), all_modes);
+        // Already mirroring: nothing to do.
+        assert!(!plan_layout(&mut paths, &mut modes, 1, VirtualDisplayLayout::Mirror).unwrap());
+
+        assert!(plan_layout(&mut paths, &mut modes, 1, VirtualDisplayLayout::Extend).unwrap());
+        assert!(!same_source(&paths[0], &paths[1]));
+        assert!(same_luid(paths[1].sourceInfo.adapterId, luid(2)));
+        assert_eq!(source_rect(&paths[1], &modes), Some((3840, 0, 3840, 2160)), "right of the main display");
+        assert_eq!(bytes(&paths[0]), main);
+        assert_eq!(modes[..2].iter().map(bytes).collect::<Vec<_>>(), all_modes);
+        assert!(!plan_layout(&mut paths, &mut modes, 1, VirtualDisplayLayout::Extend).unwrap());
+    }
+
+    #[test]
+    fn without_a_main_display_there_is_nothing_to_mirror() {
+        let mut paths = vec![path(2, 0)];
+        let mut modes = vec![source_mode(2, 0, 1920, 1080)];
+        assert!(plan_layout(&mut paths, &mut modes, 0, VirtualDisplayLayout::Mirror).is_err());
     }
 
     #[test]

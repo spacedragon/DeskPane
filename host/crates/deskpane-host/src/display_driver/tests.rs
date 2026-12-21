@@ -86,6 +86,10 @@ fn outcomes_survive_the_exit_code() {
         Outcome::DeviceFailed,
         Outcome::RestartRequired,
         Outcome::Failed,
+        Outcome::Incompatible,
+        Outcome::UnsupportedArm64,
+        Outcome::UnsupportedArchitecture,
+        Outcome::ArchitectureUnknown,
     ] {
         assert_eq!(Outcome::from_code(o.code()), o);
     }
@@ -155,4 +159,28 @@ fn the_monitor_count_of_another_configuration_is_read_without_guessing() {
     assert_eq!(monitor_count("<vdd_settings><gpu/></vdd_settings>").unwrap(), None);
     assert!(monitor_count("<monitors><count>two</count></monitors>").is_err());
     assert!(monitor_count("<monitors><count>2").is_err());
+}
+
+#[test]
+fn only_x64_windows_gets_the_driver_and_an_unknown_architecture_never_does() {
+    assert_eq!(platform_support(Ok(MACHINE_X64)), Ok(()));
+    assert_eq!(platform_support(Ok(MACHINE_ARM64)), Err(Outcome::UnsupportedArm64));
+    // IMAGE_FILE_MACHINE_I386.
+    assert_eq!(platform_support(Ok(0x014c)), Err(Outcome::UnsupportedArchitecture));
+    assert_eq!(platform_support(Err("IsWow64Process2 failed".into())), Err(Outcome::ArchitectureUnknown));
+    for o in [Outcome::UnsupportedArm64, Outcome::UnsupportedArchitecture, Outcome::ArchitectureUnknown] {
+        assert!(!o.retryable(), "{o:?}");
+        assert!(!o.succeeded(), "{o:?}");
+    }
+}
+
+/// Reads the architecture of this computer. Changes nothing.
+#[cfg(windows)]
+#[test]
+fn the_architecture_of_windows_itself_is_read() {
+    let native = super::windows::native_machine().expect("IsWow64Process2");
+    assert!([MACHINE_X64, MACHINE_ARM64].contains(&native), "{native:#x}");
+    if cfg!(target_arch = "x86_64") && native == MACHINE_X64 {
+        assert_eq!(super::windows::platform(), Ok(()));
+    }
 }

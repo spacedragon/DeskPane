@@ -58,12 +58,17 @@ pub fn outcome_message(outcome: Outcome) -> &'static str {
         Outcome::DeviceFailed => tr::vd_device_failed(),
         Outcome::Failed => tr::vd_install_failed(),
         Outcome::Incompatible => tr::vd_incompatible(),
+        Outcome::UnsupportedArm64 => tr::vd_unsupported_arm64(),
+        Outcome::UnsupportedArchitecture => tr::vd_unsupported_architecture(),
+        Outcome::ArchitectureUnknown => tr::vd_architecture_unknown(),
     }
 }
 
-/// `service` is whether the system service is installed: only it runs
-/// virtual displays, and only its program may run the installation.
-pub fn card(detection: Option<Detection>, service: bool, job: Job) -> Option<Card> {
+/// `support` is whether this computer may get the driver at all; if not, the
+/// card only says why, with no button. `service` is whether the system
+/// service is installed: only it runs virtual displays, and only its program
+/// may run the installation.
+pub fn card(detection: Option<Detection>, support: Result<(), Outcome>, service: bool, job: Job) -> Option<Card> {
     let plain = |text: &str, warning| Card {
         text: text.to_owned(),
         warning,
@@ -72,6 +77,9 @@ pub fn card(detection: Option<Detection>, service: bool, job: Job) -> Option<Car
         cancel: false,
         repair: false,
     };
+    if let Err(outcome) = support {
+        return Some(plain(outcome_message(outcome), false));
+    }
     match job {
         Job::Downloading(percent) => {
             return Some(Card {
@@ -143,46 +151,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_on_arm_and_unknown_processors_get_no_driver_buttons() {
+        for outcome in [Outcome::UnsupportedArm64, Outcome::UnsupportedArchitecture, Outcome::ArchitectureUnknown] {
+            for detection in [Detection::Missing, Detection::Broken, Detection::Installed, Detection::Foreign] {
+                let c = card(Some(detection), Err(outcome), true, Job::Idle).unwrap();
+                assert_eq!(c.text, outcome_message(outcome), "{outcome:?} {detection:?}");
+                assert!(c.install.is_none() && !c.reuse && !c.repair && !c.cancel, "{outcome:?} {detection:?}");
+                assert!(!c.warning);
+            }
+            // Also before the driver was looked for.
+            assert!(card(None, Err(outcome), true, Job::Idle).is_some());
+        }
+        assert_eq!(outcome_message(Outcome::UnsupportedArm64), tr::vd_unsupported_arm64());
+        assert_eq!(outcome_message(Outcome::ArchitectureUnknown), tr::vd_architecture_unknown());
+    }
+
+    #[test]
     fn nothing_is_offered_before_detection() {
-        assert_eq!(card(None, true, Job::Idle), None);
+        assert_eq!(card(None, Ok(()), true, Job::Idle), None);
     }
 
     #[test]
     fn installing_needs_the_service() {
-        let c = card(Some(Detection::Missing), false, Job::Idle).unwrap();
+        let c = card(Some(Detection::Missing), Ok(()), false, Job::Idle).unwrap();
         assert_eq!(c.install, None);
         assert_eq!(c.text, tr::vd_local_service_first());
-        let c = card(Some(Detection::Missing), true, Job::Idle).unwrap();
+        let c = card(Some(Detection::Missing), Ok(()), true, Job::Idle).unwrap();
         assert_eq!(c.install, Some(tr::vd_install()));
-        assert_eq!(card(Some(Detection::Broken), true, Job::Idle).unwrap().install, Some(tr::vd_install()));
+        assert_eq!(card(Some(Detection::Broken), Ok(()), true, Job::Idle).unwrap().install, Some(tr::vd_install()));
     }
 
     #[test]
     fn a_foreign_driver_is_offered_for_reuse_never_for_installation() {
-        let c = card(Some(Detection::Foreign), true, Job::Idle).unwrap();
+        let c = card(Some(Detection::Foreign), Ok(()), true, Job::Idle).unwrap();
         assert_eq!(c.install, Some(tr::vd_reuse()));
         assert!(c.reuse);
         assert_eq!(c.text, tr::vd_local_foreign());
-        let c = card(Some(Detection::Foreign), true, Job::Finished(Outcome::Cancelled)).unwrap();
+        let c = card(Some(Detection::Foreign), Ok(()), true, Job::Finished(Outcome::Cancelled)).unwrap();
         assert!(c.reuse && c.install == Some(tr::vd_retry()));
         // An incompatible installation is explained and not offered again.
-        let c = card(Some(Detection::Foreign), true, Job::Finished(Outcome::Incompatible)).unwrap();
+        let c = card(Some(Detection::Foreign), Ok(()), true, Job::Finished(Outcome::Incompatible)).unwrap();
         assert_eq!(c.install, None);
         assert_eq!(c.text, tr::vd_incompatible());
-        let c = card(Some(Detection::Foreign), false, Job::Idle).unwrap();
+        let c = card(Some(Detection::Foreign), Ok(()), false, Job::Idle).unwrap();
         assert_eq!(c.install, None);
         // Downloading is never offered next to another program's driver.
         for job in [Job::Idle, Job::Finished(Outcome::DownloadFailed)] {
-            assert!(card(Some(Detection::Foreign), true, job).unwrap().reuse);
+            assert!(card(Some(Detection::Foreign), Ok(()), true, job).unwrap().reuse);
         }
     }
 
     #[test]
     fn progress_hides_the_button_and_offers_cancel_while_downloading() {
-        let c = card(Some(Detection::Missing), true, Job::Downloading(42)).unwrap();
+        let c = card(Some(Detection::Missing), Ok(()), true, Job::Downloading(42)).unwrap();
         assert!(c.cancel && c.install.is_none());
         assert!(c.text.contains("42"));
-        let c = card(Some(Detection::Missing), true, Job::WaitingForWindows).unwrap();
+        let c = card(Some(Detection::Missing), Ok(()), true, Job::WaitingForWindows).unwrap();
         assert!(!c.cancel && c.install.is_none());
     }
 
@@ -198,37 +222,37 @@ mod tests {
             Outcome::DeviceFailed,
             Outcome::Failed,
         ] {
-            let c = card(Some(Detection::Missing), true, Job::Finished(outcome)).unwrap();
+            let c = card(Some(Detection::Missing), Ok(()), true, Job::Finished(outcome)).unwrap();
             assert_eq!(c.text, outcome_message(outcome), "{outcome:?}");
             assert_eq!(c.install, Some(tr::vd_retry()), "{outcome:?}");
         }
         // Cancelling is the user's answer, not a warning.
-        assert!(!card(Some(Detection::Missing), true, Job::Finished(Outcome::Cancelled)).unwrap().warning);
+        assert!(!card(Some(Detection::Missing), Ok(()), true, Job::Finished(Outcome::Cancelled)).unwrap().warning);
     }
 
     #[test]
     fn success_is_confirmed_by_a_new_detection() {
-        let c = card(Some(Detection::Installed), true, Job::Finished(Outcome::Installed)).unwrap();
+        let c = card(Some(Detection::Installed), Ok(()), true, Job::Finished(Outcome::Installed)).unwrap();
         assert_eq!(c.text, tr::vd_installed_now());
         // The helper reported success, but Windows does not show the adapter.
-        let c = card(Some(Detection::Missing), true, Job::Finished(Outcome::Installed)).unwrap();
+        let c = card(Some(Detection::Missing), Ok(()), true, Job::Finished(Outcome::Installed)).unwrap();
         assert_eq!(c.install, Some(tr::vd_install()));
-        let c = card(Some(Detection::Missing), true, Job::Finished(Outcome::RestartRequired)).unwrap();
+        let c = card(Some(Detection::Missing), Ok(()), true, Job::Finished(Outcome::RestartRequired)).unwrap();
         assert_eq!(c.text, tr::vd_restart_required());
         assert_eq!(c.install, None);
     }
 
     #[test]
     fn an_installed_adapter_can_have_its_record_repaired() {
-        let c = card(Some(Detection::Installed), true, Job::Idle).unwrap();
+        let c = card(Some(Detection::Installed), Ok(()), true, Job::Idle).unwrap();
         assert!(c.repair && c.install.is_none());
         assert_eq!(c.text, tr::vd_local_installed());
         // Only the service keeps the record.
-        assert!(!card(Some(Detection::Installed), false, Job::Idle).unwrap().repair);
+        assert!(!card(Some(Detection::Installed), Ok(()), false, Job::Idle).unwrap().repair);
         // A failed repair says why and can be tried again.
-        let c = card(Some(Detection::Installed), true, Job::Finished(Outcome::UnexpectedPublisher)).unwrap();
+        let c = card(Some(Detection::Installed), Ok(()), true, Job::Finished(Outcome::UnexpectedPublisher)).unwrap();
         assert!(c.repair && c.warning);
         assert_eq!(c.text, tr::vd_unexpected_publisher());
-        assert!(!card(Some(Detection::Missing), true, Job::Idle).unwrap().repair);
+        assert!(!card(Some(Detection::Missing), Ok(()), true, Job::Idle).unwrap().repair);
     }
 }

@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use deskpane_protocol::DisplayMode;
+use deskpane_protocol::{DisplayMode, VirtualDisplayLayout};
 
 use super::{reason, Adapter, Backend, Failure, Output};
 
@@ -46,10 +46,16 @@ pub struct State {
     pub vanishes_after_mode: bool,
     /// This monitor appears at the next pause, as a monitor switching back.
     pub connects_on_pause: Option<Output>,
+    /// Windows refuses to mirror the main display.
+    pub refuses_mirror: bool,
+    /// Mirroring moves the other displays, as Windows does when it picks a
+    /// common mode for all of them.
+    pub mirror_moves_others: bool,
     /// The next this many attempts to stop the adapter fail.
     pub fail_disable: u32,
     /// Calls to `set_enabled`, for assertions.
     pub toggles: Vec<bool>,
+    pub layouts: Vec<VirtualDisplayLayout>,
     pub mode_sets: Vec<(String, DisplayMode)>,
 }
 
@@ -69,7 +75,6 @@ impl Default for State {
                 refresh_millihz: 60_000,
                 primary: true,
                 cloned: false,
-                hardware: Some(true),
             }],
             next_gdi: 46,
             ours: None,
@@ -83,8 +88,11 @@ impl Default for State {
             primary_after_mode: false,
             vanishes_after_mode: false,
             connects_on_pause: None,
+            refuses_mirror: false,
+            mirror_moves_others: false,
             fail_disable: 0,
             toggles: Vec::new(),
+            layouts: Vec::new(),
             mode_sets: Vec::new(),
         }
     }
@@ -110,7 +118,6 @@ impl State {
                 refresh_millihz: 60_000,
                 primary: true,
                 cloned: false,
-                hardware: Some(true),
             }],
             ..Self::default()
         }
@@ -124,10 +131,9 @@ impl State {
         self.next_gdi += 11;
         // Without a monitor, the display replaces the fallback output and
         // becomes the main display. The fallback does not come back.
-        let alone = !self.physical.iter().any(|o| o.is_monitor() && o.hardware != Some(false));
+        let alone = !self.physical.iter().any(Output::is_monitor);
         if alone {
-            // Only the fallback goes; virtual displays of others stay.
-            self.physical.retain(Output::is_monitor);
+            self.physical.clear();
         }
         self.ours = Some(Output {
             id,
@@ -140,13 +146,23 @@ impl State {
             refresh_millihz: 60_000,
             primary: self.becomes_primary || alone,
             cloned: false,
-            hardware: Some(false),
         });
         if self.moves_others {
             for o in &mut self.physical {
                 o.x += 1;
             }
         }
+    }
+
+    /// The main display, which a mirroring display shows.
+    pub fn main(&self) -> Option<&Output> {
+        self.physical.iter().find(|o| o.primary && o.is_monitor())
+    }
+
+    /// The display leaves the desktop without its adapter stopping, as when
+    /// another program or the user takes it off.
+    pub fn detach(&mut self) {
+        self.ours = None;
     }
 
     /// The adapter restarts on its own, as after a driver or device reset.
@@ -252,6 +268,48 @@ impl Backend for MockBackend {
         }
         if s.vanishes_after_mode {
             s.ours = None;
+        }
+        Ok(())
+    }
+
+    fn set_layout(&mut self, layout: VirtualDisplayLayout) -> Result<(), Failure> {
+        let mut s = self.state();
+        s.layouts.push(layout);
+        if s.ours.is_none() {
+            return Err(Failure::new(reason::FAILED, "no display"));
+        }
+        match layout {
+            VirtualDisplayLayout::Mirror => {
+                let main = s.main().cloned();
+                let Some(main) = main.filter(|_| !s.refuses_mirror) else {
+                    return Err(Failure::new(reason::FAILED, "SetDisplayConfig refused the clone path"));
+                };
+                if s.mirror_moves_others {
+                    for o in &mut s.physical {
+                        o.width = 1920;
+                        o.height = 1080;
+                    }
+                }
+                let o = s.ours.as_mut().expect("ours");
+                // The source of the main display, so its name and mode.
+                o.id = main.id.clone();
+                (o.x, o.y, o.width, o.height) = (main.x, main.y, main.width, main.height);
+                o.primary = true;
+                o.cloned = true;
+            }
+            VirtualDisplayLayout::Extend => {
+                if s.ours.as_ref().is_some_and(|o| !o.cloned) {
+                    return Ok(());
+                }
+                let id = format!("DISPLAY{}", s.next_gdi);
+                s.next_gdi += 11;
+                let x = s.right_edge();
+                let o = s.ours.as_mut().expect("ours");
+                o.id = id;
+                (o.x, o.y, o.width, o.height, o.refresh_millihz) = (x, 0, 1920, 1080, 60_000);
+                o.primary = false;
+                o.cloned = false;
+            }
         }
         Ok(())
     }

@@ -80,7 +80,7 @@ impl WireMessage {
             MessageBody::TerminalResize(resize) => {
                 validate_terminal_size(resize.cols, resize.rows)?;
             }
-            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode) }) => {
+            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode), .. }) => {
                 mode.validate()?;
             }
             _ => {}
@@ -932,12 +932,26 @@ impl ActualDisplayMode {
     }
 }
 
-/// Client request for the dedicated display of this visit. `Some` adds the
-/// display or changes its mode, `None` removes it. Only the client with
-/// control may send it.
+/// Client request for the virtual display of this visit. `Some` adds the
+/// display or changes its mode or layout, `None` removes it. Only the client
+/// with control may send it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualDisplayRequest {
     pub mode: Option<DisplayMode>,
+    #[serde(default)]
+    pub layout: VirtualDisplayLayout,
+}
+
+/// How the virtual display joins the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualDisplayLayout {
+    /// Shows the same picture as the main display, at the main display's
+    /// resolution, which never changes for it.
+    #[default]
+    Mirror,
+    /// Extends the desktop as one more display in the requested mode.
+    Extend,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -972,6 +986,13 @@ pub struct VirtualDisplayStatus {
     /// Modes the display offers now. Empty when unknown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<DisplayMode>,
+    /// How the display is part of the desktop now, while it is on the desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<VirtualDisplayLayout>,
+    /// No other display is on the desktop: there is nothing to mirror, and
+    /// the virtual display is used on its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub alone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

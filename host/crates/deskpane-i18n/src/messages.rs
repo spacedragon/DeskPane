@@ -3175,18 +3175,18 @@ message!(vd_mode_failed,
     "Windows did not apply this resolution and refresh rate.",
     "Windows 未能应用此分辨率和刷新率。",
     "Windows 未能套用此解析度與更新率。");
-message!(vd_layout_changed,
-    "Adding the display would have changed the main display or arrangement, so it was removed again.",
-    "添加副屏会改变主屏或屏幕排列，已将其移除。",
-    "新增副螢幕會改變主螢幕或螢幕排列，已將其移除。");
+message!(vd_mirror_unavailable,
+    "Windows could not mirror the main display without changing it, so the virtual display extends the desktop instead.",
+    "Windows 无法在不改动主屏的情况下复制主屏，虚拟副屏已改为扩展桌面。",
+    "Windows 無法在不變更主螢幕的情況下複製主螢幕，虛擬副螢幕已改為延伸桌面。");
 message!(vd_timeout,
     "The virtual display did not appear in time.",
     "虚拟副屏未能及时出现。",
     "虛擬副螢幕未能及時出現。");
-message!(vd_lost,
-    "The virtual display disappeared and was removed.",
-    "虚拟副屏已消失并被移除。",
-    "虛擬副螢幕已消失並已移除。");
+message!(vd_detached,
+    "Windows took the virtual display off the desktop. It stays added and shows again when Windows puts it back.",
+    "Windows 已将虚拟副屏从桌面撤下。副屏仍保留，Windows 重新显示时即恢复。",
+    "Windows 已將虛擬副螢幕從桌面撤下。副螢幕仍保留，Windows 重新顯示時即恢復。");
 message!(vd_in_use,
     "The virtual display adapter was turned on outside DeskPane, so DeskPane does not use it.",
     "虚拟副屏适配器已在 DeskPane 之外被启用，DeskPane 不会使用它。",
@@ -3200,9 +3200,9 @@ message!(vd_cleanup_pending,
     "副屏暂时无法移除。DeskPane 会继续重试，你也可以再次移除。",
     "副螢幕暫時無法移除。DeskPane 會繼續重試，你也可以再次移除。");
 message!(vd_only_display,
-    "This is the only display of the host, so it was not removed: the host would show nothing. Connect a monitor to the host first.",
-    "这是主机唯一的显示器，移除后主机将没有任何画面，因此未移除。请先为主机接上显示器。",
-    "這是主機唯一的顯示器，移除後主機將沒有任何畫面，因此未移除。請先為主機接上顯示器。");
+    "This is the only display of the host, so it was not removed: the host would show nothing. Connect a monitor to the host first, or disconnect: the display is removed a minute later.",
+    "这是主机唯一的显示器，移除后主机将没有任何画面，因此未移除。请先为主机接上显示器，或断开连接：一分钟后副屏会自动移除。",
+    "這是主機唯一的顯示器，移除後主機將沒有任何畫面，因此未移除。請先為主機接上顯示器，或中斷連線：一分鐘後副螢幕會自動移除。");
 message!(vd_failed,
     "The virtual display could not be changed.",
     "无法更改虚拟副屏。",
@@ -3236,6 +3236,22 @@ message!(vd_modes_available(modes: Display),
     "Available: {modes}",
     "可用：{modes}",
     "可用：{modes}");
+message!(vd_layout_mirror,
+    "Mirror",
+    "复制",
+    "複製");
+message!(vd_layout_extend,
+    "Extend",
+    "扩展",
+    "延伸");
+message!(vd_mirroring(width: Display, height: Display),
+    "Mirrors the main display at {width} × {height}, the main display's resolution. The chosen size applies when extending.",
+    "以主屏分辨率 {width} × {height} 复制主屏。所选尺寸在扩展模式下生效。",
+    "以主螢幕解析度 {width} × {height} 複製主螢幕。所選尺寸在延伸模式下生效。");
+message!(vd_alone,
+    "The Host has no other display, so there is nothing to mirror: the virtual display is used on its own.",
+    "主机没有其他屏幕，无可复制：虚拟副屏单独使用。",
+    "主機沒有其他螢幕，無可複製：虛擬副螢幕單獨使用。");
 message!(vd_hz_hint,
     "Hz is the refresh rate of the display. The stream frame rate (fps) is separate and can be lower.",
     "Hz 是副屏的刷新率，串流帧率（fps）另行决定，可能更低。",
@@ -3297,6 +3313,18 @@ message!(vd_local_broken,
     "Installed, but Windows reports a problem. Install again to repair it.",
     "已安装，但 Windows 报告有问题。重新安装即可修复。",
     "已安裝，但 Windows 回報有問題。重新安裝即可修復。");
+message!(vd_unsupported_arm64,
+    "Virtual displays are not available on Windows on ARM yet. DeskPane does not download or install the driver here.",
+    "ARM 版 Windows 暂不支持虚拟副屏，DeskPane 不会在此下载或安装驱动。",
+    "ARM 版 Windows 暫不支援虛擬副螢幕，DeskPane 不會在此下載或安裝驅動程式。");
+message!(vd_unsupported_architecture,
+    "Virtual displays are only available on 64-bit Windows for x64 processors. DeskPane does not download or install the driver here.",
+    "虚拟副屏仅支持 x64 处理器的 64 位 Windows，DeskPane 不会在此下载或安装驱动。",
+    "虛擬副螢幕僅支援 x64 處理器的 64 位元 Windows，DeskPane 不會在此下載或安裝驅動程式。");
+message!(vd_architecture_unknown,
+    "DeskPane could not tell which processor this computer has, so it does not install the driver. Restart DeskPane and try again.",
+    "DeskPane 无法确定这台电脑的处理器架构，因此不安装驱动。请重新启动 DeskPane 后再试。",
+    "DeskPane 無法確定這台電腦的處理器架構，因此不安裝驅動程式。請重新啟動 DeskPane 後再試。");
 message!(vd_local_service_first,
     "Install DeskPane as a system service first.",
     "请先将 DeskPane 安装为系统服务。",

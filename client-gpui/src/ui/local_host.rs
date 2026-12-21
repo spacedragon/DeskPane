@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use deskpane_host::display_driver::{Detection, PINNED, fetch::Step};
+use deskpane_host::display_driver::{Detection, Outcome, PINNED, fetch::Step};
 use parking_lot::Mutex;
 
 use deskpane_host::local::{Device, DisconnectTarget, Request, Snapshot};
@@ -86,6 +86,9 @@ pub struct LocalHostPanel {
     error: Option<String>,
     confirm: Option<Confirm>,
     driver: Option<Detection>,
+    /// Whether this computer may get the driver at all, see
+    /// `platform_support`.
+    driver_support: Result<(), Outcome>,
     driver_job: Arc<Mutex<Job>>,
     driver_cancel: Arc<AtomicBool>,
     _poll: Task<()>,
@@ -106,7 +109,10 @@ impl LocalHostPanel {
                     let control = control.clone();
                     let (status, detection) = cx
                         .background_spawn(async move {
-                            (control.status(), driver.then(|| control.display_driver()))
+                            (
+                                control.status(),
+                                driver.then(|| (control.display_driver(), control.display_driver_support())),
+                            )
                         })
                         .await;
                     // Unsupported platforms start with an empty panel. Avoid waking
@@ -115,8 +121,9 @@ impl LocalHostPanel {
                         return;
                     }
                     let applied = this.update(cx, |this, cx| {
-                        if let Some(detection) = detection {
+                        if let Some((detection, support)) = detection {
                             this.driver = detection;
+                            this.driver_support = support;
                         }
                         this.apply(status, cx)
                     });
@@ -139,6 +146,7 @@ impl LocalHostPanel {
             error: None,
             confirm: None,
             driver: None,
+            driver_support: Ok(()),
             driver_job: Arc::default(),
             driver_cancel: Arc::default(),
             _poll: poll,
@@ -870,7 +878,7 @@ impl LocalHostPanel {
     fn render_driver(&self, cx: &mut Context<Self>) -> Option<Div> {
         let service = matches!(self.status.owner, HostOwner::Service(_));
         let job = *self.driver_job.lock();
-        let card_state = display_driver::card(self.driver, service, job)?;
+        let card_state = display_driver::card(self.driver, self.driver_support, service, job)?;
         let reuse = card_state.reuse;
         let install = card_state.install.map(|label| {
             Button::new("local-driver-install")

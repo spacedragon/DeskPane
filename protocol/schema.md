@@ -204,13 +204,15 @@ Detection runs in the interactive user session. It checks that the foreground wi
 
 `virtual_display` is an optional capability (absent means false). Both peers advertise it, and the Host only when it can offer a dedicated display and accepts desktop input. Shared test vectors do not use these messages yet, because older clients reject unknown message types. See [Virtual Display on Windows Hosts](../docs/virtual-display.md).
 
-- `virtual_display` (client): `{ "mode": { "width": u32, "height": u32, "refresh_hz": u32 } }` to add the display or change its mode, `{ "mode": null }` to remove it. Width and height are even, 640–7680 × 480–4320, refresh 24–240 Hz, at most the pixel rate of 7680 × 4320 at 60 Hz. Accepted only from the client with active, confirmed control. Other clients get a `failed` status with reason `deskpane:vd_controller_only`.
+- `virtual_display` (client): `{ "mode": { "width": u32, "height": u32, "refresh_hz": u32 }, "layout": "mirror" | "extend" }` to add the display or change its mode or layout, `{ "mode": null }` to remove it. `layout` is optional and defaults to `mirror`: the display shows the main display at the main display's resolution, and the requested mode applies once it extends the desktop. Width and height are even, 640–7680 × 480–4320, refresh 24–240 Hz, at most the pixel rate of 7680 × 4320 at 60 Hz. Accepted only from the client with active, confirmed control. Other clients get a `failed` status with reason `deskpane:vd_controller_only`.
 - `virtual_display_status` (Host): sent after each request, after `welcome` when a display exists, and on every change.
   - `state`: `unavailable`, `off`, `starting`, `active` or `failed`.
   - `requested`: the last requested mode, optional.
-  - `actual`: `{ "width", "height", "refresh_millihz" }` as Windows reports it, optional. It matches the request within 0.5 Hz.
+  - `actual`: `{ "width", "height", "refresh_millihz" }` as Windows reports it, optional. While the display extends the desktop it matches the request within 0.5 Hz; while it mirrors, it is the main display's resolution.
   - `display_id`: the current `DisplayInfo.id` of the display, optional. It can change after a reconnect, so clients follow the newest status and never store it. The Host already selects this display for the session that asked.
-  - `reason`: a `deskpane:vd_*` identifier when unavailable or failed, optional.
+  - `reason`: a `deskpane:vd_*` identifier when unavailable or failed, optional. While active it can explain the state: `deskpane:vd_mirror_unavailable` (it extends because Windows could not mirror without changing the main display) or `deskpane:vd_detached` (Windows took it off the desktop; `display_id` and `actual` are absent until it is back).
   - `modes`: modes the client may offer, optional.
+  - `layout`: `mirror` or `extend`, how the display is part of the desktop now, optional.
+  - `alone`: true when there is no other display, so nothing to mirror, optional (absent means false).
 
 `refresh_hz` is the display's refresh rate, not the stream frame rate.

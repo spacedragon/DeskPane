@@ -429,6 +429,9 @@ pub struct ClientPrefsData {
     pub video_limits_mbps: std::collections::HashMap<String, u16>,
     #[serde(default)]
     pub frame_rates: std::collections::HashMap<String, super::frame_rate::FrameRate>,
+    /// Hosts whose virtual display extends the desktop. Others mirror.
+    #[serde(default)]
+    pub virtual_display_layouts: std::collections::HashMap<String, deskpane_protocol::VirtualDisplayLayout>,
     #[serde(default)]
     pub host_profiles: std::collections::HashMap<String, DevicePreferences>,
     #[serde(default)]

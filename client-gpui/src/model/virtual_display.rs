@@ -1,7 +1,7 @@
 //! Choices and status text for the Host's dedicated virtual display.
 
 use deskpane_i18n as tr;
-use deskpane_protocol::{DisplayMode, VirtualDisplayState, VirtualDisplayStatus};
+use deskpane_protocol::{DisplayMode, VirtualDisplayLayout, VirtualDisplayState, VirtualDisplayStatus};
 
 /// Sizes offered in the session panel. The Host accepts any valid mode; the
 /// panel offers chips so typed keys never compete with keyboard forwarding.
@@ -79,6 +79,7 @@ pub fn status_line(status: Option<&VirtualDisplayStatus>) -> String {
                 };
                 tr::vd_actual(actual.width, actual.height, hz)
             }
+            None if status.reason.as_deref() == Some(DETACHED) => tr::peer_message(DETACHED).to_owned(),
             None => tr::vd_applying().to_owned(),
         },
         VirtualDisplayState::Starting => tr::vd_applying().to_owned(),
@@ -100,6 +101,22 @@ pub fn status_line(status: Option<&VirtualDisplayStatus>) -> String {
 }
 
 const MODE_UNSUPPORTED: &str = "deskpane:vd_mode_unsupported";
+const DETACHED: &str = "deskpane:vd_detached";
+
+/// How the display is part of the Host's desktop, when that needs saying: it
+/// mirrors at the main display's resolution, has nothing to mirror, could not
+/// mirror, or Windows took it off the desktop.
+pub fn note(status: Option<&VirtualDisplayStatus>) -> Option<String> {
+    let status = status.filter(|s| s.state == VirtualDisplayState::Active)?;
+    if let Some(reason) = status.reason.as_deref() {
+        return Some(tr::peer_message(reason).to_owned());
+    }
+    match (status.layout, &status.actual) {
+        (Some(VirtualDisplayLayout::Mirror), Some(actual)) => Some(tr::vd_mirroring(actual.width, actual.height)),
+        _ if status.alone => Some(tr::vd_alone().to_owned()),
+        _ => None,
+    }
+}
 
 /// Distinct modes, largest first, shortened for one line.
 fn mode_list(modes: &[DisplayMode]) -> String {
@@ -132,6 +149,8 @@ mod tests {
             display_id: None,
             reason: None,
             modes: Vec::new(),
+            layout: None,
+            alone: false,
         }
     }
 
@@ -188,6 +207,30 @@ mod tests {
         let line = status_line(Some(&failed));
         assert!(line.starts_with(tr::vd_mode_unsupported()), "{line}");
         assert!(line.contains("2560×1440 @ 60 Hz, 1920×1080 @ 60 Hz"), "{line}");
+    }
+
+    #[test]
+    fn the_note_says_how_the_display_joins_the_desktop() {
+        let mut active = status(VirtualDisplayState::Active);
+        active.actual = Some(ActualDisplayMode { width: 3840, height: 2160, refresh_millihz: 60_000 });
+        assert_eq!(note(Some(&active)), None);
+        active.layout = Some(VirtualDisplayLayout::Mirror);
+        assert_eq!(note(Some(&active)), Some(tr::vd_mirroring(3840, 2160)));
+        active.layout = Some(VirtualDisplayLayout::Extend);
+        active.alone = true;
+        assert_eq!(note(Some(&active)).as_deref(), Some(tr::vd_alone()));
+        active.alone = false;
+        active.reason = Some("deskpane:vd_mirror_unavailable".into());
+        assert_eq!(note(Some(&active)).as_deref(), Some(tr::vd_mirror_unavailable()));
+        // Off the desktop: said in the status line and the note.
+        let mut detached = status(VirtualDisplayState::Active);
+        detached.reason = Some(DETACHED.into());
+        assert_eq!(status_line(Some(&detached)), tr::vd_detached());
+        assert_eq!(note(Some(&detached)).as_deref(), Some(tr::vd_detached()));
+        // Failures are the status line's.
+        let mut failed = status(VirtualDisplayState::Failed);
+        failed.reason = Some("deskpane:vd_only_display".into());
+        assert_eq!(note(Some(&failed)), None);
     }
 
     #[test]

@@ -1824,6 +1824,25 @@ impl SessionWindowView {
             },
         );
         let mode = choice.mode();
+        let chosen = ctrl.virtual_display_layout();
+        let layouts = [
+            (deskpane_protocol::VirtualDisplayLayout::Mirror, tr::vd_layout_mirror()),
+            (deskpane_protocol::VirtualDisplayLayout::Extend, tr::vd_layout_extend()),
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(div().flex().gap(px(4.)), |line, (index, (layout, label))| {
+            line.child(
+                hud_choice(("vd-layout", index), label.to_owned(), label, chosen == layout)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if controlling {
+                            this.controller.update(cx, |ctrl, _| ctrl.set_virtual_display_layout(layout));
+                        }
+                        cx.notify();
+                    })),
+            )
+        });
+        let note = virtual_display::note(status);
         div()
             .flex()
             .flex_col()
@@ -1841,6 +1860,8 @@ impl SessionWindowView {
                             .child(virtual_display::status_line(status)),
                     ),
             )
+            .children(note.map(|note| div().text_size(px(11.)).text_color(rgb(0xA1A1AA)).child(note)))
+            .child(layouts)
             .child(sizes)
             .child(rates)
             .child(

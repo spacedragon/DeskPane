@@ -1,6 +1,7 @@
-//! The dedicated display through a real session, against the simulated
+//! The virtual display through a real session, against the simulated
 //! driver: only the visitor with control may change it, it follows Windows
 //! renaming it, survives a reconnect and is removed after the visitor left.
+//! A Host left without any display still takes visitors who add it again.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,7 @@ use deskpane_host::virtual_display::mock::MockBackend;
 use deskpane_host::virtual_display::{reason, Manager, MemoryLedger, VirtualDisplays};
 use deskpane_protocol::{
     read_message, write_message, Capabilities, ControlState, DisplayMode, Hello, MessageBody,
-    VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus, WireMessage,
+    VirtualDisplayLayout, VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus, WireMessage,
 };
 use tokio::io::DuplexStream;
 
@@ -95,8 +96,13 @@ async fn send(client: &mut DuplexStream, body: MessageBody) {
     write_message(client, &WireMessage::v1(body)).await.unwrap();
 }
 
+/// Extends the desktop, so the display takes the requested mode.
 async fn request(client: &mut DuplexStream, mode: Option<DisplayMode>) {
-    send(client, MessageBody::VirtualDisplay(VirtualDisplayRequest { mode })).await;
+    request_as(client, mode, VirtualDisplayLayout::Extend).await;
+}
+
+async fn request_as(client: &mut DuplexStream, mode: Option<DisplayMode>, layout: VirtualDisplayLayout) {
+    send(client, MessageBody::VirtualDisplay(VirtualDisplayRequest { mode, layout })).await;
 }
 
 async fn take_control(client: &mut DuplexStream) {
@@ -292,10 +298,10 @@ async fn the_queue_of_one_session_is_bounded() {
     let requests = SessionRequests::new(host.vd.clone(), "mac".into());
     // Keep the simulated driver busy so the first request runs and waits.
     let held = hold(&host.mock);
-    assert!(requests.submit(Some(DisplayMode::new(1920, 1080, 60))));
+    assert!(requests.submit(Some(DisplayMode::new(1920, 1080, 60)), VirtualDisplayLayout::Extend));
     tokio::time::sleep(Duration::from_millis(200)).await;
     let accepted = (0..QUEUE + 3)
-        .take_while(|_| requests.submit(Some(DisplayMode::new(2560, 1440, 120))))
+        .take_while(|_| requests.submit(Some(DisplayMode::new(2560, 1440, 120)), VirtualDisplayLayout::Extend))
         .count();
     drop(held);
     assert_eq!(accepted, QUEUE);
@@ -308,10 +314,10 @@ async fn requests_waiting_when_control_ends_never_run() {
     let requests = SessionRequests::new(host.vd.clone(), "mac".into());
     let held = hold(&host.mock);
     // The first starts and waits for the driver; the others wait in line.
-    assert!(requests.submit(Some(DisplayMode::new(1920, 1080, 60))));
+    assert!(requests.submit(Some(DisplayMode::new(1920, 1080, 60)), VirtualDisplayLayout::Extend));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(requests.submit(Some(DisplayMode::new(2560, 1440, 120))));
-    assert!(requests.submit(Some(DisplayMode::new(3840, 2160, 60))));
+    assert!(requests.submit(Some(DisplayMode::new(2560, 1440, 120)), VirtualDisplayLayout::Extend));
+    assert!(requests.submit(Some(DisplayMode::new(3840, 2160, 60)), VirtualDisplayLayout::Extend));
     requests.invalidate();
     drop(held);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -347,7 +353,7 @@ async fn a_reconnect_cancelled_while_resuming_still_gives_the_display_back() {
     manager.appear_timeout = Duration::ZERO;
     let vd = VirtualDisplays::new(manager);
     let first = SessionRequests::new(vd.clone(), "mac".into());
-    assert!(first.submit(Some(DisplayMode::new(1920, 1080, 60))));
+    assert!(first.submit(Some(DisplayMode::new(1920, 1080, 60)), VirtualDisplayLayout::Extend));
     for _ in 0..50 {
         if vd.subscribe().borrow().status.state == VirtualDisplayState::Active {
             break;
@@ -423,4 +429,66 @@ async fn losing_control_still_stops_restoring_the_mode() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(host.mock.state().mode_sets.len(), sets, "no change to Windows without control");
+}
+
+#[tokio::test]
+async fn the_display_mirrors_the_main_display_unless_asked_to_extend() {
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    let mode = DisplayMode::new(2560, 1440, 120);
+    send(&mut client, MessageBody::VirtualDisplay(serde_json::from_str(r#"{"mode":{"width":2560,"height":1440,"refresh_hz":120}}"#).unwrap())).await;
+    let s = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    assert_eq!(s.layout, Some(VirtualDisplayLayout::Mirror), "{s:?}");
+    assert_eq!(s.requested, Some(mode));
+    request_as(&mut client, Some(mode), VirtualDisplayLayout::Extend).await;
+    let s = status(&mut client, |s| s.layout == Some(VirtualDisplayLayout::Extend)).await;
+    assert!(s.actual.unwrap().matches(&mode));
+    assert_eq!(host.mock.state().physical, deskpane_host::virtual_display::mock::State::default().physical);
+}
+
+/// The display is removed a minute after the visitor left, even if it was
+/// the only display. The next visitor must still get in, take control, add
+/// the display again and get its picture.
+#[tokio::test]
+async fn a_host_left_without_any_display_takes_the_next_visitor() {
+    let host = host();
+    host.mock.state().physical.clear();
+    let (mut client, task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    request_as(&mut client, Some(DisplayMode::new(1920, 1080, 60)), VirtualDisplayLayout::Mirror).await;
+    let s = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    assert!(s.alone, "{s:?}");
+    drop(client);
+    task.await.unwrap();
+    eventually_removed(&host).await;
+
+    // Nothing left to show or capture.
+    host.desktop.set_displays(Vec::new());
+    let (mut client, _task) = connect(&host, true).await;
+    let first = status(&mut client, |_| true).await;
+    assert_eq!(first.state, VirtualDisplayState::Off);
+    take_control(&mut client).await;
+    request_as(&mut client, Some(DisplayMode::new(1920, 1080, 60)), VirtualDisplayLayout::Mirror).await;
+    let s = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    let id = s.display_id.clone().expect("display");
+    // Windows shows the display: the session offers it and selects it.
+    let displays = vec![deskpane_protocol::DisplayInfo {
+        id: id.clone(),
+        name: "DeskPane Virtual Display".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        dpi_scale: 1.0,
+        is_primary: true,
+    }];
+    host.desktop.set_displays(displays);
+    let MessageBody::DisplayState(state) =
+        next(&mut client, |b| matches!(b, MessageBody::DisplayState(d) if !d.displays.is_empty())).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(state.displays[0].id, id);
+    assert_eq!(state.selected_display_id.as_deref(), Some(id.as_str()));
 }

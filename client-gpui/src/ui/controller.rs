@@ -2468,6 +2468,7 @@ impl AppController {
             self.load_last_picture();
             self.prefs.video_limits_mbps.remove(host_id);
             self.prefs.frame_rates.remove(host_id);
+            self.prefs.virtual_display_layouts.remove(host_id);
             self.prefs.host_profiles.remove(host_id);
             self.save_preferences();
             self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
@@ -2726,9 +2727,37 @@ impl AppController {
         if !self.host_virtual_display || !self.host_link().is_connected() {
             return;
         }
+        let layout = self.virtual_display_layout();
         self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
-            deskpane_protocol::VirtualDisplayRequest { mode },
+            deskpane_protocol::VirtualDisplayRequest { mode, layout },
         )));
+    }
+
+    /// The layout chosen for the virtual display of this Host. Mirroring
+    /// unless the user chose to extend the desktop.
+    pub fn virtual_display_layout(&self) -> deskpane_protocol::VirtualDisplayLayout {
+        self.session_host_id()
+            .and_then(|id| self.prefs.virtual_display_layouts.get(id).copied())
+            .unwrap_or_default()
+    }
+
+    /// Remembers `layout` for this Host. Applies it to a display that exists.
+    pub fn set_virtual_display_layout(&mut self, layout: deskpane_protocol::VirtualDisplayLayout) {
+        let Some(id) = self.session_host_id().map(str::to_owned) else { return };
+        if layout == deskpane_protocol::VirtualDisplayLayout::default() {
+            self.prefs.virtual_display_layouts.remove(&id);
+        } else {
+            self.prefs.virtual_display_layouts.insert(id, layout);
+        }
+        self.save_preferences();
+        let current = self
+            .virtual_display
+            .as_ref()
+            .filter(|s| s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached"))
+            .and_then(|s| s.requested);
+        if let Some(mode) = current {
+            self.request_virtual_display(Some(mode));
+        }
     }
 
     pub fn select_remote_display(&mut self, host_id: &str, display_id: String) {

@@ -813,8 +813,28 @@ fn configured_dir() -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buffer[..len])))
 }
 
+/// The architecture of Windows itself. `IsWow64Process2` reports it also to
+/// an x64 process that Windows on ARM runs emulated, unlike the process's own.
+pub fn native_machine() -> Result<u16, String> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+    let (mut process, mut native) = (0u16, 0u16);
+    // SAFETY: the current process pseudo handle and two valid out pointers.
+    if unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(native)
+}
+
+/// Whether this computer may get the driver, see `platform_support`.
+pub fn platform() -> Result<(), Outcome> {
+    super::platform_support(native_machine())
+}
+
 /// Runs the installation of the pinned release in the elevated helper.
 pub fn run_install(archive: &Path) -> Outcome {
+    if let Err(o) = platform() {
+        return o;
+    }
     match WindowsSystem::new(PINNED) {
         Ok(mut sys) => install::install(&mut sys, &PINNED, archive),
         Err(e) => {
@@ -849,6 +869,10 @@ impl super::fetch::Fetcher for WindowsFetcher {
 /// Downloads the pinned release into a new folder of the user's temporary
 /// directory and installs it through the elevated helper. Blocks.
 pub fn download_and_install(step: &mut dyn FnMut(super::fetch::Step), cancel: &std::sync::atomic::AtomicBool) -> Outcome {
+    // Refused before anything is downloaded or Windows asks for approval.
+    if let Err(o) = platform() {
+        return o;
+    }
     let dir = std::env::temp_dir().join(format!("DeskPane-display-driver-{}", uuid::Uuid::new_v4()));
     super::fetch::fetch_and_install(&mut WindowsFetcher, &PINNED, &dir, step, cancel)
 }
@@ -856,6 +880,9 @@ pub fn download_and_install(step: &mut dyn FnMut(super::fetch::Step), cancel: &s
 /// Adds DeskPane's adapter on a driver another program installed.
 /// Runs in the elevated helper.
 pub fn run_reuse() -> Outcome {
+    if let Err(o) = platform() {
+        return o;
+    }
     match WindowsSystem::new(PINNED) {
         Ok(mut sys) => install::reuse(&mut sys, &PINNED),
         Err(e) => {
@@ -871,6 +898,10 @@ pub fn reuse_installed() -> Outcome {
 }
 
 fn helper(argument: &str) -> Outcome {
+    // Refused before Windows asks for approval.
+    if let Err(o) = platform() {
+        return o;
+    }
     let role = crate::role::Role::DisplayDriver(argument.into()).argument();
     let me = match std::env::current_exe() {
         Ok(me) => me,
@@ -894,6 +925,9 @@ pub const REPAIR_ARGUMENT: &str = "repair";
 
 /// Records DeskPane's marked adapter again. Runs in the elevated helper.
 pub fn run_repair() -> Outcome {
+    if let Err(o) = platform() {
+        return o;
+    }
     match WindowsSystem::new(PINNED) {
         Ok(mut sys) => install::repair(&mut sys, &PINNED),
         Err(e) => {

@@ -1393,7 +1393,7 @@ async fn handle_control_session<S>(
                                 }
                                 // Runs apart from this loop, which must keep
                                 // answering heartbeats. The result arrives as an update.
-                                if !virtual_requests.as_ref().is_some_and(|q| q.submit(request.mode)) {
+                                if !virtual_requests.as_ref().is_some_and(|q| q.submit(request.mode, request.layout)) {
                                     let mut busy = vd.subscribe().borrow().status.clone();
                                     busy.state = deskpane_protocol::VirtualDisplayState::Failed;
                                     busy.requested = request.mode;

@@ -167,6 +167,15 @@ impl LocalHostControl {
         None
     }
 
+    /// Whether this computer may get the driver: Windows for x64, read from
+    /// the system rather than this process, which runs emulated on ARM.
+    pub fn display_driver_support(&self) -> Result<(), deskpane_host::display_driver::Outcome> {
+        #[cfg(windows)]
+        return deskpane_host::display_driver::windows::platform();
+        #[cfg(not(windows))]
+        Ok(())
+    }
+
     /// Downloads, checks and installs the pinned driver release. Opens the
     /// Windows prompts and returns when they are done.
     pub fn install_display_driver(
