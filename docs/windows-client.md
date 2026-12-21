@@ -34,7 +34,13 @@ The control center offers the same choices on macOS and Windows. They are saved 
 
 While controlling, you can remember a scene for the foreground application. It applies in automatic mode only. The Host keeps these rules in `scene_preferences.json`, separately for each client, Windows user and application. The file contains digests, not application names. All tabs of a browser share one rule.
 
-Detection is a heuristic. A constantly changing web page can look like media, and processes that cannot be queried count as office. Older Hosts and Linux Hosts do not detect scenes, so the client keeps using its own signals: relative mouse means game, sustained video and sound mean media.
+**Auto honors saved choices.** If a game stays in Office, check **Remember scene for this app · Auto only** while the game has focus. Select **Forget** to resume detection for that app. Switching from a manual mode to Auto keeps the saved choice. Detection never creates or clears a rule.
+
+Windows Hosts favor catching games early. A visible full-screen window on the captured monitor can trigger Game on its own, especially when the picture is moving. A windowed game can qualify through heavy foreground 3D work, sustained rapid picture changes, or movement with controller or directional input. A browser or a playing or paused media session can still host a game. This means a full-screen film, a presentation or a busy desktop app can also trigger Game. Choose Media or Office manually or save a rule if needed.
+
+The Host uses a background probe in the user's session. If Windows denies access to the executable path, the probe can still track the foreground window with a temporary identifier. Saving a rule requires a known application. Missing GPU counters or incomplete capture metadata do not disable detection. Brief menu pauses can keep Game active for up to three seconds after the last signal. Switching to another window resets the evidence.
+
+Older Hosts and Linux Hosts do not detect scenes. The client uses relative mouse mode for Game and sustained video with sound for Media.
 
 ## Where Platforms Differ
 

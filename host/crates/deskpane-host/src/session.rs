@@ -1972,8 +1972,8 @@ async fn handle_control_session<S>(
                     }
                     let sample = scene_read.as_ref().map(|read|read()).unwrap_or_default();
                     let display = displays.iter().find(|d| d.id == video.display_id);
-                    let motion = cadence.observe(now, video.scene_frames());
                     let sample = crate::scene::visible(sample, display);
+                    let motion = cadence.observe_for(sample, now, video.scene_frames());
                     video.set_foreground(sample.window(), sample.dpi());
                     if let Some(prefs)=preferences.as_mut() {
                         let app=prefs.focus(sample);
