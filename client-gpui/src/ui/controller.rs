@@ -712,7 +712,6 @@ impl AppController {
     /// The session window moved to another display, or its mode changed.
     pub fn set_display_hz(&mut self, hz: u32) {
         if hz != self.display_hz {
-            self.stream.game_draw.clear();
             self.display_hz = hz;
             self.video_pacer.set_refresh(Duration::from_secs(1) / hz);
             self.follow_frame_rate();
@@ -1019,19 +1018,6 @@ impl AppController {
         }
 
         let hold_ms = self.av_sync.lock().applied_video_hold_ms();
-        if self.pace_game() && hold_ms < 1.0 {
-            self.video_pacer.clear();
-            let refresh = Duration::from_secs(1) / self.display_hz;
-            for frame in drained {
-                let epoch = (frame.sequence >> 16) as u32;
-                let at = frame.received_at;
-                if let Some(frame) = self.stream.game_draw.pacing.push(frame, epoch, at, refresh) {
-                    self.present_incoming_frame(frame, 0.0);
-                }
-            }
-            return;
-        }
-        self.stream.game_draw.pacing = Default::default();
         if hold_ms < 1.0 {
             let flushed = self.video_pacer.flush_to_latest(now);
             if let Some(latest) = drained.into_iter().last() {
@@ -1049,12 +1035,6 @@ impl AppController {
 
     }
 
-    fn pace_game(&self) -> bool {
-        cfg!(target_os = "macos") && self.can_draw_game()
-            && self.display_hz >= 50
-            && self.effective_fps().is_some_and(|fps| fps.abs_diff(self.display_hz) <= 1)
-    }
-
     fn can_draw_game(&self) -> bool {
         self.network_video_active()
             && !self.stream.visibility.suspended()
@@ -1064,18 +1044,6 @@ impl AppController {
 
     pub(super) fn draw_paced_frame(&mut self, window: &mut Window) {
         self.stream.game_draw.observe(window, self.can_draw_game());
-        if self.pace_game() {
-            if self.stream.game_draw.pacing.waiting() && !self.stream.awaiting_draw()
-                && let Some((frame, held_ms)) = self.stream.game_draw.pacing.draw(Instant::now())
-            {
-                self.present_incoming_frame(frame, held_ms);
-            }
-            if self.stream.game_draw.pacing.waiting() {
-                window.request_animation_frame();
-            }
-        } else {
-            self.stream.game_draw.pacing = Default::default();
-        }
         if let Some((frame, held_ms)) = self.video_pacer.pop_for_display(Instant::now()) {
             self.present_incoming_frame(frame, held_ms);
         }
