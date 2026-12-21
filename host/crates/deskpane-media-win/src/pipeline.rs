@@ -121,7 +121,7 @@ pub enum StreamPipelineEvent {
     },
     Frame(EncodedVideoFrame),
     /// An unsendable reference was discarded before any bytes were queued.
-    OversizeDelta { bytes: usize },
+    OversizeDelta { bytes: usize, limit: usize },
     MediaRestart {
         stream_id: u16,
         reason: String,

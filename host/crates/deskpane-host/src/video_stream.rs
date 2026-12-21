@@ -20,7 +20,7 @@ struct Repair {
 
 use deskpane_iroh::trace::TraceRing;
 use deskpane_protocol::{
-    messages::{TraceStage, VideoTrace},
+    messages::{RecoveryCause, RecoveryTrigger, TraceStage, VideoTrace},
     HostWindow, VideoHealth, VideoPolicy, VideoPresented,
 };
 use std::sync::{atomic::AtomicU32, Mutex};
@@ -262,6 +262,7 @@ struct Gate {
     compact_hevc: bool,
     pcm: bool,
     route: Option<PathId>,
+    last_rtt: Option<Duration>,
     planned_ms: std::collections::VecDeque<(u16, u64, bool)>,
     /// When the receipts of unconfirmed frames are overdue, oldest first.
     due: std::collections::VecDeque<(u16, Instant)>,
@@ -314,6 +315,7 @@ impl Gate {
             compact_hevc: false,
             pcm: false,
             route: None,
+            last_rtt: None,
             planned_ms: Default::default(),
             due: Default::default(),
             trace: TraceRing::default(),
@@ -357,6 +359,7 @@ impl Gate {
     }
 
     fn select_route(&mut self, route: Route) {
+        self.last_rtt = Some(route.rtt);
         if self.route.replace(route.id).is_some_and(|old| old != route.id) {
             self.planned_ms.clear();
             self.due.clear();
@@ -478,6 +481,28 @@ impl Gate {
             "pressure"
         );
         self.publish_rate();
+    }
+
+    // Keep the initiating event even when a retry also fails. No per-frame
+    // logging, extra messages, or transport queries on the producer thread.
+    fn trigger(&mut self, cause: RecoveryCause, seq: u16, bytes: usize, limit: usize) {
+        if let Some(first) = &mut self.stats.recovery_trigger {
+            first.additional = first.additional.saturating_add(1);
+            return;
+        }
+        let target_bps = self.rate.effective();
+        let period = frame_period(self.stats.target_fps);
+        self.stats.recovery_trigger = Some(RecoveryTrigger {
+            cause,
+            epoch: self.epoch,
+            seq,
+            bytes: bytes as u32,
+            limit: limit as u32,
+            target_bps,
+            in_flight_bytes: self.tracker.in_flight_bytes(),
+            delta_window_bytes: self.last_rtt.map(|rtt| flight_limits(target_bps, rtt, period, false).0),
+            additional: 0,
+        });
     }
 
     fn incident(&mut self, stage: TraceStage, bytes: usize) {
@@ -619,17 +644,16 @@ impl Gate {
     }
 
     fn delivery(&mut self, event: DeliveryEvent) {
-        let (DeliveryEvent::Acked { epoch, seq, .. }
-        | DeliveryEvent::Expired { epoch, seq, .. }
-        | DeliveryEvent::PeerStopped { epoch, seq, .. }) = event;
+        let (epoch, seq, fault) = match event {
+            DeliveryEvent::Acked { epoch, seq, .. } => (epoch, seq, None),
+            DeliveryEvent::Expired { epoch, seq, bytes, .. } =>
+                (epoch, seq, Some((RecoveryCause::DeliveryExpired, bytes))),
+            DeliveryEvent::PeerStopped { epoch, seq, bytes, .. } =>
+                (epoch, seq, Some((RecoveryCause::PeerStopped, bytes))),
+        };
         if epoch == self.epoch {
             self.due.retain(|d| d.0 != seq);
         }
-        let (epoch, seq, ok) = match event {
-            DeliveryEvent::Acked { epoch, seq, .. } => (epoch, seq, true),
-            DeliveryEvent::Expired { epoch, seq, .. }
-            | DeliveryEvent::PeerStopped { epoch, seq, .. } => (epoch, seq, false),
-        };
         if epoch != self.epoch || !self.sent.contains(&seq) || self.retry_at.is_some() {
             return;
         }
@@ -640,7 +664,7 @@ impl Gate {
             if r.seq != Some(seq) {
                 return;
             }
-            r.delivered = ok;
+            r.delivered = fault.is_none();
         }
         if let DeliveryEvent::Acked {
             bytes,
@@ -678,11 +702,10 @@ impl Gate {
             }
             self.publish_rate();
         }
-        if !ok
-            && self
-                .presented
-                .is_none_or(|(n, _)| n.wrapping_sub(seq) >= 0x8000)
-        {
+        if let Some((cause, bytes)) = fault.filter(|_| {
+            self.presented.is_none_or(|(n, _)| n.wrapping_sub(seq) >= 0x8000)
+        }) {
+            self.trigger(cause, seq, bytes.saturating_sub(deskpane_protocol::MEDIA_HEADER_LEN), 0);
             self.congestion("delivery");
             if !self.cut(seq, true) {
                 self.failure();
@@ -714,6 +737,7 @@ impl Gate {
             (_, Some(_)) => Duration::from_secs(2),
         };
         if r.started.elapsed() >= limit {
+            self.trigger(RecoveryCause::NoReceipt, r.seq.unwrap_or(self.seq), 0, 0);
             self.incident(TraceStage::NoReceipt, 0);
             self.stats.recovery_timeouts += 1;
             self.failure();
@@ -737,11 +761,13 @@ impl Gate {
                 // A decoder error is a hard negative acknowledgment for LTR.
                 if mark.is_none() && matches!(repair.plan, Recovery::Ltr(_)) && repair.seq.is_some()
                 {
+                    self.trigger(RecoveryCause::Requested, self.seq, 0, 0);
                     self.failure();
                 }
                 return;
             }
         }
+        self.trigger(RecoveryCause::Requested, self.seq, 0, 0);
         let plan = self
             .reference()
             .filter(|(seq, _)| Some(*seq) == mark)
@@ -1102,7 +1128,7 @@ impl VideoSink {
                 (w.rate_set, w.rate_readback) = rate;
                 return true;
             }
-            StreamPipelineEvent::OversizeDelta { bytes } => {
+            StreamPipelineEvent::OversizeDelta { bytes, limit } => {
                 g.capture_alive = Instant::now();
                 g.stats.encoded += 1;
                 g.stats.skipped += 1;
@@ -1113,6 +1139,8 @@ impl VideoSink {
                 // An asynchronous delta after an already queued key invalidates
                 // that chain too. Keep any still-unencoded repair or backoff.
                 if g.retry_at.is_none() && g.repair.is_none_or(|r| r.seq.is_some()) {
+                    let seq = g.seq;
+                    g.trigger(RecoveryCause::OversizeDelta, seq, bytes, limit);
                     g.arm(Recovery::Compact);
                 }
                 return true;
@@ -1149,7 +1177,10 @@ impl VideoSink {
                 // cannot overtake them or consume the two-slot queue. The
                 // Windows producer keeps refreshing its single GPU surface.
                 if g.repair.is_none() && frame.is_idr && g.recovery.is_some() {
-                    if frame.annex_b.len() > key_limit(g.rate.effective()) {
+                    let limit = key_limit(g.rate.effective());
+                    if frame.annex_b.len() > limit {
+                        let seq = g.seq;
+                        g.trigger(RecoveryCause::OversizeIdr, seq, frame.annex_b.len(), limit);
                         g.incident(TraceStage::Oversize, frame.annex_b.len());
                         g.stats.skipped += 1;
                         g.failure();
@@ -1183,7 +1214,10 @@ impl VideoSink {
                         r.plan = Recovery::Compact;
                         g.repair = Some(r);
                     }
-                    if (ltr || r.plan == Recovery::Compact) && frame.annex_b.len() > key_limit(g.rate.effective()) {
+                    let limit = key_limit(g.rate.effective());
+                    if (ltr || r.plan == Recovery::Compact) && frame.annex_b.len() > limit {
+                        let seq = g.seq;
+                        g.trigger(RecoveryCause::OversizeRepair, seq, frame.annex_b.len(), limit);
                         g.incident(TraceStage::Oversize, frame.annex_b.len());
                         g.stats.skipped += 1;
                         g.failure();
@@ -1221,6 +1255,7 @@ impl VideoSink {
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => return false,
                     Err(mpsc::error::TrySendError::Full(item)) => {
+                        g.trigger(RecoveryCause::QueueFull, item.seq, item.frame.annex_b.len(), 0);
                         g.incident(TraceStage::QueueFull, item.frame.annex_b.len());
                         g.stats.queue_full += 1;
                         g.congestion("full");
@@ -1691,14 +1726,16 @@ impl ActiveVideoStream {
                     }
                     other => {
                         let seen = other.is_some();
-                        match other {
-                            None => g.stats.expired += 1,
-                            Some(Err(_)) => g.stats.send_failed += 1,
-                            _ => g.stats.timeouts += 1,
-                        }
+                        let (counter, cause) = match other {
+                            None => (&mut g.stats.expired, RecoveryCause::SendExpired),
+                            Some(Err(_)) => (&mut g.stats.send_failed, RecoveryCause::SendFailed),
+                            _ => (&mut g.stats.timeouts, RecoveryCause::SendTimeout),
+                        };
+                        *counter += 1;
                         if stale {
                             continue;
                         }
+                        g.trigger(cause, seq, frame.annex_b.len(), 0);
                         g.congestion("send");
                         if g.cut(seq, seen) {
                             continue;
@@ -2006,6 +2043,75 @@ mod tests {
     }
 
     #[test]
+    fn classify_local_game_cuts_before_the_replacement_changes_epoch() {
+        use deskpane_media_win::pipeline::{quality::Quality, EncodeBudget};
+        let now = Instant::now();
+        let target = 160_000_000;
+        let mut budget = EncodeBudget::new(now, 60, target);
+        let mut quality = Quality::new(128_000_000, now);
+        let ctrl = Arc::new(RecoveryControl::default());
+        let mut g = Gate::new(60);
+        g.recovery = Some(ctrl.clone());
+        g.awaiting_key = false;
+        g.compact_hevc = true;
+        g.rate = rate::Rate::new(target, 3);
+        g.last_rtt = Some(Duration::from_millis(3));
+        g.set_policy(VideoPolicy { game: true, max_fps: Some(60), ..Default::default() });
+        g.publish_rate();
+        let gate = Arc::new(Mutex::new(g));
+        let (frames, mut rx) = mpsc::channel(2);
+        let (status, _control) = mpsc::unbounded_channel();
+        let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+        for (cause, size, limit) in [
+            (RecoveryCause::OversizeDelta, 2_377_094, 1_048_560),
+            (RecoveryCause::OversizeIdr, 4_266_667, 4_266_666),
+        ] {
+            let old = {
+                let mut g = gate.lock().unwrap();
+                g.seq = 948;
+                g.epoch
+            };
+            let frame = EncodedVideoFrame {
+                codec: deskpane_protocol::VideoCodec::Hevc,
+                recovery: Recovery::Normal,
+                is_idr: cause == RecoveryCause::OversizeIdr,
+                width: 3840,
+                height: 2160,
+                capture_ts_us: 1,
+                annex_b: vec![0; size],
+            };
+            assert!(sink.push(budget.stream_event(now, frame, &ctrl, &mut quality)));
+            assert!(rx.try_recv().is_err());
+            let mut g = gate.lock().unwrap();
+            assert_ne!(g.epoch, old);
+            assert_eq!(g.repair.unwrap().plan, Recovery::Compact);
+            assert!(ctrl.hold.load(Ordering::Acquire));
+            g.start -= LEASE;
+            let w = g.window().unwrap();
+            assert_eq!((w.skipped, w.expired, w.target_bps), (1, 0, target));
+            let t = w.recovery_trigger.unwrap();
+            assert_eq!((t.epoch, t.seq, t.cause), (old, 949, cause));
+            assert_eq!((t.bytes, t.limit), (size as u32, limit));
+            assert_eq!(t.delta_window_bytes, Some(1_040_000));
+            assert!(g.stats.recovery_trigger.is_none());
+            g.resume();
+            g.awaiting_key = false;
+            g.failures = 0;
+        }
+        let mut g = gate.lock().unwrap();
+        let epoch = g.epoch;
+        g.sent.push_back(950);
+        g.delivery(DeliveryEvent::Expired {
+            epoch, seq: 950, bytes: 144_708, is_idr: true, elapsed_ms: 650,
+        });
+        let t = g.stats.recovery_trigger.unwrap();
+        assert_eq!((t.cause, t.bytes), (RecoveryCause::DeliveryExpired, 144_692));
+        assert_eq!(t.target_bps, target);
+        assert!(g.rate.effective() <= 96_000_000);
+        assert!(ctrl.hold.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn local_cut_reseeds_without_path_pressure_or_dependent_frames() {
         use deskpane_media_win::EncoderTier;
         use deskpane_protocol::VideoCodec;
@@ -2051,7 +2157,7 @@ mod tests {
             });
             assert_eq!(ctrl.game_delta_limit.load(Ordering::Acquire), max);
         }
-        assert!(sink.push(StreamPipelineEvent::OversizeDelta { bytes: 1_620_877 }));
+        assert!(sink.push(StreamPipelineEvent::OversizeDelta { bytes: 1_620_877, limit: 284_984 }));
         let epoch = gate.lock().unwrap().epoch;
         assert_ne!(old, epoch);
         assert_eq!(ctrl.target_bps.load(Ordering::Acquire), 11_400_000);

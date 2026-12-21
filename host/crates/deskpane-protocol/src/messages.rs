@@ -954,9 +954,45 @@ pub enum ReadDeadline {
     Total,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryCause {
+    OversizeDelta,
+    OversizeIdr,
+    OversizeRepair,
+    QueueFull,
+    SendExpired,
+    SendFailed,
+    SendTimeout,
+    DeliveryExpired,
+    PeerStopped,
+    Requested,
+    NoReceipt,
+    #[serde(other)]
+    Other,
+}
+
+/// First trigger per window, before changing epoch or reducing the path rate.
+/// The rejected payload and its local limit exclude the media header. Flight
+/// sizes include it and describe the last selected path, not a reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryTrigger {
+    pub cause: RecoveryCause,
+    pub epoch: u32,
+    pub seq: u16,
+    pub bytes: u32,
+    pub limit: u32,
+    pub target_bps: u32,
+    pub in_flight_bytes: u64,
+    pub delta_window_bytes: Option<u64>,
+    pub additional: u32,
+}
+
 /// Sent only after negotiation. No wall time or input contents.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_trigger: Option<RecoveryTrigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<VideoPolicy>,
     #[serde(default)]
