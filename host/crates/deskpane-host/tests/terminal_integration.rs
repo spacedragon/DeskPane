@@ -92,6 +92,8 @@ fn device(client_id: &str, terminal_enabled: bool) -> PairedClient {
         client_name: client_id.into(),
         auth_token: format!("{client_id}-token"),
         clipboard_enabled: false,
+        gamepad_enabled: false,
+        gamepad_revision: 0,
         terminal_enabled,
         paired_at_unix: 1,
     }

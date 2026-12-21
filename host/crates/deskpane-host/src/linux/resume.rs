@@ -463,6 +463,8 @@ mod tests {
                 auth_token: "test".into(),
                 paired_at_unix: 1,
                 clipboard_enabled: false,
+                gamepad_enabled: false,
+                gamepad_revision: 0,
                 terminal_enabled: false,
             });
         }
@@ -758,6 +760,8 @@ mod tests {
                 auth_token: "newer".into(),
                 paired_at_unix: 2,
                 clipboard_enabled: false,
+                gamepad_enabled: false,
+                gamepad_revision: 0,
                 terminal_enabled: false,
             });
         }

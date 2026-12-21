@@ -113,6 +113,8 @@ mod control_notice_tests {
                 client_name: "Visitor".into(),
                 auth_token: "token".into(),
                 clipboard_enabled: false,
+                gamepad_enabled: false,
+                gamepad_revision: 0,
                 terminal_enabled: false,
                 paired_at_unix: 1,
             });
@@ -265,6 +267,9 @@ pub struct HostRuntime {
     pub video_stream_provider: Option<Arc<dyn VideoStreamProvider>>,
     pub scene_source: Option<fn() -> Result<crate::scene::Source, String>>,
     pub audio_stream_provider: Option<Arc<dyn AudioStreamProvider>>,
+    pub gamepad_source: Option<crate::gamepad::Open>,
+    /// Lock it after `state`, never the other way round.
+    pub(crate) gamepad: std::sync::Mutex<crate::gamepad::Pad>,
     #[cfg(target_os = "linux")]
     pub(crate) linux_share: Option<Arc<crate::linux::Portal>>,
     #[cfg(target_os = "linux")]
@@ -308,6 +313,8 @@ impl HostRuntime {
             #[cfg(not(windows))]
             scene_source: None,
             audio_stream_provider: default_audio_stream_provider(),
+            gamepad_source: crate::gamepad::source(),
+            gamepad: Default::default(),
             #[cfg(target_os = "linux")]
             linux_share: None,
             #[cfg(target_os = "linux")]
@@ -368,6 +375,25 @@ impl HostRuntime {
         if enabled {
             return self.grant(&mut st, withdrawal, |latest| {
                 device.find(latest).map(|c| c.terminal_enabled = true)
+            });
+        }
+        self.withdraw(&mut st, withdrawal).map(|()| true)
+    }
+
+    pub async fn set_gamepad_enabled(
+        &self,
+        client_id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let mut st = self.state.lock().await;
+        let refreshed = self.refresh_state(&mut st);
+        let Some(device) = Credential::of(&st, client_id) else {
+            return refreshed.map(|()| false);
+        };
+        let withdrawal = Withdrawal::Gamepad(device.clone());
+        if enabled {
+            return self.grant(&mut st, withdrawal, |latest| {
+                device.find(latest).map(|c| c.gamepad_enabled = true)
             });
         }
         self.withdraw(&mut st, withdrawal).map(|()| true)
@@ -867,6 +893,8 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             client_name: client_name.clone(),
             auth_token: token.clone(),
             clipboard_enabled: false,
+            gamepad_enabled: false,
+            gamepad_revision: 0,
             terminal_enabled: false,
             paired_at_unix: now_unix_secs(),
         };
@@ -1055,6 +1083,10 @@ async fn handle_control_session<S>(
         runtime: Arc<HostRuntime>,
         desktop: Arc<dyn DesktopBackend>,
         held: InputStateTracker,
+        /// The video input token that everything held was accepted with.
+        input_epoch: Option<u32>,
+        /// This session's own claim, if it may use the gamepad.
+        gamepad: Option<crate::gamepad::Claim>,
         active_video: Option<ActiveVideoStream>,
         active_audio: Option<ActiveAudioStream>,
     }
@@ -1069,6 +1101,9 @@ async fn handle_control_session<S>(
             if let Some(bridge) = &self.runtime.service_clipboard {
                 bridge.requested(false);
             }
+            if let Some(claim) = self.gamepad {
+                self.runtime.gamepad.lock().unwrap().release(claim);
+            }
             self.held.release_all(self.desktop.as_ref());
             #[cfg(target_os = "linux")]
             self.runtime.end_linux_share(None);
@@ -1080,10 +1115,37 @@ async fn handle_control_session<S>(
             });
         }
     }
+    impl SessionSlotGuard {
+        /// Accepts a token. Nothing held under an earlier one carries over.
+        fn hold(&mut self, epoch: Option<u32>) {
+            if self.input_epoch != epoch {
+                self.release_input();
+                self.input_epoch = epoch;
+            }
+        }
+
+        /// Releases everything this session holds down, on every device.
+        fn release_input(&mut self) -> usize {
+            if let Some(claim) = self.gamepad {
+                self.runtime.gamepad.lock().unwrap().update(claim, None);
+            }
+            self.held.release_all(self.desktop.as_ref())
+        }
+
+        /// The same for a changed display. Input sent for the old one is void.
+        fn retire_input(&mut self) {
+            self.release_input();
+            if let Some(video) = &self.active_video {
+                video.retire_input();
+            }
+        }
+    }
     let mut slot_guard = SessionSlotGuard {
         runtime: runtime.clone(),
         desktop: runtime.desktop.clone(),
         held: InputStateTracker::default(),
+        input_epoch: None,
+        gamepad: None,
         active_video: None,
         active_audio: None,
     };
@@ -1134,7 +1196,7 @@ async fn handle_control_session<S>(
         (providers, runtime.linux_share.clone())
     };
     let (video_provider, audio_provider) = providers;
-    let desktop = &slot_guard.desktop;
+    let desktop = slot_guard.desktop.clone();
     let mut displays = desktop.list_displays().unwrap_or_default();
     let mut selected_display_id =
         resolve_selected_display_id(&displays, preferred_display_id.as_deref());
@@ -1166,7 +1228,21 @@ async fn handle_control_session<S>(
                 .ok()
         });
     let mut last_app = None;
+    slot_guard.gamepad = {
+        let mut st = runtime.state.lock().await;
+        let allowed = independent
+            && hello.capabilities.gamepad
+            && paired(&mut st, &hello).is_some_and(|c| c.gamepad_enabled);
+        match &runtime.gamepad_source {
+            Some(open) if allowed => {
+                let mut pad = runtime.gamepad.lock().unwrap();
+                Some(pad.claim(&hello.client_id, open.clone()))
+            }
+            _ => None,
+        }
+    };
     let negotiated_caps = Capabilities {
+        gamepad: slot_guard.gamepad.is_some(),
         app_scene: preferences.is_some(),
         host_scene,
         pcm_s16le: pcm,
@@ -1270,7 +1346,7 @@ async fn handle_control_session<S>(
         while let Some(msg) = outbound.pop() {
             if let Err(e) = write_message(&mut writer, &msg).await {
                 tracing::info!("session write failed: {e}");
-                slot_guard.held.release_all(desktop.as_ref());
+                slot_guard.release_input();
                 return;
             }
         }
@@ -1293,7 +1369,7 @@ async fn handle_control_session<S>(
                                 if let Some(found) = displays.iter().find(|d| d.id == sel.display_id) {
                                     selected_display_id = Some(found.id.clone());
                                     layout_revision += 1;
-                                    slot_guard.held.release_all(desktop.as_ref());
+                                    slot_guard.retire_input();
                                     control_paused_for_display_change = false;
                                     publish_control(host_control_enabled && client_control_active && control_confirmed);
                                     {
@@ -1318,18 +1394,37 @@ async fn handle_control_session<S>(
                                 if state.active {
                                     control_paused_for_display_change = false;
                                 } else {
-                                    let released = slot_guard.held.release_all(desktop.as_ref());
+                                    let released = slot_guard.release_input();
                                     if released > 0 {
                                         tracing::debug!(released, reason = %state.reason, "released held inputs on control pause");
                                     }
                                 }
                             }
                             MessageBody::ReleaseAllInput(rel) => {
-                                let released = slot_guard.held.release_all(desktop.as_ref());
+                                let released = slot_guard.release_input();
                                 tracing::debug!(released, reason = %rel.reason, "processed release_all_input");
                             }
                             MessageBody::VideoPresented(ack) if visibility => {
                                 if let Some(video) = &slot_guard.active_video { video.ack(ack); }
+                            }
+                            MessageBody::Gamepad(report) => {
+                                let Some(claim) = slot_guard.gamepad else { continue };
+                                // Held until the update is handed over, so that a
+                                // withdrawal comes either before or after it.
+                                let mut st = runtime.state.lock().await;
+                                let permit = slot_guard.active_video.as_ref()
+                                    .map(|video| video.permit(report.video_epoch, independent))
+                                    .filter(|permit| network_selected && permit.valid());
+                                let allowed = st.control_enabled && host_control_enabled
+                                    && client_control_active && control_confirmed
+                                    && !control_paused_for_display_change
+                                    && paired(&mut st, &hello).is_some_and(|c| c.gamepad_enabled);
+                                let permit = permit.filter(|_| allowed);
+                                if permit.is_some() { slot_guard.hold(report.video_epoch); }
+                                let next = report.state.zip(permit).map(|(state, permit)| {
+                                    crate::gamepad::Snapshot { state, received: last_activity, permit }
+                                });
+                                runtime.gamepad.lock().unwrap().update(claim, next);
                             }
                             MessageBody::InputEvent(ev) => {
                                 if last_input.is_some_and(|last| ev.seq <= last) { continue; }
@@ -1340,10 +1435,11 @@ async fn handle_control_session<S>(
                                     ev.video_epoch.is_none()
                                 };
                                 if !accepted {
-                                    if !independent { slot_guard.held.release_all(desktop.as_ref()); }
+                                    if !independent { slot_guard.release_input(); }
                                     continue;
                                 }
                                 if host_control_enabled && client_control_active && !control_paused_for_display_change {
+                                    if independent { slot_guard.hold(ev.video_epoch); }
                                     // Input must never pass as watching.
                                     if !control_confirmed {
                                         control_confirmed = true;
@@ -1357,7 +1453,7 @@ async fn handle_control_session<S>(
                                         #[cfg(windows)]
                                         let Ok(_scope) = slot_guard.active_video.as_ref()
                                             .map(|video| video.input_scope(ev.video_epoch, independent)).transpose() else {
-                                                slot_guard.held.release_all(desktop.as_ref());
+                                                slot_guard.release_input();
                                                 continue;
                                             };
                                         if host_scene { detector.input(&ev.event); }
@@ -1459,7 +1555,7 @@ async fn handle_control_session<S>(
                                         policy.game = detector.current == deskpane_protocol::Scene::Game;
                                     }
                                     network_selected = true;
-                                    slot_guard.held.release_all(desktop.as_ref());
+                                    slot_guard.release_input();
                                     if let Some(prev) = slot_guard.active_video.take() {
                                         prev.stop();
                                     }
@@ -1545,11 +1641,12 @@ async fn handle_control_session<S>(
                                     detector.reset();
                                     if let Some(prefs)=preferences.as_mut() {prefs.focus(Default::default());}
                                     last_app=None;
-                                    slot_guard.held.release_all(desktop.as_ref());
+                                    slot_guard.release_input();
                                 }
                                 if let Some(active) = slot_guard.active_video.take() {
                                     if active.stream_id == stop.stream_id {
                                         active.stop();
+                                        slot_guard.release_input();
                                     } else {
                                         slot_guard.active_video = Some(active);
                                     }
@@ -1576,7 +1673,7 @@ async fn handle_control_session<S>(
                                             "forcing immediate IDR frame"
                                         );
                                         if visibility {
-                                            if active.resync(&idr) && !independent { slot_guard.held.release_all(desktop.as_ref()); }
+                                            if active.resync(&idr) && !independent { slot_guard.release_input(); }
                                         } else { active.request_idr(); }
                                     }
                                 }
@@ -1734,7 +1831,7 @@ async fn handle_control_session<S>(
                 if video.token != token {continue;}
                 let health = video.health(independent);
                 if (independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running) {
-                    slot_guard.held.release_all(desktop.as_ref());
+                    slot_guard.release_input();
                 }
                 if visibility {
                     outbound.push(WireMessage::v1(MessageBody::VideoHealth(health)));
@@ -1768,7 +1865,7 @@ async fn handle_control_session<S>(
                             host_control_enabled = enabled;
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             if !enabled {
-                                slot_guard.held.release_all(desktop.as_ref());
+                                slot_guard.release_input();
                             }
                             outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                                 active: enabled,
@@ -1778,7 +1875,7 @@ async fn handle_control_session<S>(
                         HostControlCommand::SelectDisplay(disp_id) => {
                             selected_display_id = Some(disp_id);
                             layout_revision += 1;
-                            slot_guard.held.release_all(desktop.as_ref());
+                            slot_guard.retire_input();
                             outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
                                 displays: displays.clone(),
                                 selected_display_id: selected_display_id.clone(),
@@ -1813,7 +1910,7 @@ async fn handle_control_session<S>(
                                     layout_revision += 1;
                                     control_paused_for_display_change = true;
                                     publish_control(false);
-                                    slot_guard.held.release_all(desktop.as_ref());
+                                    slot_guard.retire_input();
                                     outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                                         active: false,
                                         reason: "display_changed".to_string(),
@@ -1840,7 +1937,7 @@ async fn handle_control_session<S>(
                         layout_revision += 1;
                         control_paused_for_display_change = true;
                         publish_control(false);
-                        slot_guard.held.release_all(desktop.as_ref());
+                        slot_guard.retire_input();
                         outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                             active: false,
                             reason: "display_changed".to_string(),
@@ -1899,17 +1996,17 @@ async fn handle_control_session<S>(
                     break;
                 }
                 if slot_guard.held.release_pending() { slot_guard.held.release_all(desktop.as_ref()); }
+                let mut expired = false;
                 if let Some(video) = &slot_guard.active_video {
                     let health = video.health(independent);
-                    let token = if independent { health.input_epoch } else { Some(health.epoch) };
-                    if !video.permits(token, independent) {
-                        slot_guard.held.release_all(desktop.as_ref());
-                    }
+                    let token = if independent { slot_guard.input_epoch.or(health.input_epoch) } else { Some(health.epoch) };
+                    expired = !video.permits(token, independent);
                     if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(health))); }
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}
                     }
                 }
+                if expired { slot_guard.release_input(); }
                 if last_activity.elapsed() > runtime.heartbeat_timeout {
                     tracing::warn!(session_id = %session_id, "heartbeat timeout; releasing inputs and closing session");
                     break;
@@ -1921,7 +2018,7 @@ async fn handle_control_session<S>(
     if let Some(video) = slot_guard.active_video.take() {
         video.stop();
     }
-    let released = slot_guard.held.release_all(desktop.as_ref());
+    let released = slot_guard.release_input();
     if released > 0 {
         tracing::info!(session_id = %session_id, released, "released all held inputs on session end");
     }

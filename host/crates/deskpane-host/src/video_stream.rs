@@ -26,7 +26,7 @@ use deskpane_protocol::{
 use std::sync::{atomic::AtomicU32, Mutex};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Weak,
 };
 use std::time::{Duration, Instant};
 
@@ -267,6 +267,8 @@ struct Gate {
     input_epoch: Option<u32>,
     ordinary: Option<bool>,
     confirmed: bool,
+    /// Driven by input accepted with `input_epoch`. Ends together with it.
+    gamepad: Weak<crate::gamepad::Link>,
     format: Option<VideoStreamStatus>,
     tier: Option<deskpane_media_win::EncoderTier>,
     last_request: Option<Instant>,
@@ -314,6 +316,7 @@ impl Gate {
             input_epoch: None,
             ordinary: None,
             confirmed: false,
+            gamepad: Weak::new(),
             format: None,
             tier: None,
             last_request: None,
@@ -728,11 +731,27 @@ impl Gate {
             if self.desktop_id.is_some() {
                 self.invalidate();
             }
+            // Here and not in the session, which looks only now and then.
+            if let Some(link) = std::mem::take(&mut self.gamepad).upgrade() {
+                link.close();
+            }
             self.failures = 0;
             self.desktop_id = desktop;
             self.input_epoch = desktop.map(|_| new_epoch());
             self.ordinary = None;
             self.confirmed = false;
+        }
+    }
+
+    /// Retires every input token given out so far. Input needs the new one and
+    /// a fresh presentation, as after a desktop switch.
+    fn retire_input(&mut self) {
+        match self.desktop_id {
+            None => self.invalidate(),
+            desktop => {
+                self.bind(None);
+                self.bind(desktop);
+            }
         }
     }
 
@@ -826,6 +845,50 @@ impl Gate {
         }
         self.stats.startup = Some(self.startup);
         Some(std::mem::replace(&mut self.stats, keep))
+    }
+}
+
+/// The exact input token that a gamepad snapshot was accepted with.
+#[derive(Clone)]
+pub(crate) struct Permit {
+    gate: Arc<Mutex<Gate>>,
+    epoch: Option<u32>,
+    independent: bool,
+}
+
+impl Permit {
+    pub(crate) fn valid(&self) -> bool {
+        let mut g = self.gate.lock().unwrap();
+        g.refresh_desktop();
+        g.accepts_input(self.epoch, self.independent)
+    }
+
+    /// Closes the link as soon as the token ends. Returns whether it is valid.
+    pub(crate) fn bind(&self, link: &Arc<crate::gamepad::Link>) -> bool {
+        let mut g = self.gate.lock().unwrap();
+        g.refresh_desktop();
+        let valid = g.accepts_input(self.epoch, self.independent);
+        if valid {
+            g.gamepad = Arc::downgrade(link);
+        }
+        valid
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirmed() -> Self {
+        let mut g = Gate::new(60);
+        g.input_epoch = Some(new_epoch());
+        g.confirmed = true;
+        Self {
+            epoch: g.input_epoch,
+            gate: Arc::new(Mutex::new(g)),
+            independent: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn switch_desktop(&self, id: u64) {
+        self.gate.lock().unwrap().bind(Some(id));
     }
 }
 
@@ -1695,10 +1758,23 @@ impl ActiveVideoStream {
         self.gate.lock().unwrap().ack(ack);
     }
 
+    /// For a changed display. The picture restarts from a key frame, so that
+    /// a still desktop can confirm input again.
+    pub(crate) fn retire_input(&self) {
+        self.gate.lock().unwrap().retire_input();
+        self.request_idr();
+    }
+
     pub fn permits(&self, epoch: Option<u32>, independent: bool) -> bool {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        g.accepts_input(epoch, independent)
+        self.permit(epoch, independent).valid()
+    }
+
+    pub(crate) fn permit(&self, epoch: Option<u32>, independent: bool) -> Permit {
+        Permit {
+            gate: self.gate.clone(),
+            epoch,
+            independent,
+        }
     }
 
     #[cfg(windows)]
@@ -1753,7 +1829,11 @@ impl ActiveVideoStream {
     pub fn stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             if let Ok(mut g) = self.gate.lock() {
-                g.invalidate();
+                if g.desktop_id.is_some() {
+                    g.bind(None);
+                } else {
+                    g.invalidate();
+                }
             }
             let _ = self.tracker.cancel_all();
             self.sender_task.abort();
@@ -2337,6 +2417,27 @@ mod tests {
         g.bind(Some(8));
         assert!(!g.accepts_input(first, true));
         assert!(!g.accepts_input(g.input_epoch, true));
+    }
+
+    #[test]
+    fn retired_input_needs_a_new_token_and_a_new_presentation() {
+        let mut g = Gate::new(60);
+        g.bind(Some(7));
+        let mut tokens = Vec::new();
+        for seq in 1..=3 {
+            let ack = VideoPresented { epoch: g.epoch, seq };
+            g.sent.push_back(seq);
+            g.ack(ack);
+            let token = g.input_epoch;
+            assert!(g.accepts_input(token, true));
+            assert!(g.permits(Some(ack.epoch)));
+            tokens.push(token);
+            g.retire_input();
+            g.ack(ack);
+            assert!(!g.accepts_input(g.input_epoch, true), "not shown yet");
+            assert!(tokens.iter().all(|t| !g.accepts_input(*t, true)));
+            assert!(!g.permits(Some(ack.epoch)));
+        }
     }
 
     #[test]

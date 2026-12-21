@@ -91,3 +91,6 @@ gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 xkbcommon = { path = "vendor/xkbcommon" }
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+gilrs = "0.11"
