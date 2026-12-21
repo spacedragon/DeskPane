@@ -1018,9 +1018,9 @@ pub struct HostWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_buffer: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_burst_bps: Option<u32>,
+    pub game_burst_mbps: Option<std::num::NonZeroU16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_spike_pace_bps: Option<u32>,
+    pub game_spike_pace_mbps: Option<std::num::NonZeroU16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_spike: Option<DeltaSpike>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

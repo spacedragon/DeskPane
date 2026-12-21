@@ -1930,10 +1930,10 @@ impl ActiveVideoStream {
                 let elapsed = g.stream_start.elapsed().as_millis() as u64;
                 g.startup.first_sent_ms.get_or_insert(elapsed);
                 if measured != 0 {
-                    g.stats.game_burst_bps = Some(measured);
+                    g.stats.game_burst_mbps = std::num::NonZeroU16::new((measured / 1_000_000) as u16);
                 }
                 if !is_key && !media && bytes > MAX_DELTA {
-                    g.stats.game_spike_pace_bps = Some(pace);
+                    g.stats.game_spike_pace_mbps = std::num::NonZeroU16::new((pace / 1_000_000) as u16);
                 }
                 g.sent.push_back(seq);
                 g.sent_bytes(Instant::now(), seq, frame.annex_b.len() as u32);
