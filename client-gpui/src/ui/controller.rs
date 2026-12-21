@@ -886,7 +886,7 @@ impl AppController {
             self.lifecycle.desired_control_state,
             self.input_controller.video_signal_active,
             self.lifecycle.host_link.is_connected(),
-            self.host_control_enabled,
+            self.host_control_enabled && !self.input_controller.display_paused,
         )
     }
 
@@ -1631,6 +1631,7 @@ impl AppController {
                     ClipboardSyncState::Off
                 };
 
+                self.input_controller.display_paused = false;
                 let msgs = self
                     .input_controller
                     .set_host_state(self.desktop_access.input, self.host_control_enabled);
@@ -1733,12 +1734,21 @@ impl AppController {
                 if !self.desktop_access.input || !self.host_link().is_connected() {
                     return;
                 }
-                self.host_control_enabled = self.desktop_access.input_enabled(cs.active);
-                let msgs = self
-                    .input_controller
-                    .set_host_state(self.lifecycle.host_link.is_connected(), self.host_control_enabled);
+                // The displays changed: input pauses until control is
+                // confirmed for the new layout, but the Host has not taken
+                // control away. Nothing would ever say it is back.
+                let displays_changed = !cs.active && cs.reason == "display_changed";
+                let msgs = if displays_changed {
+                    self.input_controller.pause_for_displays()
+                } else {
+                    self.host_control_enabled = self.desktop_access.input_enabled(cs.active);
+                    self.input_controller
+                        .set_host_state(self.lifecycle.host_link.is_connected(), self.host_control_enabled)
+                };
                 self.host_client.send_batch(msgs);
-                if !cs.active {
+                if displays_changed {
+                    self.push_session_toast(NoticeLevel::Info, tr::displays_changed_input_paused().to_owned());
+                } else if !cs.active {
                     self.push_session_toast(
                         NoticeLevel::Warning,
                         tr::remote_paused_input(tr::peer_message(&cs.reason)),
@@ -2738,6 +2748,16 @@ impl AppController {
         self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
             deskpane_protocol::VirtualDisplayRequest { mode, layout },
         )));
+    }
+
+    /// Whether the visitor may add, change or remove the virtual display:
+    /// while they are in control and the Host grants it. Input that only
+    /// pauses, because the displays change or the picture restarts, does not
+    /// count: the virtual display itself may be why.
+    pub fn can_manage_virtual_display(&self) -> bool {
+        self.lifecycle.desired_control_state == ControlState::Controlling
+            && self.lifecycle.host_link.is_connected()
+            && self.host_control_enabled
     }
 
     /// The layout chosen for the virtual display of this Host. Mirroring

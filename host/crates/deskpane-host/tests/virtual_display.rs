@@ -413,6 +413,88 @@ async fn input_paused_for_a_display_change_keeps_control_of_the_display() {
     assert_eq!(s.state, VirtualDisplayState::Active);
 }
 
+/// The list the simulated desktop shows, with the virtual display as `id`.
+fn show(host: &Host, id: &str, width: u32, height: u32) {
+    let mut displays = deskpane_host::desktop::DesktopBackend::list_displays(host.desktop.as_ref()).unwrap();
+    displays.truncate(1);
+    let mut ours = displays[0].clone();
+    (ours.id, ours.x, ours.width, ours.height, ours.is_primary) = (id.into(), displays[0].width as i32, width, height, false);
+    displays.push(ours);
+    host.desktop.set_displays(displays);
+}
+
+#[tokio::test]
+async fn a_new_mode_updates_the_display_list_without_a_reconnect() {
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    for (width, height) in [(1920, 1080), (2560, 1440)] {
+        // The display keeps its name; only its size changes.
+        show(&host, "DISPLAY46", width, height);
+        request(&mut client, Some(DisplayMode::new(width, height, 60))).await;
+        // Usually the result brings the list. The Host's regular look at the
+        // displays may be first.
+        let (mut listed, mut active) = (None, false);
+        while listed.is_none() || !active {
+            match next(&mut client, |_| true).await {
+                MessageBody::DisplayState(d) => {
+                    let size = d.displays.iter().find(|d| d.id == "DISPLAY46").map(|d| (d.width, d.height));
+                    if size == Some((width, height)) {
+                        listed = Some(d);
+                    }
+                }
+                MessageBody::VirtualDisplayStatus(s) => active |= s.state == VirtualDisplayState::Active,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_display_change_or_a_stopped_picture_does_not_keep_the_visitor_from_removing_the_display() {
+    for lost_picture in [false, true] {
+        let host = host();
+        let (mut client, _task) = connect(&host, true).await;
+        take_control(&mut client).await;
+        request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+        status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+        show(&host, "DISPLAY7", 1280, 720);
+        next(&mut client, |b| matches!(b, MessageBody::ControlState(c) if !c.active && c.reason == "display_changed")).await;
+        if lost_picture {
+            // The client restarts its picture and says so.
+            send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: "signal_lost".into() })).await;
+        }
+        request(&mut client, None).await;
+        let s = status(&mut client, |s| matches!(s.state, VirtualDisplayState::Off | VirtualDisplayState::Failed)).await;
+        assert_eq!(s.state, VirtualDisplayState::Off, "{s:?}");
+        assert!(!host.mock.state().enabled);
+    }
+}
+
+#[tokio::test]
+async fn without_control_the_display_cannot_be_removed_whatever_the_picture_does() {
+    let host = host();
+    let (mut client, _task) = connect(&host, true).await;
+    take_control(&mut client).await;
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    // The visitor only watches now. A picture that stops changes nothing.
+    for reason in ["user_toggle", "signal_lost"] {
+        send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: reason.into() })).await;
+        request(&mut client, None).await;
+        let s = status(&mut client, |s| matches!(s.state, VirtualDisplayState::Off | VirtualDisplayState::Failed)).await;
+        assert_eq!(s.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
+    }
+    // In control again, but the Host takes it away.
+    take_control(&mut client).await;
+    host.runtime.set_control_enabled(false).await.unwrap();
+    next(&mut client, |b| matches!(b, MessageBody::ControlState(c) if !c.active && c.reason == "host_paused")).await;
+    request(&mut client, None).await;
+    let s = status(&mut client, |s| matches!(s.state, VirtualDisplayState::Off | VirtualDisplayState::Failed)).await;
+    assert_eq!(s.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
+    assert!(host.mock.state().enabled);
+}
+
 #[tokio::test]
 async fn losing_control_still_stops_restoring_the_mode() {
     let host = host();

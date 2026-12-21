@@ -420,6 +420,16 @@ impl SessionWindowView {
                 return;
             }
 
+            // The displays changed and no new picture confirmed control. This
+            // click does; it was meant for whatever was there before.
+            if ctrl.input_controller.display_paused {
+                if ctrl.can_manage_virtual_display() && event.button == MouseButton::Left {
+                    ctrl.set_control_state(ControlState::Controlling);
+                    cx.notify();
+                }
+                return;
+            }
+
             if let Some(wire_btn) = Self::map_wire_button(event.button) {
                 if let Some(norm) =
                     normalized_video_point(pt, self.canvas_size, vw, vh, scale_mode, false)
@@ -1780,7 +1790,7 @@ impl SessionWindowView {
         use deskpane_protocol::VirtualDisplayState as State;
         let ctrl = self.controller.read(cx);
         let status = ctrl.virtual_display.as_ref();
-        let controlling = ctrl.effective_control_state() == ControlState::Controlling;
+        let can_manage = ctrl.can_manage_virtual_display();
         let state = status.map(|s| s.state);
         let busy = state == Some(State::Starting);
         let shown = virtual_display::removable(status);
@@ -1824,7 +1834,7 @@ impl SessionWindowView {
             },
         );
         let mode = choice.mode();
-        let chosen = ctrl.virtual_display_layout();
+        let chosen = virtual_display::shown_layout(status, ctrl.virtual_display_layout());
         let layouts = [
             (deskpane_protocol::VirtualDisplayLayout::Mirror, tr::vd_layout_mirror()),
             (deskpane_protocol::VirtualDisplayLayout::Extend, tr::vd_layout_extend()),
@@ -1835,7 +1845,7 @@ impl SessionWindowView {
             line.child(
                 hud_choice(("vd-layout", index), label.to_owned(), label, chosen == layout)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if controlling {
+                        if can_manage {
                             this.controller.update(cx, |ctrl, _| ctrl.set_virtual_display_layout(layout));
                         }
                         cx.notify();
@@ -1873,7 +1883,7 @@ impl SessionWindowView {
                             .label(tr::vd_apply())
                             .small()
                             .flex_1()
-                            .disabled(!controlling || busy)
+                            .disabled(!can_manage || busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.controller.update(cx, |ctrl, _| ctrl.request_virtual_display(Some(mode)));
                             })),
@@ -1884,7 +1894,7 @@ impl SessionWindowView {
                             .small()
                             .ghost()
                             .flex_1()
-                            .disabled(!controlling || !shown)
+                            .disabled(!can_manage || !shown)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.vd_choice = None;
                                 this.controller.update(cx, |ctrl, _| ctrl.request_virtual_display(None));
@@ -1895,7 +1905,7 @@ impl SessionWindowView {
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(0xA1A1AA))
-                    .child(if controlling { tr::vd_hz_hint() } else { tr::vd_controller_hint() }),
+                    .child(if can_manage { tr::vd_hz_hint() } else { tr::vd_controller_hint() }),
             )
     }
 

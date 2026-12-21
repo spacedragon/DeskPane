@@ -50,7 +50,6 @@ impl Choice {
     }
 }
 
-/// One-line status for the panel.
 const CLEANUP_PENDING: &str = "deskpane:vd_cleanup_pending";
 
 /// Whether the panel offers Remove: while the display is being added or is
@@ -64,6 +63,17 @@ pub fn removable(status: Option<&VirtualDisplayStatus>) -> bool {
     })
 }
 
+/// The layout the panel marks: the one the display really has, or the user's
+/// preference while there is none. The preference itself never changes, so a
+/// mirror that had to extend is tried again next time.
+pub fn shown_layout(status: Option<&VirtualDisplayStatus>, preferred: VirtualDisplayLayout) -> VirtualDisplayLayout {
+    status
+        .filter(|s| s.display_id.is_some())
+        .and_then(|s| s.layout)
+        .unwrap_or(preferred)
+}
+
+/// One-line status for the panel.
 pub fn status_line(status: Option<&VirtualDisplayStatus>) -> String {
     let Some(status) = status else {
         return tr::vd_off().to_owned();
@@ -231,6 +241,24 @@ mod tests {
         let mut failed = status(VirtualDisplayState::Failed);
         failed.reason = Some("deskpane:vd_only_display".into());
         assert_eq!(note(Some(&failed)), None);
+    }
+
+    #[test]
+    fn the_marked_layout_is_the_one_the_display_really_has() {
+        use VirtualDisplayLayout::{Extend, Mirror};
+        assert_eq!(shown_layout(None, Mirror), Mirror);
+        assert_eq!(shown_layout(Some(&status(VirtualDisplayState::Off)), Extend), Extend);
+        // Mirroring failed, so the display extends the desktop.
+        let mut s = status(VirtualDisplayState::Active);
+        s.display_id = Some("DISPLAY84".into());
+        s.layout = Some(Extend);
+        s.reason = Some("deskpane:vd_mirror_unavailable".into());
+        assert_eq!(shown_layout(Some(&s), Mirror), Extend);
+        // Also after a later request failed and left the display as it was.
+        s.state = VirtualDisplayState::Failed;
+        assert_eq!(shown_layout(Some(&s), Mirror), Extend);
+        s.layout = Some(Mirror);
+        assert_eq!(shown_layout(Some(&s), Extend), Mirror);
     }
 
     #[test]
