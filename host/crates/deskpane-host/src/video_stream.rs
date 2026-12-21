@@ -2249,6 +2249,8 @@ mod tests {
         };
         assert!(matches!(send(&mut b, 0, 3_620_595), StreamPipelineEvent::OversizeDelta { .. }));
         for n in 1..130 { let _ = send(&mut b, n, 300_000); }
+        let mut idle = EncodeBudget::new(start, 60, 160_000_000);
+        assert!(matches!(send(&mut idle, 130, 3_620_595), StreamPipelineEvent::OversizeDelta { .. }));
         assert!(matches!(send(&mut b, 130, 3_620_595), StreamPipelineEvent::Frame(_)));
         assert!(!b.blocked(start + frame_period(60) * 131));
         assert!(matches!(send(&mut b, 131, 3_620_595), StreamPipelineEvent::OversizeDelta { .. }));

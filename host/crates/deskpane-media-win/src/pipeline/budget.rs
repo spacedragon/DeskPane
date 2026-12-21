@@ -99,11 +99,15 @@ impl Budget {
         // Do not turn a large admission into a long pause on the next input.
         let ordinary = (self.target / 80).max(1_048_576) as usize;
         let mut limit = limit;
-        if limit == 0 || key || now.saturating_duration_since(self.last_charge) > self.period * 4 {
+        if limit == 0 || key || self.target < 20_000_000 {
             self.credit = Duration::ZERO;
-        } else if self.target >= 20_000_000 {
-            self.credit = (self.credit + now.saturating_duration_since(self.due).min(self.period))
-                .min(Duration::from_millis(200));
+        } else {
+            if now.saturating_duration_since(self.last_charge) > self.period * 4 {
+                self.credit = Duration::ZERO;
+            } else {
+                self.credit = (self.credit + now.saturating_duration_since(self.due).min(self.period))
+                    .min(Duration::from_millis(200));
+            }
             let available = (self.credit + self.period * 3).saturating_sub(self.due.saturating_duration_since(now));
             let affordable = (available.as_secs_f64() * f64::from(self.target) / 8.) as usize;
             limit = limit.min(ordinary.max(affordable));
