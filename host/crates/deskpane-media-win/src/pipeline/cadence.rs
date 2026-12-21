@@ -647,6 +647,72 @@ mod tests {
     }
 
     #[test]
+    fn sixty_hz_capture_windows_distinguish_peak_cost_from_sustained_load() {
+        // Measured 4K HEVC windows around the first reported target change:
+        // (duration in ms, encoded frames, peak encode time in us, target).
+        // The logs contain no per-frame timings. Compare two possible cost
+        // profiles with the same peak and count, without any byte gate.
+        for (request, windows) in [
+            (60, &[(1249, 73, 18_917, 60), (1250, 51, 18_850, 30)][..]),
+            (120, &[(1000, 53, 19_693, 60), (1000, 57, 19_811, 60), (1000, 55, 19_086, 40)][..]),
+        ] {
+            for (game, typical_us) in [(false, 12_000), (false, 16_500), (true, 16_500)] {
+                let mut c = Cadence::new(60, VideoCodec::Hevc, 3840, 2160, Some(60));
+                let mut now = Instant::now();
+                c.set_game(game);
+                c.request(request);
+                assert_eq!(c.fps(), 60);
+                for &(ms, frames, peak_us, reported) in windows {
+                    let peak = Duration::from_micros(peak_us);
+                    let step = (Duration::from_millis(ms) - peak) / (frames - 1);
+                    let typical = Duration::from_micros(typical_us);
+                    assert!(typical <= step && typical <= peak);
+                    for i in 0..frames {
+                        now += if i == 0 { peak } else { step };
+                        c.observe(now, if i == 0 { peak } else { typical });
+                    }
+                    let expected = if game || typical_us == 12_000 { 60 } else { reported };
+                    assert_eq!(c.fps(), expected, "{request} {game} {typical_us}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entering_game_restores_the_next_sixty_hz_slot_without_a_burst_or_gap() {
+        for (request, reduced) in [(60, 30), (120, 40)] {
+            let mut c = Cadence::new(request, VideoCodec::Hevc, 3840, 2160, Some(60));
+            let mut now = Instant::now();
+            for _ in 0..120 {
+                now += Duration::from_millis(19);
+                c.observe(now, Duration::from_millis(19));
+            }
+            assert_eq!(c.fps(), reduced);
+            let mut sampler = Sampler::new(c.fps());
+            assert!(sampler.offer(now));
+            now += period(60);
+            assert!(!sampler.offer(now));
+            // A pending update becomes due immediately on the original grid.
+            c.set_game(true);
+            sampler.set_fps(c.fps());
+            assert!(sampler.due(now));
+            assert!(!sampler.due(now));
+            for fps in [request, 60, 120, 60] {
+                c.request(fps);
+                assert_eq!((c.fps(), c.budget_fps()), (60, 60));
+                sampler.set_fps(c.fps());
+                for _ in 0..60 {
+                    now += period(60);
+                    assert!(sampler.offer(now));
+                    assert!(!sampler.due(now));
+                    c.sampled(now);
+                    assert!(!c.observe(now, Duration::from_micros(16_500)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn game_mode_preserves_target_across_60_90_120_and_enforces_hard_caps() {
         for requested in [60u32, 90, 120] {
             let mut c = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, Some(144));

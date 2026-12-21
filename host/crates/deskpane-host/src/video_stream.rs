@@ -2472,6 +2472,12 @@ mod tests {
 
     #[test]
     fn manual_and_auto_game_policy_preserve_target_fps_under_low_bandwidth_and_mode_switches() {
+        for (requested, reduced, ceiling) in [(60, 30, 100_000_000), (120, 40, 160_000_000)] {
+            check_game_policy_on_sixty_hz_display(requested, reduced, ceiling);
+        }
+    }
+
+    fn check_game_policy_on_sixty_hz_display(requested: u16, reduced: u32, ceiling: u32) {
         use deskpane_media_win::pipeline::{AcquireSample, Cadence};
         let ctrl = Arc::new(RecoveryControl::default());
         let (frames, _rx) = mpsc::channel(8);
@@ -2511,21 +2517,28 @@ mod tests {
             });
         };
 
-        // Office/Media mode: slow encoder drops 60 -> 30.
+        // The client can change the request while the source stays at 60 Hz.
         gate.lock().unwrap().set_policy(VideoPolicy {
             game: false,
             max_mbps: None,
-            max_fps: Some(60),
+            max_fps: Some(requested),
         });
         assert!(ctrl.media.load(Ordering::Acquire));
         cadence.set_game(!ctrl.media.load(Ordering::Acquire));
+        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
+        assert_eq!(cadence.fps(), 60);
         for _ in 0..160 {
-            now += Duration::from_millis(20);
+            now += frame_period(cadence.fps()).max(Duration::from_millis(20));
             cadence.observe(now, Duration::from_millis(20));
         }
-        assert_eq!(cadence.fps(), 30);
+        assert_eq!(cadence.fps(), reduced);
         push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().stats.target_fps, 30);
+        {
+            let g = gate.lock().unwrap();
+            assert_eq!(g.stats.target_fps, reduced);
+            assert_eq!(g.rate.ceiling(), ceiling);
+            assert_eq!(g.stats.budget_skips, 0);
+        }
 
         // Auto-detected game (or manual SceneLock) flips policy.game = true -> ctrl.media = false.
         {
@@ -2538,10 +2551,13 @@ mod tests {
         assert!(!ctrl.media.load(Ordering::Acquire));
         assert!(ctrl.target_bps.load(Ordering::Acquire) <= 12_000_000);
         cadence.set_game(!ctrl.media.load(Ordering::Acquire));
+        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
         assert_eq!(cadence.fps(), 60);
+        push_capture(cadence.fps());
+        assert_eq!(gate.lock().unwrap().rate.ceiling(), 160_000_000);
         for _ in 0..160 {
             now += Duration::from_millis(20);
-            cadence.observe(now, Duration::from_millis(20));
+            assert!(!cadence.observe(now, Duration::from_millis(20)));
         }
         push_capture(cadence.fps());
         assert_eq!(gate.lock().unwrap().stats.target_fps, 60);
@@ -2556,13 +2572,14 @@ mod tests {
         }
         assert!(ctrl.media.load(Ordering::Acquire));
         cadence.set_game(!ctrl.media.load(Ordering::Acquire));
+        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
         for _ in 0..160 {
-            now += Duration::from_millis(20);
+            now += frame_period(cadence.fps()).max(Duration::from_millis(20));
             cadence.observe(now, Duration::from_millis(20));
         }
-        assert_eq!(cadence.fps(), 30);
+        assert_eq!(cadence.fps(), reduced);
         push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().stats.target_fps, 30);
+        assert_eq!(gate.lock().unwrap().stats.target_fps, reduced);
     }
 
     #[test]
