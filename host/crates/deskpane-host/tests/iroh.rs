@@ -505,7 +505,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     }
 
     struct SyntheticProvider {
-        scene: bool,
+        desktop_id: Option<u64>,
         ctrl: tokio::sync::mpsc::UnboundedSender<Arc<deskpane_media_win::pipeline::RecoveryControl>>,
         protected: Arc<AtomicBool>,
         idr_requests: Arc<AtomicBool>,
@@ -527,7 +527,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
             let stop_task = stop.clone();
             let idr_task = force_idr.clone();
             let protected = self.protected.clone();
-            let scene = self.scene;
+            let desktop_id = self.desktop_id;
             tokio::spawn(async move {
                 let _ = event_tx.push(StreamPipelineEvent::Started {
                     stream_id: config.stream_id,
@@ -556,10 +556,10 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                         idr_task.store(true, Ordering::Release);
                     }
                     // Auto detection needs a moving display on every platform.
-                    if cfg!(not(windows)) || scene {
+                    if let Some(desktop_id) = desktop_id {
                         event_tx.push(StreamPipelineEvent::Capture {
                             acquire: Default::default(), polled_at: std::time::Instant::now(),
-                            desktop_id: 7, idle: false, reused: false, wait_us: 0, convert_us: 0,
+                            desktop_id, idle: false, reused: false, wait_us: 0, convert_us: 0,
                             encode_us: 0, target_bps: 45_000_000, rate: (true, Some(0)),
                         });
                     }
@@ -625,8 +625,17 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
             Ok(Box::new(move||s))
         });
     }
+    // Windows health checks invalidate the video epoch on a desktop change.
+    // Bind synthetic scene captures to the input desktop just like DXGI.
+    #[cfg(windows)]
+    let desktop_id = scene
+        .then(deskpane_media_win::capture::dxgi::current_desktop_id)
+        .transpose()
+        .expect("scene fixture requires an accessible input desktop");
+    #[cfg(not(windows))]
+    let desktop_id = Some(7);
     rt.video_stream_provider = Some(Arc::new(SyntheticProvider {
-        scene,
+        desktop_id,
         ctrl,
         protected: protected.clone(),
         idr_requests: idr_flag.clone(),
