@@ -187,7 +187,6 @@ impl Snapshot {
                 | "league of legends.exe"
                 | "valorant-win64-shipping.exe"
                 | "overwatch.exe"
-                | "pathofexile_x64.exe"
                 | "genshinimpact.exe"
                 | "yuanshen.exe"
                 | "starrail.exe"
@@ -536,19 +535,6 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn standalone_path_of_exile_enters_game_without_input_or_a_store_path() {
-        let t = Instant::now();
-        let mut detector = Detector::default();
-        let game = Snapshot {
-            fullscreen: true,
-            window: [0, 0, 3840, 2160],
-            ..app(r"d:\games\path of exile\pathofexile_x64.exe")
-        };
-        assert_eq!(transition(&mut detector, t, game, true, Game), 200);
-        assert!(!app(r"d:\games\path of exile\pathofexile_x64_helper.exe").known);
-    }
-
     #[test]
     fn controller_and_windowed_engine_learn_per_app_without_mouse_lock() {
         for pad in [true, false] {
