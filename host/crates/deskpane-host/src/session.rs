@@ -1513,6 +1513,9 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::SceneLock(mode) if host_scene => {
                                 detector.set_manual(mode);
+                                if let Some(video) = slot_guard.active_video.as_ref() {
+                                    video.set_scene(detector.current);
+                                }
                                 reported = None;
                             }
                             MessageBody::SetVideoPolicy(mut policy) => {

@@ -178,7 +178,7 @@ The Host reports in `welcome.capabilities`:
 - `video_max_mbps`: highest manual maximum it accepts. If absent, the client sends at most 45, because such a Host ends the session on a higher value.
 - `video_max_fps`: highest frame rate. If absent, the client never sends `max_fps` and keeps `start_stream.max_fps` at 120 or less.
 
-`video_health.window` echoes the policy in force. Its `target_fps` is the rate the Host really samples at. The refresh rate of the remote display, level 5.2 of the codec at the current size, and the speed of the encoder can make it lower than requested.
+`video_health.window` echoes the policy in force. Its `target_fps` is the rate the Host really samples at. The refresh rate of the remote display and level 5.2 of the codec at the current size are hard upper bounds; outside `game` mode, sustained encoder overload can also step it down by whole divisors. In `game` mode the Host keeps the negotiated hard-capped target rate, lowers bits per frame first when bandwidth is short, and prioritizes the newest frame over stale queued inputs.
 
 Automatic bitrate uses no probe traffic. It rises in small steps while real frames fill at least three quarters of the target and arrive without a queue or notable loss. It falls on queueing delay, on 10 % packet loss and when frames expire. Below a bottleneck it has found, it waits 8 to 32 seconds before testing again, unless frames already cross it measurably faster. The upper limit is the High tier limit of the lowest HEVC level that fits size and frame rate, for example 50 Mbps for 1080p60, 160 for 4K60 and 240 for 4K120. H.264 may use half as much again within its own level.
 

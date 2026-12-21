@@ -283,6 +283,12 @@ fn run_windows_display_pipeline<F>(
             // The codec is known now, and can lower the rate further.
             let mut cadence =
                 cadence::Cadence::new(requested(), encoder.codec(), width, height, refresh);
+            cadence.set_game(
+                config
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|c| !c.media.load(Ordering::Acquire)),
+            );
             // `fps` divides the bitrate, `cadence.fps()` schedules samples.
             let mut fps = cadence.budget_fps();
             let mut sampler = cadence::Sampler::new(cadence.fps());
@@ -309,6 +315,12 @@ fn run_windows_display_pipeline<F>(
                     let before = std::time::Instant::now();
                     media_only = false;
                     capture.foreground = config.recovery.as_ref().and_then(|c| c.foreground());
+                    cadence.set_game(
+                        config
+                            .recovery
+                            .as_ref()
+                            .is_some_and(|c| !c.media.load(Ordering::Acquire)),
+                    );
                     cadence.request(requested());
                     sampler.set_fps(cadence.fps());
                     if cadence.budget_fps() != fps {

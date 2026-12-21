@@ -127,6 +127,7 @@ pub struct Cadence {
     limit: u32,
     refresh: u32,
     divisor: u32,
+    game: bool,
     busy: Duration,
     hold: Option<Hold>,
     window: Option<Instant>,
@@ -151,6 +152,7 @@ impl Cadence {
             limit: level_fps(codec, width, height),
             refresh: refresh.unwrap_or(MAX_FPS),
             divisor: 1,
+            game: false,
             busy: Duration::ZERO,
             hold: None,
             window: None,
@@ -159,6 +161,19 @@ impl Cadence {
         };
         cadence.request(requested);
         cadence
+    }
+
+    /// Game mode preserves the negotiated hard-capped frame rate target and
+    /// never soft-downshifts for slow encoding; entering game mode restores
+    /// the hard-capped target immediately without waiting for step-up.
+    pub fn set_game(&mut self, game: bool) {
+        if self.game != game {
+            self.game = game;
+            self.hold = None;
+            if game {
+                self.divisor = self.allowed();
+            }
+        }
     }
 
     pub fn request(&mut self, fps: u32) {
@@ -212,10 +227,15 @@ impl Cadence {
 
     /// `busy` is what one sample costs the capture thread. Returns true when
     /// the rate changed. Single spikes and sparse desktop updates never do that.
+    /// In game mode, only negotiated codec and display hard caps limit `fps()`.
     pub fn observe(&mut self, now: Instant, busy: Duration) -> bool {
         let frame_period = period(self.fps());
         let sample = busy.min(frame_period * 2);
         self.busy = if self.busy.is_zero() { sample } else { (self.busy * 15 + sample) / 16 };
+        if self.game {
+            self.hold = None;
+            return false;
+        }
         let slow = self.busy > frame_period.mul_f64(0.98);
         let spare = self.divisor > self.allowed()
             && self.busy < period(self.fps_for(self.divisor - 1)).mul_f64(0.80);
@@ -599,6 +619,140 @@ mod tests {
                 (1, refresh),
                 "recovery requested={requested} refresh={refresh}"
             );
+        }
+    }
+
+    #[test]
+    fn game_mode_preserves_target_across_60_90_120_and_enforces_hard_caps() {
+        for requested in [60u32, 90, 120] {
+            let mut c = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, Some(144));
+            c.set_game(true);
+            let mut now = Instant::now();
+            // Single 75 ms spike followed by 6 seconds of sustained 22 ms overload.
+            now += Duration::from_millis(75);
+            assert!(!c.observe(now, Duration::from_millis(75)));
+            for _ in 0..300 {
+                now += Duration::from_millis(22);
+                assert!(!c.observe(now, Duration::from_millis(22)));
+            }
+            assert_eq!(c.fps(), requested, "game mode must not auto-downshift {requested} fps");
+        }
+        // Negotiated hard caps (display refresh and codec level 5.2) still apply.
+        for (requested, refresh, expected) in [
+            (240, Some(60), 60),
+            (120, Some(60), 60),
+            (240, None, 120),
+            (144, Some(144), 72),
+        ] {
+            let mut c = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, refresh);
+            c.set_game(true);
+            assert_eq!(c.fps(), expected, "hard cap requested={requested} refresh={refresh:?}");
+        }
+    }
+
+    #[test]
+    fn game_mode_immediately_restores_target_and_other_modes_keep_overload_protection() {
+        let mut c = Cadence::new(60, VideoCodec::Hevc, 3840, 2160, Some(60));
+        let mut now = Instant::now();
+        // In non-game mode, sustained overload downshifts 60 -> 30.
+        let mut down = 0;
+        for _ in 0..200 {
+            now += period(c.fps()).max(Duration::from_millis(20));
+            down += u32::from(c.observe(now, Duration::from_millis(20)));
+        }
+        assert_eq!((down, c.fps()), (1, 30));
+        // Entering game mode restores the hard-capped 60 fps immediately (no step-up wait).
+        c.set_game(true);
+        assert_eq!(c.fps(), 60);
+        for _ in 0..200 {
+            now += Duration::from_millis(20);
+            assert!(!c.observe(now, Duration::from_millis(20)));
+        }
+        assert_eq!(c.fps(), 60);
+        // Leaving game mode restores non-game overload protection cleanly.
+        c.set_game(false);
+        assert_eq!(c.fps(), 60);
+        // Short 1s burst does not drop.
+        for _ in 0..45 {
+            now += Duration::from_millis(20);
+            assert!(!c.observe(now, Duration::from_millis(20)));
+        }
+        assert_eq!(c.fps(), 60);
+        // Sustained overload in non-game mode drops 60 -> 30 again, then recovers when fast.
+        let mut down2 = 0;
+        for _ in 0..160 {
+            now += period(c.fps()).max(Duration::from_millis(20));
+            down2 += u32::from(c.observe(now, Duration::from_millis(20)));
+        }
+        assert_eq!((down2, c.fps()), (1, 30));
+        let mut up = 0;
+        for _ in 0..180 {
+            now += period(c.fps());
+            up += u32::from(c.observe(now, Duration::from_millis(10)));
+        }
+        assert_eq!((up, c.fps()), (1, 60));
+    }
+
+    #[test]
+    fn game_mode_idle_and_resume_delivers_latest_without_duplication() {
+        for (requested, refresh) in [(60u32, 60u32), (120, 144)] {
+            let mut c = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, Some(refresh));
+            c.set_game(true);
+            let mut s = Sampler::new(c.fps());
+            let mut now = Instant::now();
+            // Overloaded encoder (20 ms/frame) takes every newest frame immediately without halving.
+            for _ in 0..150 {
+                now += Duration::from_millis(20);
+                assert!(s.offer(now));
+                assert!(!c.observe(now, Duration::from_millis(20)));
+            }
+            assert_eq!(c.fps(), requested);
+            // Idle period emits zero duplicate frames.
+            for _ in 0..100 {
+                now += Duration::from_millis(50);
+                assert!(!s.due(now));
+            }
+            // Motion resumes: first frame is accepted immediately at full target rate.
+            now += Duration::from_millis(16);
+            assert!(s.offer(now));
+            assert_eq!(c.fps(), requested);
+        }
+    }
+
+    #[test]
+    fn game_mode_low_bandwidth_lowers_bits_per_frame_without_lowering_target_fps() {
+        use super::super::{budget::Budget, quality::encoder_target};
+        let t = Instant::now();
+        for requested in [60u32, 90, 120] {
+            let mut c = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, Some(144));
+            c.set_game(true);
+            let cfg = EncoderConfig::for_display(
+                VideoCodec::Hevc,
+                3840,
+                2160,
+                c.fps(),
+                crate::ColorMatrix::Bt601FullRange,
+            );
+            let (native, ceiling) = rates(&cfg, crate::EncoderTier::MediaFoundationHw);
+            for path_bps in [12_000_000u32, 6_000_000] {
+                let game_enc = encoder_target(path_bps, native, ceiling, false);
+                let media_enc = encoder_target(path_bps, native, ceiling, true);
+                assert_eq!(game_enc, path_bps);
+                assert!(media_enc > game_enc);
+                let mut budget = Budget::new(t, c.budget_fps(), path_bps);
+                let bytes_per_frame = (game_enc / 8 / c.fps()) as usize;
+                let mut admitted = 0u32;
+                let mut now = t;
+                for _ in 0..c.fps() {
+                    if !budget.blocked(now) {
+                        admitted += 1;
+                        budget.charge_bytes(now, bytes_per_frame);
+                    }
+                    now += period(c.fps());
+                }
+                assert_eq!(c.fps(), requested);
+                assert_eq!(admitted, requested, "compliant game frames keep {requested} fps at {path_bps} bps");
+            }
         }
     }
 

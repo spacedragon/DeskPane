@@ -2381,6 +2381,101 @@ mod tests {
     }
 
     #[test]
+    fn manual_and_auto_game_policy_preserve_target_fps_under_low_bandwidth_and_mode_switches() {
+        use deskpane_media_win::pipeline::{AcquireSample, Cadence};
+        let ctrl = Arc::new(RecoveryControl::default());
+        let (frames, _rx) = mpsc::channel(8);
+        let (status, _status_rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        gate.lock().unwrap().recovery = Some(ctrl.clone());
+        let sink = VideoSink {
+            frames,
+            gate: gate.clone(),
+            status,
+            token: 1,
+            release: None,
+        };
+        sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::MediaFoundationHw,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        });
+        let mut cadence =
+            Cadence::new(60, deskpane_protocol::VideoCodec::Hevc, 3840, 2160, Some(60));
+        let mut now = Instant::now();
+        let push_capture = |fps: u32| {
+            sink.push(StreamPipelineEvent::Capture {
+                acquire: AcquireSample { fps, ..Default::default() },
+                polled_at: Instant::now(),
+                desktop_id: 1,
+                idle: false,
+                reused: false,
+                wait_us: 0,
+                convert_us: 0,
+                encode_us: 0,
+                target_bps: 45_000_000,
+                rate: (true, Some(0)),
+            });
+        };
+
+        // Office/Media mode: slow encoder drops 60 -> 30.
+        gate.lock().unwrap().set_policy(VideoPolicy {
+            game: false,
+            max_mbps: None,
+            max_fps: Some(60),
+        });
+        assert!(ctrl.media.load(Ordering::Acquire));
+        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
+        for _ in 0..160 {
+            now += Duration::from_millis(20);
+            cadence.observe(now, Duration::from_millis(20));
+        }
+        assert_eq!(cadence.fps(), 30);
+        push_capture(cadence.fps());
+        assert_eq!(gate.lock().unwrap().stats.target_fps, 30);
+
+        // Auto-detected game (or manual SceneLock) flips policy.game = true -> ctrl.media = false.
+        {
+            let mut g = gate.lock().unwrap();
+            let mut p = g.policy;
+            p.game = true;
+            p.max_mbps = Some(12);
+            g.set_policy(p);
+        }
+        assert!(!ctrl.media.load(Ordering::Acquire));
+        assert!(ctrl.target_bps.load(Ordering::Acquire) <= 12_000_000);
+        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
+        assert_eq!(cadence.fps(), 60);
+        for _ in 0..160 {
+            now += Duration::from_millis(20);
+            cadence.observe(now, Duration::from_millis(20));
+        }
+        push_capture(cadence.fps());
+        assert_eq!(gate.lock().unwrap().stats.target_fps, 60);
+        assert!(gate.lock().unwrap().rate.effective() <= 12_000_000);
+
+        // Switch back to Office/Media mode: ctrl.media = true, overload protection resumes.
+        {
+            let mut g = gate.lock().unwrap();
+            let mut p = g.policy;
+            p.game = false;
+            g.set_policy(p);
+        }
+        assert!(ctrl.media.load(Ordering::Acquire));
+        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
+        for _ in 0..160 {
+            now += Duration::from_millis(20);
+            cadence.observe(now, Duration::from_millis(20));
+        }
+        assert_eq!(cadence.fps(), 30);
+        push_capture(cadence.fps());
+        assert_eq!(gate.lock().unwrap().stats.target_fps, 30);
+    }
+
+    #[test]
     fn desktop_control_survives_codec_loss_but_never_follows_a_desktop_switch() {
         let mut g = Gate::new(60);
         g.bind(Some(7));
