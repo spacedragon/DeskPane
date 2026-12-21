@@ -40,6 +40,14 @@ pub struct RecoveryControl {
 }
 
 impl RecoveryControl {
+    #[cfg(any(windows, test))]
+    fn immediate_compact(&self, cut: &mut bool) -> bool {
+        std::mem::take(cut)
+            && self.hold.load(Ordering::Acquire)
+            && !self.media.load(Ordering::Acquire)
+            && *self.pending.lock().unwrap() == crate::encode::Recovery::Compact
+    }
+
     pub fn set_foreground(&self, window: Option<[i32; 4]>) {
         for (slot, v) in self.foreground.iter().zip(window.unwrap_or_default()) {
             slot.store(v, Ordering::Relaxed);
@@ -293,6 +301,7 @@ fn run_windows_display_pipeline<F>(
             let mut fps = cadence.budget_fps();
             let mut sampler = cadence::Sampler::new(cadence.fps());
             let mut waiting = None;
+            let mut local_cut = false;
             let mut picture = cadence::PictureMask::default();
             let (codec, tier) = (encoder.codec(), encoder.tier());
             let rates = |fps| cadence::rates(
@@ -331,8 +340,17 @@ fn run_windows_display_pipeline<F>(
                         quality.set_native(native);
                         tracing::debug!(fps, target = cadence.fps(), "effective video frame rate");
                     }
-                    let timeout = sampler.wait(before).map_or(33, |w| w.as_micros().div_ceil(1000) as u32)
-                        .min((1000 / cadence.fps()).clamp(4, 33));
+                    // Poll DXGI once without waiting after an unsent local cut.
+                    // Still check desktop identity, masking and resize before
+                    // the normal forced-key path can reuse a converted image.
+                    let immediate = config.recovery.as_ref()
+                        .is_some_and(|ctrl| ctrl.immediate_compact(&mut local_cut));
+                    let timeout = if immediate {
+                        0
+                    } else {
+                        sampler.wait(before).map_or(33, |w| w.as_micros().div_ceil(1000) as u32)
+                            .min((1000 / cadence.fps()).clamp(4, 33))
+                    };
                     let mut fresh = capture.acquire_frame(timeout).map_err(|e| {
                         media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
                         e.to_string()
@@ -359,7 +377,9 @@ fn run_windows_display_pipeline<F>(
                     let mut acquire = capture.sample;
                     acquire.fps = cadence.fps();
                     let sampled = std::time::Instant::now();
-                    if let Some(frame) = fresh.take() {
+                    if immediate {
+                        fresh = sampler.repair(sampled, fresh, &mut waiting);
+                    } else if let Some(frame) = fresh.take() {
                         if sampler.offer(sampled) || frame.force_idr {
                             waiting = None;
                             fresh = Some(frame);
@@ -582,6 +602,7 @@ fn run_windows_display_pipeline<F>(
                                 Some(ctrl) => budget.stream_event(now, encoded, ctrl, &mut quality),
                                 None => StreamPipelineEvent::Frame(encoded),
                             };
+                            local_cut |= matches!(event, StreamPipelineEvent::OversizeDelta { .. });
                             if !on_event(event) {
                                 return Ok(());
                             }
@@ -675,6 +696,35 @@ impl KeyRecovery {
     fn confirm(&mut self) {
         self.pending = false;
         self.attempts = 0;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_pending_local_game_cut_can_skip_one_capture_wait() {
+    use crate::encode::Recovery;
+    let ctrl = RecoveryControl::default();
+    ctrl.hold.store(true, Ordering::Release);
+    *ctrl.pending.lock().unwrap() = Recovery::Compact;
+    let mut cut = false;
+    assert!(!ctrl.immediate_compact(&mut cut));
+    cut = true;
+    assert!(ctrl.immediate_compact(&mut cut));
+    assert!(!ctrl.immediate_compact(&mut cut));
+    assert!(ctrl.hold.load(Ordering::Acquire));
+    assert_eq!(*ctrl.pending.lock().unwrap(), Recovery::Compact);
+    for (hold, media, plan) in [
+        (false, false, Recovery::Compact),
+        (true, true, Recovery::Compact),
+        (true, false, Recovery::Normal),
+        (true, false, Recovery::Ltr(1)),
+    ] {
+        ctrl.hold.store(hold, Ordering::Release);
+        ctrl.media.store(media, Ordering::Release);
+        *ctrl.pending.lock().unwrap() = plan;
+        cut = true;
+        assert!(!ctrl.immediate_compact(&mut cut));
+        assert!(!cut);
     }
 }
 

@@ -57,6 +57,13 @@ impl Sampler {
         Some((slot + self.period).saturating_duration_since(now))
     }
 
+    /// Never leave an older timestamp pending behind a forced repair.
+    #[cfg(any(windows, test))]
+    pub(super) fn repair<T>(&mut self, now: Instant, fresh: Option<T>, waiting: &mut Option<T>) -> Option<T> {
+        self.take(now);
+        fresh.or(waiting.take())
+    }
+
     fn take(&mut self, now: Instant) {
         // A late wake-up keeps the grid. A slower source starts a new one.
         self.slot = Some(match self.slot {
@@ -65,6 +72,23 @@ impl Sampler {
             _ => now,
         });
         self.waiting = false;
+    }
+}
+
+#[test]
+fn immediate_repair_consumes_the_newest_picture_and_clears_the_old_slot() {
+    let t = Instant::now();
+    for (fresh, waiting, expected) in [(Some(3), Some(2), Some(3)), (None, Some(2), Some(2)), (None, None, None)] {
+        let mut sampler = Sampler::new(60);
+        assert!(sampler.offer(t));
+        let mut pending = waiting;
+        if pending.is_some() {
+            assert!(!sampler.offer(t + Duration::from_millis(5)));
+        }
+        assert_eq!(sampler.repair(t + Duration::from_millis(7), fresh, &mut pending), expected);
+        assert!(pending.is_none());
+        assert!(!sampler.due(t + Duration::from_millis(17)));
+        assert!(sampler.offer(t + Duration::from_millis(24)));
     }
 }
 
