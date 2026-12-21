@@ -21,6 +21,18 @@ fn app_key(path: &str, aumid: &str) -> u64 {
     u64::from_le_bytes(h.finalize()[..8].try_into().unwrap()).max(1)
 }
 
+#[cfg(any(windows, test))]
+fn engine_load(instance: &str, prefix: &str, value: f64) -> Option<u8> {
+    // Match a complete PID field, not e.g. pid_123 when looking for pid_12.
+    let (_, engine) = instance.strip_prefix(prefix)?.rsplit_once("_engtype_")?;
+    (engine.eq_ignore_ascii_case("3d") && (0.0..=100.0).contains(&value)).then_some(value as u8)
+}
+
+#[cfg(any(windows, test))]
+fn fresh_load(pid: u32, sampled: u32, age: Duration, load: Option<u8>) -> Option<u8> {
+    load.filter(|_| pid != 0 && pid == sampled && age < Duration::from_millis(1400))
+}
+
 pub type Source = Box<dyn Fn() -> Snapshot + Send + Sync>;
 
 #[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -28,8 +40,8 @@ pub type Source = Box<dyn Fn() -> Snapshot + Send + Sync>;
 pub struct Snapshot {
     app: u64,
     monitor: (i32, i32),
-    known: bool,
-    engine: bool,
+    // Peak 3D utilization on any one engine of the foreground process.
+    gpu_3d: Option<u8>,
     blocked: bool,
     browser: bool,
     player: bool,
@@ -48,6 +60,24 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    fn active_3d(&self) -> bool {
+        self.gpu_3d.is_some_and(|load| load >= 10)
+    }
+
+    fn busy_3d(&self) -> bool {
+        self.gpu_3d.is_some_and(|load| load >= 50)
+    }
+
+    fn game_candidate(&self) -> bool {
+        self.app != 0
+            && self.fullscreen
+            && !self.blocked
+            && !self.browser
+            && !self.player
+            && !self.playing
+            && !self.paused
+    }
+
     pub fn window(&self) -> Option<[i32; 4]> {
         let w = self.window;
         (self.app != 0 && w[2] > w[0] && w[3] > w[1]).then_some(w)
@@ -89,7 +119,11 @@ impl Frames {
 /// video 102,000. Small windows count once most of them changes.
 fn significant(changed: u32, window: u32, dpi: u16) -> bool {
     // Logical pixels, so the threshold holds at any display scaling.
-    let dpi = if dpi == 0 { 96 } else { u64::from(dpi.clamp(48, 480)) };
+    let dpi = if dpi == 0 {
+        96
+    } else {
+        u64::from(dpi.clamp(48, 480))
+    };
     let logical = |px: u32| u64::from(px) * 96 * 96 / (dpi * dpi);
     let needed = (logical(window) * 6 / 10).min(VIDEO_PIXELS);
     window > 0 && logical(changed) >= needed.max(1)
@@ -174,38 +208,6 @@ impl Snapshot {
                     | "discord.exe"
                     | "obs64.exe"
             );
-        self.engine = matches!(
-            class,
-            "unitywndclass" | "unrealwindow" | "sdl_app" | "glfw30" | "valve001"
-        ) || exe.ends_with("-win64-shipping.exe");
-        self.known = matches!(
-            exe,
-            "cs2.exe"
-                | "dota2.exe"
-                | "eldenring.exe"
-                | "cyberpunk2077.exe"
-                | "league of legends.exe"
-                | "valorant-win64-shipping.exe"
-                | "overwatch.exe"
-                | "genshinimpact.exe"
-                | "yuanshen.exe"
-                | "starrail.exe"
-                | "wow.exe"
-                | "gta5.exe"
-                | "rdr2.exe"
-                | "b1-win64-shipping.exe"
-                | "fortniteclient-win64-shipping.exe"
-                | "minecraft.windows.exe"
-        ) || [
-            r"\steamapps\common\",
-            r"\epic games\",
-            r"\xboxgames\",
-            r"\gog games\",
-            r"\riot games\",
-            r"\ubisoft game launcher\games\",
-        ]
-        .iter()
-        .any(|s| path.contains(s));
     }
 }
 
@@ -215,12 +217,11 @@ pub struct Detector {
     pub manual: Option<Scene>,
     pub remembered: Option<Scene>,
     app: u64,
-    games: std::collections::HashSet<u64>,
     pending: Option<(Scene, Instant)>,
     last_scroll: Option<Instant>,
     last_action: Option<Instant>,
     last_pad: Option<Instant>,
-    direction: Option<Instant>,
+    steering: bool,
     transitions: u64,
     evidence: Option<(u16, Scene)>,
     // A page navigation key is held down, and the last change of one.
@@ -231,23 +232,14 @@ pub struct Detector {
 }
 fn paging_key(key: deskpane_protocol::KeyCode) -> bool {
     use deskpane_protocol::KeyCode::*;
-    matches!(key, PageUp | PageDown | Home | End | ArrowUp | ArrowDown | Space)
+    matches!(
+        key,
+        PageUp | PageDown | Home | End | ArrowUp | ArrowDown | Space
+    )
 }
 
 impl Detector {
     pub fn input(&mut self, event: &InputEvent) {
-        // Retain only the time of a navigation pulse, no key history.
-        use deskpane_protocol::KeyCode::*;
-        if matches!(
-            event,
-            InputEvent::Key {
-                pressed: true,
-                key: KeyW | KeyA | KeyS | KeyD | ArrowUp | ArrowDown | ArrowLeft | ArrowRight,
-                ..
-            }
-        ) {
-            self.direction = Some(Instant::now());
-        }
         if let InputEvent::Key { key, .. } = event {
             self.page(*key, Instant::now());
         }
@@ -271,7 +263,14 @@ impl Detector {
     /// Keys the injector holds down right now. It forgets them on release,
     /// pause and failed injection, so a lost key-up cannot stick.
     pub fn held_keys(&mut self, keys: &[deskpane_protocol::KeyCode]) {
+        use deskpane_protocol::KeyCode::*;
         self.paging = keys.iter().copied().any(paging_key);
+        self.steering = keys.iter().any(|key| {
+            matches!(
+                key,
+                KeyW | KeyA | KeyS | KeyD | ArrowUp | ArrowDown | ArrowLeft | ArrowRight
+            )
+        });
     }
 
     pub fn tick(&mut self, now: Instant, s: Snapshot, motion: impl Into<Motion>) -> Scene {
@@ -284,7 +283,6 @@ impl Detector {
         if switched {
             self.app = s.app;
             self.last_pad = None;
-            self.direction = None;
             self.last_action = None;
             self.last_scroll = None;
             self.last_page = None;
@@ -307,18 +305,13 @@ impl Detector {
         // Without attribution, whole-display motion as before, except for the
         // weak evidence of a music label or a browser's paused session.
         let seen = local.unwrap_or(motion);
-        let action = recent(self.last_action, 650);
         let pad = recent(self.last_pad, 1500);
         // Arrows and Space also steer games and players, so keys count only in browsers.
         let scroll = recent(self.last_scroll, 900)
             || s.browser && (self.paging || recent(self.last_page, 900));
         let (desired, dwell) = if let Some(mode) = self.manual.or(self.remembered) {
             (mode, 0)
-        } else if s.app == 0 || s.blocked {
-            (Office, 2100)
-        } else if !s.browser && !s.player && (s.known || self.games.contains(&s.app)) {
-            (Game, 200)
-        } else if scroll {
+        } else if s.app == 0 || s.blocked || scroll {
             (Office, 2100)
         } else if s.playing
             && (s.video && !s.browser
@@ -331,14 +324,14 @@ impl Detector {
                 _ => 550,
             };
             (Media, dwell)
-        } else if !s.browser
-            && !s.player
+        } else if s.game_candidate()
+            && seen
             && motion
-            && (pad
-                || s.engine && (s.fullscreen || action)
-                || s.fullscreen && recent(self.direction, 650) && !s.playing)
+            && (pad || self.steering && s.active_3d() || s.busy_3d())
         {
-            (Game, 1200)
+            // Strong sustained rendering can stand alone during cutscenes.
+            // Allow time for a second 1 Hz GPU reading without input.
+            (Game, if pad || self.steering { 1200 } else { 1700 })
         } else if (s.browser || s.player)
             && seen
             && !(s.player && s.paused)
@@ -365,14 +358,6 @@ impl Detector {
             }
         };
         if now.duration_since(since) >= Duration::from_millis(dwell) {
-            if desired == Game
-                && self.manual.is_none()
-                && self.remembered.is_none()
-                && !s.known
-                && self.games.len() < 128
-            {
-                self.games.insert(s.app);
-            }
             self.current = desired;
             self.pending = None;
             self.transitions += 1;
@@ -394,8 +379,8 @@ impl Detector {
     ) {
         let bits = [
             s.app != 0,
-            s.known,
-            s.engine,
+            s.active_3d(),
+            s.busy_3d(),
             s.blocked,
             s.browser,
             s.player,
@@ -419,8 +404,8 @@ impl Detector {
         tracing::debug!(
             switched,
             foreground = s.app != 0,
-            known = s.known,
-            engine = s.engine,
+            active_3d = s.active_3d(),
+            busy_3d = s.busy_3d(),
             blocked = s.blocked,
             browser = s.browser,
             player = s.player,
@@ -518,50 +503,153 @@ mod tests {
         panic!("no transition to {mode:?}");
     }
     #[test]
-    fn foreground_library_windowed_and_launcher_exit() {
+    fn gpu_readings_are_specific_to_the_foreground_pid_engine_and_interval() {
+        let prefix = "pid_12_";
+        let instance = "pid_12_luid_0x00000000_0x00000123_phys_0_eng_0_engtype_3D";
+        assert_eq!(engine_load(instance, prefix, 97.8), Some(97));
+        assert_eq!(engine_load(instance, "pid_1_", 97.8), None);
+        assert_eq!(
+            engine_load("pid_12_eng_2_engtype_VideoDecode", prefix, 99.0),
+            None
+        );
+        assert_eq!(engine_load(instance, prefix, f64::NAN), None);
+        assert_eq!(
+            fresh_load(12, 12, Duration::from_secs(1), Some(97)),
+            Some(97)
+        );
+        assert_eq!(
+            fresh_load(12, 12, Duration::from_millis(1400), Some(97)),
+            None
+        );
+        assert_eq!(fresh_load(12, 123, Duration::ZERO, Some(97)), None);
+        assert_eq!(fresh_load(0, 0, Duration::ZERO, Some(97)), None);
+    }
+
+    fn rendering() -> Snapshot {
+        Snapshot {
+            fullscreen: true,
+            gpu_3d: Some(97),
+            ..app("unknown.exe")
+        }
+    }
+
+    #[test]
+    fn names_install_locations_and_classes_never_imply_game() {
         for name in [
             "cs2.exe",
             r"d:\steamapps\common\title\foo.exe",
-            r"d:\xboxgames\foo.exe",
+            r"d:\xboxgames\title-win64-shipping.exe",
         ] {
-            let t = Instant::now();
+            let mut s = app(name);
+            s.identify(name, "unitywndclass");
+            s.fullscreen = true;
             let mut d = Detector::default();
-            assert_eq!(transition(&mut d, t, app(name), false, Game), 200);
-            let mut launcher = app(r"d:\steamapps\common\title\launcher.exe");
-            launcher.app = 2;
-            assert_eq!(
-                transition(&mut d, after(t, 300), launcher, true, Office),
-                2100
-            );
+            let t = Instant::now();
+            for n in 0..40 {
+                assert_eq!(d.tick(after(t, n * 100), s, true), Office);
+            }
         }
     }
+
     #[test]
-    fn controller_and_windowed_engine_learn_per_app_without_mouse_lock() {
+    fn sustained_fullscreen_rendering_needs_no_input_and_is_not_learned() {
+        let t = Instant::now();
+        let mut d = Detector::default();
+        let s = rendering();
+        let motion = Motion {
+            screen: true,
+            local: None,
+        };
+        assert_eq!(transition(&mut d, t, s, motion, Game), 1700);
+        assert_eq!(transition(&mut d, after(t, 1800), s, false, Office), 2100);
+        for n in 40..80 {
+            assert_eq!(d.tick(after(t, n * 100), app("unknown.exe"), true), Office);
+        }
+        d.remembered = Some(Media);
+        assert_eq!(d.tick(after(t, 8100), s, true), Media);
+        d.set_manual(Some(Office));
+        assert_eq!(d.tick(after(t, 8200), s, true), Office);
+    }
+
+    #[test]
+    fn controller_or_held_directions_with_lighter_rendering() {
         for pad in [true, false] {
-            let t = Instant::now();
+            let s = Snapshot {
+                pad,
+                gpu_3d: (!pad).then_some(16),
+                ..rendering()
+            };
             let mut d = Detector::default();
-            let mut s = app("unknown.exe");
-            s.pad = pad;
-            s.engine = !pad;
-            d.tick(t, s, false);
-            for i in 0..=12 {
-                let now = after(t, i * 100);
-                if !pad {
-                    d.last_action = Some(now);
-                }
-                let mode = d.tick(now, s, true);
-                assert_eq!(mode, if i == 12 { Game } else { Office });
+            if !pad {
+                d.held_keys(&[deskpane_protocol::KeyCode::KeyW]);
             }
-            assert_eq!(
-                transition(&mut d, after(t, 1400), Snapshot::default(), false, Office),
-                2100
-            );
-            assert_eq!(
-                transition(&mut d, after(t, 4000), app("unknown.exe"), false, Game),
-                200
-            );
-            d.reset();
-            assert_eq!(d.tick(after(t, 4400), app("unknown.exe"), true), Office);
+            let t = Instant::now();
+            assert_eq!(transition(&mut d, t, s, true, Game), 1200);
+            d.held_keys(&[]);
+            let idle = Snapshot { pad: false, ..s };
+            assert_eq!(transition(&mut d, after(t, 3000), idle, true, Office), 2100);
+        }
+    }
+
+    #[test]
+    fn game_needs_its_own_sustained_motion_and_live_evidence() {
+        let s = rendering();
+        let t = Instant::now();
+        let other = deskpane_protocol::DisplayInfo {
+            id: "other".into(),
+            name: String::new(),
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.0,
+            is_primary: false,
+        };
+        for sample in [
+            visible(s, Some(&other)),
+            Snapshot {
+                fullscreen: false,
+                ..s
+            },
+            Snapshot { gpu_3d: None, ..s },
+            Snapshot {
+                gpu_3d: Some(4),
+                ..s
+            },
+            Snapshot { paused: true, ..s },
+            Snapshot {
+                playing: true,
+                music: true,
+                ..s
+            },
+            Snapshot { blocked: true, ..s },
+        ] {
+            let mut d = Detector::default();
+            d.held_keys(&[deskpane_protocol::KeyCode::KeyW]);
+            for n in 0..40 {
+                assert_eq!(d.tick(after(t, n * 100), sample, true), Office);
+            }
+        }
+        let mut d = Detector::default();
+        for n in 0..60 {
+            let motion = Motion {
+                screen: true,
+                local: Some(n % 16 < 15),
+            };
+            assert_eq!(d.tick(after(t, n * 100), s, motion), Office);
+        }
+        for video in [
+            Snapshot { browser: true, ..s },
+            Snapshot { player: true, ..s },
+            Snapshot {
+                playing: true,
+                video: true,
+                ..s
+            },
+        ] {
+            let mut d = Detector::default();
+            let video = Snapshot { pad: true, ..video };
+            assert!(transition(&mut d, t, video, true, Media) < 1000);
         }
     }
     #[test]
@@ -939,7 +1027,14 @@ mod tests {
                     }
                     last = c.observe(after(t, tick * 100), f);
                 }
-                assert_eq!(last, Motion { screen: true, local: Some(video) }, "{rate} images/s, {changed} px");
+                assert_eq!(
+                    last,
+                    Motion {
+                        screen: true,
+                        local: Some(video)
+                    },
+                    "{rate} images/s, {changed} px"
+                );
             }
         }
     }

@@ -505,6 +505,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
     }
 
     struct SyntheticProvider {
+        scene: bool,
         ctrl: tokio::sync::mpsc::UnboundedSender<Arc<deskpane_media_win::pipeline::RecoveryControl>>,
         protected: Arc<AtomicBool>,
         idr_requests: Arc<AtomicBool>,
@@ -526,6 +527,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
             let stop_task = stop.clone();
             let idr_task = force_idr.clone();
             let protected = self.protected.clone();
+            let scene = self.scene;
             tokio::spawn(async move {
                 let _ = event_tx.push(StreamPipelineEvent::Started {
                     stream_id: config.stream_id,
@@ -553,12 +555,14 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                         });
                         idr_task.store(true, Ordering::Release);
                     }
-                    #[cfg(not(windows))]
-                    event_tx.push(StreamPipelineEvent::Capture {
-                        acquire: Default::default(), polled_at: std::time::Instant::now(),
-                        desktop_id: 7, idle: false, reused: false, wait_us: 0, convert_us: 0,
-                        encode_us: 0, target_bps: 45_000_000, rate: (true, Some(0)),
-                    });
+                    // Auto detection needs a moving display on every platform.
+                    if cfg!(not(windows)) || scene {
+                        event_tx.push(StreamPipelineEvent::Capture {
+                            acquire: Default::default(), polled_at: std::time::Instant::now(),
+                            desktop_id: 7, idle: false, reused: false, wait_us: 0, convert_us: 0,
+                            encode_us: 0, target_bps: 45_000_000, rate: (true, Some(0)),
+                        });
+                    }
                     let is_idr = idx == 0 || idr_task.swap(false, Ordering::AcqRel);
                     let annex_b = if is_idr {
                         vec![0, 0, 0, 1, 0x26, 0x01, 0xAA, 0xBB]
@@ -617,11 +621,12 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
             if !READY.swap(true, Ordering::AcqRel) {
                 return Err("not ready".into());
             }
-            let s=serde_json::from_str(r#"{"app":1,"known":true}"#).unwrap();
+            let s = serde_json::from_str(r#"{"app":1,"fullscreen":true,"gpu_3d":97}"#).unwrap();
             Ok(Box::new(move||s))
         });
     }
     rt.video_stream_provider = Some(Arc::new(SyntheticProvider {
+        scene,
         ctrl,
         protected: protected.clone(),
         idr_requests: idr_flag.clone(),
@@ -787,7 +792,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                 write_message(&mut send, &WireMessage::v1(MessageBody::SceneLock(mode)))
                     .await
                     .unwrap();
-                timeout(Duration::from_secs(2), async {
+                timeout(Duration::from_secs(4), async {
                     loop {
                         match read_message(&mut recv).await.unwrap().unwrap().body {
                             MessageBody::SceneChanged(s) if s == expected => break,
@@ -853,7 +858,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
                 .unwrap();
                 (conn, send, recv) = connect_video().await;
                 write_message(&mut send, &start_display).await.unwrap();
-                timeout(Duration::from_secs(3), async {
+                timeout(Duration::from_secs(4), async {
                     let mut focused = false;
                     loop {
                         match read_message(&mut recv).await.unwrap().unwrap().body {
