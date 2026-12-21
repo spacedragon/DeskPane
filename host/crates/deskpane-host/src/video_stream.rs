@@ -195,6 +195,14 @@ fn queue_slots(fps: u32) -> usize {
     fps.div_ceil(30).max(2) as usize
 }
 
+// A single write blocks the sender. Reserve one frame interval for
+// scheduling before the next producer would overflow the bounded queue.
+fn burst_queue_bytes(fps: u32, pace: u32, reserve: Duration) -> u64 {
+    let period = frame_period(fps).min(frame_period(60));
+    let usable = (period * queue_slots(fps) as u32).saturating_sub(reserve);
+    u64::from(pace) * usable.as_micros() as u64 / 8_000_000
+}
+
 type StatusSender = mpsc::UnboundedSender<(u32, VideoStreamStatus)>;
 
 // A large random-access frame paced at 1.05x45 Mbps already consumes
@@ -458,11 +466,13 @@ impl Gate {
         if self.policy.max_mbps.is_some() || recent < u64::from(target) * 3 / 4 {
             return (ordinary, 0);
         }
-        let measured = self.rate.bursts.pace(now);
+        let measured = self.rate.bursts.pace(now).min(self.rate.pace_limit(now));
         // One independent loan, never a second outstanding frame. Keep
         // headroom in the four MiB QUIC send window and for average debt.
         let cap = (u64::from(target) / 40).min(4_000_000);
-        let extra = (u64::from(measured) * time / 8_000_000).min(cap);
+        let extra = (u64::from(measured) * time / 8_000_000)
+            .min(burst_queue_bytes(self.stats.target_fps, measured, reserve))
+            .min(cap);
         (ordinary.max(extra), measured)
     }
 
@@ -2209,6 +2219,17 @@ mod tests {
     }
 
     #[test]
+    fn game_burst_must_drain_before_the_queue_overflows() {
+        // 668 and 4404 passed the old deadline. Both were followed by
+        // a full queue three sequence numbers later.
+        for (bytes, pace, rtt) in [(2_964_832, 369_000_000, 1233), (2_308_262, 342_000_000, 1007)] {
+            let reserve = Duration::from_micros(rtt * 2);
+            assert!(burst_queue_bytes(60, pace, reserve) < bytes);
+            assert!(burst_queue_bytes(60, 1_000_000_000, reserve) > bytes);
+        }
+    }
+
+    #[test]
     fn measured_game_burst_requires_fresh_receipts_and_earned_credit() {
         use deskpane_media_win::pipeline::{quality::Quality, EncodeBudget};
         let mut g = Gate::new(60);
@@ -2228,7 +2249,7 @@ mod tests {
         for _ in 0..4 { g.rate.ack(now, 300_000, (5, 5), 2, false); }
         let (limit, pace) = g.game_window(now, rtt);
         assert_eq!(pace, 540_000_000);
-        assert!((3_620_611..=4_000_000).contains(&limit));
+        assert!((1_950_016..=1_980_000).contains(&limit));
         assert_eq!(g.game_window(now + Duration::from_secs(1), rtt), (0, 0));
         g.policy.max_mbps = Some(160);
         assert_eq!(g.game_window(now, rtt).1, 0);
@@ -2237,7 +2258,11 @@ mod tests {
         assert_eq!(g.game_window(now, rtt), (0, 0));
 
         let ctrl = RecoveryControl::default();
-        ctrl.game_delta_limit.store(limit as u32 - 16, Ordering::Release);
+        // Exercise credit independently on a gigabit path that can still
+        // drain the original 3.62 MB sample within two queue slots.
+        let fast = burst_queue_bytes(60, 1_000_000_000, rtt * 2).min(4_000_000);
+        assert!(fast >= 3_620_611);
+        ctrl.game_delta_limit.store(fast as u32 - 16, Ordering::Release);
         let mut b = EncodeBudget::new(start, 60, 160_000_000);
         let mut q = Quality::new(144_000_000, start);
         let mut send = |b: &mut EncodeBudget, n, bytes| {
