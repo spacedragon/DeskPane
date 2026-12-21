@@ -1594,6 +1594,7 @@ async fn handle_control_session<S>(
                                                 last_app = None;
                                                 reported = None;
                                             }
+                                            active.set_pcm(slot_guard.active_audio.as_ref().is_some_and(|a| a.pcm));
                                             slot_guard.active_video = Some(active);
                                         }
                                         Err(reason) => {
@@ -1747,9 +1748,15 @@ async fn handle_control_session<S>(
                                         route_rx.clone(),
                                     ) {
                                         Ok(active) => {
+                                            if let Some(video) = &slot_guard.active_video {
+                                                video.set_pcm(active.pcm);
+                                            }
                                             slot_guard.active_audio = Some(active);
                                         }
                                         Err(reason) => {
+                                            if let Some(video) = &slot_guard.active_video {
+                                                video.set_pcm(false);
+                                            }
                                             tracing::warn!(
                                                 stream_id = req.stream_id,
                                                 "failed to start audio stream: {reason}"
@@ -1796,6 +1803,9 @@ async fn handle_control_session<S>(
                                 if let Some(active) = slot_guard.active_audio.take() {
                                     if active.stream_id == stop.stream_id {
                                         active.stop();
+                                        if let Some(video) = &slot_guard.active_video {
+                                            video.set_pcm(false);
+                                        }
                                     } else {
                                         slot_guard.active_audio = Some(active);
                                     }

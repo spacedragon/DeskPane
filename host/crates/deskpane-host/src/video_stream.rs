@@ -31,7 +31,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use deskpane_iroh::{
-    selected_path_packets, selected_path_rtt, send_media_uni_frame_tracked, Connection, DeliveryEvent,
+    iroh::endpoint::PathId, selected_path_rtt, send_media_uni_frame_tracked, Connection, DeliveryEvent,
     InFlightVideoTracker, PacedUniSendConfig, TrackedUniSendOutcome, UniMediaSendStats,
 };
 use deskpane_media_win::{ColorMatrix, StreamPipelineConfig, StreamPipelineEvent};
@@ -225,6 +225,26 @@ fn after(a: u16, b: u16) -> bool {
     (1..0x8000).contains(&a.wrapping_sub(b))
 }
 
+#[derive(Clone, Copy)]
+struct Route {
+    id: PathId,
+    rtt: Duration,
+    sent: u64,
+    lost: u64,
+}
+
+fn selected_route(conn: &Connection) -> Option<Route> {
+    let paths = conn.paths();
+    let path = paths.iter().find(|p| p.is_selected())?;
+    let stats = path.stats();
+    Some(Route {
+        id: path.id(),
+        rtt: conn.rtt(path.id())?,
+        sent: stats.sent_packets,
+        lost: stats.lost_packets,
+    })
+}
+
 struct Gate {
     software: bool,
     // An external encoder without repair feedback. Its chain can be cut, but
@@ -240,7 +260,9 @@ struct Gate {
     // The client saw that loss. Start a new epoch once `key` has arrived.
     fence: bool,
     compact_hevc: bool,
-    planned_ms: std::collections::VecDeque<(u16, u64)>,
+    pcm: bool,
+    route: Option<PathId>,
+    planned_ms: std::collections::VecDeque<(u16, u64, bool)>,
     /// When the receipts of unconfirmed frames are overdue, oldest first.
     due: std::collections::VecDeque<(u16, Instant)>,
     trace: TraceRing,
@@ -290,6 +312,8 @@ impl Gate {
             lost: None,
             fence: false,
             compact_hevc: false,
+            pcm: false,
+            route: None,
             planned_ms: Default::default(),
             due: Default::default(),
             trace: TraceRing::default(),
@@ -332,12 +356,30 @@ impl Gate {
         }
     }
 
+    fn select_route(&mut self, route: Route) {
+        if self.route.replace(route.id).is_some_and(|old| old != route.id) {
+            self.planned_ms.clear();
+            self.due.clear();
+            self.rate.new_path(route.rtt.as_millis() as u64, route.sent, route.lost);
+            self.publish_rate();
+        }
+    }
+
     fn set_policy(&mut self, policy: VideoPolicy) {
         if policy.valid() && policy != self.policy {
             self.policy = policy;
-            self.rate.set_limit(policy.video_budget_bps());
-            self.publish_rate();
+            self.refresh_limit();
         }
+    }
+
+    fn refresh_limit(&mut self) {
+        let mut limit = self.policy.video_budget_bps();
+        if let Some(mbps) = self.policy.max_mbps.filter(|_| self.pcm) {
+            let raw = u32::from(mbps.min(VideoPolicy::MAX)) * 1_000_000;
+            limit = limit.min(raw.saturating_sub(rate::PCM_BPS));
+        }
+        self.rate.set_limit(limit);
+        self.publish_rate();
     }
 
     /// The path may have become too slow for frames of this size: an earlier
@@ -608,12 +650,17 @@ impl Gate {
             ..
         } = event
         {
-            let planned = self
-                .planned_ms
-                .iter()
-                .rev()
-                .find_map(|&(n, ms)| (n == seq).then_some(ms))
-                .unwrap_or(0);
+            let Some(&(_, planned, train)) = self.planned_ms.iter().rev().find(|p| p.0 == seq)
+            else {
+                // The frame left on an earlier route or encoder generation.
+                return;
+            };
+            if train {
+                self.rate.train_ack(seq, bytes, delivery_ms);
+            }
+            if let Some((shown, _)) = self.presented {
+                self.rate.presented(shown);
+            }
             let previous = self.rate.effective();
             self.rate.ack(
                 Instant::now(),
@@ -721,6 +768,7 @@ impl Gate {
         self.presented = None;
         self.sent.clear();
         self.planned_ms.clear();
+        self.rate.reset(Instant::now());
         self.due.clear();
     }
 
@@ -789,6 +837,7 @@ impl Gate {
             self.resume();
         }
         self.confirmed = self.desktop_id.is_some();
+        self.rate.presented(ack.seq);
         self.presented = Some((ack.seq, Instant::now()));
         self.key_arrived(ack.seq);
     }
@@ -967,6 +1016,7 @@ impl VideoSink {
                     ColorMatrix::for_client_capabilities(true),
                 );
                 g.planned_ms.clear();
+                g.rate.reset(Instant::now());
                 g.due.clear();
                 g.software = tier == deskpane_media_win::EncoderTier::MediaFoundationSw;
                 #[cfg(target_os = "linux")]
@@ -1128,7 +1178,8 @@ impl VideoSink {
                         g.presented = None;
                         g.sent.clear();
                         g.planned_ms.clear();
-                g.due.clear();
+                        g.rate.reset(Instant::now());
+                        g.due.clear();
                         r.plan = Recovery::Compact;
                         g.repair = Some(r);
                     }
@@ -1305,10 +1356,11 @@ impl ActiveVideoStream {
             let mut stats = UniMediaSendStats::default();
             let mut key_written: Option<Instant> = None;
             let delivered = |event| {
-                let packets = selected_path_packets(&conn);
+                let route = selected_route(&conn);
                 let mut g = shared.lock().unwrap();
-                if let Some((sent, lost)) = packets {
-                    if g.rate.packets(Instant::now(), sent, lost) {
+                if let Some(route) = route {
+                    g.select_route(route);
+                    if g.rate.packets(Instant::now(), route.sent, route.lost) {
                         g.congestion("loss");
                     }
                 }
@@ -1334,7 +1386,11 @@ impl ActiveVideoStream {
                     break;
                 };
                 let is_key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
-                let rtt = selected_path_rtt(&conn).unwrap_or(Duration::from_millis(20));
+                let route = selected_route(&conn);
+                let rtt = route.map_or(Duration::from_millis(20), |r| r.rtt);
+                if let Some(route) = route {
+                    shared.lock().unwrap().select_route(route);
+                }
                 let bytes = (frame.annex_b.len() + deskpane_protocol::MEDIA_HEADER_LEN) as u64;
                 let waiting = Instant::now();
                 let mut yielded = false;
@@ -1491,24 +1547,28 @@ impl ActiveVideoStream {
                     delta_send_budget(budget, period, bytes, pace, recovery && media)
                 };
 
-                // Up to 2.5 ms per step. Coarse timers could not keep up with
-                // the pace of a fast path in smaller steps.
-                let chunk_bytes = (pace as usize / 3200).clamp(4096, 64 * 1024);
                 let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-                let still_valid = {
+                let probe = {
                     let mut g = shared.lock().unwrap();
                     if g.epoch != epoch || g.ticket != ticket {
                         g.stats.skipped += 1;
-                        false
+                        continue;
+                    }
+                    g.active_send_cancel = Some(cancel_tx);
+                    g.set_paced_media(paced_media);
+                    if recovery && !is_key && !yielded && !paced_media && g.repair.is_none()
+                        && route.is_some_and(|r| Some(r.id) == g.route)
+                        && g.presented.is_some_and(|(_, at)| at.elapsed() < rate::WINDOW)
+                    {
+                        g.rate.probe_pace(Instant::now(), bytes, pace, rtt.as_millis() as u64)
                     } else {
-                        g.active_send_cancel = Some(cancel_tx);
-                        g.set_paced_media(paced_media);
-                        true
+                        None
                     }
                 };
-                if !still_valid {
-                    continue;
-                }
+                let pace = probe.unwrap_or(pace);
+                // Up to 2.5 ms per step. Coarse timers could not keep up with
+                // the pace of a fast path in smaller steps.
+                let chunk_bytes = (pace as usize / 3200).clamp(4096, 64 * 1024);
 
                 let start = Instant::now();
                 let outcome = if !fits() || at.elapsed() >= budget {
@@ -1605,7 +1665,7 @@ impl ActiveVideoStream {
                             if g.planned_ms.len() == 128 {
                                 g.planned_ms.pop_front();
                             }
-                            g.planned_ms.push_back((seq, planned));
+                            g.planned_ms.push_back((seq, planned, probe.is_some()));
                             let due = g.rate.due(start, planned);
                             if g.due.len() == 128 {
                                 g.due.pop_front();
@@ -1750,6 +1810,14 @@ impl ActiveVideoStream {
         g.set_policy(policy);
     }
 
+    pub(crate) fn set_pcm(&self, pcm: bool) {
+        let mut g = self.gate.lock().unwrap();
+        if g.pcm != pcm {
+            g.pcm = pcm;
+            g.refresh_limit();
+        }
+    }
+
     pub fn set_policy(&self, policy: VideoPolicy) {
         self.gate.lock().unwrap().set_policy(policy);
     }
@@ -1851,6 +1919,28 @@ impl Drop for ActiveVideoStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_and_manual_reserves_do_not_stack_on_a_path_change() {
+        let mut g = Gate::new(60);
+        g.pcm = true;
+        g.rate.set_format(START_BPS, 160_000_000);
+        g.rate.target = 160_000_000;
+        g.set_policy(VideoPolicy { game: true, max_mbps: Some(100), ..Default::default() });
+        assert_eq!(g.rate.effective(), 95_000_000);
+        g.set_policy(VideoPolicy { game: true, max_mbps: Some(12), ..Default::default() });
+        assert_eq!(g.rate.effective(), 12_000_000 - rate::PCM_BPS);
+        let mut route = Route { id: PathId::ZERO, rtt: Duration::from_millis(3), sent: 1, lost: 0 };
+        g.select_route(route);
+        g.planned_ms.push_back((1, 2, true));
+        route.id = PathId::from(1u32);
+        route.rtt = Duration::from_millis(90);
+        g.select_route(route);
+        assert!(g.planned_ms.is_empty());
+        assert_eq!(g.rate.effective(), 8_000_000);
+        assert_eq!(g.rate.base_ms, 90);
+        assert_eq!(g.stats.target_fps, 60);
+    }
 
     #[test]
     fn isolated_quality_poll_is_not_repeated_queue_pressure() {

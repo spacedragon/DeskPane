@@ -2,6 +2,8 @@
 //! target rises only while real frames fill it and arrive without a queue,
 //! and only positive load signals can cut it. Low throughput on an unchanged
 //! desktop is neither a bandwidth estimate nor proof of spare capacity.
+mod probe;
+pub(super) use probe::PCM_BPS;
 use std::time::{Duration, Instant};
 
 pub(super) const FLOOR: u32 = 2_000_000;
@@ -28,6 +30,7 @@ struct Knee {
 }
 
 pub(super) struct Rate {
+    probe: probe::Probe,
     pub target: u32,
     ceiling: u32,
     limit: u32,
@@ -59,6 +62,7 @@ impl Rate {
     pub fn new(start: u32, rtt_ms: u64) -> Self {
         let now = Instant::now();
         Self {
+            probe: Default::default(),
             ceiling: start,
             limit: u32::MAX,
             target: start.min(match rtt_ms {
@@ -113,7 +117,8 @@ impl Rate {
         self.ceiling
     }
 
-    fn reset(&mut self, now: Instant) {
+    pub(super) fn reset(&mut self, now: Instant) {
+        self.probe.sample = Default::default();
         self.since = now;
         self.bytes = 0;
         self.delayed = 0;
@@ -288,6 +293,7 @@ impl Rate {
         if now.duration_since(self.since) > (horizon + WINDOW) {
             self.reset(now);
         }
+        self.sample_delay(age_ms, rtt_ms);
         self.bytes += bytes as u64;
         self.samples += 1;
         self.rebase(now, bytes, age_ms, rtt_ms);
@@ -314,9 +320,11 @@ impl Rate {
         } else if now.duration_since(self.since) >= WINDOW
             && (self.samples >= 4 || now.duration_since(self.since) >= horizon)
         {
+            let previous = self.effective();
             if self.delayed == 0 && self.samples >= 4 {
                 self.rise(now);
             }
+            self.log_probe(now, previous);
             self.reset(now);
         }
     }
@@ -344,7 +352,7 @@ impl Rate {
         {
             return;
         }
-        let step = (self.target / 8).max(750_000);
+        let step = (self.target / 8).max(750_000).max(self.measured_step(now));
         if let Some((before, true)) = self.before {
             // Still only as fast as real frames fill the target.
             self.knee = None;
