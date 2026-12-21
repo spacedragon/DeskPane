@@ -263,9 +263,9 @@ fn run_windows_display_pipeline<F>(
                 config.color_matrix,
             )
             .map_err(|e| e.to_string())?;
-            let initial = config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
-                quality::encoder_target(ctrl.target_bps.load(Ordering::Acquire),
-                    u32::MAX, u32::MAX, ctrl.media.load(Ordering::Acquire))
+            let initial = |tier| config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
+                quality::initial_target(ctrl.target_bps.load(Ordering::Acquire),
+                    tier, ctrl.media.load(Ordering::Acquire))
             });
             let mut encoder = create_encoder_at_rate(
                 capture.device(),
@@ -403,7 +403,7 @@ fn run_windows_display_pipeline<F>(
                         if budget.target != target {
                             budget.change(now, target);
                         }
-                        let desired = quality::encoder_target(target, native, ceiling, media);
+                        let desired = quality.target(target, ceiling, tier, media, now);
                         if quality.request(desired, now) {
                             let accepted = encoder.reconfigure_bitrate(
                                 cadence::programmed_bps(desired, encoder.config().fps, fps)).is_ok();
@@ -488,6 +488,9 @@ fn run_windows_display_pipeline<F>(
                         acquire.hold_skip = held;
                         acquire.pressure_skip = !held && pressure;
                         acquire.budget_skip = !held && !pressure && blocked;
+                        if acquire.budget_skip {
+                            quality.budget_skip();
+                        }
                     }
                     if !skip {
                         refresh =

@@ -182,6 +182,8 @@ The Host reports in `welcome.capabilities`:
 
 Automatic bitrate uses no probe traffic. It rises in small steps while real frames fill at least three quarters of the target and arrive without a queue or notable loss. It falls on queueing delay, on 10 % packet loss and when frames expire. Below a bottleneck it has found, it waits 8 to 32 seconds before testing again, unless frames already cross it measurably faster. The upper limit is the High tier limit of the lowest HEVC level that fits size and frame rate, for example 50 Mbps for 1080p60, 160 for 4K60 and 240 for 4K120. H.264 may use half as much again within its own level.
 
+In game mode the Windows Host can set a hardware encoder below the path budget to preserve frame rate. It leaves room for bursts at startup, combines small bitrate increases, and reduces the encoder target after repeated oversized samples and budget skips. Stable windows gradually restore quality. The network budget, congestion response and user limit still apply to actual encoded bytes.
+
 ### 8. Host Scenes
 
 `host_scene` is an optional capability that also requires `video_policy`.
