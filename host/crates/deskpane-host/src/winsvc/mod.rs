@@ -152,7 +152,7 @@ fn run(role: &Role) -> Result<()> {
             };
             std::process::exit(outcome.code() as i32)
         }
-        Role::AllowTerminal(id) if admin() && installed_program()? => {
+        Role::AllowGamepad(id) | Role::AllowTerminal(id) if admin() && installed_program()? => {
             if !valid_device_id(id) {
                 return Err(denied());
             }
@@ -161,8 +161,13 @@ fn run(role: &Role) -> Result<()> {
                 .into_iter()
                 .find(|d| d.id == *id)
                 .ok_or_else(|| io::Error::other(tr::already_unpaired()))?;
-            if confirm(&tr::terminal_question(device.name, &device.id)) {
-                call(Request::AllowTerminal { id: device.id })?;
+            let (question, request) = if matches!(role, Role::AllowGamepad(_)) {
+                (tr::allow_gamepad_question(device.name, &device.id), Request::AllowGamepad { id: device.id })
+            } else {
+                (tr::terminal_question(device.name, &device.id), Request::AllowTerminal { id: device.id })
+            };
+            if confirm(&question) {
+                call(request)?;
             }
             Ok(())
         }

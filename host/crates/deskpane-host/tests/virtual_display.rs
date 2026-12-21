@@ -35,6 +35,8 @@ fn host() -> Host {
         auth_token: "token".into(),
         clipboard_enabled: false,
         terminal_enabled: false,
+        gamepad_enabled: false,
+        gamepad_revision: 0,
         paired_at_unix: 1,
     });
     store.save_state(&state).unwrap();

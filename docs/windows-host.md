@@ -32,3 +32,11 @@ On a Windows x64 build machine with Rust MSVC, the Visual Studio C++ tools and t
 Only on an isolated Windows test machine, `powershell -NoProfile -File scripts\package-windows.ps1 -Tag smoke -GnuSmokeDirectory D:\` can be used to check the packaging process. The directory must come from a trusted build and contain a cross-compiled x64 GNU `deskpane.exe`. The script runs it to query its version. This mode skips the MSVC compilation, forces `-gnu-test` into the package name and must not be used for releases.
 
 Not verified yet in various Windows policy environments: code signing, administrator applications, credential login, switching and logging out several users, multiple displays and different DPI. Input injection is not guaranteed for all protected windows or security policies.
+
+## Remote gamepad preview
+
+1. On the Windows PC running the game, double-click `install-gamepad-driver.cmd` in the extracted archive if ViGEmBus is missing. Keep the adjacent PowerShell script with it. The helper downloads ViGEmBus 1.22.0 from its GitHub release, checks SHA-256 and the Windows signature, then launches the installer. Review the administrator prompt and complete setup. ViGEmBus is a retired third-party driver. DeskPane does not bundle or uninstall it.
+2. Pair the current macOS or Windows shared client. In the Host panel choose **Allow gamepad** beside its name, confirm on the Host, then reconnect. This permission starts off for every device. Use **Disable gamepad** to revoke it.
+3. Connect one standard controller to the client and focus a live desktop in control mode. Check the virtual Xbox 360 controller in `joy.cpl`. Move each stick and trigger and press buttons. Switch to view-only or unplug the controller and check that the virtual device disappears.
+
+Input is system-wide on the Host. Only grant access to trusted clients. This preview forwards one pad over the existing desktop stream, without rumble, motion or touch controls.

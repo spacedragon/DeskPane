@@ -102,23 +102,29 @@ enum Commands {
     Devices,
     /// Revoke a paired client by client_id.
     Revoke { client_id: String },
+    /// Allow or deny a paired device's virtual gamepad. Reconnect after granting.
+    Gamepad {
+        #[arg(value_enum)]
+        access: DeviceAccess,
+        client_id: String,
+    },
     /// Allow or deny independent terminals for a paired device. Takes effect
     /// when the Host next starts; a running Host has its own `terminal` command.
     Terminal {
         #[arg(value_enum)]
-        access: TerminalAccess,
+        access: DeviceAccess,
         client_id: String,
     },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-enum TerminalAccess {
+enum DeviceAccess {
     Allow,
     Deny,
 }
 
-async fn set_terminal_access(runtime: &HostRuntime, access: TerminalAccess, client_id: &str) -> String {
-    let allow = access == TerminalAccess::Allow;
+async fn set_terminal_access(runtime: &HostRuntime, access: DeviceAccess, client_id: &str) -> String {
+    let allow = access == DeviceAccess::Allow;
     match runtime.set_terminal_enabled(client_id, allow).await {
         Ok(true) if allow => format!("Terminal allowed for {client_id}. It runs as the signed-in standard user."),
         Ok(true) => format!("Terminal denied for {client_id}. Its open terminals were closed."),
@@ -204,6 +210,17 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                     format!("Client {client_id} not found")
                 }
             );
+        }
+        Commands::Gamepad { access, client_id } => {
+            let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
+            let store = HostStore::new(state_dir)?;
+            let state = store.load_state()?;
+            let desktop = create_default_backend(cli.mock_desktop);
+            let runtime = HostRuntime::new(store, state, desktop, false, None);
+            if !runtime.set_gamepad_enabled(&client_id, access == DeviceAccess::Allow).await? {
+                return Err(format!("Unknown device: {client_id}").into());
+            }
+            println!("Gamepad permission updated for {client_id}.");
         }
         Commands::Terminal { access, client_id } => {
             let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
@@ -575,9 +592,9 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                     }
                                     "terminal" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
                                         let access = if parts[1] == "allow" {
-                                            TerminalAccess::Allow
+                                            DeviceAccess::Allow
                                         } else {
-                                            TerminalAccess::Deny
+                                            DeviceAccess::Deny
                                         };
                                         println!("{}", set_terminal_access(&runtime, access, parts[2]).await);
                                     }
@@ -616,7 +633,7 @@ mod tests {
         let cli = Cli::try_parse_from(["deskpane-host", "terminal", "allow", "mac"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::Terminal { access: TerminalAccess::Allow, client_id }) if client_id == "mac"
+            Some(Commands::Terminal { access: DeviceAccess::Allow, client_id }) if client_id == "mac"
         ));
         assert!(Cli::try_parse_from(["deskpane-host", "terminal", "on", "mac"]).is_err());
     }

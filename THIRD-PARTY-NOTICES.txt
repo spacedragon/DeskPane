@@ -81,6 +81,7 @@ Components
   bit_field 0.10.4  [Linux, Windows, macOS]  MIT
   bitflags 1.3.2  [Linux, Windows, macOS]  MIT
   bitflags 2.13.2  [Linux, Windows, macOS]  MIT
+  bitvec 1.1.1  [Linux]  MIT
   blake3 1.8.9  [Linux, Windows, macOS]  Apache-2.0
   block-buffer 0.10.4  [Linux, Windows, macOS]  MIT
   block-buffer 0.12.2  [Linux, Windows, macOS]  MIT
@@ -161,6 +162,7 @@ Components
   errno 0.3.15  [Linux, Windows, macOS]  MIT
   etagere 0.2.15  [Linux, Windows, macOS]  MIT
   euclid 0.22.14  [Linux, Windows, macOS]  MIT
+  evdev 0.13.2  [Linux]  MIT
   event-listener 5.4.2  [Linux, Windows, macOS]  MIT
   event-listener-strategy 0.5.4  [Linux, Windows, macOS]  MIT
   exr 1.74.3  [Linux, Windows, macOS]  BSD-3-Clause
@@ -185,6 +187,7 @@ Components
   foreign-types-shared 0.3.1  [macOS]  MIT
   form_urlencoded 1.2.3  [Linux, Windows, macOS]  MIT
   freetype-sys 0.20.1  [Linux]  MIT
+  funty 2.0.0  [Linux]  MIT
   futf 0.1.5  [Linux, Windows, macOS]  MIT
   futures 0.3.34  [Linux, Windows, macOS]  MIT
   futures-buffered 0.2.14  [Linux, Windows, macOS]  MIT
@@ -203,6 +206,8 @@ Components
   getrandom 0.4.4  [Linux, Windows, macOS]  MIT
   ghash 0.6.0  [Linux, Windows, macOS]  MIT
   gif 0.14.2  [Linux, Windows, macOS]  MIT
+  gilrs 0.11.2  [Windows, macOS]  MIT
+  gilrs-core 0.6.8  [Windows, macOS]  MIT
   gimli 0.34.1  [Linux, macOS]  MIT
   globset 0.4.22  [Linux, Windows, macOS]  MIT
   glow 0.18.0  [Linux]  MIT
@@ -352,6 +357,7 @@ Components
   netwatch 0.20.3  [Linux, Windows, macOS]  MIT
   new_debug_unreachable 1.0.6  [Linux, Windows, macOS]  MIT
   nix 0.28.0  [Linux, macOS]  MIT
+  nix 0.29.0  [Linux]  MIT
   noq 1.7.0  [Linux, Windows, macOS]  MIT
   noq-proto 1.7.0  [Linux, Windows, macOS]  MIT
   noq-udp 1.7.0  [Linux, Windows, macOS]  MIT
@@ -386,6 +392,7 @@ Components
   objc2-encode 4.1.0  [macOS]  MIT
   objc2-foundation 0.2.2  [macOS]  MIT
   objc2-foundation 0.3.2  [macOS]  MIT
+  objc2-io-kit 0.3.2  [macOS]  MIT
   objc2-metal 0.3.2  [macOS]  MIT
   objc2-quartz-core 0.3.2  [macOS]  MIT
   objc2-security 0.3.2  [macOS]  MIT
@@ -443,6 +450,7 @@ Components
   quick-error 2.0.1  [Linux, Windows, macOS]  MIT
   quick-xml 0.42.0  [macOS]  MIT
   quote 1.0.47  [Linux]  MIT
+  radium 0.7.0  [Linux]  MIT
   rand 0.10.5  [Linux, Windows, macOS]  MIT
   rand 0.8.8  [Linux, Windows, macOS]  MIT
   rand 0.9.5  [Linux, Windows, macOS]  MIT
@@ -549,6 +557,7 @@ Components
   system-configuration 0.8.0  [macOS]  MIT
   system-configuration-sys 0.6.0  [macOS]  MIT
   taffy 0.16.1  [Linux, Windows, macOS]  MIT
+  tap 1.0.1  [Linux]  MIT
   target-features 0.1.6  [Linux, Windows]  MIT
   tempfile 3.27.0  [Linux, Windows, macOS]  MIT
   tendril 0.4.3  [Linux, Windows, macOS]  MIT
@@ -598,6 +607,8 @@ Components
   utf8parse 0.2.2  [Linux, Windows, macOS]  MIT
   utf_types 1.0.0  [Linux, Windows, macOS]  MIT
   uuid 1.29.3  [Linux, Windows, macOS]  MIT
+  vec_map 0.8.2  [Windows, macOS]  MIT
+  vigem-client 0.1.4  [Windows]  MIT
   vt100 0.18.1  [Linux, Windows, macOS]  MIT
   vte 0.15.0  [Linux, Windows, macOS]  MIT
   waker-fn 1.2.0  [Linux, Windows, macOS]  MIT
@@ -623,6 +634,7 @@ Components
   which 8.0.7  [Windows]  MIT
   wide 1.8.0  [Linux]  MIT
   widestring 1.2.1  [Windows]  MIT
+  winapi 0.3.9  [Windows]  MIT
   winapi-util 0.1.11  [Windows]  MIT
   windows 0.58.0  [Windows]  MIT
   windows 0.62.2  [Windows]  MIT
@@ -650,6 +662,7 @@ Components
   winnow 1.0.5  [Linux]  MIT
   wmi 0.18.4  [Windows]  MIT
   writeable 0.6.4  [Linux, Windows, macOS]  Unicode-3.0
+  wyz 0.5.1  [Linux]  MIT
   x11rb 0.13.2  [Linux]  MIT
   x11rb-protocol 0.13.2  [Linux]  MIT
   xcursor 0.3.12  [Linux]  MIT
@@ -4990,6 +5003,7 @@ Used by:
   - concurrent-queue 2.5.0
   - dyn-clone 1.0.20
   - endi 1.1.1
+  - evdev 0.13.2
   - event-listener 5.4.2
   - event-listener-strategy 0.5.4
   - fastrand 2.5.0
@@ -5852,6 +5866,36 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
+  - bitvec 1.1.1
+  - wyz 0.5.1
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2018 myrrlyn (Alexander Payne)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ------------------------------------------------------------------------------
 MIT
@@ -8213,6 +8257,35 @@ SOFTWARE.
 MIT
 
 Used by:
+  - funty 2.0.0
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2020 myrrlyn (Alexander Payne)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
   - futf 0.1.5
   - tendril 0.4.3
 ------------------------------------------------------------------------------
@@ -8482,6 +8555,7 @@ Used by:
   - unicode-id 0.3.7
   - unicode-segmentation 1.14.0
   - unicode-width 0.2.3
+  - vec_map 0.8.2
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015 The Rust Project Developers
@@ -10163,6 +10237,7 @@ MIT
 
 Used by:
   - nix 0.28.0
+  - nix 0.29.0
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -10970,6 +11045,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
+  - radium 0.7.0
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2019 kneecaw (Nika Layzell)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ------------------------------------------------------------------------------
 MIT
@@ -12411,6 +12515,35 @@ DEALINGS IN THE SOFTWARE.
 MIT
 
 Used by:
+  - tap 1.0.1
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2017 Elliot Linder <darfink@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
   - target-features 0.1.6
 ------------------------------------------------------------------------------
 
@@ -12907,6 +13040,21 @@ DEALINGS IN THE SOFTWARE.
 MIT
 
 Used by:
+  - vigem-client 0.1.4
+------------------------------------------------------------------------------
+
+Copyright (c) 2021 Casper <CasualX@users.noreply.github.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
   - vt100 0.18.1
 ------------------------------------------------------------------------------
 
@@ -13155,6 +13303,33 @@ Used by:
 MIT License
 
 Copyright (c) 2020 Daniel "Lokathor" Gee
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+MIT
+
+Used by:
+  - winapi 0.3.9
+------------------------------------------------------------------------------
+
+Copyright (c) 2015-2018 The winapi-rs Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -13727,6 +13902,8 @@ Used by:
   - block2 0.6.2, copyright Mads Marquart
   - chrono 0.4.46, copyright its authors
   - dispatch2 0.3.1, copyright Mads Marquart, Mary
+  - gilrs 0.11.2, copyright Arvamer
+  - gilrs-core 0.6.8, copyright Mateusz Sieczko
   - harfrust 0.5.2, copyright its authors
   - iroh 1.7.0, copyright dignifiedquire, n0 team
   - iroh-base 1.7.0, copyright n0 team
@@ -13759,6 +13936,7 @@ Used by:
   - objc2-encode 4.1.0, copyright Mads Marquart
   - objc2-foundation 0.2.2, copyright its authors
   - objc2-foundation 0.3.2, copyright its authors
+  - objc2-io-kit 0.3.2, copyright its authors
   - objc2-metal 0.3.2, copyright its authors
   - objc2-quartz-core 0.3.2, copyright its authors
   - objc2-security 0.3.2, copyright its authors
@@ -14545,6 +14723,28 @@ builds) is in the public domain.
 
 
 --- end of LICENSE.TXT ---
+
+------------------------------------------------------------------------------
+gilrs 0.11.2: SDL_GameControllerDB/LICENSE
+------------------------------------------------------------------------------
+
+Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
 gpui-kit-assets 1.0.0: LICENSE-LUCIDE

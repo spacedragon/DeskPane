@@ -38,5 +38,5 @@ pub use messages::{
     AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_DURATION_MS, AUDIO_FRAME_SAMPLES_PER_CHANNEL,
     AUDIO_SAMPLE_RATE_HZ,
 };
-pub use messages::{decode_terminal_bytes, encode_terminal_bytes};
+pub use messages::{decode_terminal_bytes, encode_terminal_bytes, GamepadMessage, GamepadState};
 pub use priority::{MessagePriority, PrioritizedOutboundQueue};

@@ -283,6 +283,7 @@ impl HostSessionClient {
                     audio_stream: true,
                     pcm_s16le: true,
                     host_scene: true,
+                    gamepad: cfg!(any(windows, target_os = "macos")),
                     app_scene: true,
                     gpui_bt601_surface: true,
                     video_visibility: true,
