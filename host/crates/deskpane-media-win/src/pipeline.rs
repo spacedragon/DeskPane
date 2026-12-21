@@ -487,6 +487,7 @@ fn run_windows_display_pipeline<F>(
                         picture.encoded();
                     }
                     acquire.ordinary = Some(capture.ordinary() && picture.clear(masked));
+                    let encoded_sample = sample.is_some() && !skip;
                     let frames = match sample {
                         Some(_) if skip => encoder.drain_ready().map_err(|e| e.to_string())?,
                         Some((tex, ts)) => encoder
@@ -497,7 +498,13 @@ fn run_windows_display_pipeline<F>(
                     let encode_us = encode.elapsed().as_micros() as u64;
                     // The software fallback takes the newest image when it is
                     // done and thereby already runs at the rate it can reach.
-                    if !skip && !idle && tier != EncoderTier::MediaFoundationSw {
+                    // Forced keys (startup, restarts, recovery) are naturally
+                    // slower than steady-state deltas; include refresh encodes
+                    // so budget pacing does not blind cadence recovery.
+                    if encoded_sample
+                        && !force
+                        && tier != EncoderTier::MediaFoundationSw
+                    {
                         cadence.observe(now, Duration::from_micros(convert_us + encode_us));
                     }
                     if !skip && !idle && frames.is_empty() {

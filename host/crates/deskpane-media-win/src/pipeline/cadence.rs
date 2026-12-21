@@ -111,6 +111,13 @@ fn level_fps(codec: VideoCodec, width: u32, height: u32) -> u32 {
     ((rate / size.max(1)) as u32).max(MIN_FPS)
 }
 
+const SLOW_HOLD: Duration = Duration::from_secs(2);
+const SPARE_HOLD: Duration = Duration::from_secs(3);
+const SLOW_GAP: Duration = Duration::from_millis(500);
+const MIN_HOLD_FRAMES: u32 = 10;
+const SLOW_DUTY_NUM: u128 = 60;
+const SLOW_DUTY_DEN: u128 = 100;
+
 /// Turns the requested rate into one that format and encoder can sustain. It
 /// only divides by whole numbers, which keeps frames evenly spaced on the
 /// display that asked for the rate. The refresh rate of the source is a plain
@@ -121,11 +128,20 @@ pub struct Cadence {
     refresh: u32,
     divisor: u32,
     busy: Duration,
-    since: Option<(bool, Instant)>,
+    hold: Option<Hold>,
     window: Option<Instant>,
     samples: u32,
     /// Eighths of the rate that the last four windows needed.
     needed: [u32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct Hold {
+    slow: bool,
+    since: Instant,
+    last: Instant,
+    frames: u32,
+    busy: Duration,
 }
 
 impl Cadence {
@@ -136,7 +152,7 @@ impl Cadence {
             refresh: refresh.unwrap_or(MAX_FPS),
             divisor: 1,
             busy: Duration::ZERO,
-            since: None,
+            hold: None,
             window: None,
             samples: 0,
             needed: [8; 4],
@@ -150,17 +166,23 @@ impl Cadence {
         if fps != self.requested {
             self.requested = fps;
             self.divisor = self.allowed();
-            self.since = None;
+            self.hold = None;
             self.needed = [8; 4];
         }
     }
 
     fn allowed(&self) -> u32 {
-        self.requested.div_ceil(self.limit)
+        let by_level = self.requested.div_ceil(self.limit);
+        let by_refresh = (self.requested / self.refresh.max(1)).max(1);
+        by_level.max(by_refresh)
+    }
+
+    fn fps_for(&self, divisor: u32) -> u32 {
+        (self.requested / divisor.max(1)).min(self.refresh).max(MIN_FPS)
     }
 
     pub fn fps(&self) -> u32 {
-        (self.requested / self.divisor).min(self.refresh).max(MIN_FPS)
+        self.fps_for(self.divisor)
     }
 
     /// Rate by which the bitrate is divided. A game at 60 fps on a 144 Hz
@@ -189,26 +211,45 @@ impl Cadence {
     }
 
     /// `busy` is what one sample costs the capture thread. Returns true when
-    /// the rate changed. One slow frame never does that.
+    /// the rate changed. Single spikes and sparse desktop updates never do that.
     pub fn observe(&mut self, now: Instant, busy: Duration) -> bool {
-        self.busy = if self.busy.is_zero() { busy } else { (self.busy * 15 + busy) / 16 };
-        let slow = self.busy > period(self.fps()).mul_f64(0.95);
+        let frame_period = period(self.fps());
+        let sample = busy.min(frame_period * 2);
+        self.busy = if self.busy.is_zero() { sample } else { (self.busy * 15 + sample) / 16 };
+        let slow = self.busy > frame_period.mul_f64(0.98);
         let spare = self.divisor > self.allowed()
-            && self.busy < period(self.requested / (self.divisor - 1)).mul_f64(0.75);
-        if slow == spare || slow && self.requested / (self.divisor + 1) < MIN_FPS {
-            self.since = None;
+            && self.busy < period(self.fps_for(self.divisor - 1)).mul_f64(0.80);
+        if slow == spare || (slow && self.requested / (self.divisor + 1) < MIN_FPS) {
+            self.hold = None;
             return false;
         }
-        let since = match self.since {
-            Some((was, at)) if was == slow => at,
-            _ => now,
+        let hold = match self.hold {
+            Some(prev)
+                if prev.slow == slow
+                    && (!slow || now.saturating_duration_since(prev.last) <= SLOW_GAP) =>
+            {
+                Hold {
+                    slow,
+                    since: prev.since,
+                    last: now,
+                    frames: prev.frames.saturating_add(1),
+                    busy: prev.busy.saturating_add(sample),
+                }
+            }
+            _ => Hold { slow, since: now, last: now, frames: 1, busy: sample },
         };
-        self.since = Some((slow, since));
-        if now.duration_since(since) < Duration::from_secs(if slow { 1 } else { 5 }) {
+        self.hold = Some(hold);
+        let elapsed = now.saturating_duration_since(hold.since);
+        let needed = if slow { SLOW_HOLD } else { SPARE_HOLD };
+        if elapsed < needed || hold.frames < MIN_HOLD_FRAMES {
+            return false;
+        }
+        if slow && hold.busy.as_micros() * SLOW_DUTY_DEN < elapsed.as_micros() * SLOW_DUTY_NUM {
+            self.hold = Some(Hold { slow: true, since: now, last: now, frames: 1, busy: sample });
             return false;
         }
         self.divisor = if slow { self.divisor + 1 } else { self.divisor - 1 };
-        self.since = None;
+        self.hold = None;
         true
     }
 }
@@ -444,6 +485,121 @@ mod tests {
         assert_eq!((run(&mut c, 4, 600), c.fps()), (1, 120));
         c.request(60);
         assert_eq!(c.fps(), 60);
+    }
+
+    #[test]
+    fn sixty_fps_steady_state_and_short_spikes_do_not_downshift() {
+        let mut c = Cadence::new(60, VideoCodec::Hevc, 3840, 2160, Some(60));
+        let mut now = Instant::now();
+        // Steady 60 fps around 15.0 ms with periodic 17.5 ms frames (still sustains 60 fps).
+        for i in 0..600 {
+            let ms = if i % 6 == 0 { 17_500 } else { 15_000 };
+            now += period(60);
+            assert!(!c.observe(now, Duration::from_micros(ms)));
+        }
+        assert_eq!(c.fps(), 60);
+        // Single large IDR/stall spike (75 ms) followed by steady 60 fps.
+        now += Duration::from_millis(75);
+        assert!(!c.observe(now, Duration::from_millis(75)));
+        for _ in 0..120 {
+            now += period(60);
+            assert!(!c.observe(now, Duration::from_millis(14)));
+        }
+        assert_eq!(c.fps(), 60);
+        // Short 1-second 22 ms burst followed by normal 12 ms frames.
+        for _ in 0..45 {
+            now += Duration::from_millis(22);
+            assert!(!c.observe(now, Duration::from_millis(22)));
+        }
+        for _ in 0..180 {
+            now += period(60);
+            assert!(!c.observe(now, Duration::from_millis(12)));
+        }
+        assert_eq!(c.fps(), 60);
+    }
+
+    #[test]
+    fn sparse_desktop_updates_never_trigger_overload() {
+        for (requested, refresh) in [(60, Some(60)), (240, Some(60))] {
+            let mut c = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, refresh);
+            let mut now = Instant::now();
+            // 2 fps idle desktop with cold-GPU 25 ms encode latency (5% thread utilization).
+            for _ in 0..30 {
+                now += Duration::from_millis(500);
+                assert!(!c.observe(now, Duration::from_millis(25)));
+            }
+            assert_eq!(c.fps(), 60, "requested={requested}");
+            // 10 fps casual desktop with 20 ms encode latency (20% thread utilization).
+            for _ in 0..60 {
+                now += Duration::from_millis(100);
+                assert!(!c.observe(now, Duration::from_millis(20)));
+            }
+            assert_eq!(c.fps(), 60, "requested={requested}");
+        }
+    }
+
+    #[test]
+    fn sixty_fps_sustained_overload_downshifts_and_recovers_cleanly() {
+        let mut c = Cadence::new(60, VideoCodec::Hevc, 3840, 2160, Some(60));
+        let mut now = Instant::now();
+        // Sustained 20 ms/frame at 60 fps demand (~100% duty) drops 60 -> 30 after ~2s.
+        let mut changes = 0;
+        for _ in 0..200 {
+            now += period(c.fps()).max(Duration::from_millis(20));
+            changes += u32::from(c.observe(now, Duration::from_millis(20)));
+        }
+        assert_eq!((changes, c.fps()), (1, 30));
+        // Marginal 15 ms/frame stays safely at 30 without oscillating.
+        for _ in 0..180 {
+            now += period(c.fps());
+            assert!(!c.observe(now, Duration::from_millis(15)));
+        }
+        assert_eq!(c.fps(), 30);
+        // Once encoder time drops to 12 ms (< 80% of 16.67 ms), recovers 30 -> 60 in ~3s.
+        let mut recovered = 0;
+        for _ in 0..180 {
+            now += period(c.fps());
+            recovered += u32::from(c.observe(now, Duration::from_millis(12)));
+        }
+        assert_eq!((recovered, c.fps()), (1, 60));
+    }
+
+    #[test]
+    fn requests_above_refresh_step_down_immediately_and_recover_to_refresh() {
+        for (requested, refresh, overloaded_fps, overload_ms, recover_ms) in [
+            (120, 60, 40, 20, 12),
+            (240, 60, 48, 20, 12),
+            (90, 60, 45, 20, 12),
+            (120, 100, 60, 13, 7),
+        ] {
+            let mut c = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, Some(refresh));
+            assert_eq!(c.fps(), refresh);
+            let mut now = Instant::now();
+            let mut down = 0;
+            for _ in 0..250 {
+                let step = period(c.fps()).max(Duration::from_millis(overload_ms));
+                now += step;
+                if c.observe(now, Duration::from_millis(overload_ms)) {
+                    down += 1;
+                    break;
+                }
+            }
+            assert_eq!(
+                (down, c.fps()),
+                (1, overloaded_fps),
+                "downshift requested={requested} refresh={refresh}"
+            );
+            let mut up = 0;
+            for _ in 0..300 {
+                now += period(c.fps());
+                up += u32::from(c.observe(now, Duration::from_millis(recover_ms)));
+            }
+            assert_eq!(
+                (up, c.fps()),
+                (1, refresh),
+                "recovery requested={requested} refresh={refresh}"
+            );
+        }
     }
 
     #[test]
