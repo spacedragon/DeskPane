@@ -31,3 +31,18 @@ pub mod winsvc;
 
 /// The release version, taken from the tag for release builds.
 pub const VERSION: &str = env!("DESKPANE_VERSION");
+/// With the commit, such as `1.2.3 (7eef636)`. For people only. Compare, send
+/// and store `VERSION`.
+pub const FULL_VERSION: &str = env!("DESKPANE_FULL_VERSION");
+/// The commit has changes that are not part of it.
+pub const MODIFIED: bool = matches!(env!("DESKPANE_MODIFIED").as_bytes(), b"true");
+
+/// Unix time of the release. Absent in a development build.
+pub fn released() -> Option<i64> {
+    env!("DESKPANE_RELEASED").parse().ok()
+}
+
+/// Unix time of the commit, if the build could ask Git.
+pub fn committed() -> Option<i64> {
+    env!("DESKPANE_COMMITTED").parse().ok()
+}

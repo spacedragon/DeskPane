@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::bridge::display::video_surface;
+use crate::model::frame_rate::{FrameRate, display_hz, step_mbps};
 use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, ScaleMode};
 use crate::model::virtual_display;
 use crate::model::viewport::{PointF, SizeF, effective_video_rect, normalized_video_point};
@@ -94,11 +95,24 @@ pub struct SessionWindowView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Reports the refresh rate of the display the window is on, now and whenever
+/// the window moves to another display or the mode of its display changes.
+fn follow_display(
+    window: &mut Window,
+    cx: &mut App,
+    mut report: impl FnMut(u32, &mut App) + 'static,
+) -> Subscription {
+    report(display_hz(window.refresh_interval(cx)), cx);
+    window.observe_window_display(move |window, cx| {
+        report(display_hz(window.refresh_interval(cx)), cx)
+    })
+}
+
 /// One of several equal-width choices in the control center.
 fn hud_choice(
     id: impl Into<ElementId>,
     name: String,
-    label: &'static str,
+    label: impl IntoElement,
     selected: bool,
 ) -> Stateful<Div> {
     div()
@@ -202,6 +216,14 @@ impl SessionWindowView {
             ctrl.set_session_visible(window.is_visible());
         });
 
+        let display_controller = controller.downgrade();
+        let display_sub = follow_display(window, cx, move |hz, cx| {
+            let _ = display_controller.update(cx, |ctrl, cx| {
+                ctrl.set_display_hz(hz);
+                cx.notify();
+            });
+        });
+
         let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.controller.update(cx, |ctrl, cx| {
                 ctrl.set_session_visible(visibility.is_visible());
@@ -270,6 +292,7 @@ impl SessionWindowView {
                 act_sub,
                 visibility_sub,
                 bounds_sub,
+                display_sub,
                 release_sub,
                 #[cfg(target_os = "linux")]
                 blur,
@@ -923,6 +946,18 @@ impl SessionWindowView {
         } else {
             tr::media_priority()
         };
+        let host_limits = ctrl.host_limits;
+        let frame_rate = ctrl.frame_rate();
+        let hz = ctrl.display_hz();
+        let fps_label = match ctrl.effective_fps() {
+            Some(fps) => tr::effective_fps(fps),
+            None => tr::fps_value(frame_rate.on(hz)),
+        };
+        let fps_hint = if network_active && host_limits.max_fps.is_none() {
+            tr::frame_rate_unsupported().to_owned()
+        } else {
+            tr::frame_rate_hint(hz)
+        };
         let app_scene = ctrl
             .app_scene
             .filter(|_| ctrl.effective_control_state() == ControlState::Controlling);
@@ -1484,32 +1519,32 @@ impl SessionWindowView {
                         )
                         .child(
                             div().flex().gap(px(4.0)).children(
-                                [
-                                    (tr::auto(), None),
-                                    ("6", Some(6)),
-                                    ("12", Some(12)),
-                                    ("25", Some(25)),
-                                    ("45", Some(45)),
-                                    ("−1", Some(limit.unwrap_or(45) - 1)),
-                                    ("+1", Some(limit.unwrap_or(45) + 1)),
-                                ]
-                                .into_iter()
+                                std::iter::once((tr::auto().to_owned(), None))
+                                .chain(
+                                    host_limits.presets().into_iter().map(|n| (n.to_string(), Some(n))),
+                                )
+                                .chain([("−", false), ("+", true)].map(|(label, up)| {
+                                    (label.to_owned(), Some(step_mbps(limit.unwrap_or(45), up)))
+                                }))
                                 .enumerate()
                                 .map(|(index, (label, value))| {
                                     div()
                                         .id(("video-limit", index))
                                         .role(Role::Button)
-                                        .aria_label(tr::bitrate_label(label))
+                                        .aria_label(tr::bitrate_label(
+                                            value.map_or_else(|| label.clone(), |n| n.to_string()),
+                                        ))
                                         .tab_index(0)
                                         .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
                                         .flex_1()
                                         .h(px(26.0))
+                                        .text_size(px(12.0))
                                         .rounded(px(6.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .bg(rgba(if limit == value && index < 5 {
+                                        .bg(rgba(if limit == value && index <= host_limits.presets().len() {
                                             0xFFFFFF40
                                         } else {
                                             0xFFFFFF14
@@ -1528,13 +1563,48 @@ impl SessionWindowView {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xA1A1AA))
-                                .child(tr::bitrate_hint()),
+                                .child(tr::bitrate_hint(host_limits.max_mbps)),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xA1A1AA))
                                 .child(limit_hint),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(6.0))
+                                .child(tr::frame_rate())
+                                .child(div().text_size(px(12.0)).child(fps_label)),
+                        )
+                        .child(div().flex().gap(px(4.0)).children(
+                            FrameRate::ALL.into_iter().enumerate().map(|(index, rate)| {
+                                let value = tr::fps_value(rate.on(hz));
+                                let label = if rate == FrameRate::Auto {
+                                    format!("{} · {value}", tr::auto())
+                                } else {
+                                    value
+                                };
+                                hud_choice(
+                                    ("frame-rate", index),
+                                    tr::frame_rate_label(&label),
+                                    label,
+                                    rate == frame_rate,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.controller
+                                        .update(cx, |ctrl, cx| ctrl.set_frame_rate(rate, cx));
+                                }))
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xA1A1AA))
+                                .child(fps_hint),
                         ),
                 )
             })
@@ -1731,7 +1801,7 @@ impl SessionWindowView {
                     |line, (offset, (_, _, label))| {
                         let index = row * 4 + offset;
                         line.child(
-                            hud_choice(("vd-size", index), (*label).to_owned(), label, choice.size == index)
+                            hud_choice(("vd-size", index), (*label).to_owned(), *label, choice.size == index)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.vd_choice = Some(virtual_display::Choice { size: index, ..choice });
                                     cx.notify();
@@ -1745,7 +1815,7 @@ impl SessionWindowView {
             div().flex().gap(px(4.)),
             |line, (index, (_, label))| {
                 line.child(
-                    hud_choice(("vd-rate", index), format!("{label} Hz"), label, choice.rate == index)
+                    hud_choice(("vd-rate", index), format!("{label} Hz"), *label, choice.rate == index)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.vd_choice = Some(virtual_display::Choice { rate: index, ..choice });
                             cx.notify();

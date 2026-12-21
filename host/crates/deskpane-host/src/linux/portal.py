@@ -205,6 +205,21 @@ class Portal:
             raise RuntimeError('invalid PipeWire fd')
         return fd
 
+    def watch_lock(self, report):
+        # Clients must not keep a picture of a locked screen. Without an
+        # answer nothing is reported, and they keep none at all.
+        name = 'org.freedesktop.ScreenSaver'
+        try:
+            self.bus.signal_subscribe(
+                name, name, 'ActiveChanged', None, None, Gio.DBusSignalFlags.NONE,
+                lambda *args: report(args[5].unpack()[0]))
+            reply = self.bus.call_sync(
+                name, '/org/freedesktop/ScreenSaver', name, 'GetActive', None,
+                GLib.VariantType.new('(b)'), Gio.DBusCallFlags.NO_AUTO_START, 1000, None)
+            report(reply.unpack()[0])
+        except GLib.Error:
+            trace('lock', 'unknown')
+
     def notify(self, operation, args):
         if not self.input:
             raise PermissionError('input was not authorized')
@@ -479,6 +494,9 @@ class Media:
             token = self.portal.replacement if self.portal else None
             self.emit(b'R', 0, json.dumps(token).encode())
             trace('persistence', 'issued' if token else 'none')
+        if self.portal:
+            self.portal.watch_lock(
+                lambda locked: self.emit(b'L', 0, b'1' if locked else b'0'))
         trace('helper', 'ready')
         threading.Thread(target=read, daemon=True).start()
         try:

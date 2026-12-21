@@ -21,7 +21,7 @@ use crate::session::HostRuntime;
 #[derive(Parser, Debug)]
 #[command(
     name = "deskpane-host",
-    version = env!("DESKPANE_VERSION"),
+    version = env!("DESKPANE_FULL_VERSION"),
     about = "DeskPane Host (Windows desktop features; Linux independent-terminal preview)"
 )]
 struct Cli {
@@ -689,7 +689,7 @@ pub fn run_linux_host_if_requested() {
         match args.next().as_deref().and_then(|arg| arg.to_str()) {
             Some("--host") => {}
             Some("--version") => {
-                println!("deskpane {}", env!("DESKPANE_VERSION"));
+                println!("deskpane {}", env!("DESKPANE_FULL_VERSION"));
                 std::process::exit(0);
             }
             _ => return,

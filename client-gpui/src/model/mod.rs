@@ -1,6 +1,8 @@
 pub mod clipboard;
 pub mod display_driver;
+pub mod frame_rate;
 pub mod input;
+pub mod last_picture;
 pub mod link;
 pub mod local_host;
 pub mod state;

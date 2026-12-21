@@ -177,6 +177,12 @@ impl LocalHostPanel {
         self.status.owner != HostOwner::Unsupported
     }
 
+    /// This computer announces itself on the LAN as well.
+    pub fn endpoint_id(&self) -> Option<&str> {
+        let iroh = self.status.snapshot.as_ref()?.iroh.as_ref()?;
+        Some(&iroh.endpoint_id)
+    }
+
     pub fn incoming(&self) -> Incoming {
         self.router.incoming()
     }

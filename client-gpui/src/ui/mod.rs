@@ -9,7 +9,7 @@ pub mod terminal;
 pub mod theme;
 mod stream;
 mod preferences;
-mod updates;
+pub mod updates;
 
 #[cfg(target_os = "macos")]
 pub mod dock;

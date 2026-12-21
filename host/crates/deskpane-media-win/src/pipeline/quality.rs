@@ -2,13 +2,23 @@ use std::time::{Duration, Instant};
 
 /// Game changes bytes per frame. Media keeps the native sample quality and
 /// spends fewer samples per second via the same measured-byte input gate.
-pub fn encoder_target(path_bps: u32, native_bps: u32, media: bool) -> u32 {
+/// Close below the native rate media gives up at most a quarter of the bits
+/// per sample first, because a path just short of it would otherwise cost
+/// frames all the time. From half the native rate down the quality is full.
+/// Beyond the native rate both use what the path offers, up to the ceiling,
+/// because more quality per sample would not be worth a lower frame rate.
+pub fn encoder_target(path_bps: u32, native_bps: u32, ceiling_bps: u32, media: bool) -> u32 {
     // Spend up to five frame periods on a media sample. Below the
     // corresponding ~12 fps, large P frames risk the delivery deadline.
     if media {
-        path_bps.saturating_mul(5).min(native_bps)
+        let sample = if path_bps >= native_bps / 4 * 3 {
+            path_bps
+        } else {
+            native_bps - path_bps.saturating_sub(native_bps / 2)
+        };
+        path_bps.saturating_mul(5).min(sample).min(ceiling_bps)
     } else {
-        path_bps.min(native_bps)
+        path_bps.min(ceiling_bps)
     }
 }
 
@@ -16,25 +26,42 @@ pub fn encoder_target(path_bps: u32, native_bps: u32, media: bool) -> u32 {
 /// change yet leave the output at their initialization rate.
 pub struct Quality {
     cold: u32,
+    native: u32,
     desired: u32,
     since: Instant,
     retry: Option<Instant>,
     failed: bool,
     overshoot_windows: u8,
     oversized_windows: u8,
+    /// Windows in which the output filled the old rate but not more.
+    capped_windows: u8,
 }
 
 impl Quality {
     pub fn new(cold: u32, now: Instant) -> Self {
         Self {
             cold,
+            native: u32::MAX,
             desired: cold,
             since: now,
             retry: None,
             failed: false,
             overshoot_windows: 0,
             oversized_windows: 0,
+            capped_windows: 0,
         }
+    }
+
+    /// Reopening costs a key frame. Up to the native rate the quality is worth
+    /// it. Beyond that a replacement needs proof that the encoder ignores the
+    /// higher rate while the picture could use it.
+    pub fn with_native(mut self, native: u32) -> Self {
+        self.native = native;
+        self
+    }
+
+    pub fn set_native(&mut self, native: u32) {
+        self.native = native;
     }
 
     pub fn request(&mut self, desired: u32, now: Instant) -> bool {
@@ -45,6 +72,18 @@ impl Quality {
         self.since = now;
         self.overshoot_windows = 0;
         true
+    }
+
+    /// The encoder gives each sample the same bits as before, which is another
+    /// bitrate at the new frame rate. The next `request` corrects it.
+    pub fn set_fps(&mut self, old: u32, new: u32) {
+        let scale = |bps: u32| {
+            (u64::from(bps) * u64::from(new) / u64::from(old.max(1))).min(u64::from(u32::MAX)) as u32
+        };
+        self.cold = scale(self.cold);
+        self.desired = scale(self.desired);
+        self.capped_windows = 0;
+        self.overshoot_windows = 0;
     }
 
     pub fn accepted(&mut self, ok: bool) {
@@ -64,6 +103,22 @@ impl Quality {
             } else {
                 0
             };
+        }
+        let cold = u64::from(self.cold);
+        if u64::from(self.desired) * 100 > cold * 115 {
+            if normalized_bps * 100 > cold * 110 {
+                // The live increase took effect, or the last accepted one did.
+                self.cold = if self.failed {
+                    normalized_bps.min(u64::from(self.desired)) as u32
+                } else {
+                    self.desired
+                };
+                self.capped_windows = 0;
+            } else if normalized_bps * 100 > cold * 85 {
+                self.capped_windows = self.capped_windows.saturating_add(1);
+            } else {
+                self.capped_windows = 0;
+            }
         }
         // A live game cut can include a short burst at the previous rate.
         // Require a second measured window before blocking capture to reopen.
@@ -87,6 +142,10 @@ impl Quality {
         if self.failed && keep_on_rejection {
             return false;
         }
+        let extra = self.desired > self.cold && self.cold >= self.native;
+        if extra && self.capped_windows < 3 {
+            return false;
+        }
         // Also restore quality after a cold downshift. A quiet scene cannot
         // prove that a live increase took effect.
         if (self.cold == self.desired && !self.failed)
@@ -96,12 +155,13 @@ impl Quality {
         {
             return false;
         }
-        self.retry = Some(now + Duration::from_secs(3));
+        self.retry = Some(now + Duration::from_secs(if extra { 10 } else { 3 }));
         true
     }
 
     pub fn reopened(&mut self) {
         self.cold = self.desired;
+        self.capped_windows = 0;
         self.oversized_windows = 0;
         self.failed = false;
         self.overshoot_windows = 0;
@@ -124,6 +184,7 @@ impl IntelRateChange {
         device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
         current: &dyn crate::HardwareVideoEncoder,
         quality: &mut Quality,
+        fps: u32,
         media: bool,
         now: Instant,
     ) -> Option<crate::MftHardwareEncoder> {
@@ -132,7 +193,10 @@ impl IntelRateChange {
         use windows::Win32::Graphics::Direct3D11::ID3D11Multithread;
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
         let mut cfg = current.config().clone();
-        let eligible = quality.needs_background_rate(cfg.bitrate_bps, media);
+        // `Quality` counts in bits per second at the effective frame rate.
+        let current = super::programmed_bps(cfg.bitrate_bps, fps, cfg.fps);
+        let desired = super::programmed_bps(quality.desired, cfg.fps, fps);
+        let eligible = quality.needs_background_rate(current, media);
         if let Some(task) = &self.pending {
             if !task.is_finished() {
                 return None;
@@ -140,7 +204,7 @@ impl IntelRateChange {
             return match self.pending.take()?.join() {
                 Ok(Ok(next))
                     if eligible
-                        && next.config().bitrate_bps == quality.desired
+                        && next.config().bitrate_bps == desired
                         && next.intel_hevc() =>
                 {
                     Some(next)
@@ -159,7 +223,7 @@ impl IntelRateChange {
         if !unsafe { guard.GetMultithreadProtected() }.as_bool() {
             return None;
         }
-        cfg.bitrate_bps = quality.desired;
+        cfg.bitrate_bps = desired;
         let device = device.clone();
         self.pending = std::thread::Builder::new()
             .name("deskpane-intel-rate".into())
@@ -196,6 +260,67 @@ impl Quality {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_keeps_native_quality_below_the_native_rate_and_uses_spare_capacity() {
+        let target = |path, media| encoder_target(path, 45_000_000, 160_000_000, media);
+        for (path, game, media) in [
+            (6_000_000, 6_000_000, 30_000_000),
+            (12_000_000, 12_000_000, 45_000_000),
+            (22_500_000, 22_500_000, 45_000_000),
+            (28_000_000, 28_000_000, 39_500_000),
+            (33_750_000, 33_750_000, 33_750_000),
+            (40_000_000, 40_000_000, 40_000_000),
+            (45_000_000, 45_000_000, 45_000_000),
+            (90_000_000, 90_000_000, 90_000_000),
+            (200_000_000, 160_000_000, 160_000_000),
+        ] {
+            assert_eq!((target(path, false), target(path, true)), (game, media));
+        }
+    }
+
+    #[test]
+    fn an_increase_beyond_native_reopens_only_an_encoder_that_ignores_it() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        for accepted in [true, false] {
+            // A quiet picture or an encoder that follows needs no key frame.
+            for rate in [10_000_000, 80_000_000] {
+                if !accepted && rate == 80_000_000 {
+                    continue;
+                }
+                let mut q = Quality::new(45_000_000, t).with_native(45_000_000);
+                assert!(q.request(100_000_000, t));
+                q.accepted(accepted);
+                for i in 1..20 {
+                    q.observe(rate);
+                    assert!(!q.should_reopen(at(i)));
+                }
+            }
+            let mut q = Quality::new(45_000_000, t).with_native(45_000_000);
+            assert!(q.request(100_000_000, t));
+            q.accepted(accepted);
+            for _ in 0..2 {
+                q.observe(45_000_000);
+                assert!(!q.should_reopen(at(1)));
+            }
+            q.observe(45_000_000);
+            assert!(q.should_reopen(at(2)));
+            q.reopened();
+            assert!(!q.should_reopen(at(20)));
+        }
+    }
+
+    #[test]
+    fn a_new_frame_rate_reprograms_an_unchanged_bitrate_once() {
+        let t = Instant::now();
+        let mut q = Quality::new(45_000_000, t).with_native(45_000_000);
+        q.set_fps(60, 120);
+        assert!(q.request(45_000_000, t) && !q.request(45_000_000, t));
+        q.accepted(true);
+        q.observe(45_000_000);
+        assert!(!q.should_reopen(t + Duration::from_secs(1)));
+    }
 
     #[test]
     fn accepted_cut_ignores_one_burst_without_forcing_a_cold_restore() {

@@ -16,6 +16,10 @@ An explicit Chinese script takes precedence over region. Taiwan, Hong Kong and M
 | Device settings | 设备设置 | 裝置設定 |
 | Host | 主机 | 主機 |
 | Device | 设备 | 裝置 |
+| Connected | 已连接 | 已連線 |
+| Online | 在线 | 線上 |
+| Not found | 未找到 | 找不到 |
+| Unknown | 状态未知 | 狀態未知 |
 | Pairing | 配对 | 配對 |
 | Connection code | 连接码 | 連線碼 |
 | Network video | 网络视频 | 網路視訊 |

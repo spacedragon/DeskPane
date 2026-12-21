@@ -6,7 +6,7 @@ use deskpane_gpui::{
 };
 use deskpane_iroh::{
     ALPN_V2, Endpoint, EndpointAddr, EndpointTicket, RelayMode, SecretKey, device_id,
-    iroh::{Watcher, endpoint::presets},
+    iroh::endpoint::presets,
     parse_ticket,
 };
 use deskpane_protocol::{MessageBody, read_message};
@@ -99,19 +99,12 @@ async fn simultaneous_cached_paths_without_discovery_send_just_one_hello() {
 
 #[tokio::test]
 async fn unreachable_direct_uses_local_trusted_relay() {
-    use iroh_relay::server::{AccessConfig, RelayConfig, Server, ServerConfig};
-    let relay = Server::spawn(ServerConfig::<(), ()> {
-        relay: Some(RelayConfig {
-            http_bind_addr: ([127, 0, 0, 1], 0).into(),
-            tls: None,
-            limits: Default::default(),
-            key_cache_capacity: Some(128),
-            access: AccessConfig::Everyone,
-        }),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+    let mut relay_config = RelayConfig::new(([127, 0, 0, 1], 0));
+    relay_config.key_cache_capacity = Some(128);
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay_config);
+    let relay = Server::spawn(config).await.unwrap();
     let url: deskpane_iroh::RelayUrl = format!("http://{}", relay.http_addr().unwrap())
         .parse()
         .unwrap();
@@ -136,7 +129,7 @@ async fn unreachable_direct_uses_local_trusted_relay() {
     let connected = result.unwrap();
     let conn = connected.iroh_connection.as_ref().unwrap();
     assert_eq!(conn.remote_id(), host.id());
-    assert!(conn.paths().get().iter().any(|p| p.is_relay()));
+    assert!(conn.paths().iter().any(|p| p.is_relay()));
     drop(connected);
     drop(server);
     host.close().await;

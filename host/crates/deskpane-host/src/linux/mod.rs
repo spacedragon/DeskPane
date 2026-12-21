@@ -47,6 +47,8 @@ struct Routes {
     pending_audio: Option<AudioPipelineEvent>,
     video: Option<(u32, VideoSink)>,
     audio: Option<(u32, u16, mpsc::Sender<AudioPipelineEvent>)>,
+    /// Whether the screen is unlocked. None until the desktop has answered.
+    ordinary: Option<bool>,
 }
 
 impl HostRuntime {
@@ -379,6 +381,7 @@ impl Routes {
     fn deliver(&mut self, kind: u8, generation: u32, bytes: Vec<u8>, size: (u32, u32), ts: u64) {
         // Replaced producers can still have packets buffered in the pipe.
         match kind {
+            b'L' => self.ordinary = Some(bytes == b"0"),
             b'I' | b'V' => {
                 let Some((id, sink)) = &self.video else {
                     return;
@@ -390,7 +393,10 @@ impl Routes {
                     sink.push(started);
                 }
                 sink.push(StreamPipelineEvent::Capture {
-                    acquire: Default::default(),
+                    acquire: deskpane_media_win::pipeline::AcquireSample {
+                        ordinary: self.ordinary,
+                        ..Default::default()
+                    },
                     polled_at: Instant::now(),
                     desktop_id: 1,
                     idle: false,

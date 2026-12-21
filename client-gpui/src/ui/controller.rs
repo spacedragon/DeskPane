@@ -1,6 +1,7 @@
 use deskpane_i18n as tr;
 mod device;
 mod preview;
+pub(super) use preview::HomePicture;
 use super::preferences::Surface;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use crate::sync::{
     AvSyncEngine, AvSyncSnapshot, EffectiveSyncMode, ModeClassifier, SyncModePolicy,
     VideoPacingQueue,
 };
+use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
 use crate::model::clipboard::ClipboardSyncController;
 use crate::model::input::InputSessionController;
 use crate::model::state::{
@@ -117,8 +119,13 @@ pub struct AppController {
     pub history_store: SessionHistoryStore,
     pub prefs_store: ClientPrefsStore,
     prefs: ClientPrefsData,
+    pub updates: Entity<super::updates::Updater>,
     media_host_id: Option<String>,
     pub host_video_policy: bool,
+    pub host_limits: HostLimits,
+    /// Refresh rate of the display that shows the session window.
+    display_hz: u32,
+    decoder_limit: DecoderLimit,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
     pub host_scene: bool,
     /// Foreground application on the Host, while its rule can be edited.
@@ -146,10 +153,7 @@ pub struct AppController {
     pub video_devices: Vec<VideoDeviceInfo>,
     pub video_signal: VideoSignal,
     pub current_frame: Option<ActiveVideoFrame>,
-    standby_preview: preview::PreviewSlot<AnyWindowHandle, preview::StandbyPreview>,
-    // Set only by an explicit stream request. A desktop boundary invalidates
-    // the association, even if the Host later resumes under the same name.
-    preview_display: Option<String>,
+    pictures: preview::LastPictures,
     pub received_frames: u64,
     pub presented_frames: u64,
     pub dropped_frames: u64,
@@ -288,6 +292,7 @@ impl AppController {
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
 
+        let pictures = preview::LastPictures::open(&store_data.hosts);
         let mut controller = Self {
             bridge,
             shared_video,
@@ -295,9 +300,13 @@ impl AppController {
             pairing_store,
             history_store,
             prefs_store,
+            updates: cx.new(|cx| super::updates::Updater::new(!saved_prefs.skip_update_check, cx)),
             prefs: saved_prefs,
             media_host_id: None,
             host_video_policy: false,
+            host_limits: HostLimits::default(),
+            display_hz: DEFAULT_HZ,
+            decoder_limit: DecoderLimit::default(),
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
@@ -315,8 +324,7 @@ impl AppController {
             video_devices,
             video_signal: VideoSignal::NoDevice,
             current_frame: None,
-            standby_preview: preview::PreviewSlot::new(),
-            preview_display: None,
+            pictures,
             received_frames: 0,
             presented_frames: 0,
             dropped_frames: 0,
@@ -384,6 +392,7 @@ impl AppController {
             _tick_task: tick_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
+        controller.load_last_picture();
         controller
     }
 
@@ -455,6 +464,7 @@ impl AppController {
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         ctrl.on_periodic_tick(ticks);
+                        ctrl.pictures.release(cx);
                         if should_exit {
                             ctrl.shutdown();
                             cx.quit();
@@ -470,7 +480,7 @@ impl AppController {
     }
 
     pub fn shutdown(&mut self) {
-        self.clear_preview();
+        self.keep_last_picture();
         self.record_active_session_history();
         self.manual_disconnect = true;
         let _ = self.lifecycle.exit_session("app_quit");
@@ -621,6 +631,39 @@ impl AppController {
         Ok(())
     }
 
+    pub(super) fn set_automatic_updates(&mut self, on: bool, cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.prefs_store.update(&mut self.prefs, |prefs| prefs.skip_update_check = !on)?;
+        self.updates.update(cx, |updates, cx| updates.set_automatic(on, cx));
+        Ok(())
+    }
+
+    /// This process was started by an update.
+    pub fn updated(&mut self, cx: &mut Context<Self>) {
+        self.updates.update(cx, |updates, _| updates.arrived());
+        self.push_notice(NoticeLevel::Success, tr::updated_to(deskpane_host::VERSION));
+        // The service runs its own copy. The same click covers it, with the
+        // usual administrator prompt.
+        #[cfg(windows)]
+        cx.background_spawn(async {
+            let control = crate::platform::local_host::LocalHostControl::default();
+            if control.status().upgrade
+                && let Err(error) =
+                    control.service(crate::platform::local_host::ServiceTask::Upgrade)
+            {
+                tracing::warn!(%error, "the service was not updated");
+            }
+        })
+        .detach();
+    }
+
+    /// Whether quitting would end something that runs or waits for an answer.
+    pub(super) fn in_use(&self, cx: &App) -> bool {
+        let open = cx.windows();
+        self.is_session_open()
+            || self.pairing_in_progress
+            || self.terminal_windows.values().any(|window| open.contains(window))
+    }
+
     fn save_preferences(&self) {
         if let Err(err) = self.prefs_store.save(&self.prefs) {
             tracing::warn!(?err, "failed to persist client preferences");
@@ -633,12 +676,57 @@ impl AppController {
 
     pub fn video_policy(&self) -> VideoPolicy {
         let max_mbps = self.session_host_id()
-            .and_then(|id| self.prefs.video_limits_mbps.get(id).copied())
-            .map(|n| n.clamp(VideoPolicy::MIN, VideoPolicy::MAX));
-        VideoPolicy {
-            game: self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            .and_then(|id| self.prefs.video_limits_mbps.get(id).copied());
+        self.host_limits.policy(
+            self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             max_mbps,
+            self.decoder_limit.current(self.target_fps()),
+        )
+    }
+
+    pub fn frame_rate(&self) -> FrameRate {
+        self.session_host_id()
+            .and_then(|id| self.prefs.frame_rates.get(id).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn display_hz(&self) -> u32 {
+        self.display_hz
+    }
+
+    fn target_fps(&self) -> u32 {
+        self.frame_rate().on(self.display_hz)
+    }
+
+    /// The rate the Host reports for the running stream.
+    pub fn effective_fps(&self) -> Option<u32> {
+        self.stream.target_fps().filter(|_| self.network_video_active())
+    }
+
+    pub fn set_frame_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
+        let Some(id) = self.session_host_id().map(str::to_owned) else { return };
+        if rate == FrameRate::Auto {
+            self.prefs.frame_rates.remove(&id);
+        } else {
+            self.prefs.frame_rates.insert(id, rate);
         }
+        self.save_preferences();
+        self.follow_frame_rate();
+        cx.notify();
+    }
+
+    /// The session window moved to another display, or its mode changed.
+    pub fn set_display_hz(&mut self, hz: u32) {
+        if hz != self.display_hz {
+            self.display_hz = hz;
+            self.video_pacer.set_refresh(Duration::from_secs(1) / hz);
+            self.follow_frame_rate();
+        }
+    }
+
+    fn follow_frame_rate(&mut self) {
+        self.decoder_limit.target(self.target_fps());
+        self.send_video_policy();
     }
 
     fn send_video_policy(&self) {
@@ -650,7 +738,7 @@ impl AppController {
     pub fn set_video_limit(&mut self, limit: Option<u16>, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
         match limit {
-            Some(v) => { self.prefs.video_limits_mbps.insert(id, v.clamp(VideoPolicy::MIN, VideoPolicy::MAX)); }
+            Some(v) => { self.prefs.video_limits_mbps.insert(id, v.clamp(VideoPolicy::MIN, self.host_limits.max_mbps)); }
             None => { self.prefs.video_limits_mbps.remove(&id); }
         }
         self.save_preferences();
@@ -1097,6 +1185,7 @@ impl AppController {
         }
         match self.stream.visibility.change(visible, active) {
             Some(VideoAction::Stop) => {
+                self.keep_last_picture();
                 self.stream.note_suspension();
                 self.pause_video(None);
                 self.stream.clear_source();
@@ -1152,7 +1241,6 @@ impl AppController {
     }
 
     fn on_periodic_tick(&mut self, ticks: u64) {
-        self.expire_preview();
         if self.network_video_active() {
             if let Some(ack) = self.stream.receipt() {
                 self.host_client
@@ -1206,6 +1294,11 @@ impl AppController {
                     self.network_video_encoder.as_deref(),
                     self.sync_snapshot,
                 );
+                if let Some((received, decoded)) = self.stream.decoder_load()
+                    && self.decoder_limit.observe(received, decoded)
+                {
+                    self.send_video_policy();
+                }
             }
         }
         // 1. Poll local clipboard every 200ms while connected & enabled.
@@ -1331,7 +1424,6 @@ impl AppController {
             },
             BridgeEvent::WindowEvent(kind) => match kind.as_str() {
                 "resign_active" => {
-                    self.clear_preview();
                     self.set_session_window_focused(false);
                 }
                 "become_active" => {
@@ -1471,6 +1563,7 @@ impl AppController {
                 self.host_virtual_display = welcome.capabilities.virtual_display;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
+                self.host_limits = HostLimits::from(&welcome.capabilities);
                 self.host_supports_video_stream =
                     self.desktop_access.available && transport == TransportKind::Iroh && welcome.capabilities.video_stream;
                 self.host_supports_audio_stream =
@@ -1599,9 +1692,6 @@ impl AppController {
             }
             HostClientEvent::DisplayStateChanged(ds) => {
                 let moved = self.selected_display_id != ds.selected_display_id;
-                if moved {
-                    self.preview_display = None;
-                }
                 self.remote_displays = ds.displays.clone();
                 if let Some(host_id) = self.lifecycle.active_host_id.clone() {
                     self.cached_displays_by_host.insert(host_id, ds.displays);
@@ -1636,10 +1726,6 @@ impl AppController {
                 self.virtual_display = Some(status);
             }
             HostClientEvent::ControlStateChanged(cs) => {
-                if !cs.active {
-                    self.preview_display = None;
-                    self.clear_preview();
-                }
                 if !self.desktop_access.input || !self.host_link().is_connected() {
                     return;
                 }
@@ -1691,11 +1777,6 @@ impl AppController {
                     && !self.stream.legacy
                     && !self.stream.visibility.suspended()
                 {
-                    if self.stream.health.is_some_and(|(old, _)| {
-                        old.input_epoch.is_some() && old.input_epoch != h.input_epoch
-                    }) {
-                        self.preview_display = None;
-                    }
                     if self
                         .stream
                         .health
@@ -1767,7 +1848,6 @@ impl AppController {
                             self.network_video_status_note = None;
                         }
                         VideoStreamState::SecureDesktopProtected => {
-                            self.preview_display = None;
                             // The empty canvas owns this transient message. A session
                             // toast outlives the outage and used to obscure recovered video.
                             self.av_sync.lock().set_protected_desktop(true);
@@ -1870,7 +1950,7 @@ impl AppController {
             }
             HostClientEvent::HostError { message, fatal } => {
                 if fatal {
-                    self.clear_preview();
+                    self.keep_last_picture();
                 }
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
@@ -1887,9 +1967,8 @@ impl AppController {
                 }
             }
             HostClientEvent::Disconnected { reason } => {
-                if !self.manual_disconnect {
-                    self.clear_preview();
-                }
+                // Leaving on purpose has already kept it.
+                self.keep_last_picture();
                 self.app_scene = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
@@ -2037,8 +2116,7 @@ impl AppController {
             Ok(updated) => {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
-                self.preview_display = None;
-                self.clear_preview();
+                self.forget_last_picture(&record.host_id);
                 self.close_terminal_window(&record.host_id, cx);
                 if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
                     self.save_preferences();
@@ -2082,10 +2160,10 @@ impl AppController {
         self.selected_host_id = Some(host_id);
         self.sync_selected_host_standby_prefs();
         self.reconcile_standby_preview_for_selected_host();
+        self.load_last_picture();
     }
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
-        self.clear_preview();
         self.manual_disconnect = false;
         self.session_toast = None;
         self.last_connect_error = None;
@@ -2180,7 +2258,9 @@ impl AppController {
             HostLink::Connecting | HostLink::Disconnected => {}
         }
 
-        let preview = self.returning_preview(reason);
+        if reason != "unpair" {
+            self.keep_last_picture();
+        }
         self.record_active_session_history();
         let cmd = self.lifecycle.exit_session(reason);
 
@@ -2226,8 +2306,6 @@ impl AppController {
 
         self.sync_selected_host_standby_prefs();
         self.reconcile_standby_preview_for_selected_host();
-        self.standby_preview
-            .finish(self.main_window, &cx.windows(), preview);
         cx.notify();
     }
 
@@ -2363,7 +2441,6 @@ impl AppController {
     }
 
     pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
-        self.clear_preview();
         if self.media_host_id.as_deref() == Some(host_id) && self.is_session_open() {
             let handle = self.session_window;
             self.exit_desktop_session("unpair", cx);
@@ -2381,13 +2458,16 @@ impl AppController {
         }
         if let Ok(updated) = self.pairing_store.remove_host(host_id) {
             self.store_data = updated;
+            self.forget_last_picture(host_id);
             self.close_terminal_window(host_id, cx);
             if self.selected_host_id.as_deref() == Some(host_id) {
                 self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
             }
             self.sync_selected_host_standby_prefs();
             self.reconcile_standby_preview_for_selected_host();
+            self.load_last_picture();
             self.prefs.video_limits_mbps.remove(host_id);
+            self.prefs.frame_rates.remove(host_id);
             self.prefs.host_profiles.remove(host_id);
             self.save_preferences();
             self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
@@ -2555,7 +2635,7 @@ impl AppController {
             .clone()
             .or_else(|| self.remote_displays.first().map(|d| d.id.clone()))
             .unwrap_or_else(|| "DISPLAY1".to_string());
-        self.preview_display = Some(display_id.clone());
+        self.decoder_limit.target(self.target_fps());
         self.host_client
             .send(WireMessage::v1(MessageBody::StartStream(StartStream {
                 stream_id: 0,
@@ -2564,7 +2644,7 @@ impl AppController {
                 max_width: 3840,
                 max_height: 2160,
                 scale_factor: 2.0,
-                max_fps: 60,
+                max_fps: self.host_limits.start_fps(self.target_fps()),
                 policy: self.host_video_policy.then(|| self.video_policy()),
                 cursor_mode: StreamCursorMode::RemoteOnly,
             })));
@@ -2632,7 +2712,6 @@ impl AppController {
     /// Streams a display the Host chose for this visit, without saving it
     /// as the preferred display: its ID only lives as long as the display.
     fn follow_remote_display(&mut self, display_id: String) {
-        self.clear_preview();
         self.selected_display_id = Some(display_id.clone());
         self.host_client
             .send(WireMessage::v1(MessageBody::SelectDisplay(SelectDisplay { display_id })));
@@ -2659,7 +2738,6 @@ impl AppController {
         if !self.displays_for(&host).iter().any(|d| d.id == display_id) {
             return;
         }
-        self.clear_preview();
         if self.is_host_connected_for(host_id) {
             self.selected_display_id = Some(display_id.clone());
             self.host_client
@@ -2929,9 +3007,6 @@ impl AppController {
         if self.host_link().is_connected() && !self.desktop_access.input {
             self.focus_session_window(cx);
             return;
-        }
-        if !self.is_session_open() {
-            self.standby_preview.begin(self.main_window);
         }
         let selected_id = self.selected_host_id.clone();
         self.resume_on_canvas_click = false;

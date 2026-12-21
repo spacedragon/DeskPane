@@ -56,16 +56,16 @@ The overall look uses the gpui-kit light theme (the HUD of the session window is
 | `muted.foreground` | `#71717A` | Secondary text, group titles |
 | `secondary.foreground` | `#52525B` | Icons, supporting text |
 | `list.active` | `#F0F0F2` | Background of the selected sidebar item |
-| `primary` | `#2563EB` | Brand color, controlled status strip (switches use `#3B82F6` when on) |
+| `primary` | `#2563EB` | Brand color, dot of a connected device, controlled status strip (switches use `#3B82F6` when on) |
 | `primary.hover` | `#1D4ED8` | Link hover, text of selected setting options |
 | `primary.soft` | `#EFF6FF` / outline `#BFDBFE` | Selected setting options, hover on action buttons, status strip of a waiting Host |
-| `success` | `#16A34A`; tag background `#DCFCE7` / text `#166534` | Online dot, “online” (在线), “service running” (服务运行中) |
+| `success` | `#16A34A`; tag background `#DCFCE7` / text `#166534` | Dot of a reachable device, “online” (在线), “service running” (服务运行中) |
 | `warning` | Background `#FFFBEB` / outline `#FDE68A` / text `#92400E` | Pairing requests awaiting review, unstable connection |
 | `danger` | `#DC2626`; text `#B91C1C`; outline `#FECACA` | Disconnect, leave the desktop, unpair |
 | `video.surface` | `#0F1420` | Video area background without a picture |
 | `hud.bg` | `rgba(24,24,27,0.82)` + outline `rgba(255,255,255,0.12)` | Session HUD, tooltips |
 
-The contrast between all text and its background is at least 4.5:1. Color only supports the expression of a state. Every state must also have text, for example “standby” (待机) or “online” (在线).
+The contrast between all text and its background is at least 4.5:1. Color only supports the expression of a state. Every state must also have text, for example “not found” (未找到) or “online” (在线).
 
 ### Fonts
 
@@ -136,14 +136,31 @@ ClipboardSyncState = Off | On { last_synced_at }
 
 `Controlling` only takes effect when the video has a signal and the Host is connected.
 
-| Device state | Sidebar | Header tag |
-| --- | --- | --- |
-| Connected | Green dot | Online (在线) |
-| Connecting | Amber dot | Connecting (连接中) |
-| Not connected | Text “standby” (待机) | Standby (待机) |
-| Connection failed | Red dot | Connection failed (连接失败) |
+`Reach` is one more dimension. It only describes a device without a connection.
 
-“Standby” (待机) only means that there is no connection at the moment, not that the Host is offline. Do not write “offline” (离线).
+```text
+Reach              = Online | NotFound | Unknown        (transport/presence.rs)
+```
+
+The sidebar, the header tag and the connection card use the same words and colors. Take the first row that applies:
+
+| Device state | Dot and text |
+| --- | --- |
+| Connected | Blue, “Connected” (已连接) |
+| Connecting | Amber, “Connecting” (连接中) |
+| The last connection failed | Red, “Connection failed” (连接失败), until dismissed or retried |
+| Answers right now, not connected | Green, “Online” (在线) |
+| No answer on any known route | Grey, “Not found” (未找到) |
+| This computer has no network, or the only route is a relay that it cannot reach | Light grey, “Unknown” (状态未知) |
+| Not asked yet | Light grey, “Checking” (检查中) |
+
+Never write “offline” (离线): a device that does not answer may be asleep, on another network or behind a firewall. The connection card adds one sentence for the last four rows where it helps. Do not bring back “standby” (待机). It only meant “not connected” and made reachable devices look switched off.
+
+#### Checking reachability
+
+- The check ends after the encrypted handshake with the paired key (QUIC, or TLS with the pinned certificate for a Host paired by address). No session starts, so the Host shows no visitor, and no Wake-on-LAN packet is sent. A proxy or TUN that accepts every address fails the handshake and does not count as an answer.
+- Saved addresses, current LAN announcements and the saved relay are all tried, on every network interface. A fresh identity is used, so a running session keeps its relay slot.
+- Check at launch, when the main window gets the focus, when the addresses of this computer change, when a paired device announces itself and otherwise every 60 seconds. One missed answer is checked again before “Online” changes. Nothing runs while the main window cannot be seen.
 
 ### Current connection indicator
 
@@ -204,11 +221,19 @@ Below the title, the popover explains the reason in one line. Take the first mat
 
 Source: [Main.dc.html](mockups/Main.dc.html). Sidebar 248 on the left, content on the right.
 
-**Sidebar**, from top to bottom: 52 left free for the window buttons; logo and “DeskPane”; search box; “my devices” (我的设备) and “+” (pair a new device); device list; “connect by address” (通过地址连接) in the group “connection” (连接). The **Settings** (设置) entry stays at the bottom, outside the scrolling device list. It opens language and About DeskPane in the main pane. **Check for updates** checks public GitHub releases, including prereleases, and offers a link to the release page. It never installs an update. Capture cards and device settings remain specific to the selected device.
+**Sidebar**, from top to bottom: 52 left free for the window buttons; logo and “DeskPane”; search box; “my devices” (我的设备) and “+” (pair a new device); device list, followed by “nearby, not paired” (附近未配对的设备) while there are any; “connect by address” (通过地址连接) in the group “connection” (连接). “Nearby” lists devices that announce themselves on the LAN and are neither paired nor this computer. A click opens the pairing sheet with the device selected. Names are unverified claims, so pairing still needs the comparison on both sides. The **Settings** (设置) entry stays at the bottom, outside the scrolling device list. It opens language, privacy and About DeskPane in the main pane. While a newer release is known, the Settings entry shows the small tag “Update” (有更新). There is no popup. The About card offers **Update and restart** (更新并重启), then shows progress, the question before interrupting a session, the failure with its reason, or the new version. See [../updates.md](../updates.md). Capture cards and device settings remain specific to the selected device.
 
 **Header** (height 56): status tag, device name, “…” menu (copy address or connection code, unpair…). On the right the notification button, and “return to session” (返回会话) while there is a session.
 
-**Preview card**: the video area is at most 336 high and covered by a `rgba(9,11,16,0.55)` mask. In the middle “enter desktop →” (进入桌面 →), below it one line about the video source, for example “network video · 3840 × 2160 · 60 Hz” (网络视频 · 3840 × 2160 · 60 Hz).
+**Preview card**: the video area is at most 336 high and covered by a `rgba(9,11,16,0.55)` mask. In the middle “enter desktop →” (进入桌面 →), below it one line about the video source, for example “network video · 3840 × 2160 · 60 Hz” (网络视频 · 3840 × 2160 · 60 Hz). The card never starts a connection by itself. It shows the first of these that applies, with a tag at the top left:
+
+| Picture | Tag |
+| --- | --- |
+| Live picture of the open session, or of a local capture card | “Live” (实时画面) for network video, none for a capture card |
+| Last picture of this Host's previous session, under the same mask | “Last session · today 10:41” (上次画面 · 今天 10:41) |
+| None. Background `#203453` and one line that says why | Not opened yet (还没有打开过), nothing saved (没有保存的画面) or saving is off |
+
+The last picture comes from a private file per device. The Host must confirm an ordinary desktop before one is saved (`VideoHealth.ordinary`). Settings › Privacy turns it off.
 
 **Main action row**: height 64, four equal parts, icon and text centered, separated by vertical lines 24 high. From left to right:
 
@@ -303,7 +328,7 @@ The keyboard and mouse tag of the former title bar could be clicked to toggle co
 3. Video source: network video, capture cards.
 4. Picture: fit to window or 1 : 1 original pixels, brightness.
 5. Audio: mute, volume. For network video only, audio quality (automatic, PCM, Opus 128, Opus 256) and the actual current format.
-6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 45, −1, +1. Network video only.
+6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 50, 100, −, +, up to 240 Mbps. The steps are 1 Mbps below 20, 5 below 60 and 10 above. An older Host accepts 45 at most, so 45 replaces 50 and 100. Frame rate: automatic (the refresh rate of the display the window is on), 1.5× and 2×, labelled with the resulting number such as “120 fps”. The heading shows the rate the Host really uses. Both are saved per Host and apply to the running stream. Network video only.
 7. Input: forward system shortcuts, hide the local cursor, relative mouse.
 8. Show performance statistics (network video only), Ctrl + Alt + Del (only while controlling).
 9. “Leave the desktop and disconnect the Host” (退出桌面并断开主机), **fixed at the bottom**, does not scroll with the content.

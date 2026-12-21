@@ -301,3 +301,26 @@ fn reconnect_or_host_switch_clears_the_signal() {
         assert_eq!(super::signal_bars(&session.host_link, false).2, 1);
     }
 }
+
+#[test]
+fn the_refresh_rate_follows_the_display_of_the_window() {
+    use gpui_kit::{DisplayId, Subscription};
+    use std::{cell::RefCell, time::Duration};
+    struct Empty { _display: Subscription }
+    impl Render for Empty {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+    let mut app = TestAppContext::single();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let report = seen.clone();
+    let (_view, cx) = app.add_window_view(move |window, cx: &mut Context<Empty>| {
+        Empty { _display: super::follow_display(window, cx, move |hz, _| report.borrow_mut().push(hz)) }
+    });
+    for interval in [Some(Duration::from_secs(1) / 144), None, Some(Duration::from_secs(1) / 120)] {
+        cx.simulate_display_refresh_interval_change(DisplayId::new(1), interval);
+        cx.run_until_parked();
+    }
+    assert_eq!(*seen.borrow(), [60, 144, 60, 120]);
+}

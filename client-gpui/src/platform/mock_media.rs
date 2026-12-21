@@ -41,12 +41,12 @@ impl VideoStreamProducerHandle for Stop {
 }
 
 /// Encoded once with the platform's own encoder: Media Foundation on Windows,
-/// OpenH264 on Linux.
+/// OpenH264 on Linux, VideoToolbox on macOS.
 fn picture(codec: VideoCodec, width: u32, height: u32) -> Result<Vec<u8>, String> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     return crate::bridge::NativeBridge::encode_synthetic_annex_b_for_test(codec, width, height)
         .map_err(|code| format!("encoder error {code:#x}"));
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     Err(format!("no encoder for {codec:?} {width}x{height}"))
 }
 
@@ -87,7 +87,10 @@ impl VideoStreamProvider for TestPicture {
                 // Input is only accepted for the desktop the picture shows.
                 open = open
                     && sink.push(StreamPipelineEvent::Capture {
-                        acquire: Default::default(),
+                        acquire: deskpane_media_win::pipeline::AcquireSample {
+                            ordinary: Some(true),
+                            ..Default::default()
+                        },
                         polled_at: Instant::now(),
                         desktop_id: desktop_id(),
                         idle: false,

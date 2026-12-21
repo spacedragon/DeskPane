@@ -1261,13 +1261,6 @@ public func dp_mac_stop_video(_ handle: UnsafeMutableRawPointer?) {
     controller.stopVideo(streamId: 0)
 }
 
-@_cdecl("dp_mac_standby_thumbnail")
-public func dp_mac_standby_thumbnail(_ frame: UnsafeRawPointer) -> UnsafeMutableRawPointer? {
-    let source = Unmanaged<CVPixelBuffer>.fromOpaque(frame).takeUnretainedValue()
-    guard let thumbnail = standbyThumbnail(from: source) else { return nil }
-    return Unmanaged.passRetained(thumbnail).toOpaque()
-}
-
 @_cdecl("dp_mac_network_video_open")
 public func dp_mac_network_video_open(
     _ handle: UnsafeMutableRawPointer?,
@@ -1733,17 +1726,27 @@ public func dp_mac_window_menu(
 }
 
 @_cdecl("dp_mac_about")
-public func dp_mac_about(_ fallback: UnsafePointer<CChar>) {
-    let development = String(cString: fallback)
+public func dp_mac_about(
+    _ version: UnsafePointer<CChar>,
+    _ build: UnsafePointer<CChar>,
+    _ details: UnsafePointer<CChar>
+) {
+    let (version, build) = (String(cString: version), String(cString: build))
+    let centered = NSMutableParagraphStyle()
+    centered.alignment = .center
+    let credits = NSAttributedString(string: String(cString: details), attributes: [
+        .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+        .foregroundColor: NSColor.secondaryLabelColor,
+        .paragraphStyle: centered
+    ])
     // Leave the GPUI action callback before AppKit changes key windows.
     DispatchQueue.main.async {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? ""
-        let build = info?["CFBundleVersion"] as? String ?? ""
+        // The commit stands in for CFBundleVersion, which has to be a number.
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "DeskPane",
-            .applicationVersion: version.isEmpty ? development : version,
-            .version: build == version ? "" : build,
+            .applicationVersion: version,
+            .version: build,
+            .credits: credits
         ])
     }
 }

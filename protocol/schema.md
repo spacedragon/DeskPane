@@ -165,7 +165,24 @@ PCM datagrams use kind 5 and codec 2, only the end-of-frame flag, and shard fiel
 
 Delivered S16LE samples are exact. Windows mixing, conversion from Float32, packet loss, volume, drift correction and device resampling are outside that guarantee.
 
-### 7. Host Scenes
+### 7. Video Bitrate and Frame Rate
+
+`set_video_policy` (client, with the `video_policy` capability) and `start_stream.policy` carry:
+
+- `game`: bool. True keeps the frame rate and lowers quality when bandwidth is short, false keeps quality and lowers the frame rate.
+- `max_mbps`: null for automatic, or a manual maximum of at least 2. A value above the Host's maximum has no effect beyond that maximum.
+- `max_fps`: optional u16, a new frame rate for the running stream. Absent keeps `start_stream.max_fps`.
+
+The Host reports in `welcome.capabilities`:
+
+- `video_max_mbps`: highest manual maximum it accepts. If absent, the client sends at most 45, because such a Host ends the session on a higher value.
+- `video_max_fps`: highest frame rate. If absent, the client never sends `max_fps` and keeps `start_stream.max_fps` at 120 or less.
+
+`video_health.window` echoes the policy in force. Its `target_fps` is the rate the Host really samples at. The refresh rate of the remote display, level 5.2 of the codec at the current size, and the speed of the encoder can make it lower than requested.
+
+Automatic bitrate uses no probe traffic. It rises in small steps while real frames fill at least three quarters of the target and arrive without a queue or notable loss. It falls on queueing delay, on 10 % packet loss and when frames expire. Below a bottleneck it has found, it waits 8 to 32 seconds before testing again, unless frames already cross it measurably faster. The upper limit is the High tier limit of the lowest HEVC level that fits size and frame rate, for example 50 Mbps for 1080p60, 160 for 4K60 and 240 for 4K120. H.264 may use half as much again within its own level.
+
+### 8. Host Scenes
 
 `host_scene` is an optional capability that also requires `video_policy`.
 

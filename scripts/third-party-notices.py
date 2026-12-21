@@ -45,7 +45,7 @@ desktop sharing starts the Python, GStreamer and FFmpeg programs installed by th
 user. None of them are distributed with DeskPane. The Swift packages in this
 repository have no third-party dependencies, and no fonts are included.
 
-Modified components: gpui-pre-apple, gpui-pre-d3d11, gpui-pre-linux and gpui-pre-wgpu
+Modified components: gpui_platform_apple, gpui_renderer_d3d11, gpui_platform_linux and gpui_renderer_wgpu
 (Apache-2.0, from Zed) and xkbcommon (MIT) were
 changed for DeskPane. The sources and the list of changes are in
 client-gpui/vendor. All other crates are used unmodified.

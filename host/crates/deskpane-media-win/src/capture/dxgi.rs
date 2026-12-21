@@ -379,6 +379,13 @@ impl DxgiCaptureBackend {
         (self.width, self.height)
     }
 
+    /// Rounded refresh rate of the captured display, if the driver reports it.
+    pub fn refresh_hz(&self) -> Option<u32> {
+        let rate = unsafe { self.duplication.GetDesc() }.ModeDesc.RefreshRate;
+        let hz = (rate.Numerator + rate.Denominator / 2).checked_div(rate.Denominator)?;
+        (hz >= 24).then_some(hz)
+    }
+
     pub fn plan1_cursor_overlay(&self) -> Option<Plan1CursorOverlay> {
         self.cursor_provider.plan1_overlay()
     }
@@ -397,6 +404,10 @@ impl DxgiCaptureBackend {
 
     pub fn desktop_id(&self) -> u64 {
         self.desktop.id
+    }
+
+    pub fn ordinary(&self) -> bool {
+        self.desktop.ordinary
     }
 
     /// Called only after successful DXGI binding and a no-change observation.

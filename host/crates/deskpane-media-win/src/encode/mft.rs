@@ -378,11 +378,17 @@ impl MftHardwareEncoder {
                 &CODECAPI_AVEncCommonMeanBitRate,
                 config.bitrate_bps.into(),
             );
-            let _ = configure(
-                api,
-                &CODECAPI_AVEncMPVGOPSize,
-                config.fps.saturating_mul(10).max(300).into(),
-            );
+            // A key frame grows with the bitrate and shows as a gap. A client
+            // with recovery asks for one when it needs it, so spare it the
+            // periodic ones. Ten minutes fit into 16 bits up to 100 fps.
+            let usual = config.delivered_fps.saturating_mul(10).max(300);
+            let rare = config.delivered_fps.saturating_mul(600).min(60_000);
+            let spared = config.recovery
+                && configure(api, &CODECAPI_AVEncMPVGOPSize, rare.into()).is_ok()
+                && read_u32(api, &CODECAPI_AVEncMPVGOPSize).is_none_or(|gop| gop == rare);
+            if !spared {
+                let _ = configure(api, &CODECAPI_AVEncMPVGOPSize, usual.into());
+            }
             set
         });
 
@@ -952,7 +958,7 @@ impl HardwareVideoEncoder for MftHardwareEncoder {
     }
 
     fn reconfigure_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), EncodeError> {
-        let clamped = new_bitrate_bps.clamp(1_000_000, 120_000_000);
+        let clamped = new_bitrate_bps.clamp(1_000_000, super::MAX_BITRATE_BPS);
         let api = self
             .codec_api
             .as_ref()

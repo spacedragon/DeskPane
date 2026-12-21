@@ -9,7 +9,7 @@ actions!(deskpane, [About, Settings, Hide, HideOthers, ShowAll]);
 
 unsafe extern "C" {
     fn dp_mac_window_menu(title: *const c_char, minimize: *const c_char, zoom: *const c_char);
-    fn dp_mac_about(fallback: *const c_char);
+    fn dp_mac_about(version: *const c_char, build: *const c_char, details: *const c_char);
 }
 
 #[derive(Default)]
@@ -90,9 +90,20 @@ pub(super) fn install(
     let (ctrl, host) = (controller.clone(), local_host.clone());
     cx.on_action(move |_: &Settings, cx| show_main(ctrl.clone(), host.clone(), true, cx));
     cx.on_action(|_: &About, _| {
-        let fallback = CString::new(tr::development_build()).unwrap();
-        // AppKit copies the localized fallback before returning.
-        unsafe { dp_mac_about(fallback.as_ptr()) }
+        // The panel puts the build in parentheses behind the version itself.
+        let build = deskpane_host::FULL_VERSION
+            .strip_prefix(deskpane_host::VERSION)
+            .unwrap_or_default()
+            .trim_matches([' ', '(', ')']);
+        let details = deskpane_gpui::ui::theme::build_details(
+            deskpane_host::released(),
+            deskpane_host::committed(),
+            deskpane_host::MODIFIED,
+        );
+        let [version, build, details] =
+            [deskpane_host::VERSION, build, &details].map(|text| CString::new(text).unwrap());
+        // The bridge copies all three before returning.
+        unsafe { dp_mac_about(version.as_ptr(), build.as_ptr(), details.as_ptr()) }
     });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());

@@ -1,3 +1,5 @@
+mod build_info;
+
 use std::env;
 use std::path::PathBuf;
 
@@ -26,6 +28,7 @@ fn main() {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION is set"));
     println!("cargo:rustc-env=DESKPANE_VERSION={version}");
+    describe_build(&version);
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -45,4 +48,35 @@ fn main() {
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTUAC:NO");
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{manifest_str}");
     }
+}
+
+fn describe_build(version: &str) {
+    let variable = |name: &str| {
+        println!("cargo:rerun-if-env-changed={name}");
+        env::var(name).ok()
+    };
+    let (commit, release) = (variable("DESKPANE_COMMIT"), variable("DESKPANE_RELEASE_TIME"));
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("set by Cargo"));
+    let root = manifest.join("../../..");
+    let info = build_info::Info::collect(&root, commit.as_deref(), release.as_deref())
+        .unwrap_or_else(|error| panic!("{error}"));
+    // This script runs again after a commit or an edit, which is quick. Only
+    // a different result compiles this crate and the programs again, never
+    // their dependencies. Cargo treats a missing path as always changed.
+    let mut watched: Vec<PathBuf> = vec![manifest.join("build.rs"), manifest.join("build_info.rs")];
+    if commit.is_none_or(|c| c.trim().is_empty()) && info.commit.is_some() {
+        watched.extend(build_info::SOURCES.iter().map(|path| root.join(path)));
+        for name in ["HEAD", "logs/HEAD"] {
+            let path = ["rev-parse", "--path-format=absolute", "--git-path", name];
+            watched.extend(build_info::git(&root, &path).map(PathBuf::from));
+        }
+    }
+    for path in watched.into_iter().filter(|path| path.exists()) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let number = |value: Option<i64>| value.map(|n| n.to_string()).unwrap_or_default();
+    println!("cargo:rustc-env=DESKPANE_FULL_VERSION={}", info.version(version));
+    println!("cargo:rustc-env=DESKPANE_RELEASED={}", number(info.released));
+    println!("cargo:rustc-env=DESKPANE_COMMITTED={}", number(info.committed));
+    println!("cargo:rustc-env=DESKPANE_MODIFIED={}", info.modified);
 }

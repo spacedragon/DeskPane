@@ -127,7 +127,7 @@ pub fn run_unless_app() {
 
 pub fn print_version() {
     system::attach_console();
-    println!("deskpane {}", crate::VERSION);
+    println!("deskpane {}", crate::FULL_VERSION);
 }
 
 #[cfg(windows)]

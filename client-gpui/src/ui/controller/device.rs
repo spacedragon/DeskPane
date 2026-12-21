@@ -212,7 +212,6 @@ impl AppController {
     }
 
     pub(super) fn activate_preview(&mut self) {
-        self.clear_preview();
         if self.input_controller.video_signal_active {
             self.pause_network_input();
         }

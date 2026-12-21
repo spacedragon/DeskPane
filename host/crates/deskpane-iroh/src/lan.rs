@@ -3,9 +3,10 @@
 use deskpane_i18n as tr;
 use crate::{EndpointAddr, EndpointId, EndpointTicket, SecretKey, SERVICE};
 use iroh::{
-    address_lookup::{AddrFilter, AddressLookup, DiscoveryEvent, Error, Item, MdnsAddressLookup},
+    address_lookup::{AddrFilter, AddressLookup, Error, Item},
     TransportAddr,
 };
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use mdns_sd::{IfKind, IfPredicate, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use n0_future::{boxed::BoxStream, StreamExt};
 use std::{
@@ -26,6 +27,17 @@ fn usable(ip: IpAddr) -> bool {
         && !ip.is_unspecified()
         && !ip.is_multicast()
         && !matches!(ip, IpAddr::V4(v) if v.is_broadcast() || matches!(v.octets(), [198, 18 | 19, _, _]))
+}
+
+/// Addresses of every network this computer is on, without proxies' placeholder
+/// ranges. They differ after a change of network. Blocks briefly.
+pub fn networks() -> BTreeSet<IpAddr> {
+    netdev::get_interfaces()
+        .into_iter()
+        .filter(|i| i.is_up() && !i.is_loopback())
+        .flat_map(|i| i.ip_addrs())
+        .filter(|ip| usable(*ip) && !link_local(*ip))
+        .collect()
 }
 
 fn link_local(ip: IpAddr) -> bool {
