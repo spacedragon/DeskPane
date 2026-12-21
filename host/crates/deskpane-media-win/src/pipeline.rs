@@ -345,6 +345,9 @@ fn run_windows_display_pipeline<F>(
                     // the normal forced-key path can reuse a converted image.
                     let immediate = config.recovery.as_ref()
                         .is_some_and(|ctrl| ctrl.immediate_compact(&mut local_cut));
+                    if immediate {
+                        quality.local_cut(before);
+                    }
                     let timeout = if immediate {
                         0
                     } else {

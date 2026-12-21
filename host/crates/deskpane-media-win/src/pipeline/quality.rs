@@ -44,8 +44,15 @@ struct GameRate {
     clean: u8,
     backoff: u8,
     stable: Option<(u32, u8)>,
+    trial: Option<QualityTrial>,
     // An adjustment within an unchanged path is never a reason to force a key.
     tuning: bool,
+}
+
+struct QualityTrial {
+    previous: u32,
+    first_cut: Option<Instant>,
+    rollback: bool,
 }
 
 impl GameRate {
@@ -60,6 +67,7 @@ impl GameRate {
             self.skips = 0;
             self.backoff = 0;
             self.stable = None;
+            self.trial = None;
             self.tuning = false;
             if self.path == 0 {
                 self.bps = Self::start(path);
@@ -94,6 +102,7 @@ impl GameRate {
         }
         let path = u64::from(self.path);
         if skips >= 2 && normalized > path * 105 / 100 {
+            self.trial = None;
             self.clean = 0;
             // A live increase can disturb an otherwise healthy encoder.
             // Undo that experiment before attempting a deeper quality cut.
@@ -118,6 +127,15 @@ impl GameRate {
             }
         } else {
             self.hot = 0;
+            // Wait for normal deltas after the repair. Never retune the
+            // encoder immediately before requesting its compact key.
+            if let Some(trial) = self.trial.take_if(|trial| trial.rollback) {
+                self.bps = trial.previous;
+                self.stable = None;
+                self.clean = 0;
+                self.backoff = (self.backoff + 1).min(3);
+                return;
+            }
             // Retire rollback state once this new setting has also held up.
             // A later scene cut may need a fresh estimate.
             self.stable = self.stable.and_then(|(rate, left)| {
@@ -221,9 +239,33 @@ impl Quality {
         }
     }
 
+    /// A local cut breaks the clean run even if no trial is in progress.
+    /// Only undo an actual quality increase, never reduce the baseline
+    /// because two unrelated pictures were too large.
+    pub fn local_cut(&mut self, now: Instant) {
+        let Some(g) = &mut self.game else { return };
+        g.clean = 0;
+        let Some(trial) = &mut g.trial else { return };
+        if now.saturating_duration_since(self.since) > Duration::from_secs(8) {
+            g.trial = None;
+            return;
+        }
+        if trial.first_cut.replace(now).is_some_and(|first| {
+            now.saturating_duration_since(first) <= Duration::from_secs(3)
+        }) {
+            trial.rollback = true;
+        }
+    }
+
     pub fn request(&mut self, desired: u32, now: Instant) -> bool {
         if desired == self.desired {
             return false;
+        }
+        if let Some(g) = &mut self.game {
+            g.trial = g.stable.and_then(|(previous, _)| {
+                (previous == self.desired && desired > previous && !self.failed)
+                    .then_some(QualityTrial { previous, first_cut: None, rollback: false })
+            });
         }
         self.desired = desired;
         self.since = now;
@@ -240,6 +282,7 @@ impl Quality {
             g.clean = 0;
             g.tuning = false;
             g.stable = None;
+            g.trial = None;
         }
         let scale = |bps: u32| {
             (u64::from(bps) * u64::from(new) / u64::from(old.max(1))).min(u64::from(u32::MAX)) as u32
@@ -252,6 +295,11 @@ impl Quality {
 
     pub fn accepted(&mut self, ok: bool) {
         self.failed = !ok;
+        if !ok {
+            if let Some(g) = &mut self.game {
+                g.trial = None;
+            }
+        }
     }
 
     pub fn observe(&mut self, normalized_bps: u64) {
@@ -331,6 +379,9 @@ impl Quality {
     }
 
     pub fn reopened(&mut self) {
+        if let Some(g) = &mut self.game {
+            g.trial = None;
+        }
         self.cold = self.desired;
         self.capped_windows = 0;
         self.oversized_windows = 0;
@@ -454,6 +505,75 @@ mod tests {
         assert_eq!(rate(2_000_000, 1800), 2_000_000);
         assert_eq!(q.target(12_000_000, cap, MediaFoundationHw, true, t), 45_000_000);
         assert_eq!(q.target(12_000_000, cap, MediaFoundationSw, false, t), 12_000_000);
+    }
+
+    #[test]
+    fn local_cuts_interrupt_clean_windows_without_lowering_a_working_baseline() {
+        let t = Instant::now();
+        for (path, start) in [(160_000_000, 128_000_000), (120_000_000, 120_000_000)] {
+            let mut q = Quality::new(start, t);
+            for n in 0..90 {
+                let now = t + Duration::from_millis(n * 500);
+                assert_eq!(q.target(path, path, MediaFoundationHw, false, now), start);
+                if n % 5 == 0 {
+                    q.local_cut(now);
+                }
+                q.observe(u64::from(start));
+                assert!(!q.should_reopen(now));
+            }
+        }
+    }
+
+    #[test]
+    fn only_repeated_local_cuts_during_a_recent_quality_increase_undo_one_step() {
+        let t = Instant::now();
+        let path = 160_000_000;
+        let trial = || {
+            let mut q = Quality::new(128_000_000, t);
+            q.target(path, path, MediaFoundationHw, false, t);
+            for expected in [136_000_000, 144_000_000] {
+                for _ in 0..30 {
+                    q.observe(u64::from(q.desired));
+                }
+                assert_eq!(q.target(path, path, MediaFoundationHw, false, t), expected);
+                assert!(q.request(expected, t));
+                q.accepted(true);
+            }
+            q
+        };
+        for (first, second, expected) in [
+            (4_800, 5_722, 136_000_000),
+            (1_000, 5_000, 144_000_000),
+            (7_500, 8_500, 144_000_000),
+        ] {
+            let mut q = trial();
+            for _ in 0..9 {
+                q.observe(144_000_000);
+            }
+            q.local_cut(t + Duration::from_millis(first));
+            q.observe(144_000_000);
+            let now = t + Duration::from_millis(second);
+            q.local_cut(now);
+            assert_eq!(q.target(path, path, MediaFoundationHw, false, now), 144_000_000);
+            q.observe(144_000_000);
+            assert_eq!(q.target(path, path, MediaFoundationHw, false, now), expected);
+            if q.request(expected, now) {
+                q.accepted(true);
+                for _ in 0..59 {
+                    q.observe(136_000_000);
+                }
+                assert_eq!(q.target(path, path, MediaFoundationHw, false, now), expected);
+                assert!(!q.should_reopen(now + Duration::from_secs(5)));
+                q.observe(136_000_000);
+                assert_eq!(q.target(path, path, MediaFoundationHw, false, now), 144_000_000);
+            }
+        }
+        let mut q = trial();
+        q.local_cut(t);
+        q.target(90_000_000, path, MediaFoundationHw, false, t);
+        q.local_cut(t + Duration::from_secs(1));
+        q.observe(90_000_000);
+        assert_eq!(q.target(90_000_000, path, MediaFoundationHw, false, t), 90_000_000);
     }
 
     #[test]
