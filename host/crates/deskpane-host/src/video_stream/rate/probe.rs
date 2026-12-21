@@ -176,6 +176,79 @@ impl Rate {
     }
 }
 
+// Sample only real, normally sized frames. Unlike the startup probe these
+// receipts never directly raise the negotiated average bitrate.
+#[derive(Default)]
+pub(in crate::video_stream) struct Bursts {
+    pending: Option<(Instant, u16, u32)>,
+    last: Option<Instant>,
+    rates: [Option<(Instant, u32)>; 4],
+}
+
+impl Bursts {
+    pub(in crate::video_stream) fn sample(
+        &mut self,
+        now: Instant,
+        seq: u16,
+        bytes: u64,
+        normal: u32,
+    ) -> Option<u32> {
+        if !(128_000..=393_216).contains(&bytes)
+            || normal < 96_000_000
+            || self
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(125))
+        {
+            return None;
+        }
+        let pace = normal
+            .saturating_mul(2)
+            .max(self.pace(now).saturating_mul(2))
+            .min(normal.saturating_mul(4));
+        self.pending = Some((now, seq, pace));
+        self.last = Some(now);
+        Some(pace)
+    }
+
+    pub(in crate::video_stream) fn received(
+        &mut self,
+        now: Instant,
+        seq: u16,
+        bytes: usize,
+        ms: u64,
+        base: u64,
+    ) {
+        let Some((sent, n, pace)) = self.pending else {
+            return;
+        };
+        if n != seq {
+            return;
+        }
+        self.pending = None;
+        if now.saturating_duration_since(sent) >= WINDOW || ms > base + 12 {
+            self.rates = [None; 4];
+            return;
+        }
+        let transfer = ms.saturating_sub(base).saturating_add(1);
+        let estimate = (bytes as u64 * 8000 / transfer).min(u64::from(pace));
+        self.rates.rotate_left(1);
+        self.rates[3] = Some((now, (estimate * 9 / 10) as u32));
+    }
+
+    pub(in crate::video_stream) fn pace(&self, now: Instant) -> u32 {
+        self.rates
+            .iter()
+            .map(|s| match s {
+                Some((at, rate)) if now.saturating_duration_since(*at) < Duration::from_secs(1) => {
+                    *rate
+                }
+                _ => 0,
+            })
+            .min()
+            .unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

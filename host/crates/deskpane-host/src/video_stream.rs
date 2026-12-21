@@ -434,11 +434,15 @@ impl Gate {
     // One reference may travel alone if recent receipts support sending
     // it before expiry. Never enlarge the shared window or the average budget.
     fn single_game_delta(&self, now: Instant, rtt: Duration) -> u64 {
+        self.game_window(now, rtt).0
+    }
+
+    fn game_window(&self, now: Instant, rtt: Duration) -> (u64, u32) {
         if !self.policy.game || !self.compact_hevc || self.repair.is_some()
             || rtt >= Duration::from_millis(12)
             || !self.presented.is_some_and(|(_, at)| now.saturating_duration_since(at) < rate::WINDOW)
         {
-            return 0;
+            return (0, 0);
         }
         let target = self.rate.effective();
         let pace = u64::from(target) * pacing_factor(false, target, rtt, self.rate.base_ms) / 100;
@@ -449,7 +453,17 @@ impl Gate {
         let period = period.min(frame_period(60));
         let reserve = (rtt * 2).min(slack(period));
         let time = (delta_deadline(period) - reserve).as_micros() as u64;
-        (self.rate.burst_bps(now).min(pace) * time / 8_000_000).min(max)
+        let recent = self.rate.burst_bps(now);
+        let ordinary = (recent.min(pace) * time / 8_000_000).min(max);
+        if self.policy.max_mbps.is_some() || recent < u64::from(target) * 3 / 4 {
+            return (ordinary, 0);
+        }
+        let measured = self.rate.bursts.pace(now);
+        // One independent loan, never a second outstanding frame. Keep
+        // headroom in the four MiB QUIC send window and for average debt.
+        let cap = (u64::from(target) / 40).min(4_000_000);
+        let extra = (u64::from(measured) * time / 8_000_000).min(cap);
+        (ordinary.max(extra), measured)
     }
 
     fn publish_rate(&self) {
@@ -790,6 +804,7 @@ impl Gate {
                 // The frame left on an earlier route or encoder generation.
                 return;
             };
+            self.rate.bursts.received(Instant::now(), seq, bytes, delivery_ms, self.rate.base_ms);
             if train {
                 self.rate.train_ack(seq, bytes, delivery_ms);
             }
@@ -1586,7 +1601,7 @@ impl ActiveVideoStream {
                     }
                 }
                 let at = if yielded { Instant::now() } else { at };
-                let (target_bps, software, chain, base_ms, media, at, period, pace_limit, single) = {
+                let (target_bps, software, chain, base_ms, media, at, period, pace_limit, (single, measured)) = {
                     let mut g = shared.lock().unwrap();
                     if yielded {
                         g.set_paced_media(false);
@@ -1633,7 +1648,7 @@ impl ActiveVideoStream {
                         at,
                         period,
                         if is_key { u32::MAX } else { g.rate.pace_limit(Instant::now()) },
-                        if recovery && !is_key { g.single_game_delta(Instant::now(), rtt) } else { 0 },
+                        if recovery && !is_key { g.game_window(Instant::now(), rtt) } else { (0, 0) },
                     )
                 };
                 let budget = if is_key {
@@ -1646,6 +1661,9 @@ impl ActiveVideoStream {
                 // Scaling the pace with the target keeps the time of a frame on
                 // the wire, and lets each frame probe the path above the average.
                 let pace = (u64::from(target_bps) * factor / 100).min(u64::from(pace_limit)).max(4_000_000) as u32;
+                let pace = if bytes > MAX_DELTA && bytes <= single {
+                    pace.max(measured.min(pace_limit))
+                } else { pace };
                 let (mut byte_cap, frame_cap) = flight_limits(target_bps, rtt, period, is_key);
                 if is_key && !recovery {
                     // Legacy producers have no compact repair contract.
@@ -1716,7 +1734,7 @@ impl ActiveVideoStream {
                 };
 
                 let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-                let probe = {
+                let (probe, sample) = {
                     let mut g = shared.lock().unwrap();
                     if g.epoch != epoch || g.ticket != ticket {
                         g.stats.skipped += 1;
@@ -1728,12 +1746,21 @@ impl ActiveVideoStream {
                         && route.is_some_and(|r| Some(r.id) == g.route)
                         && g.presented.is_some_and(|(_, at)| at.elapsed() < rate::WINDOW)
                     {
-                        g.rate.probe_pace(Instant::now(), bytes, pace, rtt.as_millis() as u64)
+                        let now = Instant::now();
+                        let probe = g.rate.probe_pace(now, bytes, pace, rtt.as_millis() as u64);
+                        let sample = if probe.is_none() && g.policy.game && g.compact_hevc
+                            && g.policy.max_mbps.is_none() && rtt < Duration::from_millis(12)
+                            && g.rate.burst_bps(now) >= u64::from(target_bps) * 3 / 4
+                            && g.tracker.in_flight_frames() == 0 && rx.is_empty()
+                        {
+                            g.rate.bursts.sample(now, seq, bytes, pace)
+                        } else { None };
+                        (probe, sample)
                     } else {
-                        None
+                        (None, None)
                     }
                 };
-                let pace = probe.unwrap_or(pace);
+                let pace = probe.or(sample).unwrap_or(pace);
                 // Up to 2.5 ms per step. Coarse timers could not keep up with
                 // the pace of a fast path in smaller steps.
                 let chunk_bytes = (pace as usize / 3200).clamp(4096, 64 * 1024);
@@ -1902,6 +1929,12 @@ impl ActiveVideoStream {
                 }
                 let elapsed = g.stream_start.elapsed().as_millis() as u64;
                 g.startup.first_sent_ms.get_or_insert(elapsed);
+                if measured != 0 {
+                    g.stats.game_burst_bps = Some(measured);
+                }
+                if !is_key && !media && bytes > MAX_DELTA {
+                    g.stats.game_spike_pace_bps = Some(pace);
+                }
                 g.sent.push_back(seq);
                 g.sent_bytes(Instant::now(), seq, frame.annex_b.len() as u32);
                 g.stats.idrs += u32::from(frame.is_idr);
@@ -2173,6 +2206,52 @@ mod tests {
             max_mbps: Some(45), ..Default::default()
         });
         assert_eq!(ctrl.target_bps.load(Ordering::Acquire), 6_840_000);
+    }
+
+    #[test]
+    fn measured_game_burst_requires_fresh_receipts_and_earned_credit() {
+        use deskpane_media_win::pipeline::{quality::Quality, EncodeBudget};
+        let mut g = Gate::new(60);
+        let start = Instant::now();
+        g.compact_hevc = true;
+        g.rate = rate::Rate::new(160_000_000, 2);
+        let rtt = Duration::from_millis(2);
+        for n in 0..4u16 {
+            let t = start + Duration::from_millis(130 * u64::from(n));
+            g.presented = Some((n, t));
+            assert_eq!(g.rate.bursts.sample(t, n, 300_000, 384_000_000), Some(768_000_000));
+            assert!(g.rate.bursts.sample(t, n+1, 300_000, 384_000_000).is_none());
+            g.rate.bursts.received(t, n, 300_000, 5, 2);
+            if n < 3 { assert_eq!(g.rate.bursts.pace(t), 0); }
+        }
+        let now = start + Duration::from_millis(400);
+        for _ in 0..4 { g.rate.ack(now, 300_000, (5, 5), 2, false); }
+        let (limit, pace) = g.game_window(now, rtt);
+        assert_eq!(pace, 540_000_000);
+        assert!((3_620_611..=4_000_000).contains(&limit));
+        assert_eq!(g.game_window(now + Duration::from_secs(1), rtt), (0, 0));
+        g.policy.max_mbps = Some(160);
+        assert_eq!(g.game_window(now, rtt).1, 0);
+        g.policy.max_mbps = None;
+        g.rate.pressure(now);
+        assert_eq!(g.game_window(now, rtt), (0, 0));
+
+        let ctrl = RecoveryControl::default();
+        ctrl.game_delta_limit.store(limit as u32 - 16, Ordering::Release);
+        let mut b = EncodeBudget::new(start, 60, 160_000_000);
+        let mut q = Quality::new(144_000_000, start);
+        let mut send = |b: &mut EncodeBudget, n, bytes| {
+            b.stream_event(start + frame_period(60) * n, EncodedVideoFrame {
+                codec: deskpane_protocol::VideoCodec::Hevc, recovery: Recovery::Normal,
+                is_idr: false, width: 3840, height: 2160, capture_ts_us: 0,
+                annex_b: vec![0; bytes],
+            }, &ctrl, &mut q)
+        };
+        assert!(matches!(send(&mut b, 0, 3_620_595), StreamPipelineEvent::OversizeDelta { .. }));
+        for n in 1..130 { let _ = send(&mut b, n, 300_000); }
+        assert!(matches!(send(&mut b, 130, 3_620_595), StreamPipelineEvent::Frame(_)));
+        assert!(!b.blocked(start + frame_period(60) * 131));
+        assert!(matches!(send(&mut b, 131, 3_620_595), StreamPipelineEvent::OversizeDelta { .. }));
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub(super) struct Rate {
     slow: Option<(u32, Instant)>,
     last_ack: Option<Instant>,
     // Recent complete delivery rates, including pacing, queueing and RTT.
+    pub(super) bursts: probe::Bursts,
     receipts: [Option<(Instant, u64)>; 4],
     /// Rate before a rough measurement, and whether frames have since crossed
     /// the path faster than measured. Then it was a stall, not a bottleneck.
@@ -88,6 +89,7 @@ impl Rate {
             lag_ms: 5.,
             slow: None,
             last_ack: None,
+            bursts: Default::default(),
             receipts: [None; 4],
             before: None,
         }
@@ -121,6 +123,7 @@ impl Rate {
     }
 
     pub(super) fn reset(&mut self, now: Instant) {
+        self.bursts = Default::default();
         self.receipts = [None; 4];
         self.reset_window(now);
     }
@@ -144,6 +147,7 @@ impl Rate {
     }
 
     fn cut(&mut self, now: Instant, queue: bool) {
+        self.bursts = Default::default();
         if self
             .last_cut
             .is_some_and(|t| now.duration_since(t) < WINDOW)
