@@ -3224,9 +3224,17 @@ message!(vd_cleanup_pending,
     "副屏暂时无法移除。DeskPane 会继续重试，你也可以再次移除。",
     "副螢幕暫時無法移除。DeskPane 會繼續重試，你也可以再次移除。");
 message!(vd_only_display,
-    "This is the only display of the host, so it was not removed: the host would show nothing. Connect a monitor to the host first, or disconnect: the display is removed a minute later.",
-    "这是主机唯一的显示器，移除后主机将没有任何画面，因此未移除。请先为主机接上显示器，或断开连接：一分钟后副屏会自动移除。",
-    "這是主機唯一的顯示器，移除後主機將沒有任何畫面，因此未移除。請先為主機接上顯示器，或中斷連線：一分鐘後副螢幕會自動移除。");
+    "This is the only display of the host, so it was not removed: the host would show nothing. Connect a monitor to the host first, or disconnect: the display is then removed.",
+    "这是主机唯一的显示器，移除后主机将没有任何画面，因此未移除。请先为主机接上显示器，或断开连接：副屏随后会自动移除。",
+    "這是主機唯一的顯示器，移除後主機將沒有任何畫面，因此未移除。請先為主機接上顯示器，或中斷連線：副螢幕隨後會自動移除。");
+message!(vd_no_display,
+    "The Host has no display.",
+    "主机没有显示器。",
+    "主機沒有顯示器。");
+message!(vd_starting,
+    "Starting a virtual display…",
+    "正在启动虚拟副屏…",
+    "正在啟動虛擬副螢幕…");
 message!(vd_failed,
     "The virtual display could not be changed.",
     "无法更改虚拟副屏。",

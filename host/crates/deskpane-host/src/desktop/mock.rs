@@ -29,6 +29,7 @@ pub struct MockDesktopBackend {
     inputs: Mutex<Vec<RecordedInput>>,
     clipboard_text: Mutex<Option<String>>,
     clipboard_tx: broadcast::Sender<String>,
+    wakes: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for MockDesktopBackend {
@@ -60,6 +61,7 @@ impl Default for MockDesktopBackend {
             inputs: Mutex::new(Vec::new()),
             clipboard_text: Mutex::new(None),
             clipboard_tx,
+            wakes: Default::default(),
         }
     }
 }
@@ -77,6 +79,11 @@ impl MockDesktopBackend {
 
     pub fn recorded_inputs(&self) -> Vec<RecordedInput> {
         self.inputs.lock().unwrap().clone()
+    }
+
+    /// How often the displays were woken up.
+    pub fn wakes(&self) -> usize {
+        self.wakes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn clear_recorded_inputs(&self) {
@@ -98,6 +105,10 @@ impl DesktopBackend for MockDesktopBackend {
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
         Ok(self.displays.lock().unwrap().clone())
+    }
+
+    fn wake_displays(&self) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String> {

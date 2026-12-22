@@ -468,6 +468,7 @@ async fn following_the_virtual_display_releases_every_device() {
     let asked = Instant::now();
     visit
         .send(MessageBody::VirtualDisplay(VirtualDisplayRequest {
+            exit: false,
             mode: Some(deskpane_protocol::DisplayMode::new(1920, 1080, 60)),
             layout: VirtualDisplayLayout::Extend,
         }))

@@ -1329,8 +1329,9 @@ async fn handle_control_session<S>(
     // Until such a client reports its mode, the visit counts as watching.
     // Clients with `desktop_input` did this before the capability existed.
     // Older ones may never report, so they count as controlling at once.
+    // A peer negotiating virtual displays must always confirm control.
     let mut control_confirmed =
-        !(hello.capabilities.control_state || hello.capabilities.desktop_input);
+        !(hello.capabilities.control_state || hello.capabilities.desktop_input || virtual_display.is_some());
     // Ordered, bounded, and void once control ends. Dropping it on any exit,
     // including errors and cancellation, starts the display's grace period.
     // Created before the resume below, so a session cancelled while resuming
@@ -1374,11 +1375,17 @@ async fn handle_control_session<S>(
     // The dedicated display survives a reconnect within its grace period.
     let mut virtual_updates = virtual_display.as_ref().map(|vd| vd.subscribe());
     let mut virtual_id: Option<String> = None;
+    // Once per visit, the Host tells a visitor with control that it has no
+    // display at all. A visitor who has one, or asked for one, need not know.
+    let mut explicit_exit = false;
+    let mut look_for_display = virtual_display.is_some();
+    let mut looking: Option<std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>>> = None;
     if let Some(vd) = virtual_display.as_ref() {
         let resumed = match virtual_requests.as_ref() {
             Some(q) => q.resume().await,
             None => None,
         };
+        look_for_display = resumed.is_none();
         let status = match resumed {
             Some(kept) => kept,
             None => vd.current().await,
@@ -1423,6 +1430,12 @@ async fn handle_control_session<S>(
                 slot_guard.release_input();
                 return;
             }
+        }
+        if !(look_for_display && host_control_enabled && display_control) {
+            looking = None;
+        } else if let Some(vd) = virtual_display.as_ref().filter(|_| looking.is_none()) {
+            let desktop = desktop.clone();
+            looking = Some(Box::pin(vd.without_display(hello.client_id.clone(), move || desktop.wake_displays())));
         }
 
         tokio::select! {
@@ -1479,6 +1492,11 @@ async fn handle_control_session<S>(
                                     outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(refused)));
                                     continue;
                                 }
+                                if request.exit && request.mode.is_none() {
+                                    explicit_exit = true;
+                                    break;
+                                }
+                                look_for_display = false;
                                 // Runs apart from this loop, which must keep
                                 // answering heartbeats. The result arrives as an update.
                                 if !virtual_requests.as_ref().is_some_and(|q| q.submit(request.mode, request.layout)) {
@@ -1492,11 +1510,10 @@ async fn handle_control_session<S>(
                             MessageBody::ControlState(state) => {
                                 // A picture that stops takes no control away,
                                 // and gives a watching visitor none.
+                                // One who took control before there is a
+                                // picture has the display, but no input yet.
                                 if state.active || state.reason != "signal_lost" {
-                                    display_control = state.active;
-                                    if !display_control {
-                                        if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
-                                    }
+                                    display_control = state.active || state.reason == "awaiting_picture";
                                 }
                                 client_control_active = state.active;
                                 control_confirmed = true;
@@ -1989,9 +2006,6 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
-                            if !enabled {
-                                if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
-                            }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             publish_display_control(enabled && display_control);
                             if !enabled {
@@ -2103,6 +2117,20 @@ async fn handle_control_session<S>(
                 }
                 outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
             }
+            none = async {
+                match looking.as_mut() {
+                    Some(look) => look.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                look_for_display = false;
+                if let Some(mut status) = none {
+                    if let Some(reason) = status.reason.take() {
+                        status.reason = Some(session_diagnostic(reason.as_str(), diagnostic_ids).to_owned());
+                    }
+                    outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
+                }
+            }
             _ = display_poll.tick() => {
                 if let Ok(latest) = desktop.list_displays() {
                     if latest != displays {
@@ -2200,9 +2228,10 @@ async fn handle_control_session<S>(
     if released > 0 {
         tracing::info!(session_id = %session_id, released, "released all held inputs on session end");
     }
-    // Removed after the grace period unless the visitor returns. Dropping
-    // the handle does the same when the session ends any other way.
-    drop(virtual_requests);
+    // Only the authenticated final message bypasses reconnect grace.
+    if let Some(requests) = virtual_requests.filter(|_| explicit_exit) {
+        requests.exit();
+    }
 }
 
 /// The user session may not be ready yet, so the caller tries again later.

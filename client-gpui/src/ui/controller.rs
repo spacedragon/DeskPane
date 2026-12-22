@@ -69,7 +69,8 @@ pub(super) struct DesktopAccess {
 
 impl DesktopAccess {
     fn negotiated(caps: &deskpane_protocol::Capabilities, has_display: bool) -> Self {
-        if !has_display {
+        // Without any display, the Host can still add a virtual one.
+        if !has_display && !caps.virtual_display {
             return Self::default();
         }
         Self {
@@ -139,7 +140,7 @@ pub struct AppController {
     followed_virtual_id: Option<String>,
     /// Display ID reported by VirtualDisplayStatus before DisplayState lists it.
     pending_follow_virtual_id: Option<String>,
-    /// Ensures saved virtual display intent is auto-applied at most once per connection.
+    /// Ensures the virtual display is added by itself at most once per connection.
     vd_auto_apply_done: bool,
     /// This end and the Host each confirm that the current path is a LAN path.
     local_pcm: bool,
@@ -491,16 +492,11 @@ impl AppController {
     pub fn shutdown(&mut self) {
         self.keep_last_picture();
         self.record_active_session_history();
-        self.manual_disconnect = true;
-        let _ = self.lifecycle.exit_session("app_quit");
+        self.finish_desktop_session("app_quit");
         self.session_window = None;
         self.session_started_at = None;
         self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
-        self.stop_network_video_stream("app_quit");
-        let msgs = self.input_controller.release_all("app_quit");
-        self.host_client.send_batch(msgs);
-        self.host_client.disconnect();
         self.bridge.stop_video();
     }
 
@@ -1753,6 +1749,9 @@ impl AppController {
                 {
                     self.push_session_toast(NoticeLevel::Warning, tr::peer_message(reason).to_owned());
                 }
+                if let Some(warning) = crate::model::virtual_display::no_display_warning(&status) {
+                    self.push_session_toast(NoticeLevel::Warning, warning);
+                }
                 self.virtual_display = Some(status);
                 self.maybe_auto_apply_virtual_display();
             }
@@ -2276,6 +2275,27 @@ impl AppController {
         self.sync_native_control_hooks();
     }
 
+    fn finish_desktop_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
+        self.manual_disconnect = true;
+        let layout = self.virtual_display_layout();
+        let (cmd, remove) = crate::model::virtual_display::on_exit(
+            &mut self.lifecycle,
+            reason,
+            self.host_virtual_display && self.host_control_enabled,
+            self.virtual_display.as_ref(),
+        );
+        self.stop_network_video_stream(reason);
+        self.host_client.send_batch(self.input_controller.release_all(reason));
+        if remove {
+            self.host_client.disconnect_after_sending(WireMessage::v1(
+                MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest { mode: None, layout, exit: true }),
+            ));
+        } else {
+            self.host_client.disconnect();
+        }
+        cmd
+    }
+
     /// Cleanly exits the remote desktop session (by returning to the main window, closing the session window, or leaving from the HUD).
     /// Idempotently disconnects Host, releases remote keys, restores cursor/key-capture hooks,
     /// and returns the app to main-window standby.
@@ -2309,32 +2329,11 @@ impl AppController {
             self.keep_last_picture();
         }
         self.record_active_session_history();
-        let cmd = self.lifecycle.exit_session(reason);
-
-        self.manual_disconnect = true;
-        let remove_vd_on_exit = self.host_virtual_display
-            && self.can_manage_virtual_display()
-            && crate::model::virtual_display::removable(self.virtual_display.as_ref());
-        let vd_layout = self.virtual_display_layout();
-        self.stop_network_video_stream(reason);
-        let msgs = self.input_controller.release_all(reason);
-        self.host_client.send_batch(msgs);
+        let cmd = self.finish_desktop_session(reason);
         self.host_supports_video_stream = false;
         self.host_supports_audio_stream = false;
         if matches!(cmd, Some(SessionCommand::DisconnectHost { .. })) {
-            if remove_vd_on_exit {
-                self.host_client.disconnect_after_sending(WireMessage::v1(
-                    MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest {
-                        mode: None,
-                        layout: vd_layout,
-                    }),
-                ));
-            } else {
-                self.host_client.disconnect();
-            }
             self.push_notice(NoticeLevel::Info, tr::left_desktop().to_string());
-        } else {
-            self.host_client.disconnect();
         }
         self.virtual_display = None;
         self.followed_virtual_id = None;
@@ -2693,7 +2692,16 @@ impl AppController {
         self.sync_native_control_hooks();
     }
 
+    /// The Host lists no display, so there is no picture to ask for until it
+    /// adds one or a monitor comes back.
+    pub fn host_without_display(&self) -> bool {
+        self.host_virtual_display && self.remote_displays.is_empty()
+    }
+
     fn request_network_video(&mut self) {
+        if self.host_without_display() {
+            return;
+        }
         self.send_scene_lock();
         self.stream.begin_video_request();
         let display_id = self
@@ -2810,8 +2818,9 @@ impl AppController {
         {
             return;
         }
+        self.vd_auto_apply_done = true;
         self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
-            deskpane_protocol::VirtualDisplayRequest { mode, layout },
+            deskpane_protocol::VirtualDisplayRequest { mode, layout, exit: false },
         )));
     }
 
@@ -2884,7 +2893,8 @@ impl AppController {
                 s.display_id.is_some() || s.reason.as_deref() == Some("deskpane:vd_detached")
             })
         {
-            self.request_virtual_display_in(Some(mode), pref.layout);
+            let layout = crate::model::virtual_display::layout_for_mode(self.virtual_display.as_ref(), pref);
+            self.request_virtual_display_in(Some(mode), layout);
         }
     }
 
@@ -2946,41 +2956,25 @@ impl AppController {
             return;
         }
         let pref = self.virtual_display_pref(&host_id);
-        self.vd_auto_apply_done = true;
         self.request_virtual_display_in(
             Some(pref.mode),
             deskpane_protocol::VirtualDisplayLayout::Extend,
         );
     }
 
-    /// Applies saved virtual display intent once per connection when the Host
-    /// is capable, reports `Off`, and this client holds authorized control.
-    /// Never loops on `Unavailable` or `Failed`, and never duplicates an
-    /// already-active display resumed within the grace period.
+    /// Adds the virtual display at most once per connection: as saved, or
+    /// because the Host has no display at all, see `virtual_display::on_connect`.
     fn maybe_auto_apply_virtual_display(&mut self) {
-        use deskpane_protocol::VirtualDisplayState as State;
+        use crate::model::virtual_display::OnConnect;
         if self.vd_auto_apply_done || !self.host_link().is_connected() || !self.host_virtual_display {
             return;
         }
-        let Some(status) = self.virtual_display.as_ref() else {
-            return;
-        };
-        match status.state {
-            State::Active | State::Unavailable | State::Failed => {
-                self.vd_auto_apply_done = true;
-                return;
-            }
-            State::Starting => return,
-            State::Off => {}
-        }
-        if !self.can_manage_virtual_display() {
-            return;
-        }
-        let Some(host_id) = self.session_host_id().map(str::to_owned) else { return };
-        let pref = self.virtual_display_pref(&host_id);
-        self.vd_auto_apply_done = true;
-        if pref.enabled {
-            self.request_virtual_display_in(Some(pref.mode), pref.layout);
+        let Some(pref) = self.session_host_id().map(|id| self.virtual_display_pref(id)) else { return };
+        let next =
+            crate::model::virtual_display::on_connect(self.virtual_display.as_ref(), pref, self.can_manage_virtual_display());
+        self.vd_auto_apply_done = next != OnConnect::Wait;
+        if let OnConnect::Start(layout) = next {
+            self.request_virtual_display_in(Some(pref.mode), layout);
         }
     }
 
@@ -3073,6 +3067,7 @@ impl AppController {
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
         self.host_client.send_batch(msgs);
+        self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
     }
 
@@ -3320,6 +3315,7 @@ impl AppController {
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
         self.host_client.send_batch(msgs);
+        self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
 
         // Only a new remote session needs Welcome. Local previews and existing
@@ -3391,6 +3387,11 @@ mod tests {
         let legacy = super::DesktopAccess::negotiated(&caps, true);
         assert!(legacy.input_enabled(true) && legacy.clipboard);
         assert!(!legacy.input_enabled(false));
+        // A Host without a display is only of use if it can add one.
+        assert!(!super::DesktopAccess::negotiated(&caps, false).available);
+        caps.virtual_display = true;
+        assert!(super::DesktopAccess::negotiated(&caps, false).input_enabled(true));
+        caps.virtual_display = false;
 
         caps.keyboard = false;
         caps.mouse_absolute = false;

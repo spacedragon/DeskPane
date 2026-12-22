@@ -428,7 +428,10 @@ impl InputSessionController {
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
                     active: enabled && self.video_signal_active,
-                    reason: "user_toggle".to_string(),
+                    // Control without a picture forwards no input, but lets
+                    // the Host add a display to show one.
+                    reason: if enabled && !self.video_signal_active { "awaiting_picture" } else { "user_toggle" }
+                        .to_string(),
                 },
             )));
         }
@@ -664,6 +667,27 @@ impl InputSessionController {
         self.command_held_locally = false;
         self.control_held_locally = false;
         self.synthetic_control_for_command = false;
+    }
+}
+
+#[cfg(test)]
+mod control_reason_tests {
+    use super::*;
+
+    #[test]
+    fn control_taken_before_the_picture_says_so_and_watching_never_does() {
+        let mut input = InputSessionController { host_connected: true, ..Default::default() };
+        let mut sent = |enabled, picture| {
+            input.video_signal_active = picture;
+            match &input.set_user_control_enabled(enabled)[0].body {
+                MessageBody::ControlState(state) => (state.active, state.reason.clone()),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(sent(true, false), (false, "awaiting_picture".into()));
+        assert_eq!(sent(true, true), (true, "user_toggle".into()));
+        assert_eq!(sent(false, false), (false, "user_toggle".into()));
+        assert_eq!(sent(false, true), (false, "user_toggle".into()));
     }
 }
 

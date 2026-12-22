@@ -237,3 +237,21 @@ fn real_detach_and_stop_deskpane_adapter() {
     println!("ours_left={ours_left} layout_same={}", same_layout(&before, &others()));
     assert!(detached.is_ok() && stopped.is_ok() && !ours_left);
 }
+
+/// What the Host would tell a visitor about having no display, read ten
+/// times. Only reads: nothing is woken up, started or changed.
+#[test]
+#[ignore = "reads the real displays; run with --nocapture"]
+fn real_look_for_a_display_changes_nothing() {
+    let backend = WindowsBackend::new(driver::state_dir().expect("service state folder"));
+    let ledger = std::env::temp_dir().join(format!("deskpane-real-look-{}.json", uuid::Uuid::new_v4()));
+    let mut m = Manager::new(Box::new(backend), Box::new(FileLedger(ledger.clone())));
+    let before = others();
+    println!("other outputs: {before:#?}");
+    for _ in 0..10 {
+        let s = m.without_display("real-test").expect("readable displays");
+        println!("LOOK none={} state={:?} reason={:?}", s.is_some(), s.as_ref().map(|s| s.state), s.and_then(|s| s.reason));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(same_layout(&before, &others()) && !ledger.exists());
+}

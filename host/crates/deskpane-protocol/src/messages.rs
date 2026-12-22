@@ -941,6 +941,9 @@ impl ActualDisplayMode {
 /// with control may send it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualDisplayRequest {
+    /// A final removal ends this visit, including when this is the only display.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exit: bool,
     pub mode: Option<DisplayMode>,
     #[serde(default)]
     pub layout: VirtualDisplayLayout,

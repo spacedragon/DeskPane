@@ -163,6 +163,28 @@ impl DesktopBackend for WindowsDesktopBackend {
         Ok(displays)
     }
 
+    fn wake_displays(&self) {
+        // The pointer moves by one pixel and back.
+        for dx in [1, -1] {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            if let Err(e) = self.send_input(input) {
+                tracing::debug!("cannot wake the displays: {e}");
+            }
+        }
+    }
+
     fn inject_key(&self, key: KeyCode, pressed: bool, _repeat: bool) -> Result<(), String> {
         let mut flags = 0u32;
         if !pressed {

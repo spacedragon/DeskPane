@@ -1364,6 +1364,97 @@ fn stopping_and_restarting_the_service_remove_the_display_whatever_else_is_there
     assert_eq!(next.current().state, VirtualDisplayState::Off);
 }
 
+fn tell(m: &mut Manager) -> Option<VirtualDisplayStatus> {
+    m.without_display("mac").unwrap()
+}
+
+#[test]
+fn no_display_means_no_monitor_of_any_kind() {
+    // Windows' placeholder output is no display, and neither is nothing.
+    let mock = headless();
+    let mut m = manager(&mock);
+    let s = tell(&mut m).expect("no display");
+    assert!(s.state == VirtualDisplayState::Off && s.alone, "{s:?}");
+    mock.state().physical.clear();
+    assert!(tell(&mut m).is_some());
+
+    // A monitor, on or only connected, and a display of another program are.
+    connect(&mock, false);
+    assert_eq!(tell(&mut m), None);
+    let monitor = mock.state().physical.pop().unwrap();
+    mock.state().off.push(monitor);
+    assert_eq!(tell(&mut m), None);
+    mock.state().off.clear();
+    mock.state().physical.push(Output {
+        device_path: r"\\?\DISPLAY#GVD0000#1&2a3b4c5d&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+        ..monitor_of_another_program()
+    });
+    assert_eq!(tell(&mut m), None);
+    assert!(mock.state().toggles.is_empty(), "looking changes nothing");
+}
+
+fn monitor_of_another_program() -> Output {
+    Output { id: "DISPLAY70".into(), ..monitor() }
+}
+
+#[test]
+fn a_host_without_display_and_driver_says_both() {
+    let mock = headless();
+    mock.state().adapter = Adapter::Missing;
+    let s = tell(&mut manager(&mock)).unwrap();
+    assert!(s.state == VirtualDisplayState::Unavailable && s.alone);
+    assert_eq!(s.reason.as_deref(), Some(reason::DRIVER_MISSING));
+}
+
+#[test]
+fn the_display_of_a_visitor_who_left_does_not_count_for_the_next_one() {
+    let mock = headless();
+    let mut m = manager(&mock);
+    let (mode, now) = (DisplayMode::new(1920, 1080, 60), Instant::now());
+    m.request("mac", Some(mode), now);
+    assert_eq!(tell(&mut m), None, "it is there for the one who has it");
+    m.release("mac", now);
+    assert_eq!(tell(&mut m), None, "a reconnect finds it again");
+    let s = m.without_display("pc").unwrap().expect("it goes soon");
+    assert!(s.state == VirtualDisplayState::Off && s.alone);
+    // The next visitor takes it over instead of losing it a minute later.
+    assert_eq!(m.request("pc", Some(mode), now).state, VirtualDisplayState::Active);
+    assert_eq!(m.tick(now + GRACE * 2), None);
+    assert_eq!(mock.state().toggles, [true]);
+}
+
+fn watched(mock: &MockBackend, settle: Duration) -> Arc<VirtualDisplays> {
+    let mut m = manager(mock);
+    m.settle = settle;
+    VirtualDisplays::new(m)
+}
+
+#[tokio::test]
+async fn a_sleeping_monitor_is_woken_up_and_is_a_display() {
+    // Asleep it looks unplugged, with no display path at all.
+    let mock = headless();
+    let vd = watched(&mock, Duration::from_secs(5));
+    let woken = std::sync::atomic::AtomicUsize::new(0);
+    let wake = || {
+        woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        connect(&mock, false);
+    };
+    assert_eq!(vd.without_display("mac".into(), wake).await, None);
+    assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn no_display_is_only_reported_once_it_stays_that_way() {
+    let mock = headless();
+    let vd = watched(&mock, Duration::from_millis(700));
+    let began = Instant::now();
+    assert!(vd.without_display("mac".into(), || {}).await.unwrap().alone);
+    assert!(began.elapsed() >= Duration::from_millis(700));
+    // A display that is there answers at once, and nothing is woken up.
+    connect(&mock, false);
+    assert_eq!(vd.without_display("mac".into(), || panic!("woken")).await, None);
+}
+
 #[tokio::test]
 async fn explicit_remove_before_disconnect_cleans_up_without_waiting_for_grace() {
     let mock = MockBackend::with(|s| s.owned_config = true);
@@ -1381,9 +1472,7 @@ async fn explicit_remove_before_disconnect_cleans_up_without_waiting_for_grace()
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(mock.state().enabled);
-    // Queue explicit removal and immediately drop the session (simulating exit right after sending).
-    assert!(session.submit(None, VirtualDisplayLayout::Replace));
-    drop(session);
+    session.exit();
     for _ in 0..100 {
         if !mock.state().enabled {
             break;

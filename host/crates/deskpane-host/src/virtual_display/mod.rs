@@ -68,6 +68,12 @@ pub const GRACE: Duration = Duration::from_secs(60);
 pub const APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 const RESTORE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_RESTORES: u32 = 5;
+/// How long no display may be seen before the Host says that there is none. A
+/// monitor that was woken up needs a few seconds to report itself again.
+pub const SETTLE: Duration = Duration::from_secs(5);
+const LOOK_INTERVAL: Duration = Duration::from_millis(500);
+/// Without a clear answer by then, the Host says nothing.
+const LOOK_LIMIT: Duration = Duration::from_secs(30);
 /// How soon a removal that failed is tried again.
 pub const CLEANUP_RETRY: Duration = Duration::from_secs(5);
 
@@ -435,6 +441,8 @@ impl Update {
 pub struct Manager {
     backend: Box<dyn Backend>,
     ledger: Box<dyn Ledger>,
+    /// Valid only while a queued request holds the manager lock.
+    request: Option<RequestState>,
     lease: Option<Lease>,
     /// The other displays as they were, while they are changed for the visit.
     /// The same as in the ledger, which gets it first.
@@ -447,6 +455,7 @@ pub struct Manager {
     cleanup_retry: Option<Instant>,
     pub grace: Duration,
     pub appear_timeout: Duration,
+    pub settle: Duration,
 }
 
 fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplayStatus {
@@ -484,13 +493,24 @@ impl Manager {
         Self {
             backend,
             ledger,
+            request: None,
             lease: None,
             saved: None,
             restore_retry: None,
             cleanup_retry: None,
             grace: GRACE,
             appear_timeout: APPEAR_TIMEOUT,
+            settle: SETTLE,
         }
+    }
+
+    /// A backend read or write may block while the visitor loses control.
+    /// Check again before each new change. Rollback and teardown must still run.
+    fn check_control(&self) -> Result<(), Failure> {
+        if self.request.as_ref().is_some_and(|r| !r.valid()) {
+            return Err(Failure::new(reason::CONTROLLER_ONLY, "display control ended"));
+        }
+        Ok(())
     }
 
     pub fn owner(&self) -> Option<&str> {
@@ -527,6 +547,25 @@ impl Manager {
             Ok(Adapter::Disabled | Adapter::Enabled) => status(VirtualDisplayState::Off, None),
             Err(f) => status(VirtualDisplayState::Unavailable, Some(f.reason)),
         }
+    }
+
+    /// What to tell `client` if one fresh reading shows no display at all:
+    /// no monitor on or off, real or of another program, only at most the
+    /// placeholder of Windows. `None` if there is a display.
+    pub fn without_display(&mut self, client: &str) -> Result<Option<VirtualDisplayStatus>, Failure> {
+        let all = self.backend.outputs()?;
+        if !alone(&all) || !self.backend.connected()?.is_empty() {
+            return Ok(None);
+        }
+        let mut s = match &self.lease {
+            // Its visitor left, as there is one at a time. It goes within a
+            // minute unless the next one takes it over.
+            Some(lease) if lease.client != client => status(VirtualDisplayState::Off, None),
+            None if !all.iter().any(|o| o.ours) => self.current(),
+            _ => return Ok(None),
+        };
+        s.alone = true;
+        Ok(Some(s))
     }
 
     /// The display as Windows showed it at the last reading. One that Windows
@@ -607,6 +646,9 @@ impl Manager {
                     return s;
                 }
             }
+            if self.check_control().is_err() {
+                return status(VirtualDisplayState::Failed, Some(reason::CONTROLLER_ONLY));
+            }
             return self.remove(status(VirtualDisplayState::Off, None));
         };
         if mode.validate().is_err() {
@@ -665,7 +707,15 @@ impl Manager {
         let created = !existing;
         if created {
             // Recorded first, so a crash in between still cleans up.
+            self.check_control().map_err(plain)?;
             self.ledger.record(true).map_err(|e| plain(e.into()))?;
+            if let Err(f) = self.check_control() {
+                // No start was attempted, so undo only our own record.
+                if !recorded {
+                    self.ledger.record(false).map_err(|e| plain(e.into()))?;
+                }
+                return Err(plain(f));
+            }
             if let Err(f) = self.backend.set_enabled(true) {
                 self.teardown_or_retry();
                 return Err(plain(f));
@@ -721,6 +771,9 @@ impl Manager {
             tracing::info!(from = %previous.client, to = %client, "virtual display handed to the new controller");
         }
         let (alone, layout) = (self.alone(&all), self.layout_of(&output, &all));
+        if let Err(f) = self.check_control() {
+            return Err(undo(self, f, offered));
+        }
         self.lease = Some(Lease {
             client: client.to_owned(),
             desired: mode,
@@ -931,6 +984,7 @@ impl Manager {
         if offered.contains(&mode) {
             return Ok(false);
         }
+        self.check_control()?;
         match self.backend.add_mode(mode) {
             Ok(true) => return Ok(true),
             Ok(false) => {}
@@ -944,9 +998,11 @@ impl Manager {
     /// one of an earlier request.
     fn restart(&mut self, offered: &mut Vec<DisplayMode>) -> Result<(), Failure> {
         tracing::info!("restarting the virtual display to offer a new mode");
+        self.check_control()?;
         let restarted = self
             .backend
             .set_enabled(false)
+            .and_then(|()| self.check_control())
             .and_then(|()| self.backend.set_enabled(true))
             .and_then(|()| self.wait_for_output());
         match restarted {
@@ -965,6 +1021,7 @@ impl Manager {
     fn set_own_mode(&mut self, mode: DisplayMode) -> Result<(), Failure> {
         let failed = |detail: String| Failure::new(reason::MODE_FAILED, detail);
         let id = self.ours()?.id;
+        self.check_control()?;
         self.backend.set_mode(&id, mode).map_err(|f| failed(f.detail))?;
         let ours = self.ours().map_err(|_| failed("the display disappeared after the change".into()))?;
         if !ours.actual().matches(&mode) {
@@ -1024,6 +1081,7 @@ impl Manager {
             if !others(&before).all(recorded) {
                 return Err(Failure::new(reason::FAILED, "a display could not be recorded, so none is changed"));
             }
+            self.check_control()?;
             self.ledger.save(Some(&saved))?;
             self.saved = Some(saved);
         }
@@ -1032,12 +1090,14 @@ impl Manager {
                 .find(|o| o.primary)
                 .ok_or_else(|| Failure::new(reason::FAILED, "no main display to mirror"))?;
             if !main.actual().matches(&mode) {
+                self.check_control()?;
                 self.backend.set_main_mode(&main.id, mode)?;
             }
             // Match the verified clone2 sequence: let Windows settle after
             // ChangeDisplaySettingsExW before re-querying virtual-mode-aware paths.
             self.backend.pause(Duration::from_millis(700));
         }
+        self.check_control()?;
         self.backend.set_layout(layout)?;
         // Accepted does not mean done: measured, Windows reported success for
         // a mirror and gave both displays another size. Look at once, and again
@@ -1080,6 +1140,7 @@ impl Manager {
             }
         }
         let applied = others(&after).cloned().collect();
+        self.check_control()?;
         if let Some(saved) = self.saved.as_mut() {
             saved.applied = Some(applied);
             self.ledger.save(Some(saved))?;
@@ -1095,11 +1156,13 @@ impl Manager {
         }
         if self.saved.is_some() {
             self.give_back(true)?;
+            self.check_control()?;
             self.ledger.save(None)?;
             self.saved = None;
         }
         self.restore_retry = None;
         if self.ours()?.cloned {
+            self.check_control()?;
             self.backend.set_layout(VirtualDisplayLayout::Extend)?;
             if self.ours()?.cloned {
                 return Err(Failure::new(reason::FAILED, "the display still mirrors"));
@@ -1124,6 +1187,9 @@ impl Manager {
             Restore::Put(displays) => {
                 let wanted: Vec<Output> = displays.iter().map(|d| d.output.clone()).collect();
                 for _ in 0..2 {
+                    if keep {
+                        self.check_control()?;
+                    }
                     match self.backend.restore(&displays, keep) {
                         Ok(()) if self.settled(&wanted) => return Ok(()),
                         Ok(()) => tracing::warn!("the other displays are not as before"),
@@ -1135,6 +1201,9 @@ impl Manager {
         }
         tracing::warn!("using the layout saved in Windows for the other displays");
         let dark = |detail: String| Failure::new(reason::RESTORE_FAILED, detail);
+        if keep {
+            self.check_control()?;
+        }
         self.backend.restore_database().map_err(|f| dark(f.detail))?;
         for _ in 0..30 {
             if others(&self.backend.outputs()?).next().is_some() {
@@ -1167,6 +1236,7 @@ impl Manager {
     fn wait_for_output(&mut self) -> Result<Output, Failure> {
         let deadline = Instant::now() + self.appear_timeout;
         loop {
+            self.check_control()?;
             let outputs = self.backend.outputs()?;
             let ours: Vec<_> = outputs.into_iter().filter(|o| o.ours).collect();
             match ours.as_slice() {
@@ -1375,6 +1445,9 @@ impl Manager {
             lease.next_restore = now + RESTORE_INTERVAL;
             let (id, desired) = (lease.output.id.clone(), lease.desired);
             tracing::info!(%desired, "restoring the mode of the virtual display");
+            if !lease.controlled() {
+                return changed.then(|| self.active(self.lease.as_ref().expect("lease")));
+            }
             match self.backend.set_mode(&id, desired) {
                 Ok(()) => {
                     if let Ok(all) = self.backend.outputs() {
@@ -1435,6 +1508,40 @@ impl VirtualDisplays {
         self.run(|m| m.current()).await
     }
 
+    /// Looks until it is certain whether the Host has any display, and returns
+    /// what to tell `client` if it has none. A monitor that sleeps can look
+    /// unplugged, so `wake` turns the displays on before the answer counts.
+    pub async fn without_display(&self, client: String, wake: impl FnOnce()) -> Option<VirtualDisplayStatus> {
+        let started = Instant::now();
+        let mut since = None;
+        let mut wake = Some(wake);
+        while started.elapsed() < LOOK_LIMIT {
+            let reader = client.clone();
+            let (seen, settle) = self.run(move |m| (m.without_display(&reader), m.settle)).await;
+            match seen {
+                Ok(None) => return None,
+                Ok(Some(status)) => {
+                    let since = *since.get_or_insert_with(|| {
+                        if let Some(wake) = wake.take() {
+                            wake();
+                        }
+                        Instant::now()
+                    });
+                    if since.elapsed() >= settle {
+                        tracing::info!("the Host has no display");
+                        return Some(status);
+                    }
+                }
+                Err(f) => {
+                    tracing::debug!("cannot tell whether there is a display: {}", f.detail);
+                    since = None;
+                }
+            }
+            tokio::time::sleep(LOOK_INTERVAL).await;
+        }
+        None
+    }
+
     /// A request that extends the desktop, see `Manager::request`.
     pub async fn request(&self, client: String, mode: Option<DisplayMode>) -> VirtualDisplayStatus {
         let requester = client.clone();
@@ -1456,22 +1563,19 @@ impl VirtualDisplays {
         client: String,
         session: u64,
         (mode, layout): (Option<DisplayMode>, VirtualDisplayLayout),
-        at: u64,
         state: RequestState,
     ) {
-        use std::sync::atomic::Ordering;
         let requester = client.clone();
         let done = self
             .run(move |m| {
-                if state.epoch.load(Ordering::SeqCst) != at {
+                if !state.valid() {
                     return None;
                 }
+                m.request = Some(state.clone());
                 let s = m.request_in(&client, session, mode, layout, Instant::now());
-                if mode.is_none() {
-                    state.remove_requested.store(false, Ordering::SeqCst);
-                }
-                m.watch_control(session, state.control);
-                if state.epoch.load(Ordering::SeqCst) != at {
+                m.request = None;
+                m.watch_control(session, state.control.clone());
+                if !state.valid() {
                     m.release_session(&client, session, Instant::now());
                 }
                 Some((m.owner().map(str::to_owned), s))
@@ -1567,7 +1671,14 @@ pub const QUEUE: usize = 4;
 struct RequestState {
     epoch: Arc<std::sync::atomic::AtomicU64>,
     control: Arc<std::sync::atomic::AtomicBool>,
-    remove_requested: Arc<std::sync::atomic::AtomicBool>,
+    at: u64,
+}
+
+impl RequestState {
+    fn valid(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.control.load(Ordering::SeqCst) && self.epoch.load(Ordering::SeqCst) == self.at
+    }
 }
 
 /// One session's channel to the display: requests run one after another in
@@ -1585,8 +1696,8 @@ pub struct SessionRequests {
     closed: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the session has control, for the manager, see `control`.
     control: Arc<std::sync::atomic::AtomicBool>,
-    /// Set when an explicit removal was queued by this session before exit.
-    remove_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// Only the final exit message bypasses reconnect grace.
+    exiting: bool,
     queue: tokio::sync::mpsc::Sender<(u64, Option<DisplayMode>, VirtualDisplayLayout)>,
     worker: tokio::task::JoinHandle<()>,
 }
@@ -1600,10 +1711,8 @@ impl SessionRequests {
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (queue, mut rx) = tokio::sync::mpsc::channel::<(u64, Option<DisplayMode>, VirtualDisplayLayout)>(QUEUE);
         let control = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let remove_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = {
-            let (vd, client, epoch, control, remove_requested) =
-                (vd.clone(), client.clone(), epoch.clone(), control.clone(), remove_requested.clone());
+            let (vd, client, epoch, control) = (vd.clone(), client.clone(), epoch.clone(), control.clone());
             tokio::spawn(async move {
                 while let Some((at, mode, layout)) = rx.recv().await {
                     if epoch.load(Ordering::SeqCst) != at {
@@ -1614,11 +1723,10 @@ impl SessionRequests {
                         client.clone(),
                         session,
                         (mode, layout),
-                        at,
                         RequestState {
+                            at,
                             epoch: epoch.clone(),
                             control: control.clone(),
-                            remove_requested: remove_requested.clone(),
                         },
                     )
                     .await;
@@ -1626,7 +1734,7 @@ impl SessionRequests {
             })
         };
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        Self { vd, client, session, epoch, closed, control, remove_requested, queue, worker }
+        Self { vd, client, session, epoch, closed, control, exiting: false, queue, worker }
     }
 
     /// Takes back the visitor's display after a reconnect. From then on this session's end starts its grace
@@ -1644,7 +1752,6 @@ impl SessionRequests {
         if self.queue.try_send((at, mode, layout)).is_err() {
             return false;
         }
-        self.remove_requested.store(mode.is_none(), std::sync::atomic::Ordering::SeqCst);
         self.vd.starting(&self.client, mode);
         true
     }
@@ -1652,21 +1759,25 @@ impl SessionRequests {
     /// Control was lost or paused: nothing that is still waiting may run,
     /// including a queued explicit removal.
     pub fn invalidate(&self) {
-        self.remove_requested.store(false, std::sync::atomic::Ordering::SeqCst);
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Whether the session has control now. Without it, the display's mode
-    /// is not restored. Waiting requests are voided by `invalidate`.
     pub fn control(&self, active: bool) {
-        self.control.store(active, std::sync::atomic::Ordering::SeqCst);
+        if self.control.swap(active, std::sync::atomic::Ordering::SeqCst) && !active {
+            self.invalidate();
+        }
+    }
+
+    /// Consumes the session so no panel request can leave exit intent behind.
+    pub fn exit(mut self) {
+        self.exiting = true;
     }
 }
 
 impl Drop for SessionRequests {
     fn drop(&mut self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        let explicit_remove = self.remove_requested.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let explicit_remove = self.control.swap(false, std::sync::atomic::Ordering::SeqCst) && self.exiting;
         self.invalidate();
         self.worker.abort();
         // A request already running finishes, then sees the new epoch and
@@ -1678,9 +1789,9 @@ impl Drop for SessionRequests {
             if explicit_remove
                 && m.lease
                     .as_ref()
-                    .is_some_and(|l| l.session == session && l.client == client && l.controlled())
+                    .is_some_and(|l| l.session == session && l.client == client)
             {
-                let status = m.request_in(&client, session, None, VirtualDisplayLayout::Extend, Instant::now());
+                let status = m.remove(status(VirtualDisplayState::Off, None));
                 let owner = m.owner().map(str::to_owned);
                 drop(m);
                 vd.publish(owner, Some(client), status);
