@@ -285,7 +285,10 @@ pub(crate) fn create_encoder_at_rate(
                 return Ok(Box::new(enc));
             }
             Err(e) => {
-                tracing::debug!(codec = codec.label(), "NVENC unavailable: {e}");
+                tracing::info!(
+                    codec = codec.label(), width, height, fps, error = %e,
+                    "NVENC unavailable, trying next encoder"
+                );
                 last_err = Some(e);
             }
         }

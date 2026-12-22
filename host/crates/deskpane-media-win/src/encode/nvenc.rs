@@ -1,7 +1,7 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-use std::ffi::{c_char, c_void};
-use std::ptr::{null, null_mut};
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr::null_mut;
 
 use deskpane_protocol::VideoCodec;
 use windows::core::{GUID, PCSTR, PCWSTR};
@@ -14,8 +14,11 @@ use crate::encode::{
     HardwareVideoEncoder,
 };
 
-// NVIDIA Video Codec SDK 11.1 ABI (supported by all GeForce Driver 470+ through 551+/570+,
-// including Ultra-Low-Latency tuning, P1-P7 presets, D3D11 zero-copy, and dynamic reconfigure).
+#[cfg(test)]
+mod tests;
+
+// NVIDIA Video Codec SDK 11.1 ABI. Keep the layouts and version words together.
+// https://github.com/FFmpeg/nv-codec-headers/blob/n11.1.5.2/include/ffnvcodec/nvEncodeAPI.h
 const NVENCAPI_MAJOR_VERSION: u32 = 11;
 const NVENCAPI_MINOR_VERSION: u32 = 1;
 const NVENCAPI_VERSION: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24);
@@ -50,6 +53,8 @@ const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x01;
 const NV_ENC_PIC_TYPE_IDR: u32 = 0x3;
 const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2;
 const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
+const H264_REPEAT_SPS_PPS: u32 = 1 << 12;
+const HEVC_REPEAT_SPS_PPS: u32 = 1 << 7;
 const NVENC_INFINITE_GOPLENGTH: u32 = 0xFFFF_FFFF;
 
 const NV_ENC_CODEC_H264_GUID: GUID = GUID::from_values(
@@ -118,7 +123,7 @@ struct NV_ENC_RC_PARAMS {
     alphaLayerBitrateRatio: u32,
     cbQPIndexOffset: i8,
     crQPIndexOffset: i8,
-    reserved2: [u16; 1],
+    reserved2: u16,
     reserved: [u32; 4],
 }
 
@@ -144,7 +149,6 @@ struct NV_ENC_VUI_PARAMETERS {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct NV_ENC_CONFIG_H264 {
-    /// Bit 4 = repeatSPSPPS
     flags: u32,
     level: u32,
     idrPeriod: u32,
@@ -182,7 +186,6 @@ struct NV_ENC_CONFIG_HEVC {
     tier: u32,
     minCUSize: u32,
     maxCUSize: u32,
-    /// Bit 5 = repeatSPSPPS
     flags: u32,
     idrPeriod: u32,
     intraRefreshPeriod: u32,
@@ -249,6 +252,12 @@ struct NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
 }
 
 #[repr(C)]
+struct NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE {
+    counts: u32,
+    reserved1: [u32; 3],
+}
+
+#[repr(C)]
 struct NV_ENC_INITIALIZE_PARAMS {
     version: u32,
     encodeGUID: GUID,
@@ -261,14 +270,13 @@ struct NV_ENC_INITIALIZE_PARAMS {
     frameRateDen: u32,
     enableEncodeAsync: u32,
     enablePTD: u32,
-    /// Bit 1 = enableMEOnlyMode, Bit 2 = enableWeightedPrediction, Bit 3 = splitEncodeMode...
     flags: u32,
     privDataSize: u32,
     privData: *mut c_void,
     encodeConfig: *mut NV_ENC_CONFIG,
     maxEncodeWidth: u32,
     maxEncodeHeight: u32,
-    maxMEHintCountsPerBlock: [u32; 2],
+    maxMEHintCountsPerBlock: [NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE; 2],
     tuningInfo: u32,
     bufferFormat: u32,
     reserved: [u32; 287],
@@ -307,8 +315,10 @@ struct NV_ENC_REGISTER_RESOURCE {
     registeredResource: *mut c_void,
     bufferFormat: u32,
     bufferUsage: u32,
+    pInputFencePoint: *mut c_void,
+    pOutputFencePoint: *mut c_void,
     reserved1: [u32; 247],
-    reserved2: [*mut c_void; 62],
+    reserved2: [*mut c_void; 60],
 }
 
 #[repr(C)]
@@ -321,6 +331,16 @@ struct NV_ENC_MAP_INPUT_RESOURCE {
     mappedBufferFmt: u32,
     reserved1: [u32; 251],
     reserved2: [*mut c_void; 63],
+}
+
+// PTD leaves this union zeroed. Both codec members include pointers and
+// exceed the header's uint32_t reserved[256] member. Preserve their alignment.
+#[repr(C)]
+struct NV_ENC_CODEC_PIC_PARAMS {
+    #[cfg(target_pointer_width = "64")]
+    opaque: [u64; 192],
+    #[cfg(target_pointer_width = "32")]
+    opaque: [u32; 320],
 }
 
 #[repr(C)]
@@ -339,8 +359,8 @@ struct NV_ENC_PIC_PARAMS {
     bufferFmt: u32,
     pictureStruct: u32,
     pictureType: u32,
-    codecPicParams: [u32; 256],
-    meHintCountsPerBlock: [u32; 2],
+    codecPicParams: NV_ENC_CODEC_PIC_PARAMS,
+    meHintCountsPerBlock: [NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE; 2],
     meExternalHints: *mut c_void,
     reserved1: [u32; 6],
     reserved2: [*mut c_void; 2],
@@ -373,7 +393,8 @@ struct NV_ENC_LOCK_BITSTREAM {
     frameSatd: u32,
     ltrFrameIdx: u32,
     ltrFrameBitmap: u32,
-    reserved: [u32; 13],
+    temporalId: u32,
+    reserved: [u32; 12],
     intraMBCount: u32,
     interMBCount: u32,
     averageMVX: i32,
@@ -432,7 +453,7 @@ struct NV_ENCODE_API_FUNCTION_LIST {
     nvEncSetIOCudaStreams: Option<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> u32>,
     nvEncGetEncodePresetConfigEx: Option<unsafe extern "system" fn(*mut c_void, GUID, GUID, u32, *mut NV_ENC_PRESET_CONFIG) -> u32>,
     nvEncGetSequenceParamEx: Option<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> u32>,
-    reserved2: [*mut c_void; 279],
+    reserved2: [*mut c_void; 277],
 }
 
 /// Pure-Rust dynamically loaded Tier-1 NVIDIA NVENC D3D11 hardware encoder (`nvEncodeAPI64.dll`).
@@ -445,7 +466,8 @@ pub struct NvencEncoder {
     api: Box<NV_ENCODE_API_FUNCTION_LIST>,
     encoder: *mut c_void,
     bitstream_buffer: *mut c_void,
-    registered_tex_ptr: *mut c_void,
+    // Keep the external D3D11 resource alive until NVENC unregisters it.
+    registered_tex: Option<ID3D11Texture2D>,
     registered_resource: *mut c_void,
     enc_config: Box<NV_ENC_CONFIG>,
     config: EncoderConfig,
@@ -511,6 +533,15 @@ impl NvencEncoder {
             let open_ex = api
                 .nvEncOpenEncodeSessionEx
                 .ok_or_else(|| EncodeError::Unavailable("nvEncOpenEncodeSessionEx missing".into()))?;
+            let get_preset_ex = api
+                .nvEncGetEncodePresetConfigEx
+                .ok_or_else(|| EncodeError::Unavailable("nvEncGetEncodePresetConfigEx missing".into()))?;
+            let init_fn = api
+                .nvEncInitializeEncoder
+                .ok_or_else(|| EncodeError::Unavailable("nvEncInitializeEncoder missing".into()))?;
+            let create_bs = api.nvEncCreateBitstreamBuffer.ok_or_else(|| {
+                EncodeError::Unavailable("nvEncCreateBitstreamBuffer missing".into())
+            })?;
             let mut open_params: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS =
                 unsafe { std::mem::zeroed() };
             open_params.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
@@ -522,7 +553,7 @@ impl NvencEncoder {
             let st = unsafe { open_ex(&mut open_params, &mut encoder) };
             if st == NV_ENC_ERR_OUT_OF_MEMORY || st == NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY {
                 return Err(EncodeError::SessionLimit(format!(
-                    "NVENC concurrent session limit reached (status {st})"
+                    "nvEncOpenEncodeSessionEx failed with status {st}"
                 )));
             }
             if st != NV_ENC_SUCCESS || encoder.is_null() {
@@ -531,10 +562,24 @@ impl NvencEncoder {
                 )));
             }
 
+            // Read the driver-owned string before any cleanup call can replace it.
+            // Keep that detail in local logs only, never in a remote error message.
+            let fail = |operation: &'static str, status: u32| {
+                if let Some(last_error) = api.nvEncGetLastErrorString {
+                    let message = unsafe { last_error(encoder) };
+                    if !message.is_null() {
+                        let detail = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+                        tracing::warn!(
+                            operation, status, codec = config.codec.label(),
+                            detail = ?detail.trim(), "NVENC driver diagnostic"
+                        );
+                    }
+                }
+                destroy_encoder_raw(&api, encoder);
+                init_error(operation, status)
+            };
+
             // Query Ultra-Low-Latency P3 preset config as baseline.
-            let get_preset_ex = api
-                .nvEncGetEncodePresetConfigEx
-                .ok_or_else(|| EncodeError::Unavailable("nvEncGetEncodePresetConfigEx missing".into()))?;
             let mut preset_cfg: NV_ENC_PRESET_CONFIG = unsafe { std::mem::zeroed() };
             preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
             preset_cfg.presetCfg.version = NV_ENC_CONFIG_VER;
@@ -548,10 +593,7 @@ impl NvencEncoder {
                 )
             };
             if st != NV_ENC_SUCCESS {
-                destroy_encoder_raw(&api, encoder);
-                return Err(EncodeError::Backend(format!(
-                    "nvEncGetEncodePresetConfigEx failed with status {st}"
-                )));
+                return Err(fail("nvEncGetEncodePresetConfigEx", st));
             }
 
             let mut enc_config = Box::new(preset_cfg.presetCfg);
@@ -573,62 +615,19 @@ impl NvencEncoder {
             enc_config.rcParams.flags &= !(1 << 5);
             enc_config.rcParams.flags |= 1 << 9;
 
-            let vui = NV_ENC_VUI_PARAMETERS {
-                overscanInfoPresentFlag: 0,
-                overscanInfo: 0,
-                videoSignalTypePresentFlag: 1,
-                videoFormat: 5, // Unspecified
-                videoFullRangeFlag: 1,
-                colourDescriptionPresentFlag: 1,
-                colourPrimaries: config.color_matrix.vui_colour_primaries(),
-                transferCharacteristics: config.color_matrix.vui_transfer_characteristics(),
-                colourMatrix: config.color_matrix.vui_matrix_coefficients(),
-                chromaSampleLocationFlag: 0,
-                chromaSampleLocationTop: 0,
-                chromaSampleLocationBot: 0,
-                bitstreamRestrictionFlag: 0,
-                reserved: [0; 15],
-            };
-
-            match config.codec {
-                VideoCodec::Hevc => unsafe {
-                    enc_config.encodeCodecConfig.hevcConfig.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-                    // Bit 5 = repeatSPSPPS
-                    enc_config.encodeCodecConfig.hevcConfig.flags |= 1 << 5;
-                    enc_config.encodeCodecConfig.hevcConfig.hevcVUIParameters = vui;
-                },
-                VideoCodec::H264 => unsafe {
-                    enc_config.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-                    // Bit 4 = repeatSPSPPS
-                    enc_config.encodeCodecConfig.h264Config.flags |= 1 << 4;
-                    enc_config.encodeCodecConfig.h264Config.h264VUIParameters = vui;
-                },
-                VideoCodec::Av1 => unreachable!(),
-            }
+            configure_codec(&config, &mut enc_config.encodeCodecConfig);
 
             let mut init_params = build_init_params(codec_guid, &config, enc_config.as_mut());
-            let init_fn = api
-                .nvEncInitializeEncoder
-                .ok_or_else(|| EncodeError::Unavailable("nvEncInitializeEncoder missing".into()))?;
             let st = unsafe { init_fn(encoder, &mut init_params) };
             if st != NV_ENC_SUCCESS {
-                destroy_encoder_raw(&api, encoder);
-                return Err(EncodeError::Backend(format!(
-                    "nvEncInitializeEncoder failed with status {st}"
-                )));
+                return Err(fail("nvEncInitializeEncoder", st));
             }
 
-            let create_bs = api.nvEncCreateBitstreamBuffer.ok_or_else(|| {
-                EncodeError::Unavailable("nvEncCreateBitstreamBuffer missing".into())
-            })?;
             let mut bs_params: NV_ENC_CREATE_BITSTREAM_BUFFER = unsafe { std::mem::zeroed() };
             bs_params.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
             let st = unsafe { create_bs(encoder, &mut bs_params) };
             if st != NV_ENC_SUCCESS || bs_params.bitstreamBuffer.is_null() {
-                destroy_encoder_raw(&api, encoder);
-                return Err(EncodeError::Backend(format!(
-                    "nvEncCreateBitstreamBuffer failed with status {st}"
-                )));
+                return Err(fail("nvEncCreateBitstreamBuffer", st));
             }
 
             Ok(Self {
@@ -636,7 +635,7 @@ impl NvencEncoder {
                 api,
                 encoder,
                 bitstream_buffer: bs_params.bitstreamBuffer,
-                registered_tex_ptr: null_mut(),
+                registered_tex: None,
                 registered_resource: null_mut(),
                 enc_config,
                 config,
@@ -655,18 +654,22 @@ impl NvencEncoder {
 
     fn ensure_registered(&mut self, nv12_tex: &ID3D11Texture2D) -> Result<*mut c_void, EncodeError> {
         let raw_tex = windows::core::Interface::as_raw(nv12_tex);
-        if self.registered_tex_ptr == raw_tex && !self.registered_resource.is_null() {
+        if self.registered_tex.as_ref() == Some(nv12_tex) {
             return Ok(self.registered_resource);
         }
 
         if !self.registered_resource.is_null() {
-            if let Some(unreg) = self.api.nvEncUnregisterResource {
-                unsafe {
-                    let _ = unreg(self.encoder, self.registered_resource);
-                }
+            let unreg = self.api.nvEncUnregisterResource.ok_or_else(|| {
+                EncodeError::Backend("nvEncUnregisterResource missing".into())
+            })?;
+            let st = unsafe { unreg(self.encoder, self.registered_resource) };
+            if st != NV_ENC_SUCCESS {
+                return Err(EncodeError::Backend(format!(
+                    "nvEncUnregisterResource failed with status {st}"
+                )));
             }
             self.registered_resource = null_mut();
-            self.registered_tex_ptr = null_mut();
+            self.registered_tex = None;
         }
 
         let reg_fn = self
@@ -688,7 +691,7 @@ impl NvencEncoder {
                 "nvEncRegisterResource failed with status {st}"
             )));
         }
-        self.registered_tex_ptr = raw_tex;
+        self.registered_tex = Some(nv12_tex.clone());
         self.registered_resource = reg.registeredResource;
         Ok(self.registered_resource)
     }
@@ -763,10 +766,11 @@ impl HardwareVideoEncoder for NvencEncoder {
         self.frame_idx = self.frame_idx.wrapping_add(1);
 
         let enc_status = unsafe { encode_fn(self.encoder, &mut pic) };
-        unsafe {
-            let _ = unmap_fn(self.encoder, map_params.mappedResource);
-        }
+        // The driver can still read the mapped texture after EncodePicture.
+        // In synchronous mode LockBitstream is the completion barrier.
+        let unmap = || unsafe { unmap_fn(self.encoder, map_params.mappedResource) };
         if enc_status != NV_ENC_SUCCESS {
+            unmap();
             return Err(EncodeError::Backend(format!(
                 "nvEncEncodePicture failed with status {enc_status}"
             )));
@@ -777,6 +781,7 @@ impl HardwareVideoEncoder for NvencEncoder {
         lock_params.outputBitstream = self.bitstream_buffer;
         let st = unsafe { lock_fn(self.encoder, &mut lock_params) };
         if st != NV_ENC_SUCCESS {
+            unmap();
             return Err(EncodeError::Backend(format!(
                 "nvEncLockBitstream failed with status {st}"
             )));
@@ -792,8 +797,17 @@ impl HardwareVideoEncoder for NvencEncoder {
         let is_idr = lock_params.pictureType == NV_ENC_PIC_TYPE_IDR
             || annex_b_contains_idr(self.config.codec, &annex_b);
 
-        unsafe {
-            let _ = unlock_fn(self.encoder, self.bitstream_buffer);
+        let unlock_status = unsafe { unlock_fn(self.encoder, self.bitstream_buffer) };
+        let unmap_status = unmap();
+        if unlock_status != NV_ENC_SUCCESS {
+            return Err(EncodeError::Backend(format!(
+                "nvEncUnlockBitstream failed with status {unlock_status}"
+            )));
+        }
+        if unmap_status != NV_ENC_SUCCESS {
+            return Err(EncodeError::Backend(format!(
+                "nvEncUnmapInputResource failed with status {unmap_status}"
+            )));
         }
 
         if annex_b.is_empty() {
@@ -801,7 +815,7 @@ impl HardwareVideoEncoder for NvencEncoder {
         }
 
         Ok(vec![EncodedVideoFrame {
-                    recovery: Default::default(),
+            recovery: Default::default(),
             codec: self.config.codec,
             is_idr,
             capture_ts_us,
@@ -873,6 +887,50 @@ impl Drop for NvencEncoder {
     }
 }
 
+fn init_error(operation: &str, status: u32) -> EncodeError {
+    let reason = match status {
+        0 => "null handle",
+        8 => "NV_ENC_ERR_INVALID_PARAM",
+        12 => "NV_ENC_ERR_UNSUPPORTED_PARAM",
+        15 => "NV_ENC_ERR_INVALID_VERSION",
+        _ => "NVENC failure",
+    };
+    EncodeError::Backend(format!("{operation} failed with status {status} ({reason})"))
+}
+
+fn configure_codec(config: &EncoderConfig, codec_config: &mut NV_ENC_CODEC_CONFIG) {
+    let vui = NV_ENC_VUI_PARAMETERS {
+        overscanInfoPresentFlag: 0,
+        overscanInfo: 0,
+        videoSignalTypePresentFlag: 1,
+        videoFormat: 5, // Unspecified
+        videoFullRangeFlag: 1,
+        colourDescriptionPresentFlag: 1,
+        colourPrimaries: config.color_matrix.vui_colour_primaries(),
+        transferCharacteristics: config.color_matrix.vui_transfer_characteristics(),
+        colourMatrix: config.color_matrix.vui_matrix_coefficients(),
+        chromaSampleLocationFlag: 0,
+        chromaSampleLocationTop: 0,
+        chromaSampleLocationBot: 0,
+        bitstreamRestrictionFlag: 0,
+        reserved: [0; 15],
+    };
+
+    match config.codec {
+        VideoCodec::Hevc => unsafe {
+            codec_config.hevcConfig.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            codec_config.hevcConfig.flags |= HEVC_REPEAT_SPS_PPS;
+            codec_config.hevcConfig.hevcVUIParameters = vui;
+        },
+        VideoCodec::H264 => unsafe {
+            codec_config.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            codec_config.h264Config.flags |= H264_REPEAT_SPS_PPS;
+            codec_config.h264Config.h264VUIParameters = vui;
+        },
+        VideoCodec::Av1 => unreachable!(),
+    }
+}
+
 fn build_init_params(
     codec_guid: GUID,
     config: &EncoderConfig,
@@ -894,8 +952,7 @@ fn build_init_params(
     init.maxEncodeWidth = config.max_width.max(config.width);
     init.maxEncodeHeight = config.max_height.max(config.height);
     init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-    init.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
-    let _ = null::<c_void>();
+    // init.bufferFormat is D3D12-only. D3D11 supplies NV12 at registration.
     init
 }
 
