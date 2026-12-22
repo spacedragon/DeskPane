@@ -492,16 +492,11 @@ impl AppController {
     pub fn shutdown(&mut self) {
         self.keep_last_picture();
         self.record_active_session_history();
-        self.manual_disconnect = true;
-        let _ = self.lifecycle.exit_session("app_quit");
+        self.finish_desktop_session("app_quit");
         self.session_window = None;
         self.session_started_at = None;
         self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
-        self.stop_network_video_stream("app_quit");
-        let msgs = self.input_controller.release_all("app_quit");
-        self.host_client.send_batch(msgs);
-        self.host_client.disconnect();
         self.bridge.stop_video();
     }
 
@@ -2280,6 +2275,27 @@ impl AppController {
         self.sync_native_control_hooks();
     }
 
+    fn finish_desktop_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
+        self.manual_disconnect = true;
+        let layout = self.virtual_display_layout();
+        let (cmd, remove) = crate::model::virtual_display::on_exit(
+            &mut self.lifecycle,
+            reason,
+            self.host_virtual_display && self.host_control_enabled,
+            self.virtual_display.as_ref(),
+        );
+        self.stop_network_video_stream(reason);
+        self.host_client.send_batch(self.input_controller.release_all(reason));
+        if remove {
+            self.host_client.disconnect_after_sending(WireMessage::v1(
+                MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest { mode: None, layout }),
+            ));
+        } else {
+            self.host_client.disconnect();
+        }
+        cmd
+    }
+
     /// Cleanly exits the remote desktop session (by returning to the main window, closing the session window, or leaving from the HUD).
     /// Idempotently disconnects Host, releases remote keys, restores cursor/key-capture hooks,
     /// and returns the app to main-window standby.
@@ -2313,32 +2329,11 @@ impl AppController {
             self.keep_last_picture();
         }
         self.record_active_session_history();
-        let cmd = self.lifecycle.exit_session(reason);
-
-        self.manual_disconnect = true;
-        let remove_vd_on_exit = self.host_virtual_display
-            && self.can_manage_virtual_display()
-            && crate::model::virtual_display::removable(self.virtual_display.as_ref());
-        let vd_layout = self.virtual_display_layout();
-        self.stop_network_video_stream(reason);
-        let msgs = self.input_controller.release_all(reason);
-        self.host_client.send_batch(msgs);
+        let cmd = self.finish_desktop_session(reason);
         self.host_supports_video_stream = false;
         self.host_supports_audio_stream = false;
         if matches!(cmd, Some(SessionCommand::DisconnectHost { .. })) {
-            if remove_vd_on_exit {
-                self.host_client.disconnect_after_sending(WireMessage::v1(
-                    MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest {
-                        mode: None,
-                        layout: vd_layout,
-                    }),
-                ));
-            } else {
-                self.host_client.disconnect();
-            }
             self.push_notice(NoticeLevel::Info, tr::left_desktop().to_string());
-        } else {
-            self.host_client.disconnect();
         }
         self.virtual_display = None;
         self.followed_virtual_id = None;
@@ -2823,6 +2818,7 @@ impl AppController {
         {
             return;
         }
+        self.vd_auto_apply_done = true;
         self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
             deskpane_protocol::VirtualDisplayRequest { mode, layout },
         )));
@@ -2941,7 +2937,6 @@ impl AppController {
         pref.enabled = false;
         self.save_virtual_display_pref(host_id, pref);
         if self.is_host_connected_for(host_id) && self.can_manage_virtual_display() {
-            self.vd_auto_apply_done = true;
             self.request_virtual_display_in(None, pref.layout);
         }
     }
@@ -2961,7 +2956,6 @@ impl AppController {
             return;
         }
         let pref = self.virtual_display_pref(&host_id);
-        self.vd_auto_apply_done = true;
         self.request_virtual_display_in(
             Some(pref.mode),
             deskpane_protocol::VirtualDisplayLayout::Extend,
@@ -3073,6 +3067,7 @@ impl AppController {
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
         self.host_client.send_batch(msgs);
+        self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
     }
 
@@ -3320,6 +3315,7 @@ impl AppController {
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
         self.host_client.send_batch(msgs);
+        self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
 
         // Only a new remote session needs Welcome. Local previews and existing

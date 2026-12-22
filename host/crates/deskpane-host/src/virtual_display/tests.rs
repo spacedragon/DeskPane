@@ -1463,15 +1463,15 @@ async fn the_only_display_goes_at_once_when_its_visitor_leaves_on_purpose() {
         let requests = SessionRequests::new(vd.clone(), "mac".into());
         requests.control(true);
         assert!(requests.submit(Some(DisplayMode::new(1920, 1080, 60)), VirtualDisplayLayout::Extend));
-        while !mock.state().enabled || vd.subscribe().borrow().status.state != VirtualDisplayState::Active {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let mut updates = vd.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), updates.wait_for(|u| u.status.state == VirtualDisplayState::Active))
+            .await.unwrap().unwrap();
         assert!(requests.submit(None, VirtualDisplayLayout::Extend));
         if wait {
             // Refused while they look at it.
-            while vd.subscribe().borrow().status.reason.as_deref() != Some(reason::ONLY_DISPLAY) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            tokio::time::timeout(Duration::from_secs(5), updates.wait_for(|u| {
+                u.status.reason.as_deref() == Some(reason::ONLY_DISPLAY)
+            })).await.unwrap().unwrap();
             assert!(mock.state().enabled);
         }
         drop(requests);

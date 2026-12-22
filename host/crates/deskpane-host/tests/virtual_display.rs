@@ -53,6 +53,10 @@ fn host() -> Host {
 }
 
 async fn connect(host: &Host, virtual_display: bool) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+    connect_with_control_state(host, virtual_display, true).await
+}
+
+async fn connect_with_control_state(host: &Host, virtual_display: bool, control_state: bool) -> (DuplexStream, tokio::task::JoinHandle<()>) {
     let (mut client, server) = tokio::io::duplex(1 << 16);
     let task = tokio::spawn(handle_connection(server, host.runtime.clone()));
     let hello = WireMessage::v1(MessageBody::Hello(Hello {
@@ -61,7 +65,8 @@ async fn connect(host: &Host, virtual_display: bool) -> (DuplexStream, tokio::ta
         auth_token: "token".into(),
         capabilities: Capabilities {
             virtual_display,
-            control_state: true,
+            control_state,
+            desktop_input: false,
             diagnostic_ids: true,
             ..Default::default()
         },
@@ -677,6 +682,17 @@ async fn a_host_with_any_display_says_nothing() {
         assert!(said(&mut client).await.is_empty());
         assert!(host.mock.state().toggles.is_empty());
     }
+}
+
+#[tokio::test]
+async fn omitting_control_capabilities_never_grants_display_control() {
+    let host = host();
+    unplug(&host);
+    let (mut client, _task) = connect_with_control_state(&host, true, false).await;
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    let refused = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
+    assert_eq!(refused.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
+    assert!(host.desktop.wakes() == 0 && host.mock.state().toggles.is_empty());
 }
 
 #[tokio::test]

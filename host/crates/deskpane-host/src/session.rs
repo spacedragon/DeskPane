@@ -1329,8 +1329,9 @@ async fn handle_control_session<S>(
     // Until such a client reports its mode, the visit counts as watching.
     // Clients with `desktop_input` did this before the capability existed.
     // Older ones may never report, so they count as controlling at once.
+    // A peer negotiating virtual displays must always confirm control.
     let mut control_confirmed =
-        !(hello.capabilities.control_state || hello.capabilities.desktop_input);
+        !(hello.capabilities.control_state || hello.capabilities.desktop_input || virtual_display.is_some());
     // Ordered, bounded, and void once control ends. Dropping it on any exit,
     // including errors and cancellation, starts the display's grace period.
     // Created before the resume below, so a session cancelled while resuming

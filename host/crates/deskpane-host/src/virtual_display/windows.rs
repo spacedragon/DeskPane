@@ -123,8 +123,6 @@ fn query_plain() -> Result<Config, Failure> {
 
 fn query(what: u32) -> Result<Config, Failure> {
     unsafe {
-        let mut paths = Vec::new();
-        let mut modes = Vec::new();
         // The topology can change between the two calls.
         for _ in 0..3 {
             let (mut np, mut nm) = (0u32, 0u32);
@@ -137,8 +135,8 @@ fn query(what: u32) -> Result<Config, Failure> {
                 // would reject the empty buffers.
                 return Ok((Vec::new(), Vec::new()));
             }
-            paths = vec![zeroed::<DISPLAYCONFIG_PATH_INFO>(); np as usize];
-            modes = vec![zeroed::<DISPLAYCONFIG_MODE_INFO>(); nm as usize];
+            let mut paths = vec![zeroed::<DISPLAYCONFIG_PATH_INFO>(); np as usize];
+            let mut modes = vec![zeroed::<DISPLAYCONFIG_MODE_INFO>(); nm as usize];
             let r = QueryDisplayConfig(what, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), null_mut());
             if r == ERROR_INSUFFICIENT_BUFFER {
                 continue;
@@ -148,9 +146,9 @@ fn query(what: u32) -> Result<Config, Failure> {
             }
             paths.truncate(np as usize);
             modes.truncate(nm as usize);
-            break;
+            return Ok((paths, modes));
         }
-        Ok((paths, modes))
+        Err(fail("QueryDisplayConfig", ERROR_INSUFFICIENT_BUFFER))
     }
 }
 
@@ -167,16 +165,23 @@ fn adapter_path(p: &DISPLAYCONFIG_PATH_INFO) -> String {
 }
 
 /// The device path of the monitor on a path's target.
-fn monitor_path(p: &DISPLAYCONFIG_PATH_INFO) -> String {
+fn read_monitor_path(p: &DISPLAYCONFIG_PATH_INFO) -> Result<String, Failure> {
     unsafe {
         let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = zeroed();
         target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
         target.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
         target.header.adapterId = p.targetInfo.adapterId;
         target.header.id = p.targetInfo.id;
-        DisplayConfigGetDeviceInfo(&mut target.header);
-        from_wide(&target.monitorDevicePath)
+        let result = DisplayConfigGetDeviceInfo(&mut target.header);
+        if result != ERROR_SUCCESS as i32 {
+            return Err(fail("DisplayConfigGetDeviceInfo", result as u32));
+        }
+        Ok(from_wide(&target.monitorDevicePath))
     }
+}
+
+fn monitor_path(p: &DISPLAYCONFIG_PATH_INFO) -> String {
+    read_monitor_path(p).unwrap_or_default()
 }
 
 /// Takes the displays of `instance_id` off the desktop. Desktop Window
@@ -693,7 +698,8 @@ fn targets(instance_id: Option<&str>) -> Result<Vec<Target>, Failure> {
             continue;
         }
         let ours = instance_id.is_some_and(|id| adapter_path_matches(&adapter_path(p), id));
-        found.push(Target { adapter: t.adapterId, id: t.id, path: monitor_path(p), ours });
+        // A failed lookup is not evidence of a Windows placeholder.
+        found.push(Target { adapter: t.adapterId, id: t.id, path: read_monitor_path(p)?, ours });
     }
     found.retain(|t| !t.path.is_empty());
     Ok(found)

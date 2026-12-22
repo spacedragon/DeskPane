@@ -83,7 +83,7 @@
   - `reason`: string (`user_toggle`, `window_blur`, `signal_lost`, `display_changed`, `host_paused`, `ready`, `awaiting_picture`)
   - `awaiting_picture` from the client, with `active: false`: the visitor took control, but there is no picture yet. Input stays paused. The visitor may already manage the virtual display. Older Hosts treat it as watching.
   - `display_changed` from the Host pauses input for the old layout only. It lasts until the client confirms control with `active: true` or selects a display; the Host sends nothing when it ends.
-  - A client with the optional capability `control_state` (absent means false) sends this after every `welcome` from a Host that accepts input, also when it only watches. Until then, or until it sends accepted input, the Host shows the visit as watching and announces no control. Clients with `desktop_input` are treated the same. The Host assumes that any other client controls from the start. This changes only what the local user sees, not which input is accepted.
+  - A client with the optional capability `control_state` (absent means false) sends this after every `welcome` from a Host that accepts input, also when it only watches. Until then, or until it sends accepted input, the Host shows the visit as watching and announces no control. Clients with `desktop_input` or a negotiated `virtual_display` are treated the same. The Host assumes that any other client controls from the start. The initial control indication does not change which input is accepted. Virtual display requests always require confirmed control.
 
 ### 3. Input Events & State Safety
 

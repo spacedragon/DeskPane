@@ -3,6 +3,7 @@
 use deskpane_i18n as tr;
 use deskpane_protocol::{DisplayMode, VirtualDisplayLayout, VirtualDisplayState, VirtualDisplayStatus};
 
+use super::state::{ControlState, SessionCommand, SessionLifecycle};
 use super::store::VirtualDisplayPreference;
 
 /// Sizes offered in the session panel. The Host accepts any valid mode; the
@@ -63,6 +64,18 @@ pub fn removable(status: Option<&VirtualDisplayStatus>) -> bool {
             // A removal the Host could not finish yet can be asked for again.
             || s.reason.as_deref() == Some(CLEANUP_PENDING)
     })
+}
+
+/// Decide on removal before exit clears the connection and control state.
+pub fn on_exit(
+    session: &mut SessionLifecycle,
+    reason: &'static str,
+    host_allows_changes: bool,
+    status: Option<&VirtualDisplayStatus>,
+) -> (Option<SessionCommand>, bool) {
+    let remove = host_allows_changes && session.host_link.is_connected()
+        && session.desired_control_state == ControlState::Controlling && removable(status);
+    (session.exit_session(reason), remove)
 }
 
 /// Whether the Host currently has an active extended virtual display (capacity 1).
@@ -287,6 +300,25 @@ mod tests {
 
     fn none(state: VirtualDisplayState) -> VirtualDisplayStatus {
         VirtualDisplayStatus { alone: true, ..status(state) }
+    }
+
+    #[test]
+    fn explicit_exit_requests_removal_of_the_only_display_while_in_control() {
+        use crate::model::state::TransportKind;
+        let display = none(VirtualDisplayState::Active);
+        for (control, allowed) in [(true, true), (false, true), (true, false)] {
+            let mut session = SessionLifecycle::new();
+            if control {
+                session.enter_desktop(Some("pc"));
+            } else {
+                session.enter_view_only_with_host(Some("pc"), true);
+            }
+            session.on_host_connected("pc", TransportKind::Iroh);
+            let (cmd, remove) = on_exit(&mut session, "exit", allowed, Some(&display));
+            assert!(matches!(cmd, Some(SessionCommand::DisconnectHost { .. })));
+            assert_eq!(remove, control && allowed);
+            assert_eq!(on_exit(&mut session, "exit", true, Some(&display)), (None, false));
+        }
     }
 
     #[test]

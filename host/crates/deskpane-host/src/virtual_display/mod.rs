@@ -1468,9 +1468,10 @@ impl VirtualDisplays {
     /// Looks until it is certain whether the Host has any display, and returns
     /// what to tell `client` if it has none. A monitor that sleeps can look
     /// unplugged, so `wake` turns the displays on before the answer counts.
-    pub async fn without_display(&self, client: String, wake: impl Fn()) -> Option<VirtualDisplayStatus> {
+    pub async fn without_display(&self, client: String, wake: impl FnOnce()) -> Option<VirtualDisplayStatus> {
         let started = Instant::now();
         let mut since = None;
+        let mut wake = Some(wake);
         while started.elapsed() < LOOK_LIMIT {
             let reader = client.clone();
             let (seen, settle) = self.run(move |m| (m.without_display(&reader), m.settle)).await;
@@ -1478,7 +1479,9 @@ impl VirtualDisplays {
                 Ok(None) => return None,
                 Ok(Some(status)) => {
                     let since = *since.get_or_insert_with(|| {
-                        wake();
+                        if let Some(wake) = wake.take() {
+                            wake();
+                        }
                         Instant::now()
                     });
                     if since.elapsed() >= settle {
