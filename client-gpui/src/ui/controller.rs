@@ -2288,7 +2288,7 @@ impl AppController {
         self.host_client.send_batch(self.input_controller.release_all(reason));
         if remove {
             self.host_client.disconnect_after_sending(WireMessage::v1(
-                MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest { mode: None, layout }),
+                MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest { mode: None, layout, exit: true }),
             ));
         } else {
             self.host_client.disconnect();
@@ -2820,7 +2820,7 @@ impl AppController {
         }
         self.vd_auto_apply_done = true;
         self.host_client.send(WireMessage::v1(MessageBody::VirtualDisplay(
-            deskpane_protocol::VirtualDisplayRequest { mode, layout },
+            deskpane_protocol::VirtualDisplayRequest { mode, layout, exit: false },
         )));
     }
 

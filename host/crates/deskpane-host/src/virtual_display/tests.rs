@@ -1456,36 +1456,6 @@ async fn no_display_is_only_reported_once_it_stays_that_way() {
 }
 
 #[tokio::test]
-async fn the_only_display_goes_at_once_when_its_visitor_leaves_on_purpose() {
-    for wait in [true, false] {
-        let mock = headless();
-        let vd = watched(&mock, Duration::ZERO);
-        let requests = SessionRequests::new(vd.clone(), "mac".into());
-        requests.control(true);
-        assert!(requests.submit(Some(DisplayMode::new(1920, 1080, 60)), VirtualDisplayLayout::Extend));
-        let mut updates = vd.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), updates.wait_for(|u| u.status.state == VirtualDisplayState::Active))
-            .await.unwrap().unwrap();
-        assert!(requests.submit(None, VirtualDisplayLayout::Extend));
-        if wait {
-            // Refused while they look at it.
-            tokio::time::timeout(Duration::from_secs(5), updates.wait_for(|u| {
-                u.status.reason.as_deref() == Some(reason::ONLY_DISPLAY)
-            })).await.unwrap().unwrap();
-            assert!(mock.state().enabled);
-        }
-        drop(requests);
-        for _ in 0..100 {
-            if !mock.state().enabled {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!mock.state().enabled, "waited: {wait}");
-    }
-}
-
-#[tokio::test]
 async fn explicit_remove_before_disconnect_cleans_up_without_waiting_for_grace() {
     let mock = MockBackend::with(|s| s.owned_config = true);
     let mut m = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
@@ -1502,9 +1472,7 @@ async fn explicit_remove_before_disconnect_cleans_up_without_waiting_for_grace()
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(mock.state().enabled);
-    // Queue explicit removal and immediately drop the session (simulating exit right after sending).
-    assert!(session.submit(None, VirtualDisplayLayout::Replace));
-    drop(session);
+    session.exit();
     for _ in 0..100 {
         if !mock.state().enabled {
             break;

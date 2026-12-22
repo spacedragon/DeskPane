@@ -40,6 +40,8 @@ pub struct State {
     pub offered: Vec<DisplayMode>,
     /// DeskPane created the configuration, so `add_mode` may extend it.
     pub owned_config: bool,
+    /// A test can pause the next read and revoke control before it returns.
+    pub block_read: Option<Arc<(tokio::sync::Notify, std::sync::Barrier)>>,
     // Faults.
     pub fail_enable: bool,
     pub never_appears: bool,
@@ -107,6 +109,7 @@ impl Default for State {
             ours: None,
             offered: fallback_modes(),
             owned_config: false,
+            block_read: None,
             fail_enable: false,
             never_appears: false,
             becomes_primary: false,
@@ -240,6 +243,14 @@ impl MockBackend {
         mock
     }
 
+    fn before_read(&self) {
+        let gate = self.state().block_read.take();
+        if let Some(gate) = gate {
+            gate.0.notify_one();
+            gate.1.wait();
+        }
+    }
+
     pub fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap()
     }
@@ -247,6 +258,7 @@ impl MockBackend {
 
 impl Backend for MockBackend {
     fn adapter(&mut self) -> Result<Adapter, Failure> {
+        self.before_read();
         let s = self.state();
         Ok(match s.adapter {
             Adapter::Disabled | Adapter::Enabled if s.enabled => Adapter::Enabled,
@@ -287,6 +299,7 @@ impl Backend for MockBackend {
     }
 
     fn outputs(&mut self) -> Result<Vec<Output>, Failure> {
+        self.before_read();
         let s = self.state();
         let mut all = s.physical.clone();
         all.extend(s.ours.clone());

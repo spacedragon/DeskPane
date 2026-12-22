@@ -1377,6 +1377,7 @@ async fn handle_control_session<S>(
     let mut virtual_id: Option<String> = None;
     // Once per visit, the Host tells a visitor with control that it has no
     // display at all. A visitor who has one, or asked for one, need not know.
+    let mut explicit_exit = false;
     let mut look_for_display = virtual_display.is_some();
     let mut looking: Option<std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>>> = None;
     if let Some(vd) = virtual_display.as_ref() {
@@ -1491,6 +1492,10 @@ async fn handle_control_session<S>(
                                     outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(refused)));
                                     continue;
                                 }
+                                if request.exit && request.mode.is_none() {
+                                    explicit_exit = true;
+                                    break;
+                                }
                                 look_for_display = false;
                                 // Runs apart from this loop, which must keep
                                 // answering heartbeats. The result arrives as an update.
@@ -1509,9 +1514,6 @@ async fn handle_control_session<S>(
                                 // picture has the display, but no input yet.
                                 if state.active || state.reason != "signal_lost" {
                                     display_control = state.active || state.reason == "awaiting_picture";
-                                    if !display_control {
-                                        if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
-                                    }
                                 }
                                 client_control_active = state.active;
                                 control_confirmed = true;
@@ -2004,9 +2006,6 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
-                            if !enabled {
-                                if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
-                            }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             publish_display_control(enabled && display_control);
                             if !enabled {
@@ -2229,9 +2228,10 @@ async fn handle_control_session<S>(
     if released > 0 {
         tracing::info!(session_id = %session_id, released, "released all held inputs on session end");
     }
-    // Removed after the grace period unless the visitor returns. Dropping
-    // the handle does the same when the session ends any other way.
-    drop(virtual_requests);
+    // Only the authenticated final message bypasses reconnect grace.
+    if let Some(requests) = virtual_requests.filter(|_| explicit_exit) {
+        requests.exit();
+    }
 }
 
 /// The user session may not be ready yet, so the caller tries again later.

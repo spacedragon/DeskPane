@@ -612,6 +612,7 @@ mod virtual_display {
         assert_eq!(
             create.body,
             MessageBody::VirtualDisplay(VirtualDisplayRequest {
+                exit: false,
                 mode: Some(DisplayMode::new(3440, 1440, 100)),
                 layout: VirtualDisplayLayout::Extend,
             })
@@ -619,14 +620,16 @@ mod virtual_display {
         let remove = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"replace"}}"#);
         assert_eq!(
             remove.body,
-            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: None, layout: VirtualDisplayLayout::Replace })
+            MessageBody::VirtualDisplay(VirtualDisplayRequest { exit: false, mode: None, layout: VirtualDisplayLayout::Replace })
         );
+        let exit = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"extend","exit":true}}"#);
+        assert!(matches!(exit.body, MessageBody::VirtualDisplay(VirtualDisplayRequest { exit: true, mode: None, .. })));
         let mirror = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"mirror"}}"#);
         assert_ne!(mirror.body, remove.body);
         let replace_only = roundtrip(r#"{"version":1,"type":"virtual_display","payload":{"mode":null,"layout":"replace_only"}}"#);
         assert_eq!(
             replace_only.body,
-            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: None, layout: VirtualDisplayLayout::ReplaceOnly })
+            MessageBody::VirtualDisplay(VirtualDisplayRequest { exit: false, mode: None, layout: VirtualDisplayLayout::ReplaceOnly })
         );
         // Without a layout, the display replaces the main display.
         let plain: WireMessage = serde_json::from_str(r#"{"version":1,"type":"virtual_display","payload":{"mode":null}}"#).unwrap();
@@ -673,7 +676,7 @@ mod virtual_display {
             DisplayMode::new(7680, 4320, 120),
         ] {
             assert!(mode.validate().is_err(), "{mode}");
-            let msg = WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode), layout: VirtualDisplayLayout::Extend }));
+            let msg = WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest { exit: false, mode: Some(mode), layout: VirtualDisplayLayout::Extend }));
             assert!(msg.validate().is_err(), "{mode}");
         }
         for text in ["", "1920x1080", "1920@60", "axb@c", "1920x1080@60.5", "-1920x1080@60"] {
