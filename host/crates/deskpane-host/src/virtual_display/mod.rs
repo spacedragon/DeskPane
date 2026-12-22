@@ -68,6 +68,12 @@ pub const GRACE: Duration = Duration::from_secs(60);
 pub const APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 const RESTORE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_RESTORES: u32 = 5;
+/// How long no display may be seen before the Host says that there is none. A
+/// monitor that was woken up needs a few seconds to report itself again.
+pub const SETTLE: Duration = Duration::from_secs(5);
+const LOOK_INTERVAL: Duration = Duration::from_millis(500);
+/// Without a clear answer by then, the Host says nothing.
+const LOOK_LIMIT: Duration = Duration::from_secs(30);
 /// How soon a removal that failed is tried again.
 pub const CLEANUP_RETRY: Duration = Duration::from_secs(5);
 
@@ -405,8 +411,11 @@ struct Lease {
 
 impl Lease {
     fn controlled(&self) -> bool {
-        self.released.is_none()
-            && self.control.as_ref().is_none_or(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+        self.released.is_none() && self.in_control()
+    }
+
+    fn in_control(&self) -> bool {
+        self.control.as_ref().is_none_or(|c| c.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -447,6 +456,7 @@ pub struct Manager {
     cleanup_retry: Option<Instant>,
     pub grace: Duration,
     pub appear_timeout: Duration,
+    pub settle: Duration,
 }
 
 fn status(state: VirtualDisplayState, reason: Option<&str>) -> VirtualDisplayStatus {
@@ -490,6 +500,7 @@ impl Manager {
             cleanup_retry: None,
             grace: GRACE,
             appear_timeout: APPEAR_TIMEOUT,
+            settle: SETTLE,
         }
     }
 
@@ -527,6 +538,25 @@ impl Manager {
             Ok(Adapter::Disabled | Adapter::Enabled) => status(VirtualDisplayState::Off, None),
             Err(f) => status(VirtualDisplayState::Unavailable, Some(f.reason)),
         }
+    }
+
+    /// What to tell `client` if one fresh reading shows no display at all:
+    /// no monitor on or off, real or of another program, only at most the
+    /// placeholder of Windows. `None` if there is a display.
+    pub fn without_display(&mut self, client: &str) -> Result<Option<VirtualDisplayStatus>, Failure> {
+        let all = self.backend.outputs()?;
+        if !alone(&all) || !self.backend.connected()?.is_empty() {
+            return Ok(None);
+        }
+        let mut s = match &self.lease {
+            // Its visitor left, as there is one at a time. It goes within a
+            // minute unless the next one takes it over.
+            Some(lease) if lease.client != client => status(VirtualDisplayState::Off, None),
+            None if !all.iter().any(|o| o.ours) => self.current(),
+            _ => return Ok(None),
+        };
+        s.alone = true;
+        Ok(Some(s))
     }
 
     /// The display as Windows showed it at the last reading. One that Windows
@@ -1435,6 +1465,37 @@ impl VirtualDisplays {
         self.run(|m| m.current()).await
     }
 
+    /// Looks until it is certain whether the Host has any display, and returns
+    /// what to tell `client` if it has none. A monitor that sleeps can look
+    /// unplugged, so `wake` turns the displays on before the answer counts.
+    pub async fn without_display(&self, client: String, wake: impl Fn()) -> Option<VirtualDisplayStatus> {
+        let started = Instant::now();
+        let mut since = None;
+        while started.elapsed() < LOOK_LIMIT {
+            let reader = client.clone();
+            let (seen, settle) = self.run(move |m| (m.without_display(&reader), m.settle)).await;
+            match seen {
+                Ok(None) => return None,
+                Ok(Some(status)) => {
+                    let since = *since.get_or_insert_with(|| {
+                        wake();
+                        Instant::now()
+                    });
+                    if since.elapsed() >= settle {
+                        tracing::info!("the Host has no display");
+                        return Some(status);
+                    }
+                }
+                Err(f) => {
+                    tracing::debug!("cannot tell whether there is a display: {}", f.detail);
+                    since = None;
+                }
+            }
+            tokio::time::sleep(LOOK_INTERVAL).await;
+        }
+        None
+    }
+
     /// A request that extends the desktop, see `Manager::request`.
     pub async fn request(&self, client: String, mode: Option<DisplayMode>) -> VirtualDisplayStatus {
         let requester = client.clone();
@@ -1467,7 +1528,9 @@ impl VirtualDisplays {
                     return None;
                 }
                 let s = m.request_in(&client, session, mode, layout, Instant::now());
-                if mode.is_none() {
+                // The only display stays while the visitor looks at it, and
+                // goes as soon as they leave.
+                if mode.is_none() && s.reason.as_deref() != Some(reason::ONLY_DISPLAY) {
                     state.remove_requested.store(false, Ordering::SeqCst);
                 }
                 m.watch_control(session, state.control);
@@ -1585,7 +1648,8 @@ pub struct SessionRequests {
     closed: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the session has control, for the manager, see `control`.
     control: Arc<std::sync::atomic::AtomicBool>,
-    /// Set when an explicit removal was queued by this session before exit.
+    /// Set while a removal this session asked for is not done: still queued
+    /// when it ended, or refused because it was the only display.
     remove_requested: Arc<std::sync::atomic::AtomicBool>,
     queue: tokio::sync::mpsc::Sender<(u64, Option<DisplayMode>, VirtualDisplayLayout)>,
     worker: tokio::task::JoinHandle<()>,
@@ -1678,9 +1742,9 @@ impl Drop for SessionRequests {
             if explicit_remove
                 && m.lease
                     .as_ref()
-                    .is_some_and(|l| l.session == session && l.client == client && l.controlled())
+                    .is_some_and(|l| l.session == session && l.client == client && l.in_control())
             {
-                let status = m.request_in(&client, session, None, VirtualDisplayLayout::Extend, Instant::now());
+                let status = m.remove(status(VirtualDisplayState::Off, None));
                 let owner = m.owner().map(str::to_owned);
                 drop(m);
                 vd.publish(owner, Some(client), status);

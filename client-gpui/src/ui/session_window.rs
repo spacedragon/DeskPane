@@ -1948,6 +1948,8 @@ impl Render for SessionWindowView {
         } else if network_selected {
             if host_connecting {
                 tr::starting_video(&host_name)
+            } else if network_active && ctrl.host_without_display() {
+                virtual_display::no_display_note(ctrl.virtual_display.as_ref(), ctrl.can_manage_virtual_display())
             } else if network_active {
                 ctrl.network_video_status_note
                     .clone()

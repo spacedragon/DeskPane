@@ -3,6 +3,8 @@
 use deskpane_i18n as tr;
 use deskpane_protocol::{DisplayMode, VirtualDisplayLayout, VirtualDisplayState, VirtualDisplayStatus};
 
+use super::store::VirtualDisplayPreference;
+
 /// Sizes offered in the session panel. The Host accepts any valid mode; the
 /// panel offers chips so typed keys never compete with keyboard forwarding.
 pub const SIZES: [(u32, u32, &str); 8] = [
@@ -75,6 +77,65 @@ pub fn is_extended(status: Option<&VirtualDisplayStatus>) -> bool {
 /// Whether the Host explicitly reports virtual displays unavailable (missing/foreign/broken driver, etc.).
 pub fn is_unavailable(status: Option<&VirtualDisplayStatus>) -> bool {
     status.is_some_and(|s| s.state == VirtualDisplayState::Unavailable)
+}
+
+/// What a connection does by itself about the virtual display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnConnect {
+    /// Nothing yet: the Host has not said enough, or control is missing.
+    Wait,
+    /// Nothing any more in this connection.
+    Done,
+    /// Ask for the display once, in this layout.
+    Start(VirtualDisplayLayout),
+}
+
+/// The saved switch adds the display in the saved layout. Without it, only a
+/// Host that has made sure that it has no display at all gets one. That one
+/// extends the desktop, so it never turns off a display that appears later.
+pub fn on_connect(
+    status: Option<&VirtualDisplayStatus>,
+    pref: VirtualDisplayPreference,
+    can_manage: bool,
+) -> OnConnect {
+    let Some(status) = status else { return OnConnect::Wait };
+    match status.state {
+        VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => OnConnect::Done,
+        VirtualDisplayState::Off if can_manage && pref.enabled => OnConnect::Start(pref.layout),
+        VirtualDisplayState::Off if can_manage && status.alone => OnConnect::Start(VirtualDisplayLayout::Extend),
+        // A display that is there may be one of an earlier visitor, which
+        // goes soon.
+        VirtualDisplayState::Active | VirtualDisplayState::Starting | VirtualDisplayState::Off => OnConnect::Wait,
+    }
+}
+
+/// Why the Host, which said that it has no display, cannot get one either.
+pub fn no_display_warning(status: &VirtualDisplayStatus) -> Option<String> {
+    (status.alone && is_unavailable(Some(status)))
+        .then(|| format!("{} {}", tr::vd_no_display(), status_line(Some(status))))
+}
+
+/// Shown in place of the picture of a Host that lists no display.
+pub fn no_display_note(status: Option<&VirtualDisplayStatus>, can_manage: bool) -> String {
+    let more = match status.map(|s| s.state) {
+        Some(VirtualDisplayState::Unavailable | VirtualDisplayState::Failed) => status_line(status),
+        Some(VirtualDisplayState::Active) if status.is_some_and(|s| s.reason.is_some()) => status_line(status),
+        Some(VirtualDisplayState::Starting | VirtualDisplayState::Active) => tr::vd_starting().to_owned(),
+        _ if !can_manage => tr::vd_controller_hint().to_owned(),
+        _ => return tr::vd_no_display().to_owned(),
+    };
+    format!("{} {more}", tr::vd_no_display())
+}
+
+/// The layout for a new resolution. A display added without the saved switch
+/// extends the desktop and keeps doing so.
+pub fn layout_for_mode(status: Option<&VirtualDisplayStatus>, pref: VirtualDisplayPreference) -> VirtualDisplayLayout {
+    match status {
+        Some(s) if !pref.enabled && s.reason.is_none() && s.layout == Some(VirtualDisplayLayout::Extend) => {
+            VirtualDisplayLayout::Extend
+        }
+        _ => pref.layout,
+    }
 }
 
 /// Whether the visitor can activate or apply virtual display changes right now.
@@ -222,6 +283,72 @@ mod tests {
             layout: None,
             alone: false,
         }
+    }
+
+    fn none(state: VirtualDisplayState) -> VirtualDisplayStatus {
+        VirtualDisplayStatus { alone: true, ..status(state) }
+    }
+
+    #[test]
+    fn only_a_host_without_any_display_gets_one_by_itself() {
+        use VirtualDisplayLayout::{Extend, Replace};
+        use VirtualDisplayState::{Active, Failed, Off, Starting, Unavailable};
+        let off = VirtualDisplayPreference::default();
+        assert!(!off.enabled && off.layout == Replace);
+        // The Host has not reported yet, or has a display, whatever kind.
+        assert_eq!(on_connect(None, off, true), OnConnect::Wait);
+        assert_eq!(on_connect(Some(&status(Off)), off, true), OnConnect::Wait);
+        // It has none: once there is control, and never over another display.
+        assert_eq!(on_connect(Some(&none(Off)), off, false), OnConnect::Wait);
+        assert_eq!(on_connect(Some(&none(Off)), off, true), OnConnect::Start(Extend));
+        // Never again after a failure, or without a driver.
+        for state in [Unavailable, Failed] {
+            assert_eq!(on_connect(Some(&none(state)), off, true), OnConnect::Done);
+        }
+        // Back within the grace period: the display is still there.
+        for state in [Active, Starting] {
+            assert_eq!(on_connect(Some(&none(state)), off, true), OnConnect::Wait);
+        }
+        // The saved switch works as before, with or without other displays.
+        let on = VirtualDisplayPreference { enabled: true, ..off };
+        assert_eq!(on_connect(Some(&status(Off)), on, true), OnConnect::Start(Replace));
+        assert_eq!(on_connect(Some(&none(Off)), on, true), OnConnect::Start(Replace));
+        assert_eq!(on_connect(Some(&status(Off)), on, false), OnConnect::Wait);
+        assert_eq!(on_connect(Some(&status(Active)), on, true), OnConnect::Wait);
+    }
+
+    #[test]
+    fn a_missing_driver_is_explained_only_if_the_host_has_no_display() {
+        let mut missing = status(VirtualDisplayState::Unavailable);
+        missing.reason = Some("deskpane:vd_driver_missing".into());
+        assert_eq!(no_display_warning(&missing), None);
+        missing.alone = true;
+        let text = no_display_warning(&missing).unwrap();
+        assert!(text.starts_with(tr::vd_no_display()) && text.ends_with(tr::vd_driver_missing()), "{text}");
+        assert_eq!(no_display_note(Some(&missing), true), text);
+        assert_eq!(no_display_warning(&none(VirtualDisplayState::Off)), None);
+    }
+
+    #[test]
+    fn a_host_without_a_picture_says_what_happens() {
+        assert_eq!(no_display_note(None, true), tr::vd_no_display());
+        assert!(no_display_note(None, false).ends_with(tr::vd_controller_hint()));
+        assert!(no_display_note(Some(&status(VirtualDisplayState::Starting)), true).ends_with(tr::vd_starting()));
+    }
+
+    #[test]
+    fn a_new_resolution_does_not_turn_off_a_monitor_next_to_an_added_display() {
+        use VirtualDisplayLayout::{Extend, Mirror, Replace};
+        let pref = VirtualDisplayPreference::default();
+        let mut s = status(VirtualDisplayState::Active);
+        s.layout = Some(Extend);
+        assert_eq!(layout_for_mode(Some(&s), pref), Extend);
+        // The saved switch asks for its own layout, as does a mirror that
+        // had to extend.
+        assert_eq!(layout_for_mode(Some(&s), VirtualDisplayPreference { enabled: true, ..pref }), Replace);
+        s.reason = Some("deskpane:vd_mirror_unavailable".into());
+        assert_eq!(layout_for_mode(Some(&s), VirtualDisplayPreference { layout: Mirror, ..pref }), Mirror);
+        assert_eq!(layout_for_mode(None, pref), Replace);
     }
 
     #[test]

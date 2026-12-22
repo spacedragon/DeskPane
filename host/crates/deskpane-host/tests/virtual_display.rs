@@ -44,6 +44,7 @@ fn host() -> Host {
     let mut manager = Manager::new(Box::new(mock.clone()), Box::new(MemoryLedger::default()));
     manager.grace = Duration::ZERO;
     manager.appear_timeout = Duration::ZERO;
+    manager.settle = Duration::ZERO;
     let vd = VirtualDisplays::new(manager);
     let desktop = Arc::new(MockDesktopBackend::default());
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, None);
@@ -583,6 +584,160 @@ async fn a_host_left_without_any_display_takes_the_next_visitor() {
     };
     assert_eq!(state.displays[0].id, id);
     assert_eq!(state.selected_display_id.as_deref(), Some(id.as_str()));
+}
+
+/// What the client sends when it takes control before there is a picture.
+async fn await_picture(client: &mut DuplexStream) {
+    send(client, MessageBody::ControlState(ControlState { active: false, reason: "awaiting_picture".into() })).await;
+}
+
+/// Everything the Host says about the display within a moment.
+async fn said(client: &mut DuplexStream) -> Vec<VirtualDisplayStatus> {
+    let mut all = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            all.push(status(client, |_| true).await);
+        }
+    })
+    .await;
+    all
+}
+
+fn unplug(host: &Host) {
+    host.mock.state().physical.clear();
+    host.desktop.set_displays(Vec::new());
+}
+
+#[tokio::test]
+async fn a_host_without_a_display_says_so_and_gets_one_before_there_is_a_picture() {
+    let host = host();
+    unplug(&host);
+    let (mut client, task) = connect(&host, true).await;
+    // The first status says nothing about other displays.
+    let first = status(&mut client, |_| true).await;
+    assert!(first.state == VirtualDisplayState::Off && !first.alone, "{first:?}");
+    await_picture(&mut client).await;
+    let none = status(&mut client, |s| s.alone).await;
+    assert_eq!(none.state, VirtualDisplayState::Off);
+    assert_eq!(host.desktop.wakes(), 1);
+
+    let mode = DisplayMode::new(2560, 1440, 120);
+    request(&mut client, Some(mode)).await;
+    let s = status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
+    assert!(s.actual.unwrap().matches(&mode));
+    let id = s.display_id.unwrap();
+    host.desktop.set_displays(vec![deskpane_protocol::DisplayInfo {
+        id: id.clone(),
+        name: "DeskPane Virtual Display".into(),
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        dpi_scale: 1.0,
+        is_primary: true,
+    }]);
+    next(&mut client, |b| {
+        matches!(b, MessageBody::DisplayState(d) if d.selected_display_id.as_deref() == Some(id.as_str()))
+    })
+    .await;
+
+    // A monitor comes on: both stay, and the picture stays on this one.
+    let monitor = deskpane_host::virtual_display::mock::State::default().physical;
+    host.mock.state().physical = monitor.clone();
+    host.vd.tick().await;
+    let s = status(&mut client, |s| s.state == VirtualDisplayState::Active && !s.alone).await;
+    assert_eq!(s.display_id.as_deref(), Some(id.as_str()));
+    assert!(host.mock.state().physical == monitor && host.mock.state().off.is_empty());
+
+    // Removing it now works, and the Host does not mention it again, also
+    // when the monitor goes.
+    request(&mut client, None).await;
+    status(&mut client, |s| s.state == VirtualDisplayState::Off).await;
+    unplug(&host);
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+    assert_eq!(host.mock.state().toggles, [true, false]);
+    drop(client);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_host_with_any_display_says_nothing() {
+    // One monitor, or only the display of another program.
+    for path in [None, Some(r"\\?\DISPLAY#GVD0000#1&2a3b4c5d&0&UID256")] {
+        let host = host();
+        if let Some(path) = path {
+            host.mock.state().physical[0].device_path = path.into();
+        }
+        let (mut client, _task) = connect(&host, true).await;
+        take_control(&mut client).await;
+        assert!(said(&mut client).await.iter().all(|s| !s.alone));
+        assert_eq!(host.desktop.wakes(), 0);
+        // It goes during the visit: that is not what the visitor came with.
+        unplug(&host);
+        assert!(said(&mut client).await.is_empty());
+        assert!(host.mock.state().toggles.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_watching_visitor_neither_learns_of_it_nor_wakes_or_starts_anything() {
+    let host = host();
+    unplug(&host);
+    let (mut client, _task) = connect(&host, true).await;
+    for reason in ["user_toggle", "signal_lost"] {
+        send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: reason.into() })).await;
+    }
+    assert!(said(&mut client).await.iter().all(|s| !s.alone));
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    let refused = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
+    assert_eq!(refused.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
+    assert!(host.desktop.wakes() == 0 && host.mock.state().toggles.is_empty());
+    // Taking control later in the visit is soon enough.
+    await_picture(&mut client).await;
+    status(&mut client, |s| s.alone).await;
+}
+
+#[tokio::test]
+async fn without_a_driver_or_after_a_failed_start_it_is_said_once() {
+    let host = host();
+    unplug(&host);
+    host.mock.state().adapter = deskpane_host::virtual_display::Adapter::Missing;
+    let (mut client, _task) = connect(&host, true).await;
+    await_picture(&mut client).await;
+    let none: Vec<_> = said(&mut client).await.into_iter().filter(|s| s.alone).collect();
+    assert_eq!(none.len(), 1, "{none:?}");
+    assert_eq!(none[0].state, VirtualDisplayState::Unavailable);
+    assert_eq!(none[0].reason.as_deref(), Some(reason::DRIVER_MISSING));
+
+    let host = self::host();
+    unplug(&host);
+    host.mock.state().fail_enable = true;
+    let (mut client, _task) = connect(&host, true).await;
+    await_picture(&mut client).await;
+    status(&mut client, |s| s.alone).await;
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    let failed = status(&mut client, |s| s.state == VirtualDisplayState::Failed).await;
+    assert!(!failed.alone);
+    assert!(said(&mut client).await.is_empty());
+    assert_eq!(host.mock.state().toggles.iter().filter(|on| **on).count(), 1);
+}
+
+#[tokio::test]
+async fn a_reconnect_within_the_grace_period_finds_the_display_and_starts_no_other() {
+    let host = host();
+    unplug(&host);
+    let (mut client, task) = connect(&host, true).await;
+    await_picture(&mut client).await;
+    status(&mut client, |s| s.alone).await;
+    request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
+    let id = status(&mut client, |s| s.state == VirtualDisplayState::Active).await.display_id;
+    drop(client);
+    task.await.unwrap();
+    let (mut client, _task) = connect(&host, true).await;
+    await_picture(&mut client).await;
+    let all = said(&mut client).await;
+    assert!(all.iter().all(|s| s.state == VirtualDisplayState::Active && s.display_id == id), "{all:?}");
+    assert_eq!(host.mock.state().toggles, [true]);
 }
 
 #[tokio::test]

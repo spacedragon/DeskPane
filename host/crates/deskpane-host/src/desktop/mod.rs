@@ -25,6 +25,8 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String>;
+    /// Turns on displays that only sleep, as any input of the visitor would.
+    fn wake_displays(&self) {}
     fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String>;
     fn inject_mouse_move(&self, point: VirtualPoint) -> Result<(), String>;
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), String>;
