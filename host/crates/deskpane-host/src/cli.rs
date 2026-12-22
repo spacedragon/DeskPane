@@ -135,12 +135,13 @@ async fn set_terminal_access(runtime: &HostRuntime, access: DeviceAccess, client
 
 #[tokio::main]
 pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    let (writer, _log_guard) = crate::logging::start(std::io::stderr())?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(move || writer.clone())
         .init();
 
     let cli = Cli::parse_from(args);

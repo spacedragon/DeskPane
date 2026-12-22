@@ -3,9 +3,11 @@ mod rate;
 mod software_chain_tests;
 #[cfg(test)]
 mod link_tests;
+#[cfg(test)]
+mod logging_tests;
 use deskpane_media_win::{
     encode::Recovery,
-    pipeline::{key_limit, RecoveryControl, MAX_FPS, MIN_FPS},
+    pipeline::{key_limit, monotonic_us, RecoveryControl, MAX_FPS, MIN_FPS},
     EncodedVideoFrame,
 };
 
@@ -1399,6 +1401,8 @@ impl VideoSink {
                     g.repair = Some(r);
                 }
                 let is_idr = frame.is_idr;
+                tracing::trace!(target: "video_timing", epoch = g.epoch, seq = g.seq,
+                    capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(), "enqueue");
                 let queued = Queued {
                     _release: release,
                     ticket: g.ticket,
@@ -1798,6 +1802,8 @@ impl ActiveVideoStream {
                 let outcome = if !fits() || at.elapsed() >= budget {
                     None
                 } else {
+                    tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+                        queued_us, queue_us, yielded, pace, "send_admission");
                     Some(
                         send_media_uni_frame_tracked(
                             &conn,
@@ -1816,6 +1822,8 @@ impl ActiveVideoStream {
                 };
 
                 let end = Instant::now();
+                tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+                    attempted = outcome.is_some(), "send_return");
                 let mut g = shared.lock().unwrap();
                 g.active_send_cancel = None;
                 g.set_paced_media(false);

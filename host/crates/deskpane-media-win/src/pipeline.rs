@@ -12,6 +12,13 @@ mod cadence;
 pub mod quality;
 pub use budget::Budget as EncodeBudget;
 pub use cadence::{programmed_bps, rates, Cadence, Sampler, MAX_FPS, MIN_FPS};
+
+/// Shared process-relative clock for capture, transport and log diagnostics.
+pub fn monotonic_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
 /// Largest random-access unit at 45 Mbps. An encoder spends more on a key when
 /// its rate rises, and the faster path carries it in the same time.
 pub const KEY_LIMIT: usize = 1_200_000;
@@ -355,6 +362,8 @@ fn run_windows_display_pipeline<F>(
                         sampler.wait(before).map_or(33, |w| w.as_micros().div_ceil(1000) as u32)
                             .min((1000 / cadence.fps()).clamp(4, 33))
                     };
+                    tracing::trace!(target: "video_timing", stream_id = config.stream_id,
+                        mono_us = monotonic_us(), "capture_start");
                     let mut fresh = capture.acquire_frame(timeout).map_err(|e| {
                         media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
                         e.to_string()
@@ -536,6 +545,11 @@ fn run_windows_display_pipeline<F>(
                         None => encoder.drain_ready().map_err(|e| e.to_string())?,
                     };
                     let encode_us = encode.elapsed().as_micros() as u64;
+                    if let Some(frame) = frames.first() {
+                        tracing::trace!(target: "video_timing", stream_id = config.stream_id,
+                            capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(),
+                            encode_us, "encode_return");
+                    }
                     // The software fallback takes the newest image when it is
                     // done and thereby already runs at the rate it can reach.
                     // Forced keys (startup, restarts, recovery) are naturally
