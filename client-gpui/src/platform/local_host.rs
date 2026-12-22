@@ -157,6 +157,70 @@ impl LocalHostControl {
         elevate(&task.role().argument())
     }
 
+    /// The virtual display driver on this computer, or `None` where the
+    /// application cannot offer it.
+    pub fn display_driver(&self) -> Option<deskpane_host::display_driver::Detection> {
+        #[cfg(windows)]
+        if !Self::isolated() {
+            return deskpane_host::display_driver::windows::detect().ok();
+        }
+        None
+    }
+
+    /// Whether this computer may get the driver: Windows for x64, read from
+    /// the system rather than this process, which runs emulated on ARM.
+    pub fn display_driver_support(&self) -> Result<(), deskpane_host::display_driver::Outcome> {
+        #[cfg(windows)]
+        return deskpane_host::display_driver::windows::platform();
+        #[cfg(not(windows))]
+        Ok(())
+    }
+
+    /// Downloads, checks and installs the pinned driver release. Opens the
+    /// Windows prompts and returns when they are done.
+    pub fn install_display_driver(
+        &self,
+        step: &mut dyn FnMut(deskpane_host::display_driver::fetch::Step),
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> deskpane_host::display_driver::Outcome {
+        use deskpane_host::display_driver::Outcome;
+        if Self::isolated() || !matches!(self.owner(), HostOwner::Service(_)) {
+            return Outcome::ServiceRequired;
+        }
+        #[cfg(windows)]
+        return deskpane_host::display_driver::windows::download_and_install(step, cancel);
+        #[cfg(not(windows))]
+        {
+            let _ = (step, cancel);
+            Outcome::Failed
+        }
+    }
+
+    /// Records DeskPane's marked adapter again after the service lost the
+    /// record. Changes no device, package or configuration.
+    pub fn repair_display_driver(&self) -> deskpane_host::display_driver::Outcome {
+        use deskpane_host::display_driver::Outcome;
+        if Self::isolated() || !matches!(self.owner(), HostOwner::Service(_)) {
+            return Outcome::ServiceRequired;
+        }
+        #[cfg(windows)]
+        return deskpane_host::display_driver::windows::repair_installed();
+        #[cfg(not(windows))]
+        Outcome::Failed
+    }
+
+    /// Adds DeskPane's adapter on a driver another program installed.
+    pub fn reuse_display_driver(&self) -> deskpane_host::display_driver::Outcome {
+        use deskpane_host::display_driver::Outcome;
+        if Self::isolated() || !matches!(self.owner(), HostOwner::Service(_)) {
+            return Outcome::ServiceRequired;
+        }
+        #[cfg(windows)]
+        return deskpane_host::display_driver::windows::reuse_installed();
+        #[cfg(not(windows))]
+        Outcome::Failed
+    }
+
     /// Makes this computer reachable while the application runs.
     pub fn start_application(&self) -> io::Result<()> {
         match self.owner() {

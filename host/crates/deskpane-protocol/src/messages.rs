@@ -80,6 +80,9 @@ impl WireMessage {
             MessageBody::TerminalResize(resize) => {
                 validate_terminal_size(resize.cols, resize.rows)?;
             }
+            MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode), .. }) => {
+                mode.validate()?;
+            }
             _ => {}
         }
 
@@ -127,6 +130,8 @@ pub enum MessageBody {
     TerminalClose(TerminalClose),
     TerminalOutput(TerminalOutput),
     TerminalExit(TerminalExit),
+    VirtualDisplay(VirtualDisplayRequest),
+    VirtualDisplayStatus(VirtualDisplayStatus),
     Error(ErrorMessage),
 }
 
@@ -220,6 +225,9 @@ pub struct Capabilities {
     /// The client reports its mode after `welcome`, also when it only watches.
     #[serde(default, skip_serializing_if = "is_false")]
     pub control_state: bool,
+    /// The Host can add a dedicated extended display for this visit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub virtual_display: bool,
 }
 
 impl Default for Capabilities {
@@ -245,6 +253,7 @@ impl Default for Capabilities {
             terminal: false,
             diagnostic_ids: false,
             control_state: false,
+            virtual_display: false,
         }
     }
 }
@@ -841,6 +850,162 @@ pub struct TerminalExit {
     pub session_id: String,
     pub exit_code: Option<i32>,
     pub reason: String,
+}
+
+/// A display mode as requested by a client. `refresh_hz` is the refresh rate
+/// of the display, not the frame rate of the network stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+impl DisplayMode {
+    pub const MIN_WIDTH: u32 = 640;
+    pub const MIN_HEIGHT: u32 = 480;
+    pub const MAX_WIDTH: u32 = 7680;
+    pub const MAX_HEIGHT: u32 = 4320;
+    pub const MIN_REFRESH_HZ: u32 = 24;
+    pub const MAX_REFRESH_HZ: u32 = 240;
+    /// Pixel rate of 7680x4320 at 60 Hz, which also covers 3840x2160 at 240 Hz.
+    pub const MAX_PIXELS_PER_SECOND: u64 = 7680 * 4320 * 60;
+
+    pub const fn new(width: u32, height: u32, refresh_hz: u32) -> Self {
+        Self { width, height, refresh_hz }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(Self::MIN_WIDTH..=Self::MAX_WIDTH).contains(&self.width)
+            || !(Self::MIN_HEIGHT..=Self::MAX_HEIGHT).contains(&self.height)
+        {
+            return Err(format!(
+                "display size must be {}..={} by {}..={} pixels",
+                Self::MIN_WIDTH, Self::MAX_WIDTH, Self::MIN_HEIGHT, Self::MAX_HEIGHT
+            ));
+        }
+        if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
+            return Err("display width and height must be even".into());
+        }
+        if !(Self::MIN_REFRESH_HZ..=Self::MAX_REFRESH_HZ).contains(&self.refresh_hz) {
+            return Err(format!(
+                "display refresh rate must be {}..={} Hz",
+                Self::MIN_REFRESH_HZ, Self::MAX_REFRESH_HZ
+            ));
+        }
+        let rate = u64::from(self.width) * u64::from(self.height) * u64::from(self.refresh_hz);
+        if rate > Self::MAX_PIXELS_PER_SECOND {
+            return Err("display pixel rate is too high".into());
+        }
+        Ok(())
+    }
+
+    /// Parses `2560x1440@120`, also with `×` and spaces.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let text = text.to_ascii_lowercase().replace('×', "x");
+        let (size, hz) = text.split_once('@')?;
+        let hz = hz.strip_suffix("hz").unwrap_or(hz);
+        let (w, h) = size.split_once('x')?;
+        let mode = Self::new(w.parse().ok()?, h.parse().ok()?, hz.parse().ok()?);
+        mode.validate().ok().map(|()| mode)
+    }
+}
+
+impl std::fmt::Display for DisplayMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{}@{}", self.width, self.height, self.refresh_hz)
+    }
+}
+
+/// The mode the Host actually reads back. The refresh rate is exact, so
+/// 59.94 Hz appears as 59940 millihertz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActualDisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_millihz: u32,
+}
+
+impl ActualDisplayMode {
+    /// Whole hertz when the rate is within 0.5 Hz of the request.
+    pub fn matches(&self, requested: &DisplayMode) -> bool {
+        self.width == requested.width
+            && self.height == requested.height
+            && self.refresh_millihz.abs_diff(requested.refresh_hz * 1000) < 500
+    }
+}
+
+/// Client request for the virtual display of this visit. `Some` adds the
+/// display or changes its mode or layout, `None` removes it. Only the client
+/// with control may send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDisplayRequest {
+    pub mode: Option<DisplayMode>,
+    #[serde(default)]
+    pub layout: VirtualDisplayLayout,
+}
+
+/// How the virtual display joins the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualDisplayLayout {
+    /// Replaces the original main display: mirrors it when it supports the
+    /// exact requested mode, otherwise temporarily turns it off while the
+    /// virtual display becomes main at the requested mode. Never silently
+    /// downgrades or switches to extend.
+    #[default]
+    Replace,
+    /// Always temporarily turns off the original main display and runs the
+    /// virtual display as main at the requested mode, leaving unrelated
+    /// displays untouched.
+    ReplaceOnly,
+    /// Shows the same picture as the main display, which gets the requested
+    /// mode, or the closest shared mode it supports, for the visit.
+    Mirror,
+    /// Extends the desktop as one more display in the requested mode.
+    Extend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualDisplayState {
+    /// The Host cannot add a display now. `reason` explains why.
+    Unavailable,
+    /// No display of this visit exists.
+    Off,
+    /// The display is being added or its mode changed.
+    Starting,
+    /// The display exists and is selected for streaming.
+    Active,
+    /// The last request failed. Any display of the visit was removed or kept
+    /// in its previous mode, see `actual`.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDisplayStatus {
+    pub state: VirtualDisplayState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<DisplayMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<ActualDisplayMode>,
+    /// Current display ID. It can change after the display reappears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    /// Stable diagnostic ID, see `diagnostic_ids`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Modes the display offers now. Empty when unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<DisplayMode>,
+    /// How the display is part of the desktop now, while it is on the desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<VirtualDisplayLayout>,
+    /// No other monitor is connected: there is nothing to replace or mirror,
+    /// and the virtual display is used on its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub alone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

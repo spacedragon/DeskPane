@@ -267,6 +267,8 @@ pub struct HostRuntime {
     pub video_stream_provider: Option<Arc<dyn VideoStreamProvider>>,
     pub scene_source: Option<fn() -> Result<crate::scene::Source, String>>,
     pub audio_stream_provider: Option<Arc<dyn AudioStreamProvider>>,
+    /// Service only: the dedicated display of the visitor with control.
+    pub virtual_display: Option<Arc<crate::virtual_display::VirtualDisplays>>,
     pub gamepad_source: Option<crate::gamepad::Open>,
     /// Lock it after `state`, never the other way round.
     pub(crate) gamepad: std::sync::Mutex<crate::gamepad::Pad>,
@@ -313,6 +315,7 @@ impl HostRuntime {
             #[cfg(not(windows))]
             scene_source: None,
             audio_stream_provider: default_audio_stream_provider(),
+            virtual_display: None,
             gamepad_source: crate::gamepad::source(),
             gamepad: Default::default(),
             #[cfg(target_os = "linux")]
@@ -1220,6 +1223,10 @@ async fn handle_control_session<S>(
         hello.capabilities.pcm_s16le && hello.capabilities.audio_stream && supports_audio_stream;
     let host_scene =
         hello.capabilities.host_scene && video_policy && runtime.scene_source.is_some();
+    let virtual_display = runtime
+        .virtual_display
+        .clone()
+        .filter(|_| hello.capabilities.virtual_display && supports_desktop_input);
     let mut preferences = (host_scene && hello.capabilities.app_scene)
         .then(|| crate::scene::Preferences::load(&runtime.store, &hello.client_id))
         .and_then(|loaded| {
@@ -1262,6 +1269,7 @@ async fn handle_control_session<S>(
         terminal: false,
         diagnostic_ids,
         control_state: false,
+        virtual_display: virtual_display.is_some(),
     };
 
     clipboard_enabled &= supports_clipboard;
@@ -1323,12 +1331,38 @@ async fn handle_control_session<S>(
     // Older ones may never report, so they count as controlling at once.
     let mut control_confirmed =
         !(hello.capabilities.control_state || hello.capabilities.desktop_input);
+    // Ordered, bounded, and void once control ends. Dropping it on any exit,
+    // including errors and cancellation, starts the display's grace period.
+    // Created before the resume below, so a session cancelled while resuming
+    // still gives the display back.
+    let virtual_requests = virtual_display
+        .as_ref()
+        .map(|vd| crate::virtual_display::SessionRequests::new(vd.clone(), hello.client_id.clone()));
     let publish_control = |active| {
         if let Some(session) = runtime.desktop_session.lock().unwrap().as_mut() {
             session.control(active, Instant::now());
         }
     };
+    // The virtual display belongs to the visitor in control, also while input
+    // pauses because the displays change or the picture restarts, which the
+    // display itself may cause. Its mode is only restored during that time.
+    let publish_display_control = |active| {
+        if let Some(q) = virtual_requests.as_ref() {
+            q.control(active);
+        }
+    };
+    // Input pauses while the displays change, so that a moved or resized
+    // display never receives input meant for the old layout. The visitor
+    // keeps control of the virtual display meanwhile: the change may be the
+    // virtual display itself, or a monitor coming back next to it.
+    let pause_input_for_display_change = || {
+        if let Some(session) = runtime.desktop_session.lock().unwrap().as_mut() {
+            session.control(false, Instant::now());
+        }
+    };
+    let mut display_control = control_confirmed;
     publish_control(host_control_enabled && control_confirmed);
+    publish_display_control(host_control_enabled && display_control);
     let mut control_paused_for_display_change = false;
     let mut last_activity = Instant::now();
 
@@ -1337,6 +1371,46 @@ async fn handle_control_session<S>(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut display_poll = tokio::time::interval(Duration::from_secs(2));
 
+    // The dedicated display survives a reconnect within its grace period.
+    let mut virtual_updates = virtual_display.as_ref().map(|vd| vd.subscribe());
+    let mut virtual_id: Option<String> = None;
+    if let Some(vd) = virtual_display.as_ref() {
+        let resumed = match virtual_requests.as_ref() {
+            Some(q) => q.resume().await,
+            None => None,
+        };
+        let status = match resumed {
+            Some(kept) => kept,
+            None => vd.current().await,
+        };
+        if let Some(updates) = virtual_updates.as_mut() {
+            updates.borrow_and_update();
+        }
+        if status.state == deskpane_protocol::VirtualDisplayState::Active {
+            if let Some(id) = status.display_id.clone() {
+                let mut changed = false;
+                if let Ok(latest) = desktop.list_displays() {
+                    changed = latest != displays;
+                    displays = latest;
+                }
+                if displays.iter().any(|d| d.id == id) {
+                    selected_display_id = Some(id.clone());
+                    changed = true;
+                }
+                if changed {
+                    selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
+                    layout_revision += 1;
+                    outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
+                        displays: displays.clone(),
+                        selected_display_id: selected_display_id.clone(),
+                        layout_revision,
+                    })));
+                }
+                virtual_id = Some(id);
+            }
+        }
+        outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
+    }
     let (reader, mut writer) = tokio::io::split(stream);
     let next = deskpane_protocol::framing::read_next(reader);
     tokio::pin!(next);
@@ -1387,10 +1461,47 @@ async fn handle_control_session<S>(
                                     })));
                                 }
                             }
+                            MessageBody::VirtualDisplay(request) => {
+                                let Some(vd) = virtual_display.as_ref() else {
+                                    outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
+                                        code: ErrorCode::Unsupported,
+                                        message: diagnostic(crate::virtual_display::reason::SERVICE_REQUIRED),
+                                        fatal: false,
+                                    })));
+                                    continue;
+                                };
+                                // Only the visitor with control may change displays.
+                                if !(host_control_enabled && display_control) {
+                                    let mut refused = vd.subscribe().borrow().status.clone();
+                                    refused.state = deskpane_protocol::VirtualDisplayState::Failed;
+                                    refused.requested = request.mode;
+                                    refused.reason = Some(diagnostic(crate::virtual_display::reason::CONTROLLER_ONLY));
+                                    outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(refused)));
+                                    continue;
+                                }
+                                // Runs apart from this loop, which must keep
+                                // answering heartbeats. The result arrives as an update.
+                                if !virtual_requests.as_ref().is_some_and(|q| q.submit(request.mode, request.layout)) {
+                                    let mut busy = vd.subscribe().borrow().status.clone();
+                                    busy.state = deskpane_protocol::VirtualDisplayState::Failed;
+                                    busy.requested = request.mode;
+                                    busy.reason = Some(diagnostic(crate::virtual_display::reason::BUSY));
+                                    outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(busy)));
+                                }
+                            }
                             MessageBody::ControlState(state) => {
+                                // A picture that stops takes no control away,
+                                // and gives a watching visitor none.
+                                if state.active || state.reason != "signal_lost" {
+                                    display_control = state.active;
+                                    if !display_control {
+                                        if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
+                                    }
+                                }
                                 client_control_active = state.active;
                                 control_confirmed = true;
                                 publish_control(host_control_enabled && state.active);
+                                publish_display_control(host_control_enabled && display_control);
                                 if state.active {
                                     control_paused_for_display_change = false;
                                 } else {
@@ -1443,7 +1554,9 @@ async fn handle_control_session<S>(
                                     // Input must never pass as watching.
                                     if !control_confirmed {
                                         control_confirmed = true;
+                                        display_control = true;
                                         publish_control(true);
+                                        publish_display_control(true);
                                     }
                                     let began = Instant::now();
                                     let target = selected_display_id
@@ -1876,7 +1989,11 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
+                            if !enabled {
+                                if let Some(q) = virtual_requests.as_ref() { q.invalidate(); }
+                            }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
+                            publish_display_control(enabled && display_control);
                             if !enabled {
                                 slot_guard.release_input();
                             }
@@ -1922,7 +2039,7 @@ async fn handle_control_session<S>(
                                     selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
                                     layout_revision += 1;
                                     control_paused_for_display_change = true;
-                                    publish_control(false);
+                                    pause_input_for_display_change();
                                     slot_guard.retire_input();
                                     outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                                         active: false,
@@ -1942,14 +2059,62 @@ async fn handle_control_session<S>(
                     break;
                 }
             }
+            Some(update) = async {
+                match virtual_updates.as_mut() {
+                    Some(rx) => rx.changed().await.ok().map(|()| rx.borrow_and_update().clone()),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !update.concerns(&hello.client_id) { continue; }
+                let mut status = update.status;
+                let mine = update.owner.as_deref() == Some(hello.client_id.as_str());
+                if mine && status.state == deskpane_protocol::VirtualDisplayState::Active {
+                    if let Some(id) = status.display_id.clone() {
+                        // A new mode changes the list although the display keeps
+                        // its name. Whoever takes in a list also reports it: the
+                        // poll below only sees what changed since.
+                        let mut changed = false;
+                        if let Ok(latest) = desktop.list_displays() {
+                            changed = latest != displays;
+                            displays = latest;
+                        }
+                        if displays.iter().any(|d| d.id == id) && selected_display_id.as_deref() != Some(&id) {
+                            // Follow the display, also after Windows renamed it.
+                            selected_display_id = Some(id.clone());
+                            changed = true;
+                        }
+                        if changed {
+                            selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
+                            layout_revision += 1;
+                            slot_guard.retire_input();
+                            outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
+                                displays: displays.clone(),
+                                selected_display_id: selected_display_id.clone(),
+                                layout_revision,
+                            })));
+                        }
+                        virtual_id = Some(id);
+                    }
+                } else if mine || update.owner.is_none() {
+                    virtual_id = None;
+                }
+                if let Some(reason) = status.reason.take() {
+                    status.reason = Some(session_diagnostic(reason.as_str(), diagnostic_ids).to_owned());
+                }
+                outbound.push(WireMessage::v1(MessageBody::VirtualDisplayStatus(status)));
+            }
             _ = display_poll.tick() => {
                 if let Ok(latest) = desktop.list_displays() {
                     if latest != displays {
                         displays = latest;
-                        selected_display_id = resolve_selected_display_id(&displays, selected_display_id.as_deref());
+                        let preferred = selected_display_id
+                            .clone()
+                            .filter(|id| displays.iter().any(|d| &d.id == id))
+                            .or_else(|| virtual_id.clone());
+                        selected_display_id = resolve_selected_display_id(&displays, preferred.as_deref());
                         layout_revision += 1;
                         control_paused_for_display_change = true;
-                        publish_control(false);
+                        pause_input_for_display_change();
                         slot_guard.retire_input();
                         outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
                             active: false,
@@ -2035,6 +2200,9 @@ async fn handle_control_session<S>(
     if released > 0 {
         tracing::info!(session_id = %session_id, released, "released all held inputs on session end");
     }
+    // Removed after the grace period unless the visitor returns. Dropping
+    // the handle does the same when the session ends any other way.
+    drop(virtual_requests);
 }
 
 /// The user session may not be ready yet, so the caller tries again later.

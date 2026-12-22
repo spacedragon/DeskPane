@@ -703,6 +703,10 @@ message!(remote_paused_input(reason: Display),
     "The remote side paused keyboard and mouse control ({reason})",
     "远端暂停了键鼠控制 ({reason})",
     "遠端暫停了鍵盤與滑鼠控制（{reason}）");
+message!(displays_changed_input_paused,
+    "The displays on the Host changed. Click the picture if keyboard and mouse do not resume.",
+    "主机的屏幕发生变化。如果键鼠没有自动恢复，请点击画面。",
+    "主機的螢幕發生變化。如果鍵盤與滑鼠沒有自動恢復，請點擊畫面。");
 message!(update_host_for_control,
     "Update the Host before using control with network video",
     "请更新主机端后再使用网络画面控制",
@@ -3162,3 +3166,294 @@ message!(language_applied,
     "Saved",
     "已保存",
     "已儲存");
+// Virtual display: session diagnostics sent by the Host.
+message!(vd_driver_missing,
+    "The virtual display driver is not installed on the Host. Install it under Remote access on that computer.",
+    "主机尚未安装虚拟副屏驱动。请在那台电脑的“本机被控”中安装。",
+    "主機尚未安裝虛擬副螢幕驅動程式。請在那台電腦的「本機受控」中安裝。");
+message!(vd_driver_foreign,
+    "Another app on the Host set up the virtual display driver. To use it, choose “Use the installed driver” under Remote access on the Host.",
+    "主机上的其他程序已安装虚拟副屏驱动。如需使用，请在主机的“本机被控”中选择“使用已安装的驱动”。",
+    "主機上的其他程式已安裝虛擬副螢幕驅動程式。如需使用，請在主機的「本機受控」中選擇「使用已安裝的驅動程式」。");
+message!(vd_driver_broken,
+    "The virtual display driver on the Host reports a problem. Install it again on that computer.",
+    "主机上的虚拟副屏驱动有问题，请在那台电脑上重新安装。",
+    "主機上的虛擬副螢幕驅動程式發生問題，請在那台電腦上重新安裝。");
+message!(vd_service_required,
+    "Virtual displays need DeskPane installed as a system service on the Host.",
+    "虚拟副屏需要主机将 DeskPane 安装为系统服务。",
+    "虛擬副螢幕需要主機將 DeskPane 安裝為系統服務。");
+message!(vd_controller_only,
+    "Only the visitor with keyboard and mouse control can change the virtual display.",
+    "只有拥有键鼠控制的访问者才能更改虚拟副屏。",
+    "只有擁有鍵盤與滑鼠控制的訪客才能變更虛擬副螢幕。");
+message!(vd_mode_unsupported,
+    "The virtual display on the Host does not offer this resolution and refresh rate. Nothing was substituted.",
+    "主机的虚拟副屏不支持此分辨率和刷新率，未改用其他模式。",
+    "主機的虛擬副螢幕不支援此解析度與更新率。");
+message!(vd_mode_failed,
+    "Windows did not apply this resolution and refresh rate.",
+    "Windows 未能应用此分辨率和刷新率。",
+    "Windows 未能套用此解析度與更新率。");
+message!(vd_mirror_unavailable,
+    "Windows could not mirror the main display without changing it, so the virtual display extends the desktop instead.",
+    "Windows 无法在不改动主屏的情况下复制主屏，虚拟副屏已改为扩展桌面。",
+    "Windows 無法在不變更主螢幕的情況下複製主螢幕，虛擬副螢幕已改為延伸桌面。");
+message!(vd_restore_failed,
+    "Mirroring changed another display and Windows did not restore it completely. Check the display settings on the Host. The virtual display extends the desktop.",
+    "复制时其他屏幕的设置被改动，Windows 未能完全恢复。请检查主机的显示设置。虚拟副屏已改为扩展桌面。",
+    "複製時其他螢幕的設定遭到變更，Windows 未能完全恢復。請檢查主機的顯示設定。虛擬副螢幕已改為延伸桌面。");
+message!(vd_timeout,
+    "The virtual display did not appear in time.",
+    "虚拟副屏未能及时出现。",
+    "虛擬副螢幕未能及時出現。");
+message!(vd_detached,
+    "Windows took the virtual display off the desktop. It stays added and shows again when Windows puts it back.",
+    "Windows 已将虚拟副屏从桌面撤下。副屏仍保留，Windows 重新显示时即恢复。",
+    "Windows 已將虛擬副螢幕從桌面撤下。副螢幕仍保留，Windows 重新顯示時即恢復。");
+message!(vd_in_use,
+    "The virtual display adapter was turned on outside DeskPane, so DeskPane does not use it.",
+    "虚拟副屏适配器已在 DeskPane 之外被启用，DeskPane 不会使用它。",
+    "虛擬副螢幕介面卡已在 DeskPane 之外啟用，DeskPane 不會使用它。");
+message!(vd_busy,
+    "Several display changes are still waiting. Try again in a moment.",
+    "还有多项副屏更改在等待处理，请稍后再试。",
+    "還有多項副螢幕變更在等待處理，請稍後再試。");
+message!(vd_cleanup_pending,
+    "The virtual display could not be removed yet. DeskPane keeps trying, or remove it again.",
+    "副屏暂时无法移除。DeskPane 会继续重试，你也可以再次移除。",
+    "副螢幕暫時無法移除。DeskPane 會繼續重試，你也可以再次移除。");
+message!(vd_only_display,
+    "This is the only display of the host, so it was not removed: the host would show nothing. Connect a monitor to the host first, or disconnect: the display is removed a minute later.",
+    "这是主机唯一的显示器，移除后主机将没有任何画面，因此未移除。请先为主机接上显示器，或断开连接：一分钟后副屏会自动移除。",
+    "這是主機唯一的顯示器，移除後主機將沒有任何畫面，因此未移除。請先為主機接上顯示器，或中斷連線：一分鐘後副螢幕會自動移除。");
+message!(vd_failed,
+    "The virtual display could not be changed.",
+    "无法更改虚拟副屏。",
+    "無法變更虛擬副螢幕。");
+// Virtual display: session controls.
+message!(virtual_display,
+    "Virtual display",
+    "虚拟副屏",
+    "虛擬副螢幕");
+message!(vd_off,
+    "Off",
+    "未开启",
+    "未開啟");
+message!(vd_applying,
+    "Applying…",
+    "正在应用…",
+    "正在套用…");
+message!(vd_remove,
+    "Remove",
+    "移除",
+    "移除");
+message!(vd_apply,
+    "Apply",
+    "应用",
+    "套用");
+message!(vd_actual(width: Display, height: Display, hz: Display),
+    "{width} × {height} · {hz} Hz refresh",
+    "{width} × {height} · 刷新率 {hz} Hz",
+    "{width} × {height} · 更新率 {hz} Hz");
+message!(vd_modes_available(modes: Display),
+    "Available: {modes}",
+    "可用：{modes}",
+    "可用：{modes}");
+message!(vd_layout_replace,
+    "Replace main",
+    "替代主屏",
+    "取代主螢幕");
+message!(vd_layout_replace_only,
+    "Turn off main",
+    "仅关闭主屏",
+    "僅關閉主螢幕");
+message!(vd_layout_mirror,
+    "Mirror",
+    "复制",
+    "複製");
+message!(vd_layout_extend,
+    "Extend",
+    "扩展",
+    "延伸");
+message!(vd_enable,
+    "Enable virtual display",
+    "启用虚拟副屏",
+    "啟用虛擬副螢幕");
+message!(vd_resolution,
+    "Resolution",
+    "分辨率",
+    "解析度");
+message!(vd_refresh_rate,
+    "Refresh rate (Hz)",
+    "刷新率（Hz）",
+    "更新率（Hz）");
+message!(vd_replacing,
+    "The original main display is temporarily turned off and will be restored on exit.",
+    "原主屏已暂时关闭，退出时自动恢复。",
+    "原主螢幕已暫時關閉，結束時自動恢復。");
+message!(vd_replace_unavailable,
+    "Windows could not replace the main display without affecting other displays. Nothing was changed.",
+    "Windows 无法在不影响其他屏幕的情况下替代主屏，未做更改。",
+    "Windows 無法在不影響其他螢幕的情況下取代主螢幕，未做變更。");
+message!(vd_add_extend,
+    "Add extended virtual display",
+    "新增扩展虚拟屏",
+    "新增延伸虛擬螢幕");
+message!(vd_capacity_reached,
+    "An extended virtual display is already active (driver limit: 1).",
+    "已有一块扩展虚拟屏（驱动上限：1 块）。",
+    "已有一個延伸虛擬螢幕（驅動程式上限：1 個）。");
+message!(vd_apply_on_connect,
+    "Applies automatically on connect once the Host has the driver and you have control.",
+    "连接后在主机已安装驱动且你拥有控制权时自动应用。",
+    "連線後在主機已安裝驅動程式且你擁有控制權時自動套用。");
+message!(vd_mirroring(width: Display, height: Display),
+    "Mirrors the main display at {width} × {height}.",
+    "以 {width} × {height} 复制主屏。",
+    "以 {width} × {height} 複製主螢幕。");
+message!(vd_alone,
+    "The Host has no other display, so there is nothing to mirror: the virtual display is used on its own.",
+    "主机没有其他屏幕，无可复制：虚拟副屏单独使用。",
+    "主機沒有其他螢幕，無可複製：虛擬副螢幕單獨使用。");
+message!(vd_hz_hint,
+    "Hz is the refresh rate of the display. The stream frame rate (fps) is separate and can be lower.",
+    "Hz 是副屏的刷新率，串流帧率（fps）另行决定，可能更低。",
+    "Hz 是副螢幕的更新率，串流影格率（fps）另行決定，可能較低。");
+message!(vd_unavailable,
+    "This Host does not offer virtual displays.",
+    "此主机不提供虚拟副屏。",
+    "此主機不提供虛擬副螢幕。");
+message!(vd_controller_hint,
+    "Take control to add a virtual display.",
+    "取得键鼠控制后即可添加虚拟副屏。",
+    "取得鍵盤與滑鼠控制後即可新增虛擬副螢幕。");
+// Virtual display driver on this computer (Remote access).
+message!(vd_driver_title,
+    "Virtual display driver",
+    "虚拟副屏驱动",
+    "虛擬副螢幕驅動程式");
+message!(vd_local_missing,
+    "Not installed. With it, the visitor with control can add a dedicated display for their session.",
+    "未安装。安装后，拥有键鼠控制的访问者可以为会话添加一块专用副屏。",
+    "未安裝。安裝後，擁有鍵盤與滑鼠控制的訪客可以為工作階段新增一個專用副螢幕。");
+message!(vd_local_installed,
+    "Installed. A display is only added while a visitor uses it, and removed afterwards.",
+    "已安装。仅在访问者使用时添加副屏，结束后自动移除。",
+    "已安裝。僅在訪客使用時新增副螢幕，結束後自動移除。");
+message!(vd_local_foreign,
+    "Another app has set up this driver. DeskPane can add its own display with the driver as it is, using only the resolutions and refresh rates set up there. That app's displays and settings stay unchanged.",
+    "其他程序已安装此驱动。DeskPane 可直接使用它添加自己的副屏，但只能用其中已设置的分辨率和刷新率，不会改动该程序的屏幕和设置。",
+    "其他程式已安裝此驅動程式。DeskPane 可直接使用它新增自己的副螢幕，但只能用其中已設定的解析度與更新率，不會變更該程式的螢幕與設定。");
+message!(vd_reuse,
+    "Use the installed driver",
+    "使用已安装的驱动",
+    "使用已安裝的驅動程式");
+message!(vd_reuse_title,
+    "Use the installed driver?",
+    "使用已安装的驱动？",
+    "使用已安裝的驅動程式？");
+message!(vd_reuse_detail,
+    "DeskPane adds its own display adapter on the driver another app installed, after checking the driver's publisher. Windows asks for administrator approval. Nothing is downloaded, and the other app's displays and settings stay unchanged. Adding an adapter can briefly interrupt other remote desktop apps such as GameViewer.",
+    "DeskPane 将校验驱动发布者，然后在其他程序已安装的驱动上添加自己的显示适配器。Windows 会请求管理员批准。不会下载任何内容，也不会改动该程序的屏幕和设置。新增适配器可能短暂中断 GameViewer 等其他远程桌面软件。",
+    "DeskPane 將驗證驅動程式發布者，然後在其他程式已安裝的驅動程式上新增自己的顯示介面卡。Windows 會要求管理員核准。不會下載任何內容，也不會變更該程式的螢幕與設定。新增介面卡可能短暫中斷 GameViewer 等其他遠端桌面軟體。");
+message!(vd_repair,
+    "Repair",
+    "修复",
+    "修復");
+message!(vd_repair_title,
+    "Repair the display adapter record?",
+    "修复显示适配器记录？",
+    "修復顯示介面卡記錄？");
+message!(vd_repair_detail,
+    "Use this if virtual displays stopped working after DeskPane's service lost its records. DeskPane checks that exactly one adapter carries its mark and that its driver comes from the approved publisher, then records it again. Windows asks for administrator approval. Nothing is downloaded, and no device, driver or setting changes.",
+    "如果 DeskPane 服务丢失记录后副屏无法使用，请使用此项。DeskPane 会确认只有一个适配器带有它的标记、其驱动来自认可的发布者，然后重新记录。Windows 会请求管理员批准。不会下载任何内容，也不会改动任何设备、驱动或设置。",
+    "如果 DeskPane 服務遺失記錄後副螢幕無法使用，請使用此項。DeskPane 會確認只有一個介面卡帶有它的標記、其驅動程式來自認可的發布者，然後重新記錄。Windows 會要求管理員核准。不會下載任何內容，也不會變更任何裝置、驅動程式或設定。");
+message!(vd_incompatible,
+    "The driver another app installed cannot be shared: it is not from the approved publisher or is set up for several displays. DeskPane left it unchanged.",
+    "其他程序安装的驱动无法共用：发布者未经核准，或已设置为多个屏幕。DeskPane 未作任何改动。",
+    "其他程式安裝的驅動程式無法共用：發布者未經核准，或已設定為多個螢幕。DeskPane 未作任何變更。");
+message!(vd_local_broken,
+    "Installed, but Windows reports a problem. Install again to repair it.",
+    "已安装，但 Windows 报告有问题。重新安装即可修复。",
+    "已安裝，但 Windows 回報有問題。重新安裝即可修復。");
+message!(vd_unsupported_arm64,
+    "Virtual displays are not available on Windows on ARM yet. DeskPane does not download or install the driver here.",
+    "ARM 版 Windows 暂不支持虚拟副屏，DeskPane 不会在此下载或安装驱动。",
+    "ARM 版 Windows 暫不支援虛擬副螢幕，DeskPane 不會在此下載或安裝驅動程式。");
+message!(vd_unsupported_architecture,
+    "Virtual displays are only available on 64-bit Windows for x64 processors. DeskPane does not download or install the driver here.",
+    "虚拟副屏仅支持 x64 处理器的 64 位 Windows，DeskPane 不会在此下载或安装驱动。",
+    "虛擬副螢幕僅支援 x64 處理器的 64 位元 Windows，DeskPane 不會在此下載或安裝驅動程式。");
+message!(vd_architecture_unknown,
+    "DeskPane could not tell which processor this computer has, so it does not install the driver. Restart DeskPane and try again.",
+    "DeskPane 无法确定这台电脑的处理器架构，因此不安装驱动。请重新启动 DeskPane 后再试。",
+    "DeskPane 無法確定這台電腦的處理器架構，因此不安裝驅動程式。請重新啟動 DeskPane 後再試。");
+message!(vd_local_service_first,
+    "Install DeskPane as a system service first.",
+    "请先将 DeskPane 安装为系统服务。",
+    "請先將 DeskPane 安裝為系統服務。");
+message!(vd_install,
+    "Download and install",
+    "下载并安装",
+    "下載並安裝");
+message!(vd_retry,
+    "Try again",
+    "重试",
+    "重試");
+message!(vd_install_title,
+    "Install the virtual display driver?",
+    "安装虚拟副屏驱动？",
+    "安裝虛擬副螢幕驅動程式？");
+message!(vd_install_detail(version: Display),
+    "DeskPane downloads Virtual Display Driver {version} from its official release, checks the file and its publisher, then asks Windows to install it. Windows asks for administrator approval and may ask you to trust the publisher. Installing adds a display adapter, which can briefly interrupt other remote desktop apps such as GameViewer.",
+    "DeskPane 将从官方发布页下载 Virtual Display Driver {version}，校验文件及发布者后交由 Windows 安装。Windows 会请求管理员批准，并可能询问是否信任发布者。安装会新增一个显示适配器，可能短暂中断 GameViewer 等其他远程桌面软件。",
+    "DeskPane 將從官方發布頁下載 Virtual Display Driver {version}，驗證檔案及發布者後交由 Windows 安裝。Windows 會要求管理員核准，並可能詢問是否信任發布者。安裝會新增一個顯示介面卡，可能短暫中斷 GameViewer 等其他遠端桌面軟體。");
+message!(vd_downloading(percent: Display),
+    "Downloading… {percent}%",
+    "正在下载… {percent}%",
+    "正在下載… {percent}%");
+message!(vd_waiting_windows,
+    "Checking and waiting for Windows approval…",
+    "正在校验并等待 Windows 批准…",
+    "正在驗證並等待 Windows 核准…");
+message!(vd_installed_now,
+    "Installed.",
+    "已安装。",
+    "已安裝。");
+message!(vd_restart_required,
+    "Installed. Restart Windows to finish.",
+    "已安装，重启 Windows 后完成。",
+    "已安裝，重新啟動 Windows 後完成。");
+message!(vd_cancelled,
+    "Installation cancelled. Nothing was changed.",
+    "已取消安装，未做任何更改。",
+    "已取消安裝，未做任何變更。");
+message!(vd_download_failed,
+    "The download failed. Check the internet connection and try again.",
+    "下载失败。请检查网络连接后重试。",
+    "下載失敗。請檢查網路連線後重試。");
+message!(vd_checksum_mismatch,
+    "The download did not match the approved version and was discarded. Nothing was installed.",
+    "下载内容与核准版本不符，已丢弃，未安装任何内容。",
+    "下載內容與核准版本不符，已捨棄，未安裝任何內容。");
+message!(vd_signature_invalid,
+    "The driver's signature is not valid. Nothing was installed.",
+    "驱动签名无效，未安装任何内容。",
+    "驅動程式簽章無效，未安裝任何內容。");
+message!(vd_unexpected_publisher,
+    "The driver is not signed by the approved publisher. Nothing was installed.",
+    "驱动并非由核准的发布者签名，未安装任何内容。",
+    "驅動程式並非由核准的發布者簽署，未安裝任何內容。");
+message!(vd_driver_rejected,
+    "Windows did not install the driver. If you declined its prompt, try again.",
+    "Windows 未安装该驱动。如果您拒绝了系统提示，可以重试。",
+    "Windows 未安裝該驅動程式。如果您拒絕了系統提示，可以重試。");
+message!(vd_device_failed,
+    "Windows could not set up the display adapter. Nothing was left behind.",
+    "Windows 无法设置显示适配器，未留下任何内容。",
+    "Windows 無法設定顯示介面卡，未留下任何內容。");
+message!(vd_install_failed,
+    "The installation failed.",
+    "安装失败。",
+    "安裝失敗。");

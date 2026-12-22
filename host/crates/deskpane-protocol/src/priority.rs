@@ -43,6 +43,8 @@ impl MessagePriority {
             | MessageBody::TerminalClose(_)
             | MessageBody::TerminalOutput(_)
             | MessageBody::TerminalExit(_)
+            | MessageBody::VirtualDisplay(_)
+            | MessageBody::VirtualDisplayStatus(_)
             | MessageBody::Error(_) => Self::Control,
             MessageBody::InputEvent(_) | MessageBody::Gamepad(_) => Self::Input,
             MessageBody::VideoTrace(_)

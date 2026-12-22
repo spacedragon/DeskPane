@@ -1,0 +1,368 @@
+//! Choices and status text for the Host's dedicated virtual display.
+
+use deskpane_i18n as tr;
+use deskpane_protocol::{DisplayMode, VirtualDisplayLayout, VirtualDisplayState, VirtualDisplayStatus};
+
+/// Sizes offered in the session panel. The Host accepts any valid mode; the
+/// panel offers chips so typed keys never compete with keyboard forwarding.
+pub const SIZES: [(u32, u32, &str); 8] = [
+    (1920, 1080, "1920×1080"),
+    (2560, 1440, "2560×1440"),
+    (3440, 1440, "3440×1440"),
+    (3840, 2160, "3840×2160"),
+    (1280, 720, "1280×720"),
+    (2560, 1080, "2560×1080"),
+    (3840, 1600, "3840×1600"),
+    (5120, 1440, "5120×1440"),
+];
+
+/// Display refresh rates offered in the session panel, in Hz.
+pub const RATES: [(u32, &str); 6] = [
+    (60, "60"),
+    (75, "75"),
+    (100, "100"),
+    (120, "120"),
+    (144, "144"),
+    (165, "165"),
+];
+
+/// Chosen size and refresh rate, as indexes into [`SIZES`] and [`RATES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Choice {
+    pub size: usize,
+    pub rate: usize,
+}
+
+impl Choice {
+    pub fn mode(self) -> DisplayMode {
+        let (width, height, _) = SIZES[self.size.min(SIZES.len() - 1)];
+        let (hz, _) = RATES[self.rate.min(RATES.len() - 1)];
+        DisplayMode::new(width, height, hz)
+    }
+
+    /// Picks the chips matching the mode the Host last reported, if offered.
+    pub fn from_mode(mode: &DisplayMode) -> Option<Self> {
+        let size = SIZES
+            .iter()
+            .position(|(w, h, _)| *w == mode.width && *h == mode.height)?;
+        let rate = RATES.iter().position(|(hz, _)| *hz == mode.refresh_hz)?;
+        Some(Self { size, rate })
+    }
+}
+
+const CLEANUP_PENDING: &str = "deskpane:vd_cleanup_pending";
+
+/// Whether the panel offers Remove: while the display is being added or is
+/// there, including after a failed mode change that left it attached.
+pub fn removable(status: Option<&VirtualDisplayStatus>) -> bool {
+    status.is_some_and(|s| {
+        matches!(s.state, VirtualDisplayState::Active | VirtualDisplayState::Starting)
+            || s.display_id.is_some()
+            // A removal the Host could not finish yet can be asked for again.
+            || s.reason.as_deref() == Some(CLEANUP_PENDING)
+    })
+}
+
+/// Whether the Host currently has an active extended virtual display (capacity 1).
+pub fn is_extended(status: Option<&VirtualDisplayStatus>) -> bool {
+    status.is_some_and(|s| {
+        s.state == VirtualDisplayState::Active
+            && s.display_id.is_some()
+            && s.layout == Some(VirtualDisplayLayout::Extend)
+    })
+}
+
+/// Whether the Host explicitly reports virtual displays unavailable (missing/foreign/broken driver, etc.).
+pub fn is_unavailable(status: Option<&VirtualDisplayStatus>) -> bool {
+    status.is_some_and(|s| s.state == VirtualDisplayState::Unavailable)
+}
+
+/// Whether the visitor can activate or apply virtual display changes right now.
+pub fn can_activate(
+    connected: bool,
+    host_supported: bool,
+    status: Option<&VirtualDisplayStatus>,
+    can_manage: bool,
+) -> bool {
+    connected
+        && host_supported
+        && can_manage
+        && !is_unavailable(status)
+        && status.map(|s| s.state) != Some(VirtualDisplayState::Starting)
+}
+
+/// Enabled state and localized tooltip for the session titlebar `+` button.
+pub fn add_extend_button(
+    connected: bool,
+    host_supported: bool,
+    status: Option<&VirtualDisplayStatus>,
+    can_manage: bool,
+) -> (bool, String) {
+    if !connected || !host_supported {
+        return (false, tr::vd_unavailable().to_owned());
+    }
+    if is_unavailable(status) {
+        let msg = status
+            .and_then(|s| s.reason.as_deref())
+            .map(|r| tr::peer_message(r).to_owned())
+            .unwrap_or_else(|| tr::vd_unavailable().to_owned());
+        return (false, msg);
+    }
+    if status.map(|s| s.state) == Some(VirtualDisplayState::Starting) {
+        return (false, tr::vd_applying().to_owned());
+    }
+    if !can_manage {
+        return (false, tr::vd_controller_hint().to_owned());
+    }
+    if is_extended(status) {
+        return (false, tr::vd_capacity_reached().to_owned());
+    }
+    (true, tr::vd_add_extend().to_owned())
+}
+
+/// The layout the panel marks: the one the display really has, or the user's
+/// preference while there is none. The preference itself never changes, so a
+/// mirror that had to extend is tried again next time.
+pub fn shown_layout(status: Option<&VirtualDisplayStatus>, preferred: VirtualDisplayLayout) -> VirtualDisplayLayout {
+    status
+        .filter(|s| s.display_id.is_some())
+        .and_then(|s| s.layout)
+        .unwrap_or(preferred)
+}
+
+/// One-line status for the panel.
+pub fn status_line(status: Option<&VirtualDisplayStatus>) -> String {
+    let Some(status) = status else {
+        return tr::vd_off().to_owned();
+    };
+    match status.state {
+        VirtualDisplayState::Active => match &status.actual {
+            Some(actual) => {
+                let hz = f64::from(actual.refresh_millihz) / 1000.0;
+                let hz = if (hz - hz.round()).abs() < 0.05 {
+                    format!("{}", hz.round() as u32)
+                } else {
+                    format!("{hz:.2}")
+                };
+                tr::vd_actual(actual.width, actual.height, hz)
+            }
+            None if status.reason.as_deref() == Some(DETACHED) => tr::peer_message(DETACHED).to_owned(),
+            None => tr::vd_applying().to_owned(),
+        },
+        VirtualDisplayState::Starting => tr::vd_applying().to_owned(),
+        VirtualDisplayState::Off => tr::vd_off().to_owned(),
+        VirtualDisplayState::Unavailable | VirtualDisplayState::Failed => {
+            let text = status
+                .reason
+                .as_deref()
+                .map(|reason| tr::peer_message(reason).to_owned())
+                .unwrap_or_else(|| tr::vd_failed().to_owned());
+            // Say what the Host can do instead of picking something else.
+            if status.reason.as_deref() == Some(MODE_UNSUPPORTED) && !status.modes.is_empty() {
+                format!("{text} {}", tr::vd_modes_available(mode_list(&status.modes)))
+            } else {
+                text
+            }
+        }
+    }
+}
+
+const MODE_UNSUPPORTED: &str = "deskpane:vd_mode_unsupported";
+const DETACHED: &str = "deskpane:vd_detached";
+
+/// How the display is part of the Host's desktop, when that needs saying: it
+/// mirrors at the main display's resolution, has nothing to mirror, could not
+/// mirror, or Windows took it off the desktop.
+pub fn note(status: Option<&VirtualDisplayStatus>) -> Option<String> {
+    let status = status.filter(|s| s.state == VirtualDisplayState::Active)?;
+    if let Some(reason) = status.reason.as_deref() {
+        return Some(tr::peer_message(reason).to_owned());
+    }
+    match (status.layout, &status.actual) {
+        (Some(VirtualDisplayLayout::Mirror), Some(actual)) => Some(tr::vd_mirroring(actual.width, actual.height)),
+        (Some(VirtualDisplayLayout::Replace | VirtualDisplayLayout::ReplaceOnly), _) => {
+            Some(tr::vd_replacing().to_owned())
+        }
+        _ if status.alone => Some(tr::vd_alone().to_owned()),
+        _ => None,
+    }
+}
+
+/// Distinct modes, largest first, shortened for one line.
+fn mode_list(modes: &[DisplayMode]) -> String {
+    let mut modes = modes.to_vec();
+    modes.sort_by_key(|m| std::cmp::Reverse((m.width * m.height, m.refresh_hz)));
+    modes.dedup();
+    const SHOWN: usize = 8;
+    let mut text = modes
+        .iter()
+        .take(SHOWN)
+        .map(|m| format!("{}×{} @ {} Hz", m.width, m.height, m.refresh_hz))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if modes.len() > SHOWN {
+        text.push_str(", …");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskpane_protocol::ActualDisplayMode;
+
+    fn status(state: VirtualDisplayState) -> VirtualDisplayStatus {
+        VirtualDisplayStatus {
+            state,
+            requested: None,
+            actual: None,
+            display_id: None,
+            reason: None,
+            modes: Vec::new(),
+            layout: None,
+            alone: false,
+        }
+    }
+
+    #[test]
+    fn every_chip_is_a_valid_mode() {
+        for size in 0..SIZES.len() {
+            for rate in 0..RATES.len() {
+                let mode = Choice { size, rate }.mode();
+                assert!(mode.validate().is_ok(), "{mode}");
+                assert_eq!(Choice::from_mode(&mode), Some(Choice { size, rate }));
+            }
+        }
+    }
+
+    #[test]
+    fn the_required_modes_are_offered() {
+        for text in ["1920x1080@60", "2560x1440@120", "3440x1440@100", "3840x2160@60"] {
+            let mode = DisplayMode::parse(text).unwrap();
+            assert!(Choice::from_mode(&mode).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn status_shows_the_refresh_rate_windows_reports() {
+        let mut active = status(VirtualDisplayState::Active);
+        active.actual = Some(ActualDisplayMode {
+            width: 2560,
+            height: 1440,
+            refresh_millihz: 119_998,
+        });
+        let line = status_line(Some(&active));
+        assert!(line.contains("2560") && line.contains("120"), "{line}");
+        active.actual = Some(ActualDisplayMode {
+            width: 1920,
+            height: 1080,
+            refresh_millihz: 59_940,
+        });
+        assert!(status_line(Some(&active)).contains("59.94"));
+    }
+
+    #[test]
+    fn failures_show_the_host_reason() {
+        let mut failed = status(VirtualDisplayState::Failed);
+        failed.reason = Some("deskpane:vd_mode_unsupported".into());
+        assert_eq!(status_line(Some(&failed)), tr::vd_mode_unsupported());
+        assert_eq!(status_line(None), tr::vd_off());
+    }
+
+    #[test]
+    fn an_unsupported_mode_lists_what_the_host_offers() {
+        let mut failed = status(VirtualDisplayState::Failed);
+        failed.reason = Some("deskpane:vd_mode_unsupported".into());
+        failed.modes = vec![DisplayMode::new(1920, 1080, 60), DisplayMode::new(2560, 1440, 60)];
+        let line = status_line(Some(&failed));
+        assert!(line.starts_with(tr::vd_mode_unsupported()), "{line}");
+        assert!(line.contains("2560×1440 @ 60 Hz, 1920×1080 @ 60 Hz"), "{line}");
+    }
+
+    #[test]
+    fn the_note_says_how_the_display_joins_the_desktop() {
+        let mut active = status(VirtualDisplayState::Active);
+        active.actual = Some(ActualDisplayMode { width: 3840, height: 2160, refresh_millihz: 60_000 });
+        assert_eq!(note(Some(&active)), None);
+        active.layout = Some(VirtualDisplayLayout::Mirror);
+        assert_eq!(note(Some(&active)), Some(tr::vd_mirroring(3840, 2160)));
+        active.layout = Some(VirtualDisplayLayout::Extend);
+        active.alone = true;
+        assert_eq!(note(Some(&active)).as_deref(), Some(tr::vd_alone()));
+        active.alone = false;
+        active.reason = Some("deskpane:vd_mirror_unavailable".into());
+        assert_eq!(note(Some(&active)).as_deref(), Some(tr::vd_mirror_unavailable()));
+        // Off the desktop: said in the status line and the note.
+        let mut detached = status(VirtualDisplayState::Active);
+        detached.reason = Some(DETACHED.into());
+        assert_eq!(status_line(Some(&detached)), tr::vd_detached());
+        assert_eq!(note(Some(&detached)).as_deref(), Some(tr::vd_detached()));
+        // Failures are the status line's.
+        let mut failed = status(VirtualDisplayState::Failed);
+        failed.reason = Some("deskpane:vd_only_display".into());
+        assert_eq!(note(Some(&failed)), None);
+        // Replaced primary explains that original main display is temporarily off.
+        active.reason = None;
+        active.layout = Some(VirtualDisplayLayout::Replace);
+        assert_eq!(note(Some(&active)).as_deref(), Some(tr::vd_replacing()));
+        active.layout = Some(VirtualDisplayLayout::ReplaceOnly);
+        assert_eq!(note(Some(&active)).as_deref(), Some(tr::vd_replacing()));
+    }
+
+    #[test]
+    fn add_extend_button_gates_on_capability_control_busy_and_capacity() {
+        assert!(!add_extend_button(false, true, None, true).0);
+        assert!(!add_extend_button(true, false, None, true).0);
+        let mut unavail = status(VirtualDisplayState::Unavailable);
+        unavail.reason = Some("deskpane:vd_driver_missing".into());
+        let (enabled, tip) = add_extend_button(true, true, Some(&unavail), true);
+        assert!(!enabled && tip == tr::vd_driver_missing());
+        assert!(!add_extend_button(true, true, Some(&status(VirtualDisplayState::Starting)), true).0);
+        assert!(!add_extend_button(true, true, Some(&status(VirtualDisplayState::Off)), false).0);
+        assert!(add_extend_button(true, true, Some(&status(VirtualDisplayState::Off)), true).0);
+        // Extended active hits driver capacity (1).
+        let mut ext = status(VirtualDisplayState::Active);
+        ext.display_id = Some("DISPLAY57".into());
+        ext.layout = Some(VirtualDisplayLayout::Extend);
+        let (enabled, tip) = add_extend_button(true, true, Some(&ext), true);
+        assert!(!enabled && tip == tr::vd_capacity_reached());
+        // Mirroring active can still switch to Extend via +.
+        ext.layout = Some(VirtualDisplayLayout::Mirror);
+        assert!(add_extend_button(true, true, Some(&ext), true).0);
+    }
+
+    #[test]
+    fn the_marked_layout_is_the_one_the_display_really_has() {
+        use VirtualDisplayLayout::{Extend, Mirror};
+        assert_eq!(shown_layout(None, Mirror), Mirror);
+        assert_eq!(shown_layout(Some(&status(VirtualDisplayState::Off)), Extend), Extend);
+        // Mirroring failed, so the display extends the desktop.
+        let mut s = status(VirtualDisplayState::Active);
+        s.display_id = Some("DISPLAY84".into());
+        s.layout = Some(Extend);
+        s.reason = Some("deskpane:vd_mirror_unavailable".into());
+        assert_eq!(shown_layout(Some(&s), Mirror), Extend);
+        // Also after a later request failed and left the display as it was.
+        s.state = VirtualDisplayState::Failed;
+        assert_eq!(shown_layout(Some(&s), Mirror), Extend);
+        s.layout = Some(Mirror);
+        assert_eq!(shown_layout(Some(&s), Extend), Mirror);
+    }
+
+    #[test]
+    fn remove_stays_available_while_a_display_is_attached() {
+        assert!(!removable(None));
+        assert!(removable(Some(&status(VirtualDisplayState::Active))));
+        assert!(removable(Some(&status(VirtualDisplayState::Starting))));
+        assert!(!removable(Some(&status(VirtualDisplayState::Off))));
+        let mut failed = status(VirtualDisplayState::Failed);
+        assert!(!removable(Some(&failed)), "nothing left to remove");
+        // A mode change failed but the display is still there.
+        failed.display_id = Some("DISPLAY84".into());
+        assert!(removable(Some(&failed)));
+        // A removal that failed, even with the display already off the desktop.
+        let mut pending = status(VirtualDisplayState::Failed);
+        pending.reason = Some(CLEANUP_PENDING.into());
+        assert!(removable(Some(&pending)));
+    }
+}

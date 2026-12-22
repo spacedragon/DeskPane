@@ -376,6 +376,39 @@ fn audio_quality_is_per_host_and_old_files_still_load() {
     assert_eq!(loaded.video_limits_mbps["a"], 12);
 }
 
+#[test]
+fn virtual_display_prefs_migrate_legacy_layouts_without_overwriting_new_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    std::fs::write(
+        &file,
+        r#"{
+            "virtualDisplayLayouts": { "old": "extend", "both": "mirror" },
+            "virtualDisplays": { "both": { "enabled": true, "mode": { "width": 2560, "height": 1440, "refresh_hz": 120 }, "layout": "replace_only" } }
+        }"#,
+    )
+    .unwrap();
+    let store = ClientPrefsStore::new(file);
+    let prefs = store.load();
+    assert_eq!(
+        prefs.virtual_display_pref("old"),
+        VirtualDisplayPreference {
+            enabled: false,
+            mode: deskpane_protocol::DisplayMode::new(1920, 1080, 60),
+            layout: deskpane_protocol::VirtualDisplayLayout::Extend,
+        }
+    );
+    assert_eq!(
+        prefs.virtual_display_pref("both"),
+        VirtualDisplayPreference {
+            enabled: true,
+            mode: deskpane_protocol::DisplayMode::new(2560, 1440, 120),
+            layout: deskpane_protocol::VirtualDisplayLayout::ReplaceOnly,
+        }
+    );
+    assert_eq!(prefs.virtual_display_pref("missing"), VirtualDisplayPreference::default());
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CaptureInput {
@@ -407,6 +440,24 @@ impl Default for DeviceAudio {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VirtualDisplayPreference {
+    pub enabled: bool,
+    pub mode: deskpane_protocol::DisplayMode,
+    pub layout: deskpane_protocol::VirtualDisplayLayout,
+}
+
+impl Default for VirtualDisplayPreference {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: deskpane_protocol::DisplayMode::new(1920, 1080, 60),
+            layout: deskpane_protocol::VirtualDisplayLayout::Replace,
+        }
+    }
+}
+
 /// Separate lightweight local client preferences (`~/.deskpane/client_prefs.json`) so we never
 /// modify the Swift-compatible `client_hosts.json` schema.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -429,6 +480,12 @@ pub struct ClientPrefsData {
     pub video_limits_mbps: std::collections::HashMap<String, u16>,
     #[serde(default)]
     pub frame_rates: std::collections::HashMap<String, super::frame_rate::FrameRate>,
+    /// Legacy per-host layout map retained for backward-compatible migration.
+    #[serde(default)]
+    pub virtual_display_layouts: std::collections::HashMap<String, deskpane_protocol::VirtualDisplayLayout>,
+    /// Per-host virtual display intent shared between Settings and Control Center.
+    #[serde(default)]
+    pub virtual_displays: std::collections::HashMap<String, VirtualDisplayPreference>,
     #[serde(default)]
     pub host_profiles: std::collections::HashMap<String, DevicePreferences>,
     #[serde(default)]
@@ -498,6 +555,36 @@ impl ClientPrefsData {
         }
     }
 
+    pub fn virtual_display_pref(&self, host_id: &str) -> VirtualDisplayPreference {
+        if let Some(pref) = self.virtual_displays.get(host_id) {
+            return *pref;
+        }
+        let mut pref = VirtualDisplayPreference::default();
+        if let Some(layout) = self.virtual_display_layouts.get(host_id) {
+            pref.layout = *layout;
+        }
+        pref
+    }
+
+    /// Migrates legacy `virtualDisplayLayouts` entries into `virtualDisplays`
+    /// without overwriting newer explicit preferences.
+    pub fn migrate_virtual_displays(&mut self) -> bool {
+        let mut changed = false;
+        for (host_id, &layout) in &self.virtual_display_layouts {
+            if !self.virtual_displays.contains_key(host_id) {
+                self.virtual_displays.insert(
+                    host_id.clone(),
+                    VirtualDisplayPreference {
+                        layout,
+                        ..VirtualDisplayPreference::default()
+                    },
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn profile_mut(&mut self, host_id: Option<&str>) -> &mut DevicePreferences {
         match host_id {
             Some(id) => self
@@ -530,10 +617,12 @@ impl ClientPrefsStore {
     }
 
     pub fn load(&self) -> ClientPrefsData {
-        fs::read_to_string(&self.file_path)
+        let mut data = fs::read_to_string(&self.file_path)
             .ok()
             .and_then(|s| serde_json::from_str::<ClientPrefsData>(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        data.migrate_virtual_displays();
+        data
     }
 
     pub fn save_language(&self, prefs: &mut ClientPrefsData, tag: &str) -> std::io::Result<()> {

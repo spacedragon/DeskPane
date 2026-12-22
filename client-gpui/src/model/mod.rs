@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod display_driver;
 pub mod frame_rate;
 pub mod input;
 pub mod last_picture;
@@ -8,3 +9,4 @@ pub mod state;
 pub mod store;
 pub mod terminal;
 pub mod viewport;
+pub mod virtual_display;

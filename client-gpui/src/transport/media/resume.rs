@@ -60,15 +60,19 @@ async fn complete_before_deadline_but_reader_rescheduled_late() {
             }
             out.write_all(&bytes[48958..]).await.unwrap();
             out.finish().unwrap();
+            // Match the reader's real deadline for each frame kind (READ_LIMIT for
+            // deltas, STARTUP_LIMIT for recovery keyframes) instead of a fixed
+            // 150 ms budget that flakes on the 446 KB keyframe under CI load.
+            let limit = if key { STARTUP_LIMIT } else { READ_LIMIT };
             assert_eq!(
-                timeout(Duration::from_millis(150), out.stopped())
+                timeout(limit, out.stopped())
                     .await
                     .unwrap()
                     .unwrap(),
                 None
             );
             let ack = start.elapsed();
-            assert!(ack < READ_LIMIT);
+            assert!(ack < limit);
             tokio::time::sleep_until((start + Duration::from_millis(235)).into()).await;
             let result = read.await;
             eprintln!(

@@ -62,12 +62,25 @@ pub fn run(id: u32) -> Result<()> {
     rt.scene_source = Some(audio::scene);
     rt.service_clipboard = Some(relay);
     rt.service_gate = Some(gate.clone());
+    let state_dir = root()?.join("state");
+    // Earlier versions marked the adapter only by its friendly name, which
+    // Windows clears when it installs the driver.
+    if let Err(e) = crate::display_driver::windows::repair_mark(&state_dir) {
+        tracing::warn!("cannot mark the display adapter: {e}");
+    }
+    // Also removes a display that an earlier agent left behind.
+    let virtual_display = crate::virtual_display::VirtualDisplays::new(crate::virtual_display::Manager::new(
+        Box::new(crate::virtual_display::windows::WindowsBackend::new(state_dir.clone())),
+        Box::new(crate::virtual_display::FileLedger(state_dir.join("virtual_display.json"))),
+    ));
+    rt.virtual_display = Some(virtual_display.clone());
     let runtime = Arc::new(rt);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?
         .block_on(async {
+            let ticker = virtual_display.spawn_ticker();
             let server = start_tls_server(
                 &format!("0.0.0.0:{SERVICE_PORT}"),
                 &identity,
@@ -95,6 +108,9 @@ pub fn run(id: u32) -> Result<()> {
             host.stop().await;
             server.shutdown().await;
             host.wait_until_released().await;
+            ticker.abort();
+            // Only the display this application added, never the driver.
+            virtual_display.shutdown().await;
             result
         })
 }

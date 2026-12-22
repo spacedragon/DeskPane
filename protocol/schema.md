@@ -81,6 +81,7 @@
 - `control_state`: Bidirectional session control gate notification (e.g. Host toggled remote control, Client paused/blurred/lost video signal).
   - `active`: bool
   - `reason`: string (`user_toggle`, `window_blur`, `signal_lost`, `display_changed`, `host_paused`, `ready`)
+  - `display_changed` from the Host pauses input for the old layout only. It lasts until the client confirms control with `active: true` or selects a display; the Host sends nothing when it ends.
   - A client with the optional capability `control_state` (absent means false) sends this after every `welcome` from a Host that accepts input, also when it only watches. Until then, or until it sends accepted input, the Host shows the visit as watching and announces no control. Clients with `desktop_input` are treated the same. The Host assumes that any other client controls from the start. This changes only what the local user sees, not which input is accepted.
 
 ### 3. Input Events & State Safety
@@ -221,3 +222,20 @@ Detection runs in the interactive Windows session and considers the visible fore
 A full-screen window can qualify for Game after a short delay, sooner when the screen is moving. Windowed games can qualify through high foreground 3D utilization, rapid picture changes, or controller or directional input together with motion or 3D activity. The Host samples foreground 3D engines in the background and ignores stale samples and video engines. Missing GPU counters do not prevent detection. A focus change clears accumulated evidence. Brief gaps can keep Game active for up to three seconds while the same window remains visible.
 
 Game evidence takes precedence over browser and playback hints. Full-screen films, presentations and busy desktop applications can therefore trigger Game. A manual choice or a saved rule can override detection. When no game evidence applies, media detection uses playback state, scrolling and foreground motion. All tabs of one browser share a saved rule.
+
+### 9. Virtual Display
+
+`virtual_display` is an optional capability (absent means false). Both peers advertise it, and the Host only when it can offer a dedicated display and accepts desktop input. Shared test vectors do not use these messages yet, because older clients reject unknown message types. See [Virtual Display on Windows Hosts](../docs/virtual-display.md).
+
+- `virtual_display` (client): `{ "mode": { "width": u32, "height": u32, "refresh_hz": u32 }, "layout": "replace" | "replace_only" | "mirror" | "extend" }` to add the display or change its mode or layout, `{ "mode": null }` to remove it. `layout` is optional and defaults to `replace`: replaces the original main display by mirroring when it supports the exact requested mode, otherwise temporarily turning off the original main display while running the virtual display as main at the requested mode. Width and height are even, 640–7680 × 480–4320, refresh 24–240 Hz, at most the pixel rate of 7680 × 4320 at 60 Hz. Accepted only from the client with confirmed control. `control_state` with `active: false` ends that, except with reason `signal_lost`, which leaves it as it was; so does a Host that pauses input with `display_changed`. Other clients get a `failed` status with reason `deskpane:vd_controller_only`.
+- `virtual_display_status` (Host): sent after each request, after `welcome` when a display exists, and on every change.
+  - `state`: `unavailable`, `off`, `starting`, `active` or `failed`.
+  - `requested`: the last requested mode, optional.
+  - `actual`: `{ "width", "height", "refresh_millihz" }` as Windows reports it, optional. While the display extends or replaces the main display it matches the request within 0.5 Hz; while it mirrors, it is the main display's resolution.
+  - `display_id`: the current `DisplayInfo.id` of the display, optional. It can change after a reconnect, so clients follow the newest status and never store it. The Host already selects this display for the session that asked.
+  - `reason`: a `deskpane:vd_*` identifier when unavailable or failed, optional (including `deskpane:vd_replace_unavailable` when primary replacement could not be applied without disturbing other displays). While active it can explain the state: `deskpane:vd_mirror_unavailable` (it extends because Windows could not mirror without changing the main display), `deskpane:vd_restore_failed` (the same, and another display could not be put back completely) or `deskpane:vd_detached` (Windows took it off the desktop; `display_id` and `actual` are absent until it is back).
+  - `modes`: modes the client may offer, optional.
+  - `layout`: `replace`, `replace_only`, `mirror` or `extend`, how the display is part of the desktop now, optional.
+  - `alone`: true when there is no other display, so nothing to replace or mirror, optional (absent means false).
+
+`refresh_hz` is the display's refresh rate, not the stream frame rate.

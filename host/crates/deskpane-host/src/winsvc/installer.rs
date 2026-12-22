@@ -869,6 +869,8 @@ pub fn manage(role: &Role) -> Result<()> {
                 service.switch(false)?;
                 // Its agent may still hold files of `state` for a moment.
                 wait_for_service_processes()?;
+                // A display kept because it was the only display goes too.
+                crate::virtual_display::windows::stop_recorded_display(&root()?.join("state"));
                 let rule = firewall(false);
                 service.delete()?;
                 drop(svc);

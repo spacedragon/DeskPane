@@ -2,6 +2,8 @@
 use deskpane_i18n as tr;
 use gpui_kit::component::{
     Disableable as _,
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
     slider::{SliderEvent, SliderState},
     switch::Switch,
 };
@@ -9,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{controller::AppController, theme::tokens};
-use crate::model::store::PairedHostRecord;
+use crate::model::{store::PairedHostRecord, virtual_display};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Surface {
@@ -160,6 +162,296 @@ fn clipboard_switch(surface: Surface, connected: bool, supported: bool, enabled:
         .disabled(blocked || (surface == Surface::Session && !connected))
 }
 
+fn virtual_display_switch(
+    surface: Surface,
+    connected: bool,
+    host_supported: bool,
+    status: Option<&deskpane_protocol::VirtualDisplayStatus>,
+    can_manage: bool,
+    checked: bool,
+) -> Switch {
+    let busy = status.map(|s| s.state) == Some(deskpane_protocol::VirtualDisplayState::Starting);
+    let unavailable = connected && (!host_supported || virtual_display::is_unavailable(status));
+    let blocked_live = connected && (unavailable || !can_manage || busy);
+    let effective_checked = checked && !unavailable;
+    let disabled = match surface {
+        // Offline Settings allows pre-setting intent for next connect.
+        Surface::Settings if !connected => false,
+        _ => blocked_live,
+    };
+    Switch::new("virtual-display-enable")
+        .accessibility_label(tr::vd_enable())
+        .checked(effective_checked)
+        .color(rgb(0x3B82F6))
+        .disabled(disabled)
+}
+
+/// Shared virtual display controls for both per-device Settings and the
+/// in-session Control Center. Both surfaces read and persist the same
+/// per-host intent and show the authoritative live status when connected.
+pub fn virtual_display_panel(
+    controller: &Entity<AppController>,
+    host: &PairedHostRecord,
+    surface: Surface,
+    cx: &App,
+) -> Div {
+    use deskpane_protocol::{VirtualDisplayLayout as Layout, VirtualDisplayState as State};
+    let dark = surface == Surface::Session;
+    let ctrl = controller.read(cx);
+    let host_id = host.host_id.clone();
+    let connected = ctrl.is_host_connected_for(&host.host_id);
+    let host_supported = !connected || ctrl.host_virtual_display;
+    let status = connected.then_some(ctrl.virtual_display.as_ref()).flatten();
+    let can_manage = connected && ctrl.can_manage_virtual_display();
+    let busy = status.map(|s| s.state) == Some(State::Starting);
+    let shown = virtual_display::removable(status);
+    let unavailable = connected && (!host_supported || virtual_display::is_unavailable(status));
+    let pref = ctrl.virtual_display_pref(&host.host_id);
+    let chosen_choice = virtual_display::Choice::from_mode(&pref.mode).unwrap_or_default();
+    let shown_layout = virtual_display::shown_layout(status, pref.layout);
+    let switch_checked = if connected {
+        pref.enabled || matches!(status.map(|s| s.state), Some(State::Active | State::Starting))
+    } else {
+        pref.enabled
+    };
+    let can_edit_offline = surface == Surface::Settings && !connected;
+    let can_apply = virtual_display::can_activate(connected, host_supported, status, can_manage);
+
+    let status_text = if !connected {
+        tr::vd_off().to_owned()
+    } else if !host_supported {
+        tr::vd_unavailable().to_owned()
+    } else {
+        virtual_display::status_line(status)
+    };
+    let status_color = if unavailable || status.map(|s| s.state) == Some(State::Failed) {
+        if dark { 0xFDE68A } else { tokens::WARNING_FG }
+    } else if dark {
+        0xD4D4D8
+    } else {
+        tokens::SECONDARY_FG
+    };
+    let label_color = if dark { 0xA1A1AA } else { tokens::MUTED_FG };
+    let note = if connected && host_supported {
+        virtual_display::note(status)
+    } else {
+        None
+    };
+
+    let layout_choices = [
+        (Layout::Replace, tr::vd_layout_replace()),
+        (Layout::ReplaceOnly, tr::vd_layout_replace_only()),
+        (Layout::Mirror, tr::vd_layout_mirror()),
+        (Layout::Extend, tr::vd_layout_extend()),
+    ]
+    .into_iter()
+    .enumerate()
+    .fold(div().flex().flex_wrap().gap(px(4.)), |line, (index, (layout, label))| {
+        let controller = controller.clone();
+        let host_id = host_id.clone();
+        line.child(
+            choice(("vd-layout", index), label.to_owned(), shown_layout == layout, surface).on_click(
+                move |_, _, cx| {
+                    if can_edit_offline || (can_manage && !unavailable && !busy) {
+                        controller.update(cx, |ctrl, cx| {
+                            ctrl.set_virtual_display_layout_for(&host_id, layout);
+                            cx.notify();
+                        });
+                    }
+                },
+            ),
+        )
+    });
+
+    let sizes = virtual_display::SIZES.chunks(4).enumerate().fold(
+        div().flex().flex_col().gap(px(4.)),
+        |column, (row, chunk)| {
+            column.child(chunk.iter().enumerate().fold(
+                div().flex().flex_wrap().gap(px(4.)),
+                |line, (offset, &(w, h, label))| {
+                    let index = row * 4 + offset;
+                    let controller = controller.clone();
+                    let host_id = host_id.clone();
+                    let mode = deskpane_protocol::DisplayMode::new(w, h, pref.mode.refresh_hz);
+                    line.child(
+                        choice(("vd-size", index), label.to_owned(), chosen_choice.size == index, surface)
+                            .on_click(move |_, _, cx| {
+                                if can_edit_offline || (can_manage && !unavailable && !busy) {
+                                    controller.update(cx, |ctrl, cx| {
+                                        ctrl.set_virtual_display_mode(&host_id, mode);
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                },
+            ))
+        },
+    );
+
+    let rates = virtual_display::RATES.iter().enumerate().fold(
+        div().flex().flex_wrap().gap(px(4.)),
+        |line, (index, &(hz, label))| {
+            let controller = controller.clone();
+            let host_id = host_id.clone();
+            let mode = deskpane_protocol::DisplayMode::new(pref.mode.width, pref.mode.height, hz);
+            line.child(
+                choice(
+                    ("vd-rate", index),
+                    format!("{label} Hz"),
+                    chosen_choice.rate == index,
+                    surface,
+                )
+                .on_click(move |_, _, cx| {
+                    if can_edit_offline || (can_manage && !unavailable && !busy) {
+                        controller.update(cx, |ctrl, cx| {
+                            ctrl.set_virtual_display_mode(&host_id, mode);
+                            cx.notify();
+                        });
+                    }
+                }),
+            )
+        },
+    );
+
+    let hint = if !connected {
+        tr::vd_apply_on_connect()
+    } else if !host_supported {
+        tr::vd_unavailable()
+    } else if unavailable {
+        tr::vd_controller_hint()
+    } else if can_manage {
+        tr::vd_hz_hint()
+    } else {
+        tr::vd_controller_hint()
+    };
+
+    let apply_mode = pref.mode;
+    let apply_layout = pref.layout;
+    let apply_ctrl = controller.clone();
+    let remove_ctrl = controller.clone();
+    let remove_host_id = host_id.clone();
+    let toggle_ctrl = controller.clone();
+    let toggle_host_id = host_id.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(if dark { 12. } else { 13. }))
+                                .text_color(rgb(if dark { 0xF4F4F5 } else { tokens::FG }))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(tr::vd_enable()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(status_color))
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    virtual_display_switch(
+                        surface,
+                        connected,
+                        host_supported,
+                        status,
+                        can_manage,
+                        switch_checked,
+                    )
+                    .on_change(move |checked, _, cx| {
+                        toggle_ctrl.update(cx, |ctrl, cx| {
+                            ctrl.set_virtual_display_enabled(&toggle_host_id, *checked);
+                            cx.notify();
+                        });
+                    }),
+                ),
+        )
+        .children(note.map(|n| {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(label_color))
+                .child(n)
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().text_size(px(11.)).text_color(rgb(label_color)).child(tr::virtual_display()))
+                .child(layout_choices),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().text_size(px(11.)).text_color(rgb(label_color)).child(tr::vd_resolution()))
+                .child(sizes),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().text_size(px(11.)).text_color(rgb(label_color)).child(tr::vd_refresh_rate()))
+                .child(rates),
+        )
+        .when(connected && host_supported, |col| {
+            col.child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("vd-apply")
+                            .label(tr::vd_apply())
+                            .small()
+                            .flex_1()
+                            .disabled(!can_apply)
+                            .on_click(move |_, _, cx| {
+                                apply_ctrl.update(cx, |ctrl, cx| {
+                                    ctrl.request_virtual_display_in(Some(apply_mode), apply_layout);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("vd-remove")
+                            .label(tr::vd_remove())
+                            .small()
+                            .ghost()
+                            .flex_1()
+                            .disabled(!can_manage || !shown)
+                            .on_click(move |_, _, cx| {
+                                remove_ctrl.update(cx, |ctrl, cx| {
+                                    ctrl.remove_virtual_display(&remove_host_id);
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(label_color))
+                .child(hint),
+        )
+}
+
 pub fn video_sources(controller: &Entity<AppController>, surface: Surface, cx: &App) -> Div {
     let ctrl = controller.read(cx);
     let router = match surface {
@@ -273,8 +565,83 @@ pub fn bind_volume<V: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Surface, clipboard_switch};
+    use super::{Surface, clipboard_switch, virtual_display_switch};
+    use deskpane_protocol::{VirtualDisplayState, VirtualDisplayStatus};
     use gpui_kit::{Context, IntoElement, Modifiers, Render, TestAppContext, Window, point, px};
+
+    struct VdSwitchProbe {
+        surface: Surface,
+        connected: bool,
+        host_supported: bool,
+        status: Option<VirtualDisplayStatus>,
+        can_manage: bool,
+        enabled: bool,
+    }
+
+    impl Render for VdSwitchProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            virtual_display_switch(
+                self.surface,
+                self.connected,
+                self.host_supported,
+                self.status.as_ref(),
+                self.can_manage,
+                self.enabled,
+            )
+            .on_change(cx.listener(|this, enabled, _, cx| {
+                this.enabled = *enabled;
+                cx.notify();
+            }))
+        }
+    }
+
+    #[test]
+    fn virtual_display_switch_presets_offline_and_gates_live() {
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let unavail = VirtualDisplayStatus {
+            state: VirtualDisplayState::Unavailable,
+            requested: None,
+            actual: None,
+            display_id: None,
+            reason: Some("deskpane:vd_driver_missing".into()),
+            modes: Vec::new(),
+            layout: None,
+            alone: false,
+        };
+        let off = VirtualDisplayStatus {
+            state: VirtualDisplayState::Off,
+            ..unavail.clone()
+        };
+        let (view, cx) = app.add_window_view(|_, _| VdSwitchProbe {
+            surface: Surface::Settings,
+            connected: false,
+            host_supported: false,
+            status: None,
+            can_manage: false,
+            enabled: false,
+        });
+        for (surface, connected, supported, status, can_manage, expected) in [
+            (Surface::Settings, false, false, None, false, true),
+            (Surface::Session, true, false, None, true, true),
+            (Surface::Session, true, true, Some(unavail), true, true),
+            (Surface::Settings, true, true, Some(off.clone()), false, true),
+            (Surface::Session, true, true, Some(off.clone()), true, false),
+            (Surface::Settings, true, true, Some(off), true, true),
+        ] {
+            view.update(cx, |probe, cx| {
+                probe.surface = surface;
+                probe.connected = connected;
+                probe.host_supported = supported;
+                probe.status = status;
+                probe.can_manage = can_manage;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+            view.read_with(cx, |probe, _| assert_eq!(probe.enabled, expected));
+        }
+    }
 
     struct ClipboardProbe {
         surface: Surface,

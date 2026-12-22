@@ -1958,6 +1958,18 @@ impl MainWindowView {
                                             cx,
                                         )),
                                 )
+                                .child(
+                                    div()
+                                        .pt(px(10.))
+                                        .border_t_1()
+                                        .border_color(rgb(tokens::BORDER_SUBTLE))
+                                        .child(preferences::virtual_display_panel(
+                                            &self.controller,
+                                            host,
+                                            Surface::Settings,
+                                            cx,
+                                        )),
+                                )
                             }),
                     )
                     .child(

@@ -91,7 +91,7 @@ impl AppController {
         if self.prefs.skip_last_picture
             || !self.network_video_active()
             || !self.desktop_access.available
-            || (self.desktop_access.input && !self.host_control_enabled)
+            || (self.desktop_access.input && (!self.host_control_enabled || self.input_controller.display_paused))
             || self.network_video_status_note.is_some()
         {
             return;

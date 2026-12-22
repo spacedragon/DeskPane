@@ -90,6 +90,7 @@ pub enum HostClientEvent {
     },
     DisplayStateChanged(DisplayState),
     ControlStateChanged(WireControlState),
+    VirtualDisplayStatus(deskpane_protocol::VirtualDisplayStatus),
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
     VideoStreamStatus(VideoStreamStatus),
@@ -145,7 +146,7 @@ struct ActiveSessionHandle {
     input_times: Arc<Mutex<InputTimes>>,
     outbound: Arc<Mutex<PrioritizedOutboundQueue>>,
     outbound_notify: Arc<Notify>,
-    cancel_tx: mpsc::UnboundedSender<()>,
+    cancel_tx: mpsc::UnboundedSender<Option<WireMessage>>,
 }
 
 pub struct HostSessionClient {
@@ -201,7 +202,7 @@ impl HostSessionClient {
 
         let outbound = Arc::new(Mutex::new(PrioritizedOutboundQueue::default()));
         let outbound_notify = Arc::new(Notify::new());
-        let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<()>();
+        let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<Option<WireMessage>>();
 
         let input_times = Arc::new(Mutex::new(InputTimes::default()));
         *self.active.lock() = Some(ActiveSessionHandle {
@@ -289,6 +290,7 @@ impl HostSessionClient {
                     desktop_input: true,
                     hevc_recovery: true,
                     video_policy: true,
+                    virtual_display: true,
                     ..Capabilities::default()
                 }
             } else {
@@ -478,7 +480,14 @@ impl HostSessionClient {
                 }
 
                 tokio::select! {
-                    _ = cancel_rx.recv() => {
+                    final_msg = cancel_rx.recv() => {
+                        if let Some(Some(msg)) = final_msg {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                write_message(&mut writer, &msg),
+                            )
+                            .await;
+                        }
                         return;
                     }
                     _ = outbound_notify.notified() => {
@@ -524,6 +533,9 @@ impl HostSessionClient {
                                     }
                                     MessageBody::ControlState(cs) => {
                                         emit(HostClientEvent::ControlStateChanged(cs)).await;
+                                    }
+                                    MessageBody::VirtualDisplayStatus(status) => {
+                                        emit(HostClientEvent::VirtualDisplayStatus(status)).await;
                                     }
                                     MessageBody::ClipboardUpdate(cu) => {
                                         emit(HostClientEvent::ClipboardUpdate(cu)).await;
@@ -613,7 +625,16 @@ impl HostSessionClient {
     pub fn disconnect(&self) {
         self.active_session_id.store(0, Ordering::SeqCst);
         if let Some(handle) = self.active.lock().take() {
-            let _ = handle.cancel_tx.send(());
+            let _ = handle.cancel_tx.send(None);
+        }
+    }
+
+    /// Sends one final control message (e.g. removing the virtual display on
+    /// explicit exit) before closing the session.
+    pub fn disconnect_after_sending(&self, msg: WireMessage) {
+        self.active_session_id.store(0, Ordering::SeqCst);
+        if let Some(handle) = self.active.lock().take() {
+            let _ = handle.cancel_tx.send(Some(msg));
         }
     }
 

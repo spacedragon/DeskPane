@@ -309,6 +309,9 @@ pub struct InputSessionController {
     pub user_control_enabled: bool,
     pub host_connected: bool,
     pub host_control_enabled: bool,
+    /// The displays of the Host changed, so it ignores input until control is
+    /// confirmed again. It has not taken control away.
+    pub display_paused: bool,
     pub video_signal_active: bool,
     pub video_epoch: Option<u32>,
     /// The local keyboard already has a Windows key and Ctrl shortcuts, so
@@ -392,7 +395,16 @@ impl InputSessionController {
             && self.user_control_enabled
             && self.host_connected
             && self.host_control_enabled
+            && !self.display_paused
             && self.video_signal_active
+    }
+
+    /// The Host paused input because its displays changed. Any message that
+    /// confirms control ends this, as it does on the Host.
+    pub fn pause_for_displays(&mut self) -> Vec<WireMessage> {
+        let was_active = self.is_forwarding_active();
+        self.display_paused = true;
+        if was_active { self.release_all("display_changed") } else { Vec::new() }
     }
 
     pub fn set_window_focused(&mut self, focused: bool) -> Vec<WireMessage> {
@@ -410,6 +422,9 @@ impl InputSessionController {
         self.user_control_enabled = enabled;
         let mut out = Vec::new();
         if self.host_connected {
+            if enabled && self.video_signal_active {
+                self.display_paused = false;
+            }
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
                     active: enabled && self.video_signal_active,
@@ -458,6 +473,7 @@ impl InputSessionController {
                 out.extend(self.release_all("signal_lost"));
             }
         } else if active && self.host_connected && self.user_control_enabled {
+            self.display_paused = false;
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
                     active: true,
@@ -648,6 +664,57 @@ impl InputSessionController {
         self.command_held_locally = false;
         self.control_held_locally = false;
         self.synthetic_control_for_command = false;
+    }
+}
+
+#[cfg(test)]
+mod display_pause_tests {
+    use super::*;
+
+    fn active() -> InputSessionController {
+        InputSessionController {
+            window_focused: true,
+            user_control_enabled: true,
+            host_connected: true,
+            host_control_enabled: true,
+            video_signal_active: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_display_change_pauses_input_until_control_is_confirmed_again() {
+        // The Host changes its displays: held keys are released, and nothing
+        // is sent for the old layout. The Host still grants control.
+        let mut input = active();
+        input.handle_key(KeyCode::KeyA, true, false);
+        assert!(!input.pause_for_displays().is_empty(), "releases what is held");
+        assert!(!input.is_forwarding_active() && input.host_control_enabled);
+        assert!(input.handle_key(KeyCode::KeyA, true, false).0.is_empty());
+
+        // The picture of the new layout arrives, which confirms control.
+        input.set_video_signal_active(false);
+        assert!(input.display_paused, "a lost picture confirms nothing");
+        input.set_video_signal_active(true);
+        assert!(input.is_forwarding_active());
+
+        // Or the user takes control again.
+        input.pause_for_displays();
+        input.set_user_control_enabled(false);
+        assert!(input.display_paused);
+        input.set_user_control_enabled(true);
+        assert!(input.is_forwarding_active());
+    }
+
+    #[test]
+    fn control_the_host_took_away_does_not_come_back_with_the_picture() {
+        let mut input = active();
+        input.set_host_state(true, false);
+        input.pause_for_displays();
+        input.set_video_signal_active(false);
+        input.set_video_signal_active(true);
+        input.set_user_control_enabled(true);
+        assert!(!input.is_forwarding_active());
     }
 }
 
