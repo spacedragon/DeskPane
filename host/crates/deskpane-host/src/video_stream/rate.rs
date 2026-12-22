@@ -2,6 +2,8 @@
 //! target rises only while real frames fill it and arrive without a queue,
 //! and only positive load signals can cut it. Low throughput on an unchanged
 //! desktop is neither a bandwidth estimate nor proof of spare capacity.
+mod probe;
+pub(super) use probe::PCM_BPS;
 use std::time::{Duration, Instant};
 
 pub(super) const FLOOR: u32 = 2_000_000;
@@ -28,6 +30,7 @@ struct Knee {
 }
 
 pub(super) struct Rate {
+    probe: probe::Probe,
     pub target: u32,
     ceiling: u32,
     limit: u32,
@@ -50,6 +53,9 @@ pub(super) struct Rate {
     /// Speed at which a large frame crossed a path that should be faster.
     slow: Option<(u32, Instant)>,
     last_ack: Option<Instant>,
+    // Recent complete delivery rates, including pacing, queueing and RTT.
+    pub(super) bursts: probe::Bursts,
+    receipts: [Option<(Instant, u64)>; 4],
     /// Rate before a rough measurement, and whether frames have since crossed
     /// the path faster than measured. Then it was a stall, not a bottleneck.
     before: Option<(u32, bool)>,
@@ -59,6 +65,7 @@ impl Rate {
     pub fn new(start: u32, rtt_ms: u64) -> Self {
         let now = Instant::now();
         Self {
+            probe: Default::default(),
             ceiling: start,
             limit: u32::MAX,
             target: start.min(match rtt_ms {
@@ -82,6 +89,8 @@ impl Rate {
             lag_ms: 5.,
             slow: None,
             last_ack: None,
+            bursts: Default::default(),
+            receipts: [None; 4],
             before: None,
         }
     }
@@ -113,7 +122,14 @@ impl Rate {
         self.ceiling
     }
 
-    fn reset(&mut self, now: Instant) {
+    pub(super) fn reset(&mut self, now: Instant) {
+        self.bursts = Default::default();
+        self.receipts = [None; 4];
+        self.reset_window(now);
+    }
+
+    fn reset_window(&mut self, now: Instant) {
+        self.probe.sample = Default::default();
         self.since = now;
         self.bytes = 0;
         self.delayed = 0;
@@ -131,6 +147,7 @@ impl Rate {
     }
 
     fn cut(&mut self, now: Instant, queue: bool) {
+        self.bursts = Default::default();
         if self
             .last_cut
             .is_some_and(|t| now.duration_since(t) < WINDOW)
@@ -288,6 +305,11 @@ impl Rate {
         if now.duration_since(self.since) > (horizon + WINDOW) {
             self.reset(now);
         }
+        self.sample_delay(age_ms, rtt_ms);
+        // Millisecond delivery times are truncated. Round up for admission.
+        let ms = age_ms.saturating_add(paced_ms).saturating_add(1);
+        self.receipts.rotate_left(1);
+        self.receipts[3] = Some((now, bytes as u64 * 8000 / ms));
         self.bytes += bytes as u64;
         self.samples += 1;
         self.rebase(now, bytes, age_ms, rtt_ms);
@@ -314,11 +336,25 @@ impl Rate {
         } else if now.duration_since(self.since) >= WINDOW
             && (self.samples >= 4 || now.duration_since(self.since) >= horizon)
         {
+            let previous = self.effective();
             if self.delayed == 0 && self.samples >= 4 {
                 self.rise(now);
             }
-            self.reset(now);
+            self.log_probe(now, previous);
+            self.reset_window(now);
         }
+    }
+
+    pub(super) fn burst_bps(&self, now: Instant) -> u64 {
+        if self.lossy || self.delayed != 0 || self.pace_limit(now) != u32::MAX
+            || self.last_cut.is_some_and(|t| now.saturating_duration_since(t) < WINDOW)
+        {
+            return 0;
+        }
+        self.receipts.iter().map(|sample| match sample {
+            Some((at, bps)) if now.saturating_duration_since(*at) < WINDOW => *bps,
+            _ => 0,
+        }).min().unwrap_or(0)
     }
 
     fn rise(&mut self, now: Instant) {
@@ -344,7 +380,7 @@ impl Rate {
         {
             return;
         }
-        let step = (self.target / 8).max(750_000);
+        let step = (self.target / 8).max(750_000).max(self.measured_step(now));
         if let Some((before, true)) = self.before {
             // Still only as fast as real frames fill the target.
             self.knee = None;

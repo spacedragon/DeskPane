@@ -7,6 +7,10 @@ on:
         description: 'Version, for example 0.2.0 or 0.2.0-beta.1'
         required: true
         type: string
+      rc:
+        description: 'Release candidate: publish the next X.Y.Z-rc.N of the version above, entered as X.Y.Z'
+        type: boolean
+        default: false
       prerelease:
         description: 'Mark as pre-release (always on for versions with a suffix such as -beta.1)'
         type: boolean
@@ -45,17 +49,45 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           VERSION: ${{ inputs.version }}
+          RC: ${{ inputs.rc }}
           PRERELEASE: ${{ inputs.prerelease }}
           DRY_RUN: ${{ inputs.dry_run }}
         with:
           script: |
-            const version = process.env.VERSION.trim().replace(/^v/, '');
-            if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/.test(version)) {
+            let version = process.env.VERSION.trim().replace(/^v/, '');
+            // Semantic versions, or the updater ignores the release. Numbers
+            // in the suffix have no leading zero.
+            if (!/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}(-(0|[1-9]\d*|\d*[A-Za-z][0-9A-Za-z]*)(\.(0|[1-9]\d*|\d*[A-Za-z][0-9A-Za-z]*))*)?$/.test(version)) {
               throw new Error('Version must look like 0.2.0 or 0.2.0-beta.1');
+            }
+            const [base, suffix = ''] = version.split('-');
+            // As text rc10 would sort before rc2.
+            if (/^rc/i.test(suffix) && !/^rc\.[1-9]\d*$/.test(suffix)) {
+              throw new Error(`A release candidate must look like ${base}-rc.1`);
+            }
+            if (process.env.RC === 'true' && suffix) {
+              throw new Error(`Enter ${base} for the next release candidate, without the suffix`);
             }
             const branch = context.payload.repository.default_branch;
             if (process.env.DRY_RUN !== 'true' && context.ref !== `refs/heads/${branch}`) {
               throw new Error(`Releases are cut from ${branch}. Use a dry run on other branches.`);
+            }
+            if (process.env.RC === 'true') {
+              // Tags decide, so a number is not used twice. The prefix also
+              // matches tags such as v0.2.0-rc.1.fix, which do not count.
+              const prefix = `tags/v${base}-rc.`;
+              const refs = await github.paginate(github.rest.git.listMatchingRefs, { ...context.repo, ref: prefix, per_page: 100 });
+              const numbers = refs
+                .map((ref) => ref.ref.slice(`refs/${prefix}`.length))
+                .filter((number) => /^[1-9]\d*$/.test(number))
+                .map(Number);
+              const last = Math.max(0, ...numbers);
+              // A second click or "Re-run all jobs" must not publish the same again.
+              const same = refs.find((ref) => ref.ref === `refs/${prefix}${last}`)?.object.sha === context.sha;
+              if (same && process.env.DRY_RUN !== 'true') {
+                throw new Error(`v${base}-rc.${last} is this commit already`);
+              }
+              version = `${base}-rc.${last + 1}`;
             }
             const tag = `v${version}`;
             const exists = async (request) => {
@@ -73,13 +105,16 @@ jobs:
             if (await exists(github.rest.repos.getReleaseByTag({ ...context.repo, tag }))) {
               throw new Error(`Release ${tag} already exists`);
             }
+            if (version.includes('-rc.') && await exists(github.rest.git.getRef({ ...context.repo, ref: `tags/v${base}` }))) {
+              throw new Error(`v${base} is released already, so it cannot get another release candidate`);
+            }
             core.setOutput('tag', tag);
             core.setOutput('version', version);
             // One time for all packages, shown in About. A rerun of a failed
             // job keeps it. The release is published some minutes later.
             core.setOutput('time', String(Math.floor(Date.now() / 1000)));
             core.setOutput('prerelease', String(process.env.PRERELEASE === 'true' || version.includes('-')));
-            core.info(`${tag} from ${context.sha}`);
+            core.notice(`${tag} from ${context.sha}`);
 
   macos:
     name: Package macOS
@@ -226,6 +261,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      previous: ${{ steps.notes.outputs.previous }}
     steps:
       - name: Checkout history for the release notes
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -241,12 +278,25 @@ jobs:
           path: ${{ runner.temp }}/assets
 
       - name: Verify checksums and write release notes
+        id: notes
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          prev="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          # A final release lists everything since the last final release, not
+          # only what changed after its last release candidate.
+          if [[ "$TAG" == *-* ]]; then
+            prev="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          else
+            prev="$(git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-*' 2>/dev/null || true)"
+          fi
+          echo "previous=$prev" >> "$GITHUB_OUTPUT"
           {
+            if [[ "$TAG" == *-rc.* ]]; then
+              base="${TAG%%-*}"
+              printf '> **Release candidate for %s.** ' "$base"
+              printf 'It is meant for testing. Automatic updates offer it only to installations that run a version with a suffix, such as an earlier release candidate. They are offered %s once it is released.\n\n' "$base"
+            fi
             cat .github/release-notes.md
             printf '\n## Commits%s\n\n' "${prev:+ since $prev}"
             git log --no-merges -n 200 --format='- %s (%h)' "${prev:+$prev..}HEAD"
@@ -307,6 +357,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          PREVIOUS: ${{ needs.verify.outputs.previous }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           ASSETS: ${{ runner.temp }}/assets
         with:
@@ -324,6 +375,15 @@ jobs:
               throw new Error(`A release or draft for ${tag} already exists`);
             }
 
+            // The same range as the commit list. By default GitHub picks one itself.
+            const { data: generated } = await github.rest.repos.generateReleaseNotes({
+              ...repo,
+              tag_name: tag,
+              target_commitish: context.sha,
+              ...(process.env.PREVIOUS && { previous_tag_name: process.env.PREVIOUS }),
+            });
+            const body = `${fs.readFileSync(path.join(dir, 'notes.md'), 'utf8')}\n\n${generated.body}`;
+
             let release;
             let tagged = false;
             try {
@@ -332,8 +392,7 @@ jobs:
                 tag_name: tag,
                 target_commitish: context.sha,
                 name: `DeskPane ${tag}`,
-                body: fs.readFileSync(path.join(dir, 'notes.md'), 'utf8'),
-                generate_release_notes: true,
+                body,
                 draft: true,
                 prerelease,
               }));

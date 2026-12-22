@@ -12,11 +12,16 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, RECT},
         Graphics::{
-            Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
+            Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
             Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
         },
         Storage::Packaging::Appx::GetApplicationUserModelId,
         System::{
+            Performance::{
+                PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+                PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_CSTATUS_NEW_DATA,
+                PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
+            },
             Threading::{
                 OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION,
@@ -140,14 +145,149 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
     (!id.is_empty() && id.len() < 512).then_some(id)
 }
 
-fn foreground(manager: Option<&Manager>) -> Option<Snapshot> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+// A query and all its counters stay on one background thread. PDH can
+// stall while loading a provider, so neither capture nor foreground waits.
+struct GpuQuery {
+    query: isize,
+    counter: isize,
+}
+
+impl Drop for GpuQuery {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+impl GpuQuery {
+    fn open() -> Option<Self> {
+        unsafe {
+            let mut query = 0;
+            if PdhOpenQueryW(None, 0, &mut query) != 0 {
+                return None;
+            }
+            let mut gpu = Self { query, counter: 0 };
+            let path = windows::core::w!(r"\GPU Engine(*)\Utilization Percentage");
+            // Rate counters need a baseline before the first reading.
+            if PdhAddEnglishCounterW(query, path, 0, &mut gpu.counter) != 0
+                || PdhCollectQueryData(query) != 0
+            {
+                return None;
+            }
+            Some(gpu)
+        }
+    }
+
+    fn sample(&self, pid: u32) -> Option<u8> {
+        unsafe {
+            let mut bytes = 0;
+            let mut count = 0;
+            if PdhCollectQueryData(self.query) != 0
+                || PdhGetFormattedCounterArrayW(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut bytes,
+                    &mut count,
+                    None,
+                ) != PDH_MORE_DATA
+                || !(1..=8 * 1024 * 1024).contains(&bytes)
+            {
+                return None;
+            }
+            // The buffer contains aligned records followed by their UTF-16
+            // names. A size change between calls just skips this sample.
+            let len = (bytes as usize).div_ceil(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
+            let mut items = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); len];
+            if PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut bytes,
+                &mut count,
+                Some(items.as_mut_ptr()),
+            ) != 0
+            {
+                return None;
+            }
+            let prefix = format!("pid_{pid}_");
+            items
+                .get(..count as usize)?
+                .iter()
+                .filter_map(|item| {
+                    if !matches!(
+                        item.FmtValue.CStatus,
+                        PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
+                    ) || item.szName.is_null()
+                    {
+                        return None;
+                    }
+                    let value = item.FmtValue.Anonymous.doubleValue;
+                    let name = item.szName.to_string().ok()?;
+                    // Never combine other processes, video/compute engines or
+                    // percentages across adapters.
+                    super::engine_load(&name, &prefix, value)
+                })
+                .max()
+        }
+    }
+}
+
+fn gpu_probe() -> impl Fn(u32, u64) -> Option<u8> {
+    let (target, requested) = tokio::sync::watch::channel((0, 0));
+    let (tx, rx) = tokio::sync::watch::channel((0, 0, Instant::now(), None));
+    // A failed thread start leaves the default (unknown) result.
+    let _ = std::thread::Builder::new()
+        .name("deskpane-scene-gpu".into())
+        .spawn(move || {
+            let mut query: Option<GpuQuery> = None;
+            while !tx.is_closed() {
+                let (pid, focus) = *requested.borrow();
+                let now = Instant::now();
+                let load = if pid == 0 {
+                    query = None;
+                    None
+                } else if let Some(q) = &query {
+                    q.sample(pid)
+                } else {
+                    query = GpuQuery::open();
+                    None
+                };
+                tx.send_replace((pid, focus, now, load));
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    move |pid, focus| {
+        target.send_replace((pid, focus));
+        let (sampled, window, at, load) = *rx.borrow();
+        if focus != window {
             return None;
         }
-        let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect).ok()?;
+        super::fresh_load(pid, sampled, at.elapsed(), load)
+    }
+}
+
+fn foreground(manager: Option<&Manager>) -> Option<(HWND, u32, Snapshot)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid()
+            || hwnd == GetDesktopWindow()
+            || hwnd == GetShellWindow()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -158,53 +298,67 @@ fn foreground(manager: Option<&Manager>) -> Option<Snapshot> {
         let mon = info.rcMonitor;
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let (path, aumid) = identity(pid)?;
-        let (path, aumid) = framed(path, aumid, || window_aumid(hwnd));
         let mut class = [0u16; 256];
         let n = GetClassNameW(hwnd, &mut class);
         let class = String::from_utf16_lossy(&class[..n as usize]).to_lowercase();
-        let mut s = Snapshot {
-            app: super::app_key(&path, &aumid),
-            monitor: (mon.left, mon.top),
-            fullscreen: rect.left <= mon.left
-                && rect.top <= mon.top
-                && rect.right >= mon.right
-                && rect.bottom >= mon.bottom,
-            ..Default::default()
-        };
-        s.identify(&path, &class);
-        // Physical pixels whatever the DPI awareness, like the capture.
+        if matches!(
+            class.as_str(),
+            "progman" | "workerw" | "shell_traywnd" | "shell_secondarytraywnd"
+        ) {
+            return None;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let borderless = style != 0 && style & WS_CAPTION.0 == 0;
+        let bounds = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        // Prefer physical DWM bounds, but exclusive windows can lack them.
         let mut frame = RECT::default();
-        if DwmGetWindowAttribute(
+        let mut rect = RECT::default();
+        let has_frame = DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
             &mut frame as *mut RECT as *mut _,
             std::mem::size_of::<RECT>() as u32,
         )
         .is_ok()
-        {
-            s.window = [frame.left, frame.top, frame.right, frame.bottom];
-            s.dpi = GetDpiForWindow(hwnd) as u16;
-        }
-        if !s.known && !s.blocked {
+            && frame.right > frame.left
+            && frame.bottom > frame.top;
+        let has_rect = GetWindowRect(hwnd, &mut rect).is_ok();
+        let covers = |r| super::covers_monitor(bounds(r), bounds(mon), borderless);
+        let mut s = Snapshot {
+            monitor: (mon.left, mon.top),
+            borderless,
+            fullscreen: (has_frame && covers(frame)) || (has_rect && covers(rect)),
+            window: bounds(if has_frame { frame } else { rect }),
+            dpi: GetDpiForWindow(hwnd) as u16,
+            ..Default::default()
+        };
+        if let Some((path, aumid)) = identity(pid) {
+            let (path, aumid) = framed(path, aumid, || window_aumid(hwnd));
+            s.app = super::app_key(&path, &aumid);
+            s.identify(&path, &class);
             if let Some(m) = manager {
-                let _ = media(m, path.rsplit('\\').next()?, &aumid, &mut s);
+                let _ = media(
+                    m,
+                    path.rsplit('\\').next().unwrap_or_default(),
+                    &aumid,
+                    &mut s,
+                );
             }
-            s.pad = (0..4).any(|i| {
-                let mut state = XINPUT_STATE::default();
-                if XInputGetState(i, &mut state) != 0 {
-                    return false;
-                }
-                let p = state.Gamepad;
-                p.wButtons.0 != 0
-                    || p.bLeftTrigger > 35
-                    || p.bRightTrigger > 35
-                    || [p.sThumbLX, p.sThumbLY, p.sThumbRX, p.sThumbRY]
-                        .iter()
-                        .any(|x| x.unsigned_abs() > 9000)
-            });
         }
-        (GetForegroundWindow() == hwnd).then_some(s)
+        s.pad = (0..4).any(|i| {
+            let mut state = XINPUT_STATE::default();
+            if XInputGetState(i, &mut state) != 0 {
+                return false;
+            }
+            let p = state.Gamepad;
+            p.wButtons.0 != 0
+                || p.bLeftTrigger > 35
+                || p.bRightTrigger > 35
+                || [p.sThumbLX, p.sThumbLY, p.sThumbRX, p.sThumbRY]
+                    .iter()
+                    .any(|x| x.unsigned_abs() > 9000)
+        });
+        (GetForegroundWindow() == hwnd).then_some((hwnd, pid, s))
     }
 }
 
@@ -216,6 +370,8 @@ pub fn source() -> Result<Source, String> {
             let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
             // RequestAsync can be slow or denied. Keep foreground/game
             // sampling alive while the media broker starts, and retry later.
+            let gpu = gpu_probe();
+            let mut focus = super::Foreground::default();
             let mut manager = None;
             let mut request = None;
             let mut retry = Instant::now();
@@ -231,7 +387,12 @@ pub fn source() -> Result<Source, String> {
                         request = None;
                     }
                 }
-                tx.send_replace((t, foreground(manager.as_ref()).unwrap_or_default()));
+                let (hwnd, pid, mut s) = foreground(manager.as_ref()).unwrap_or_default();
+                if !hwnd.is_invalid() {
+                    focus.tag(hwnd.0 as usize, pid, &mut s);
+                }
+                s.gpu_3d = gpu(pid, s.focus);
+                tx.send_replace((t, s));
                 std::thread::sleep(Duration::from_millis(100));
             }
             drop(request);
@@ -276,11 +437,12 @@ fn interactive_api_smoke() -> windows::core::Result<()> {
         );
         // Wall-clock the production detector with synthetic evidence only.
         use deskpane_protocol::Scene::*;
-        let mut known = Snapshot {
+        let rendering = Snapshot {
             app: 1,
+            fullscreen: true,
+            gpu_3d: Some(97),
             ..Default::default()
         };
-        known.identify(r"d:\steamapps\common\demo\game.exe", "");
         let mut movie = Snapshot {
             app: 2,
             ..Default::default()
@@ -291,10 +453,11 @@ fn interactive_api_smoke() -> windows::core::Result<()> {
         let unknown = Snapshot {
             app: 3,
             pad: true,
+            fullscreen: true,
             ..Default::default()
         };
         for (evidence, motion, target) in [
-            (known, false, Game),
+            (rendering, true, Game),
             (movie, true, Media),
             (unknown, true, Game),
             (sample, false, Office),
@@ -322,7 +485,6 @@ fn framed_uwp_app_is_matched_to_its_media_session() {
     assert_eq!(path, frame);
     let mut s = Snapshot::default();
     s.identify(&path, "applicationframewindow");
-    assert!(!s.blocked && !s.known);
     let exe = path.rsplit('\\').next().unwrap();
     assert!(matches_app(&session.to_lowercase(), &aumid, exe));
     apply_playback(&mut s, Status::Playing, Some(MediaPlaybackType::Video));

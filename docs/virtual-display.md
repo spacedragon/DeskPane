@@ -87,7 +87,7 @@ When replacing or mirroring modifies existing displays, the original layout (inc
 
 ## Protocol
 
-See [section 8 of the protocol](../protocol/schema.md#8-virtual-display).
+See [section 9 of the protocol](../protocol/schema.md#9-virtual-display).
 
 ## Verification Status
 

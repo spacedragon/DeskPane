@@ -40,6 +40,14 @@ pub struct RecoveryControl {
 }
 
 impl RecoveryControl {
+    #[cfg(any(windows, test))]
+    fn immediate_compact(&self, cut: &mut bool) -> bool {
+        std::mem::take(cut)
+            && self.hold.load(Ordering::Acquire)
+            && !self.media.load(Ordering::Acquire)
+            && *self.pending.lock().unwrap() == crate::encode::Recovery::Compact
+    }
+
     pub fn set_foreground(&self, window: Option<[i32; 4]>) {
         for (slot, v) in self.foreground.iter().zip(window.unwrap_or_default()) {
             slot.store(v, Ordering::Relaxed);
@@ -75,6 +83,7 @@ pub enum SnapshotResult {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AcquireSample {
+    pub game_buffer: Option<u32>,
     pub hold_skip: bool,
     pub pressure_skip: bool,
     pub budget_skip: bool,
@@ -121,7 +130,7 @@ pub enum StreamPipelineEvent {
     },
     Frame(EncodedVideoFrame),
     /// An unsendable reference was discarded before any bytes were queued.
-    OversizeDelta { bytes: usize },
+    OversizeDelta { bytes: usize, limit: usize, capture_ts_us: u64, marked_ltr: bool },
     MediaRestart {
         stream_id: u16,
         reason: String,
@@ -263,9 +272,9 @@ fn run_windows_display_pipeline<F>(
                 config.color_matrix,
             )
             .map_err(|e| e.to_string())?;
-            let initial = config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
-                quality::encoder_target(ctrl.target_bps.load(Ordering::Acquire),
-                    u32::MAX, u32::MAX, ctrl.media.load(Ordering::Acquire))
+            let initial = |tier| config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
+                quality::initial_target(ctrl.target_bps.load(Ordering::Acquire),
+                    tier, ctrl.media.load(Ordering::Acquire))
             });
             let mut encoder = create_encoder_at_rate(
                 capture.device(),
@@ -283,10 +292,17 @@ fn run_windows_display_pipeline<F>(
             // The codec is known now, and can lower the rate further.
             let mut cadence =
                 cadence::Cadence::new(requested(), encoder.codec(), width, height, refresh);
+            cadence.set_game(
+                config
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|c| !c.media.load(Ordering::Acquire)),
+            );
             // `fps` divides the bitrate, `cadence.fps()` schedules samples.
             let mut fps = cadence.budget_fps();
             let mut sampler = cadence::Sampler::new(cadence.fps());
             let mut waiting = None;
+            let mut local_cut = false;
             let mut picture = cadence::PictureMask::default();
             let (codec, tier) = (encoder.codec(), encoder.tier());
             let rates = |fps| cadence::rates(
@@ -309,6 +325,12 @@ fn run_windows_display_pipeline<F>(
                     let before = std::time::Instant::now();
                     media_only = false;
                     capture.foreground = config.recovery.as_ref().and_then(|c| c.foreground());
+                    cadence.set_game(
+                        config
+                            .recovery
+                            .as_ref()
+                            .is_some_and(|c| !c.media.load(Ordering::Acquire)),
+                    );
                     cadence.request(requested());
                     sampler.set_fps(cadence.fps());
                     if cadence.budget_fps() != fps {
@@ -319,8 +341,20 @@ fn run_windows_display_pipeline<F>(
                         quality.set_native(native);
                         tracing::debug!(fps, target = cadence.fps(), "effective video frame rate");
                     }
-                    let timeout = sampler.wait(before).map_or(33, |w| w.as_micros().div_ceil(1000) as u32)
-                        .min((1000 / cadence.fps()).clamp(4, 33));
+                    // Poll DXGI once without waiting after an unsent local cut.
+                    // Still check desktop identity, masking and resize before
+                    // the normal forced-key path can reuse a converted image.
+                    let immediate = config.recovery.as_ref()
+                        .is_some_and(|ctrl| ctrl.immediate_compact(&mut local_cut));
+                    if immediate {
+                        quality.local_cut(before);
+                    }
+                    let timeout = if immediate {
+                        0
+                    } else {
+                        sampler.wait(before).map_or(33, |w| w.as_micros().div_ceil(1000) as u32)
+                            .min((1000 / cadence.fps()).clamp(4, 33))
+                    };
                     let mut fresh = capture.acquire_frame(timeout).map_err(|e| {
                         media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
                         e.to_string()
@@ -347,7 +381,9 @@ fn run_windows_display_pipeline<F>(
                     let mut acquire = capture.sample;
                     acquire.fps = cadence.fps();
                     let sampled = std::time::Instant::now();
-                    if let Some(frame) = fresh.take() {
+                    if immediate {
+                        fresh = sampler.repair(sampled, fresh, &mut waiting);
+                    } else if let Some(frame) = fresh.take() {
                         if sampler.offer(sampled) || frame.force_idr {
                             waiting = None;
                             fresh = Some(frame);
@@ -391,7 +427,7 @@ fn run_windows_display_pipeline<F>(
                         if budget.target != target {
                             budget.change(now, target);
                         }
-                        let desired = quality::encoder_target(target, native, ceiling, media);
+                        let desired = quality.target(target, ceiling, tier, media, now);
                         if quality.request(desired, now) {
                             let accepted = encoder.reconfigure_bitrate(
                                 cadence::programmed_bps(desired, encoder.config().fps, fps)).is_ok();
@@ -423,6 +459,7 @@ fn run_windows_display_pipeline<F>(
                                 quality.reopened();
                             }
                         }
+                        acquire.game_buffer = encoder.game_buffer(!media);
                     }
                     let hold = held || pressure || blocked;
                     let ltr = matches!(plan, Recovery::Ltr(_)) && encoder.prepare(plan);
@@ -476,6 +513,9 @@ fn run_windows_display_pipeline<F>(
                         acquire.hold_skip = held;
                         acquire.pressure_skip = !held && pressure;
                         acquire.budget_skip = !held && !pressure && blocked;
+                        if acquire.budget_skip {
+                            quality.budget_skip();
+                        }
                     }
                     if !skip {
                         refresh =
@@ -487,6 +527,7 @@ fn run_windows_display_pipeline<F>(
                         picture.encoded();
                     }
                     acquire.ordinary = Some(capture.ordinary() && picture.clear(masked));
+                    let encoded_sample = sample.is_some() && !skip;
                     let frames = match sample {
                         Some(_) if skip => encoder.drain_ready().map_err(|e| e.to_string())?,
                         Some((tex, ts)) => encoder
@@ -497,8 +538,17 @@ fn run_windows_display_pipeline<F>(
                     let encode_us = encode.elapsed().as_micros() as u64;
                     // The software fallback takes the newest image when it is
                     // done and thereby already runs at the rate it can reach.
-                    if !skip && !idle && tier != EncoderTier::MediaFoundationSw {
-                        cadence.observe(now, Duration::from_micros(convert_us + encode_us));
+                    // Forced keys (startup, restarts, recovery) are naturally
+                    // slower than steady-state deltas; include refresh encodes
+                    // so budget pacing does not blind cadence recovery.
+                    if encoded_sample
+                        && !force
+                        && tier != EncoderTier::MediaFoundationSw
+                    {
+                        cadence.observe(
+                            std::time::Instant::now(),
+                            Duration::from_micros(convert_us + encode_us),
+                        );
                     }
                     if !skip && !idle && frames.is_empty() {
                         stalled_since.get_or_insert(before);
@@ -557,6 +607,7 @@ fn run_windows_display_pipeline<F>(
                                 Some(ctrl) => budget.stream_event(now, encoded, ctrl, &mut quality),
                                 None => StreamPipelineEvent::Frame(encoded),
                             };
+                            local_cut |= matches!(event, StreamPipelineEvent::OversizeDelta { .. });
                             if !on_event(event) {
                                 return Ok(());
                             }
@@ -650,6 +701,35 @@ impl KeyRecovery {
     fn confirm(&mut self) {
         self.pending = false;
         self.attempts = 0;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_pending_local_game_cut_can_skip_one_capture_wait() {
+    use crate::encode::Recovery;
+    let ctrl = RecoveryControl::default();
+    ctrl.hold.store(true, Ordering::Release);
+    *ctrl.pending.lock().unwrap() = Recovery::Compact;
+    let mut cut = false;
+    assert!(!ctrl.immediate_compact(&mut cut));
+    cut = true;
+    assert!(ctrl.immediate_compact(&mut cut));
+    assert!(!ctrl.immediate_compact(&mut cut));
+    assert!(ctrl.hold.load(Ordering::Acquire));
+    assert_eq!(*ctrl.pending.lock().unwrap(), Recovery::Compact);
+    for (hold, media, plan) in [
+        (false, false, Recovery::Compact),
+        (true, true, Recovery::Compact),
+        (true, false, Recovery::Normal),
+        (true, false, Recovery::Ltr(1)),
+    ] {
+        ctrl.hold.store(hold, Ordering::Release);
+        ctrl.media.store(media, Ordering::Release);
+        *ctrl.pending.lock().unwrap() = plan;
+        cut = true;
+        assert!(!ctrl.immediate_compact(&mut cut));
+        assert!(!cut);
     }
 }
 

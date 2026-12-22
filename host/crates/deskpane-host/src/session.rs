@@ -1626,6 +1626,9 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::SceneLock(mode) if host_scene => {
                                 detector.set_manual(mode);
+                                if let Some(video) = slot_guard.active_video.as_ref() {
+                                    video.set_scene(detector.current);
+                                }
                                 reported = None;
                             }
                             MessageBody::SetVideoPolicy(mut policy) => {
@@ -1704,6 +1707,7 @@ async fn handle_control_session<S>(
                                                 last_app = None;
                                                 reported = None;
                                             }
+                                            active.set_pcm(slot_guard.active_audio.as_ref().is_some_and(|a| a.pcm));
                                             slot_guard.active_video = Some(active);
                                         }
                                         Err(reason) => {
@@ -1857,9 +1861,15 @@ async fn handle_control_session<S>(
                                         route_rx.clone(),
                                     ) {
                                         Ok(active) => {
+                                            if let Some(video) = &slot_guard.active_video {
+                                                video.set_pcm(active.pcm);
+                                            }
                                             slot_guard.active_audio = Some(active);
                                         }
                                         Err(reason) => {
+                                            if let Some(video) = &slot_guard.active_video {
+                                                video.set_pcm(false);
+                                            }
                                             tracing::warn!(
                                                 stream_id = req.stream_id,
                                                 "failed to start audio stream: {reason}"
@@ -1906,6 +1916,9 @@ async fn handle_control_session<S>(
                                 if let Some(active) = slot_guard.active_audio.take() {
                                     if active.stream_id == stop.stream_id {
                                         active.stop();
+                                        if let Some(video) = &slot_guard.active_video {
+                                            video.set_pcm(false);
+                                        }
                                     } else {
                                         slot_guard.active_audio = Some(active);
                                     }
@@ -2124,8 +2137,8 @@ async fn handle_control_session<S>(
                     }
                     let sample = scene_read.as_ref().map(|read|read()).unwrap_or_default();
                     let display = displays.iter().find(|d| d.id == video.display_id);
-                    let motion = cadence.observe(now, video.scene_frames());
                     let sample = crate::scene::visible(sample, display);
+                    let motion = cadence.observe_for(sample, now, video.scene_frames());
                     video.set_foreground(sample.window(), sample.dpi());
                     if let Some(prefs)=preferences.as_mut() {
                         let app=prefs.focus(sample);

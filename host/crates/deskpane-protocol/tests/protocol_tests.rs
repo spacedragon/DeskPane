@@ -718,3 +718,33 @@ fn gamepad_snapshots_roundtrip_and_release_discards_queued_state() {
     assert_eq!(queue.pop(), Some(release));
     assert_eq!(queue.pop(), None);
 }
+
+#[test]
+fn recovery_trigger_is_optional_and_tolerates_new_causes() {
+    use deskpane_protocol::messages::{HostWindow, RecoveryCause, RecoveryTrigger};
+    let old = serde_json::to_value(HostWindow::default()).unwrap();
+    assert!(old.get("recovery_trigger").is_none());
+    assert!(old.get("delta_spike").is_none());
+    let mut window: HostWindow = serde_json::from_value(old).unwrap();
+    window.delta_spike = Some(deskpane_protocol::messages::DeltaSpike {
+        seq: 949, bytes: 2_377_094, count: 1, cuts: 1, preflight_cut: true,
+        capture_gap_us: Some(-5), ..Default::default()
+    });
+    window.recovery_trigger = Some(RecoveryTrigger {
+        cause: RecoveryCause::OversizeDelta,
+        epoch: 54,
+        seq: 949,
+        bytes: 2_377_094,
+        limit: 1_048_560,
+        target_bps: 160_000_000,
+        in_flight_bytes: 0,
+        delta_window_bytes: Some(1_040_000),
+        additional: 0,
+    });
+    let mut json = serde_json::to_value(window).unwrap();
+    assert_eq!(json["recovery_trigger"]["cause"], "oversize_delta");
+    assert_eq!(serde_json::from_value::<HostWindow>(json.clone()).unwrap(), window);
+    json["recovery_trigger"]["cause"] = "future".into();
+    let future: HostWindow = serde_json::from_value(json).unwrap();
+    assert_eq!(future.recovery_trigger.unwrap().cause, RecoveryCause::Other);
+}

@@ -5,7 +5,7 @@ DeskPane asks GitHub for the newest release at launch and about once a day. **Se
 ## Which release is offered
 
 - Version numbers decide, compared as semantic versions. An older or equal version is never offered or installed.
-- GitHub's “pre-release” mark is ignored, because every DeskPane release still carries it. A version with a suffix, such as `0.3.0-beta.1`, is only offered to an installation that is on such a version already.
+- GitHub's “pre-release” mark is ignored, because every DeskPane release still carries it. A version with a suffix, such as `0.3.0-beta.1` or `0.3.0-rc.1`, is only offered to an installation that is on such a version already. From `0.3.0-rc.1` it goes to `0.3.0-rc.2` and then to `0.3.0`.
 - Drafts and tags that are not versions do not count.
 
 ## What one click does

@@ -3,6 +3,10 @@ use thiserror::Error;
 
 use crate::ColorMatrix;
 #[cfg(any(windows, test))]
+mod async_wait;
+#[cfg(any(windows, test))]
+mod vbv;
+#[cfg(any(windows, test))]
 mod ltr;
 #[cfg(any(windows, test))]
 mod sample_clock;
@@ -189,6 +193,12 @@ pub trait HardwareVideoEncoder: Send {
         Ok(Vec::new())
     }
 
+    /// Raw verified buffer setting, or zero when unavailable on AMD.
+    #[cfg(windows)]
+    fn game_buffer(&mut self, _game: bool) -> Option<u32> {
+        None
+    }
+
     fn intel_hevc(&self) -> bool {
         false
     }
@@ -228,7 +238,7 @@ pub fn create_hardware_encoder(
     recovery: bool,
     color_matrix: ColorMatrix,
 ) -> Result<Box<dyn HardwareVideoEncoder>, EncodeError> {
-    create_encoder_at_rate(device, (width, height), fps, codec_prefs, recovery, color_matrix, u32::MAX)
+    create_encoder_at_rate(device, (width, height), fps, codec_prefs, recovery, color_matrix, |_| u32::MAX)
 }
 
 #[cfg(windows)]
@@ -239,11 +249,11 @@ pub(crate) fn create_encoder_at_rate(
     codec_prefs: &[VideoCodec],
     recovery: bool,
     color_matrix: ColorMatrix,
-    initial_bps: u32,
+    initial_bps: impl Fn(EncoderTier) -> u32,
 ) -> Result<Box<dyn HardwareVideoEncoder>, EncodeError> {
-    let config = |codec| {
+    let config = |codec, tier| {
         let mut cfg = EncoderConfig::for_display(codec, width, height, fps, color_matrix);
-        cfg.bitrate_bps = cfg.bitrate_bps.min(initial_bps.max(2_000_000));
+        cfg.bitrate_bps = cfg.bitrate_bps.min(initial_bps(tier).max(2_000_000));
         // Not every driver opens above 60 fps, and none needs to know: the
         // programmed bitrate gives each sample its share at the real rate.
         cfg.fps = cfg.fps.min(60);
@@ -261,7 +271,7 @@ pub(crate) fn create_encoder_at_rate(
         if codec == VideoCodec::Av1 {
             continue;
         }
-        let cfg = config(codec);
+        let cfg = config(codec, EncoderTier::Nvenc);
         match nvenc::NvencEncoder::new(device, cfg) {
             Ok(enc) => {
                 tracing::info!(
@@ -286,7 +296,7 @@ pub(crate) fn create_encoder_at_rate(
         if codec == VideoCodec::Av1 {
             continue;
         }
-        let mut cfg = config(codec);
+        let mut cfg = config(codec, EncoderTier::MediaFoundationHw);
         cfg.recovery = recovery && codec == VideoCodec::Hevc;
         let encoder = mft::MftHardwareEncoder::new_hardware(device, cfg.clone()).or_else(|err| {
             if !cfg.recovery {
@@ -320,7 +330,7 @@ pub(crate) fn create_encoder_at_rate(
         if codec == VideoCodec::Av1 {
             continue;
         }
-        let mut cfg = config(codec);
+        let mut cfg = config(codec, EncoderTier::MediaFoundationSw);
         cfg.recovery = recovery && codec == VideoCodec::Hevc;
         match mft::MftHardwareEncoder::new_software(device, cfg) {
             Ok(enc) => {

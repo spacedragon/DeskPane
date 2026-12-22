@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 const PERIOD: Duration = Duration::from_millis(125);
 const LEASE: Duration = Duration::from_secs(2);
 const MAX_ID: usize = 2048;
+const MAX_SCENE: usize = 1024;
 type Sample = Option<(Instant, Option<Arc<str>>, Snapshot)>;
 type Shared = dyn Fn() -> Sample + Send + Sync;
 
@@ -169,7 +170,7 @@ async fn observe(
             let mut buf = vec![0; len];
             pipe.read_exact(&mut buf).await?;
             let size = usize::from(pipe.read_u16().await?);
-            if size > 1024 {
+            if size > MAX_SCENE {
                 return Err(denied());
             }
             let mut scene = vec![0; size];
@@ -222,12 +223,14 @@ fn shared() -> std::result::Result<Arc<Shared>, String> {
 
 pub(super) fn scene() -> std::result::Result<Source, String> {
     let read = shared()?;
-    Ok(Box::new(move || {
-        read()
-            .filter(|(t, _, _)| t.elapsed() < Duration::from_millis(500))
-            .map(|(_, _, s)| s)
-            .unwrap_or_default()
-    }))
+    Ok(Box::new(move || scene_sample(read(), Instant::now())))
+}
+
+fn scene_sample(sample: Sample, now: Instant) -> Snapshot {
+    sample
+        .filter(|(t, _, _)| now.duration_since(*t) < Duration::from_millis(500))
+        .map(|(_, _, s)| s)
+        .unwrap_or_default()
 }
 
 pub(super) fn source() -> std::result::Result<EndpointSource, String> {
@@ -285,6 +288,31 @@ fn launch() -> std::result::Result<Arc<Shared>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_without_a_path_or_audio_endpoint_survives_the_service_heartbeat() {
+        let now = Instant::now();
+        let live: Snapshot = serde_json::from_str(
+            r#"{"focus":7,"window":[0,0,3840,2160],"borderless":true,"fullscreen":true}"#,
+        )
+        .unwrap();
+        let mut reader = SceneReader::new(|| Ok(Box::new(move || live) as Source), now);
+        let payload = serde_json::to_vec(&reader.sample(now)).unwrap();
+        assert!(payload.len() <= MAX_SCENE);
+        let received = serde_json::from_slice(&payload).unwrap();
+        let mut detector = crate::scene::Detector::default();
+        for ms in [0, 100, 200, 300, 400, 500] {
+            let t = now + Duration::from_millis(ms);
+            let sample = scene_sample(Some((now, None, received)), t);
+            assert_eq!(sample.window().is_some(), ms < 500);
+            if ms < 500 {
+                assert_eq!(
+                    detector.tick(t, sample, true) == deskpane_protocol::Scene::Game,
+                    ms >= 300
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_failed_scene_source_is_opened_again_and_then_kept() {
