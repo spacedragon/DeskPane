@@ -33,7 +33,7 @@ Read at these revisions:
 | H.264 falls back to low latency | video.cpp:1230 | h264:226 | `Usage` = 2 on the second attempt |
 | Latency constrained VBR | config.cpp:746-747, video.cpp:1179, 1217 | hevc:370 / h264:342 | `HevcRateControlMethod` = 1 / `RateControlMethod` = 3 |
 | Target = peak = stream bitrate | video.cpp:2525-2526 | hevc:410, 420 / h264:386, 396 | `HevcTargetBitrate`, `HevcPeakBitrate` / `TargetBitrate`, `PeakBitrate` |
-| Buffer of one picture | video.cpp:2549 | hevc:373 / h264:346 | `HevcVBVBufferSize` / `VBVBufferSize` = bitrate / fps |
+| Initial buffer | video.cpp:2549 | hevc:373 / h264:346 | `HevcVBVBufferSize` / `VBVBufferSize` = max(64,000 bits, bitrate / fps) |
 | Quality preset balanced | config.cpp:750-751 | hevc:238 / h264:338 | `HevcQualityPreset` = 5 / `QualityPreset` = 0 |
 | Low latency mode | video.cpp:1169, 1209 | hevc:426 / h264:402 | `LowLatencyInternal` = true |
 | No pre-analysis | config.cpp:753, video.cpp:1177, 1215 | hevc:347, 356, 430 / h264:314, 323, 422 | `HevcRateControlPreAnalysisEnable`, `HevcEnablePreAnalysis` / `RateControlPreanalysisEnable`, `EnablePreAnalysis` = off |
@@ -51,10 +51,19 @@ optional, because older hardware lacks some of them.
 
 ## Where DeskPane differs
 
-- **Bitrate.** It follows the measured bandwidth in the running session.
-  `reconfigure_bitrate` writes the peak, target and buffer, reads each back and
-  never lets the peak drop below the target. A rejected change is reported to the
-  pipeline, which then reopens the encoder as before.
+- **Bitrate.** Raise the peak first on increases and lower the target first on
+  decreases. On failure, use the live target to order the rollback and check
+  all three properties against the last verified settings. If the rollback
+  fails, retire the session and start the existing MFT fallback immediately.
+  A restored session can accept another rate while reopening is deferred.
+  If its rate still exceeds the request at the next picture, fall back before
+  submitting that picture.
+- **Buffer size.** The [HEVC header](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/57ee0cfb0e1a08d9041f77435653794c1b012be0/amf/public/include/components/VideoEncoderHEVC.h#L152-L231)
+  marks the VBV size static. [HEVC API section 2.2](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/57ee0cfb0e1a08d9041f77435653794c1b012be0/amf/doc/AMF_Video_Encode_HEVC_API.md#L138-L144)
+  limits static settings to initialization. Retain the verified size in bits
+  until the component reopens, even when it no longer represents one frame.
+  The [AVC header](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/57ee0cfb0e1a08d9041f77435653794c1b012be0/amf/public/include/components/VideoEncoderVCE.h#L235-L258)
+  permits changing VBV at runtime, so H.264 updates it with both rates.
 - **HRD.** Sunshine leaves `enforce_hrd` off (config.cpp:749). We turn it on, as
   the MFT path relies on a strict one-picture buffer. On the tested driver both
   settings produce the same stream.
@@ -139,8 +148,8 @@ Functional checks on the same hardware:
   through MFT.
 - A running session moved through 20, 136, 60, 136 and 20 Mbps without a key. The
   mean picture size stayed within its budget after each step, except 1 % above for
-  H.264 in the last step. `HevcVBVBufferSize` accepts the change although the header
-  lists it as static.
+  H.264 in the last step. That driver accepted a live `HevcVBVBufferSize`
+  change. Repeat the test with the fixed HEVC buffer before merging.
 - After three lost pictures the repair from the long-term reference took 91 KB
   without an IDR. FFmpeg decoded all 77 received pictures, the repair at 49.4 dB.
 - H.264 limited its cut to 291 KB.

@@ -183,6 +183,9 @@ pub enum EncodeError {
     InvalidConfig(String),
     #[error("encoder session capacity reached: {0}")]
     SessionLimit(String),
+    /// A failed rate update left no safe session to keep during deferred reopening.
+    #[error("encoder session lost: {0}")]
+    SessionLost(String),
     #[error("hardware encode error: {0}")]
     Backend(String),
 }

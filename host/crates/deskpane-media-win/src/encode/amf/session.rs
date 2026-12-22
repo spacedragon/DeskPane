@@ -10,13 +10,13 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
 use super::ffi::{check, Component, Context, Data, Runtime, AMF_INPUT_FULL, AMF_OK};
 use super::{
-    change_rate, names, wanted, with_qp_floor, Failure, Names, Plan, Properties, Property, Usage,
+    names, wanted, with_qp_floor, Failure, LiveRate, Names, Plan, Properties, Property, RateState, Usage,
     Value, AMD_VENDOR_ID, FORCE_MFT_ENV, PICTURE_TYPE_IDR,
 };
 use crate::encode::scene_cut::{Detector, LumaGrid, Reference};
 use crate::encode::{
     annex_b_contains_idr, hevc_ltr, CachedParameterSets, EncodeError, EncodedVideoFrame,
-    EncoderConfig, EncoderTier, HardwareVideoEncoder, Recovery, MAX_BITRATE_BPS,
+    EncoderConfig, EncoderTier, HardwareVideoEncoder, Recovery,
 };
 
 static FAILURE: Mutex<Failure> = Mutex::new(Failure(None));
@@ -64,7 +64,7 @@ pub struct AmfEncoder {
     config: EncoderConfig,
     parameter_sets: CachedParameterSets,
     rate_control: Option<u32>,
-    vbv_bits: u32,
+    rate: LiveRate,
 
     grid: Option<LumaGrid>,
     detector: Detector,
@@ -107,7 +107,7 @@ impl AmfEncoder {
         let ltr = config.recovery && hevc && get("HevcMaxOfLTRFrames") == Some(1);
         let mode = if hevc { "HevcRateControlMethod" } else { "RateControlMethod" };
         let rate_control = get(mode).and_then(|v| u32::try_from(v).ok());
-        let vbv_bits = get(names.vbv).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        let rate = LiveRate::open(&component, names, &config)?;
         let mut parameter_sets = CachedParameterSets::default();
         if let Some(bytes) = unsafe { component.bytes(names.parameter_sets) } {
             parameter_sets.update_from_annex_b(config.codec, &bytes);
@@ -123,7 +123,7 @@ impl AmfEncoder {
             fps = config.fps,
             bitrate_bps = config.bitrate_bps,
             ?rate_control,
-            vbv_bits,
+            vbv_bits = rate.vbv_bits,
             ltr,
             scene_cuts = grid.is_some(),
             "configured AMF video encoder"
@@ -136,7 +136,7 @@ impl AmfEncoder {
             config,
             parameter_sets,
             rate_control,
-            vbv_bits,
+            rate,
             grid,
             detector: Detector::default(),
             ltr,
@@ -144,6 +144,13 @@ impl AmfEncoder {
             slot: None,
             since_mark: 0,
         })
+    }
+
+    fn retire(&mut self, error: &EncodeError) {
+        self.rate.state = RateState::Retired;
+        tracing::warn!(%error, "AMF session failed, continuing with Media Foundation");
+        let mut failure = FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+        *failure = Failure(Some(Instant::now()));
     }
 
     fn encode(
@@ -357,8 +364,7 @@ impl HardwareVideoEncoder for AmfEncoder {
     }
 
     fn game_buffer(&mut self, game: bool) -> Option<u32> {
-        // The buffer is one picture for all content. Report it like `mft`.
-        game.then_some(self.vbv_bits)
+        game.then_some(self.rate.vbv_bits)
     }
 
     fn rate_control(&self) -> (bool, Option<u32>) {
@@ -376,24 +382,27 @@ impl HardwareVideoEncoder for AmfEncoder {
         capture_ts_us: u64,
         force_idr: bool,
     ) -> Result<Vec<EncodedVideoFrame>, EncodeError> {
-        match self.encode(nv12_texture, capture_ts_us, force_idr) {
+        let result = self.rate.before_encode()
+            .and_then(|()| self.encode(nv12_texture, capture_ts_us, force_idr));
+        match result {
             Ok(frame) => Ok(vec![frame]),
             Err(error) => {
-                tracing::warn!(%error, "AMF session failed, continuing with Media Foundation");
-                let mut failure = FAILURE.lock().unwrap_or_else(|e| e.into_inner());
-                *failure = Failure(Some(Instant::now()));
+                self.retire(&error);
                 Err(error)
             }
         }
     }
 
     fn reconfigure_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), EncodeError> {
-        let mut config = self.config.clone();
-        config.bitrate_bps = new_bitrate_bps.clamp(1_000_000, MAX_BITRATE_BPS);
-        self.vbv_bits = change_rate(&self.component, self.names, &self.config, &config)
-            .map_err(EncodeError::Backend)?;
-        tracing::info!(target_bps = config.bitrate_bps, vbv_bits = self.vbv_bits, "AMF bitrate changed");
-        self.config = config;
+        if let Err(error) = self.rate.change_rate(&self.component, self.names, &mut self.config, new_bitrate_bps) {
+            if matches!(error, EncodeError::SessionLost(_)) {
+                self.retire(&error);
+            } else {
+                tracing::warn!(%error, new_bitrate_bps, "AMF rate rejected, restored previous settings");
+            }
+            return Err(error);
+        }
+        tracing::info!(target_bps = self.config.bitrate_bps, vbv_bits = self.rate.vbv_bits, "AMF bitrate changed");
         Ok(())
     }
 }

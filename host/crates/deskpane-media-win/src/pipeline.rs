@@ -438,9 +438,13 @@ fn run_windows_display_pipeline<F>(
                         }
                         let desired = quality.target(target, ceiling, tier, media, now);
                         if quality.request(desired, now) {
-                            let accepted = encoder.reconfigure_bitrate(
-                                cadence::programmed_bps(desired, encoder.config().fps, fps)).is_ok();
-                            quality.accepted(accepted);
+                            let result = encoder.reconfigure_bitrate(
+                                cadence::programmed_bps(desired, encoder.config().fps, fps));
+                            // A lost session cannot wait for a quiet frame or the reopen timer.
+                            if let Err(crate::encode::EncodeError::SessionLost(reason)) = result {
+                                return Err(reason);
+                            }
+                            quality.accepted(result.is_ok());
                         }
                         held = ctrl.hold.load(Ordering::Acquire);
                         pressure = ctrl.backpressure.load(Ordering::Acquire);
