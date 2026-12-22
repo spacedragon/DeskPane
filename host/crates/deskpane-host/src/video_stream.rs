@@ -186,6 +186,12 @@ fn single_delta_window(normal: u64, bytes: u64, single: u64) -> u64 {
     if bytes <= single { normal.max(bytes) } else { normal }
 }
 
+/// A new scene, or a frame encoded before the rate fell, may be larger than the
+/// whole window. It may go alone if it fits into the deadline for large frames.
+fn lone_delta_window(cap: u64, bytes: u64, pace: u32) -> u64 {
+    single_delta_window(cap, bytes, u64::from(pace) * DELTA_SEND_MS / 8000)
+}
+
 fn delta_deadline(period: Duration) -> Duration {
     (slack(period) * 4).clamp(Duration::from_millis(50), Duration::from_millis(140))
 }
@@ -537,7 +543,9 @@ impl Gate {
             r.local_game_cut = false;
         }
         let previous = self.rate.effective();
-        if cause == "queue" {
+        // A full producer queue drops a local frame. It does not confirm
+        // the estimate made while waiting for a network receipt.
+        if matches!(cause, "queue" | "full") {
             self.rate.queued(Instant::now());
         } else {
             self.rate.pressure(Instant::now());
@@ -1186,8 +1194,11 @@ impl VideoSink {
                     g.software = true;
                     g.chain = true;
                 }
-                g.compact_hevc = tier == deskpane_media_win::EncoderTier::MediaFoundationHw
-                    && codec == deskpane_protocol::VideoCodec::Hevc;
+                g.compact_hevc = matches!(
+                    tier,
+                    deskpane_media_win::EncoderTier::MediaFoundationHw
+                        | deskpane_media_win::EncoderTier::Amf
+                ) && codec == deskpane_protocol::VideoCodec::Hevc;
                 // Preserve observed pressure through encoder resets.
                 g.rate.set_format(format.bitrate_bps, format.max_bitrate_bps(tier));
                 g.tier = Some(tier);
@@ -1251,6 +1262,7 @@ impl VideoSink {
                     (u64::from(changed) * 1000).checked_div(u64::from(total))
                         .map(|n| n.min(1000) as u16)
                 });
+                g.rate.set_asked(target_bps);
                 let w = &mut g.stats;
                 w.pointer_updates += u32::from(acquire.pointer_only && !idle);
                 w.hold_skips += u32::from(acquire.hold_skip);
@@ -1546,6 +1558,10 @@ impl ActiveVideoStream {
         let sender_task = tokio::spawn(async move {
             let mut stats = UniMediaSendStats::default();
             let mut key_written: Option<Instant> = None;
+            // End of the time that this task spent on purpose: it paces large
+            // frames, and yields to a stalled one. Frames that queue up
+            // meanwhile say nothing about the path.
+            let mut busy: Option<Instant> = None;
             let delivered = |event| {
                 let route = selected_route(&conn);
                 let mut g = shared.lock().unwrap();
@@ -1610,14 +1626,17 @@ impl ActiveVideoStream {
                         delivered(event);
                     }
                 }
-                let at = if yielded { Instant::now() } else { at };
-                let (target_bps, software, chain, base_ms, media, at, period, pace_limit, (single, measured)) = {
+                let queued_us = at.elapsed().as_micros() as u64;
+                let at = if yielded { Instant::now() } else { busy.map_or(at, |b| at.max(b)) };
+                if yielded {
+                    busy = Some(at);
+                }
+                let (target_bps, software, chain, base_ms, media, at, period, fps, pace_limit, (single, measured)) = {
                     let mut g = shared.lock().unwrap();
                     if yielded {
                         g.set_paced_media(false);
                     }
                     let period = frame_period(g.stats.target_fps);
-                    let queued_us = at.elapsed().as_micros() as u64;
                     if queued_us > g.stats.queue_max_us {
                         g.stats.queue_max_us = queued_us;
                         g.stats.queue_peak_seq = seq;
@@ -1657,6 +1676,7 @@ impl ActiveVideoStream {
                         !g.policy.game,
                         at,
                         period,
+                        g.stats.target_fps,
                         if is_key { u32::MAX } else { g.rate.pace_limit(Instant::now()) },
                         if recovery && !is_key { g.game_window(Instant::now(), rtt) } else { (0, 0) },
                     )
@@ -1682,11 +1702,7 @@ impl ActiveVideoStream {
                 if recovery && !is_key {
                     byte_cap = delta_window(byte_cap, bytes, software, pace);
                     byte_cap = single_delta_window(byte_cap, bytes, single);
-                    // Encoded before the rate fell. It may go alone if it
-                    // fits into the deadline for large frames.
-                    if yielded && bytes * 8000 / u64::from(pace) <= DELTA_SEND_MS {
-                        byte_cap = byte_cap.max(bytes);
-                    }
+                    byte_cap = lone_delta_window(byte_cap, bytes, pace);
                 }
                 let fits = || {
                     tracker_task.in_flight_bytes().saturating_add(bytes) <= byte_cap
@@ -1737,11 +1753,13 @@ impl ActiveVideoStream {
                 };
                 let min_pace = (bytes * 8000 / send_ms) as u32;
                 let pace = pace.max(min_pace.min(DELTA_PACE_CAP as u32));
-                let (budget, paced_media) = if is_key {
+                let (budget, mut paced_media) = if is_key {
                     (budget, false)
                 } else {
                     delta_send_budget(budget, period, bytes, pace, recovery && media)
                 };
+                // The next pictures would overflow the queue behind this one.
+                paced_media |= !is_key && recovery && bytes > burst_queue_bytes(fps, pace, Duration::ZERO);
 
                 let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
                 let (probe, sample) = {
@@ -1776,6 +1794,7 @@ impl ActiveVideoStream {
                 let chunk_bytes = (pace as usize / 3200).clamp(4096, 64 * 1024);
 
                 let start = Instant::now();
+                let alone = tracker_task.in_flight_frames() == 0;
                 let outcome = if !fits() || at.elapsed() >= budget {
                     None
                 } else {
@@ -1796,6 +1815,7 @@ impl ActiveVideoStream {
                     )
                 };
 
+                let end = Instant::now();
                 let mut g = shared.lock().unwrap();
                 g.active_send_cancel = None;
                 g.set_paced_media(false);
@@ -1866,7 +1886,10 @@ impl ActiveVideoStream {
                             // ACK age starts at enqueue. Discount only deliberate
                             // inter-chunk pacing, never opening, queueing or stalls.
                             let paced = frame.annex_b.len().saturating_sub(chunk_bytes);
-                            let planned = paced as u64 * 8000 / u64::from(pace);
+                            let pacing = Duration::from_micros(paced as u64 * 8_000_000 / u64::from(pace));
+                            // Never credit a failed write or time beyond the actual send.
+                            busy = Some((start + pacing).min(end));
+                            let planned = pacing.as_millis() as u64;
                             if g.planned_ms.len() == 128 {
                                 g.planned_ms.pop_front();
                             }
@@ -1906,7 +1929,11 @@ impl ActiveVideoStream {
                             continue;
                         }
                         g.trigger(cause, seq, frame.annex_b.len(), 0);
-                        g.congestion("send");
+                        // A frame that never left says nothing about the path,
+                        // unless it waited for earlier ones to arrive.
+                        if seen || !alone {
+                            g.congestion("send");
+                        }
                         if g.cut(seq, seen) {
                             continue;
                         }
@@ -2153,6 +2180,16 @@ mod tests {
         assert_eq!(g.rate.effective(), 8_000_000);
         assert_eq!(g.rate.base_ms, 90);
         assert_eq!(g.stats.target_fps, 60);
+    }
+
+    #[test]
+    fn a_local_queue_overflow_during_a_stall_is_not_proof_of_a_slow_path() {
+        let mut g = Gate::new(60);
+        g.rate.set_format(START_BPS, 160_000_000);
+        g.rate.target = 100_000_000;
+        g.rate.stalled(Instant::now(), 140_000, Duration::from_millis(70));
+        g.congestion("full");
+        assert_eq!(g.rate.effective(), 60_000_000);
     }
 
     #[test]
@@ -2561,6 +2598,8 @@ mod tests {
             (EncoderTier::Nvenc, VideoCodec::Hevc, false),
             (EncoderTier::MediaFoundationSw, VideoCodec::Hevc, false),
             (EncoderTier::MediaFoundationHw, VideoCodec::H264, false),
+            (EncoderTier::Amf, VideoCodec::H264, false),
+            (EncoderTier::Amf, VideoCodec::Hevc, true),
             (EncoderTier::MediaFoundationHw, VideoCodec::Hevc, true),
         ] {
             assert!(sink.push(StreamPipelineEvent::Started {
@@ -2908,6 +2947,20 @@ mod tests {
         assert_eq!(delta_window(floor, frame, false, 12_800_000), floor);
         assert_eq!(delta_window(floor, 315_001, true, 12_800_000), floor);
         assert_eq!(delta_window(floor, 90_000, true, 12_800_000), floor);
+    }
+
+    #[test]
+    fn a_new_scene_may_go_alone_even_if_it_exceeds_the_window() {
+        let frame = Duration::from_micros(16_666);
+        let scene = 354_000;
+        let window = |target| flight_limits(target, Duration::from_millis(1), frame, false).0;
+        assert!(window(45_000_000) < scene);
+        assert_eq!(lone_delta_window(window(45_000_000), scene, 108_000_000), scene);
+        // The window for ordinary frames stays, and so does the deadline.
+        assert_eq!(lone_delta_window(1_000_000, scene, 108_000_000), 1_000_000);
+        assert_eq!(lone_delta_window(window(12_000_000), scene, 19_200_000), window(12_000_000));
+        assert_eq!(lone_delta_window(0, 315_000, 24_000_000), 315_000);
+        assert_eq!(lone_delta_window(0, 315_001, 24_000_000), 0);
     }
 
     #[test]

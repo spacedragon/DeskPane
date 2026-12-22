@@ -7,9 +7,13 @@ mod async_wait;
 #[cfg(any(windows, test))]
 mod vbv;
 #[cfg(any(windows, test))]
+mod hevc_ltr;
+#[cfg(any(windows, test))]
 mod ltr;
 #[cfg(any(windows, test))]
 mod sample_clock;
+#[cfg(any(windows, test))]
+mod scene_cut;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Recovery {
@@ -22,6 +26,9 @@ pub enum Recovery {
     Full,
 }
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod amf;
 #[cfg(windows)]
 pub mod mft;
 #[cfg(windows)]
@@ -33,6 +40,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderTier {
     Nvenc,
+    Amf,
     MediaFoundationHw,
     MediaFoundationSw,
     #[cfg(target_os = "linux")]
@@ -43,6 +51,7 @@ impl EncoderTier {
     pub fn name(self) -> &'static str {
         match self {
             Self::Nvenc => "NVENC",
+            Self::Amf => "AMF",
             Self::MediaFoundationHw => "MFT-HW",
             Self::MediaFoundationSw => "MFT-SW",
             #[cfg(target_os = "linux")]
@@ -178,7 +187,7 @@ pub enum EncodeError {
     Backend(String),
 }
 
-/// Hardware low-latency video encoder abstraction (Tier 1: NVENC D3D11; Tier 2: Media Foundation MFT).
+/// Hardware low-latency video encoder abstraction (NVENC, AMF or Media Foundation MFT).
 pub trait HardwareVideoEncoder: Send {
     fn tier(&self) -> EncoderTier;
     fn codec(&self) -> VideoCodec;
@@ -226,7 +235,7 @@ pub trait HardwareVideoEncoder: Send {
     fn reconfigure_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), EncodeError>;
 }
 
-/// Creates the best available hardware encoder on Windows (Tier 1 NVENC -> Tier 2 MFT fallback),
+/// Creates the best available hardware encoder on Windows (NVENC -> AMF -> MFT fallback),
 /// honoring client codec preferences (e.g. `[Hevc, H264]`).
 #[cfg(windows)]
 pub fn create_hardware_encoder(
@@ -294,10 +303,20 @@ pub(crate) fn create_encoder_at_rate(
         }
     }
 
-    // Tier 2: Windows Media Foundation `IMFTransform` hardware encoder fallback (AMD / Intel / NV).
+    // Tier 2: native AMF on AMD graphics, then the Windows Media Foundation `IMFTransform`
+    // hardware encoder for the same codec (AMD / Intel / NV).
+    let amf = amf::wanted_for(device);
     for &codec in &prefs {
         if codec == VideoCodec::Av1 {
             continue;
+        }
+        if amf {
+            let mut cfg = config(codec, EncoderTier::Amf);
+            cfg.recovery = recovery && codec == VideoCodec::Hevc;
+            match amf::AmfEncoder::new(device, cfg) {
+                Ok(enc) => return Ok(Box::new(enc)),
+                Err(e) => tracing::warn!(codec = codec.label(), "AMF unavailable, trying Media Foundation: {e}"),
+            }
         }
         let mut cfg = config(codec, EncoderTier::MediaFoundationHw);
         cfg.recovery = recovery && codec == VideoCodec::Hevc;
@@ -372,6 +391,7 @@ pub fn reopen_at_rate(
     cfg.bitrate_bps = bitrate_bps;
     Ok(match current.tier() {
         EncoderTier::Nvenc => Box::new(nvenc::NvencEncoder::new(device, cfg)?),
+        EncoderTier::Amf => Box::new(amf::AmfEncoder::new(device, cfg)?),
         EncoderTier::MediaFoundationHw => Box::new(mft::MftHardwareEncoder::new_hardware(device, cfg)?),
         EncoderTier::MediaFoundationSw => Box::new(mft::MftHardwareEncoder::new_software(device, cfg)?),
     })
@@ -589,6 +609,7 @@ mod tests {
             (3840, 2160, 120, 2400, 2400),
         ] {
             assert_eq!(max(VideoCodec::Hevc, w, h, fps, Nvenc), hevc, "{w}x{h}@{fps}");
+            assert_eq!(max(VideoCodec::Hevc, w, h, fps, Amf), hevc, "{w}x{h}@{fps}");
             assert_eq!(max(VideoCodec::H264, w, h, fps, MediaFoundationHw), h264, "{w}x{h}@{fps}");
         }
         assert_eq!(max(VideoCodec::Hevc, 3840, 2160, 60, MediaFoundationSw), 450);
@@ -651,6 +672,7 @@ mod tests {
     #[test]
     fn encoder_tier_names_distinguish_hw_and_sw_mft() {
         assert_eq!(EncoderTier::Nvenc.name(), "NVENC");
+        assert_eq!(EncoderTier::Amf.name(), "AMF");
         assert_eq!(EncoderTier::MediaFoundationHw.name(), "MFT-HW");
         assert_eq!(EncoderTier::MediaFoundationSw.name(), "MFT-SW");
     }

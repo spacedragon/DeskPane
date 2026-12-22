@@ -27,7 +27,12 @@ pub fn encoder_target(path_bps: u32, native_bps: u32, ceiling_bps: u32, media: b
 /// Leave room for hardware rate-control bursts at startup. The byte gate
 /// still charges the complete bitstream against the original path budget.
 pub fn initial_target(path: u32, tier: EncoderTier, media: bool) -> u32 {
-    if !media && matches!(tier, EncoderTier::MediaFoundationHw | EncoderTier::Nvenc) {
+    if !media
+        && matches!(
+            tier,
+            EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf
+        )
+    {
         GameRate::start(path)
     } else {
         encoder_target(path, u32::MAX, u32::MAX, media)
@@ -217,7 +222,12 @@ impl Quality {
         media: bool,
         now: Instant,
     ) -> u32 {
-        if media || !matches!(tier, EncoderTier::MediaFoundationHw | EncoderTier::Nvenc) {
+        if media
+            || !matches!(
+                tier,
+                EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf
+            )
+        {
             self.game = None;
             encoder_target(path, self.native, ceiling, media)
         } else {
@@ -482,14 +492,14 @@ impl Quality {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use EncoderTier::{MediaFoundationHw, MediaFoundationSw, Nvenc};
+    use EncoderTier::{Amf, MediaFoundationHw, MediaFoundationSw, Nvenc};
 
     #[test]
     fn game_reserves_room_only_on_hardware_and_coalesces_rises() {
         let t = Instant::now();
         let mut q = Quality::new(36_000_000, t).with_native(45_000_000);
         let cap = 160_000_000;
-        for tier in [MediaFoundationHw, Nvenc] {
+        for tier in [MediaFoundationHw, Nvenc, Amf] {
             assert_eq!(initial_target(45_000_000, tier, false), 36_000_000);
         }
         assert_eq!(initial_target(45_000_000, MediaFoundationSw, false), 45_000_000);
