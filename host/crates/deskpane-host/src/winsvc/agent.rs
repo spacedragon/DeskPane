@@ -56,6 +56,8 @@ pub fn run(id: u32) -> Result<()> {
     let relay =
         crate::service_clipboard::ServiceClipboard::new(!state.clipboard_blocked, ordinary);
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, Some(tx));
+    // The service, which outlives its agents, notes when the Host came online.
+    rt.snapshots.resume(rt.store.dir(), Instant::now());
     rt.audio_stream_provider = Some(Arc::new(
         crate::audio_stream::WindowsAudioStreamProvider(audio::source),
     ));

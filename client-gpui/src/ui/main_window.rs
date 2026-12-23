@@ -866,7 +866,9 @@ impl MainWindowView {
         // Why there is no picture. A local source says so in its own line.
         let empty_hint = (picture.is_none() && network_selected && selected_host.is_some())
             .then(|| {
-                if ctrl.keeps_last_picture() {
+                if ctrl.withholds_picture() {
+                    tr::picture_withheld_hint()
+                } else if ctrl.keeps_last_picture() {
                     tr::no_last_picture_hint()
                 } else {
                     tr::standby_video_hint()

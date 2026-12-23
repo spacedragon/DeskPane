@@ -116,7 +116,20 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     let mut child: Option<Agent> = None;
     let mut retry = Instant::now();
     let mut tray_started = false;
+    let came_online = || {
+        if let Ok(root) = root() {
+            crate::snapshot::came_online(&root.join("state"));
+        }
+    };
+    came_online();
+    let mut awake = Instant::now();
     loop {
+        // An agent notices by itself that the computer slept.
+        let slept = awake.elapsed() > crate::snapshot::ASLEEP;
+        awake = Instant::now();
+        if slept && child.is_none() {
+            came_online();
+        }
         let id = WTSGetActiveConsoleSessionId();
         CONSOLE.store(id, SeqCst);
         let stop = STOP.load(SeqCst);

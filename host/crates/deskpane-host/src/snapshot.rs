@@ -8,7 +8,9 @@
 //! Each device gets one picture per online period of this Host, however often
 //! it asks. The Host decides alone when a new period starts, because a device
 //! that lost its own network looks the same as one that only claims it. Every
-//! picture is written to `snapshots.log` and shown to the local user.
+//! picture is written to `snapshots.log` and shown to the local user. The
+//! Windows service replaces its agent process when users sign in or out and
+//! after a crash. That is no return, so the new agent reads the same record.
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -35,9 +37,13 @@ const QUIET: Duration = Duration::from_secs(10);
 const SPACING: Duration = Duration::from_secs(60);
 /// The route is reported every ten seconds. A longer silence means that this
 /// computer slept: `Instant` goes on meanwhile on Windows.
-const ASLEEP: Duration = Duration::from_secs(60);
+pub(crate) const ASLEEP: Duration = Duration::from_secs(60);
 /// The earlier half of the record is dropped at this size.
 const MAX_LOG: u64 = 256 * 1024;
+const LOG: &str = "snapshots.log";
+/// What follows the time in a line of the record.
+const PICTURE: &str = "one desktop picture for ";
+const ONLINE: &str = "this computer came online";
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest side, as clients keep it.
@@ -55,21 +61,30 @@ pub(crate) struct Ledger {
 #[derive(Default)]
 struct State {
     period: u64,
-    /// The last route to the network, and whether it is gone since.
-    route: Option<String>,
+    /// Whether there was a route to the network, and whether it was lost since.
+    connected: bool,
     lost: bool,
     reported: Option<Instant>,
+    /// The record of this period cannot be read, so nobody gets anything.
+    unknown: bool,
     devices: HashMap<String, Device>,
     pictures: u64,
+    /// The last time a notice may have appeared.
+    noticed: Option<Instant>,
     last: Option<Picture>,
 }
 
 struct Device {
-    /// A new pairing, which the local user approved, starts from nothing.
-    token: String,
     tried: Instant,
-    /// The period and time of its last picture.
-    served: Option<(u64, Instant)>,
+    served: Option<Served>,
+}
+
+struct Served {
+    period: u64,
+    at: Instant,
+    /// As recorded. A pairing from after this time, which the local user
+    /// approved, starts from nothing.
+    time: String,
 }
 
 /// The last picture that left this computer.
@@ -90,70 +105,103 @@ impl Default for Ledger {
 }
 
 impl Ledger {
-    /// Call regularly with the address other computers can use, if any. Coming
-    /// back to a network or from sleep starts a new online period.
-    pub(crate) fn route(&self, route: Option<&str>, now: Instant) {
+    /// For a process that replaces another one while the computer stays online:
+    /// goes on with what is recorded since the last `came_online`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn resume(&self, dir: &Path, now: Instant) {
+        let mut st = self.state.lock().unwrap();
+        st.noticed = Some(now);
+        let log = match std::fs::read(dir.join(LOG)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!("cannot read the record of desktop snapshots: {e}");
+                st.unknown = true;
+                return;
+            }
+            Ok(log) => log,
+        };
+        let period = st.period;
+        for line in String::from_utf8_lossy(&log).lines().rev() {
+            let Some((time, what)) = line.split_once(' ') else {
+                continue;
+            };
+            if what == ONLINE {
+                break;
+            }
+            let Some(name) = what.strip_prefix(PICTURE) else {
+                continue;
+            };
+            // The newest line of a device comes first.
+            st.devices.entry(name.to_owned()).or_insert_with(|| Device {
+                tried: now,
+                served: Some(Served { period, at: now, time: time.to_owned() }),
+            });
+        }
+    }
+
+    /// Call regularly and say whether this computer has a route to a network.
+    /// Returns true if it just came back to one or woke up, which starts a new
+    /// online period. Another address alone proves no absence.
+    pub(crate) fn route(&self, connected: bool, now: Instant) -> bool {
         let mut st = self.state.lock().unwrap();
         let slept = st
             .reported
             .replace(now)
             .is_some_and(|at| now.saturating_duration_since(at) > ASLEEP);
-        st.lost |= slept;
-        let Some(route) = route else {
-            st.lost = true;
-            return;
-        };
-        // Finding the first route after the start is not a return.
-        if st.route.as_deref().is_some_and(|old| st.lost || old != route) {
-            st.period += 1;
+        st.lost |= slept || !connected;
+        if !connected {
+            return false;
         }
-        st.route = Some(route.to_owned());
+        // Finding the first route after the start is not a return.
+        let back = st.connected && st.lost;
+        if back {
+            st.period += 1;
+            st.unknown = false;
+        }
+        st.connected = true;
         st.lost = false;
+        back
     }
 
     /// Whether this device may try now. Keep the permit until it is served.
     fn admit(
         &self,
         client_id: &str,
-        token: &str,
+        paired_at: u64,
         now: Instant,
     ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
         let mut st = self.state.lock().unwrap();
-        let since = |at: Instant| now.saturating_duration_since(at);
-        if st.last.as_ref().is_some_and(|p| since(p.at) < QUIET) {
+        let recent = |at: Instant, pause| now.saturating_duration_since(at) < pause;
+        if st.unknown || st.noticed.is_some_and(|at| recent(at, QUIET)) {
             return None;
         }
         let period = st.period;
-        let mut served = None;
-        if let Some(device) = st.devices.get(client_id).filter(|d| d.token == token) {
-            served = device.served;
-            if since(device.tried) < RETRY
-                || served.is_some_and(|(in_period, at)| in_period == period || since(at) < SPACING)
-            {
+        if let Some(device) = st.devices.get(&name(client_id)) {
+            let refused = device.served.as_ref().is_some_and(|s| {
+                (s.period == period || recent(s.at, SPACING)) && s.time >= utc(paired_at)
+            });
+            if refused || recent(device.tried, RETRY) {
                 return None;
             }
         }
         let permit = self.slot.clone().try_acquire_owned().ok()?;
-        st.devices.insert(
-            client_id.to_owned(),
-            Device {
-                token: token.to_owned(),
-                tried: now,
-                served,
-            },
-        );
+        st.devices
+            .entry(name(client_id))
+            .or_insert(Device { tried: now, served: None })
+            .tried = now;
         Some(Arc::new(permit))
     }
 
     /// From here on the picture counts, even if the connection breaks: the
     /// Host cannot know how much of it arrived.
-    fn serve(&self, client_id: &str, now: Instant) {
+    fn serve(&self, client_id: &str, time: String, now: Instant) {
         let mut st = self.state.lock().unwrap();
         let period = st.period;
-        if let Some(device) = st.devices.get_mut(client_id) {
-            device.served = Some((period, now));
+        if let Some(device) = st.devices.get_mut(&name(client_id)) {
+            device.served = Some(Served { period, at: now, time });
         }
         st.pictures += 1;
+        st.noticed = Some(now);
         st.last = Some(Picture {
             client_id: client_id.to_owned(),
             number: st.pictures,
@@ -171,17 +219,39 @@ impl Ledger {
         let mut st = self.state.lock().unwrap();
         let st = &mut *st;
         let devices = st.devices.values_mut().flat_map(|d| {
-            std::iter::once(&mut d.tried).chain(d.served.as_mut().map(|(_, at)| at))
+            std::iter::once(&mut d.tried).chain(d.served.as_mut().map(|s| &mut s.at))
         });
-        let others = st.last.as_mut().map(|p| &mut p.at).into_iter().chain(st.reported.as_mut());
+        let last = st.last.as_mut().map(|p| &mut p.at);
+        let others = last.into_iter().chain(&mut st.reported).chain(&mut st.noticed);
         devices.chain(others).for_each(|at| *at -= time);
     }
 }
 
-/// Says when and to which device, by the identity that the device list shows.
+/// The identity that the device list shows, on one line.
+fn name(client_id: &str) -> String {
+    client_id.escape_debug().to_string()
+}
+
+/// Notes that a new online period starts, for a later `resume`. Without it the
+/// earlier pictures still count.
+pub(crate) fn came_online(dir: &Path) {
+    let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
+    // Only pictures give it a meaning.
+    if log.is_empty() || log.ends_with(format!("{ONLINE}\n").as_bytes()) {
+        return;
+    }
+    if let Err(e) = record(dir, &utc(unix(SystemTime::now())), ONLINE) {
+        tracing::warn!("cannot record that this computer is back online: {e}");
+    }
+}
+
+fn unix(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// The service has no other log.
-fn record(dir: &Path, client_id: &str, now: SystemTime) -> std::io::Result<()> {
-    let path = dir.join("snapshots.log");
+fn record(dir: &Path, time: &str, what: &str) -> std::io::Result<()> {
+    let path = dir.join(LOG);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_LOG) {
         let old = std::fs::read(&path)?;
         let half = &old[old.len() / 2..];
@@ -192,12 +262,10 @@ fn record(dir: &Path, client_id: &str, now: SystemTime) -> std::io::Result<()> {
     options.append(true).create(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let line = format!("{} one desktop picture for {}\n", utc(secs), client_id.escape_debug());
-    options.open(path)?.write_all(line.as_bytes())
+    options.open(path)?.write_all(format!("{time} {what}\n").as_bytes())
 }
 
-/// Unix seconds as ISO 8601.
+/// Unix seconds as ISO 8601, which also sorts by time.
 fn utc(secs: u64) -> String {
     let (mut days, time) = (secs / 86_400, secs % 86_400);
     let leap = |y: u64| (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
@@ -241,10 +309,9 @@ async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<Vec<u8>, Refusal> 
     if runtime.terminal_only || !runtime.desktop.still_supported() {
         return Err((ErrorCode::Unsupported, "desktop snapshots are not supported"));
     }
-    let preferred = permit(runtime, hello).await?;
+    let (preferred, paired_at) = permit(runtime, hello).await?;
     let unavailable = (ErrorCode::SnapshotUnavailable, "no desktop picture right now");
-    let Some(slot) = runtime.snapshots.admit(&hello.client_id, &hello.auth_token, Instant::now())
-    else {
+    let Some(slot) = runtime.snapshots.admit(&hello.client_id, paired_at, Instant::now()) else {
         return Err(unavailable);
     };
     let desktop = runtime.desktop.clone();
@@ -271,34 +338,40 @@ async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<Vec<u8>, Refusal> 
     // Permission may have been withdrawn during the capture.
     permit(runtime, hello).await?;
     // Without a record nobody could tell afterwards, so nothing leaves.
-    if let Err(e) = record(runtime.store.dir(), &hello.client_id, SystemTime::now()) {
+    // Never before the pairing, even if the clock was set back since.
+    let time = utc(unix(SystemTime::now()).max(paired_at));
+    let what = format!("{PICTURE}{}", name(&hello.client_id));
+    if let Err(e) = record(runtime.store.dir(), &time, &what) {
         tracing::warn!("cannot record a desktop snapshot: {e}");
         return Err(unavailable);
     }
-    runtime.snapshots.serve(&hello.client_id, Instant::now());
+    runtime.snapshots.serve(&hello.client_id, time, Instant::now());
     drop(slot);
     Ok(jpeg)
 }
 
-/// Returns the display that a session would show first. Other processes change
-/// the policy too, so this reads what is saved and refuses if it cannot.
-async fn permit(runtime: &HostRuntime, hello: &Hello) -> Result<Option<String>, Refusal> {
-    if runtime.active_session_client_id.lock().await.is_some() {
-        return Err((ErrorCode::SessionBusy, "deskpane:control_busy"));
-    }
+/// Returns the display that a session would show first and the time of the
+/// pairing. Other processes change the policy too, so this reads what is saved
+/// and refuses if it cannot. Only a paired device learns anything else.
+async fn permit(runtime: &HostRuntime, hello: &Hello) -> Result<(Option<String>, u64), Refusal> {
     let mut st = runtime.state.lock().await;
     if let Err(e) = runtime.refresh_state(&mut st) {
         tracing::warn!("cannot read the saved pairings: {e}");
         return Err((ErrorCode::Unauthorized, "deskpane:pairing_verification_failed"));
     }
-    if paired(&mut st, hello).is_none() {
+    let Some(paired_at) = paired(&mut st, hello).map(|c| c.paired_at_unix) else {
         return Err((ErrorCode::Unauthorized, "deskpane:invalid_token"));
-    }
+    };
     let closed = runtime.panel_closed.as_ref().is_some_and(|closed| *closed.borrow());
     if closed || !st.control_enabled {
         return Err((ErrorCode::ControlDisabled, "host_paused"));
     }
-    Ok(st.selected_display_id.clone())
+    let display = st.selected_display_id.clone();
+    drop(st);
+    if runtime.active_session_client_id.lock().await.is_some() {
+        return Err((ErrorCode::SessionBusy, "deskpane:control_busy"));
+    }
+    Ok((display, paired_at))
 }
 
 fn encode(picture: &RgbImage) -> Result<Vec<u8>, String> {
@@ -420,7 +493,7 @@ mod tests {
         })));
         let taken = || captures.load(std::sync::atomic::Ordering::SeqCst);
         let ledger = &host.runtime.snapshots;
-        let route = || ledger.route(Some("192.0.2.7:1"), Instant::now());
+        let route = || ledger.route(true, Instant::now());
         route();
         assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)));
         for _ in 0..500 {
@@ -434,7 +507,7 @@ mod tests {
         host.runtime.set_control_enabled(true).await.unwrap();
         assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
 
-        ledger.route(None, Instant::now());
+        ledger.route(false, Instant::now());
         assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
         route();
         assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)));
@@ -523,6 +596,7 @@ mod tests {
         assert_eq!(host.refused("other").await, ErrorCode::Unauthorized);
         *host.runtime.active_session_client_id.lock().await = Some("somebody".into());
         assert_eq!(host.refused("token").await, ErrorCode::SessionBusy);
+        assert_eq!(host.refused("other").await, ErrorCode::Unauthorized);
         *host.runtime.active_session_client_id.lock().await = None;
         host.runtime.set_control_enabled(false).await.unwrap();
         assert_eq!(host.refused("token").await, ErrorCode::ControlDisabled);
@@ -600,48 +674,126 @@ mod tests {
     }
 
     #[test]
-    fn a_new_online_period_needs_a_new_route_or_a_long_sleep() {
+    fn a_new_online_period_needs_a_lost_network_or_a_long_sleep() {
         let (ledger, start) = (Ledger::default(), Instant::now());
         let at = |secs| start + Duration::from_secs(secs);
-        let served = |client: &str, token: &str, secs| {
-            let permit = ledger.admit(client, token, at(secs));
-            permit.as_ref().inspect(|_| ledger.serve(client, at(secs))).is_some()
+        let served = |client: &str, paired_at: u64, secs| {
+            let permit = ledger.admit(client, paired_at, at(secs));
+            permit.as_ref().inspect(|_| ledger.serve(client, utc(secs), at(secs))).is_some()
         };
         // The agent starts before it knows a route.
-        ledger.route(None, at(0));
-        assert!(served("a", "1", 0));
-        ledger.route(Some("x"), at(1));
-        for secs in (10..600).step_by(10) {
-            ledger.route(Some("x"), at(secs));
+        ledger.route(false, at(0));
+        assert!(served("a", 0, 0));
+        // The first route is no return. After that another address, which
+        // looks the same here, is none either.
+        for secs in (1..600).step_by(10) {
+            assert!(!ledger.route(true, at(secs)));
         }
-        assert!(!served("a", "1", 600), "the first route is no return");
+        assert!(!served("a", 0, 600));
         // Everybody else has a picture of their own, but not while the notice
         // about another one may still be shown.
-        assert!(served("b", "1", 600));
-        assert!(!served("c", "1", 609));
-        assert!(served("c", "1", 610));
-        // A new address, a lost route and a sleeping computer.
-        ledger.route(Some("y"), at(611));
-        assert!(served("a", "1", 621) && !served("a", "1", 700));
-        ledger.route(None, at(660));
-        ledger.route(Some("y"), at(670));
-        assert!(!served("a", "1", 680), "too soon after the last one");
-        assert!(served("a", "1", 700) && !served("a", "1", 800));
-        ledger.route(Some("y"), at(700));
-        ledger.route(Some("y"), at(4000));
-        assert!(served("a", "1", 4000) && !served("a", "1", 5000));
+        assert!(served("b", 0, 600));
+        assert!(!served("c", 0, 609));
+        assert!(served("c", 0, 610));
+        // A lost network counts only once it is back.
+        assert!(!ledger.route(false, at(611)) && !served("a", 0, 621));
+        assert!(ledger.route(true, at(622)));
+        assert!(served("a", 0, 622) && !served("a", 0, 700));
+        // One that keeps failing brings no series of pictures.
+        for secs in (631..671).step_by(20) {
+            ledger.route(false, at(secs));
+            assert!(ledger.route(true, at(secs + 10)));
+            assert!(!served("a", 0, secs + 10), "too soon after the last one");
+        }
+        assert!(served("a", 0, 700) && !served("a", 0, 710));
+        // A busy computer may report late. A sleeping one reports nothing.
+        assert!(!ledger.route(true, at(710)) && !served("a", 0, 770));
+        assert!(ledger.route(true, at(4000)));
+        assert!(served("a", 0, 4000) && !served("a", 0, 5000));
         // Pairing again, which the local user approved.
-        assert!(served("a", "2", 5000) && !served("a", "2", 6000));
+        assert!(served("a", 5000, 5001) && !served("a", 5000, 6000));
+    }
+
+    #[test]
+    fn a_new_agent_process_goes_on_with_the_record_until_the_host_was_away() {
+        let (dir, start) = (tempfile::tempdir().unwrap(), Instant::now());
+        let later = start + QUIET;
+        let picture = |client: &str, time: u64| {
+            record(dir.path(), &utc(time), &format!("{PICTURE}{}", name(client))).unwrap();
+        };
+        let agent = || {
+            let ledger = Ledger::default();
+            ledger.resume(dir.path(), start);
+            ledger.route(false, start);
+            assert!(!ledger.route(true, start));
+            ledger
+        };
+        let admits = |ledger: &Ledger, client: &str, paired_at| {
+            ledger.admit(client, paired_at, later).is_some()
+        };
+        // Nothing to note before the first picture.
+        came_online(dir.path());
+        assert!(!dir.path().join(LOG).exists() && admits(&agent(), "a", 1));
+        picture("a", 100);
+        picture("odd\nname", 101);
+        for _ in 0..3 {
+            let agent = agent();
+            assert!(agent.admit("b", 1, start).is_none(), "the last notice may still be shown");
+            assert!(!admits(&agent, "a", 1) && !admits(&agent, "odd\nname", 1));
+            assert!(admits(&agent, "b", 1));
+            assert!(admits(&Ledger::default(), "a", 1));
+        }
+        assert!(admits(&agent(), "a", 200), "paired again since");
+        came_online(dir.path());
+        came_online(dir.path());
+        let log = std::fs::read_to_string(dir.path().join(LOG)).unwrap();
+        assert_eq!(log.lines().count(), 3, "noted once");
+        assert!(admits(&agent(), "a", 1));
+        picture("a", 300);
+        assert!(!admits(&agent(), "a", 1) && admits(&agent(), "odd\nname", 1));
+
+        // Without a readable record nobody gets anything until a real return.
+        std::fs::remove_file(dir.path().join(LOG)).unwrap();
+        std::fs::create_dir(dir.path().join(LOG)).unwrap();
+        let agent = agent();
+        assert!(!admits(&agent, "a", 1) && !admits(&agent, "new", 1));
+        agent.route(false, later);
+        assert!(agent.route(true, later) && admits(&agent, "new", 1));
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_sends_no_second_picture() {
+        let host = Host::new(Some(Box::new(|| Ok(picture()))));
+        assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)));
+        let restarted = || {
+            let store = HostStore::new(host.runtime.store.dir()).unwrap();
+            let state = store.load_state().unwrap();
+            let runtime = HostRuntime::new(store, state, host.desktop.clone(), false, None);
+            runtime.snapshots.resume(runtime.store.dir(), Instant::now());
+            runtime.snapshots.pass(QUIET);
+            Host {
+                runtime: Arc::new(runtime),
+                desktop: host.desktop.clone(),
+                _dir: tempfile::tempdir().unwrap(),
+            }
+        };
+        for _ in 0..3 {
+            assert_eq!(restarted().refused("token").await, ErrorCode::SnapshotUnavailable);
+        }
+        // The service itself started again, or the computer slept meanwhile.
+        came_online(host.runtime.store.dir());
+        assert!(matches!(restarted().ask("token").await, MessageBody::DesktopSnapshot(_)));
+        assert_eq!(restarted().refused("token").await, ErrorCode::SnapshotUnavailable);
     }
 
     #[test]
     fn a_capture_that_hangs_blocks_the_next_one() {
         let (ledger, now) = (Ledger::default(), Instant::now());
-        let hangs = ledger.admit("a", "1", now).unwrap();
-        assert!(ledger.admit("b", "1", now).is_none());
-        assert!(ledger.admit("a", "1", now + RETRY * 9).is_none());
+        let hangs = ledger.admit("a", 1, now).unwrap();
+        assert!(ledger.admit("b", 1, now).is_none());
+        assert!(ledger.admit("a", 1, now + RETRY * 9).is_none());
         drop(hangs);
-        assert!(ledger.admit("a", "1", now + RETRY * 9).is_some());
+        assert!(ledger.admit("a", 1, now + RETRY * 9).is_some());
     }
 
     #[test]
@@ -658,7 +810,7 @@ mod tests {
         let path = dir.path().join("snapshots.log");
         let line = "earlier entry\n";
         std::fs::write(&path, line.repeat(MAX_LOG as usize / line.len() + 1)).unwrap();
-        record(dir.path(), "a\nb", UNIX_EPOCH).unwrap();
+        record(dir.path(), &utc(0), &format!("{PICTURE}{}", name("a\nb"))).unwrap();
         let log = std::fs::read_to_string(&path).unwrap();
         assert!(log.len() as u64 <= MAX_LOG / 2 + 100 && log.starts_with(line));
         assert!(log.ends_with("1970-01-01T00:00:00Z one desktop picture for a\\nb\n"));

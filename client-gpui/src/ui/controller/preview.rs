@@ -1,6 +1,7 @@
 //! What the device page shows: one still picture per Host, also while its
 //! desktop is open. It is taken when the Host comes online and when a session
-//! ends. Showing it never opens a connection or asks for a stream.
+//! ends, and shown only while the Host confirms that this device is paired.
+//! Showing it never opens a connection or asks for a stream.
 use super::{AppController, NativeBridge, PairedHostRecord, PixelBuffer};
 use crate::model::{
     last_picture::LastPictureStore,
@@ -144,12 +145,13 @@ impl AppController {
         };
         match self.pictures.store.save(&host_id, &picture) {
             Ok(()) => {
-                self.pictures.online.satisfied(&host_id);
+                self.pictures.online.satisfied(&host_id, Instant::now());
                 if self.selected_host_id.as_ref() == Some(&host_id) {
                     self.load_last_picture();
                 }
             }
-            Err(error) => tracing::warn!(%error, "could not keep the last picture"),
+            // The text of the error may name a folder of this user.
+            Err(error) => tracing::warn!(kind = ?error.kind(), "could not keep the last picture"),
         }
     }
 
@@ -173,6 +175,7 @@ impl AppController {
     /// It has just answered, so it is online.
     pub(super) fn host_paired(&mut self, host_id: &str, cx: &mut Context<Self>) {
         self.pictures.online.renew(host_id, Instant::now());
+        self.pictures.online.confirm(host_id, SystemTime::now());
         // Pairing has just used the saved address.
         self.pictures.routes.remove(host_id);
         self.take_snapshots(cx);
@@ -180,7 +183,7 @@ impl AppController {
 
     /// A device that lost its access keeps no picture of the desktop.
     pub(super) fn pairing_revoked(&mut self, host_id: &str) {
-        self.pictures.online.satisfied(host_id);
+        self.pictures.online.revoke(host_id);
         self.forget_last_picture(host_id);
     }
 
@@ -188,6 +191,11 @@ impl AppController {
     pub(in crate::ui) fn take_snapshots(&mut self, cx: &mut Context<Self>) {
         self.pictures.store.clean();
         self.save_withdrawn_pictures();
+        if let Some(host_id) = self.session_host().map(|h| h.host_id.clone())
+            && self.is_host_connected_for(&host_id)
+        {
+            self.pictures.online.confirm(&host_id, SystemTime::now());
+        }
         if self.prefs.skip_last_picture {
             return;
         }
@@ -214,7 +222,7 @@ impl AppController {
                 self.store_data.client_name.clone(),
             ));
             cx.spawn(async move |this, cx| {
-                let answer = answer.await.unwrap_or(Err(SnapshotError::Unavailable));
+                let answer = answer.await.unwrap_or(Err(SnapshotError::Unreachable));
                 let _ = this.update(cx, |ctrl, cx| {
                     ctrl.snapshot_arrived(&host_id, request, answer);
                     cx.notify();
@@ -227,20 +235,28 @@ impl AppController {
     fn snapshot_arrived(&mut self, host_id: &str, request: u64, answer: Result<Vec<u8>, SnapshotError>) {
         let outcome = match &answer {
             Ok(_) => Outcome::Taken,
-            Err(SnapshotError::Unavailable) => Outcome::Unavailable,
             Err(SnapshotError::Unsupported | SnapshotError::Revoked) => Outcome::Unsupported,
+            Err(_) => Outcome::Failed,
         };
         if !self.pictures.online.answered(host_id, request, outcome, Instant::now()) {
             return;
         }
         match answer {
+            Ok(_) | Err(SnapshotError::Unavailable) => {
+                self.pictures.online.confirm(host_id, SystemTime::now());
+            }
+            Err(SnapshotError::Denied) => self.pictures.online.deny(host_id),
+            // An earlier confirmation runs out by itself.
+            Err(_) => {}
+        }
+        match answer {
             Ok(jpeg) => match self.pictures.store.save_jpeg(host_id, &jpeg) {
                 Ok(()) if self.selected_host_id.as_deref() == Some(host_id) => self.load_last_picture(),
                 Ok(()) => {}
-                Err(error) => tracing::warn!(%error, "could not keep a desktop snapshot"),
+                Err(error) => tracing::warn!(kind = ?error.kind(), "could not keep a desktop snapshot"),
             },
             Err(SnapshotError::Revoked) => self.pairing_revoked(host_id),
-            // The picture from before stays, with its own time.
+            // The file from before stays, with its own time.
             Err(reason) => tracing::debug!(?reason, "no desktop snapshot"),
         }
     }
@@ -254,11 +270,24 @@ impl AppController {
             return Some(HomePicture::Local(frame.pixel_buffer.clone()));
         }
         let (host, image, at) = self.pictures.shown.as_ref()?;
-        if self.selected_host_id.as_ref() != Some(host) {
+        if self.selected_host_id.as_ref() != Some(host) || !self.may_show_picture() {
             return None;
         }
         let at = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         Some(HomePicture::Last(image.clone(), at))
+    }
+
+    /// Whether the selected Host confirms that this device is paired, in a
+    /// session or just now without one. Changes with time.
+    pub(in crate::ui) fn may_show_picture(&self) -> bool {
+        self.selected_host_id.as_ref().is_some_and(|id| {
+            self.is_host_connected_for(id) || self.pictures.online.permitted(id, SystemTime::now())
+        })
+    }
+
+    /// There is a picture, but it may not be shown now.
+    pub(in crate::ui) fn withholds_picture(&self) -> bool {
+        self.pictures.shown.is_some() && !self.may_show_picture()
     }
 }
 

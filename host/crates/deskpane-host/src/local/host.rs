@@ -348,7 +348,9 @@ impl LocalHost {
 
     /// Call every ten seconds while serving.
     pub fn publish_addresses(&self, lan: Option<String>) {
-        self.runtime.snapshots.route(lan.as_deref(), Instant::now());
+        if self.runtime.snapshots.route(lan.is_some(), Instant::now()) {
+            crate::snapshot::came_online(self.runtime.store.dir());
+        }
         self.lan.send_replace(lan.clone());
         let ticket = self.iroh.as_ref().and_then(|s| s.status().ticket);
         let addresses = HostAddresses { lan, ticket };

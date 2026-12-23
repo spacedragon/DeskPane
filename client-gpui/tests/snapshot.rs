@@ -97,11 +97,13 @@ fn a_paired_device_gets_one_picture_and_never_looks_like_a_visitor() {
         hint: None,
     };
     let fresh = || Arc::new(DeskPaneTransport(IrohTransport::new(dir.path().join("fourth.key"))));
-    assert_eq!(ask(&(target.host.clone(), fresh())), Err(SnapshotError::Unavailable));
+    assert_eq!(ask(&(target.host.clone(), fresh())), Err(SnapshotError::Unreachable));
     target.hint = Some(ticket);
     target.host.address = target.address().unwrap();
     assert!(ask(&(target.host, fresh())).is_ok(), "at the announced address");
 
+    host.call(Request::Pause {}).unwrap();
+    assert_eq!(ask(&first), Err(SnapshotError::Denied), "paused");
     drop(host);
-    assert_eq!(request(&first), Err(SnapshotError::Unavailable));
+    assert_eq!(request(&first), Err(SnapshotError::Unreachable));
 }

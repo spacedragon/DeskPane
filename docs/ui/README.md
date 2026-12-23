@@ -229,11 +229,11 @@ Source: [Main.dc.html](mockups/Main.dc.html). Sidebar 248 on the left, content o
 
 | Picture | Tag |
 | --- | --- |
-| Live picture of the open session, or of a local capture card | “Live” (实时画面) for network video, none for a capture card |
-| Last picture of this Host's previous session, under the same mask | “Last session · today 10:41” (上次画面 · 今天 10:41) |
-| None. Background `#203453` and one line that says why | Not opened yet (还没有打开过), nothing saved (没有保存的画面) or saving is off |
+| Live picture of a local capture card while no session is open | None |
+| Last picture of this Host, also during a session, under the same mask | “Last picture · today 10:41” (上次画面 · 今天 10:41) |
+| None. Background `#203453` and one line that says why | None. Nothing saved yet (还没有画面), the Host has not confirmed the access (主机确认你仍有访问权限后，才会显示上次画面), or saving is off |
 
-The last picture comes from a private file per device. The Host must confirm an ordinary desktop before one is saved (`VideoHealth.ordinary`). Settings › Privacy turns it off.
+The last picture comes from a private file per device. It is taken when the Host comes online and when a session ends, and only of an ordinary desktop. It is shown only while the Host confirms the pairing. Settings › Privacy turns it off.
 
 **Main action row**: height 64, four equal parts, icon and text centered, separated by vertical lines 24 high. From left to right:
 

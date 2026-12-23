@@ -1343,6 +1343,10 @@ message!(no_last_picture_hint,
     "No picture yet. An up-to-date Windows Host sends one when it comes online",
     "还没有画面，最新版本的 Windows 主机上线时会自动获取一张",
     "尚無畫面，最新版本的 Windows 主機上線時會自動取得一張");
+message!(picture_withheld_hint,
+    "The last picture appears once the Host confirms your access",
+    "主机确认你仍有访问权限后，才会显示上次画面",
+    "主機確認你仍有存取權限後，才會顯示上次畫面");
 message!(last_picture_at(time: Display),
     "Last picture · {time}",
     "上次画面 · {time}",
