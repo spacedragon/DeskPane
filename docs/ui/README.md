@@ -230,10 +230,10 @@ Source: [Main.dc.html](mockups/Main.dc.html). Sidebar 248 on the left, content o
 | Picture | Tag |
 | --- | --- |
 | Live picture of a local capture card while no session is open | None |
-| Last picture of this Host, also during a session, under the same mask | “Last picture · today 10:41” (上次画面 · 今天 10:41) |
-| None. Background `#203453` and one line that says why | None. Nothing saved yet (还没有画面), the Host has not confirmed the access (主机确认你仍有访问权限后，才会显示上次画面), or saving is off |
+| Frosted preview of this Host, also during a session, under the same mask | “Preview · today 10:41” (预览 · 今天 10:41) |
+| None. Background `#203453` and one line that says why | None. No preview (暂无预览), or previews are off |
 
-The last picture comes from a private file per device. It is taken when the Host comes online and when a session ends, and only of an ordinary desktop. It is shown only while the Host confirms the pairing. Settings › Privacy turns it off.
+The Host blurs the preview before sending it, and sends one each time it comes online. The client keeps it in memory only and drops it as soon as the Host is locked, masked, paused or offline, ends the pairing, or cannot tell. Settings › Privacy turns it off.
 
 **Main action row**: height 64, four equal parts, icon and text centered, separated by vertical lines 24 high. From left to right:
 

@@ -178,11 +178,15 @@ public final class NetworkVideoSource: VideoSource {
     private var pps: Data?
     private var formatDescription: CMVideoFormatDescription?
     private var decompressionSession: VTDecompressionSession?
+    private var activeDestinationPixelFormat: OSType?
     private var activeDimensions: VideoDimensions?
     private var frameSequence: UInt64 = 0
     private var fpsWindowStartNs: UInt64 = 0
     private var fpsWindowFrames: UInt64 = 0
     private var lastNeedKeyFrameNs: UInt64 = 0
+    // Keep failures across decoder rebuilds and IDR epochs, but never across streams.
+    private var failed444Keys = 0
+    private var signalled444Fallback = false
 
     public init(
         streamId: UInt16 = 0,
@@ -331,6 +335,8 @@ public final class NetworkVideoSource: VideoSource {
         let invalidateBlock = {
             self.resetDecoderState()
             self.decoderEpoch = nil
+            self.failed444Keys = 0
+            self.signalled444Fallback = false
         }
         if DispatchQueue.getSpecific(key: queueKey) == true {
             invalidateBlock()
@@ -350,6 +356,7 @@ public final class NetworkVideoSource: VideoSource {
             decompressionSession = nil
         }
         formatDescription = nil
+        activeDestinationPixelFormat = nil
         vps = nil
         sps = nil
         pps = nil
@@ -371,6 +378,17 @@ public final class NetworkVideoSource: VideoSource {
         }
         stateLock.unlock()
         callback?(newState)
+    }
+
+    // A format change must reach the controller even just after an ordinary IDR request.
+    private func request420Fallback() {
+        guard !signalled444Fallback else { return }
+        stateLock.lock()
+        let callback = _onNeedKeyFrame
+        stateLock.unlock()
+        guard let callback else { return }
+        signalled444Fallback = true
+        callback("vt_444_unsupported")
     }
 
     private func notifyNeedKeyFrame(_ reason: String) {
@@ -654,15 +672,21 @@ public final class NetworkVideoSource: VideoSource {
             )
         }
 
-        if status == noErr && previous == frameSequence && (flagsOut.contains(.frameDropped) || !needsIDR) { recordDroppedFrame() }
+        guard isActive(generation: generation) else { return }
+        // Synchronous VT can report a failed submission, a dropped callback, or both.
+        // Count the access unit once, including a missing first IDR callback.
+        if previous == frameSequence {
+            if activeDestinationPixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange && isIdr {
+                failed444Keys += 1
+                if failed444Keys >= 2 { request420Fallback() }
+            }
+            recordDroppedFrame()
+        }
         if status != noErr {
             Self.logger.error("VTDecompressionSessionDecodeFrame failed: \(status)")
-            recordDroppedFrame()
-            // Invalidate broken session (e.g. hardware reset) and request IDR.
             if status == kVTInvalidSessionErr {
                 resetDecoderState()
             }
-            notifyNeedKeyFrame("vt_submit_error_\(status)")
         }
     }
 
@@ -720,8 +744,14 @@ public final class NetworkVideoSource: VideoSource {
             return false
         }
 
-        // Reuse existing VTDecompressionSession if format description still matches!
+        let isHevc444 = codec == .hevc && sps.flatMap(Self.hevcSpsChromaFormatIDC) == 3
+        let targetPixelFormat: OSType = isHevc444
+            ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+
+        // Reuse existing VTDecompressionSession if format description and chroma output still match!
         if let existingSession = decompressionSession,
+           activeDestinationPixelFormat == targetPixelFormat,
            VTDecompressionSessionCanAcceptFormatDescription(existingSession, formatDescription: validDesc) {
             formatDescription = validDesc
             return true
@@ -732,14 +762,21 @@ public final class NetworkVideoSource: VideoSource {
             VTDecompressionSessionInvalidate(oldSession)
             decompressionSession = nil
         }
+        activeDestinationPixelFormat = nil
 
-        let decoderSpec: [CFString: Any] = [
+        var decoderSpec: [CFString: Any] = [
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any
         ]
-        // Strictly lock output format to 420f Full-Range + IOSurface + Metal compatibility
+        if isHevc444 {
+            // Require hardware acceleration for HEVC 4:4:4 so unsupported Macs fall back
+            // to 4:2:0 immediately instead of burning CPU in software decode.
+            decoderSpec[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] =
+                kCFBooleanTrue as Any
+        }
+        // Strictly lock output format to 444f or 420f Full-Range + IOSurface + Metal compatibility
         // for zero-copy `gpui_kit::surface` rendering.
         let destAttrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: NSNumber(value: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+            kCVPixelBufferPixelFormatTypeKey: NSNumber(value: targetPixelFormat),
             kCVPixelBufferMetalCompatibilityKey: kCFBooleanTrue as Any,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
         ]
@@ -754,8 +791,12 @@ public final class NetworkVideoSource: VideoSource {
             decompressionSessionOut: &newSession
         )
         guard createStatus == noErr, let validSession = newSession else {
-            Self.logger.error("VTDecompressionSessionCreate failed: \(createStatus)")
-            notifyNeedKeyFrame("vt_session_create_error_\(createStatus)")
+            Self.logger.error("VTDecompressionSessionCreate failed (444=\(isHevc444)): \(createStatus)")
+            if isHevc444 {
+                request420Fallback()
+            } else {
+                notifyNeedKeyFrame("vt_session_create_error_\(createStatus)")
+            }
             return false
         }
 
@@ -767,11 +808,13 @@ public final class NetworkVideoSource: VideoSource {
 
         formatDescription = validDesc
         decompressionSession = validSession
+        activeDestinationPixelFormat = targetPixelFormat
         sessionCreations &+= 1
         let dims = CMVideoFormatDescriptionGetDimensions(validDesc)
         activeDimensions = VideoDimensions(width: Int(dims.width), height: Int(dims.height))
+        let fmtTag = Self.pixelFormatLabel(targetPixelFormat)
         Self.logger.info(
-            "VTDecompressionSession ready (stream=\(self.streamId), codec=\(self.codec.displayName), \(dims.width)x\(dims.height), 420f IOSurface)"
+            "VTDecompressionSession ready (stream=\(self.streamId), codec=\(self.codec.displayName), \(dims.width)x\(dims.height), \(fmtTag) IOSurface)"
         )
         return true
     }
@@ -783,11 +826,14 @@ public final class NetworkVideoSource: VideoSource {
         generation: UInt64, frameTag: UInt64?, queuedNs: UInt64
     ) {
         guard isActive(generation: generation) else { return }
-        guard status == noErr, let pixelBuffer = imageBuffer else {
-            recordDroppedFrame()
-            notifyNeedKeyFrame("vt_decode_cb_error_\(status)")
+        guard status == noErr, let pixelBuffer = imageBuffer else { return }
+        if activeDestinationPixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+           CVPixelBufferGetPixelFormatType(pixelBuffer) != kCVPixelFormatType_444YpCbCr8BiPlanarFullRange {
+            request420Fallback()
             return
         }
+        failed444Keys = 0
+        signalled444Fallback = false
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -825,7 +871,8 @@ public final class NetworkVideoSource: VideoSource {
             }
         }
 
-        let fmtLabel = "\(codec.displayName) · 420f"
+        let actualFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let fmtLabel = "\(codec.displayName) · \(Self.pixelFormatLabel(actualFmt))"
         let fps = _stats.measuredFPS > 1.0 ? _stats.measuredFPS : 60.0
         let candidateState = VideoSignalState.active(
             dimensions: dims,
@@ -863,5 +910,382 @@ public final class NetworkVideoSource: VideoSource {
         stateLock.lock()
         _stats.droppedFrames &+= 1
         stateLock.unlock()
+    }
+
+    // MARK: - HEVC 4:4:4 Bitstream Parsing & Real Hardware Capability Probing
+
+    public static func pixelFormatLabel(_ format: OSType) -> String {
+        switch format {
+        case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange: return "444f"
+        case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange: return "444v"
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: return "420f"
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: return "420v"
+        default:
+            let bytes: [UInt8] = [
+                UInt8((format >> 24) & 0xFF),
+                UInt8((format >> 16) & 0xFF),
+                UInt8((format >> 8) & 0xFF),
+                UInt8(format & 0xFF)
+            ]
+            return String(bytes: bytes, encoding: .ascii) ?? String(format: "0x%08x", format)
+        }
+    }
+
+    /// Parses `chroma_format_idc` (`0..=3`) from a raw HEVC SPS NALU (ISO/IEC 23008-2 §7.3.2.2.1).
+    /// Returns `3` for 4:4:4, `1` for 4:2:0, or `nil` if malformed/truncated.
+    public static func hevcSpsChromaFormatIDC(_ spsNalu: Data) -> UInt8? {
+        guard spsNalu.count >= 4 else { return nil }
+        let nalType = (spsNalu[0] >> 1) & 0x3F
+        guard nalType == 33 else { return nil }
+        let rbsp = removeEmulationPreventionBytes(spsNalu.dropFirst(2))
+        var reader = BitReader(rbsp)
+        guard reader.skip(4), // sps_video_parameter_set_id
+              let maxSubLayersMinus1 = reader.readBits(3),
+              reader.skip(1) // sps_temporal_id_nesting_flag
+        else { return nil }
+
+        // profile_tier_level(1, maxSubLayersMinus1):
+        // general_profile_space(2) + tier(1) + profile_idc(5) + compat(32) + constraint(48) + level_idc(8) = 96 bits
+        guard reader.skip(96) else { return nil }
+        let subCount = Int(maxSubLayersMinus1)
+        var subProfilePresent: [Bool] = []
+        var subLevelPresent: [Bool] = []
+        subProfilePresent.reserveCapacity(subCount)
+        subLevelPresent.reserveCapacity(subCount)
+        for _ in 0..<subCount {
+            guard let p = reader.readBit(), let l = reader.readBit() else { return nil }
+            subProfilePresent.append(p)
+            subLevelPresent.append(l)
+        }
+        if subCount > 0 {
+            for _ in subCount..<8 {
+                guard reader.skip(2) else { return nil }
+            }
+        }
+        for i in 0..<subCount {
+            if subProfilePresent[i], !reader.skip(88) { return nil }
+            if subLevelPresent[i], !reader.skip(8) { return nil }
+        }
+
+        guard reader.readUE() != nil, // sps_seq_parameter_set_id
+              let chromaFormatIDC = reader.readUE(),
+              chromaFormatIDC <= 3
+        else { return nil }
+        return UInt8(chromaFormatIDC)
+    }
+
+    /// Probes actual VideoToolbox hardware HEVC Main 4:4:4 (8-bit) decode into zero-copy
+    /// `444f` IOSurface Metal buffers on this Mac.
+    public static func probeHevc444HardwareDecodeSupport() -> Bool {
+        guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else {
+            return false
+        }
+        let (vps, sps, pps) = syntheticHevc444ParameterSets()
+        guard hevcSpsChromaFormatIDC(sps) == 3 else { return false }
+
+        var desc: CMVideoFormatDescription?
+        let descStatus = vps.withUnsafeBytes { vpsRaw in
+            sps.withUnsafeBytes { spsRaw in
+                pps.withUnsafeBytes { ppsRaw in
+                    let pointers: [UnsafePointer<UInt8>] = [
+                        vpsRaw.bindMemory(to: UInt8.self).baseAddress!,
+                        spsRaw.bindMemory(to: UInt8.self).baseAddress!,
+                        ppsRaw.bindMemory(to: UInt8.self).baseAddress!
+                    ]
+                    let sizes: [Int] = [vps.count, sps.count, pps.count]
+                    return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 3,
+                        parameterSetPointers: pointers,
+                        parameterSetSizes: sizes,
+                        nalUnitHeaderLength: 4,
+                        extensions: nil,
+                        formatDescriptionOut: &desc
+                    )
+                }
+            }
+        }
+        guard descStatus == noErr, let validDesc = desc else {
+            return false
+        }
+
+        let decoderSpec: [CFString: Any] = [
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any,
+            kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any
+        ]
+        let destAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: NSNumber(value: kCVPixelFormatType_444YpCbCr8BiPlanarFullRange),
+            kCVPixelBufferMetalCompatibilityKey: kCFBooleanTrue as Any,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+
+        var session: VTDecompressionSession?
+        let createStatus = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: validDesc,
+            decoderSpecification: decoderSpec as CFDictionary,
+            imageBufferAttributes: destAttrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &session
+        )
+        guard createStatus == noErr, let validSession = session else {
+            Self.logger.info("HEVC 4:4:4 hardware decode probe unsupported (status=\(createStatus))")
+            return false
+        }
+        defer { VTDecompressionSessionInvalidate(validSession) }
+
+        var rawHwFlag: CFTypeRef?
+        let propStatus = withUnsafeMutablePointer(to: &rawHwFlag) { ptr in
+            VTSessionCopyProperty(
+                validSession,
+                key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                allocator: kCFAllocatorDefault,
+                valueOut: ptr
+            )
+        }
+        let usingHardware = propStatus == noErr && (rawHwFlag as? Bool == true)
+        Self.logger.info("HEVC 4:4:4 hardware decode probe: usingHardware=\(usingHardware)")
+        return usingHardware
+    }
+
+    /// Minimal spec-compliant ISO/IEC 23008-2 HEVC Main 4:4:4 (8-bit, 64x64, Full-Range BT.601)
+    /// VPS/SPS/PPS used only for local VideoToolbox capability probing and unit tests.
+    internal static func syntheticHevc444ParameterSets() -> (vps: Data, sps: Data, pps: Data) {
+        func writeProfileTierLevel(_ w: inout BitWriter) {
+            w.bits(0, count: 2)   // general_profile_space
+            w.bit(false)          // general_tier_flag
+            w.bits(4, count: 5)   // general_profile_idc = 4 (RExt)
+            w.bits(1 << (31 - 4), count: 32) // general_profile_compatibility_flag[4]
+            w.bit(true)           // general_progressive_source_flag
+            w.bit(false)          // general_interlaced_source_flag
+            w.bit(true)           // general_non_packed_constraint_flag
+            w.bit(true)           // general_frame_only_constraint_flag
+            // Main 4:4:4 8-bit RExt constraints (ISO/IEC 23008-2 Table A.2)
+            w.bit(true)           // general_max_12bit_constraint_flag
+            w.bit(true)           // general_max_10bit_constraint_flag
+            w.bit(true)           // general_max_8bit_constraint_flag
+            w.bit(false)          // general_max_422chroma_constraint_flag
+            w.bit(false)          // general_max_420chroma_constraint_flag
+            w.bit(false)          // general_max_monochrome_constraint_flag
+            w.bit(false)          // general_intra_constraint_flag
+            w.bit(false)          // general_one_picture_only_constraint_flag
+            w.bit(true)           // general_lower_bit_rate_constraint_flag
+            w.bits(0, count: 35)  // reserved_zero_34bits + general_inbld_flag
+            w.bits(120, count: 8) // general_level_idc = 120 (Level 4.0)
+        }
+
+        var vps = BitWriter()
+        vps.bits(0, count: 4)
+        vps.bits(3, count: 2)
+        vps.bits(0, count: 6)
+        vps.bits(0, count: 3)
+        vps.bit(true)
+        vps.bits(0xFFFF, count: 16)
+        writeProfileTierLevel(&vps)
+        vps.bit(false)
+        vps.ue(1)
+        vps.ue(0)
+        vps.ue(0)
+        vps.bits(0, count: 6)
+        vps.ue(0)
+        vps.bit(false)
+        vps.bit(false)
+        vps.rbspTrailingBits()
+
+        var sps = BitWriter()
+        sps.bits(0, count: 4)
+        sps.bits(0, count: 3)
+        sps.bit(true)
+        writeProfileTierLevel(&sps)
+        sps.ue(0)
+        sps.ue(3)       // chroma_format_idc = 3 (4:4:4)
+        sps.bit(false)  // separate_colour_plane_flag = 0
+        sps.ue(64)      // pic_width_in_luma_samples
+        sps.ue(64)      // pic_height_in_luma_samples
+        sps.bit(false)  // conformance_window_flag
+        sps.ue(0)       // bit_depth_luma_minus8
+        sps.ue(0)       // bit_depth_chroma_minus8
+        sps.ue(4)       // log2_max_pic_order_cnt_lsb_minus4
+        sps.bit(false)
+        sps.ue(1)
+        sps.ue(0)
+        sps.ue(0)
+        sps.ue(0)       // log2_min_luma_coding_block_size_minus3
+        sps.ue(3)       // log2_diff_max_min_luma_coding_block_size
+        sps.ue(0)       // log2_min_luma_transform_block_size_minus2
+        sps.ue(3)       // log2_diff_max_min_luma_transform_block_size
+        sps.ue(0)
+        sps.ue(0)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.ue(0)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(true)   // vui_parameters_present_flag
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(true)   // video_signal_type_present_flag
+        sps.bits(5, count: 3)
+        sps.bit(true)   // video_full_range_flag = 1
+        sps.bit(true)   // colour_description_present_flag = 1
+        sps.bits(6, count: 8)
+        sps.bits(6, count: 8)
+        sps.bits(5, count: 8)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.bit(false)
+        sps.rbspTrailingBits()
+
+        var pps = BitWriter()
+        pps.ue(0)
+        pps.ue(0)
+        pps.bit(false)
+        pps.bit(false)
+        pps.bits(0, count: 3)
+        pps.bit(false)
+        pps.bit(false)
+        pps.ue(0)
+        pps.ue(0)
+        pps.se(0)
+        pps.bit(false)
+        pps.bit(false)
+        pps.bit(false)
+        pps.se(0)
+        pps.se(0)
+        pps.bit(false)
+        pps.bit(false)
+        pps.bit(false)
+        pps.bit(false)
+        pps.bit(false)
+        pps.bit(false)
+        pps.bit(true)
+        pps.bit(false)
+        pps.bit(false)
+        pps.bit(false)
+        pps.ue(0)
+        pps.bit(false)
+        pps.bit(false)
+        pps.rbspTrailingBits()
+
+        return (vps.nalu(type: 32), sps.nalu(type: 33), pps.nalu(type: 34))
+    }
+
+    private static func removeEmulationPreventionBytes<S: Sequence>(_ bytes: S) -> [UInt8]
+    where S.Element == UInt8 {
+        var out: [UInt8] = []
+        var zeros = 0
+        for b in bytes {
+            if zeros >= 2 && b == 3 {
+                zeros = 0
+                continue
+            }
+            out.append(b)
+            zeros = (b == 0) ? (zeros + 1) : 0
+        }
+        return out
+    }
+
+    private struct BitReader {
+        let bytes: [UInt8]
+        var bitOffset = 0
+
+        init(_ bytes: [UInt8]) { self.bytes = bytes }
+
+        mutating func readBit() -> Bool? {
+            let byteIndex = bitOffset >> 3
+            guard byteIndex < bytes.count else { return nil }
+            let shift = 7 - (bitOffset & 7)
+            bitOffset += 1
+            return ((bytes[byteIndex] >> shift) & 1) != 0
+        }
+
+        mutating func readBits(_ count: Int) -> UInt32? {
+            var val: UInt32 = 0
+            for _ in 0..<count {
+                guard let b = readBit() else { return nil }
+                val = (val << 1) | (b ? 1 : 0)
+            }
+            return val
+        }
+
+        mutating func skip(_ count: Int) -> Bool {
+            guard bitOffset + count <= bytes.count * 8 else { return false }
+            bitOffset += count
+            return true
+        }
+
+        mutating func readUE() -> UInt32? {
+            var zeros = 0
+            while true {
+                guard let b = readBit() else { return nil }
+                if b { break }
+                zeros += 1
+                if zeros > 31 { return nil }
+            }
+            if zeros == 0 { return 0 }
+            guard let suffix = readBits(zeros) else { return nil }
+            return ((1 << zeros) - 1) + suffix
+        }
+    }
+
+    private struct BitWriter {
+        var bytes: [UInt8] = []
+        var current: UInt8 = 0
+        var bitsInCurrent = 0
+
+        mutating func bit(_ b: Bool) {
+            current = (current << 1) | (b ? 1 : 0)
+            bitsInCurrent += 1
+            if bitsInCurrent == 8 {
+                bytes.append(current)
+                current = 0
+                bitsInCurrent = 0
+            }
+        }
+
+        mutating func bits(_ value: UInt64, count: Int) {
+            for i in stride(from: count - 1, through: 0, by: -1) {
+                bit(((value >> i) & 1) != 0)
+            }
+        }
+
+        mutating func ue(_ value: UInt32) {
+            let code = UInt64(value) + 1
+            let leadingZeros = 63 - code.leadingZeroBitCount
+            for _ in 0..<leadingZeros { bit(false) }
+            bits(code, count: leadingZeros + 1)
+        }
+
+        mutating func se(_ value: Int32) {
+            let mapped: UInt32 = value <= 0 ? UInt32(-2 * Int64(value)) : UInt32(2 * Int64(value) - 1)
+            ue(mapped)
+        }
+
+        mutating func rbspTrailingBits() {
+            bit(true)
+            while bitsInCurrent != 0 { bit(false) }
+        }
+
+        func nalu(type: UInt8) -> Data {
+            var out = Data([type << 1, 1])
+            var zeros = 0
+            for b in bytes {
+                if zeros >= 2 && b <= 3 {
+                    out.append(3)
+                    zeros = 0
+                }
+                out.append(b)
+                zeros = (b == 0) ? (zeros + 1) : 0
+            }
+            return out
+        }
     }
 }

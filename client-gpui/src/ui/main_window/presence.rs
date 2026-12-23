@@ -114,8 +114,6 @@ pub(super) struct Presence {
     checked: Option<SystemTime>,
     networks: Option<BTreeSet<IpAddr>>,
     discovery: Option<Task<()>>,
-    /// Whether the last picture could be shown when the window was drawn last.
-    may_show: bool,
     /// Announced since discovery started, until older entries are dropped.
     seen: Option<(Instant, BTreeSet<deskpane_iroh::EndpointId>)>,
     _clock: Task<()>,
@@ -150,7 +148,6 @@ impl Presence {
             checked: None,
             networks: None,
             discovery: None,
-            may_show: false,
             seen: None,
             _clock: clock,
         }
@@ -250,11 +247,7 @@ impl MainWindowView {
             self.watch_network(true, cx);
         }
         // Those that failed before, or waited for a session to end.
-        self.controller.update(cx, |ctrl, cx| ctrl.take_snapshots(cx));
-        let may_show = self.controller.read(cx).may_show_picture();
-        if std::mem::replace(&mut self.presence.may_show, may_show) != may_show {
-            cx.notify();
-        }
+        self.controller.update(cx, |ctrl, cx| ctrl.take_snapshots(true, cx));
         let wait = if self.presence.answers.doubtful() { SETTLE } else { REFRESH };
         if changed || self.presence.older_than(wait) {
             self.check_presence(cx);
@@ -323,7 +316,7 @@ impl MainWindowView {
                             Reach::NotFound => ctrl.host_offline(&host),
                             Reach::Unknown => ctrl.host_uncertain(&host),
                         }
-                        ctrl.take_snapshots(cx);
+                        ctrl.take_snapshots(true, cx);
                     });
                     cx.notify();
                 });

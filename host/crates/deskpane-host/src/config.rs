@@ -221,7 +221,7 @@ impl HostStore {
         self.read_state()
     }
 
-    fn read_state(&self) -> Result<HostState, ConfigError> {
+    pub(crate) fn read_state(&self) -> Result<HostState, ConfigError> {
         Ok(serde_json::from_str(&fs::read_to_string(
             self.state_path(),
         )?)?)

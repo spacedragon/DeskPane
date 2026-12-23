@@ -1,4 +1,5 @@
-//! One small still of a display, for the device page of a paired client.
+//! One small still of a display, to be frosted for the device page of a paired
+//! client, and whether the desktop may be shown there at all.
 //!
 //! Uses GDI only. A second Desktop Duplication of the same display could make
 //! the stream of a session that starts meanwhile fail.
@@ -17,6 +18,7 @@ use super::dxgi::{
     BoundDesktop,
 };
 use super::first_image::{checked_snapshot, usable_bitmap};
+use crate::preview::unlocked;
 
 /// Top-down rows of `0x00RRGGBB`.
 pub struct Still {
@@ -25,22 +27,29 @@ pub struct Still {
     pub pixels: Vec<u32>,
 }
 
-/// Call on a thread of its own: it is bound to the input desktop meanwhile.
-/// Refuses everything but the ordinary desktop, also if that changes during
-/// the copy, a screen of a single color and one with a window that Windows
-/// blacks out in every capture.
+/// Whether the ordinary desktop is shown, unlocked and without a window that
+/// Windows blacks out in every capture. The lock cover is on the ordinary
+/// desktop too, so the name of the desktop alone says nothing. Call on a thread
+/// of its own: it is bound to the input desktop meanwhile.
+pub fn presentable() -> bool {
+    BoundDesktop::attach().is_ok_and(|desktop| shown(&desktop))
+}
+
+/// `desktop` must be bound to this thread.
+fn shown(desktop: &BoundDesktop) -> bool {
+    desktop.ordinary
+        && unlocked()
+        && !masked()
+        && current_desktop_id().is_ok_and(|id| id == desktop.id)
+        && bound_desktop_id() == Ok(desktop.id)
+}
+
+/// Call like `presentable`. Refuses what that refuses, also if it changes
+/// during the copy, and a screen of a single color.
 pub fn capture(display_id: &str, max_side: u32) -> Result<Still, String> {
     let desktop = BoundDesktop::attach()?;
-    if !desktop.ordinary {
-        return Err("the ordinary desktop is not shown".into());
-    }
-    let current = || {
-        current_desktop_id().is_ok_and(|id| id == desktop.id)
-            && bound_desktop_id() == Ok(desktop.id)
-            && !masked()
-    };
-    let still = checked_snapshot(current, || copy(display_id, max_side))
-        .ok_or("the input desktop changed or a window is protected")??;
+    let still = checked_snapshot(|| shown(&desktop), || copy(display_id, max_side))
+        .ok_or("the desktop is locked, masked or has changed")??;
     if !usable_bitmap(&still.pixels) {
         return Err("the screen is blank".into());
     }

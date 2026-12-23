@@ -610,9 +610,31 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
         display_id: "DISPLAY1".into(),
     })));
 
-    // Wait briefly and verify MockDesktopBackend received the injected events!
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let recorded = desktop.recorded_inputs();
+    // SelectDisplay can overtake queued input. Wait for both events at the host.
+    use deskpane_host::desktop::mock::RecordedInput;
+    let left_press = RecordedInput::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+    };
+    let recorded = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let events = desktop.recorded_inputs();
+            let moved = events
+                .iter()
+                .any(|e| matches!(e, RecordedInput::MouseMove(_)));
+            if moved && events.contains(&left_press) {
+                break events;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Timed out waiting for mouse movement and left button press. Recorded inputs: {:?}",
+            desktop.recorded_inputs()
+        )
+    });
     assert!(
         !recorded.is_empty(),
         "Host MockDesktopBackend did not receive injected mouse events"

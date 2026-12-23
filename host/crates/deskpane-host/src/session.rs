@@ -175,6 +175,35 @@ mod control_notice_tests {
         }
     }
 
+    #[tokio::test]
+    async fn preview_requires_both_saved_and_in_memory_permission() {
+        let visit = Visit::start(Capabilities::default()).await;
+        let host = &visit.runtime;
+        let hello = Hello {
+            client_id: "visitor".into(),
+            client_name: "Visitor".into(),
+            auth_token: "token".into(),
+            capabilities: Capabilities::default(),
+            session: None,
+        };
+        assert!(host.preview_pairing(&hello));
+        host.set_control_enabled(false).await.unwrap();
+        assert!(!host.preview_pairing(&hello));
+        host.set_control_enabled(true).await.unwrap();
+        assert!(host.preview_pairing(&hello));
+        let saved = host.store.read_state().unwrap();
+        let mut other = saved.clone();
+        other.paired_clients[0].auth_token = "repaired".into();
+        host.store.save_state(&other).unwrap();
+        assert!(!host.preview_pairing(&hello));
+        host.store.save_state(&saved).unwrap();
+        assert!(host.revoke_client("visitor").await.unwrap());
+        assert!(!host.preview_pairing(&hello));
+        // A failed withdrawal write may leave old credentials on disk.
+        host.store.save_state(&saved).unwrap();
+        assert!(!host.preview_pairing(&hello));
+    }
+
     fn reporting() -> [Capabilities; 2] {
         [
             Capabilities {
@@ -268,6 +297,8 @@ pub struct HostRuntime {
     pub service_clipboard: Option<crate::service_clipboard::ServiceClipboard>,
     pub addresses: tokio::sync::watch::Sender<HostAddresses>,
     pub video_stream_provider: Option<Arc<dyn VideoStreamProvider>>,
+    /// Test override for probed Host HEVC 4:4:4 support (`None` runs the real local probe).
+    pub office_chroma_444_override: Option<bool>,
     pub scene_source: Option<fn() -> Result<crate::scene::Source, String>>,
     pub audio_stream_provider: Option<Arc<dyn AudioStreamProvider>>,
     /// Service only: the dedicated display of the visitor with control.
@@ -321,6 +352,7 @@ impl HostRuntime {
             service_clipboard: None,
             addresses: tokio::sync::watch::channel(HostAddresses::default()).0,
             video_stream_provider: default_video_stream_provider(),
+            office_chroma_444_override: None,
             #[cfg(windows)]
             scene_source: Some(crate::scene::source),
             #[cfg(not(windows))]
@@ -346,6 +378,14 @@ impl HostRuntime {
             file_transfer_root: None,
             snapshots: Default::default(),
         }
+    }
+
+    pub fn supports_office_chroma_444(&self) -> bool {
+        if let Some(override_val) = self.office_chroma_444_override {
+            return override_val;
+        }
+        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBED.get_or_init(deskpane_media_win::probe_hevc_444_support)
     }
 
     pub async fn start_pairing_window(&self, code: Option<String>, ttl: Duration) -> String {
@@ -465,6 +505,26 @@ impl HostRuntime {
         self.withdraw(&mut st, withdrawal).map(|()| true)
     }
 
+    /// Check both the saved pairing and any unsaved withdrawal. Never
+    /// create a missing state file or wait for the policy lock on the capture thread.
+    fn preview_allowed(&self, hello: &deskpane_protocol::Hello) -> bool {
+        #[cfg(windows)]
+        if !deskpane_media_win::preview::unlocked() {
+            return false;
+        }
+        if self.panel_closed.as_ref().is_some_and(|closed| *closed.borrow()) {
+            return false;
+        }
+        self.preview_pairing(hello)
+    }
+
+    fn preview_pairing(&self, hello: &deskpane_protocol::Hello) -> bool {
+        let Ok(mut saved) = self.store.read_state() else { return false };
+        let Ok(mut state) = self.state.try_lock() else {return false};
+        state.control_enabled && saved.control_enabled
+            && paired(&mut state, hello).is_some() && paired(&mut saved, hello).is_some()
+    }
+
     /// Checked when a terminal opens or resumes and again whenever pairing,
     /// permission or the remote control switch changes.
     pub(crate) async fn authorize_terminal(
@@ -554,6 +614,7 @@ impl HostRuntime {
                 })
                 .map(|_| ());
         }
+        self.snapshots.withdraw();
         self.withdraw(&mut st, Withdrawal::Control)
     }
 
@@ -1332,6 +1393,9 @@ async fn handle_control_session<S>(
     let visibility = hello.capabilities.video_visibility && supports_video_stream;
     let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
     let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    let office_chroma_444 = hello.capabilities.office_chroma_444
+        && video_policy
+        && runtime.supports_office_chroma_444();
     let pcm =
         hello.capabilities.pcm_s16le && hello.capabilities.audio_stream && supports_audio_stream;
     let host_scene =
@@ -1361,6 +1425,7 @@ async fn handle_control_session<S>(
             _ => None,
         }
     };
+    let frosted_preview = hello.capabilities.frosted_preview && independent && supports_hevc_recovery;
     let negotiated_caps = Capabilities {
         gamepad: slot_guard.gamepad.is_some(),
         app_scene: preferences.is_some(),
@@ -1376,12 +1441,14 @@ async fn handle_control_session<S>(
         video_stream: hello.capabilities.video_stream && supports_video_stream,
         audio_stream: hello.capabilities.audio_stream && supports_audio_stream,
         video_visibility: visibility,
+        frosted_preview,
         hevc_recovery: supports_hevc_recovery && independent,
         desktop_input: independent,
         gpui_bt601_surface: hello.capabilities.gpui_bt601_surface && supports_video_stream,
         terminal: false,
         diagnostic_ids,
         control_state: false,
+        office_chroma_444,
         virtual_display: virtual_display.is_some(),
         file_transfer: false,
         file_clipboard: hello.capabilities.file_clipboard && supports_clipboard && file_transfer_enabled,
@@ -1543,7 +1610,13 @@ async fn handle_control_session<S>(
 
     loop {
         // Drain prioritized outbound messages first.
-        while let Some(msg) = outbound.pop() {
+        while let Some(mut msg) = outbound.pop() {
+            if let (MessageBody::VideoHealth(health), Some(video)) = (&mut msg.body, &slot_guard.active_video) {
+                if frosted_preview {
+                    video.attach_preview(health, host_control_enabled && network_selected
+                        && !control_paused_for_display_change && control_rx.is_empty());
+                }
+            }
             if let Err(e) = write_message(&mut writer, &msg).await {
                 tracing::info!("session write failed: {e}");
                 slot_guard.release_input();
@@ -1780,6 +1853,9 @@ async fn handle_control_session<S>(
                                 if host_scene {
                                     policy.game = detector.current == deskpane_protocol::Scene::Game;
                                 }
+                                if !office_chroma_444 {
+                                    policy.office_chroma_444 = false;
+                                }
                                 if video_policy && policy.valid() {
                                     if let Some(video) = slot_guard.active_video.as_ref() {
                                         video.set_policy(policy);
@@ -1788,6 +1864,11 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::StartStream(mut req) => {
                                 if !video_policy { req.policy = None; }
+                                if !office_chroma_444 {
+                                    if let Some(policy) = req.policy.as_mut() {
+                                        policy.office_chroma_444 = false;
+                                    }
+                                }
                                 if matches!(req.target, CaptureTarget::Window { .. }) {
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
@@ -1801,6 +1882,9 @@ async fn handle_control_session<S>(
                                             reason: Some(
                                                 diagnostic("deskpane:single_window_unsupported"),
                                             ),
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                     outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -1830,6 +1914,9 @@ async fn handle_control_session<S>(
                                             height: None,
                                             fps: None,
                                             reason: None,
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                     match ActiveVideoStream::start(
@@ -1854,6 +1941,16 @@ async fn handle_control_session<S>(
                                             }
                                             active.set_pcm(slot_guard.active_audio.as_ref().is_some_and(|a| a.pcm));
                                             active.set_video_pressure(runtime.video_pressure.clone());
+                                            if frosted_preview {
+                                                if let Some(control) = active.preview_control() {
+                                                    let runtime = Arc::downgrade(&runtime);
+                                                    let hello = hello.clone();
+                                                    control.preview.enable(Arc::new(move || {
+                                                        let Some(runtime) = runtime.upgrade() else {return false};
+                                                        runtime.preview_allowed(&hello)
+                                                    }));
+                                                }
+                                            }
                                             slot_guard.active_video = Some(active);
                                         }
                                         Err(reason) => {
@@ -1871,6 +1968,9 @@ async fn handle_control_session<S>(
                                                     height: None,
                                                     fps: None,
                                                     reason: None,
+                                                    chroma: None,
+                                                    chroma_reason: None,
+                                                    encoder_diagnostics: None,
                                                 }),
                                             ));
                                         }
@@ -1893,6 +1993,9 @@ async fn handle_control_session<S>(
                                             height: None,
                                             fps: None,
                                             reason: Some(diagnostic(reason)),
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                 }
@@ -1924,6 +2027,9 @@ async fn handle_control_session<S>(
                                         height: None,
                                         fps: None,
                                         reason: Some("stopped_by_client".into()),
+                                        chroma: None,
+                                        chroma_reason: None,
+                                        encoder_diagnostics: None,
                                     },
                                 )));
                             }
@@ -2098,15 +2204,20 @@ async fn handle_control_session<S>(
                     }
                 }
             }
-            Some((token, status)) = video_status_rx.recv() => {
+            Some((token, mut status)) = video_status_rx.recv() => {
                 let Some(video) = &slot_guard.active_video else {continue};
                 if video.token != token {continue;}
+                if let Some(reason) = status.chroma_reason.take() {
+                    status.chroma_reason = Some(
+                        deskpane_i18n::session_diagnostic(&reason, diagnostic_ids).to_owned(),
+                    );
+                }
                 let health = video.health(independent);
                 if (independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running) {
                     slot_guard.release_input();
                 }
                 if visibility {
-                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(health)));
+                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health))));
                 }
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
@@ -2167,6 +2278,9 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
+                            if let Some(control) = slot_guard.active_video.as_ref().and_then(ActiveVideoStream::preview_control) {
+                                control.preview.clear();
+                            }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             publish_display_control(enabled && display_control);
                             if !enabled {
@@ -2391,7 +2505,7 @@ async fn handle_control_session<S>(
                     let health = video.health(independent);
                     let token = if independent { slot_guard.input_epoch.or(health.input_epoch) } else { Some(health.epoch) };
                     expired = !video.permits(token, independent);
-                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(health))); }
+                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}
                     }

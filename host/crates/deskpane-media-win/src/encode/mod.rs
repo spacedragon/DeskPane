@@ -1,4 +1,4 @@
-use deskpane_protocol::VideoCodec;
+use deskpane_protocol::{VideoChroma, VideoCodec};
 use thiserror::Error;
 
 use crate::ColorMatrix;
@@ -22,17 +22,22 @@ pub enum Recovery {
     Full,
 }
 
+#[cfg(any(windows, test))]
+pub mod intel;
 #[cfg(windows)]
 pub mod mft;
 #[cfg(windows)]
 pub mod nvenc;
+#[cfg(any(windows, test))]
+pub mod policy;
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EncoderTier {
     Nvenc,
+    IntelQsv,
     MediaFoundationHw,
     MediaFoundationSw,
     #[cfg(target_os = "linux")]
@@ -43,6 +48,7 @@ impl EncoderTier {
     pub fn name(self) -> &'static str {
         match self {
             Self::Nvenc => "NVENC",
+            Self::IntelQsv => "INTEL-QSV",
             Self::MediaFoundationHw => "MFT-HW",
             Self::MediaFoundationSw => "MFT-SW",
             #[cfg(target_os = "linux")]
@@ -69,6 +75,7 @@ pub struct EncoderConfig {
     pub delivered_fps: u32,
     pub bitrate_bps: u32,
     pub color_matrix: ColorMatrix,
+    pub chroma: VideoChroma,
 }
 
 impl EncoderConfig {
@@ -78,6 +85,17 @@ impl EncoderConfig {
         height: u32,
         fps: u32,
         color_matrix: ColorMatrix,
+    ) -> Self {
+        Self::for_display_with_chroma(codec, width, height, fps, color_matrix, VideoChroma::Yuv420)
+    }
+
+    pub fn for_display_with_chroma(
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        color_matrix: ColorMatrix,
+        chroma: VideoChroma,
     ) -> Self {
         let clamped_fps = fps.clamp(crate::pipeline::MIN_FPS, crate::pipeline::MAX_FPS);
         // Good quality for common desktop content, and the starting point before
@@ -102,6 +120,7 @@ impl EncoderConfig {
             delivered_fps: clamped_fps,
             bitrate_bps: default_bitrate,
             color_matrix,
+            chroma,
         }
     }
 
@@ -226,8 +245,8 @@ pub trait HardwareVideoEncoder: Send {
     fn reconfigure_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), EncodeError>;
 }
 
-/// Creates the best available hardware encoder on Windows (Tier 1 NVENC -> Tier 2 MFT fallback),
-/// honoring client codec preferences (e.g. `[Hevc, H264]`).
+/// Creates the best available hardware encoder on Windows (vendor-native -> MFT-HW -> MFT-SW),
+/// honoring client codec preferences (e.g. `[Hevc, H264]`) and manual overrides.
 #[cfg(windows)]
 pub fn create_hardware_encoder(
     device: &ID3D11Device,
@@ -244,120 +263,151 @@ pub fn create_hardware_encoder(
 #[cfg(windows)]
 pub(crate) fn create_encoder_at_rate(
     device: &ID3D11Device,
-    (width, height): (u32, u32),
+    dims: (u32, u32),
     fps: u32,
     codec_prefs: &[VideoCodec],
     recovery: bool,
     color_matrix: ColorMatrix,
     initial_bps: impl Fn(EncoderTier) -> u32,
 ) -> Result<Box<dyn HardwareVideoEncoder>, EncodeError> {
+    create_encoder_with_diagnostics(device, dims, fps, codec_prefs, recovery, color_matrix, policy::PixelFormat::Nv12, None, initial_bps)
+        .map(|(enc, _)| enc)
+        .map_err(|(err, _)| err)
+}
+
+#[cfg(windows)]
+type EncoderSelection = Result<
+    (Box<dyn HardwareVideoEncoder>, policy::EncoderDiagnostics),
+    (EncodeError, Box<policy::EncoderDiagnostics>),
+>;
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_encoder_with_diagnostics(
+    device: &ID3D11Device,
+    (width, height): (u32, u32),
+    fps: u32,
+    codec_prefs: &[VideoCodec],
+    recovery: bool,
+    color_matrix: ColorMatrix,
+    pixel_format: policy::PixelFormat,
+    last_runtime_failure: Option<policy::EncoderAttempt>,
+    initial_bps: impl Fn(EncoderTier) -> u32,
+) -> EncoderSelection {
+    let adapter = policy::adapter_info_for(device);
+    let preference = match policy::EncoderPreference::from_env() {
+        Ok(pref) => pref,
+        Err(_) => {
+            let mut diag = policy::EncoderDiagnostics::new(
+                "invalid",
+                pixel_format,
+            );
+            let msg = format!("unrecognized {} value", policy::ENCODER_PREF_ENV);
+            let codec = codec_prefs.first().copied().unwrap_or(VideoCodec::Hevc);
+            let attempt = policy::EncoderAttempt::new(
+                EncoderTier::MediaFoundationHw,
+                codec,
+                policy::FailureStage::ManualOverride,
+                policy::FailureReason::InvalidConfig,
+                None,
+                Some(&msg),
+            );
+            tracing::warn!(env = policy::ENCODER_PREF_ENV, "invalid manual encoder override");
+            diag.last_failure = Some(attempt.clone());
+            diag.push_attempt(attempt);
+            return Err((EncodeError::InvalidConfig(msg), Box::new(diag)));
+        }
+    };
+
     let config = |codec, tier| {
         let mut cfg = EncoderConfig::for_display(codec, width, height, fps, color_matrix);
         cfg.bitrate_bps = cfg.bitrate_bps.min(initial_bps(tier).max(2_000_000));
         // Not every driver opens above 60 fps, and none needs to know: the
         // programmed bitrate gives each sample its share at the real rate.
         cfg.fps = cfg.fps.min(60);
+        cfg.chroma = pixel_format.chroma();
+        cfg.recovery = recovery && codec == VideoCodec::Hevc && cfg.chroma == VideoChroma::Yuv420;
         cfg
     };
-    let prefs: Vec<VideoCodec> = if codec_prefs.is_empty() {
-        vec![VideoCodec::Hevc, VideoCodec::H264]
-    } else {
-        codec_prefs.to_vec()
-    };
 
-    let mut last_err = None;
-    // Tier 1: Direct NVENC (`nvEncodeAPI64.dll`) across preferred codecs.
-    for &codec in &prefs {
-        if codec == VideoCodec::Av1 {
-            continue;
-        }
-        let cfg = config(codec, EncoderTier::Nvenc);
-        match nvenc::NvencEncoder::new(device, cfg) {
-            Ok(enc) => {
-                tracing::info!(
-                    tier = "NVENC",
-                    codec = codec.label(),
-                    width,
-                    height,
-                    fps,
-                    "initialized Tier-1 NVENC ultra-low-latency hardware encoder"
-                );
-                return Ok(Box::new(enc));
-            }
-            Err(e) => {
-                tracing::info!(
-                    codec = codec.label(), width, height, fps, error = %e,
-                    "NVENC unavailable, trying next encoder"
-                );
-                last_err = Some(e);
-            }
-        }
+    let now = std::time::Instant::now();
+    let result = policy::with_global_state(pixel_format, |tracker, limiter| {
+        policy::select_encoder_with(
+            &adapter,
+            codec_prefs,
+            preference,
+            pixel_format,
+            last_runtime_failure,
+            tracker,
+            limiter,
+            now,
+            |backend, codec| {
+                let cfg = config(codec, backend);
+                match backend {
+                    EncoderTier::Nvenc => nvenc::NvencEncoder::new_with_diagnostics(device, cfg)
+                        .map(|enc| policy::CandidateOpenSuccess {
+                            encoder: Box::new(enc) as Box<dyn HardwareVideoEncoder>,
+                            recovery_retry_used: false,
+                        }),
+                    EncoderTier::IntelQsv => Err(intel::IntelQsvBackend::unavailable_error(codec)),
+                    EncoderTier::MediaFoundationHw => {
+                        let mut hw_cfg = cfg;
+                        let mut recovery_retry_used = false;
+                        let res = mft::MftHardwareEncoder::new_hardware(device, hw_cfg.clone())
+                            .or_else(|err| {
+                                if !hw_cfg.recovery {
+                                    return Err(err);
+                                }
+                                hw_cfg.recovery = false;
+                                recovery_retry_used = true;
+                                mft::MftHardwareEncoder::new_hardware(device, hw_cfg)
+                            });
+                        res.map(|enc| policy::CandidateOpenSuccess {
+                            encoder: Box::new(enc) as Box<dyn HardwareVideoEncoder>,
+                            recovery_retry_used,
+                        })
+                        .map_err(|err| policy::classify_init_error(backend, codec, err))
+                    }
+                    EncoderTier::MediaFoundationSw => {
+                        mft::MftHardwareEncoder::new_software(device, cfg)
+                            .map(|enc| policy::CandidateOpenSuccess {
+                                encoder: Box::new(enc) as Box<dyn HardwareVideoEncoder>,
+                                recovery_retry_used: false,
+                            })
+                            .map_err(|err| policy::classify_init_error(backend, codec, err))
+                    }
+                }
+            },
+        )
+    });
+
+    if let Ok((ref enc, ref diag)) = result {
+        tracing::info!(
+            backend = enc.tier().name(),
+            codec = enc.codec().label(),
+            vendor = adapter.vendor.name(),
+            preference = %diag.preference,
+            fallback_used = diag.fallback_used,
+            recovery_retry_used = diag.recovery_retry_used,
+            width,
+            height,
+            fps,
+            "initialized Windows video encoder"
+        );
     }
+    result
+}
 
-    // Tier 2: Windows Media Foundation `IMFTransform` hardware encoder fallback (AMD / Intel / NV).
-    for &codec in &prefs {
-        if codec == VideoCodec::Av1 {
-            continue;
-        }
-        let mut cfg = config(codec, EncoderTier::MediaFoundationHw);
-        cfg.recovery = recovery && codec == VideoCodec::Hevc;
-        let encoder = mft::MftHardwareEncoder::new_hardware(device, cfg.clone()).or_else(|err| {
-            if !cfg.recovery {
-                return Err(err);
-            }
-            cfg.recovery = false;
-            mft::MftHardwareEncoder::new_hardware(device, cfg)
-        });
-        match encoder {
-            Ok(enc) => {
-                tracing::info!(
-                    tier = enc.tier().name(),
-                    mft_name = enc.friendly_name(),
-                    codec = codec.label(),
-                    width,
-                    height,
-                    fps,
-                    "initialized Tier-2 Media Foundation hardware encoder"
-                );
-                return Ok(Box::new(enc));
-            }
-            Err(e) => {
-                tracing::warn!(codec = codec.label(), "MFT-HW encoder unavailable: {e}");
-                last_err = Some(e);
-            }
-        }
+/// Probes whether this Host supports hardware HEVC 4:4:4 encoding and GPU AYUV conversion.
+pub fn probe_hevc_444_support() -> bool {
+    #[cfg(windows)]
+    {
+        nvenc::probe_default_adapter_hevc_444()
     }
-
-    // Tier 3: Windows Media Foundation software encoder fallback (VMs / no HW video encoder).
-    for &codec in &prefs {
-        if codec == VideoCodec::Av1 {
-            continue;
-        }
-        let mut cfg = config(codec, EncoderTier::MediaFoundationSw);
-        cfg.recovery = recovery && codec == VideoCodec::Hevc;
-        match mft::MftHardwareEncoder::new_software(device, cfg) {
-            Ok(enc) => {
-                tracing::info!(
-                    tier = enc.tier().name(),
-                    mft_name = enc.friendly_name(),
-                    codec = codec.label(),
-                    width,
-                    height,
-                    fps,
-                    "initialized Tier-3 Media Foundation software encoder fallback"
-                );
-                return Ok(Box::new(enc));
-            }
-            Err(e) => {
-                tracing::warn!(codec = codec.label(), "MFT-SW encoder unavailable: {e}");
-                last_err = Some(e);
-            }
-        }
+    #[cfg(not(windows))]
+    {
+        false
     }
-
-    Err(last_err.unwrap_or_else(|| {
-        EncodeError::Unavailable("no supported hardware video encoder found".into())
-    }))
 }
 
 /// Construct a replacement before relinquishing a working session. Never
@@ -372,6 +422,7 @@ pub fn reopen_at_rate(
     cfg.bitrate_bps = bitrate_bps;
     Ok(match current.tier() {
         EncoderTier::Nvenc => Box::new(nvenc::NvencEncoder::new(device, cfg)?),
+        EncoderTier::IntelQsv => return Err(intel::IntelQsvBackend::unavailable_error(cfg.codec).error),
         EncoderTier::MediaFoundationHw => Box::new(mft::MftHardwareEncoder::new_hardware(device, cfg)?),
         EncoderTier::MediaFoundationSw => Box::new(mft::MftHardwareEncoder::new_software(device, cfg)?),
     })
@@ -651,9 +702,147 @@ mod tests {
     #[test]
     fn encoder_tier_names_distinguish_hw_and_sw_mft() {
         assert_eq!(EncoderTier::Nvenc.name(), "NVENC");
+        assert_eq!(EncoderTier::IntelQsv.name(), "INTEL-QSV");
         assert_eq!(EncoderTier::MediaFoundationHw.name(), "MFT-HW");
         assert_eq!(EncoderTier::MediaFoundationSw.name(), "MFT-SW");
     }
+
+    #[test]
+    fn hevc_sps_chroma_format_idc_distinguishes_420_and_444() {
+        // Minimal valid HEVC SPS RBSP builder helper for 4:2:0 (1) and 4:4:4 (3).
+        fn make_sps(chroma_idc: u8) -> Vec<u8> {
+            let mut bits = Vec::<bool>::new();
+            let push = |bits: &mut Vec<bool>, val: u64, n: usize| {
+                for i in (0..n).rev() {
+                    bits.push(((val >> i) & 1) != 0);
+                }
+            };
+            let push_ue = |bits: &mut Vec<bool>, val: u32| {
+                let code = u64::from(val) + 1;
+                let lz = 63 - code.leading_zeros() as usize;
+                for _ in 0..lz {
+                    bits.push(false);
+                }
+                push(bits, code, lz + 1);
+            };
+            push(&mut bits, 0, 4); // vps_id
+            push(&mut bits, 0, 3); // max_sub_layers_minus1
+            push(&mut bits, 1, 1); // temporal_id_nesting_flag
+            bits.extend(std::iter::repeat_n(false, 96)); // general profile_tier_level (12 bytes)
+            push_ue(&mut bits, 0); // sps_id
+            push_ue(&mut bits, u32::from(chroma_idc));
+            bits.push(true); // rbsp trailing bit
+            let mut nalu = vec![33 << 1, 1];
+            let mut zeros = 0u8;
+            for chunk in bits.chunks(8) {
+                let mut byte = 0u8;
+                for (i, &b) in chunk.iter().enumerate() {
+                    if b {
+                        byte |= 1 << (7 - i);
+                    }
+                }
+                if zeros >= 2 && byte <= 3 {
+                    nalu.push(3);
+                    zeros = 0;
+                }
+                nalu.push(byte);
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+            }
+            nalu
+        }
+
+        assert_eq!(hevc_sps_chroma_format_idc(&make_sps(1)), Some(1));
+        assert_eq!(hevc_sps_chroma_format_idc(&make_sps(3)), Some(3));
+        assert_eq!(hevc_sps_chroma_format_idc(&[]), None);
+        assert_eq!(hevc_sps_chroma_format_idc(&[0x40, 0x01, 0x00, 0x00]), None);
+    }
+}
+
+/// Parses `chroma_format_idc` (`0..=3`) from a raw HEVC SPS NALU (ISO/IEC 23008-2 §7.3.2.2.1).
+/// Returns `3` for YUV 4:4:4, `1` for YUV 4:2:0, or `None` if malformed/truncated.
+pub fn hevc_sps_chroma_format_idc(sps_nalu: &[u8]) -> Option<u8> {
+    if sps_nalu.len() < 4 || ((sps_nalu[0] >> 1) & 0x3F) != 33 {
+        return None;
+    }
+    let mut rbsp = Vec::with_capacity(sps_nalu.len() - 2);
+    let mut zeros = 0u8;
+    for &b in &sps_nalu[2..] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    struct Reader<'a> {
+        bytes: &'a [u8],
+        bit: usize,
+    }
+    impl Reader<'_> {
+        fn read_bit(&mut self) -> Option<bool> {
+            let idx = self.bit >> 3;
+            let b = *self.bytes.get(idx)?;
+            let shift = 7 - (self.bit & 7);
+            self.bit += 1;
+            Some(((b >> shift) & 1) != 0)
+        }
+        fn read_bits(&mut self, n: usize) -> Option<u32> {
+            let mut v = 0u32;
+            for _ in 0..n {
+                v = (v << 1) | u32::from(self.read_bit()?);
+            }
+            Some(v)
+        }
+        fn skip(&mut self, n: usize) -> Option<()> {
+            if self.bit + n > self.bytes.len() * 8 {
+                return None;
+            }
+            self.bit += n;
+            Some(())
+        }
+        fn read_ue(&mut self) -> Option<u32> {
+            let mut zeros = 0usize;
+            while !self.read_bit()? {
+                zeros += 1;
+                if zeros > 31 {
+                    return None;
+                }
+            }
+            if zeros == 0 {
+                return Some(0);
+            }
+            let suffix = self.read_bits(zeros)?;
+            Some(((1u32 << zeros) - 1) + suffix)
+        }
+    }
+    let mut r = Reader {
+        bytes: &rbsp,
+        bit: 0,
+    };
+    r.skip(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = r.read_bits(3)? as usize;
+    r.skip(1)?; // sps_temporal_id_nesting_flag
+    r.skip(96)?; // general profile_tier_level
+    let mut sub_profile = Vec::with_capacity(max_sub_layers_minus1);
+    let mut sub_level = Vec::with_capacity(max_sub_layers_minus1);
+    for _ in 0..max_sub_layers_minus1 {
+        sub_profile.push(r.read_bit()?);
+        sub_level.push(r.read_bit()?);
+    }
+    if max_sub_layers_minus1 > 0 {
+        r.skip((8 - max_sub_layers_minus1) * 2)?;
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_profile[i] {
+            r.skip(88)?;
+        }
+        if sub_level[i] {
+            r.skip(8)?;
+        }
+    }
+    r.read_ue()?; // sps_seq_parameter_set_id
+    let chroma_idc = r.read_ue()?;
+    (chroma_idc <= 3).then_some(chroma_idc as u8)
 }
 
 #[cfg(any(windows, test))]

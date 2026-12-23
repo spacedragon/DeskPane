@@ -51,8 +51,8 @@ pub struct NativeBridge {
 }
 
 impl NativeBridge {
-    pub(crate) fn still(frame: &PixelBuffer) -> Option<image::RgbImage> {
-        match *frame {}
+    pub fn supports_hevc_444_decode() -> bool {
+        false
     }
 
     pub fn new() -> (

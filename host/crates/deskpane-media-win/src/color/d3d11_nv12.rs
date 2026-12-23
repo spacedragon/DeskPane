@@ -478,7 +478,7 @@ fn try_init_compute_backend(
     ))
 }
 
-fn compile_cs50(source: &str) -> Result<ID3DBlob, String> {
+pub(crate) fn compile_cs50(source: &str) -> Result<ID3DBlob, String> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let entry = b"cs_main\0";
@@ -513,7 +513,7 @@ fn compile_cs50(source: &str) -> Result<ID3DBlob, String> {
     code.ok_or_else(|| "D3DCompile returned null blob".into())
 }
 
-fn upload_cursor_texture(
+pub(crate) fn upload_cursor_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,

@@ -1,24 +1,25 @@
-//! Asks a paired Host for one still picture of its desktop. This is neither a
+//! Asks a paired Host for one frosted preview of its desktop. This is neither a
 //! session nor a stream: the Host answers with one message and hangs up.
 use std::{sync::Arc, time::Duration};
 
 use deskpane_protocol::{
-    Capabilities, ErrorCode, ErrorMessage, Hello, MessageBody, SessionRequest, WireMessage,
+    Capabilities, ErrorCode, ErrorMessage, FrostedPreview, Hello, MessageBody, SessionRequest, WireMessage,
     read_message, write_message,
 };
 
 use super::{HostTransport, TransportTarget};
-use crate::model::{last_picture, state::TransportKind, store::PairedHostRecord};
+use crate::model::{state::TransportKind, store::PairedHostRecord};
 
 /// Includes the connection and the capture on the Host.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotError {
-    /// The pairing is fine, but there is no new picture: this Host already sent
-    /// one, is locked or in use.
-    Unavailable,
-    /// Paused, or the Host did not or could not check the pairing. Perhaps later.
+    /// The last preview is still valid: this device may see it, and the desktop
+    /// is neither locked nor masked.
+    AlreadySent,
+    /// Nothing may be shown: locked, masked, paused, or the Host did not say or
+    /// could not check. Perhaps later.
     Denied,
     /// No answer.
     Unreachable,
@@ -28,13 +29,12 @@ pub enum SnapshotError {
     Revoked,
 }
 
-/// Returns a JPEG file that this computer can decode.
 pub async fn fetch(
     transport: Arc<dyn HostTransport>,
     record: PairedHostRecord,
     client_id: String,
     client_name: String,
-) -> Result<Vec<u8>, SnapshotError> {
+) -> Result<FrostedPreview, SnapshotError> {
     tokio::time::timeout(TIMEOUT, ask(&*transport, &record, client_id, client_name))
         .await
         .unwrap_or(Err(SnapshotError::Unreachable))
@@ -45,7 +45,7 @@ async fn ask(
     record: &PairedHostRecord,
     client_id: String,
     client_name: String,
-) -> Result<Vec<u8>, SnapshotError> {
+) -> Result<FrostedPreview, SnapshotError> {
     if record.cert_fingerprint.is_empty() {
         return Err(SnapshotError::Unsupported);
     }
@@ -85,23 +85,21 @@ async fn ask(
         .await
         .map_err(|_| SnapshotError::Denied)?;
     match read_message(&mut connected.stream).await {
-        Ok(Some(message)) => picture(message.body),
-        // A paused Host hangs up before it reads anything.
+        Ok(Some(message)) => preview(message.body),
+        // A paused Host hangs up before it reads anything. An unknown format
+        // of the preview cannot be read either.
         _ => Err(SnapshotError::Denied),
     }
 }
 
-fn picture(answer: MessageBody) -> Result<Vec<u8>, SnapshotError> {
+fn preview(answer: MessageBody) -> Result<FrostedPreview, SnapshotError> {
     match answer {
-        MessageBody::DesktopSnapshot(snapshot) => snapshot
-            .decode()
-            .ok()
-            .filter(|jpeg| last_picture::decode(jpeg).is_some())
-            .ok_or(SnapshotError::Unsupported),
+        MessageBody::DesktopSnapshot(snapshot) => Ok(snapshot.preview),
         MessageBody::Error(ErrorMessage { code, message, .. }) => Err(match code {
-            // The Host answers these only after it found the pairing.
-            ErrorCode::SnapshotUnavailable | ErrorCode::SessionBusy => SnapshotError::Unavailable,
-            ErrorCode::ControlDisabled => SnapshotError::Denied,
+            ErrorCode::SnapshotAlreadySent => SnapshotError::AlreadySent,
+            ErrorCode::SnapshotUnavailable
+            | ErrorCode::SessionBusy
+            | ErrorCode::ControlDisabled => SnapshotError::Denied,
             // Other refusals with this code do not say that the pairing ended.
             ErrorCode::Unauthorized if message == "deskpane:invalid_token" => SnapshotError::Revoked,
             ErrorCode::Unauthorized => SnapshotError::Denied,
@@ -115,13 +113,12 @@ fn picture(answer: MessageBody) -> Result<Vec<u8>, SnapshotError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deskpane_protocol::DesktopSnapshot;
 
     #[test]
     fn every_answer_has_one_meaning() {
         use SnapshotError::*;
         let refusal = |code, message: &str| {
-            picture(MessageBody::Error(ErrorMessage {
+            preview(MessageBody::Error(ErrorMessage {
                 code,
                 message: message.into(),
                 fatal: true,
@@ -131,11 +128,10 @@ mod tests {
         assert_eq!(refusal(ErrorCode::Unauthorized, "deskpane:invalid_token"), Revoked);
         assert_eq!(refusal(ErrorCode::Unauthorized, "deskpane:pairing_verification_failed"), Denied);
         assert_eq!(refusal(ErrorCode::Unauthorized, "deskpane:identity_invalid"), Denied);
-        assert_eq!(refusal(ErrorCode::SessionBusy, ""), Unavailable);
+        assert_eq!(refusal(ErrorCode::SessionBusy, ""), Denied);
         assert_eq!(refusal(ErrorCode::ControlDisabled, "host_paused"), Denied);
-        assert_eq!(refusal(ErrorCode::SnapshotUnavailable, ""), Unavailable);
+        assert_eq!(refusal(ErrorCode::SnapshotUnavailable, ""), Denied);
         assert_eq!(refusal(ErrorCode::InvalidMessage, "unknown variant"), Unsupported);
-        let junk = MessageBody::DesktopSnapshot(DesktopSnapshot::new(b"not a picture"));
-        assert_eq!(picture(junk), Err(Unsupported));
+        assert_eq!(refusal(ErrorCode::SnapshotAlreadySent, ""), AlreadySent);
     }
 }

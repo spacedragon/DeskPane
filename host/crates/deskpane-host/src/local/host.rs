@@ -351,6 +351,8 @@ impl LocalHost {
         if self.runtime.snapshots.route(lan.is_some(), Instant::now()) {
             crate::snapshot::came_online(self.runtime.store.dir());
         }
+        let runtime = self.runtime.clone();
+        tokio::spawn(async move { crate::snapshot::watch(&runtime).await });
         self.lan.send_replace(lan.clone());
         let ticket = self.iroh.as_ref().and_then(|s| s.status().ticket);
         let addresses = HostAddresses { lan, ticket };

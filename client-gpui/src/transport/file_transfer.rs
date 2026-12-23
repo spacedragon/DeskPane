@@ -39,6 +39,17 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_INFLIGHT_CHUNKS: usize = 4;
 
+// Hosts through 0.2.3-rc.2 reject the session kind before they can send Welcome.
+// Match only their SessionRequest diagnostic. The column depends on the Hello.
+fn legacy_session_error(error: &deskpane_protocol::ErrorMessage) -> bool {
+    const PREFIX: &str = "json serialization error: unknown variant `file_transfer`, expected `desktop` or `terminal` at line 1 column ";
+    error.fatal
+        && error.code == ErrorCode::InvalidMessage
+        && error.message.strip_prefix(PREFIX).is_some_and(|column| {
+            !column.is_empty() && column.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 #[derive(Debug, Clone)]
 pub enum FileTransferCommand {
     ListDir {
@@ -240,6 +251,12 @@ struct UploadHandle {
     sender: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>>,
 }
 
+struct DownloadEntry {
+    name: String,
+    acked_offset: u64,
+    resumed: bool,
+}
+
 struct DownloadState {
     local_dest_dir: PathBuf,
     conflict_policy: ConflictPolicy,
@@ -248,7 +265,7 @@ struct DownloadState {
     receiver: Option<TransferReceiver>,
     total_bytes: u64,
     bytes_transferred: u64,
-    entry_names: HashMap<u32, String>,
+    entries: HashMap<u32, DownloadEntry>,
     resolved_paths: HashMap<u32, String>,
     saved_paths: Vec<PathBuf>,
 }
@@ -378,6 +395,15 @@ impl Attempt {
                     .await;
                     return;
                 }
+                Ok(Err(deskpane_protocol::FrameError::Json(_))) => {
+                    self.emit(FileTransferClientEvent::Disconnected {
+                        reason: tr::ft_protocol_error().into(),
+                        code: Some(ErrorCode::InvalidMessage),
+                        retryable: false,
+                    })
+                    .await;
+                    return;
+                }
                 Ok(Err(e)) => {
                     self.emit(FileTransferClientEvent::Disconnected {
                         reason: e.to_string(),
@@ -404,7 +430,7 @@ impl Attempt {
                 None => {
                     self.emit(FileTransferClientEvent::Disconnected {
                         reason: tr::ft_host_unsupported().into(),
-                        code: Some(ErrorCode::FileTransferUnavailable),
+                        code: Some(ErrorCode::Unsupported),
                         retryable: false,
                     })
                     .await;
@@ -412,14 +438,15 @@ impl Attempt {
                 }
             },
             MessageBody::Error(err) => {
-                let code = if err.code == ErrorCode::SessionBusy {
-                    ErrorCode::FileTransferUnavailable
+                let code = if legacy_session_error(&err) {
+                    ErrorCode::Unsupported
                 } else {
                     err.code
                 };
                 let reason = match code {
                     ErrorCode::FileTransferPermissionDenied => tr::ft_permission_denied().into(),
-                    ErrorCode::FileTransferUnavailable => tr::ft_host_unsupported().into(),
+                    ErrorCode::Unsupported => tr::ft_host_unsupported().into(),
+                    ErrorCode::InvalidMessage => tr::ft_protocol_error().into(),
                     _ => tr::peer_message(&err.message).to_owned(),
                 };
                 self.emit(FileTransferClientEvent::Disconnected {
@@ -430,9 +457,9 @@ impl Attempt {
                 .await;
                 return;
             }
-            other => {
+            _ => {
                 self.emit(FileTransferClientEvent::Disconnected {
-                    reason: format!("unexpected handshake reply: {other:?}"),
+                    reason: tr::ft_protocol_error().into(),
                     code: Some(ErrorCode::InvalidMessage),
                     retryable: false,
                 })
@@ -659,7 +686,7 @@ impl Attempt {
                                     receiver: None,
                                     total_bytes: 0,
                                     bytes_transferred: 0,
-                                    entry_names: HashMap::new(),
+                                    entries: HashMap::new(),
                                     resolved_paths: HashMap::new(),
                                     saved_paths: Vec::new(),
                                 },
@@ -699,7 +726,7 @@ impl Attempt {
                                     receiver: None,
                                     total_bytes: 0,
                                     bytes_transferred: 0,
-                                    entry_names: HashMap::new(),
+                                    entries: HashMap::new(),
                                     resolved_paths: HashMap::new(),
                                     saved_paths: Vec::new(),
                                 },
@@ -739,8 +766,9 @@ impl Attempt {
                                                 },
                                             )));
                                             if rx.is_finished() {
-                                                let (transferred_files, skipped_files, total_bytes) =
+                                                let (transferred_files, skipped_files, _) =
                                                     rx.summary();
+                                                let total_bytes = dl.bytes_transferred;
                                                 let saved_paths = std::mem::take(&mut dl.saved_paths);
                                                 downloads.remove(&transfer_id);
                                                 self.emit(FileTransferClientEvent::TransferCompleted {
@@ -857,7 +885,11 @@ impl Attempt {
                             let total_files = manifest.entries.iter().filter(|e| !e.is_dir).count() as u32;
                             dl.total_bytes = manifest.total_bytes;
                             for entry in &manifest.entries {
-                                dl.entry_names.insert(entry.entry_id, entry.relative_path.clone());
+                                dl.entries.insert(entry.entry_id, DownloadEntry {
+                                    name: entry.relative_path.clone(),
+                                    acked_offset: 0,
+                                    resumed: false,
+                                });
                             }
                             self.emit(FileTransferClientEvent::TransferStarted {
                                 transfer_id: manifest.transfer_id.clone(),
@@ -892,9 +924,6 @@ impl Attempt {
                                                 entry_id: plan.entry_id,
                                                 relative_path: plan.resolved_relative_path.clone(),
                                             }).await;
-                                        }
-                                        if plan.action == ConflictResolution::Resume {
-                                            dl.bytes_transferred = dl.bytes_transferred.saturating_add(plan.resume_offset);
                                         }
                                     }
                                     let finished = rx.is_finished();
@@ -981,22 +1010,13 @@ impl Attempt {
                                 let Some(rx) = dl.receiver.as_mut() else {
                                     continue;
                                 };
-                                let prev_bytes = rx.summary().2;
                                 let ack = rx.apply_chunk(&chunk);
-                                let new_bytes = rx.summary().2;
-                                let delta = new_bytes.saturating_sub(prev_bytes);
-                                dl.bytes_transferred = dl.bytes_transferred.saturating_add(delta);
                                 let completed = ack.completed && ack.error_code.is_none();
                                 let failed_msg = ack.error_code.map(|c| {
                                     ack.error_message
                                         .clone()
                                         .unwrap_or_else(|| format!("{c:?}"))
                                 });
-                                let file_name = dl
-                                    .entry_names
-                                    .get(&chunk.entry_id)
-                                    .cloned()
-                                    .unwrap_or_default();
                                 if completed {
                                     if let Some(rel) = dl.resolved_paths.get(&chunk.entry_id) {
                                         if !rel.contains('/') && let Ok(full) = resolve_safe_destination(&dl.local_dest_dir, rel) {
@@ -1005,30 +1025,42 @@ impl Attempt {
                                     }
                                 }
                                 let transfer_id = chunk.transfer_id.clone();
-                                let bytes_transferred = dl.bytes_transferred;
+                                let acked_offset = ack.acked_offset;
                                 let total_bytes = dl.total_bytes;
                                 let all_done = failed_msg.is_none() && rx.is_finished();
                                 let summary = rx.summary();
                                 enqueue(WireMessage::v1(MessageBody::FileTransferAck(ack)));
                                 if let Some(err) = failed_msg {
+                                    let bytes_transferred = dl.bytes_transferred;
                                     downloads.remove(&transfer_id);
                                     self.emit(FileTransferClientEvent::TransferCompleted {
                                         transfer_id,
                                         success: false,
                                         transferred_files: summary.0,
                                         skipped_files: summary.1,
-                                        total_bytes: summary.2,
+                                        total_bytes: bytes_transferred,
                                         saved_paths: Vec::new(),
                                         error_message: Some(err),
                                         resumable: true,
                                     }).await;
-                                } else {
+                                } else if let Some(entry) = dl.entries.get_mut(&chunk.entry_id) {
+                                    // A checkpoint is only a proposal. The sender starts at zero
+                                    // if its prefix differs. Replace this entry's contribution
+                                    // with the receiver's verified offset, including on restart.
+                                    if entry.acked_offset == 0 || chunk.offset == 0 {
+                                        entry.resumed = chunk.offset > 0;
+                                    }
+                                    dl.bytes_transferred = dl.bytes_transferred
+                                        .saturating_sub(entry.acked_offset)
+                                        .saturating_add(acked_offset);
+                                    entry.acked_offset = acked_offset;
+                                    let bytes_transferred = dl.bytes_transferred;
                                     self.emit(FileTransferClientEvent::TransferProgress {
                                         transfer_id: transfer_id.clone(),
                                         bytes_transferred,
                                         total_bytes,
-                                        current_file: file_name,
-                                        resumed: false,
+                                        current_file: entry.name.clone(),
+                                        resumed: entry.resumed,
                                     }).await;
                                     if all_done {
                                         let saved_paths = std::mem::take(&mut dl.saved_paths);
@@ -1038,7 +1070,7 @@ impl Attempt {
                                             success: true,
                                             transferred_files: summary.0,
                                             skipped_files: summary.1,
-                                            total_bytes: summary.2,
+                                            total_bytes: bytes_transferred,
                                             saved_paths,
                                             error_message: None,
                                             resumable: false,

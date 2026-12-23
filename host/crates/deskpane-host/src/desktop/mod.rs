@@ -10,6 +10,14 @@ use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 
 /// Platform abstraction for Windows desktop operations (displays, input injection, clipboard).
+/// A sharp picture. It must never leave this computer or reach a file.
+pub struct Still {
+    pub width: u32,
+    pub height: u32,
+    /// Top-down rows without padding, four bytes for each pixel.
+    pub bgra: Vec<u8>,
+}
+
 pub trait DesktopBackend: Send + Sync {
     fn simulated(&self) -> bool {
         false
@@ -31,10 +39,16 @@ pub trait DesktopBackend: Send + Sync {
     fn still_supported(&self) -> bool {
         false
     }
-    /// One picture of a display, scaled down to `max_side`. May block. Only the
-    /// ordinary desktop: never a lock, login or elevation screen.
-    fn still(&self, _display_id: &str, _max_side: u32) -> Result<image::RgbImage, String> {
+    /// One picture of a display, scaled down to `max_side`. Call it like
+    /// `presentable`. Refuses whatever that refuses, also during the copy.
+    fn still(&self, _display_id: &str, _max_side: u32) -> Result<Still, String> {
         Err("no pictures on this platform".into())
+    }
+    /// Whether the local user has their ordinary desktop in front of them,
+    /// unlocked and with nothing masked. False if that is unknown. May block
+    /// and binds its thread to the input desktop meanwhile.
+    fn presentable(&self) -> bool {
+        false
     }
     /// Turns on displays that only sleep, as any input of the visitor would.
     fn wake_displays(&self) {}

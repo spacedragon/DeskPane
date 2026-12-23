@@ -17,7 +17,7 @@ use gpui_kit::*;
 use crate::bridge::{NativeBridge, display::video_surface};
 use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, VideoSignal};
 use crate::model::store::{CaptureInput, PairedHostRecord, format_fingerprint_short};
-use crate::ui::controller::{AppController, HomePicture, NoticeLevel, transport_kind_for_host};
+use crate::ui::controller::{AppController, NoticeLevel, transport_kind_for_host};
 use crate::ui::local_host::{LocalHostEvent, LocalHostPanel};
 use presence::HostStatus;
 use crate::ui::theme::{
@@ -216,7 +216,7 @@ fn still_picture(image: std::sync::Arc<RenderImage>) -> Canvas<()> {
             if let Err(error) =
                 window.paint_image(target, target, Corners::default(), image, 0, false)
             {
-                tracing::warn!(%error, "the last picture was not drawn");
+                tracing::warn!(%error, "the frosted preview was not drawn");
             }
         },
     )
@@ -862,24 +862,13 @@ impl MainWindowView {
             tr::waiting_signal(&source)
         };
 
-        let picture = ctrl.home_picture();
-        // Why there is no picture. A local source says so in its own line.
-        let empty_hint = (picture.is_none() && network_selected && selected_host.is_some())
-            .then(|| {
-                if ctrl.withholds_picture() {
-                    tr::picture_withheld_hint()
-                } else if ctrl.keeps_last_picture() {
-                    tr::no_last_picture_hint()
-                } else {
-                    tr::standby_video_hint()
-                }
-            });
-        let picture_tag = match &picture {
-            Some(HomePicture::Last(_, at)) => {
-                Some(tr::last_picture_at(format_relative_time(*at)))
-            }
-            _ => None,
-        };
+        let picture = ctrl.local_preview();
+        let preview = ctrl.home_preview();
+        let preview_tag = preview.as_ref().and_then(|(_, at)| *at)
+            .map(|at| tr::preview_at(format_relative_time(at)));
+        // Why there is no preview. A local source says so in its own line.
+        let empty_hint = (picture.is_none() && preview.is_none() && network_selected && selected_host.is_some())
+            .then(|| if ctrl.keeps_last_picture() { tr::no_preview_hint() } else { tr::standby_video_hint() });
         let recent_sessions: Vec<_> = ctrl
             .session_history
             .iter()
@@ -1002,16 +991,14 @@ impl MainWindowView {
                                     .w_full()
                                     .bg(rgb(tokens::VIDEO_SURFACE))
                                     .overflow_hidden()
-                                    .when_some(picture, |box_el, picture| match picture {
-                                        HomePicture::Local(frame) => box_el.child(
+                                    .when_some(picture, |box_el, frame| {
+                                        box_el.child(
                                             video_surface(frame)
                                                 .object_fit(ObjectFit::Contain)
                                                 .size_full(),
-                                        ),
-                                        HomePicture::Last(image, _) => {
-                                            box_el.child(still_picture(image).size_full())
-                                        }
+                                        )
                                     })
+                                    .when_some(preview, |el, (image, _)| el.child(still_picture(image).size_full()))
                                     // Scrim overlay rgba(9,11,16,0.55)
                                     .child(
                                         div()
@@ -1020,7 +1007,7 @@ impl MainWindowView {
                                             .rounded_t(px(11.)).bg(tokens::hero_scrim())
                                             .when(empty_hint.is_some(), |el| el.bg(rgb(0x203453))),
                                     )
-                                    .when_some(picture_tag, |el, tag| el.child(
+                                    .when_some(preview_tag, |el, tag| el.child(
                                         div().absolute().top(px(14.)).left(px(14.))
                                             .rounded(px(6.)).px(px(10.)).py(px(5.))
                                             .bg(tokens::hud_bg()).text_color(rgb(tokens::BG))
@@ -2020,6 +2007,20 @@ impl MainWindowView {
                                             }),
                                     ),
                             )
+                            .when_some(ctrl.selected_host(), |card, host| {
+                                card.child(
+                                    div()
+                                        .pt(px(10.))
+                                        .border_t_1()
+                                        .border_color(rgb(tokens::BORDER_SUBTLE))
+                                        .child(preferences::office_chroma_444_row(
+                                            &self.controller,
+                                            host,
+                                            Surface::Settings,
+                                            cx,
+                                        )),
+                                )
+                            })
                             .child(self.volume_controls(cx)),
                     )
                     .child(

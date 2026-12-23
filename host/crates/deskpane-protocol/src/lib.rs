@@ -4,12 +4,12 @@ pub mod input;
 pub mod media;
 pub mod messages;
 pub mod priority;
+mod preview;
+pub use preview::FrostedPreview;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 131_072; // 128 KiB
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 65_536; // 64 KiB
-/// Fits into one frame together with its Base64 overhead.
-pub const MAX_SNAPSHOT_BYTES: usize = 90 * 1024;
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 2_000;
 pub const DEFAULT_HEARTBEAT_TIMEOUT_MS: u32 = 6_000;
 pub const MAX_OUTBOUND_QUEUE_LEN: usize = 256;
@@ -48,7 +48,8 @@ pub use messages::{
     PairResponse, Ping, Pong, ReleaseAllInput, RequestIdr, SelectDisplay, SessionRequest,
     StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, TerminalClose,
     TerminalExit, TerminalInput, TerminalOutput, TerminalResize, TerminalResume, TerminalWelcome,
-    VideoCodec, VideoStreamState, VideoStreamStatus, Welcome, WireMessage, ActualDisplayMode,
+    VideoChroma, VideoCodec, VideoEncoderAttempt, VideoEncoderDiagnostics, VideoStreamState, VideoStreamStatus,
+    Welcome, WireMessage, ActualDisplayMode,
     DisplayMode, VirtualDisplayLayout, VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus, AUDIO_CHANNELS,
     AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_DURATION_MS, AUDIO_FRAME_SAMPLES_PER_CHANNEL,
     AUDIO_SAMPLE_RATE_HZ,

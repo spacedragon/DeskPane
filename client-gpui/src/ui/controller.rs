@@ -1,8 +1,8 @@
 use deskpane_i18n as tr;
 mod device;
 mod gamepad;
+mod online_preview;
 mod preview;
-pub(super) use preview::HomePicture;
 use super::preferences::Surface;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use async_channel::Receiver;
 use deskpane_protocol::{
     AUDIO_CHANNELS, AUDIO_FRAME_DURATION_MS, AUDIO_SAMPLE_RATE_HZ, AppScene, AudioCodec,
     AudioStreamState, BROADCAST_STREAM_ID, CaptureTarget, DisplayInfo, MessageBody, RequestIdr,
-    Scene, SelectDisplay, StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, VideoCodec,
+    Scene, SelectDisplay, StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, VideoChroma, VideoCodec,
     VideoPolicy, VideoStreamState, WireMessage,
 };
 use gpui_kit::*;
@@ -63,6 +63,7 @@ pub enum NoticeLevel {
 #[derive(Clone, Copy, Default)]
 pub(super) struct DesktopAccess {
     pub available: bool,
+    pub frosted_preview: bool,
     pub input: bool,
     pub clipboard: bool,
 }
@@ -75,6 +76,7 @@ impl DesktopAccess {
         }
         Self {
             available: true,
+            frosted_preview: caps.frosted_preview,
             input: caps.keyboard && caps.mouse_absolute,
             clipboard: caps.clipboard_text,
         }
@@ -134,6 +136,8 @@ pub struct AppController {
     pub app_scene: Option<AppScene>,
     /// The Host can add a dedicated display for this visit.
     pub host_virtual_display: bool,
+    /// Both peers probed and negotiated Office 4:4:4 HEVC support for this session.
+    pub host_office_chroma_444: bool,
     /// Last report about that display.
     pub virtual_display: Option<deskpane_protocol::VirtualDisplayStatus>,
     /// The display ID this client last followed, which Windows can change.
@@ -159,7 +163,9 @@ pub struct AppController {
     pub video_devices: Vec<VideoDeviceInfo>,
     pub video_signal: VideoSignal,
     pub current_frame: Option<ActiveVideoFrame>,
-    pictures: preview::LastPictures,
+    preview: preview::Preview,
+    previews: online_preview::OnlinePreviews,
+    picture_cleanup: crate::model::last_picture::Cleanup,
     pub received_frames: u64,
     pub presented_frames: u64,
     pub dropped_frames: u64,
@@ -173,6 +179,10 @@ pub struct AppController {
     pub host_supports_audio_stream: bool,
     pub network_video_codec: Option<VideoCodec>,
     pub network_video_encoder: Option<String>,
+    pub network_video_chroma: Option<VideoChroma>,
+    pub network_video_chroma_reason: Option<String>,
+    pub chroma_runtime_fallback: bool,
+    pub network_video_encoder_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     pub network_video_bitrate_mbps: f64,
     pub network_video_status_note: Option<String>,
     pub(super) stream: super::stream::Stream,
@@ -302,7 +312,6 @@ impl AppController {
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
 
-        let pictures = preview::LastPictures::open(&store_data.hosts, saved_prefs.withdrawn_pictures.clone());
         let mut controller = Self {
             bridge,
             shared_video,
@@ -320,6 +329,7 @@ impl AppController {
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
+            host_office_chroma_444: false,
             virtual_display: None,
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
@@ -336,7 +346,9 @@ impl AppController {
             video_devices,
             video_signal: VideoSignal::NoDevice,
             current_frame: None,
-            pictures,
+            preview: preview::Preview::default(),
+            previews: Default::default(),
+            picture_cleanup: crate::model::last_picture::Cleanup::start(crate::platform::profile_dir()),
             received_frames: 0,
             presented_frames: 0,
             dropped_frames: 0,
@@ -348,6 +360,10 @@ impl AppController {
             host_supports_audio_stream: false,
             network_video_codec: None,
             network_video_encoder: None,
+            network_video_chroma: None,
+            network_video_chroma_reason: None,
+            chroma_runtime_fallback: false,
+            network_video_encoder_diagnostics: None,
             network_video_bitrate_mbps: 0.0,
             network_video_status_note: None,
             stream: Default::default(),
@@ -411,7 +427,6 @@ impl AppController {
             _tick_task: tick_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
-        controller.load_last_picture();
         controller
     }
 
@@ -459,6 +474,8 @@ impl AppController {
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         ctrl.handle_host_event(ev, cx);
+                        ctrl.prune_preview(cx);
+                        ctrl.draw_online_preview(cx);
                         cx.notify();
                     })
                     .is_ok();
@@ -483,7 +500,16 @@ impl AppController {
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         ctrl.on_periodic_tick(ticks);
-                        ctrl.pictures.release(cx);
+                        ctrl.prune_preview(cx);
+                        ctrl.draw_online_preview(cx);
+                        if ticks.is_multiple_of(25) {
+                            // Also while no window can be seen. Otherwise a
+                            // preview would run out although nothing is wrong.
+                            ctrl.take_snapshots(false, cx);
+                        }
+                        if ticks.is_multiple_of(50) {
+                            ctrl.picture_cleanup.retry();
+                        }
                         if should_exit {
                             ctrl.shutdown();
                             cx.quit();
@@ -499,7 +525,8 @@ impl AppController {
     }
 
     pub fn shutdown(&mut self) {
-        self.keep_last_picture();
+        self.preview.clear();
+        self.picture_cleanup.retry();
         self.record_active_session_history();
         self.finish_desktop_session("app_quit");
         self.session_window = None;
@@ -688,14 +715,76 @@ impl AppController {
         self.media_host_id.as_deref()
     }
 
+    pub fn office_chroma_444_pref(&self, host_id: &str) -> bool {
+        self.prefs
+            .host_profiles
+            .get(host_id)
+            .is_some_and(|p| p.office_chroma_444)
+    }
+
+    pub fn set_office_chroma_444(
+        &mut self,
+        host_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(profile) = self.prefs.host_profiles.get_mut(host_id) {
+            profile.office_chroma_444 = enabled;
+        } else {
+            return;
+        }
+        if !enabled && self.session_host_id() == Some(host_id) {
+            self.chroma_runtime_fallback = false;
+        }
+        self.save_preferences();
+        if self.session_host_id() == Some(host_id) {
+            self.send_video_policy();
+        }
+        cx.notify();
+    }
+
+    pub fn chroma_display_state(&self, host_id: &str) -> crate::model::chroma::ChromaDisplayState {
+        let connected = self.is_host_connected_for(host_id);
+        let active_session_host = connected && self.session_host_id() == Some(host_id);
+        crate::model::chroma::ChromaDisplayState {
+            requested: self.office_chroma_444_pref(host_id),
+            client_supported: NativeBridge::supports_hevc_444_decode(),
+            host_supported: connected && self.host_office_chroma_444,
+            connected,
+            network_video_active: active_session_host && self.network_video_active(),
+            is_game_mode: active_session_host
+                && self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            runtime_decode_fallback: active_session_host && self.chroma_runtime_fallback,
+            host_reported_chroma: if active_session_host {
+                self.network_video_chroma
+            } else {
+                None
+            },
+            host_reported_reason: if active_session_host {
+                self.network_video_chroma_reason.clone()
+            } else {
+                None
+            },
+            decoded_pixel_format: if active_session_host {
+                self.current_frame.as_ref().map(|f| f.pixel_format)
+            } else {
+                None
+            },
+        }
+    }
+
     pub fn video_policy(&self) -> VideoPolicy {
         let max_mbps = self.session_host_id()
             .and_then(|id| self.prefs.video_limits_mbps.get(id).copied());
-        self.host_limits.policy(
+        let mut policy = self.host_limits.policy(
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             max_mbps,
             self.decoder_limit.current(self.target_fps()),
-        )
+        );
+        policy.office_chroma_444 = self
+            .session_host_id()
+            .is_some_and(|id| self.chroma_display_state(id).policy_requests_444());
+        policy
     }
 
     pub fn frame_rate(&self) -> FrameRate {
@@ -1158,6 +1247,7 @@ impl AppController {
 
     fn reset_video(&mut self, keep_epoch: Option<u32>, desktop: Option<u32>) {
         let hold = self.stream.same_desktop(self.input_controller.video_epoch, desktop);
+        self.preview.clear();
         self.stream.invalidate();
         self.bridge.discard_video(keep_epoch);
         if let Some(ep) = keep_epoch {
@@ -1199,7 +1289,6 @@ impl AppController {
         }
         match self.stream.visibility.change(visible, active) {
             Some(VideoAction::Stop) => {
-                self.keep_last_picture();
                 self.stream.note_suspension();
                 self.pause_video(None);
                 self.stream.clear_source();
@@ -1486,6 +1575,11 @@ impl AppController {
             }
             BridgeEvent::NetworkNeedIdr(ev) => {
                 if ev.stream_id == 0 {
+                    if ev.reason == "vt_444_unsupported" && !self.chroma_runtime_fallback {
+                        tracing::warn!("macOS VideoToolbox rejected 4:4:4 session; reverting to 4:2:0");
+                        self.chroma_runtime_fallback = true;
+                        self.send_video_policy();
+                    }
                     self.recover_video(Request::Decoder);
                 }
             }
@@ -1589,6 +1683,11 @@ impl AppController {
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
                 self.host_virtual_display = welcome.capabilities.virtual_display;
+                self.host_office_chroma_444 = welcome.capabilities.office_chroma_444;
+                self.chroma_runtime_fallback = false;
+                self.network_video_chroma = None;
+                self.network_video_chroma_reason = None;
+                self.network_video_encoder_diagnostics = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
@@ -1784,6 +1883,7 @@ impl AppController {
                 self.maybe_auto_apply_virtual_display();
             }
             HostClientEvent::ControlStateChanged(cs) => {
+                self.preview.clear();
                 if !self.desktop_access.input || !self.host_link().is_connected() {
                     return;
                 }
@@ -1794,6 +1894,9 @@ impl AppController {
                 let msgs = if displays_changed {
                     self.input_controller.pause_for_displays()
                 } else {
+                    if !cs.active {
+                        self.withdraw_online_preview(false);
+                    }
                     self.host_control_enabled = self.desktop_access.input_enabled(cs.active);
                     self.file_clipboard_controller.set_enabled(
                         cs.active && self.clipboard_controller.enabled,
@@ -1859,7 +1962,15 @@ impl AppController {
             HostClientEvent::VideoRequestWritten { started, written, connect_to_welcome_ms } => {
                 self.stream.request_written(started, written, connect_to_welcome_ms);
             }
-            HostClientEvent::VideoHealth(h, at, input) => {
+            HostClientEvent::VideoHealth(h, at, input, session) => {
+                if !self.host_client.is_current_session(session) { return; }
+                let mut h = *h;
+                let preview = h.preview.take();
+                self.preview.clear();
+                if h.ordinary == Some(false) {
+                    self.withdraw_online_preview(false);
+                }
+                self.session_previews(preview.is_some());
                 if let Some(win) = h.window {
                     self.video_pressure
                         .record_video_sample(win.queue_max_us, win.peak_bytes as u64, win.idrs > 0);
@@ -1878,6 +1989,11 @@ impl AppController {
                         self.reset_video(Some(h.epoch), h.input_epoch);
                     }
                     self.stream.update(h, at, input);
+                    if let Some(field) = preview
+                        && self.preview_permitted(session)
+                    {
+                        self.preview.show(field, session);
+                    }
                     // The bounded control queue can evict messages. Reconcile the
                     // peer echo on stats windows, including after a reconnect.
                     if h.window.is_some_and(|w| w.policy != Some(self.video_policy())) {
@@ -1909,12 +2025,22 @@ impl AppController {
                         let desktop = self.stream.health.and_then(|(h, _)| h.input_epoch);
                         self.reset_video(None, desktop);
                         self.stream.clear_source();
+                        self.network_video_chroma = None;
+                        self.network_video_chroma_reason = None;
+                        self.network_video_encoder_diagnostics = None;
                     }
                     if let Some(codec) = status.codec {
                         self.network_video_codec = Some(codec);
                     }
                     if let Some(enc) = status.encoder_name {
                         self.network_video_encoder = Some(enc);
+                    }
+                    if status.state == VideoStreamState::Running {
+                        self.network_video_chroma = status.chroma;
+                        self.network_video_chroma_reason = status.chroma_reason;
+                        self.network_video_encoder_diagnostics = status.encoder_diagnostics.clone();
+                    } else if let Some(diag) = status.encoder_diagnostics.clone() {
+                        self.network_video_encoder_diagnostics = Some(diag);
                     }
                     match status.state {
                         VideoStreamState::Starting => {
@@ -1943,9 +2069,14 @@ impl AppController {
                             // toast outlives the outage and used to obscure recovered video.
                             self.av_sync.lock().set_protected_desktop(true);
                             self.video_pacer.clear();
-                            let category = self.stream
-                                .unavailable(status.reason.as_deref().unwrap_or_default());
-                            self.network_video_status_note = Some(category.message().to_owned());
+                            let reason = status.reason.as_deref().unwrap_or_default();
+                            let category = self.stream.unavailable(reason);
+                            self.network_video_status_note = Some(if reason.starts_with("deskpane:encoder_") {
+                                tr::peer_message(reason).to_owned()
+                            } else {
+                                self.withdraw_online_preview(false);
+                                category.message().to_owned()
+                            });
                         }
                         VideoStreamState::Unsupported => {
                             let reason = status
@@ -1959,6 +2090,13 @@ impl AppController {
                             let reason = status
                                 .reason
                                 .map(|s| tr::peer_message(&s).to_owned())
+                                .or_else(|| {
+                                    status
+                                        .encoder_diagnostics
+                                        .as_ref()
+                                        .and_then(|d| d.last_failure.as_ref())
+                                        .map(|f| tr::peer_message(&f.diagnostic_id).to_owned())
+                                })
                                 .unwrap_or_else(|| tr::video_encoder_fault().to_string());
                             self.network_video_status_note = Some(reason.clone());
                             self.push_session_toast(NoticeLevel::Error, reason);
@@ -2040,12 +2178,9 @@ impl AppController {
                 }
             }
             HostClientEvent::HostError { message, fatal, revoked } => {
+                self.preview.clear();
                 if revoked {
-                    if let Some(host_id) = self.session_host().map(|h| h.host_id.clone()) {
-                        self.pairing_revoked(&host_id);
-                    }
-                } else if fatal {
-                    self.keep_last_picture();
+                    self.withdraw_online_preview(true);
                 }
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
@@ -2062,9 +2197,8 @@ impl AppController {
                 }
             }
             HostClientEvent::Disconnected { reason } => {
+                self.preview.clear();
                 self.gamepad_task = None;
-                // Leaving on purpose has already kept it.
-                self.keep_last_picture();
                 self.app_scene = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
@@ -2093,11 +2227,16 @@ impl AppController {
                     self.pause_video(None);
                     self.network_video_codec = None;
                     self.network_video_encoder = None;
+                    self.network_video_chroma = None;
+                    self.network_video_chroma_reason = None;
+                    self.network_video_encoder_diagnostics = None;
                     self.network_video_bitrate_mbps = 0.0;
                     self.network_video_status_note = None;
                     self.bridge.close_network_video(0);
                     self.current_frame = None;
                 }
+                self.host_office_chroma_444 = false;
+                self.chroma_runtime_fallback = false;
                 if self.video_router.preference == VideoSourcePreference::NetworkIroh {
                     self.current_frame = None;
                     self.video_signal = Self::armed_network_video_signal();
@@ -2214,7 +2353,6 @@ impl AppController {
             Ok(updated) => {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
-                self.forget_last_picture(&record.host_id);
                 self.close_terminal_window(&record.host_id, cx);
                 if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
                     self.save_preferences();
@@ -2259,7 +2397,6 @@ impl AppController {
         self.selected_host_id = Some(host_id);
         self.sync_selected_host_standby_prefs();
         self.reconcile_standby_preview_for_selected_host();
-        self.load_last_picture();
     }
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
@@ -2274,6 +2411,7 @@ impl AppController {
             self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
             explicit,
+            self.keeps_last_picture(),
         );
     }
 
@@ -2383,9 +2521,6 @@ impl AppController {
             HostLink::Connecting | HostLink::Disconnected => {}
         }
 
-        if reason != "unpair" {
-            self.keep_last_picture();
-        }
         self.record_active_session_history();
         let cmd = self.finish_desktop_session(reason);
         self.host_supports_video_stream = false;
@@ -2831,7 +2966,6 @@ impl AppController {
         if let Ok(updated) = self.pairing_store.remove_host(host_id) {
             self.store_data = updated;
             self.host_offline(host_id);
-            self.forget_last_picture(host_id);
             self.close_terminal_window(host_id, cx);
             self.close_file_transfer_window(host_id, cx);
             if self.selected_host_id.as_deref() == Some(host_id) {
@@ -2839,7 +2973,6 @@ impl AppController {
             }
             self.sync_selected_host_standby_prefs();
             self.reconcile_standby_preview_for_selected_host();
-            self.load_last_picture();
             self.prefs.video_limits_mbps.remove(host_id);
             self.prefs.frame_rates.remove(host_id);
             self.prefs.virtual_display_layouts.remove(host_id);
@@ -2933,6 +3066,9 @@ impl AppController {
             self.av_sync.lock().set_video_active(false);
             self.network_video_codec = None;
             self.network_video_encoder = None;
+            self.network_video_chroma = None;
+            self.network_video_chroma_reason = None;
+            self.network_video_encoder_diagnostics = None;
             self.network_video_bitrate_mbps = 0.0;
             self.network_video_status_note = None;
             if self.lifecycle.host_link.is_connected() {
@@ -2963,6 +3099,9 @@ impl AppController {
         self.render_fps_start = Instant::now();
         self.network_video_bitrate_mbps = 0.0;
         self.network_video_codec = Some(VideoCodec::Hevc);
+        self.network_video_chroma = None;
+        self.network_video_chroma_reason = None;
+        self.network_video_encoder_diagnostics = None;
         self.network_video_status_note = None;
         self.video_router.network_video_active = true;
         self.pause_video(None);

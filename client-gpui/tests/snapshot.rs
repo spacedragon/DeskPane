@@ -1,10 +1,10 @@
-//! One still picture of a temporary Host on 127.0.0.1, over real QUIC and TLS,
+//! One frosted preview of a temporary Host on 127.0.0.1, over real QUIC and TLS,
 //! without a session. The desktop is synthetic.
 
 use std::sync::Arc;
 
 use deskpane_gpui::{
-    model::{last_picture, store::PairedHostRecord},
+    model::store::PairedHostRecord,
     transport::{
         DeskPaneTransport, IrohTransport,
         presence::Target,
@@ -12,16 +12,20 @@ use deskpane_gpui::{
     },
 };
 use deskpane_host::{
-    desktop::mock::MockDesktopBackend,
+    desktop::{Still, mock::MockDesktopBackend},
     local::{ForegroundHost, ForegroundOptions, Request},
 };
 use deskpane_iroh::{EndpointAddr, EndpointTicket, parse_ticket};
+use deskpane_protocol::FrostedPreview;
 
 #[path = "support/pair.rs"]
 mod pairing;
 
+/// Two pixels, repeated all over the synthetic desktop.
+const SHARP: [u8; 8] = [0, 0, 0, 0, 255, 255, 255, 0];
+
 #[test]
-fn a_paired_device_gets_one_picture_and_never_looks_like_a_visitor() {
+fn a_paired_device_gets_one_preview_and_never_looks_like_a_visitor() {
     // Set before any other thread exists. This file has only this test.
     unsafe { std::env::set_var(deskpane_iroh::LOOPBACK_VAR, "1") };
     let dir = tempfile::tempdir().unwrap();
@@ -63,19 +67,43 @@ fn a_paired_device_gets_one_picture_and_never_looks_like_a_visitor() {
     assert_eq!(ask(&first), Err(SnapshotError::Unsupported), "no pictures here");
 
     *desktop.still.lock().unwrap() = Some(Box::new(|| Err("locked".into())));
-    assert_eq!(ask(&first), Err(SnapshotError::Unavailable), "locked");
+    assert_eq!(ask(&first), Err(SnapshotError::Denied), "locked");
 
     *desktop.still.lock().unwrap() = Some(Box::new(|| {
-        Ok(image::RgbImage::from_fn(960, 540, |x, y| image::Rgb([x as u8, y as u8, 90])))
+        let bgra = SHARP.iter().copied().cycle().take(640 * 360 * 4).collect();
+        Ok(Still { width: 640, height: 360, bgra })
     }));
     let second = pair("second");
-    let jpeg = ask(&second).expect("a picture");
-    assert_eq!(last_picture::decode(&jpeg).unwrap().dimensions(), (960, 540));
+    let preview = ask(&second).expect("a preview");
+    let colors: Vec<_> = preview.rgb().collect();
+    assert_eq!(colors.len() as u32, FrostedPreview::WIDTH * FrostedPreview::HEIGHT * 3);
+    // The sharp picture has nothing but black and white columns.
+    assert!(colors.iter().all(|c| (100..156).contains(c)), "{colors:?}");
     let picture = host.call(Request::TrayStatus {}).unwrap().picture.expect("a notice");
     assert_eq!(picture.name, "second");
     let log = std::fs::read_to_string(dir.path().join("host/snapshots.log")).unwrap();
     assert_eq!(log.lines().count(), 1, "one line per picture");
-    assert_eq!(ask(&second), Err(SnapshotError::Unavailable), "not again");
+    // A valid preview needs the word of the Host each time.
+    let covered = |on| desktop.covered.store(on, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ask(&second), Err(SnapshotError::AlreadySent), "not again");
+    covered(true);
+    assert_eq!(ask(&second), Err(SnapshotError::Denied), "locked or masked since");
+    covered(false);
+    assert_eq!(ask(&second), Err(SnapshotError::Denied), "an unlock does not bring it back");
+    // Neither side leaves a sharp picture in a file.
+    let mut folders = vec![dir.path().to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+                continue;
+            }
+            let bytes = std::fs::read(entry.path()).unwrap();
+            let image = [&b"\xff\xd8\xff"[..], b"\x89PNG", b"BM", b"RIFF"];
+            assert!(!image.iter().any(|magic| bytes.starts_with(magic)), "{entry:?}");
+            assert!(!bytes.windows(SHARP.len()).any(|w| w == SHARP), "{entry:?}");
+        }
+    }
 
     let (mut record, transport) = pair("third");
     record.auth_token = "withdrawn".into();

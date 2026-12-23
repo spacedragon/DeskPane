@@ -50,7 +50,7 @@
   - `client_name`: string
   - `auth_token`: string
   - `capabilities`: `Capabilities` (`keyboard`, `mouse_absolute`, `mouse_relative`, `clipboard_text`, `terminal`, and the optional ones described in sections 2, 6 and 7)
-  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal), `{ "kind": "snapshot" }` asks for one [desktop snapshot](#11-desktop-snapshot).
+  - `session`: optional. Absent or `{ "kind": "desktop" }` starts the control session, `{ "kind": "terminal", ... }` an [independent terminal](#5-independent-terminal), `{ "kind": "snapshot" }` asks for one [frosted desktop preview](#11-desktop-snapshot).
 - `welcome`: Host authenticates client and establishes a new session.
   - `session_id`: string
   - `host_id`: string
@@ -202,6 +202,22 @@ When a local size check cuts a delta on a healthy game path with no outstanding 
 
 Optional `video_health.window.delta_spike` records the largest game delta above the smaller of the current flight window and 1 MiB, or a preflight rejection. `count` counts such deltas and `cuts` counts preflight rejections. The sample includes epoch, sequence, payload bytes, previous payload and capture gap, LTR marking, current and previous encoder settings, target rate, RTT, conservative receipt rate and in-flight bytes. Window and single-frame allowances include the header. `changed_permille` is the latest available foreground dirty-area fraction at the poll, not guaranteed to correspond to asynchronous encoder output. A pass through preflight does not guarantee delivery. Correlate with `recovery_trigger` and presentation by epoch and sequence.
 
+#### Office High-Clarity 4:4:4 Chroma Mode
+
+`office_chroma_444` is an optional capability (absent means false). Each peer advertises it only after probing real 4:4:4 support on the local machine:
+
+- Client (`hello.capabilities.office_chroma_444`): true only when the local decoder and renderer have been probed and verified to decode HEVC Main 4:4:4 (`chroma_format_idc = 3`) and present full-chroma surfaces without per-frame CPU copies (e.g. macOS VideoToolbox `444f` IOSurface + Metal).
+- Host (`welcome.capabilities.office_chroma_444`): true only when the client advertised it and the Host has probed and verified real hardware HEVC 4:4:4 encoding and GPU 4:4:4 conversion (currently Windows NVENC `NV_ENC_CAPS_SUPPORT_YUV444_ENCODE`, `NV_ENC_HEVC_PROFILE_FREXT_GUID`, `NV_ENC_BUFFER_FORMAT_AYUV`, and D3D11 `DXGI_FORMAT_AYUV` UAV).
+
+Policy and status extensions (all optional and omitted when off/absent for full backward compatibility):
+
+- `VideoPolicy.office_chroma_444`: optional bool (default false). Sent by the client only when both peers negotiated `office_chroma_444`. Default off per device.
+- `VideoStreamStatus.chroma`: optional `"yuv420"` or `"yuv444"`, reporting the actual effective chroma of the running stream. Absent from older Hosts.
+- `VideoStreamStatus.encoder_diagnostics` is optional. It reports the selected backend, preference, encoder input `pixel_format` (`nv12` or `ayuv`), fallback and recovery retry flags, last failure and at most 16 attempts. Each attempt includes the backend, codec, stage, reason, optional numeric code and a localizable diagnostic ID. Driver text and paths stay on the Host. Older clients ignore this object.
+- `VideoStreamStatus.chroma_reason`: optional `deskpane:chroma_*` diagnostic ID when 4:4:4 was requested but the stream is running in 4:2:0 (for example `deskpane:chroma_game_mode`, `deskpane:chroma_encoder_unsupported`, `deskpane:chroma_converter_unsupported`, `deskpane:chroma_init_failed`).
+
+Game mode (`policy.game = true`), unsupported adapters/encoders, and older peers always stay in 4:2:0. Clients also cross-check the actual decoded pixel buffer format (`444f` vs `420f`) so the UI never mislabels a 4:2:0 stream as 4:4:4.
+
 ### 8. Host Scenes
 
 `host_scene` is an optional capability that also requires `video_policy`.
@@ -262,9 +278,14 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
 
 ### 11. Desktop Snapshot
 
-`hello.session = { "kind": "snapshot" }` asks for one still picture of the desktop that a session would show first. There is no `welcome`. The Host answers with one message and ends the connection:
+`hello.session = { "kind": "snapshot" }` asks for one frosted preview of the desktop that a session would show first. There is no `welcome`. The Host answers with one message and ends the connection:
 
-- `desktop_snapshot`: `{ "jpeg" }`, Base64 of a JPEG file of at most 90 KiB and 960 pixels on its longest side.
-- `error` with `snapshot_unavailable` (locked, sign-in or elevation screen, protected window, blank screen, no display, another device was served in the last 10 seconds, or this device already has its picture), `session_busy` (somebody has the desktop open), `control_disabled` (paused), `unsupported` or `unauthorized`.
+- `desktop_snapshot`: `{ "preview" }`, a `FrostedPreview` string: `frost1:` and 240 bytes in Base64, 16 × 10 blurred color blocks. The Host blurs the picture before sending. This request has no other format to offer.
+- `error` with
+  - `snapshot_already_sent`: this device already has the preview of this online period and may go on showing it. The Host has just checked the pairing and that the desktop is neither locked nor masked.
+  - `snapshot_unavailable`: locked, sign-in or elevation screen, protected window, unknown state, any of these or a pause since the last preview, blank screen, no display, or another device was served in the last 10 seconds.
+  - `session_busy` (somebody has the desktop open), `control_disabled` (paused), `unsupported` or `unauthorized`.
 
-The request needs the token of a paired device and works over QUIC and TLS. It takes no control slot, starts no video or audio, injects no input and wakes no display. The permission is checked again after the capture. A pairing gets one picture per online period of the Host, which starts with the Host, after sleep, or when a lost network is back. The Host alone decides this. A device that was offline itself cannot be told from one that only asks again, so it is refused. Every picture is recorded, and announced to the local user on Windows. Hosts without this feature reject the unknown `kind` with `invalid_message`. Clients then stop asking.
+A client may show a preview only while the Host keeps answering `snapshot_already_sent`. Any other answer, a Host that is offline, or 90 seconds without an answer ends it for good. Clients keep it in memory only.
+
+The request needs the token of a paired device and works over QUIC and TLS. It takes no control slot, starts no video or audio, injects no input and wakes no display. The permission and the state of the desktop are checked before and after the capture. A pairing gets one preview per online period of the Host, which starts with the Host, after sleep, or when a lost network is back. The Host alone decides this. A device that was offline itself cannot be told from one that only asks again, so it is refused. Every preview is recorded, and announced to the local user on Windows. Hosts without this feature reject the unknown `kind` with `invalid_message`. Clients then stop asking.

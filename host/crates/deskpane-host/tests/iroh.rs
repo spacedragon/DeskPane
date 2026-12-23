@@ -918,7 +918,12 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
         // A limit above the range and a new frame rate neither end the session
         // nor restart the stream.
         for (max_mbps, max_fps) in [(Some(u16::MAX), Some(120)), (None, Some(90)), (Some(100), None)] {
-            let next = deskpane_protocol::VideoPolicy { game: true, max_mbps, max_fps };
+            let next = deskpane_protocol::VideoPolicy {
+                game: true,
+                max_mbps,
+                max_fps,
+                ..Default::default()
+            };
             write_message(&mut send, &WireMessage::v1(MessageBody::SetVideoPolicy(next)))
                 .await
                 .unwrap();
@@ -1325,4 +1330,302 @@ async fn occupied_fixed_udp_port_falls_back_to_ephemeral_port() {
     client.close().await;
     server.shutdown().await;
     drop(blocker);
+}
+
+#[tokio::test]
+async fn office_chroma_444_negotiation_and_fallback() {
+    use deskpane_host::video_stream::{
+        VideoSink, VideoStreamProducerHandle, VideoStreamProvider,
+    };
+    use deskpane_iroh::ALPN_V2;
+    use deskpane_media_win::{
+        pipeline::RecoveryControl, EncodedVideoFrame, EncoderTier, StreamPipelineConfig,
+        StreamPipelineEvent,
+    };
+    use deskpane_protocol::{
+        CaptureTarget, StartStream, StreamCursorMode, VideoChroma, VideoCodec, VideoPolicy,
+        VideoStreamState,
+    };
+    use std::sync::atomic::Ordering;
+
+    struct ChromaProbeProvider {
+        initial_444: Arc<std::sync::atomic::AtomicBool>,
+        controls: tokio::sync::mpsc::UnboundedSender<Arc<RecoveryControl>>,
+    }
+
+    impl VideoStreamProvider for ChromaProbeProvider {
+        fn start_stream(
+            &self,
+            config: StreamPipelineConfig,
+            sink: VideoSink,
+        ) -> Result<Box<dyn VideoStreamProducerHandle>, String> {
+            self.initial_444.store(config.chroma_444, Ordering::Release);
+            let ctrl = config.recovery.clone().unwrap();
+            let _ = self.controls.send(ctrl.clone());
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_thread = stop.clone();
+            std::thread::spawn(move || {
+                let mut active = if config.chroma_444 {
+                    VideoChroma::Yuv444
+                } else {
+                    VideoChroma::Yuv420
+                };
+                let emit_idr = |sink: &VideoSink, chroma: VideoChroma, ts: u64| {
+                    let _ = sink.push(StreamPipelineEvent::Chroma {
+                        stream_id: config.stream_id,
+                        chroma,
+                        reason: None,
+                    });
+                    let _ = sink.push(StreamPipelineEvent::Started {
+                        stream_id: config.stream_id,
+                        codec: VideoCodec::Hevc,
+                        tier: EncoderTier::Nvenc,
+                        width: 1920,
+                        height: 1080,
+                        fps: 60,
+                    });
+                    let _ = sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
+                        recovery: Default::default(),
+                        codec: VideoCodec::Hevc,
+                        is_idr: true,
+                        capture_ts_us: ts,
+                        width: 1920,
+                        height: 1080,
+                        annex_b: vec![0, 0, 0, 1, 0x26, 0x01],
+                    }));
+                };
+                emit_idr(&sink, active, 1000);
+                let mut ts = 2000u64;
+                while !stop_thread.load(Ordering::Acquire) {
+                    let want = if ctrl.want_chroma_444.load(Ordering::Acquire) {
+                        VideoChroma::Yuv444
+                    } else {
+                        VideoChroma::Yuv420
+                    };
+                    if want != active {
+                        active = want;
+                        emit_idr(&sink, active, ts);
+                        ts += 1000;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            struct StopHandle(Arc<std::sync::atomic::AtomicBool>);
+            impl VideoStreamProducerHandle for StopHandle {
+                fn request_idr(&self) {}
+                fn stop(&self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            Ok(Box::new(StopHandle(stop)))
+        }
+    }
+
+    for (host_ok, client_ok, diagnostic_ids, expected_ok) in [
+        (true, true, true, true),
+        (true, true, false, true),
+        (false, true, true, false),
+        (true, false, false, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("iroh.json"), r#"{"relay_url":"off"}"#).unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        let mac = deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        // Negotiate video with a legacy pairing that predates optional device grants.
+        let client = serde_json::from_value(serde_json::json!({
+            "client_id": device_id(mac.id()),
+            "client_name": "ChromaTestMac",
+            "auth_token": "chroma-token",
+            "clipboard_enabled": false,
+            "paired_at_unix": 1
+        })).unwrap();
+        state.paired_clients.push(client);
+        store.save_state(&state).unwrap();
+
+        let initial_444 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut rt = HostRuntime::new(
+            store,
+            state,
+            Arc::new(MockDesktopBackend::default()),
+            false,
+            None,
+        );
+        rt.office_chroma_444_override = Some(host_ok);
+        rt.video_stream_provider = Some(Arc::new(ChromaProbeProvider {
+            initial_444: initial_444.clone(),
+            controls: ctrl_tx,
+        }));
+        let server = IrohServer::start_with_default_port(Arc::new(rt), 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let addr = routes(&server, false).await;
+
+        let conn = timeout(Duration::from_secs(10), mac.connect(addr, ALPN_V2))
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_message(
+            &mut send,
+            &WireMessage::v1(MessageBody::Hello(Hello {
+                client_id: device_id(mac.id()),
+                client_name: "ChromaTestMac".into(),
+                auth_token: "chroma-token".into(),
+                capabilities: Capabilities {
+                    video_stream: true,
+                    gpui_bt601_surface: true,
+                    video_visibility: true,
+                    desktop_input: true,
+                    video_policy: true,
+                    hevc_recovery: true,
+                    diagnostic_ids,
+                    office_chroma_444: client_ok,
+                    ..Default::default()
+                },
+                session: None,
+            })),
+        )
+        .await
+        .unwrap();
+
+        let welcome = match timeout(Duration::from_secs(5), read_message(&mut recv))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .body
+        {
+            MessageBody::Welcome(w) => w,
+            other => panic!("expected Welcome, got {other:?}"),
+        };
+        assert_eq!(welcome.capabilities.office_chroma_444, expected_ok);
+
+        write_message(
+            &mut send,
+            &WireMessage::v1(MessageBody::StartStream(StartStream {
+                policy: Some(VideoPolicy {
+                    game: false,
+                    office_chroma_444: true,
+                    ..Default::default()
+                }),
+                stream_id: 0,
+                target: CaptureTarget::Display {
+                    display_id: "DISPLAY1".into(),
+                },
+                codec_prefs: vec![VideoCodec::Hevc],
+                max_width: 1920,
+                max_height: 1080,
+                scale_factor: 2.0,
+                max_fps: 60,
+                cursor_mode: StreamCursorMode::RemoteOnly,
+            })),
+        )
+        .await
+        .unwrap();
+
+        let ctrl = timeout(Duration::from_secs(5), ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial_444.load(Ordering::Acquire), expected_ok);
+        assert_eq!(ctrl.want_chroma_444.load(Ordering::Acquire), expected_ok);
+
+        let running = timeout(Duration::from_secs(5), async {
+            loop {
+                if let MessageBody::VideoStreamStatus(st) =
+                    read_message(&mut recv).await.unwrap().unwrap().body
+                {
+                    if st.state == VideoStreamState::Running {
+                        return st;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            running.chroma,
+            Some(if expected_ok {
+                VideoChroma::Yuv444
+            } else {
+                VideoChroma::Yuv420
+            })
+        );
+
+        if expected_ok {
+            // Switch Office (4:4:4) -> Game (4:2:0) and verify authoritative VideoStreamStatus reason.
+            write_message(
+                &mut send,
+                &WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy {
+                    game: true,
+                    office_chroma_444: true,
+                    ..Default::default()
+                })),
+            )
+            .await
+            .unwrap();
+            let game_status = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let MessageBody::VideoStreamStatus(st) =
+                        read_message(&mut recv).await.unwrap().unwrap().body
+                    {
+                        if st.state == VideoStreamState::Running
+                            && st.chroma == Some(VideoChroma::Yuv420)
+                            && st.chroma_reason.is_some()
+                        {
+                            return st;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!ctrl.want_chroma_444.load(Ordering::Acquire));
+            let expected_reason = if diagnostic_ids {
+                "deskpane:chroma_game_mode"
+            } else {
+                "Game mode uses 4:2:0 for frame rate"
+            };
+            assert_eq!(game_status.chroma_reason.as_deref(), Some(expected_reason));
+
+            // Return Game (4:2:0) -> Office (4:4:4) and verify recovery to Yuv444 with no fallback reason.
+            write_message(
+                &mut send,
+                &WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy {
+                    game: false,
+                    office_chroma_444: true,
+                    ..Default::default()
+                })),
+            )
+            .await
+            .unwrap();
+            let office_status = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let MessageBody::VideoStreamStatus(st) =
+                        read_message(&mut recv).await.unwrap().unwrap().body
+                    {
+                        if st.state == VideoStreamState::Running
+                            && st.chroma == Some(VideoChroma::Yuv444)
+                        {
+                            return st;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(ctrl.want_chroma_444.load(Ordering::Acquire));
+            assert_eq!(office_status.chroma_reason, None);
+        }
+
+        mac.close().await;
+        server.shutdown().await;
+    }
 }

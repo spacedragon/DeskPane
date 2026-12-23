@@ -1,4 +1,7 @@
-//! One still picture of the desktop for the device page of a paired client.
+//! One frosted still of the desktop for the device page of a paired client.
+//!
+//! Only the few color blocks of a `FrostedPreview` leave this module. The
+//! picture they come from stays in memory and is dropped at once.
 //!
 //! It is taken when the client sees this Host come online, without opening the
 //! desktop. It never takes the control slot, starts no stream, injects nothing
@@ -11,6 +14,11 @@
 //! picture is written to `snapshots.log` and shown to the local user. The
 //! Windows service replaces its agent process when users sign in or out and
 //! after a crash. That is no return, so the new agent reads the same record.
+//!
+//! A device that asks again learns whether it may go on showing what it has.
+//! That needs the same permission and the same check of the desktop, but takes
+//! no picture. Once this Host was paused, or its desktop was seen locked or
+//! masked, it does so for no earlier picture any more, even after an unlock.
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -19,12 +27,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskpane_i18n::session_diagnostic;
 use deskpane_protocol::{
-    write_message, DesktopSnapshot, ErrorCode, ErrorMessage, Hello, MessageBody, WireMessage,
-    MAX_SNAPSHOT_BYTES,
+    write_message, DesktopSnapshot, ErrorCode, ErrorMessage, FrostedPreview, Hello, MessageBody,
+    WireMessage,
 };
-use image::{codecs::jpeg::JpegEncoder, RgbImage};
 use tokio::io::AsyncWrite;
 
+use crate::config::HostState;
+use crate::desktop::DesktopBackend;
+use crate::preview::frost_bgra;
 use crate::session::{paired, resolve_selected_display_id, HostRuntime};
 
 /// Between two attempts of one device that brought no picture, for example
@@ -44,18 +54,35 @@ const LOG: &str = "snapshots.log";
 /// What follows the time in a line of the record.
 const PICTURE: &str = "one desktop picture for ";
 const ONLINE: &str = "this computer came online";
+/// Before looking at a desktop again that cannot be shown.
+const AGAIN: Duration = Duration::from_millis(300);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The longest side, as clients keep it.
-const MAX_SIDE: u32 = 960;
+/// The longest side of the picture before it is frosted.
+const MAX_SIDE: u32 = 640;
 
 type Refusal = (ErrorCode, &'static str);
+const UNAVAILABLE: Refusal = (ErrorCode::SnapshotUnavailable, "no desktop picture right now");
+const BUSY: Refusal = (ErrorCode::SessionBusy, "deskpane:control_busy");
 
 /// Who got a picture and when this Host came online.
 pub(crate) struct Ledger {
     state: Mutex<State>,
     /// One capture at a time. A capture that hangs keeps the permit.
     slot: Arc<tokio::sync::Semaphore>,
+    /// The same for looking at the desktop without a capture.
+    check: Arc<tokio::sync::Semaphore>,
+}
+
+type Permit = Arc<tokio::sync::OwnedSemaphorePermit>;
+
+enum Admission {
+    /// Keep the permit until the picture is served.
+    Now(Permit),
+    /// This device already has the picture of this online period and may go on
+    /// showing it.
+    Served,
+    Later,
 }
 
 #[derive(Default)]
@@ -85,6 +112,8 @@ struct Served {
     /// As recorded. A pairing from after this time, which the local user
     /// approved, starts from nothing.
     time: String,
+    /// Whether the device may go on showing it.
+    valid: bool,
 }
 
 /// The last picture that left this computer.
@@ -100,13 +129,15 @@ impl Default for Ledger {
         Self {
             state: Mutex::default(),
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            check: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }
 
 impl Ledger {
     /// For a process that replaces another one while the computer stays online:
-    /// goes on with what is recorded since the last `came_online`.
+    /// goes on with what is recorded since the last `came_online`. Nobody knows
+    /// what the desktop showed meanwhile, so earlier pictures end here.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn resume(&self, dir: &Path, now: Instant) {
         let mut st = self.state.lock().unwrap();
@@ -134,7 +165,7 @@ impl Ledger {
             // The newest line of a device comes first.
             st.devices.entry(name.to_owned()).or_insert_with(|| Device {
                 tried: now,
-                served: Some(Served { period, at: now, time: time.to_owned() }),
+                served: Some(Served { period, at: now, time: time.to_owned(), valid: false }),
             });
         }
     }
@@ -163,33 +194,38 @@ impl Ledger {
         back
     }
 
-    /// Whether this device may try now. Keep the permit until it is served.
-    fn admit(
-        &self,
-        client_id: &str,
-        paired_at: u64,
-        now: Instant,
-    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+    /// Whether this device may have a picture now. Not while the desktop is `busy`.
+    fn admit(&self, client_id: &str, paired_at: u64, busy: bool, now: Instant) -> Admission {
         let mut st = self.state.lock().unwrap();
         let recent = |at: Instant, pause| now.saturating_duration_since(at) < pause;
-        if st.unknown || st.noticed.is_some_and(|at| recent(at, QUIET)) {
-            return None;
+        if st.unknown {
+            return Admission::Later;
         }
-        let period = st.period;
         if let Some(device) = st.devices.get(&name(client_id)) {
-            let refused = device.served.as_ref().is_some_and(|s| {
-                (s.period == period || recent(s.at, SPACING)) && s.time >= utc(paired_at)
-            });
-            if refused || recent(device.tried, RETRY) {
-                return None;
+            if let Some(served) = device.served.as_ref().filter(|s| s.time >= utc(paired_at)) {
+                if served.period == st.period {
+                    return if served.valid { Admission::Served } else { Admission::Later };
+                }
+                // What it has is from before this computer was away.
+                if recent(served.at, SPACING) {
+                    return Admission::Later;
+                }
+            }
+            if recent(device.tried, RETRY) {
+                return Admission::Later;
             }
         }
-        let permit = self.slot.clone().try_acquire_owned().ok()?;
+        if busy || st.noticed.is_some_and(|at| recent(at, QUIET)) {
+            return Admission::Later;
+        }
+        let Ok(permit) = self.slot.clone().try_acquire_owned() else {
+            return Admission::Later;
+        };
         st.devices
             .entry(name(client_id))
             .or_insert(Device { tried: now, served: None })
             .tried = now;
-        Some(Arc::new(permit))
+        Admission::Now(Arc::new(permit))
     }
 
     /// From here on the picture counts, even if the connection breaks: the
@@ -198,7 +234,7 @@ impl Ledger {
         let mut st = self.state.lock().unwrap();
         let period = st.period;
         if let Some(device) = st.devices.get_mut(&name(client_id)) {
-            device.served = Some(Served { period, at: now, time });
+            device.served = Some(Served { period, at: now, time, valid: true });
         }
         st.pictures += 1;
         st.noticed = Some(now);
@@ -207,6 +243,20 @@ impl Ledger {
             number: st.pictures,
             at: now,
         });
+    }
+
+    /// No device may show an earlier picture from now on.
+    pub(crate) fn withdraw(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.devices.values_mut().filter_map(|d| d.served.as_mut()).for_each(|s| s.valid = false);
+    }
+
+    /// Whether some device may show a picture.
+    fn vouches(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        let period = st.period;
+        let served = |d: &Device| d.served.as_ref().is_some_and(|s| s.valid && s.period == period);
+        st.devices.values().any(served)
     }
 
     pub(crate) fn last(&self) -> Option<Picture> {
@@ -292,9 +342,9 @@ pub(crate) async fn handle<S: AsyncWrite + Unpin>(
     hello: &Hello,
 ) {
     let body = match take(runtime, hello).await {
-        Ok(jpeg) => {
-            tracing::info!(client_id = %hello.client_id, "sent a desktop snapshot");
-            MessageBody::DesktopSnapshot(DesktopSnapshot::new(&jpeg))
+        Ok(preview) => {
+            tracing::info!(client_id = %hello.client_id, "sent a frosted desktop snapshot");
+            MessageBody::DesktopSnapshot(DesktopSnapshot { preview })
         }
         Err((code, message)) => MessageBody::Error(ErrorMessage {
             code,
@@ -305,55 +355,140 @@ pub(crate) async fn handle<S: AsyncWrite + Unpin>(
     let _ = tokio::time::timeout(WRITE_TIMEOUT, write_message(stream, &WireMessage::v1(body))).await;
 }
 
-async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<Vec<u8>, Refusal> {
+async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<FrostedPreview, Refusal> {
     if runtime.terminal_only || !runtime.desktop.still_supported() {
         return Err((ErrorCode::Unsupported, "desktop snapshots are not supported"));
     }
-    let (preferred, paired_at) = permit(runtime, hello).await?;
-    let unavailable = (ErrorCode::SnapshotUnavailable, "no desktop picture right now");
-    let Some(slot) = runtime.snapshots.admit(&hello.client_id, paired_at, Instant::now()) else {
-        return Err(unavailable);
-    };
-    let desktop = runtime.desktop.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let busy = slot.clone();
-    // Not from the pool: the capture binds its thread to the input desktop.
-    std::thread::spawn(move || {
-        let _busy = busy;
-        let _ = tx.send((|| {
-            let displays = desktop.list_displays()?;
-            let id = resolve_selected_display_id(&displays, preferred.as_deref())
-                .ok_or("there is no display")?;
-            encode(&desktop.still(&id, MAX_SIDE)?)
-        })());
-    });
-    let jpeg = match tokio::time::timeout(CAPTURE_TIMEOUT, rx).await {
-        Ok(Ok(Ok(jpeg))) => jpeg,
-        Ok(Ok(Err(reason))) => {
-            tracing::debug!("no desktop snapshot: {reason}");
-            return Err(unavailable);
+    let allowed = permit(runtime, hello).await?;
+    let ledger = &runtime.snapshots;
+    let slot = match ledger.admit(&hello.client_id, allowed.paired_at, allowed.busy, Instant::now()) {
+        // Also while somebody has the desktop open, perhaps this device.
+        Admission::Served => {
+            still_presentable(runtime).await?;
+            permit(runtime, hello).await?;
+            return Err((ErrorCode::SnapshotAlreadySent, "the last desktop picture is still valid"));
         }
-        _ => return Err(unavailable),
+        Admission::Later if allowed.busy => return Err(BUSY),
+        Admission::Later => return Err(UNAVAILABLE),
+        Admission::Now(slot) => slot,
     };
+    let preferred = allowed.display;
+    let preview = run(&runtime.desktop, slot.clone(), move |desktop| {
+        presentable(desktop)?;
+        let displays = desktop.list_displays()?;
+        let id = resolve_selected_display_id(&displays, preferred.as_deref())
+            .ok_or("there is no display")?;
+        let still = desktop.still(&id, MAX_SIDE)?;
+        let preview = frost_bgra(still.width, still.height, still.width as usize * 4, &still.bgra)
+            .ok_or("the picture cannot be frosted")?;
+        drop(still);
+        presentable(desktop)?;
+        Ok(preview)
+    })
+    .await?;
     // Permission may have been withdrawn during the capture.
-    permit(runtime, hello).await?;
+    let allowed = permit(runtime, hello).await?;
+    if allowed.busy {
+        return Err(BUSY);
+    }
     // Without a record nobody could tell afterwards, so nothing leaves.
     // Never before the pairing, even if the clock was set back since.
-    let time = utc(unix(SystemTime::now()).max(paired_at));
+    let time = utc(unix(SystemTime::now()).max(allowed.paired_at));
     let what = format!("{PICTURE}{}", name(&hello.client_id));
     if let Err(e) = record(runtime.store.dir(), &time, &what) {
         tracing::warn!("cannot record a desktop snapshot: {e}");
-        return Err(unavailable);
+        return Err(UNAVAILABLE);
     }
-    runtime.snapshots.serve(&hello.client_id, time, Instant::now());
+    ledger.serve(&hello.client_id, time, Instant::now());
     drop(slot);
-    Ok(jpeg)
+    Ok(preview)
 }
 
-/// Returns the display that a session would show first and the time of the
-/// pairing. Other processes change the policy too, so this reads what is saved
-/// and refuses if it cannot. Only a paired device learns anything else.
-async fn permit(runtime: &HostRuntime, hello: &Hello) -> Result<(Option<String>, u64), Refusal> {
+/// Call every ten seconds, so that a lock or a pause between two requests of a
+/// device is seen too. Costs nothing while no device has a picture.
+pub(crate) async fn watch(runtime: &HostRuntime) {
+    if !runtime.snapshots.vouches() {
+        return;
+    }
+    let mut st = runtime.state.lock().await;
+    let open = runtime.refresh_state(&mut st).is_ok() && !paused(runtime, &st);
+    drop(st);
+    if open {
+        let _ = still_presentable(runtime).await;
+    } else {
+        runtime.snapshots.withdraw();
+    }
+}
+
+/// Looks at the desktop without taking a picture. If it cannot be shown, all
+/// earlier pictures end.
+async fn still_presentable(runtime: &HostRuntime) -> Result<(), Refusal> {
+    let look = async {
+        let check = runtime.snapshots.check.clone().acquire_owned();
+        let check = tokio::time::timeout(CAPTURE_TIMEOUT, check).await;
+        let check = check.ok().and_then(Result::ok).ok_or(UNAVAILABLE)?;
+        run(&runtime.desktop, Arc::new(check), |desktop| {
+            // Windows has no foreground window for a moment while it changes.
+            for _ in 0..2 {
+                if desktop.presentable() {
+                    return Ok(());
+                }
+                std::thread::sleep(AGAIN);
+            }
+            presentable(desktop)
+        })
+        .await
+    };
+    look.await.inspect_err(|_| runtime.snapshots.withdraw())
+}
+
+fn paused(runtime: &HostRuntime, state: &HostState) -> bool {
+    let closed = runtime.panel_closed.as_ref().is_some_and(|closed| *closed.borrow());
+    closed || !state.control_enabled
+}
+
+fn presentable(desktop: &dyn DesktopBackend) -> Result<(), String> {
+    if desktop.presentable() {
+        Ok(())
+    } else {
+        Err("the desktop is locked, masked or unknown".into())
+    }
+}
+
+/// Runs `work` on a thread of its own, not from the pool: it binds its thread
+/// to the input desktop. The permit is kept until it really ends.
+async fn run<T: Send + 'static>(
+    desktop: &Arc<dyn DesktopBackend>,
+    permit: Permit,
+    work: impl FnOnce(&dyn DesktopBackend) -> Result<T, String> + Send + 'static,
+) -> Result<T, Refusal> {
+    let desktop = desktop.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _permit = permit;
+        let _ = tx.send(work(&*desktop));
+    });
+    match tokio::time::timeout(CAPTURE_TIMEOUT, rx).await {
+        Ok(Ok(Ok(result))) => Ok(result),
+        Ok(Ok(Err(reason))) => {
+            tracing::debug!("no desktop snapshot: {reason}");
+            Err(UNAVAILABLE)
+        }
+        _ => Err(UNAVAILABLE),
+    }
+}
+
+struct Allowed {
+    /// The display that a session would show first.
+    display: Option<String>,
+    paired_at: u64,
+    /// Somebody has the desktop open.
+    busy: bool,
+}
+
+/// Other processes change the policy too, so this reads what is saved and
+/// refuses if it cannot. Only a paired device learns anything else.
+async fn permit(runtime: &HostRuntime, hello: &Hello) -> Result<Allowed, Refusal> {
     let mut st = runtime.state.lock().await;
     if let Err(e) = runtime.refresh_state(&mut st) {
         tracing::warn!("cannot read the saved pairings: {e}");
@@ -362,29 +497,14 @@ async fn permit(runtime: &HostRuntime, hello: &Hello) -> Result<(Option<String>,
     let Some(paired_at) = paired(&mut st, hello).map(|c| c.paired_at_unix) else {
         return Err((ErrorCode::Unauthorized, "deskpane:invalid_token"));
     };
-    let closed = runtime.panel_closed.as_ref().is_some_and(|closed| *closed.borrow());
-    if closed || !st.control_enabled {
+    if paused(runtime, &st) {
+        runtime.snapshots.withdraw();
         return Err((ErrorCode::ControlDisabled, "host_paused"));
     }
     let display = st.selected_display_id.clone();
     drop(st);
-    if runtime.active_session_client_id.lock().await.is_some() {
-        return Err((ErrorCode::SessionBusy, "deskpane:control_busy"));
-    }
-    Ok((display, paired_at))
-}
-
-fn encode(picture: &RgbImage) -> Result<Vec<u8>, String> {
-    for quality in [80, 65, 50, 35, 20] {
-        let mut bytes = Vec::new();
-        JpegEncoder::new_with_quality(&mut bytes, quality)
-            .encode_image(picture)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() <= MAX_SNAPSHOT_BYTES {
-            return Ok(bytes);
-        }
-    }
-    Err("the picture is too detailed".into())
+    let busy = runtime.active_session_client_id.lock().await.is_some();
+    Ok(Allowed { display, paired_at, busy })
 }
 
 #[cfg(test)]
@@ -392,11 +512,17 @@ mod tests {
     use super::*;
     use crate::{
         config::{HostStore, PairedClient},
-        desktop::mock::{MockDesktopBackend, StillSource},
+        desktop::{
+            mock::{MockDesktopBackend, StillSource},
+            Still,
+        },
         session::handle_connection,
     };
     use deskpane_protocol::{read_message, Capabilities, SessionRequest};
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        Arc,
+    };
 
     struct Host {
         runtime: Arc<HostRuntime>,
@@ -404,8 +530,22 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
-    fn picture() -> RgbImage {
-        RgbImage::from_fn(960, 540, |x, y| image::Rgb([x as u8, y as u8, 90]))
+    fn admitted(ledger: &Ledger, client: &str, paired_at: u64, now: Instant) -> Option<Permit> {
+        match ledger.admit(client, paired_at, false, now) {
+            Admission::Now(permit) => Some(permit),
+            Admission::Served | Admission::Later => None,
+        }
+    }
+
+    /// Fine lines, like text, on two halves.
+    fn picture() -> Still {
+        let (width, height) = (640, 360);
+        let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let bgra = pixels.flat_map(|(x, y)| {
+            let line = if (x + y) % 2 == 0 { 0 } else { 80 };
+            if x < width / 2 { [line, 40, 170 + line, 0] } else { [170 + line, 40, line, 0] }
+        });
+        Still { width, height, bgra: bgra.collect() }
     }
 
     impl Host {
@@ -472,26 +612,33 @@ mod tests {
     #[tokio::test]
     async fn one_picture_without_a_session_and_not_again_at_once() {
         let host = Host::new(Some(Box::new(|| Ok(picture()))));
-        let MessageBody::DesktopSnapshot(snapshot) = host.ask("token").await else {
+        let answer = host.ask("token").await;
+        let MessageBody::DesktopSnapshot(snapshot) = &answer else {
             panic!("no picture");
         };
-        let decoded = image::load_from_memory(&snapshot.decode().unwrap()).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (960, 540));
+        let sharp = picture();
+        let frosted = frost_bgra(sharp.width, sharp.height, sharp.width as usize * 4, &sharp.bgra);
+        assert_eq!(snapshot.preview, frosted.unwrap());
+        // Nothing else is in the message.
+        let sent = serde_json::to_value(snapshot).unwrap();
+        let fields = sent.as_object().unwrap();
+        assert_eq!(fields.keys().collect::<Vec<_>>(), ["preview"]);
+        assert!(serde_json::to_vec(&WireMessage::v1(answer.clone())).unwrap().len() < 500);
         assert!(host.runtime.active_session_client_id.lock().await.is_none());
         assert!(host.runtime.desktop_session.lock().unwrap().is_none());
         assert!(host.desktop.recorded_inputs().is_empty());
-        assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotAlreadySent);
     }
 
     #[tokio::test]
     async fn asking_again_and_again_brings_nothing_until_the_host_was_away() {
-        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let captures = Arc::new(AtomicUsize::new(0));
         let count = captures.clone();
         let host = Host::new(Some(Box::new(move || {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            count.fetch_add(1, SeqCst);
             Ok(picture())
         })));
-        let taken = || captures.load(std::sync::atomic::Ordering::SeqCst);
+        let taken = || captures.load(SeqCst);
         let ledger = &host.runtime.snapshots;
         let route = || ledger.route(true, Instant::now());
         route();
@@ -499,7 +646,7 @@ mod tests {
         for _ in 0..500 {
             ledger.pass(Duration::from_secs(20));
             route();
-            assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+            assert_eq!(host.refused("token").await, ErrorCode::SnapshotAlreadySent);
         }
         assert_eq!(taken(), 1, "refused before the capture");
         // Pausing and resuming is no return either.
@@ -511,16 +658,16 @@ mod tests {
         assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
         route();
         assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)));
-        assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotAlreadySent);
         assert_eq!(taken(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn requests_at_the_same_time_share_one_capture() {
-        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let captures = Arc::new(AtomicUsize::new(0));
         let count = captures.clone();
         let host = Host::new(Some(Box::new(move || {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            count.fetch_add(1, SeqCst);
             std::thread::sleep(Duration::from_millis(100));
             Ok(picture())
         })));
@@ -529,22 +676,22 @@ mod tests {
         let answers: [_; 6] = answers.into();
         let sent = answers.iter().filter(|a| matches!(a, MessageBody::DesktopSnapshot(_)));
         assert_eq!(sent.count(), 1);
-        assert_eq!(captures.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(captures.load(SeqCst), 1);
     }
 
     #[tokio::test]
     async fn a_failed_attempt_does_not_use_up_the_picture() {
-        let locked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let locked = Arc::new(AtomicBool::new(true));
         let still = locked.clone();
         let host = Host::new(Some(Box::new(move || {
-            if still.load(std::sync::atomic::Ordering::SeqCst) {
+            if still.load(SeqCst) {
                 return Err("locked".into());
             }
             Ok(picture())
         })));
         assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
         assert!(host.log().is_none() && host.runtime.snapshots.last().is_none());
-        locked.store(false, std::sync::atomic::Ordering::SeqCst);
+        locked.store(false, SeqCst);
         assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable, "too early");
         host.runtime.snapshots.pass(RETRY);
         assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)));
@@ -556,7 +703,7 @@ mod tests {
         assert_eq!(host.refused("other").await, ErrorCode::Unauthorized);
         assert!(host.log().is_none());
         assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)));
-        assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotAlreadySent);
         let log = host.log().unwrap();
         let (time, rest) = log.split_once(' ').unwrap();
         assert!(time.len() == 20 && time.ends_with('Z'), "{time}");
@@ -605,6 +752,94 @@ mod tests {
         assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)));
         host.runtime.revoke_client("visitor").await.unwrap();
         assert_eq!(host.refused("token").await, ErrorCode::Unauthorized);
+    }
+
+    #[tokio::test]
+    async fn an_earlier_picture_counts_only_while_the_desktop_may_be_shown() {
+        let captures = Arc::new(AtomicUsize::new(0));
+        let count = captures.clone();
+        let host = Host::new(Some(Box::new(move || {
+            count.fetch_add(1, SeqCst);
+            Ok(picture())
+        })));
+        host.desktop.covered.store(true, SeqCst);
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+        assert_eq!(captures.load(SeqCst), 0, "not even in memory");
+        host.desktop.covered.store(false, SeqCst);
+        host.runtime.snapshots.pass(RETRY);
+        assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)));
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotAlreadySent);
+        // While the desktop is open too, but only for a paired device.
+        *host.runtime.active_session_client_id.lock().await = Some("visitor".into());
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotAlreadySent);
+        assert_eq!(host.refused("other").await, ErrorCode::Unauthorized);
+        *host.runtime.active_session_client_id.lock().await = None;
+        watch(&host.runtime).await;
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotAlreadySent);
+        // Locked while nobody asked. An unlock does not bring it back.
+        host.desktop.covered.store(true, SeqCst);
+        watch(&host.runtime).await;
+        host.desktop.covered.store(false, SeqCst);
+        assert!(!host.runtime.snapshots.vouches());
+        host.runtime.snapshots.pass(SPACING);
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+        assert_eq!(captures.load(SeqCst), 1);
+
+        // The next online period brings a new one. The same with an answer
+        // that never arrived, and with a pause in between.
+        let end: [(&str, bool); 2] = [("lock", true), ("pause", false)];
+        for (n, (what, lock)) in end.into_iter().enumerate() {
+            for connected in [true, false, true] {
+                host.runtime.snapshots.route(connected, Instant::now());
+            }
+            host.runtime.snapshots.pass(SPACING);
+            assert!(matches!(host.ask("token").await, MessageBody::DesktopSnapshot(_)), "{what}");
+            assert_eq!(captures.load(SeqCst), n + 2);
+            if lock {
+                host.desktop.covered.store(true, SeqCst);
+                assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+                host.desktop.covered.store(false, SeqCst);
+            } else {
+                // By another process, which tells this Host nothing.
+                let store = HostStore::new(host.runtime.store.dir()).unwrap();
+                let set = |on| {
+                    let change = |st: &mut HostState| {
+                        st.control_enabled = on;
+                        Some(())
+                    };
+                    store.update_state(change).unwrap();
+                };
+                set(false);
+                watch(&host.runtime).await;
+                set(true);
+            }
+            assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable, "{what}");
+        }
+        // What a device has from before the Host was away does not count.
+        for connected in [false, true] {
+            host.runtime.snapshots.route(connected, Instant::now());
+        }
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+    }
+
+    #[tokio::test]
+    async fn a_desktop_locked_during_the_capture_is_not_sent() {
+        let host = Host::new(None);
+        let desktop = Arc::downgrade(&host.desktop);
+        let source: StillSource = Box::new(move || {
+            desktop.upgrade().unwrap().covered.store(true, SeqCst);
+            Ok(picture())
+        });
+        *host.desktop.still.lock().unwrap() = Some(source);
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+        assert!(host.log().is_none() && host.runtime.snapshots.last().is_none());
+        // Neither is one that cannot be frosted.
+        let small: StillSource = Box::new(|| Ok(Still { width: 640, height: 40, bgra: vec![0; 102_400] }));
+        *host.desktop.still.lock().unwrap() = Some(small);
+        host.desktop.covered.store(false, SeqCst);
+        host.runtime.snapshots.pass(RETRY);
+        assert_eq!(host.refused("token").await, ErrorCode::SnapshotUnavailable);
+        assert!(host.log().is_none());
     }
 
     #[tokio::test]
@@ -661,24 +896,11 @@ mod tests {
     }
 
     #[test]
-    fn a_noisy_picture_still_fits_into_one_message() {
-        let mut seed = 1u32;
-        let noise = RgbImage::from_fn(960, 540, |_, _| {
-            image::Rgb([(); 3].map(|()| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                // Contrast of dense text rather than pure noise.
-                (seed >> 24) as u8 / 4 + 90
-            }))
-        });
-        assert!(encode(&noise).unwrap().len() <= MAX_SNAPSHOT_BYTES);
-    }
-
-    #[test]
     fn a_new_online_period_needs_a_lost_network_or_a_long_sleep() {
         let (ledger, start) = (Ledger::default(), Instant::now());
         let at = |secs| start + Duration::from_secs(secs);
         let served = |client: &str, paired_at: u64, secs| {
-            let permit = ledger.admit(client, paired_at, at(secs));
+            let permit = admitted(&ledger, client, paired_at, at(secs));
             permit.as_ref().inspect(|_| ledger.serve(client, utc(secs), at(secs))).is_some()
         };
         // The agent starts before it knows a route.
@@ -729,7 +951,7 @@ mod tests {
             ledger
         };
         let admits = |ledger: &Ledger, client: &str, paired_at| {
-            ledger.admit(client, paired_at, later).is_some()
+            admitted(ledger, client, paired_at, later).is_some()
         };
         // Nothing to note before the first picture.
         came_online(dir.path());
@@ -738,7 +960,7 @@ mod tests {
         picture("odd\nname", 101);
         for _ in 0..3 {
             let agent = agent();
-            assert!(agent.admit("b", 1, start).is_none(), "the last notice may still be shown");
+            assert!(admitted(&agent, "b", 1, start).is_none(), "the last notice may still be shown");
             assert!(!admits(&agent, "a", 1) && !admits(&agent, "odd\nname", 1));
             assert!(admits(&agent, "b", 1));
             assert!(admits(&Ledger::default(), "a", 1));
@@ -789,11 +1011,11 @@ mod tests {
     #[test]
     fn a_capture_that_hangs_blocks_the_next_one() {
         let (ledger, now) = (Ledger::default(), Instant::now());
-        let hangs = ledger.admit("a", 1, now).unwrap();
-        assert!(ledger.admit("b", 1, now).is_none());
-        assert!(ledger.admit("a", 1, now + RETRY * 9).is_none());
+        let hangs = admitted(&ledger, "a", 1, now).unwrap();
+        assert!(admitted(&ledger, "b", 1, now).is_none());
+        assert!(admitted(&ledger, "a", 1, now + RETRY * 9).is_none());
         drop(hangs);
-        assert!(ledger.admit("a", 1, now + RETRY * 9).is_some());
+        assert!(admitted(&ledger, "a", 1, now + RETRY * 9).is_some());
     }
 
     #[test]

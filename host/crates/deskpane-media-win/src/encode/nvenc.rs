@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::null_mut;
 
-use deskpane_protocol::VideoCodec;
+use deskpane_protocol::{VideoChroma, VideoCodec};
 use windows::core::{GUID, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -38,6 +38,7 @@ const NV_ENC_MAP_INPUT_RESOURCE_VER: u32 = nvenc_struct_version(4);
 const NV_ENC_PIC_PARAMS_VER: u32 = nvenc_struct_version(4) | (1 << 31);
 const NV_ENC_LOCK_BITSTREAM_VER: u32 = nvenc_struct_version(1);
 const NV_ENC_RECONFIGURE_PARAMS_VER: u32 = nvenc_struct_version(1) | (1 << 31);
+const NV_ENC_CAPS_PARAM_VER: u32 = nvenc_struct_version(1);
 
 const NV_ENC_SUCCESS: u32 = 0;
 const NV_ENC_ERR_OUT_OF_MEMORY: u32 = 10;
@@ -46,6 +47,8 @@ const NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY: u32 = 21;
 const NV_ENC_DEVICE_TYPE_DIRECTX: u32 = 0;
 const NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX: u32 = 0;
 const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
+const NV_ENC_BUFFER_FORMAT_AYUV: u32 = 0x0400_0000;
+const NV_ENC_CAPS_SUPPORT_YUV444_ENCODE: u32 = 33;
 const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
 const NV_ENC_PARAMS_RC_CBR: u32 = 2;
 const NV_ENC_MULTI_PASS_DISABLED: u32 = 0;
@@ -55,6 +58,9 @@ const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2;
 const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
 const H264_REPEAT_SPS_PPS: u32 = 1 << 12;
 const HEVC_REPEAT_SPS_PPS: u32 = 1 << 7;
+const HEVC_CHROMA_FORMAT_SHIFT: u32 = 9;
+const HEVC_CHROMA_FORMAT_MASK: u32 = 0x3 << HEVC_CHROMA_FORMAT_SHIFT;
+const HEVC_BIT_DEPTH_MINUS8_MASK: u32 = 0x7 << 11;
 const NVENC_INFINITE_GOPLENGTH: u32 = 0xFFFF_FFFF;
 
 const NV_ENC_CODEC_H264_GUID: GUID = GUID::from_values(
@@ -87,6 +93,20 @@ const NV_ENC_HEVC_PROFILE_MAIN_GUID: GUID = GUID::from_values(
     0x40fa,
     [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec],
 );
+const NV_ENC_HEVC_PROFILE_FREXT_GUID: GUID = GUID::from_values(
+    0x51ec32b5,
+    0x1b4c,
+    0x453c,
+    [0x9c, 0xbd, 0xb6, 0x16, 0xbd, 0x62, 0x13, 0x41],
+);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NV_ENC_CAPS_PARAM {
+    version: u32,
+    capsToQuery: u32,
+    reserved: [u32; 62],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -479,68 +499,60 @@ unsafe impl Send for NvencEncoder {}
 
 impl NvencEncoder {
     pub fn new(device: &ID3D11Device, config: EncoderConfig) -> Result<Self, EncodeError> {
-        let (codec_guid, profile_guid) = match config.codec {
-            VideoCodec::Hevc => (NV_ENC_CODEC_HEVC_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID),
-            VideoCodec::H264 => (NV_ENC_CODEC_H264_GUID, NV_ENC_H264_PROFILE_HIGH_GUID),
-            VideoCodec::Av1 => return Err(EncodeError::UnsupportedCodec(VideoCodec::Av1)),
-        };
+        Self::new_with_diagnostics(device, config).map_err(|e| e.error)
+    }
 
-        let dll_name: Vec<u16> = "nvEncodeAPI64.dll\0".encode_utf16().collect();
-        let dll = unsafe { LoadLibraryW(PCWSTR(dll_name.as_ptr())) }
-            .map_err(|e| EncodeError::Unavailable(format!("nvEncodeAPI64.dll not found: {e}")))?;
+    pub(crate) fn new_with_diagnostics(
+        device: &ID3D11Device,
+        config: EncoderConfig,
+    ) -> Result<Self, super::policy::EncoderAttemptError> {
+        use super::policy::{EncoderAttemptError, FailureReason, FailureStage};
 
-        let init_result = (|| -> Result<Self, EncodeError> {
-            let max_ver_sym = unsafe {
-                GetProcAddress(
-                    dll,
-                    PCSTR(c"NvEncodeAPIGetMaxSupportedVersion".as_ptr().cast()),
+        let classify = |e| super::policy::classify_init_error(EncoderTier::Nvenc, config.codec, e);
+        let (codec_guid, profile_guid) =
+            select_codec_and_profile(config.codec, config.chroma).map_err(classify)?;
+        let (dll, api) = load_nvenc_api().map_err(classify)?;
+
+        let init_result = (|| -> Result<Self, EncoderAttemptError> {
+            let open_ex = api.nvEncOpenEncodeSessionEx.ok_or_else(|| {
+                let msg = "nvEncOpenEncodeSessionEx missing";
+                EncoderAttemptError::new(
+                    EncodeError::Unavailable(msg.into()),
+                    FailureStage::RuntimeLoad,
+                    FailureReason::RuntimeMissing,
+                    None,
+                    msg,
                 )
-            };
-            if let Some(sym) = max_ver_sym {
-                let get_max: FnNvEncodeAPIGetMaxSupportedVersion =
-                    unsafe { std::mem::transmute(sym) };
-                let mut driver_ver = 0u32;
-                let st = unsafe { get_max(&mut driver_ver) };
-                if st == NV_ENC_SUCCESS {
-                    let drv_major = driver_ver >> 4;
-                    let drv_minor = driver_ver & 0xF;
-                    if (drv_major, drv_minor) < (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION) {
-                        return Err(EncodeError::Unavailable(format!(
-                            "NVENC driver API {drv_major}.{drv_minor} < required {NVENCAPI_MAJOR_VERSION}.{NVENCAPI_MINOR_VERSION}"
-                        )));
-                    }
-                }
-            }
-
-            let create_sym = unsafe {
-                GetProcAddress(dll, PCSTR(c"NvEncodeAPICreateInstance".as_ptr().cast()))
-            }
-            .ok_or_else(|| {
-                EncodeError::Unavailable("NvEncodeAPICreateInstance symbol missing".into())
             })?;
-            let create_fn: FnNvEncodeAPICreateInstance = unsafe { std::mem::transmute(create_sym) };
-
-            let mut api: Box<NV_ENCODE_API_FUNCTION_LIST> =
-                Box::new(unsafe { std::mem::zeroed() });
-            api.version = NV_ENCODE_API_FUNCTION_LIST_VER;
-            let st = unsafe { create_fn(api.as_mut()) };
-            if st != NV_ENC_SUCCESS {
-                return Err(EncodeError::Unavailable(format!(
-                    "NvEncodeAPICreateInstance failed with status {st}"
-                )));
-            }
-
-            let open_ex = api
-                .nvEncOpenEncodeSessionEx
-                .ok_or_else(|| EncodeError::Unavailable("nvEncOpenEncodeSessionEx missing".into()))?;
-            let get_preset_ex = api
-                .nvEncGetEncodePresetConfigEx
-                .ok_or_else(|| EncodeError::Unavailable("nvEncGetEncodePresetConfigEx missing".into()))?;
-            let init_fn = api
-                .nvEncInitializeEncoder
-                .ok_or_else(|| EncodeError::Unavailable("nvEncInitializeEncoder missing".into()))?;
+            let get_preset_ex = api.nvEncGetEncodePresetConfigEx.ok_or_else(|| {
+                let msg = "nvEncGetEncodePresetConfigEx missing";
+                EncoderAttemptError::new(
+                    EncodeError::Unavailable(msg.into()),
+                    FailureStage::RuntimeLoad,
+                    FailureReason::RuntimeMissing,
+                    None,
+                    msg,
+                )
+            })?;
+            let init_fn = api.nvEncInitializeEncoder.ok_or_else(|| {
+                let msg = "nvEncInitializeEncoder missing";
+                EncoderAttemptError::new(
+                    EncodeError::Unavailable(msg.into()),
+                    FailureStage::RuntimeLoad,
+                    FailureReason::RuntimeMissing,
+                    None,
+                    msg,
+                )
+            })?;
             let create_bs = api.nvEncCreateBitstreamBuffer.ok_or_else(|| {
-                EncodeError::Unavailable("nvEncCreateBitstreamBuffer missing".into())
+                let msg = "nvEncCreateBitstreamBuffer missing";
+                EncoderAttemptError::new(
+                    EncodeError::Unavailable(msg.into()),
+                    FailureStage::RuntimeLoad,
+                    FailureReason::RuntimeMissing,
+                    None,
+                    msg,
+                )
             })?;
             let mut open_params: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS =
                 unsafe { std::mem::zeroed() };
@@ -552,32 +564,101 @@ impl NvencEncoder {
             let mut encoder: *mut c_void = null_mut();
             let st = unsafe { open_ex(&mut open_params, &mut encoder) };
             if st == NV_ENC_ERR_OUT_OF_MEMORY || st == NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY {
-                return Err(EncodeError::SessionLimit(format!(
-                    "nvEncOpenEncodeSessionEx failed with status {st}"
-                )));
+                let msg = format!("nvEncOpenEncodeSessionEx failed with status {st}");
+                return Err(EncoderAttemptError::new(
+                    EncodeError::SessionLimit(msg.clone()),
+                    FailureStage::SessionOpen,
+                    FailureReason::SessionLimitReached,
+                    Some(i64::from(st)),
+                    msg,
+                ));
             }
             if st != NV_ENC_SUCCESS || encoder.is_null() {
-                return Err(EncodeError::Unavailable(format!(
-                    "nvEncOpenEncodeSessionEx failed with status {st}"
-                )));
+                let msg = format!("nvEncOpenEncodeSessionEx failed with status {st}");
+                return Err(EncoderAttemptError::new(
+                    EncodeError::Unavailable(msg.clone()),
+                    FailureStage::SessionOpen,
+                    status_reason(st),
+                    Some(i64::from(st)),
+                    msg,
+                ));
             }
 
             // Read the driver-owned string before any cleanup call can replace it.
             // Keep that detail in local logs only, never in a remote error message.
-            let fail = |operation: &'static str, status: u32| {
+            let fail = |stage: FailureStage, operation: &'static str, status: u32, reason: FailureReason| {
+                let mut detail_text = String::new();
                 if let Some(last_error) = api.nvEncGetLastErrorString {
                     let message = unsafe { last_error(encoder) };
                     if !message.is_null() {
                         let detail = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+                        detail_text = super::policy::sanitize_diagnostic(&detail);
                         tracing::warn!(
                             operation, status, codec = config.codec.label(),
-                            detail = ?detail.trim(), "NVENC driver diagnostic"
+                            chroma = config.chroma.label(),
+                            detail = %detail_text, "NVENC driver diagnostic"
                         );
                     }
                 }
                 destroy_encoder_raw(&api, encoder);
-                init_error(operation, status)
+                let err = init_error(operation, status);
+                let full_detail = if detail_text.is_empty() {
+                    err.to_string()
+                } else {
+                    detail_text
+                };
+                EncoderAttemptError::new(err, stage, reason, Some(i64::from(status)), full_detail)
             };
+
+            // Validate against this session on the active display adapter.
+            // Opening a second probe session here can exhaust the driver limit.
+            let ayuv = config.chroma == VideoChroma::Yuv444;
+            let probe = if ayuv { check_hevc_444_caps(&api, encoder) } else { Ok(()) };
+            let caps = super::policy::BackendCapabilities::for_encoder(EncoderTier::Nvenc, ayuv && probe.is_ok());
+            let request = super::policy::FormatRequest {
+                codec: config.codec,
+                width: config.width,
+                height: config.height,
+                fps: config.fps,
+                pixel_format: if ayuv { super::policy::PixelFormat::Ayuv } else { super::policy::PixelFormat::Nv12 },
+                recovery: config.recovery,
+            };
+            if let Err((stage, reason)) = caps.check_request(&request) {
+                destroy_encoder_raw(&api, encoder);
+                let err = probe.err().unwrap_or_else(|| EncodeError::Unavailable("unsupported input format".into()));
+                let detail = err.to_string();
+                return Err(EncoderAttemptError::new(err, stage, reason, None, detail));
+            }
+            // Probe codec support reported by the driver before configuring a preset.
+            if let (Some(get_count), Some(get_guids)) =
+                (api.nvEncGetEncodeGUIDCount, api.nvEncGetEncodeGUIDs)
+            {
+                let mut count = 0u32;
+                let st = unsafe { get_count(encoder, &mut count) };
+                if st == NV_ENC_SUCCESS && count > 0 && count <= 64 {
+                    let mut guids = vec![GUID::default(); count as usize];
+                    let mut returned = 0u32;
+                    let st = unsafe { get_guids(encoder, guids.as_mut_ptr(), count, &mut returned) };
+                    if st == NV_ENC_SUCCESS && returned > 0 {
+                        guids.truncate((returned as usize).min(guids.len()));
+                        if !guids.contains(&codec_guid) {
+                            destroy_encoder_raw(&api, encoder);
+                            let err = EncodeError::UnsupportedCodec(config.codec);
+                            let detail = format!(
+                                "codec {} not listed by nvEncGetEncodeGUIDs",
+                                config.codec.label()
+                            );
+                            return Err(EncoderAttemptError::new(
+                                err,
+                                FailureStage::CapabilityProbe,
+                                FailureReason::UnsupportedCodec,
+                                None,
+                                detail,
+                            ));
+                        }
+                    }
+                }
+            }
 
             // Query Ultra-Low-Latency P3 preset config as baseline.
             let mut preset_cfg: NV_ENC_PRESET_CONFIG = unsafe { std::mem::zeroed() };
@@ -593,7 +674,12 @@ impl NvencEncoder {
                 )
             };
             if st != NV_ENC_SUCCESS {
-                return Err(fail("nvEncGetEncodePresetConfigEx", st));
+                return Err(fail(
+                    FailureStage::Configure,
+                    "nvEncGetEncodePresetConfigEx",
+                    st,
+                    status_reason(st),
+                ));
             }
 
             let mut enc_config = Box::new(preset_cfg.presetCfg);
@@ -620,14 +706,24 @@ impl NvencEncoder {
             let mut init_params = build_init_params(codec_guid, &config, enc_config.as_mut());
             let st = unsafe { init_fn(encoder, &mut init_params) };
             if st != NV_ENC_SUCCESS {
-                return Err(fail("nvEncInitializeEncoder", st));
+                return Err(fail(
+                    FailureStage::Initialize,
+                    "nvEncInitializeEncoder",
+                    st,
+                    status_reason(st),
+                ));
             }
 
             let mut bs_params: NV_ENC_CREATE_BITSTREAM_BUFFER = unsafe { std::mem::zeroed() };
             bs_params.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
             let st = unsafe { create_bs(encoder, &mut bs_params) };
             if st != NV_ENC_SUCCESS || bs_params.bitstreamBuffer.is_null() {
-                return Err(fail("nvEncCreateBitstreamBuffer", st));
+                return Err(fail(
+                    FailureStage::Allocate,
+                    "nvEncCreateBitstreamBuffer",
+                    st,
+                    status_reason(st),
+                ));
             }
 
             Ok(Self {
@@ -683,7 +779,7 @@ impl NvencEncoder {
         reg.height = self.config.height;
         reg.pitch = 0;
         reg.resourceToRegister = raw_tex;
-        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        reg.bufferFormat = nvenc_buffer_format(self.config.chroma);
 
         let st = unsafe { reg_fn(self.encoder, &mut reg) };
         if st != NV_ENC_SUCCESS || reg.registeredResource.is_null() {
@@ -753,10 +849,14 @@ impl HardwareVideoEncoder for NvencEncoder {
         pic.version = NV_ENC_PIC_PARAMS_VER;
         pic.inputWidth = self.config.width;
         pic.inputHeight = self.config.height;
-        pic.inputPitch = self.config.width;
+        pic.inputPitch = nvenc_input_pitch(self.config.chroma, self.config.width);
         pic.inputBuffer = map_params.mappedResource;
         pic.outputBitstream = self.bitstream_buffer;
-        pic.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
+        pic.bufferFmt = if map_params.mappedBufferFmt != 0 {
+            map_params.mappedBufferFmt
+        } else {
+            nvenc_buffer_format(self.config.chroma)
+        };
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.frameIdx = self.frame_idx;
         pic.inputTimeStamp = capture_ts_us;
@@ -887,6 +987,17 @@ impl Drop for NvencEncoder {
     }
 }
 
+fn status_reason(status: u32) -> super::policy::FailureReason {
+    use super::policy::FailureReason;
+    match status {
+        8 => FailureReason::InvalidParam,
+        10 | 21 => FailureReason::SessionLimitReached,
+        12 => FailureReason::UnsupportedParam,
+        15 => FailureReason::ApiVersionUnsupported,
+        _ => FailureReason::BackendError,
+    }
+}
+
 fn init_error(operation: &str, status: u32) -> EncodeError {
     let reason = match status {
         0 => "null handle",
@@ -920,6 +1031,11 @@ fn configure_codec(config: &EncoderConfig, codec_config: &mut NV_ENC_CODEC_CONFI
         VideoCodec::Hevc => unsafe {
             codec_config.hevcConfig.idrPeriod = NVENC_INFINITE_GOPLENGTH;
             codec_config.hevcConfig.flags |= HEVC_REPEAT_SPS_PPS;
+            if config.chroma == VideoChroma::Yuv444 {
+                codec_config.hevcConfig.flags &=
+                    !(HEVC_CHROMA_FORMAT_MASK | HEVC_BIT_DEPTH_MINUS8_MASK);
+                codec_config.hevcConfig.flags |= 3 << HEVC_CHROMA_FORMAT_SHIFT;
+            }
             codec_config.hevcConfig.hevcVUIParameters = vui;
         },
         VideoCodec::H264 => unsafe {
@@ -928,6 +1044,289 @@ fn configure_codec(config: &EncoderConfig, codec_config: &mut NV_ENC_CODEC_CONFI
             codec_config.h264Config.h264VUIParameters = vui;
         },
         VideoCodec::Av1 => unreachable!(),
+    }
+}
+
+fn select_codec_and_profile(
+    codec: VideoCodec,
+    chroma: VideoChroma,
+) -> Result<(GUID, GUID), EncodeError> {
+    match (codec, chroma) {
+        (VideoCodec::Hevc, VideoChroma::Yuv420) => {
+            Ok((NV_ENC_CODEC_HEVC_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID))
+        }
+        (VideoCodec::Hevc, VideoChroma::Yuv444) => {
+            Ok((NV_ENC_CODEC_HEVC_GUID, NV_ENC_HEVC_PROFILE_FREXT_GUID))
+        }
+        (VideoCodec::H264, VideoChroma::Yuv420) => {
+            Ok((NV_ENC_CODEC_H264_GUID, NV_ENC_H264_PROFILE_HIGH_GUID))
+        }
+        (VideoCodec::H264, VideoChroma::Yuv444) => Err(EncodeError::InvalidConfig(
+            "4:4:4 chroma is only supported on HEVC".into(),
+        )),
+        (VideoCodec::Av1, _) => Err(EncodeError::UnsupportedCodec(VideoCodec::Av1)),
+    }
+}
+
+fn nvenc_buffer_format(chroma: VideoChroma) -> u32 {
+    match chroma {
+        VideoChroma::Yuv420 => NV_ENC_BUFFER_FORMAT_NV12,
+        VideoChroma::Yuv444 => NV_ENC_BUFFER_FORMAT_AYUV,
+    }
+}
+
+fn nvenc_input_pitch(chroma: VideoChroma, width: u32) -> u32 {
+    match chroma {
+        VideoChroma::Yuv420 => width,
+        VideoChroma::Yuv444 => width.saturating_mul(4),
+    }
+}
+
+fn load_nvenc_api() -> Result<(HMODULE, Box<NV_ENCODE_API_FUNCTION_LIST>), EncodeError> {
+    let dll_name: Vec<u16> = "nvEncodeAPI64.dll\0".encode_utf16().collect();
+    let dll = unsafe { LoadLibraryW(PCWSTR(dll_name.as_ptr())) }
+        .map_err(|e| EncodeError::Unavailable(format!("nvEncodeAPI64.dll not found: {e}")))?;
+
+    let load_res = (|| -> Result<Box<NV_ENCODE_API_FUNCTION_LIST>, EncodeError> {
+        let max_ver_sym = unsafe {
+            GetProcAddress(
+                dll,
+                PCSTR(c"NvEncodeAPIGetMaxSupportedVersion".as_ptr().cast()),
+            )
+        };
+        if let Some(sym) = max_ver_sym {
+            let get_max: FnNvEncodeAPIGetMaxSupportedVersion =
+                unsafe { std::mem::transmute(sym) };
+            let mut driver_ver = 0u32;
+            let st = unsafe { get_max(&mut driver_ver) };
+            if st == NV_ENC_SUCCESS {
+                let drv_major = driver_ver >> 4;
+                let drv_minor = driver_ver & 0xF;
+                if (drv_major, drv_minor) < (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION) {
+                    return Err(EncodeError::Unavailable(format!(
+                        "NVENC driver API {drv_major}.{drv_minor} < required {NVENCAPI_MAJOR_VERSION}.{NVENCAPI_MINOR_VERSION}"
+                    )));
+                }
+            }
+        }
+
+        let create_sym = unsafe {
+            GetProcAddress(dll, PCSTR(c"NvEncodeAPICreateInstance".as_ptr().cast()))
+        }
+        .ok_or_else(|| {
+            EncodeError::Unavailable("NvEncodeAPICreateInstance symbol missing".into())
+        })?;
+        let create_fn: FnNvEncodeAPICreateInstance = unsafe { std::mem::transmute(create_sym) };
+
+        let mut api: Box<NV_ENCODE_API_FUNCTION_LIST> =
+            Box::new(unsafe { std::mem::zeroed() });
+        api.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        let st = unsafe { create_fn(api.as_mut()) };
+        if st != NV_ENC_SUCCESS {
+            return Err(EncodeError::Unavailable(format!(
+                "NvEncodeAPICreateInstance failed with status {st}"
+            )));
+        }
+        Ok(api)
+    })();
+
+    match load_res {
+        Ok(api) => Ok((dll, api)),
+        Err(err) => {
+            unsafe {
+                let _ = FreeLibrary(dll);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn check_hevc_444_caps(
+    api: &NV_ENCODE_API_FUNCTION_LIST,
+    encoder: *mut c_void,
+) -> Result<(), EncodeError> {
+    let get_guid_count = api
+        .nvEncGetEncodeGUIDCount
+        .ok_or_else(|| EncodeError::Unavailable("nvEncGetEncodeGUIDCount missing".into()))?;
+    let get_guids = api
+        .nvEncGetEncodeGUIDs
+        .ok_or_else(|| EncodeError::Unavailable("nvEncGetEncodeGUIDs missing".into()))?;
+    let mut guid_count = 0u32;
+    let st = unsafe { get_guid_count(encoder, &mut guid_count) };
+    if st != NV_ENC_SUCCESS || guid_count == 0 {
+        return Err(EncodeError::Unavailable(format!(
+            "nvEncGetEncodeGUIDCount failed with status {st}"
+        )));
+    }
+    let mut guids = vec![GUID::zeroed(); guid_count as usize];
+    let mut returned = 0u32;
+    let st = unsafe { get_guids(encoder, guids.as_mut_ptr(), guid_count, &mut returned) };
+    if st != NV_ENC_SUCCESS || !guids[..returned as usize].contains(&NV_ENC_CODEC_HEVC_GUID) {
+        return Err(EncodeError::Unavailable(
+            "NVENC does not advertise HEVC codec GUID".into(),
+        ));
+    }
+
+    let get_profile_count = api.nvEncGetEncodeProfileGUIDCount.ok_or_else(|| {
+        EncodeError::Unavailable("nvEncGetEncodeProfileGUIDCount missing".into())
+    })?;
+    let get_profiles = api
+        .nvEncGetEncodeProfileGUIDs
+        .ok_or_else(|| EncodeError::Unavailable("nvEncGetEncodeProfileGUIDs missing".into()))?;
+    let mut profile_count = 0u32;
+    let st = unsafe { get_profile_count(encoder, NV_ENC_CODEC_HEVC_GUID, &mut profile_count) };
+    if st != NV_ENC_SUCCESS || profile_count == 0 {
+        return Err(EncodeError::Unavailable(format!(
+            "nvEncGetEncodeProfileGUIDCount(HEVC) failed with status {st}"
+        )));
+    }
+    let mut profiles = vec![GUID::zeroed(); profile_count as usize];
+    let mut profile_returned = 0u32;
+    let st = unsafe {
+        get_profiles(
+            encoder,
+            NV_ENC_CODEC_HEVC_GUID,
+            profiles.as_mut_ptr(),
+            profile_count,
+            &mut profile_returned,
+        )
+    };
+    if st != NV_ENC_SUCCESS
+        || !profiles[..profile_returned as usize].contains(&NV_ENC_HEVC_PROFILE_FREXT_GUID)
+    {
+        return Err(EncodeError::Unavailable(
+            "NVENC HEVC FREXT (4:4:4) profile is not supported on this GPU".into(),
+        ));
+    }
+
+    let get_caps = api
+        .nvEncGetEncodeCaps
+        .ok_or_else(|| EncodeError::Unavailable("nvEncGetEncodeCaps missing".into()))?;
+    let mut caps_param = NV_ENC_CAPS_PARAM {
+        version: NV_ENC_CAPS_PARAM_VER,
+        capsToQuery: NV_ENC_CAPS_SUPPORT_YUV444_ENCODE,
+        reserved: [0; 62],
+    };
+    let mut cap_val = 0i32;
+    let st = unsafe {
+        get_caps(
+            encoder,
+            NV_ENC_CODEC_HEVC_GUID,
+            (&mut caps_param as *mut NV_ENC_CAPS_PARAM).cast(),
+            &mut cap_val,
+        )
+    };
+    if st != NV_ENC_SUCCESS || cap_val <= 0 {
+        return Err(EncodeError::Unavailable(format!(
+            "NVENC HEVC YUV444 capability unsupported (status={st}, value={cap_val})"
+        )));
+    }
+
+    let get_fmt_count = api
+        .nvEncGetInputFormatCount
+        .ok_or_else(|| EncodeError::Unavailable("nvEncGetInputFormatCount missing".into()))?;
+    let get_fmts = api
+        .nvEncGetInputFormats
+        .ok_or_else(|| EncodeError::Unavailable("nvEncGetInputFormats missing".into()))?;
+    let mut fmt_count = 0u32;
+    let st = unsafe { get_fmt_count(encoder, NV_ENC_CODEC_HEVC_GUID, &mut fmt_count) };
+    if st != NV_ENC_SUCCESS || fmt_count == 0 {
+        return Err(EncodeError::Unavailable(format!(
+            "nvEncGetInputFormatCount(HEVC) failed with status {st}"
+        )));
+    }
+    let mut fmts = vec![0u32; fmt_count as usize];
+    let mut fmt_returned = 0u32;
+    let st = unsafe {
+        get_fmts(
+            encoder,
+            NV_ENC_CODEC_HEVC_GUID,
+            fmts.as_mut_ptr(),
+            fmt_count,
+            &mut fmt_returned,
+        )
+    };
+    if st != NV_ENC_SUCCESS || !fmts[..fmt_returned as usize].contains(&NV_ENC_BUFFER_FORMAT_AYUV)
+    {
+        return Err(EncodeError::Unavailable(
+            "NVENC HEVC does not accept AYUV 4:4:4 D3D11 input format".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Probes real NVENC HEVC 4:4:4 capability on a specific D3D11 device.
+///
+/// Designed to plug cleanly into future `BackendCapabilities.supported_formats` /
+/// `FormatRequest` aggregation once general encoder diagnostics land.
+pub fn probe_hevc_444_on_device(device: &ID3D11Device) -> Result<(), EncodeError> {
+    let (dll, api) = load_nvenc_api()?;
+    let probe_res = (|| -> Result<(), EncodeError> {
+        let open_ex = api
+            .nvEncOpenEncodeSessionEx
+            .ok_or_else(|| EncodeError::Unavailable("nvEncOpenEncodeSessionEx missing".into()))?;
+        let mut open_params: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS =
+            unsafe { std::mem::zeroed() };
+        open_params.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        open_params.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        open_params.device = windows::core::Interface::as_raw(device);
+        open_params.apiVersion = NVENCAPI_VERSION;
+
+        let mut encoder: *mut c_void = null_mut();
+        let st = unsafe { open_ex(&mut open_params, &mut encoder) };
+        if st != NV_ENC_SUCCESS || encoder.is_null() {
+            return Err(EncodeError::Unavailable(format!(
+                "nvEncOpenEncodeSessionEx probe failed with status {st}"
+            )));
+        }
+        let res = check_hevc_444_caps(&api, encoder);
+        destroy_encoder_raw(&api, encoder);
+        res
+    })();
+    unsafe {
+        let _ = FreeLibrary(dll);
+    }
+    probe_res
+}
+
+/// Probes real HEVC 4:4:4 NVENC + D3D11 AYUV UAV support on the default hardware adapter.
+pub fn probe_default_adapter_hevc_444() -> bool {
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    };
+
+    let mut device: Option<ID3D11Device> = None;
+    let hr = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    };
+    let Some(device) = hr.ok().and(device) else {
+        return false;
+    };
+    if let Err(err) = crate::color::d3d11_ayuv::probe_ayuv_uav_support(&device) {
+        tracing::info!(error = %err, "D3D11 AYUV UAV probe unsupported; disabling HEVC 4:4:4");
+        return false;
+    }
+    match probe_hevc_444_on_device(&device) {
+        Ok(()) => {
+            tracing::info!("probed NVENC HEVC 4:4:4 + D3D11 AYUV UAV support: available");
+            true
+        }
+        Err(err) => {
+            tracing::info!(error = %err, "NVENC HEVC 4:4:4 probe unsupported");
+            false
+        }
     }
 }
 
