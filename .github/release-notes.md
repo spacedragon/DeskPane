@@ -15,14 +15,16 @@ Update both devices first. If the Host still runs RC.2, DeskPane prompts you to 
 
 ## Share copied files during desktop control
 
-On a Mac or Windows client, enable clipboard sync with file access granted. If the desktop was already open when you granted access, reconnect it first. Text sync works independently of file access.
+Grant file access on the Host. If you granted or restored access while the desktop was open, reconnect the desktop. On a Mac or Windows client, enable clipboard sync and take control. DeskPane waits for the Host to confirm permission for the current session.
 
 - **Host to client.** Copy files on a Windows Host running as a foreground app. On the client, choose **Fetch to clipboard**, then paste locally.
 - **Client to Host.** On the client, copy local files and choose **Send … copied file(s) to Host**. DeskPane saves them in the Host's default transfer folder and keeps both copies if names conflict. The Host user does not need to request the upload.
 
-The Windows service clipboard relay supports text only. Linux does not support file clipboard sync. Use **File transfer** in either case.
+**Privacy.** DeskPane skips files already on the clipboard when sharing starts or resumes. Copying files after that can share their names and sizes automatically. The client must choose to send or fetch the contents.
 
-**Privacy.** With file access and clipboard sync enabled, copying files can share their names and sizes before you send them. Turn off clipboard sync on the client before copying sensitive files, even if the Host's clipboard relay is off.
+Switching to view-only mode, disabling clipboard sync or turning off the Host's clipboard relay stops file sharing through the clipboard. Once the sender processes the change, it drops pending offers and cancels clipboard transfers. Data already in transit can still arrive. Transfers started in **File transfer** can continue. To stop those too, choose **Deny files** on the Host.
+
+**Compatibility.** If an older Host cannot confirm permission, the updated client keeps file clipboard sharing off. Text sync works independently of file access. The Windows service clipboard relay supports text only. Linux does not support file clipboard sync. If either device lacks these clipboard features, use **File transfer** where supported.
 
 ## Windows video and Office mode
 
