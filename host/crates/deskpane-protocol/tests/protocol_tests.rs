@@ -751,3 +751,234 @@ fn recovery_trigger_is_optional_and_tolerates_new_causes() {
     let future: HostWindow = serde_json::from_value(json).unwrap();
     assert_eq!(future.recovery_trigger.unwrap().cause, RecoveryCause::Other);
 }
+
+#[test]
+fn file_transfer_and_file_clipboard_protocol_roundtrip_limits_and_backcompat() {
+    use deskpane_protocol::{
+        encode_file_chunk_bytes, validate_relative_transfer_path, Capabilities, ConflictDecision,
+        ConflictPolicy, ConflictResolution, FileClipboardAck, FileClipboardFetch,
+        FileClipboardItem, FileClipboardUpdate, FileTransferAccept, FileTransferAck,
+        FileTransferCancel, FileTransferChunk, FileTransferComplete, FileTransferConflictResolve,
+        FileTransferDirection, FileTransferEntryPlan, FileTransferListDirRequest,
+        FileTransferManifest, FileTransferManifestEntry, FileTransferMkdirRequest,
+        FileTransferStart, Hello, MessagePriority, SessionRequest, FILE_TRANSFER_MAX_CHUNK_BYTES,
+    };
+
+    // Legacy Capabilities JSON omits new optional flags and decodes cleanly to false.
+    let legacy_caps = serde_json::to_string(&Capabilities::default()).unwrap();
+    assert!(!legacy_caps.contains("file_transfer"));
+    assert!(!legacy_caps.contains("file_clipboard"));
+    let parsed_caps: Capabilities = serde_json::from_str(&legacy_caps).unwrap();
+    assert!(!parsed_caps.file_transfer && !parsed_caps.file_clipboard);
+
+    // Path validation accepts UTF-8 Chinese paths and rejects traversal / reserved Windows names.
+    assert!(validate_relative_transfer_path("测试目录/中文报告 (最终版).pdf").is_ok());
+    for bad in [
+        "",
+        "../secret.txt",
+        "a/../../b",
+        "/abs/path",
+        r"win\backslash.txt",
+        "C:/Windows/win.ini",
+        "dir/CON.txt",
+        "dir/NUL",
+        "dir/trailing.",
+        "dir/trailing ",
+    ] {
+        assert!(validate_relative_transfer_path(bad).is_err(), "{bad:?}");
+    }
+
+    let valid_sha = "a".repeat(64);
+    let max_chunk = WireMessage::v1(MessageBody::FileTransferChunk(FileTransferChunk {
+        transfer_id: "tx-1".into(),
+        entry_id: 1,
+        offset: 0,
+        data_b64: encode_file_chunk_bytes(&vec![0x5Au8; FILE_TRANSFER_MAX_CHUNK_BYTES]),
+        chunk_sha256: valid_sha.clone(),
+        eof: true,
+        file_sha256: Some(valid_sha.clone()),
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&max_chunk).unwrap()).unwrap(),
+        max_chunk
+    );
+
+    // Over-sized chunk (> 48 KiB) is rejected by validation before encoding.
+    let oversized_chunk = WireMessage::v1(MessageBody::FileTransferChunk(FileTransferChunk {
+        transfer_id: "tx-1".into(),
+        entry_id: 1,
+        offset: 0,
+        data_b64: encode_file_chunk_bytes(&vec![0x5Au8; FILE_TRANSFER_MAX_CHUNK_BYTES + 1]),
+        chunk_sha256: valid_sha.clone(),
+        eof: false,
+        file_sha256: None,
+    }));
+    assert!(oversized_chunk.validate().is_err());
+
+    // Roundtrip all core file transfer & file clipboard messages.
+    let messages = vec![
+        WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: "mac-1".into(),
+            client_name: "Mac".into(),
+            auth_token: "tok".into(),
+            capabilities: Capabilities {
+                file_transfer: true,
+                file_clipboard: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::FileTransfer {
+                root_hint: Some("/downloads".into()),
+            }),
+        })),
+        WireMessage::v1(MessageBody::FileTransferListDir(
+            FileTransferListDirRequest {
+                request_id: "r1".into(),
+                path: Some("测试目录".into()),
+            },
+        )),
+        WireMessage::v1(MessageBody::FileTransferMkdir(FileTransferMkdirRequest {
+            request_id: "r2".into(),
+            parent_dir: "/tmp".into(),
+            name: "新建文件夹".into(),
+        })),
+        WireMessage::v1(MessageBody::FileTransferStart(FileTransferStart {
+            transfer_id: "tx-1".into(),
+            direction: FileTransferDirection::Upload,
+            source_path: String::new(),
+            dest_dir: "/tmp".into(),
+            conflict_policy: ConflictPolicy::Ask,
+            resume_token: Some("res-1".into()),
+            entries: vec![FileTransferManifestEntry {
+                entry_id: 1,
+                relative_path: "测试目录/文档.txt".into(),
+                is_dir: false,
+                size_bytes: 123,
+                modified_unix_ms: Some(1_700_000_000_000),
+                sha256: Some(valid_sha.clone()),
+            }],
+        })),
+        WireMessage::v1(MessageBody::FileTransferManifest(FileTransferManifest {
+            transfer_id: "tx-2".into(),
+            entries: vec![FileTransferManifestEntry {
+                entry_id: 1,
+                relative_path: "数据.bin".into(),
+                is_dir: false,
+                size_bytes: 4096,
+                modified_unix_ms: None,
+                sha256: None,
+            }],
+            total_bytes: 4096,
+        })),
+        WireMessage::v1(MessageBody::FileTransferAccept(FileTransferAccept {
+            transfer_id: "tx-1".into(),
+            accepted: true,
+            resolved_entries: vec![FileTransferEntryPlan {
+                entry_id: 1,
+                action: ConflictResolution::Resume,
+                resolved_relative_path: "测试目录/文档.txt".into(),
+                resume_offset: 1024,
+                resume_prefix_sha256: Some(valid_sha.clone()),
+            }],
+            error_code: None,
+            error_message: None,
+        })),
+        WireMessage::v1(MessageBody::FileTransferConflictResolve(
+            FileTransferConflictResolve {
+                transfer_id: "tx-1".into(),
+                entry_id: 1,
+                decision: ConflictDecision::KeepBoth,
+                apply_to_all: false,
+            },
+        )),
+        WireMessage::v1(MessageBody::FileTransferAck(FileTransferAck {
+            transfer_id: "tx-1".into(),
+            entry_id: 1,
+            acked_offset: 123,
+            completed: true,
+            verified_sha256: Some(valid_sha.clone()),
+            error_code: None,
+            error_message: None,
+        })),
+        WireMessage::v1(MessageBody::FileTransferCancel(FileTransferCancel {
+            transfer_id: "tx-1".into(),
+            reason: "user_cancelled".into(),
+        })),
+        WireMessage::v1(MessageBody::FileTransferComplete(FileTransferComplete {
+            transfer_id: "tx-1".into(),
+            success: true,
+            transferred_files: 1,
+            skipped_files: 0,
+            total_bytes: 123,
+            error_message: None,
+        })),
+        WireMessage::v1(MessageBody::FileClipboardUpdate(FileClipboardUpdate {
+            update_id: "u-1".into(),
+            source_device_id: "mac-1".into(),
+            host_seq: Some(1),
+            items: vec![FileClipboardItem {
+                item_id: 1,
+                name: "演示文稿.pptx".into(),
+                is_dir: false,
+                size_bytes: 8192,
+            }],
+            total_bytes: 8192,
+        })),
+        WireMessage::v1(MessageBody::FileClipboardAck(FileClipboardAck {
+            update_id: "u-1".into(),
+            host_seq: 1,
+            applied: true,
+            reason: None,
+        })),
+        WireMessage::v1(MessageBody::FileClipboardFetch(FileClipboardFetch {
+            update_id: "u-1".into(),
+            transfer_id: "tx-clip".into(),
+            dest_dir: "/tmp".into(),
+            conflict_policy: ConflictPolicy::KeepBoth,
+        })),
+    ];
+    for msg in messages {
+        let wire = encode_frame(&msg).unwrap();
+        assert_eq!(decode_frame(&wire).unwrap(), msg);
+    }
+
+    // Priority hierarchy: Control (including Cancel) > Input > Clipboard > FileTransfer.
+    let cancel_msg = WireMessage::v1(MessageBody::FileTransferCancel(FileTransferCancel {
+        transfer_id: "tx-1".into(),
+        reason: "stop".into(),
+    }));
+    assert_eq!(
+        MessagePriority::for_message(&cancel_msg),
+        MessagePriority::Control
+    );
+    assert_eq!(
+        MessagePriority::for_message(&max_chunk),
+        MessagePriority::FileTransfer
+    );
+
+    let mut q = PrioritizedOutboundQueue::new(16);
+    q.push(max_chunk.clone());
+    q.push(WireMessage::v1(MessageBody::ClipboardUpdate(
+        ClipboardUpdate {
+            update_id: "c1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "hi".into(),
+        },
+    )));
+    q.push(WireMessage::v1(MessageBody::InputEvent(
+        InputEventMessage::display(
+            1,
+            InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+        ),
+    )));
+    q.push(cancel_msg.clone());
+
+    assert!(matches!(q.pop().unwrap().body, MessageBody::FileTransferCancel(_)));
+    assert!(matches!(q.pop().unwrap().body, MessageBody::InputEvent(_)));
+    assert!(matches!(q.pop().unwrap().body, MessageBody::ClipboardUpdate(_)));
+    assert!(matches!(q.pop().unwrap().body, MessageBody::FileTransferChunk(_)));
+}

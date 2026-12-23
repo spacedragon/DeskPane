@@ -177,6 +177,7 @@ impl Visit {
             gamepad_enabled: true,
             gamepad_revision: 0,
             terminal_enabled: false,
+            file_transfer_enabled: false,
             paired_at_unix: 1,
         });
         store.save_state(&state).unwrap();

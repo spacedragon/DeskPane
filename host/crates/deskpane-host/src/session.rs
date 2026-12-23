@@ -36,6 +36,8 @@ pub enum HostControlCommand {
     RefreshDisplays,
     /// Saved terminal permissions changed. Open terminals check them again.
     TerminalAccessChanged,
+    /// Saved file transfer permissions changed. Active file transfers and file clipboard recheck.
+    FileTransferAccessChanged,
 }
 
 /// Public connection hints only. Never publish authentication tokens here.
@@ -116,6 +118,7 @@ mod control_notice_tests {
                 gamepad_enabled: false,
                 gamepad_revision: 0,
                 terminal_enabled: false,
+                file_transfer_enabled: false,
                 paired_at_unix: 1,
             });
             store.save_state(&state).unwrap();
@@ -279,6 +282,13 @@ pub struct HostRuntime {
     #[cfg(target_os = "linux")]
     pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,
+    #[cfg(windows)]
+    pub(crate) service_file_user: bool,
+    pub file_transfers: crate::file_transfer::FileTransferRegistry,
+    pub file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore,
+    pub video_pressure: crate::file_transfer::VideoQueuePressure,
+    /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
+    pub file_transfer_root: Option<std::path::PathBuf>,
 }
 
 impl HostRuntime {
@@ -327,6 +337,12 @@ impl HostRuntime {
             terminals: crate::terminal::TerminalRegistry::new(Duration::from_millis(
                 deskpane_protocol::TERMINAL_RETENTION_MS,
             )),
+            #[cfg(windows)]
+            service_file_user: false,
+            file_transfers: crate::file_transfer::FileTransferRegistry::new(),
+            file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
+            video_pressure: crate::file_transfer::VideoQueuePressure::new(),
+            file_transfer_root: None,
         }
     }
 
@@ -378,6 +394,27 @@ impl HostRuntime {
         if enabled {
             return self.grant(&mut st, withdrawal, |latest| {
                 device.find(latest).map(|c| c.terminal_enabled = true)
+            });
+        }
+        self.withdraw(&mut st, withdrawal).map(|()| true)
+    }
+
+    /// File transfer permission is granted per paired device on the Host, and is
+    /// separate from pairing. Returns whether the device is paired.
+    pub async fn set_file_transfer_enabled(
+        &self,
+        client_id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let mut st = self.state.lock().await;
+        let refreshed = self.refresh_state(&mut st);
+        let Some(device) = Credential::of(&st, client_id) else {
+            return refreshed.map(|()| false);
+        };
+        let withdrawal = Withdrawal::FileTransfer(device.clone());
+        if enabled {
+            return self.grant(&mut st, withdrawal, |latest| {
+                device.find(latest).map(|c| c.file_transfer_enabled = true)
             });
         }
         self.withdraw(&mut st, withdrawal).map(|()| true)
@@ -460,6 +497,49 @@ impl HostRuntime {
             ));
         }
         Ok(())
+    }
+
+    /// Checked when a file transfer session opens and whenever pairing,
+    /// file transfer permission, or the remote control switch changes.
+    pub(crate) async fn authorize_file_transfer(
+        &self,
+        hello: &deskpane_protocol::Hello,
+    ) -> Result<(), crate::file_transfer::Rejection> {
+        let st = self.state.lock().await;
+        if self.panel_closed.as_ref().is_some_and(|closed| *closed.borrow()) {
+            return Err((ErrorCode::ControlDisabled, "Host panel closed".into()));
+        }
+        let client = st
+            .paired_clients
+            .iter()
+            .find(|c| c.client_id == hello.client_id)
+            .filter(|c| constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()))
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Unauthorized,
+                    session_diagnostic("deskpane:invalid_token", hello.capabilities.diagnostic_ids).into(),
+                )
+            })?;
+        if !st.control_enabled {
+            return Err((
+                ErrorCode::ControlDisabled,
+                "remote control is paused on this Host".into(),
+            ));
+        }
+        if !client.file_transfer_enabled {
+            return Err((
+                ErrorCode::FileTransferPermissionDenied,
+                "file transfer permission has not been granted to this device on the Host".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn file_clipboard_allowed(&self, hello: &deskpane_protocol::Hello) -> bool {
+        let mut state = self.state.lock().await;
+        state.control_enabled && !state.clipboard_blocked
+            && self.service_clipboard.as_ref().is_none_or(|b| b.generation() != 0)
+            && paired(&mut state, hello).is_some_and(|c| c.clipboard_enabled && c.file_transfer_enabled)
     }
 
     pub async fn set_control_enabled(&self, enabled: bool) -> Result<(), String> {
@@ -635,16 +715,19 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
             handle_pairing(&mut stream, runtime, req).await;
         }
         MessageBody::Hello(hello) => {
-            let terminal = matches!(
+            let independent_session = matches!(
                 hello.session,
-                Some(deskpane_protocol::SessionRequest::Terminal { .. })
+                Some(
+                    deskpane_protocol::SessionRequest::Terminal { .. }
+                        | deskpane_protocol::SessionRequest::FileTransfer { .. }
+                )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
             // Drop the whole session future, even during a blocked write. The
             // slot guard releases held input and stops both media streams.
             tokio::select! {
                 biased;
-                _ = stop.changed(), if !terminal => (),
+                _ = stop.changed(), if !independent_session => (),
                 _ = handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket, disconnect) => (),
             }
         }
@@ -899,6 +982,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             gamepad_enabled: false,
             gamepad_revision: 0,
             terminal_enabled: false,
+            file_transfer_enabled: false,
             paired_at_unix: now_unix_secs(),
         };
         // Replacing a credential ends the sessions that used the old one.
@@ -963,19 +1047,21 @@ async fn handle_control_session<S>(
     let verified = {
         let mut st = runtime.state.lock().await;
         let refreshed = runtime.refresh_state(&mut st);
-        let clipboard_enabled = paired(&mut st, &hello).map(|c| c.clipboard_enabled);
-        match (refreshed, clipboard_enabled) {
+        let client_flags =
+            paired(&mut st, &hello).map(|c| (c.clipboard_enabled, c.file_transfer_enabled));
+        match (refreshed, client_flags) {
             (Err(e), _) => {
                 tracing::warn!("cannot read the saved pairings: {e}");
                 Err("deskpane:pairing_verification_failed")
             }
             (Ok(()), None) => Err("deskpane:invalid_token"),
-            (Ok(()), Some(clipboard_enabled)) => Ok((
+            (Ok(()), Some((clipboard_enabled, file_transfer_enabled))) => Ok((
                 runtime.control_tx.subscribe(),
                 st.host_id.clone(),
                 st.host_name.clone(),
                 st.control_enabled,
                 clipboard_enabled,
+                file_transfer_enabled,
                 st.selected_display_id.clone(),
             )),
         }
@@ -986,6 +1072,7 @@ async fn handle_control_session<S>(
         host_name,
         mut host_control_enabled,
         mut clipboard_enabled,
+        mut file_transfer_enabled,
         preferred_display_id,
     ) = match verified {
         Ok(verified) => verified,
@@ -1013,6 +1100,22 @@ async fn handle_control_session<S>(
             runtime,
             hello,
             crate::terminal::TerminalOpen { cols, rows, resume },
+            control_rx,
+        )
+        .await;
+        return;
+    }
+
+    // Independent file transfer sessions never take the desktop control slot or
+    // initialize displays, capture, audio, input injection, or desktop clipboard.
+    if let Some(deskpane_protocol::SessionRequest::FileTransfer { root_hint }) =
+        hello.session.clone()
+    {
+        crate::file_transfer::handle_file_transfer_session(
+            stream,
+            runtime,
+            hello,
+            root_hint,
             control_rx,
         )
         .await;
@@ -1104,6 +1207,7 @@ async fn handle_control_session<S>(
             if let Some(bridge) = &self.runtime.service_clipboard {
                 bridge.requested(false);
             }
+            self.runtime.file_clipboard_offers.clear_all();
             if let Some(claim) = self.gamepad {
                 self.runtime.gamepad.lock().unwrap().release(claim);
             }
@@ -1270,6 +1374,8 @@ async fn handle_control_session<S>(
         diagnostic_ids,
         control_state: false,
         virtual_display: virtual_display.is_some(),
+        file_transfer: false,
+        file_clipboard: hello.capabilities.file_clipboard && supports_clipboard && file_transfer_enabled,
     };
 
     clipboard_enabled &= supports_clipboard;
@@ -1291,6 +1397,7 @@ async fn handle_control_session<S>(
             .and_then(|id| displays.iter().find(|d| d.id == id).cloned()),
         displays: displays.clone(),
         terminal: None,
+        file_transfer: None,
     }));
 
     if write_message(stream, &welcome).await.is_err() {
@@ -1306,6 +1413,8 @@ async fn handle_control_session<S>(
 
     let mut clipboard = ClipboardCoordinator::default();
     clipboard.reset_for_new_session();
+    let mut file_clipboard = crate::file_transfer::FileClipboardCoordinator::default();
+    let client_supports_file_clipboard = hello.capabilities.file_clipboard;
     let mut outbound = PrioritizedOutboundQueue::default();
     let (video_status_tx, mut video_status_rx) = mpsc::unbounded_channel();
     let mut pcm_address = None;
@@ -1368,6 +1477,7 @@ async fn handle_control_session<S>(
     let mut last_activity = Instant::now();
 
     let mut clipboard_rx = desktop.subscribe_clipboard_changes();
+    let mut clipboard_files_rx = desktop.subscribe_clipboard_file_changes();
     let mut managed_rx = bridge.map(|b| b.subscribe());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut display_poll = tokio::time::interval(Duration::from_secs(2));
@@ -1626,6 +1736,15 @@ async fn handle_control_session<S>(
                                 outbound.push(WireMessage::v1(MessageBody::ClipboardAck(ack)));
                             }
                             MessageBody::ClipboardAck(_) => {}
+                            MessageBody::FileClipboardUpdate(update) if client_supports_file_clipboard => {
+                                let authorized = clipboard_enabled
+                                    && file_transfer_enabled
+                                    && host_control_enabled
+                                    && runtime.file_clipboard_allowed(&hello).await;
+                                let ack = file_clipboard.handle_remote_update(&update, authorized);
+                                outbound.push(WireMessage::v1(MessageBody::FileClipboardAck(ack)));
+                            }
+                            MessageBody::FileClipboardAck(_) => {}
                             MessageBody::SetAppScene(request) if preferences.is_some() => {
                                 let display = slot_guard.active_video.as_ref().and_then(|video| displays.iter().find(|d| d.id == video.display_id));
                                 let sample = scene_read.as_ref().map(|read| read()).unwrap_or_default();
@@ -1725,6 +1844,7 @@ async fn handle_control_session<S>(
                                                 reported = None;
                                             }
                                             active.set_pcm(slot_guard.active_audio.as_ref().is_some_and(|a| a.pcm));
+                                            active.set_video_pressure(runtime.video_pressure.clone());
                                             slot_guard.active_video = Some(active);
                                         }
                                         Err(reason) => {
@@ -2000,6 +2120,38 @@ async fn handle_control_session<S>(
                     }
                 }
             }
+            local_file_clip = async {
+                match clipboard_files_rx.as_mut() {
+                    Some(rx) => loop {
+                        match rx.recv().await {
+                            Ok(paths) => break Some(paths),
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break None,
+                        }
+                    },
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(paths) = local_file_clip {
+                    let authorized = client_supports_file_clipboard
+                        && clipboard_enabled
+                        && file_transfer_enabled
+                        && host_control_enabled
+                        && runtime.file_clipboard_allowed(&hello).await;
+                    if let Some(update) = file_clipboard.handle_local_change(&host_id, paths, authorized) {
+                        if let Some(resolved) = file_clipboard.resolve_local_offer(&update.update_id, authorized) {
+                            runtime.file_clipboard_offers.set_offer(
+                                &hello.client_id,
+                                update.update_id.clone(),
+                                resolved,
+                            );
+                        }
+                        outbound.push(WireMessage::v1(MessageBody::FileClipboardUpdate(update)));
+                    }
+                } else {
+                    clipboard_files_rx = None;
+                }
+            }
             cmd = control_rx.recv() => {
                 // If commands were lost we cannot rule out revocation.
                 if let Ok(cmd) = cmd {
@@ -2042,8 +2194,31 @@ async fn handle_control_session<S>(
                             let enabled = paired(&mut *runtime.state.lock().await, &hello)
                                 .is_some_and(|c| c.clipboard_enabled);
                             clipboard_enabled = enabled && supports_clipboard;
+                            if !clipboard_enabled {
+                                file_clipboard.clear();
+                                runtime.file_clipboard_offers.clear_client(&hello.client_id);
+                            }
                             if let Some(bridge) = bridge {
                                 bridge.requested(clipboard_enabled);
+                            }
+                        }
+                        HostControlCommand::FileTransferAccessChanged => {
+                            let allowed = paired(&mut *runtime.state.lock().await, &hello)
+                                .is_some_and(|c| c.file_transfer_enabled);
+                            if file_transfer_enabled && !allowed && client_supports_file_clipboard {
+                                outbound.push(WireMessage::v1(MessageBody::FileClipboardAck(
+                                    deskpane_protocol::FileClipboardAck {
+                                        update_id: String::new(),
+                                        host_seq: file_clipboard.current_seq(),
+                                        applied: false,
+                                        reason: Some("file_transfer_revoked".into()),
+                                    }
+                                )));
+                            }
+                            file_transfer_enabled &= allowed;
+                            if !file_transfer_enabled {
+                                file_clipboard.clear();
+                                runtime.file_clipboard_offers.clear_client(&hello.client_id);
                             }
                         }
                         HostControlCommand::RefreshDisplays => {

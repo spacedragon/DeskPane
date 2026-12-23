@@ -139,6 +139,9 @@ unsafe extern "C" {
     fn dp_mac_clipboard_change_count() -> i64;
     fn dp_mac_clipboard_read_string() -> *mut c_char;
     fn dp_mac_clipboard_write_string(text: *const c_char);
+    fn dp_mac_clipboard_read_file_paths() -> *mut c_char;
+    fn dp_mac_clipboard_write_file_paths(json: *const c_char) -> u8;
+    fn dp_mac_pick_local_paths(directories: u8, multiple: u8, title: *const c_char) -> *mut c_char;
     fn dp_mac_toggle_key_window_fullscreen();
 }
 
@@ -625,6 +628,51 @@ impl NativeBridge {
         if let Ok(cstr) = CString::new(text) {
             unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) };
         }
+    }
+
+    pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
+        let raw = unsafe { dp_mac_clipboard_read_file_paths() };
+        let json = take_owned_cstring(raw)?;
+        let paths: Vec<String> = serde_json::from_str(&json).ok()?;
+        let out: Vec<std::path::PathBuf> = paths.into_iter().map(std::path::PathBuf::from).collect();
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub fn clipboard_write_file_paths(paths: &[std::path::PathBuf]) -> bool {
+        let strings: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let Ok(json) = serde_json::to_string(&strings) else {
+            return false;
+        };
+        let Ok(cstr) = CString::new(json) else {
+            return false;
+        };
+        unsafe { dp_mac_clipboard_write_file_paths(cstr.as_ptr()) != 0 }
+    }
+
+    pub fn pick_local_paths(
+        directories: bool,
+        multiple: bool,
+        title: &str,
+    ) -> Vec<std::path::PathBuf> {
+        let title_cstr = CString::new(title).ok();
+        let raw = unsafe {
+            dp_mac_pick_local_paths(
+                u8::from(directories),
+                u8::from(multiple),
+                title_cstr.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            )
+        };
+        let Some(json) = take_owned_cstring(raw) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<String>>(&json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect()
     }
 
     pub fn toggle_key_window_fullscreen() {

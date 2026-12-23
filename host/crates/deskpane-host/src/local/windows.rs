@@ -343,6 +343,7 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
         _ if role
             .strip_prefix(ALLOW_TERMINAL)
             .or_else(|| role.strip_prefix(crate::role::ALLOW_GAMEPAD))
+            .or_else(|| role.strip_prefix(crate::role::ALLOW_FILE_TRANSFER))
             .is_some_and(valid_device_id) =>
         {
             installed()?

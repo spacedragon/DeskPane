@@ -39,6 +39,7 @@ fn host_with_grace(grace: Duration) -> Host {
         auth_token: "token".into(),
         clipboard_enabled: false,
         terminal_enabled: false,
+        file_transfer_enabled: false,
         gamepad_enabled: false,
         gamepad_revision: 0,
         paired_at_unix: 1,

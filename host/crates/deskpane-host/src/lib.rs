@@ -7,6 +7,7 @@ pub mod gamepad;
 pub mod desktop;
 pub mod display_driver;
 pub mod elevation;
+pub mod file_transfer;
 pub mod input_state;
 pub mod iroh_server;
 #[cfg(target_os = "linux")]

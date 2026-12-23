@@ -8,6 +8,8 @@ use tokio::sync::{mpsc, oneshot};
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::FileUser;
 
 /// Chunks queued between a PTY pipe and the async side, in each direction.
 const PIPE_QUEUE: usize = 64;

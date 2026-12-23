@@ -96,6 +96,7 @@ async fn sender(conn: Connection) {
         gamepad_enabled: false,
         gamepad_revision: 0,
         terminal_enabled: false,
+        file_transfer_enabled: false,
     });
     let store = HostStore::new(dir.path()).unwrap();
     store.save_state(&state).unwrap();

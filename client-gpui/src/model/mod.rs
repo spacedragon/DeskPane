@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod display_driver;
+pub mod file_clipboard;
 pub mod frame_rate;
 pub mod input;
 pub mod last_picture;

@@ -290,7 +290,13 @@ mod tests {
                 panic!("frame was not queued");
             };
             let priority = stream.priority().unwrap();
-            assert_eq!(priority, crate::VIDEO_STREAM_PRIORITY);
+            let expected = crate::video_frame_stream_priority(seq == 1);
+            assert_eq!(priority, expected);
+            const {
+                assert!(crate::CONTROL_STREAM_PRIORITY > crate::VIDEO_KEYFRAME_STREAM_PRIORITY);
+                assert!(crate::VIDEO_KEYFRAME_STREAM_PRIORITY > crate::VIDEO_STREAM_PRIORITY);
+                assert!(crate::VIDEO_STREAM_PRIORITY > crate::FILE_STREAM_PRIORITY);
+            }
             assert!(priority < crate::CONTROL_STREAM_PRIORITY);
             assert!(!stream.incremental().unwrap());
             streams.push(stream);

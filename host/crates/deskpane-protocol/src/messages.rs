@@ -1,6 +1,14 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::file_transfer::{
+    validate_chunk, validate_file_clipboard_update, validate_manifest_entries,
+    validate_relative_transfer_path, FileClipboardAck, FileClipboardFetch, FileClipboardUpdate,
+    FileTransferAccept, FileTransferAck, FileTransferCancel, FileTransferChunk,
+    FileTransferComplete, FileTransferConflictResolve, FileTransferDirListing,
+    FileTransferListDirRequest, FileTransferManifest, FileTransferMkdirRequest,
+    FileTransferMkdirResult, FileTransferStart, FileTransferWelcome,
+};
 use crate::input::{DisplayInfo, KeyCode, MouseButton};
 use crate::{
     MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
@@ -83,6 +91,29 @@ impl WireMessage {
             MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode), .. }) => {
                 mode.validate()?;
             }
+            MessageBody::FileTransferMkdir(req) => {
+                validate_relative_transfer_path(&req.name)?;
+            }
+            MessageBody::FileTransferStart(start) => {
+                validate_manifest_entries(&start.entries)?;
+            }
+            MessageBody::FileTransferManifest(manifest) => {
+                validate_manifest_entries(&manifest.entries)?;
+            }
+            MessageBody::FileTransferAccept(accept) => {
+                for plan in &accept.resolved_entries {
+                    validate_relative_transfer_path(&plan.resolved_relative_path)?;
+                    if let Some(hash) = &plan.resume_prefix_sha256 {
+                        crate::file_transfer::validate_sha256_hex(hash)?;
+                    }
+                }
+            }
+            MessageBody::FileTransferChunk(chunk) => {
+                validate_chunk(chunk)?;
+            }
+            MessageBody::FileClipboardUpdate(update) => {
+                validate_file_clipboard_update(update)?;
+            }
             _ => {}
         }
 
@@ -132,6 +163,21 @@ pub enum MessageBody {
     TerminalExit(TerminalExit),
     VirtualDisplay(VirtualDisplayRequest),
     VirtualDisplayStatus(VirtualDisplayStatus),
+    FileTransferListDir(FileTransferListDirRequest),
+    FileTransferDirListing(FileTransferDirListing),
+    FileTransferMkdir(FileTransferMkdirRequest),
+    FileTransferMkdirResult(FileTransferMkdirResult),
+    FileTransferStart(FileTransferStart),
+    FileTransferManifest(FileTransferManifest),
+    FileTransferAccept(FileTransferAccept),
+    FileTransferConflictResolve(FileTransferConflictResolve),
+    FileTransferChunk(FileTransferChunk),
+    FileTransferAck(FileTransferAck),
+    FileTransferCancel(FileTransferCancel),
+    FileTransferComplete(FileTransferComplete),
+    FileClipboardUpdate(FileClipboardUpdate),
+    FileClipboardAck(FileClipboardAck),
+    FileClipboardFetch(FileClipboardFetch),
     Error(ErrorMessage),
 }
 
@@ -228,6 +274,12 @@ pub struct Capabilities {
     /// The Host can add a dedicated extended display for this visit.
     #[serde(default, skip_serializing_if = "is_false")]
     pub virtual_display: bool,
+    /// Optional independent bidirectional file and directory transfer support.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_transfer: bool,
+    /// Optional authorized file clipboard copy/paste metadata sync support.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_clipboard: bool,
 }
 
 impl Default for Capabilities {
@@ -254,6 +306,8 @@ impl Default for Capabilities {
             diagnostic_ids: false,
             control_state: false,
             virtual_display: false,
+            file_transfer: false,
+            file_clipboard: false,
         }
     }
 }
@@ -295,13 +349,17 @@ pub enum SessionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<TerminalResume>,
     },
+    FileTransfer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_hint: Option<String>,
+    },
 }
 
 impl SessionRequest {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
-            Self::Desktop => None,
+            Self::Desktop | Self::FileTransfer { .. } => None,
         }
     }
 }
@@ -330,6 +388,8 @@ pub struct Welcome {
     pub displays: Vec<DisplayInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalWelcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_transfer: Option<FileTransferWelcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -815,6 +875,13 @@ pub enum ErrorCode {
     TerminalSessionNotFound,
     TerminalSessionExpired,
     TerminalClosed,
+    FileTransferUnavailable,
+    FileTransferPermissionDenied,
+    FileTransferPathDenied,
+    FileTransferConflict,
+    FileTransferIntegrityMismatch,
+    FileTransferCancelled,
+    FileTransferNotFound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

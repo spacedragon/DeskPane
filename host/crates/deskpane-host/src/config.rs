@@ -28,6 +28,9 @@ pub struct PairedClient {
     /// records written before terminals existed load as not granted.
     #[serde(default)]
     pub terminal_enabled: bool,
+    /// Granted on the Host, per device. Pairing alone does not include it.
+    #[serde(default)]
+    pub file_transfer_enabled: bool,
     #[serde(default)]
     pub gamepad_enabled: bool,
     /// Counts withdrawals, so that one followed by a new grant is still seen

@@ -43,6 +43,9 @@ pub struct Snapshot {
     pub viewing: bool,
     /// Independent terminals with a running shell.
     pub terminals: usize,
+    /// Active independent file transfer sessions.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub file_transfers: usize,
     pub devices: Vec<Device>,
 }
 
@@ -54,6 +57,12 @@ pub struct Device {
     #[serde(default)]
     pub gamepad: bool,
     pub terminal: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_transfer: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl Device {
@@ -190,6 +199,12 @@ pub enum Request {
     DenyTerminal {
         id: String,
     },
+    AllowFileTransfer {
+        id: String,
+    },
+    DenyFileTransfer {
+        id: String,
+    },
     /// Forgets a paired device and ends its sessions.
     Revoke {
         id: String,
@@ -210,8 +225,13 @@ impl Request {
             | Self::Deny { .. }
             | Self::DenyGamepad { .. }
             | Self::DenyTerminal { .. }
+            | Self::DenyFileTransfer { .. }
             | Self::Revoke { .. } => Channel::Operator,
-            Self::Approve { .. } | Self::Resume {} | Self::AllowGamepad { .. } | Self::AllowTerminal { .. } => Channel::Admin,
+            Self::Approve { .. }
+            | Self::Resume {}
+            | Self::AllowGamepad { .. }
+            | Self::AllowTerminal { .. }
+            | Self::AllowFileTransfer { .. } => Channel::Admin,
         }
     }
 }
@@ -326,6 +346,7 @@ mod tests {
                     name: "\u{8bbe}".repeat(48),
                     gamepad: true,
                     terminal: true,
+                    file_transfer: true,
                 };
                 MAX_DEVICES
             ],

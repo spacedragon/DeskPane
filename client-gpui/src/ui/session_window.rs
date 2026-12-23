@@ -713,6 +713,57 @@ impl SessionWindowView {
                 )
             })
             .child(div().flex_1())
+            // File transfer quick button (opens independent file transfer window)
+            .when_some(
+                ctrl.file_clipboard_controller.remote_offer.as_ref().map(|o| o.items.len()),
+                |bar, count| {
+                    bar.child(
+                        Button::new("sess-btn-clip-files")
+                            .label(tr::ft_clipboard_paste_now())
+                            .icon(Icon::new(LucideIcon::ArrowUpDown).size(px(14.0)))
+                            .small()
+                            .tooltip(tr::ft_clipboard_banner(count))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.fetch_remote_clipboard_files(cx);
+                                });
+                            })),
+                    )
+                },
+            )
+            .when_some(
+                (!ctrl.file_clipboard_controller.local_offer_paths.is_empty())
+                    .then_some(ctrl.file_clipboard_controller.local_offer_paths.len()),
+                |bar, count| {
+                    bar.child(
+                        Button::new("sess-btn-clip-send-files")
+                            .label(tr::ft_clipboard_send_local(count))
+                            .icon(Icon::new(LucideIcon::ArrowUpDown).size(px(14.0)))
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.send_local_clipboard_files(cx);
+                                });
+                            })),
+                    )
+                },
+            )
+            .when_some(host.map(|h| h.host_id.clone()), |bar, host_id| {
+                bar.child(
+                    Button::new("sess-btn-file-transfer")
+                        .accessibility_label(tr::file_transfer())
+                        .icon(Icon::new(LucideIcon::ArrowUpDown).size(px(14.0)))
+                        .ghost()
+                        .small()
+                        .tooltip(tr::file_transfer_hint())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let id = host_id.clone();
+                            this.controller.update(cx, |ctrl, cx| {
+                                ctrl.open_file_transfer_window(Some(id), cx);
+                            });
+                        })),
+                )
+            })
             // Fullscreen quick button (⌃⌘F)
             .child(
                 Button::new("sess-btn-fullscreen")

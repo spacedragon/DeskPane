@@ -75,8 +75,27 @@ pub const DEFAULT_QUIC_PORT: u16 = 39450;
 pub const VIDEO_FRAME_EXPIRED_RESET_CODE: u32 = 0x10;
 /// Higher stream priority for the reliable bidirectional control/input/feedback stream.
 pub const CONTROL_STREAM_PRIORITY: i32 = 10;
-/// Base stream priority for per-frame video uni-streams.
+/// Stream priority for video keyframes (IDR), strictly below control and above normal deltas.
+pub const VIDEO_KEYFRAME_STREAM_PRIORITY: i32 = 5;
+/// Base stream priority for normal per-frame video delta uni-streams.
 pub const VIDEO_STREAM_PRIORITY: i32 = 0;
+/// Lowest stream priority for bulk file transfer streams, strictly below video.
+pub const FILE_STREAM_PRIORITY: i32 = -10;
+
+/// Returns the QUIC stream priority for a video frame (`IDR > normal delta`).
+pub const fn video_frame_stream_priority(is_idr: bool) -> i32 {
+    if is_idr {
+        VIDEO_KEYFRAME_STREAM_PRIORITY
+    } else {
+        VIDEO_STREAM_PRIORITY
+    }
+}
+
+/// Applies the file transfer QUIC priority and incremental scheduling to a bulk stream.
+pub fn configure_file_transfer_stream(send: &SendStream) {
+    let _ = send.set_priority(FILE_STREAM_PRIORITY);
+    let _ = send.set_incremental(true);
+}
 
 /// QUIC transport configuration enabling RFC 9221 Unreliable Datagrams for low-latency audio.
 /// Video uni-streams opt out of round-robin scheduling per stream (`set_incremental(false)`),
@@ -331,7 +350,7 @@ pub async fn send_media_uni_frame_tracked(
         }
     };
 
-    let _ = send.set_priority(VIDEO_STREAM_PRIORITY);
+    let _ = send.set_priority(video_frame_stream_priority(header.is_idr()));
     // Non-incremental streams of equal priority are sent in stream ID order,
     // so frames never split bandwidth round-robin.
     let _ = send.set_incremental(false);
