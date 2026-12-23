@@ -1,5 +1,5 @@
-//! Only a first/recovery key gets a longer total budget. Forward progress
-//! must be observed within each normal read budget, even on a static screen.
+//! A live HEVC key may borrow time only as its contiguous prefix grows.
+//! Startup and recovery still have separate total and idle budgets.
 use super::{Frame, READ_LIMIT, STARTUP_LIMIT};
 use deskpane_iroh::{
     RecvStream, VarInt,
@@ -17,7 +17,11 @@ use deskpane_protocol::{
     MAX_UNI_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN, MediaDatagramHeader, MediaKind,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Duration, Instant, timeout_at};
+
+const PROGRESS_BYTES: u32 = 64 * 1024;
+// Match the host's key write budget, including any time already spent reading.
+const LIVE_KEY_LIMIT: Duration = Duration::from_millis(480);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -192,6 +196,22 @@ fn payload_range(
 }
 
 impl Body {
+    // A spontaneous HEVC IDR can take 410 ms at the host's reduced pace.
+    // Even at the 4 Mbps minimum pace, 64 KiB takes about 131 ms.
+    // Grant at most one read window per new contiguous 64 KiB boundary.
+    // Neither isolated bytes beyond a gap nor a late drain can renew it.
+    fn live_key_progress(&mut self, before: u32, after: u32, now: Instant) {
+        if after / PROGRESS_BYTES == before / PROGRESS_BYTES
+            || !self.h.is_idr()
+            || self.h.video_codec() != Some(deskpane_protocol::VideoCodec::Hevc)
+            || self.deadline >= self.start + LIVE_KEY_LIMIT
+            || now >= self.deadline
+        {
+            return;
+        }
+        self.deadline = (now + READ_LIMIT).min(self.start + LIVE_KEY_LIMIT);
+    }
+
     fn finish(self, payload: Vec<u8>, row: &mut VideoTrace) -> Result<Frame, Failure> {
         let trace = row.read.get_or_insert_default();
         trace.fin = true;
@@ -209,7 +229,7 @@ impl Body {
     // hides later ranges behind a missing packet. QUIC's unordered reader
     // yields each byte once and reports EOF only after all ranges and FIN.
     async fn chunks(
-        self,
+        mut self,
         stream: &mut UnorderedRecvStream,
         row: &mut VideoTrace,
     ) -> Result<Frame, Failure> {
@@ -233,6 +253,7 @@ impl Body {
             let std::ops::Range { start: offset, end } =
                 payload_range(chunk.offset, chunk.bytes.len(), self.max)?;
             let trace = row.read.get_or_insert_default();
+            let before = trace.contiguous;
             note_range(trace, &mut pending, offset as u32, end as u32)?;
             if end > payload.capacity() {
                 let capacity = end.next_power_of_two().min(self.max);
@@ -248,7 +269,13 @@ impl Body {
             }
             trace.high_water = payload.len() as u32;
             row.progress += chunk.bytes.len() as u32;
-            row.last_progress_us = self.start.elapsed().as_micros() as u64;
+            let now = Instant::now();
+            let deadline = self.deadline;
+            self.live_key_progress(before, trace.contiguous, now);
+            if self.deadline != deadline {
+                row.deadline_ms = (self.deadline - self.start).as_millis() as u32;
+            }
+            row.last_progress_us = (now - self.start).as_micros() as u64;
         }
     }
 }
@@ -398,6 +425,152 @@ mod tests {
         assert_eq!(current.unwrap(), (h, vec![7u8; 446333]));
         client.close().await;
         server.close().await;
+    }
+
+    #[test]
+    fn only_substantial_live_hevc_key_progress_can_renew_a_pending_read() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let block = PROGRESS_BYTES;
+        let mut body = Body {
+            h: header(0, true),
+            start,
+            deadline: at(200),
+            max: MAX_UNI_VIDEO_FRAME_BYTES,
+        };
+        body.live_key_progress(0, block - 1, at(150));
+        assert_eq!(body.deadline, at(200));
+        body.live_key_progress(block - 1, block, at(150));
+        assert_eq!(body.deadline, at(350));
+        body.live_key_progress(block, 2 * block - 1, at(300));
+        assert_eq!(body.deadline, at(350));
+        body.live_key_progress(2 * block - 1, 2 * block, at(330));
+        assert_eq!(body.deadline, at(480));
+        body.live_key_progress(2 * block, 3 * block, at(450));
+        assert_eq!(body.deadline, at(480));
+
+        body.deadline = at(200);
+        body.live_key_progress(0, block, at(200));
+        assert_eq!(body.deadline, at(200)); // No revival during the late drain.
+        body.deadline = at(600);
+        body.live_key_progress(0, block, at(100));
+        assert_eq!(body.deadline, at(600)); // Priming keeps its own budget.
+        body.deadline = at(200);
+        body.h = header(0, false);
+        body.live_key_progress(0, block, at(150));
+        assert_eq!(body.deadline, at(200));
+        body.h = MediaDatagramHeader::video_uni_frame(0, 1, 0, VideoCodec::H264, 0, true, true);
+        body.live_key_progress(0, block, at(150));
+        assert_eq!(body.deadline, at(200));
+    }
+
+    #[tokio::test]
+    async fn live_hevc_anchor_completes_without_changing_epoch() {
+        let (_server, _client, source, sink) = pair().await;
+        let mut tx = source.open_uni().await.unwrap();
+        let h = header(701_587, true);
+        tx.write_all(&h.encode()).await.unwrap();
+        let stream = sink.accept_uni().await.unwrap();
+        let mut row = VideoTrace::default();
+        // A hardware encoder emitted a spontaneous IDR at 28.704 Mbps.
+        // 439530 bytes had arrived at the old live deadline.
+        let (got, ()) = tokio::join!(quic(stream, Some(5), &mut row), async {
+            for n in [146_510, 146_510, 146_510, 131_028, 131_029] {
+                tokio::time::sleep(Duration::from_millis(52)).await;
+                if tx.write_all(&vec![7; n]).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tx.finish();
+        });
+        let (received, bytes) =
+            got.unwrap_or_else(|error| panic!("{error:?} after {} bytes", row.progress));
+        assert_eq!(received, h);
+        assert_eq!(bytes, vec![7; 701_587]);
+    }
+
+    #[tokio::test]
+    async fn a_live_key_that_stalls_or_trickles_still_ends_on_time() {
+        let (_server, _client, source, sink) = pair().await;
+        // Blocks sent 60 ms apart before the stall, and the earliest end in ms.
+        // The last case never stalls, so only the total budget ends it.
+        for (blocks, earliest) in [(2, 300), (4, 400), (60, 480)] {
+            let mut tx = source.open_uni().await.unwrap();
+            tx.write_all(&header(0, true).encode()).await.unwrap();
+            let stream = sink.accept_uni().await.unwrap();
+            let mut row = VideoTrace::default();
+            let start = Instant::now();
+            let writer = tokio::spawn(async move {
+                for _ in 0..blocks {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if tx.write_all(&[7; PROGRESS_BYTES as usize]).await.is_err() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            let result = quic(stream, Some(5), &mut row).await;
+            let elapsed = start.elapsed();
+            writer.abort();
+            assert_eq!(result, Err(Failure::PayloadTimeout), "{blocks} blocks");
+            assert!(row.stop_sent);
+            assert!(
+                elapsed >= Duration::from_millis(earliest),
+                "{blocks}: {elapsed:?}"
+            );
+            // At most one read window after the last progress, 480 ms in total.
+            let window = row.last_progress_us.div_ceil(1000) + READ_LIMIT.as_millis() as u64;
+            assert!(
+                u64::from(row.deadline_ms) <= window.min(480),
+                "{blocks} blocks"
+            );
+            // Leave room for a busy test machine.
+            assert!(
+                elapsed < Duration::from_millis(480 + 250),
+                "{blocks}: {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extended_key_cannot_replace_a_newer_epoch() {
+        use super::super::Order;
+        let (_server, _client, source, sink) = pair().await;
+        let mut order = Order::default();
+        let mut first = header(1, true);
+        first.frame_seq = 0;
+        assert_eq!(
+            order
+                .accept((first, vec![1]), std::time::Instant::now())
+                .len(),
+            1
+        );
+
+        let mut old = source.open_uni().await.unwrap();
+        let size = 4 * PROGRESS_BYTES as usize;
+        old.write_all(&header(size, true).encode()).await.unwrap();
+        let stream = sink.accept_uni().await.unwrap();
+        let mut row = VideoTrace::default();
+        let (late, ()) = tokio::join!(quic(stream, Some(5), &mut row), async {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                old.write_all(&[7; PROGRESS_BYTES as usize]).await.unwrap();
+            }
+            old.finish().unwrap();
+            // The repair in the next epoch overtakes the slow key.
+            let mut repair = header(1, true);
+            repair.set_video_epoch(6);
+            let ready = order.accept((repair, vec![2]), std::time::Instant::now());
+            assert_eq!(ready.len(), 1);
+        });
+        let late = late.expect("past 200 ms, but within its own budget");
+        assert!(row.deadline_ms > READ_LIMIT.as_millis() as u32);
+        assert!(order.accept(late, std::time::Instant::now()).is_empty());
+        assert_eq!(
+            (order.epoch, order.last, order.broken),
+            (Some(6), Some(1), false)
+        );
+        assert_eq!(order.metrics.late, 1);
     }
 
     #[tokio::test]
