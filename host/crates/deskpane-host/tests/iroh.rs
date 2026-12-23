@@ -1434,16 +1434,15 @@ async fn office_chroma_444_negotiation_and_fallback() {
             .bind()
             .await
             .unwrap();
-        state.paired_clients.push(deskpane_host::config::PairedClient {
-            client_id: device_id(mac.id()),
-            client_name: "ChromaTestMac".into(),
-            auth_token: "chroma-token".into(),
-            clipboard_enabled: true,
-            gamepad_enabled: false,
-            gamepad_revision: 0,
-            terminal_enabled: false,
-            paired_at_unix: 1,
-        });
+        // Negotiate video with a legacy pairing that predates optional device grants.
+        let client = serde_json::from_value(serde_json::json!({
+            "client_id": device_id(mac.id()),
+            "client_name": "ChromaTestMac",
+            "auth_token": "chroma-token",
+            "clipboard_enabled": false,
+            "paired_at_unix": 1
+        })).unwrap();
+        state.paired_clients.push(client);
         store.save_state(&state).unwrap();
 
         let initial_444 = Arc::new(std::sync::atomic::AtomicBool::new(false));
