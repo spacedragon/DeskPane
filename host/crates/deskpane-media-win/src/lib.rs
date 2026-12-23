@@ -26,7 +26,10 @@ pub use audio::wasapi::WasapiSystemLoopbackBackend;
 #[cfg(windows)]
 pub use capture::dxgi::{DxgiCaptureBackend, DxgiCursorProvider};
 #[cfg(windows)]
+pub use color::d3d11_ayuv::D3d11AyuvConverter;
+#[cfg(windows)]
 pub use color::d3d11_nv12::{D3d11Nv12Converter, Plan1CursorOverlay};
+pub use encode::probe_hevc_444_support;
 #[cfg(windows)]
 pub use encode::mft::MftHardwareEncoder;
 #[cfg(windows)]

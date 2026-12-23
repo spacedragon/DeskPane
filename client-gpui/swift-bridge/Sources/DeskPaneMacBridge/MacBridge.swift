@@ -1556,6 +1556,11 @@ public func dp_mac_mach_now_ns() -> UInt64 {
     DispatchTime.now().uptimeNanoseconds
 }
 
+@_cdecl("dp_mac_supports_hevc_444_decode")
+public func dp_mac_supports_hevc_444_decode() -> UInt8 {
+    NetworkVideoSource.probeHevc444HardwareDecodeSupport() ? 1 : 0
+}
+
 @_cdecl("dp_mac_audio_set_muted")
 public func dp_mac_audio_set_muted(_ handle: UnsafeMutableRawPointer?, _ muted: UInt8) {
     guard let handle else { return }

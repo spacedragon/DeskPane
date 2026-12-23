@@ -3,7 +3,7 @@ use std::sync::{
     Arc,
 };
 
-use deskpane_protocol::{CaptureTarget, StreamCursorMode, VideoCodec};
+use deskpane_protocol::{CaptureTarget, StreamCursorMode, VideoChroma, VideoCodec};
 
 use crate::{ColorMatrix, EncodedVideoFrame, EncoderTier};
 
@@ -37,6 +37,8 @@ pub struct RecoveryControl {
     /// Foreground window in desktop pixels, for scene detection only.
     /// An empty rectangle means unknown.
     pub foreground: [AtomicI32; 4],
+    /// True when the Host should run Office 4:4:4 HEVC (negotiated, enabled, non-game).
+    pub want_chroma_444: AtomicBool,
 }
 
 impl RecoveryControl {
@@ -69,6 +71,8 @@ pub struct StreamPipelineConfig {
     pub max_fps: u32,
     pub cursor_mode: StreamCursorMode,
     pub color_matrix: ColorMatrix,
+    /// Initial Office 4:4:4 preference (default false). Runtime updates come via `RecoveryControl`.
+    pub chroma_444: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -115,6 +119,17 @@ pub enum StreamPipelineEvent {
         width: u32,
         height: u32,
         fps: u32,
+    },
+    /// Authoritative chroma format and optional fallback diagnostic ID (`deskpane:chroma_*`).
+    Chroma {
+        stream_id: u16,
+        chroma: VideoChroma,
+        reason: Option<String>,
+    },
+    /// Optional sanitized encoder selection, fallback, and failure diagnostics.
+    EncoderDiagnostics {
+        stream_id: u16,
+        diagnostics: deskpane_protocol::VideoEncoderDiagnostics,
     },
     Capture {
         acquire: AcquireSample,
@@ -233,9 +248,156 @@ fn run_windows_display_pipeline<F>(
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     use crate::{
-        capture::dxgi::DxgiCaptureBackend, color::d3d11_nv12::D3d11Nv12Converter,
-        encode::{create_encoder_at_rate, reopen_at_rate}, CaptureBackend,
+        capture::dxgi::DxgiCaptureBackend,
+        color::{
+            d3d11_ayuv::D3d11AyuvConverter,
+            d3d11_nv12::{D3d11Nv12Converter, Plan1CursorOverlay},
+        },
+        encode::{
+            create_encoder_with_diagnostics, policy, reopen_at_rate, EncodeError,
+        },
+        CaptureBackend, HardwareVideoEncoder,
     };
+
+    enum SurfaceConverter {
+        Nv12(D3d11Nv12Converter),
+        Ayuv(D3d11AyuvConverter),
+    }
+
+    impl SurfaceConverter {
+        fn last_output_texture(&self) -> Option<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+            match self {
+                Self::Nv12(c) => c.last_output_texture(),
+                Self::Ayuv(c) => c.last_output_texture(),
+            }
+        }
+
+        fn convert(
+            &mut self,
+            bgra_src: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+            cursor_overlay: Option<&Plan1CursorOverlay>,
+        ) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, String> {
+            match self {
+                Self::Nv12(c) => c.convert(bgra_src, cursor_overlay),
+                Self::Ayuv(c) => c.convert(bgra_src, cursor_overlay),
+            }
+        }
+    }
+
+    let hevc_allowed = config.codec_prefs.is_empty()
+        || config.codec_prefs.contains(&VideoCodec::Hevc);
+
+    type ChromaPipeline = (
+        SurfaceConverter,
+        Box<dyn HardwareVideoEncoder>,
+        VideoChroma,
+        Option<String>,
+        policy::EncoderDiagnostics,
+    );
+    type ChromaOpenError = (String, Option<Box<policy::EncoderDiagnostics>>);
+    let open_chroma_pipeline =
+        |capture: &DxgiCaptureBackend,
+         width: u32,
+         height: u32,
+         opened_fps: u32,
+         want_444: bool,
+         previous: Option<policy::EncoderAttempt>,
+         initial: &dyn Fn(EncoderTier) -> u32|
+         -> Result<ChromaPipeline, ChromaOpenError> {
+            let mut rejected: Option<Box<policy::EncoderDiagnostics>> = None;
+            let mut fallback_reason: Option<String> = None;
+            if want_444 {
+                if !hevc_allowed {
+                    fallback_reason = Some("deskpane:chroma_encoder_unsupported".into());
+                } else {
+                    match D3d11AyuvConverter::new(
+                        capture.device(),
+                        capture.context(),
+                        width,
+                        height,
+                        config.color_matrix,
+                    ) {
+                        Ok(ayuv) => match create_encoder_with_diagnostics(
+                            capture.device(),
+                            (width, height),
+                            opened_fps,
+                            &[VideoCodec::Hevc],
+                            false,
+                            config.color_matrix,
+                            policy::PixelFormat::Ayuv,
+                            previous.clone(),
+                            initial,
+                        ) {
+                            Ok((enc, diag)) => {
+                                return Ok((
+                                    SurfaceConverter::Ayuv(ayuv),
+                                    enc,
+                                    VideoChroma::Yuv444,
+                                    None,
+                                    diag,
+                                ));
+                            }
+                            Err((err, diag)) => {
+                                rejected = Some(diag);
+                                tracing::info!(
+                                    error = %err,
+                                    "NVENC HEVC 4:4:4 unavailable on active display; falling back to 4:2:0"
+                                );
+                                fallback_reason = Some(match err {
+                                    EncodeError::Unavailable(_)
+                                    | EncodeError::UnsupportedCodec(_) => {
+                                        "deskpane:chroma_encoder_unsupported".into()
+                                    }
+                                    _ => "deskpane:chroma_init_failed".into(),
+                                });
+                            }
+                        },
+                        Err(err) => {
+                            tracing::info!(
+                                error = %err,
+                                "D3D11 AYUV 4:4:4 converter unavailable; falling back to 4:2:0"
+                            );
+                            fallback_reason = Some("deskpane:chroma_converter_unsupported".into());
+                        }
+                    }
+                }
+            }
+
+            let nv12 = D3d11Nv12Converter::new(
+                capture.device(),
+                capture.context(),
+                width,
+                height,
+                config.color_matrix,
+            )
+            .map_err(|e| (e.to_string(), rejected.clone()))?;
+            let (enc, mut diag) = create_encoder_with_diagnostics(
+                capture.device(),
+                (width, height),
+                opened_fps,
+                &config.codec_prefs,
+                config.recovery.is_some(),
+                config.color_matrix,
+                policy::PixelFormat::Nv12,
+                previous,
+                initial,
+            )
+            .map_err(|(err, diag)| (err.to_string(), Some(diag)))?;
+            diag.fallback_used |= want_444;
+            if let Some(failed) = rejected {
+                diag.last_failure = diag.last_failure.or(failed.last_failure);
+                for attempt in failed.attempts {
+                    diag.push_attempt(attempt);
+                }
+            }
+            Ok((
+                SurfaceConverter::Nv12(nv12),
+                enc,
+                VideoChroma::Yuv420,
+                fallback_reason,
+                diag,
+            ))
+        };
 
     // Dedicated windowless MTA thread for DXGI + D3D11 + Media Foundation / NVENC.
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -244,7 +406,13 @@ fn run_windows_display_pipeline<F>(
     let mut reported = false;
     let mut masked = false;
     let mut media_outage = false;
+    let mut consecutive_encoder_failures: u32 = 0;
+    let mut last_runtime_failure: Option<policy::EncoderAttempt> = None;
+    let mut last_sent_diag: Option<deskpane_protocol::VideoEncoderDiagnostics> = None;
     while !stop.load(Ordering::Acquire) {
+        let mut encoder_failed = false;
+        let mut active_format = policy::PixelFormat::Nv12;
+        let mut runtime_failure: Option<policy::EncoderAttempt> = None;
         // Scope all desktop-dependent state together. Even initial access
         // denial is retryable. Never retry Acquire on a poisoned duplication.
         let attempt = (|| -> Result<(), String> {
@@ -264,28 +432,59 @@ fn run_windows_display_pipeline<F>(
             let preferred = config.codec_prefs.first().copied().unwrap_or(VideoCodec::Hevc);
             let refresh = capture.refresh_hz();
             let opened = cadence::Cadence::new(requested(), preferred, width, height, refresh).fps();
-            let mut converter = D3d11Nv12Converter::new(
-                capture.device(),
-                capture.context(),
-                width,
-                height,
-                config.color_matrix,
-            )
-            .map_err(|e| e.to_string())?;
+            let desired_444 = || {
+                config.recovery.as_ref().map_or(config.chroma_444, |ctrl| {
+                    ctrl.want_chroma_444.load(Ordering::Acquire)
+                })
+            };
             let initial = |tier| config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
                 quality::initial_target(ctrl.target_bps.load(Ordering::Acquire),
                     tier, ctrl.media.load(Ordering::Acquire))
             });
-            let mut encoder = create_encoder_at_rate(
-                capture.device(),
-                (width, height),
-                opened,
-                &config.codec_prefs,
-                config.recovery.is_some(),
-                config.color_matrix,
-                initial,
-            )
-            .map_err(|e| e.to_string())?;
+            let initial_want_444 = desired_444();
+            let (mut converter, mut encoder, mut active_chroma, chroma_reason, diag) =
+                match open_chroma_pipeline(
+                    &capture, width, height, opened, initial_want_444, last_runtime_failure.take(), &initial,
+                ) {
+                Ok(ok) => ok,
+                Err((err, None)) => return Err(err),
+                Err((err, Some(diag))) => {
+                    encoder_failed = true;
+                    consecutive_encoder_failures = consecutive_encoder_failures.saturating_add(1);
+                    let wire = diag.to_wire();
+                    if last_sent_diag.as_ref() != Some(&wire) {
+                        last_sent_diag = Some(wire.clone());
+                        if !on_event(StreamPipelineEvent::EncoderDiagnostics {
+                            stream_id: config.stream_id,
+                            diagnostics: wire,
+                        }) {
+                            return Ok(());
+                        }
+                    }
+                    tracing::warn!("encoder initialization failed: {}", policy::sanitize_diagnostic(&err));
+                    return Err(diag.last_failure.as_ref().map_or("deskpane:encoder_backend_failed",
+                        |failure| failure.reason.diagnostic_id()).to_string());
+                }
+            };
+            let mut failed_444 = initial_want_444 && active_chroma != VideoChroma::Yuv444;
+            active_format = diag.pixel_format;
+            let open_diag = diag.to_wire();
+            last_sent_diag = Some(open_diag.clone());
+            if !on_event(StreamPipelineEvent::EncoderDiagnostics {
+                stream_id: config.stream_id,
+                diagnostics: open_diag,
+            }) {
+                return Ok(());
+            }
+            if !on_event(StreamPipelineEvent::Chroma {
+                stream_id: config.stream_id,
+                chroma: active_chroma,
+                reason: chroma_reason,
+            }) {
+                return Ok(());
+            }
+            let mut healthy_recorded = false;
+            let mut opened_at = std::time::Instant::now();
             let mut started = false;
             let mut key = KeyRecovery::default();
             let created = std::time::Instant::now();
@@ -304,10 +503,14 @@ fn run_windows_display_pipeline<F>(
             let mut waiting = None;
             let mut local_cut = false;
             let mut picture = cadence::PictureMask::default();
-            let (codec, tier) = (encoder.codec(), encoder.tier());
-            let rates = |fps| cadence::rates(
-                &crate::EncoderConfig::for_display(codec, width, height, fps, config.color_matrix), tier);
-            let (mut native, mut ceiling) = rates(fps);
+            let (mut codec, mut tier) = (encoder.codec(), encoder.tier());
+            let rates_for = |codec, tier, fps| {
+                cadence::rates(
+                    &crate::EncoderConfig::for_display(codec, width, height, fps, config.color_matrix),
+                    tier,
+                )
+            };
+            let (mut native, mut ceiling) = rates_for(codec, tier, fps);
             let mut budget = budget::Budget::new(created, fps, ceiling);
             let mut quality = quality::Quality::new(
                 cadence::programmed_bps(encoder.config().bitrate_bps, fps, encoder.config().fps),
@@ -320,6 +523,7 @@ fn run_windows_display_pipeline<F>(
             let mut last_compact = None::<std::time::Instant>;
             let mut stalled_since = None;
             let mut media_only = false;
+            let mut last_bgra: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
             let run = (|| -> Result<(), String> {
                 while !stop.load(Ordering::Acquire) {
                     let before = std::time::Instant::now();
@@ -337,9 +541,80 @@ fn run_windows_display_pipeline<F>(
                         quality.set_fps(fps, cadence.budget_fps());
                         fps = cadence.budget_fps();
                         budget.set_fps(before, fps);
-                        (native, ceiling) = rates(fps);
+                        (native, ceiling) = rates_for(codec, tier, fps);
                         quality.set_native(native);
                         tracing::debug!(fps, target = cadence.fps(), "effective video frame rate");
+                    }
+                    // Live Office 4:4:4 <-> 4:2:0 switching (e.g. Game mode transition or user toggle).
+                    let want_444 = desired_444();
+                    if !want_444 {
+                        failed_444 = false;
+                    }
+                    let need_chroma_switch = (want_444
+                        && !failed_444
+                        && active_chroma != VideoChroma::Yuv444)
+                        || (!want_444 && active_chroma == VideoChroma::Yuv444);
+                    if need_chroma_switch {
+                        match open_chroma_pipeline(
+                            &capture,
+                            width,
+                            height,
+                            cadence.fps(),
+                            want_444,
+                            None,
+                            &initial,
+                        ) {
+                            Ok((next_conv, next_enc, next_chroma, next_reason, next_diag)) => {
+                                failed_444 = want_444 && next_chroma != VideoChroma::Yuv444;
+                                if next_chroma != active_chroma || next_enc.tier() != tier || next_enc.codec() != codec {
+                                    active_chroma = next_chroma;
+                                    converter = next_conv;
+                                    encoder = next_enc;
+                                    codec = encoder.codec();
+                                    tier = encoder.tier();
+                                    (native, ceiling) = rates_for(codec, tier, fps);
+                                    quality.set_native(native);
+                                    restarted = true;
+                                    started = false;
+                                    opened_at = before;
+                                    healthy_recorded = false;
+                                }
+                                active_format = next_diag.pixel_format;
+                                let wire = next_diag.to_wire();
+                                last_sent_diag = Some(wire.clone());
+                                if !on_event(StreamPipelineEvent::EncoderDiagnostics {
+                                    stream_id: config.stream_id,
+                                    diagnostics: wire,
+                                }) {
+                                    return Ok(());
+                                }
+                                if !on_event(StreamPipelineEvent::Chroma {
+                                    stream_id: config.stream_id,
+                                    chroma: active_chroma,
+                                    reason: next_reason,
+                                }) {
+                                    return Ok(());
+                                }
+                            }
+                            Err((err, failure)) => {
+                                if !want_444 {
+                                    // Release the old session before retrying 4:2:0.
+                                    media_only = true;
+                                    tracing::warn!("4:2:0 restart: {}", policy::sanitize_diagnostic(&err));
+                                    let id = failure.as_ref().and_then(|diag| diag.last_failure.as_ref())
+                                        .map_or("deskpane:encoder_backend_failed", |attempt| attempt.reason.diagnostic_id());
+                                    return Err(id.into());
+                                }
+                                failed_444 = true;
+                                if !on_event(StreamPipelineEvent::Chroma {
+                                    stream_id: config.stream_id,
+                                    chroma: active_chroma,
+                                    reason: Some("deskpane:chroma_init_failed".into()),
+                                }) {
+                                    return Ok(());
+                                }
+                            }
+                        }
                     }
                     // Poll DXGI once without waiting after an unsent local cut.
                     // Still check desktop identity, masking and resize before
@@ -362,6 +637,7 @@ fn run_windows_display_pipeline<F>(
                     if capture.sample.protected && !masked {
                         // Retire the converter and delayed encoder output, including
                         // any cached unmasked texture. Never bootstrap from it.
+                        last_bgra = None;
                         masked = true;
                         reported = false;
                         return Err("protected content masked".into());
@@ -472,7 +748,11 @@ fn run_windows_display_pipeline<F>(
                             created.elapsed(),
                             !idle || converter.last_output_texture().is_some(),
                             request,
-                        )?;
+                        ).map_err(|msg| {
+                            let err = crate::EncodeError::Backend(msg);
+                            runtime_failure = Some(policy::classify_runtime_error(tier, codec, &err));
+                            err.to_string()
+                        })?;
                     // Old clients cannot confirm LTR. A forced HEVC IDR is
                     // still independently decodable at reduced quality. Let
                     // subsequent retries within the same second use full quality.
@@ -488,6 +768,7 @@ fn run_windows_display_pipeline<F>(
                     }
                     let convert = std::time::Instant::now();
                     let sample = if let Some(frame) = fresh {
+                        last_bgra = Some(frame.texture.clone());
                         let overlay = (config.cursor_mode == StreamCursorMode::RemoteOnly)
                             .then(|| capture.plan1_cursor_overlay())
                             .flatten();
@@ -497,9 +778,22 @@ fn run_windows_display_pipeline<F>(
                         picture.converted(masked);
                         Some((tex, frame.capture_ts_us))
                     } else if force || ltr || (refresh && !hold) {
-                        converter
-                            .last_output_texture()
-                            .map(|tex| (tex.clone(), capture.now_qpc_us()))
+                        if let Some(tex) = converter.last_output_texture() {
+                            Some((tex.clone(), capture.now_qpc_us()))
+                        } else if let Some(bgra) = last_bgra.as_ref() {
+                            // Live chroma switch on a static desktop: immediately convert the
+                            // last captured GPU texture without waiting for a new desktop dirty rect.
+                            let overlay = (config.cursor_mode == StreamCursorMode::RemoteOnly)
+                                .then(|| capture.plan1_cursor_overlay())
+                                .flatten();
+                            let tex = converter
+                                .convert(bgra, overlay.as_ref())
+                                .map_err(|e| e.to_string())?;
+                            picture.converted(masked);
+                            Some((tex, capture.now_qpc_us()))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -529,13 +823,27 @@ fn run_windows_display_pipeline<F>(
                     acquire.ordinary = Some(capture.ordinary() && picture.clear(masked));
                     let encoded_sample = sample.is_some() && !skip;
                     let frames = match sample {
-                        Some(_) if skip => encoder.drain_ready().map_err(|e| e.to_string())?,
+                        Some(_) if skip => encoder.drain_ready().map_err(|e| {
+                            runtime_failure = Some(policy::classify_runtime_error(tier, codec, &e));
+                            e.to_string()
+                        })?,
                         Some((tex, ts)) => encoder
                             .encode_nv12(&tex, ts, force)
-                            .map_err(|e| e.to_string())?,
-                        None => encoder.drain_ready().map_err(|e| e.to_string())?,
+                            .map_err(|e| {
+                                runtime_failure = Some(policy::classify_runtime_error(tier, codec, &e));
+                                e.to_string()
+                            })?,
+                        None => encoder.drain_ready().map_err(|e| {
+                            runtime_failure = Some(policy::classify_runtime_error(tier, codec, &e));
+                            e.to_string()
+                        })?,
                     };
                     let encode_us = encode.elapsed().as_micros() as u64;
+                    if !frames.is_empty() && !healthy_recorded && opened_at.elapsed() >= Duration::from_secs(30) {
+                        policy::record_backend_healthy(active_format, tier, codec);
+                        consecutive_encoder_failures = 0;
+                        healthy_recorded = true;
+                    }
                     // The software fallback takes the newest image when it is
                     // done and thereby already runs at the rate it can reach.
                     // Forced keys (startup, restarts, recovery) are naturally
@@ -557,7 +865,11 @@ fn run_windows_display_pipeline<F>(
                         stalled_since = None;
                     }
                     if stalled_since.is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
-                        return Err("new desktop image produced no encoded output".into());
+                        let err = crate::EncodeError::Backend(
+                            "new desktop image produced no encoded output".into(),
+                        );
+                        runtime_failure = Some(policy::classify_runtime_error(tier, codec, &err));
+                        return Err(err.to_string());
                     }
                     if !frames.is_empty() && !capture.still_current() {
                         media_only = false;
@@ -623,7 +935,9 @@ fn run_windows_display_pipeline<F>(
                     media_outage = same;
                     tracing::warn!(%reason, "desktop invalidated");
                     let stream_id = config.stream_id;
-                    let reason = reason.clone();
+                    let reason = runtime_failure.as_ref().map_or_else(
+                        || reason.clone(), |failure| failure.reason.diagnostic_id().to_string(),
+                    );
                     if !on_event(if same {
                         StreamPipelineEvent::MediaRestart { stream_id, reason }
                     } else {
@@ -637,6 +951,12 @@ fn run_windows_display_pipeline<F>(
             run
         })();
         let Err(reason) = attempt else { break };
+        if let Some(failed) = runtime_failure.take() {
+            policy::record_runtime_failure(active_format, &failed);
+            last_runtime_failure = Some(failed);
+            encoder_failed = true;
+            consecutive_encoder_failures = consecutive_encoder_failures.saturating_add(1);
+        }
         if !reported {
             tracing::warn!(%reason, "capture unavailable; rebuilding desktop and encoder");
             if !on_event(StreamPipelineEvent::SecureDesktopProtected {
@@ -648,7 +968,12 @@ fn run_windows_display_pipeline<F>(
             reported = true;
         }
         force_idr.store(true, Ordering::Release);
-        std::thread::sleep(Duration::from_millis(180));
+        let delay = if encoder_failed {
+            policy::pipeline_retry_delay(consecutive_encoder_failures)
+        } else {
+            Duration::from_millis(180)
+        };
+        std::thread::sleep(delay);
     }
     let _ = on_event(StreamPipelineEvent::Stopped {
         stream_id: config.stream_id,

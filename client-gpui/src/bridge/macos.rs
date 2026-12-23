@@ -121,6 +121,7 @@ unsafe extern "C" {
         f64_out: *mut f64,
     ) -> i32;
     fn dp_mac_mach_now_ns() -> u64;
+    fn dp_mac_supports_hevc_444_decode() -> u8;
     fn dp_mac_audio_set_muted(handle: *mut c_void, muted: u8);
     fn dp_mac_audio_toggle_muted(handle: *mut c_void);
     fn dp_mac_audio_set_volume(handle: *mut c_void, volume: f32);
@@ -252,12 +253,20 @@ unsafe impl Send for NativeBridge {}
 unsafe impl Sync for NativeBridge {}
 
 impl NativeBridge {
+    /// Cached real VideoToolbox hardware HEVC 4:4:4 -> `444f` IOSurface Metal decode probe.
+    pub fn supports_hevc_444_decode() -> bool {
+        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBED.get_or_init(|| unsafe { dp_mac_supports_hevc_444_decode() != 0 })
+    }
+
     /// An independent, downscaled copy. The decoder surface is only read here.
     pub(crate) fn still(frame: &PixelBuffer) -> Option<image::RgbImage> {
         use objc2_core_video::*;
-        let limited = match CVPixelBufferGetPixelFormatType(frame) {
-            n if n == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => false,
-            n if n == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => true,
+        let (limited, chroma_444) = match CVPixelBufferGetPixelFormatType(frame) {
+            n if n == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => (false, false),
+            n if n == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => (true, false),
+            n if n == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange => (false, true),
+            n if n == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange => (true, true),
             _ => return None,
         };
         let flags = CVPixelBufferLockFlags::ReadOnly;
@@ -274,17 +283,33 @@ impl NativeBridge {
                 Some((std::slice::from_raw_parts(start.as_ptr().cast::<u8>(), len), stride))
             };
             let still = plane(0).zip(plane(1)).and_then(|((luma, luma_stride), (chroma, chroma_stride))| {
-                still::nv12(&still::Nv12 {
-                    width: CVPixelBufferGetWidth(frame) as u32,
-                    height: CVPixelBufferGetHeight(frame) as u32,
-                    luma,
-                    luma_stride,
-                    chroma,
-                    chroma_stride,
-                    // The same matrix the Metal renderer uses.
-                    bt709: false,
-                    limited,
-                })
+                let width = CVPixelBufferGetWidth(frame) as u32;
+                let height = CVPixelBufferGetHeight(frame) as u32;
+                if chroma_444 {
+                    still::biplanar_444(&still::Yuv444BiPlanar {
+                        width,
+                        height,
+                        luma,
+                        luma_stride,
+                        chroma,
+                        chroma_stride,
+                        // The same matrix the Metal renderer uses.
+                        bt709: false,
+                        limited,
+                    })
+                } else {
+                    still::nv12(&still::Nv12 {
+                        width,
+                        height,
+                        luma,
+                        luma_stride,
+                        chroma,
+                        chroma_stride,
+                        // The same matrix the Metal renderer uses.
+                        bt709: false,
+                        limited,
+                    })
+                }
             });
             CVPixelBufferUnlockBaseAddress(frame, flags);
             still
@@ -638,5 +663,62 @@ impl Drop for NativeBridge {
             dp_mac_destroy(self.handle);
             let _ = Arc::from_raw(self.raw_user_data);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_hevc_444_probe_and_444f_still_roundtrip() {
+        use objc2_core_video::*;
+
+        // Verify the Swift FFI capability probe links and succeeds on Apple Silicon.
+        #[cfg(target_arch = "aarch64")]
+        assert!(NativeBridge::supports_hevc_444_decode());
+
+        // Create a real CoreVideo 444f (bi-planar 4:4:4 full-range) pixel buffer
+        // with alternating pure red and pure cyan columns and verify still() decodes both cleanly.
+        let mut pb: *mut CVPixelBuffer = std::ptr::null_mut();
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                4,
+                2,
+                kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+                None,
+                NonNull::from(&mut pb),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        let frame = unsafe { CFRetained::from_raw(NonNull::new(pb).unwrap()) };
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&frame, CVPixelBufferLockFlags::empty()),
+                kCVReturnSuccess
+            );
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(&frame, 0).cast::<u8>();
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&frame, 0);
+            let uv_base = CVPixelBufferGetBaseAddressOfPlane(&frame, 1).cast::<u8>();
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&frame, 1);
+            let red = [76u8, 85, 255];
+            let cyan = [179u8, 171, 0];
+            for y in 0..2usize {
+                for x in 0..4usize {
+                    let px = if x % 2 == 0 { red } else { cyan };
+                    *y_base.add(y * y_stride + x) = px[0];
+                    *uv_base.add(y * uv_stride + x * 2) = px[1];
+                    *uv_base.add(y * uv_stride + x * 2 + 1) = px[2];
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(&frame, CVPixelBufferLockFlags::empty());
+        }
+
+        let img = NativeBridge::still(&frame).expect("444f still extraction failed");
+        let p0 = img.get_pixel(0, 0).0;
+        let p1 = img.get_pixel(1, 0).0;
+        assert!(p0[0] > 250 && p0[1] < 5 && p0[2] < 5, "red pixel: {p0:?}");
+        assert!(p1[0] < 5 && p1[1] > 250 && p1[2] > 250, "cyan pixel: {p1:?}");
     }
 }

@@ -37,7 +37,8 @@ use deskpane_iroh::{
 };
 use deskpane_media_win::{ColorMatrix, StreamPipelineConfig, StreamPipelineEvent};
 use deskpane_protocol::{
-    CaptureTarget, MediaDatagramHeader, StartStream, VideoStreamState, VideoStreamStatus,
+    CaptureTarget, MediaDatagramHeader, StartStream, VideoChroma, VideoStreamState,
+    VideoStreamStatus,
 };
 use tokio::sync::mpsc;
 
@@ -315,6 +316,10 @@ struct Gate {
     gamepad: Weak<crate::gamepad::Link>,
     format: Option<VideoStreamStatus>,
     tier: Option<deskpane_media_win::EncoderTier>,
+    chroma: VideoChroma,
+    chroma_reason: Option<String>,
+    status_notify: Option<(u32, StatusSender)>,
+    last_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     last_request: Option<Instant>,
     stats: HostWindow,
     stream_start: Instant,
@@ -368,6 +373,10 @@ impl Gate {
             gamepad: Weak::new(),
             format: None,
             tier: None,
+            chroma: VideoChroma::Yuv420,
+            chroma_reason: None,
+            status_notify: None,
+            last_diagnostics: None,
             last_request: None,
             start: Instant::now(),
             stream_start: Instant::now(),
@@ -394,10 +403,36 @@ impl Gate {
         }
     }
 
+    fn effective_chroma_reason(&self) -> Option<String> {
+        if self.chroma == VideoChroma::Yuv444 || !self.policy.office_chroma_444 {
+            None
+        } else if self.policy.game {
+            Some("deskpane:chroma_game_mode".into())
+        } else {
+            self.chroma_reason.clone()
+        }
+    }
+
+    fn sync_format_chroma(&mut self, emit: bool) {
+        let chroma = self.chroma;
+        let reason = self.effective_chroma_reason();
+        if let Some(format) = &mut self.format {
+            let changed = format.chroma != Some(chroma) || format.chroma_reason != reason;
+            format.chroma = Some(chroma);
+            format.chroma_reason = reason;
+            if emit && changed {
+                if let Some((token, tx)) = &self.status_notify {
+                    let _ = tx.send((*token, format.clone()));
+                }
+            }
+        }
+    }
+
     fn set_policy(&mut self, policy: VideoPolicy) {
         if policy.valid() && policy != self.policy {
             self.policy = policy;
             self.refresh_limit();
+            self.sync_format_chroma(true);
         }
     }
 
@@ -479,6 +514,10 @@ impl Gate {
     fn publish_rate(&self) {
         if let Some(ctrl) = &self.recovery {
             ctrl.media.store(!self.policy.game, Ordering::Release);
+            ctrl.want_chroma_444.store(
+                self.policy.office_chroma_444 && !self.policy.game,
+                Ordering::Release,
+            );
             ctrl.target_bps.store(self.rate.effective(), Ordering::Release);
             ctrl.target_fps.store(self.policy.max_fps.map_or(0, u32::from), Ordering::Release);
             let period = frame_period(self.stats.target_fps);
@@ -1142,6 +1181,9 @@ fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> Vi
         width: None,
         height: None,
         fps: None,
+        chroma: None,
+        chroma_reason: None,
+        encoder_diagnostics: None,
     }
 }
 
@@ -1193,6 +1235,8 @@ impl VideoSink {
                 g.tier = Some(tier);
                 g.stats.target_fps = fps;
                 g.publish_rate();
+                let chroma = g.chroma;
+                let chroma_reason = g.effective_chroma_reason();
                 g.format = Some(VideoStreamStatus {
                     stream_id,
                     state: VideoStreamState::Running,
@@ -1202,7 +1246,34 @@ impl VideoSink {
                     height: Some(height),
                     fps: Some(fps),
                     reason: None,
+                    encoder_diagnostics: g.last_diagnostics.clone(),
+                    chroma: Some(chroma),
+                    chroma_reason,
                 });
+                return true;
+            }
+            StreamPipelineEvent::Chroma {
+                stream_id: _,
+                chroma,
+                reason,
+            } => {
+                let switched = g.format.is_some() && g.chroma != chroma;
+                g.chroma = chroma;
+                g.chroma_reason = reason;
+                if switched {
+                    g.invalidate();
+                }
+                g.sync_format_chroma(!switched);
+                return true;
+            }
+            StreamPipelineEvent::EncoderDiagnostics {
+                stream_id: _,
+                diagnostics,
+            } => {
+                if let Some(fmt) = g.format.as_mut() {
+                    fmt.encoder_diagnostics = Some(diagnostics.clone());
+                }
+                g.last_diagnostics = Some(diagnostics);
                 return true;
             }
             StreamPipelineEvent::Capture {
@@ -1436,17 +1507,21 @@ impl VideoSink {
                 }
                 g.refresh_desktop();
                 g.format = None;
-                status(
+                let mut update = status(
                     stream_id,
                     VideoStreamState::SecureDesktopProtected,
                     Some(reason),
-                )
+                );
+                update.encoder_diagnostics = g.last_diagnostics.clone();
+                update
             }
             StreamPipelineEvent::Error { stream_id, message } => {
                 g.invalidate();
                 g.format = None;
                 tracing::warn!(stream_id, "video stream failed: {message}");
-                status(stream_id, VideoStreamState::Error, None)
+                let mut update = status(stream_id, VideoStreamState::Error, None);
+                update.encoder_diagnostics = g.last_diagnostics.clone();
+                update
             }
             StreamPipelineEvent::Stopped { stream_id } => {
                 if g.desktop_id.is_some() {
@@ -1507,6 +1582,7 @@ impl ActiveVideoStream {
         let color_matrix = ColorMatrix::for_client_capabilities(gpui_bt601_surface);
         let stream_id = req.stream_id;
         let control = recovery.then(|| Arc::new(RecoveryControl::default()));
+        let initial_policy = req.policy.unwrap_or_default();
         let pipeline_cfg = StreamPipelineConfig {
             recovery: control.clone(),
             stream_id,
@@ -1517,21 +1593,23 @@ impl ActiveVideoStream {
             max_fps,
             cursor_mode: req.cursor_mode,
             color_matrix,
+            chroma_444: initial_policy.office_chroma_444 && !initial_policy.game,
         };
 
         let (frames, mut rx) = mpsc::channel(queue_slots(MAX_FPS));
         let gate = Arc::new(Mutex::new(Gate::new(max_fps)));
+        let token = gate.lock().unwrap().epoch;
         let tracker = {
             let mut g = gate.lock().unwrap();
             g.recovery = control;
+            g.status_notify = Some((token, status_tx.clone()));
             if let Some(rtt) = selected_path_rtt(&conn) {
                 g.rate = rate::Rate::new(START_BPS, rtt.as_millis() as u64);
             }
-            g.set_policy(req.policy.unwrap_or_default());
+            g.set_policy(initial_policy);
             g.publish_rate();
             g.tracker.clone()
         };
-        let token = gate.lock().unwrap().epoch;
         let sink = VideoSink {
             frames,
             gate: gate.clone(),
@@ -2563,6 +2641,18 @@ mod tests {
             (EncoderTier::MediaFoundationHw, VideoCodec::H264, false),
             (EncoderTier::MediaFoundationHw, VideoCodec::Hevc, true),
         ] {
+            assert!(sink.push(StreamPipelineEvent::EncoderDiagnostics {
+                stream_id: 0,
+                diagnostics: deskpane_protocol::VideoEncoderDiagnostics {
+                    backend: Some(tier.name().into()),
+                    preference: "auto".into(),
+                    pixel_format: "nv12".into(),
+                    fallback_used: false,
+                    recovery_retry_used: false,
+                    last_failure: None,
+                    attempts: vec![],
+                },
+            }));
             assert!(sink.push(StreamPipelineEvent::Started {
                 stream_id: 0,
                 codec,
@@ -2571,6 +2661,15 @@ mod tests {
                 height: 2160,
                 fps: 60,
             }));
+            assert_eq!(
+                gate.lock()
+                    .unwrap()
+                    .format
+                    .as_ref()
+                    .and_then(|f| f.encoder_diagnostics.as_ref())
+                    .and_then(|d| d.backend.as_deref()),
+                Some(tier.name())
+            );
             assert_eq!(ctrl.game_delta_limit.load(Ordering::Acquire) != 0, enabled);
         }
         for (game, mbps, max) in [(false, 12, 0), (true, 45, 1_048_560), (true, 12, 284_984)] {
@@ -3052,6 +3151,7 @@ mod tests {
             game: false,
             max_mbps: None,
             max_fps: Some(requested),
+            ..Default::default()
         });
         assert!(ctrl.media.load(Ordering::Acquire));
         cadence.set_game(!ctrl.media.load(Ordering::Acquire));
@@ -3405,5 +3505,114 @@ mod tests {
         assert!(g.permits(Some(g.epoch)));
         g.capture_alive -= LEASE;
         assert!(!g.permits(Some(g.epoch)));
+    }
+
+    #[test]
+    fn office_chroma_444_follows_scene_and_reports_fallback_reasons() {
+        let (frames, _rx) = mpsc::channel(4);
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+        let ctrl = Arc::new(RecoveryControl::default());
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        {
+            let mut g = gate.lock().unwrap();
+            g.recovery = Some(ctrl.clone());
+            g.status_notify = Some((1, status_tx.clone()));
+            // Office mode with 4:4:4 requested sets want_chroma_444 = true.
+            g.set_policy(VideoPolicy {
+                game: false,
+                office_chroma_444: true,
+                ..Default::default()
+            });
+            assert!(ctrl.want_chroma_444.load(Ordering::Acquire));
+        }
+        let sink = VideoSink {
+            frames,
+            gate: gate.clone(),
+            status: status_tx,
+            token: 1,
+            release: None,
+        };
+        let diagnostics = |format: &str| StreamPipelineEvent::EncoderDiagnostics {
+            stream_id: 0,
+            diagnostics: deskpane_protocol::VideoEncoderDiagnostics {
+                backend: Some("NVENC".into()),
+                preference: "auto".into(),
+                pixel_format: format.into(),
+                fallback_used: false,
+                recovery_retry_used: false,
+                last_failure: None,
+                attempts: vec![],
+            },
+        };
+        assert!(sink.push(diagnostics("ayuv")));
+        // Pipeline reports active 4:4:4 then Started.
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv444,
+            reason: None,
+        }));
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+        }));
+        let epoch_444 = {
+            let g = gate.lock().unwrap();
+            let fmt = g.format.as_ref().unwrap();
+            assert_eq!(fmt.encoder_diagnostics.as_ref().unwrap().pixel_format, "ayuv");
+            assert_eq!(fmt.chroma, Some(VideoChroma::Yuv444));
+            assert_eq!(fmt.chroma_reason, None);
+            g.epoch
+        };
+
+        // Entering Game mode immediately clears want_chroma_444 and, once pipeline
+        // switches to 4:2:0, invalidates the old epoch and reports deskpane:chroma_game_mode.
+        {
+            let mut g = gate.lock().unwrap();
+            let mut game_policy = g.policy;
+            game_policy.game = true;
+            g.set_policy(game_policy);
+            assert!(!ctrl.want_chroma_444.load(Ordering::Acquire));
+        }
+        assert!(sink.push(diagnostics("nv12")));
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv420,
+            reason: None,
+        }));
+        {
+            let g = gate.lock().unwrap();
+            assert_ne!(g.epoch, epoch_444);
+            let fmt = g.format.as_ref().unwrap();
+            assert_eq!(fmt.chroma, Some(VideoChroma::Yuv420));
+            assert_eq!(fmt.chroma_reason.as_deref(), Some("deskpane:chroma_game_mode"));
+        }
+
+        // Returning to Office when the encoder fails 4:4:4 reports the pipeline fallback reason.
+        {
+            let mut g = gate.lock().unwrap();
+            let mut office_policy = g.policy;
+            office_policy.game = false;
+            g.set_policy(office_policy);
+            assert!(ctrl.want_chroma_444.load(Ordering::Acquire));
+        }
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv420,
+            reason: Some("deskpane:chroma_encoder_unsupported".into()),
+        }));
+        let last_status = std::iter::from_fn(|| status_rx.try_recv().ok())
+            .last()
+            .unwrap()
+            .1;
+        assert_eq!(last_status.encoder_diagnostics.as_ref().unwrap().pixel_format, "nv12");
+        assert_eq!(last_status.chroma, Some(VideoChroma::Yuv420));
+        assert_eq!(
+            last_status.chroma_reason.as_deref(),
+            Some("deskpane:chroma_encoder_unsupported")
+        );
     }
 }

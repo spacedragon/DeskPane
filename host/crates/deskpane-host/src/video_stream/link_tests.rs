@@ -476,6 +476,7 @@ async fn run(case: &Case) -> Seen {
                 game: case.game,
                 max_mbps: case.limit,
                 max_fps: Some(fps),
+                ..Default::default()
             });
         }
         sleep(Duration::from_millis(50)).await;

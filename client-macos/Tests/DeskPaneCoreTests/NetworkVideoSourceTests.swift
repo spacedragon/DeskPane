@@ -11,6 +11,149 @@ struct NetworkVideoSourceTests {
         (1 << 63) | (1 << 60) | (UInt64(epoch) << 16) | 1
     }
 
+    @Test("HEVC SPS chroma_format_idc parser distinguishes 4:2:0 and 4:4:4 and probes hardware decode")
+    func hevcChromaParsingAndHardwareProbe() throws {
+        // Real 4:2:0 SPS encoded by VideoToolbox must parse as chroma_format_idc == 1.
+        let frames420 = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 320, height: 180, frameCount: 1)
+        let first420 = try #require(frames420.first)
+        let nalus420 = NetworkVideoSource.splitAnnexBNALUs(first420.data)
+        let sps420 = try #require(nalus420.first { (($0[0] >> 1) & 0x3F) == 33 })
+        #expect(NetworkVideoSource.hevcSpsChromaFormatIDC(sps420) == 1)
+
+        // Synthetic Main 4:4:4 8-bit SPS must parse as chroma_format_idc == 3.
+        let (_, sps444, _) = NetworkVideoSource.syntheticHevc444ParameterSets()
+        #expect(NetworkVideoSource.hevcSpsChromaFormatIDC(sps444) == 3)
+
+        // Malformed / non-SPS inputs must return nil safely.
+        #expect(NetworkVideoSource.hevcSpsChromaFormatIDC(Data()) == nil)
+        #expect(NetworkVideoSource.hevcSpsChromaFormatIDC(Data([0x40, 0x01, 0x00, 0x00])) == nil)
+
+        // On Apple Silicon, hardware HEVC 4:4:4 -> 444f IOSurface probe must match real VT support.
+        #if arch(arm64)
+        #expect(NetworkVideoSource.probeHevc444HardwareDecodeSupport())
+        #endif
+    }
+
+    @Test("Decoded 4:2:0 HEVC frames report actual 420f pixel format and half-resolution chroma plane")
+    func decodedPixelFormatFollowsActualBufferAndNeverMislabels() throws {
+        let frames = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 640, height: 360, frameCount: 2)
+        let first = try #require(frames.first)
+        let source = NetworkVideoSource(streamId: 0, codec: .hevc)
+        var observedFourCC: OSType?
+        var chromaPlaneSize: (Int, Int)?
+        var signalFormats: [String] = []
+        source.onSignalStateChange = { state in
+            if case let .active(_, _, fmt) = state {
+                signalFormats.append(fmt)
+            }
+        }
+        source.onFrame = { frame in
+            observedFourCC = CVPixelBufferGetPixelFormatType(frame.pixelBuffer)
+            chromaPlaneSize = (
+                CVPixelBufferGetWidthOfPlane(frame.pixelBuffer, 1),
+                CVPixelBufferGetHeightOfPlane(frame.pixelBuffer, 1)
+            )
+        }
+        source.start()
+        defer { source.stop() }
+        source.pushAccessUnit(first.data, ptsUs: first.ptsUs, isIdr: true, frameTag: keyTag(1))
+        source.flushAndWait()
+
+        #expect(observedFourCC == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        #expect(chromaPlaneSize?.0 == 320 && chromaPlaneSize?.1 == 180)
+        #expect(signalFormats.last == "HEVC · 420f")
+    }
+
+    @Test("Real Windows NVENC HEVC 4:4:4 fixture decodes to 444f IOSurface with full-resolution chroma fidelity",
+          .enabled(if: ProcessInfo.processInfo.environment["DESKPANE_HEVC_444_FIXTURE"] != nil))
+    func decodeNativeNvencHevc444Fixture() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["DESKPANE_HEVC_444_FIXTURE"])
+        let annexB = try Data(contentsOf: URL(fileURLWithPath: path))
+        let nalus = NetworkVideoSource.splitAnnexBNALUs(annexB)
+        let sps = try #require(nalus.first { (($0[0] >> 1) & 0x3F) == 33 })
+        #expect(NetworkVideoSource.hevcSpsChromaFormatIDC(sps) == 3)
+
+        let source = NetworkVideoSource(streamId: 0, codec: .hevc)
+        var decodedPB: CVPixelBuffer?
+        var signalFormats: [String] = []
+        source.onSignalStateChange = { state in
+            if case let .active(_, _, fmt) = state {
+                signalFormats.append(fmt)
+            }
+        }
+        source.onFrame = { frame in
+            decodedPB = frame.pixelBuffer
+        }
+        source.start()
+        defer { source.stop() }
+        source.pushAccessUnit(annexB, ptsUs: 1_000_000, isIdr: true, frameTag: keyTag(1))
+        source.flushAndWait()
+
+        let pb = try #require(decodedPB)
+        #expect(CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange)
+        #expect(CVPixelBufferGetIOSurface(pb) != nil)
+        let width = CVPixelBufferGetWidth(pb)
+        let height = CVPixelBufferGetHeight(pb)
+        #expect(width == 1920 && height == 1080)
+        #expect(CVPixelBufferGetWidthOfPlane(pb, 0) == width)
+        #expect(CVPixelBufferGetHeightOfPlane(pb, 0) == height)
+        #expect(CVPixelBufferGetWidthOfPlane(pb, 1) == width)
+        #expect(CVPixelBufferGetHeightOfPlane(pb, 1) == height)
+        #expect(signalFormats.last == "HEVC · 444f")
+
+        // Pixel-by-pixel BT.601 Full-Range RGB verification matching GPUI Metal surface_fragment.
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let yBase = try #require(CVPixelBufferGetBaseAddressOfPlane(pb, 0)).assumingMemoryBound(to: UInt8.self)
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        let uvBase = try #require(CVPixelBufferGetBaseAddressOfPlane(pb, 1)).assumingMemoryBound(to: UInt8.self)
+        let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+
+        func sampleRGB(_ x: Int, _ y: Int) -> (r: Double, g: Double, b: Double) {
+            let yv = Double(yBase[y * yStride + x]) / 255.0
+            let cb = Double(uvBase[y * uvStride + x * 2]) / 255.0 - 0.5
+            let cr = Double(uvBase[y * uvStride + x * 2 + 1]) / 255.0 - 0.5
+            let r = min(max(yv + 1.402 * cr, 0.0), 1.0) * 255.0
+            let g = min(max(yv - 0.3441 * cb - 0.7141 * cr, 0.0), 1.0) * 255.0
+            let b = min(max(yv + 1.772 * cb, 0.0), 1.0) * 255.0
+            return (r, g, b)
+        }
+
+        // 1. Solid quadrants (y = 270): Red, Green, Blue, Cyan.
+        let redPx = sampleRGB(240, 270)
+        let greenPx = sampleRGB(720, 270)
+        let bluePx = sampleRGB(1200, 270)
+        let cyanPx = sampleRGB(1680, 270)
+        #expect(redPx.r > 240 && redPx.g < 15 && redPx.b < 15)
+        #expect(greenPx.r < 15 && greenPx.g > 240 && greenPx.b < 15)
+        #expect(bluePx.r < 15 && bluePx.g < 15 && bluePx.b > 240)
+        #expect(cyanPx.r < 15 && cyanPx.g > 240 && cyanPx.b > 240)
+
+        // 2. Bottom-half 1-pixel alternating vertical Red (even x) / Cyan (odd x) stripes:
+        // 4:2:0 subsampling destroys chroma separation here; true 4:4:4 preserves per-pixel color!
+        var evenRedSum = 0.0
+        var oddRedSum = 0.0
+        var evenBlueSum = 0.0
+        var oddBlueSum = 0.0
+        let sampleCount = 32
+        for i in 0..<sampleCount {
+            let evenX = 400 + i * 2
+            let oddX = evenX + 1
+            let e = sampleRGB(evenX, 810)
+            let o = sampleRGB(oddX, 810)
+            evenRedSum += e.r
+            oddRedSum += o.r
+            evenBlueSum += e.b
+            oddBlueSum += o.b
+        }
+        let avgEvenR = evenRedSum / Double(sampleCount)
+        let avgOddR = oddRedSum / Double(sampleCount)
+        let avgEvenB = evenBlueSum / Double(sampleCount)
+        let avgOddB = oddBlueSum / Double(sampleCount)
+        #expect(avgEvenR - avgOddR > 150.0, "expected strong 1px red/cyan separation, got evenR=\(avgEvenR) oddR=\(avgOddR)")
+        #expect(avgOddB - avgEvenB > 150.0, "expected strong 1px blue separation, got evenB=\(avgEvenB) oddB=\(avgOddB)")
+    }
+
     @Test("An independent HEVC IDR keeps VT warm in either arrival order and fences old callbacks")
     func warmEpochFence() throws {
         let frames = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 640, height: 360, frameCount: 2)

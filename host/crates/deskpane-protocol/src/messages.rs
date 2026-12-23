@@ -225,6 +225,9 @@ pub struct Capabilities {
     /// The client reports its mode after `welcome`, also when it only watches.
     #[serde(default, skip_serializing_if = "is_false")]
     pub control_state: bool,
+    /// Both peers have probed and verified real Office 4:4:4 HEVC support.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub office_chroma_444: bool,
     /// The Host can add a dedicated extended display for this visit.
     #[serde(default, skip_serializing_if = "is_false")]
     pub virtual_display: bool,
@@ -253,6 +256,7 @@ impl Default for Capabilities {
             terminal: false,
             diagnostic_ids: false,
             control_state: false,
+            office_chroma_444: false,
             virtual_display: false,
         }
     }
@@ -504,6 +508,24 @@ impl VideoCodec {
     }
 }
 
+/// Chroma subsampling format of the encoded video stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoChroma {
+    #[default]
+    Yuv420,
+    Yuv444,
+}
+
+impl VideoChroma {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Yuv420 => "4:2:0",
+            Self::Yuv444 => "4:4:4",
+        }
+    }
+}
+
 /// Capture target reservation for unified Display (M1) and per-Window (M4) streaming.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -537,11 +559,20 @@ pub struct VideoPolicy {
     /// `Capabilities::video_max_fps`. Other Hosts keep `StartStream::max_fps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fps: Option<u16>,
+    /// Request 4:4:4 chroma during non-game Office scenes. Sent only when both
+    /// peers negotiated `Capabilities::office_chroma_444`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub office_chroma_444: bool,
 }
 
 impl Default for VideoPolicy {
     fn default() -> Self {
-        Self { game: true, max_mbps: None, max_fps: None }
+        Self {
+            game: true,
+            max_mbps: None,
+            max_fps: None,
+            office_chroma_444: false,
+        }
     }
 }
 
@@ -619,6 +650,39 @@ pub enum VideoStreamState {
     Error,
 }
 
+/// Sanitized, wire-safe record of one encoder probe, skip, init failure, or
+/// runtime failure. Raw driver strings and local paths are never sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoEncoderAttempt {
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<VideoCodec>,
+    pub stage: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i64>,
+    pub diagnostic_id: String,
+}
+
+/// Optional encoder selection, fallback, and failure diagnostics carried on
+/// `VideoStreamStatus`. Older peers omit or ignore this field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoEncoderDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    pub preference: String,
+    /// Input pixel/chroma format (`nv12` or `ayuv`).
+    pub pixel_format: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recovery_retry_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<VideoEncoderAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<VideoEncoderAttempt>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoStreamStatus {
     #[serde(default)]
@@ -636,6 +700,14 @@ pub struct VideoStreamStatus {
     pub fps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Actual effective chroma format of the running stream. Absent from older Hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<VideoChroma>,
+    /// Stable diagnostic ID (`deskpane:chroma_*`) explaining why 4:4:4 is inactive or fell back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_diagnostics: Option<VideoEncoderDiagnostics>,
 }
 
 /// Default audio streaming parameters (M2 low-latency LAN profile: 48 kHz Stereo 5 ms Opus).

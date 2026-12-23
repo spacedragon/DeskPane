@@ -291,6 +291,7 @@ impl HostSessionClient {
                     hevc_recovery: true,
                     video_policy: true,
                     virtual_display: true,
+                    office_chroma_444: crate::bridge::NativeBridge::supports_hevc_444_decode(),
                     ..Capabilities::default()
                 }
             } else {
