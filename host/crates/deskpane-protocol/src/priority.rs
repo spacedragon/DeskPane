@@ -53,6 +53,7 @@ impl MessagePriority {
             | MessageBody::ClipboardToggle(_)
             | MessageBody::ClipboardUpdate(_)
             | MessageBody::ClipboardAck(_)
+            | MessageBody::FileClipboardState { .. }
             | MessageBody::FileClipboardUpdate(_)
             | MessageBody::FileClipboardAck(_)
             | MessageBody::FileClipboardFetch(_) => Self::Clipboard,
@@ -107,6 +108,22 @@ impl PrioritizedOutboundQueue {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Retire unsent desktop offers and acknowledgements with their grant.
+    pub fn discard_file_clipboard(&mut self) {
+        self.clipboard.retain(|m| !matches!(m.body,
+            MessageBody::FileClipboardUpdate(_) | MessageBody::FileClipboardAck(_)));
+    }
+
+    /// Discard only this download's unsent data. The completion and
+    /// concurrent transfers on the same connection must still be delivered.
+    pub fn discard_download(&mut self, transfer_id: &str) {
+        self.file_transfer.retain(|msg| match &msg.body {
+            MessageBody::FileTransferManifest(m) => m.transfer_id != transfer_id,
+            MessageBody::FileTransferChunk(c) => c.transfer_id != transfer_id,
+            _ => true,
+        });
     }
 
     pub fn dropped_count(&self) -> u64 {
