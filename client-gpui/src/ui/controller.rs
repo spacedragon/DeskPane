@@ -2389,6 +2389,7 @@ impl AppController {
             self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
             explicit,
+            self.keeps_last_picture(),
         );
     }
 

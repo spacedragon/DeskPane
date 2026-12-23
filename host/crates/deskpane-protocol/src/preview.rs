@@ -122,6 +122,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_or_malformed_preview_blanks_only_the_card() {
+        for value in [
+            serde_json::json!("jpeg"),
+            serde_json::json!({"raw": "invalid"}),
+            serde_json::Value::Null,
+        ] {
+            let h: crate::VideoHealth = serde_json::from_value(serde_json::json!({
+                "epoch": 5, "latest": 9, "preview": value
+            }))
+            .unwrap();
+            assert!(h.preview.is_none());
+            assert_eq!(h.latest, Some(9));
+        }
+    }
+
+    #[test]
     fn fixed_format_excludes_padding_alpha_and_extra_payloads() {
         let mut pixels = vec![0; 520 * 80];
         let make = |p: &[u8]| FrostedPreview::from_bgra(128, 80, 520, p);

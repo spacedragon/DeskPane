@@ -961,6 +961,9 @@ impl Gate {
     }
 
     fn invalidate(&mut self) {
+        if let Some(control) = &self.recovery {
+            control.preview.clear();
+        }
         self.resume();
         self.key = None;
         self.written = None;
@@ -1007,6 +1010,11 @@ impl Gate {
                 self.bind(desktop);
             }
         }
+    }
+
+    fn reported_ordinary(&self) -> Option<bool> {
+        // Never let a legacy client extract a clear picture.
+        self.ordinary.filter(|ordinary| !ordinary)
     }
 
     fn refresh_desktop(&mut self) {
@@ -1318,7 +1326,12 @@ impl VideoSink {
                 // Do not authorize previews on older clients. Windows can show
                 // the lock cover on Default. Linux reports screensaver state
                 // separately from video. Neither proves this frame is safe.
-                g.ordinary = acquire.ordinary.filter(|ordinary| !ordinary);
+                g.ordinary = acquire.ordinary;
+                if acquire.ordinary != Some(true) || acquire.protected {
+                    if let Some(control) = &g.recovery {
+                        control.preview.clear();
+                    }
+                }
                 g.publish_rate();
                 g.capture_alive = Instant::now();
                 // Scenes are told by all updates, not only by the sampled ones.
@@ -2167,6 +2180,32 @@ impl ActiveVideoStream {
         g.stats.inject_max_us = g.stats.inject_max_us.max(elapsed.as_micros() as u64);
     }
 
+    pub(crate) fn preview_control(&self) -> Option<Arc<RecoveryControl>> {
+        self.gate.lock().unwrap().recovery.clone()
+    }
+
+    /// Check again when the message leaves the priority queue. Never attach
+    /// a field to an earlier generation, or while video is held for repair.
+    pub(crate) fn attach_preview(&self, health: &mut VideoHealth, allowed: bool) {
+        let Some(control) = self.preview_control() else {return};
+        let current = || {
+            let mut gate = self.gate.lock().unwrap();
+            gate.refresh_desktop();
+            gate.permits(Some(health.epoch))
+                && gate.input_epoch.is_some() && gate.input_epoch == health.input_epoch
+                && gate.repair.is_none_or(|r| r.plan == Recovery::Anchor) && !gate.awaiting_key
+                && gate.ordinary == Some(true) && health.ordinary.is_none()
+                && health.latest.is_some() && !health.repair
+        };
+        if let Some(field) = control.preview.report(allowed && current()) {
+            if current() {
+                health.preview = Some(field);
+            } else {
+                control.preview.clear();
+            }
+        }
+    }
+
     pub fn take_trace(&self) -> Option<Vec<VideoTrace>> {
         self.gate.lock().unwrap().trace.take()
     }
@@ -2184,7 +2223,7 @@ impl ActiveVideoStream {
         let health = VideoHealth {
             repair: g.repair.is_some_and(|r| r.plan == Recovery::Normal),
             input_epoch: if independent { g.input_epoch } else { None },
-            ordinary: g.ordinary,
+            ordinary: g.reported_ordinary(),
             preview: None,
             epoch: g.epoch,
             latest: g.sent.back().copied(),
@@ -3320,7 +3359,7 @@ mod tests {
                 target_bps: 1,
                 rate: (false, None),
             });
-            gate.lock().unwrap().ordinary
+            gate.lock().unwrap().reported_ordinary()
         };
         assert_eq!(gate.lock().unwrap().ordinary, None);
         assert_eq!(poll(1, Some(true)), None);

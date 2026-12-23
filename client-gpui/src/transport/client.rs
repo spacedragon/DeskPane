@@ -192,10 +192,10 @@ impl HostSessionClient {
     }
 
     pub fn connect(&self, record: PairedHostRecord, client_id: String, client_name: String) {
-        self.connect_desktop(record, client_id, client_name, true);
+        self.connect_desktop(record, client_id, client_name, true, true);
     }
 
-    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool) {
+    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool, frosted_preview: bool) {
         self.disconnect();
         let connecting = Instant::now();
 
@@ -289,7 +289,7 @@ impl HostSessionClient {
                     app_scene: true,
                     gpui_bt601_surface: true,
                     video_visibility: true,
-                    frosted_preview: true,
+                    frosted_preview,
                     desktop_input: true,
                     hevc_recovery: true,
                     video_policy: true,

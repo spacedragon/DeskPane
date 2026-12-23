@@ -26,8 +26,24 @@ impl Preview {
 }
 
 impl AppController {
+    pub(in crate::ui) fn keeps_last_picture(&self) -> bool {
+        !self.prefs.skip_last_picture
+    }
+
+    pub(in crate::ui) fn set_keeps_last_picture(&mut self, keep: bool) -> std::io::Result<()> {
+        if !keep {
+            // Hide immediately even if the preference cannot be persisted.
+            self.preview.clear();
+            self.desktop_access.frosted_preview = false;
+            self.prefs.skip_last_picture = true;
+        }
+        self.prefs_store
+            .update(&mut self.prefs, |prefs| prefs.skip_last_picture = !keep)
+    }
+
     pub(super) fn preview_permitted(&self, session: u64) -> bool {
-        self.desktop_access.available
+        self.keeps_last_picture()
+            && self.desktop_access.available
             && self.desktop_access.frosted_preview
             && self.host_control_enabled
             && !self.input_controller.display_paused

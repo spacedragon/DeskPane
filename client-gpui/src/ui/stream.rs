@@ -1179,6 +1179,38 @@ mod tests {
     }
 
     #[test]
+    fn preview_authority_expires_independently_of_decoded_frames() {
+        let mut s = Stream::default();
+        let h = VideoHealth {ordinary: None, input_epoch: Some(5), ..health(9, 10)};
+        assert!(!s.permits_preview());
+        s.update(h, Instant::now(), 0);
+        assert!(s.permits_preview());
+        for invalid in [
+            VideoHealth {ordinary: Some(true), ..h}, // Legacy Host.
+            VideoHealth {ordinary: Some(false), ..h},
+            VideoHealth {repair: true, ..h},
+            VideoHealth {input_epoch: None, ..h},
+            VideoHealth {latest: None, ..h},
+        ] {
+            s.update(invalid, Instant::now(), 0);
+            assert!(!s.permits_preview());
+        }
+        s.update(h, Instant::now()-Duration::from_secs(2), 0);
+        s.display.lock().presented(VideoPresented {epoch:9,seq:10},1.);
+        assert!(!s.permits_preview());
+        s.update(h, Instant::now(), 0);
+        s.holding = true;
+        assert!(!s.permits_preview());
+        s.holding = false;
+        s.visibility.change(false,true);
+        assert!(!s.permits_preview());
+        s.clear_source();
+        s.visibility.change(true,true);
+        s.visibility.stopped();
+        assert!(!s.permits_preview());
+    }
+
+    #[test]
     fn visible_generation_requires_non_skipped_metal_receipt_and_live_health() {
         let mut s = Stream::default();
         let ack = VideoPresented { epoch: 9, seq: 10 };

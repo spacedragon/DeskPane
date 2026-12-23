@@ -139,3 +139,100 @@ mod tests {
         assert!(!file.exists());
     }
 }
+
+// Decode the actual control message, not an image blurred by the UI.
+// The optional output is a synthetic comparison for manual inspection.
+#[test]
+fn preview_wire_omits_text_icons_and_metadata_but_keeps_layout() {
+    use deskpane_protocol::{MessageBody, VideoHealth, WireMessage, decode_frame, encode_frame};
+    use image::{Rgb, RgbImage};
+    let mut source = RgbImage::from_fn(800, 500, |x, y| {
+        Rgb(match (x, y) {
+            (_, 0..60) => [26, 39, 68],
+            (0..=175, _) => [59, 82, 176],
+            (176..490, _) => [237, 242, 248],
+            (_, 60..300) => [232, 120, 70],
+            _ => [18, 164, 129],
+        })
+    });
+    let frost = |img: &RgbImage| {
+        let mut bgra = image::DynamicImage::ImageRgb8(img.clone()).into_rgba8();
+        bgra.pixels_mut().for_each(|p| p.0.swap(0, 2));
+        deskpane_host::preview::frost_bgra(800, 500, 3200, &bgra).unwrap()
+    };
+    let plain = frost(&source);
+    // Synthetic "1234" in 10x14 type and a 20px checkerboard icon.
+    for (i, glyph) in [
+        [4, 12, 4, 4, 4, 4, 14],
+        [14, 17, 1, 2, 4, 8, 31],
+        [30, 1, 1, 14, 1, 1, 30],
+        [2, 6, 10, 18, 31, 2, 2],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for y in 0..14 {
+            for x in 0..10 {
+                if glyph[y / 2] & (16 >> (x / 2)) != 0 {
+                    source.put_pixel(246 + i as u32 * 14 + x, 175 + y as u32, Rgb([0; 3]));
+                }
+            }
+        }
+    }
+    for y in 0..20 {
+        for x in 0..20 {
+            source.put_pixel(
+                210 + x,
+                172 + y,
+                Rgb(if (x / 5 + y / 5) % 2 == 0 {
+                    [0; 3]
+                } else {
+                    [255; 3]
+                }),
+            );
+        }
+    }
+    let h = VideoHealth {
+        ordinary: None,
+        preview: Some(frost(&source)),
+        epoch: 1,
+        input_epoch: Some(2),
+        latest: Some(3),
+        repair: false,
+        window: None,
+    };
+    let wire = encode_frame(&WireMessage::v1(MessageBody::VideoHealth(Box::new(h)))).unwrap();
+    assert!(wire.len() < 512);
+    let MessageBody::VideoHealth(health) = decode_frame(&wire).unwrap().body else {
+        panic!()
+    };
+    let preview = health.preview.unwrap();
+    let differences = preview
+        .rgb()
+        .zip(plain.rgb())
+        .map(|(a, b)| a.abs_diff(b))
+        .collect::<Vec<_>>();
+    assert!(differences.iter().all(|&delta| delta <= 17));
+    assert!(differences.iter().filter(|&&delta| delta != 0).count() < 32);
+    let image = render(&preview);
+    let pixels = image.as_bytes(0).unwrap();
+    let decoded = RgbImage::from_fn(320, 200, |x, y| {
+        let i = ((320 * y + x) * 4) as usize;
+        Rgb([pixels[i + 2], pixels[i + 1], pixels[i]])
+    });
+    assert!(decoded.get_pixel(25, 125)[2] > 140);
+    assert!(decoded.get_pixel(265, 75)[0] > 200);
+    assert!(decoded.get_pixel(265, 170)[1] > 130);
+    if let Some(dir) = std::env::var_os("DESKPANE_PREVIEW_TEST_DIR") {
+        let comparison = RgbImage::from_fn(1600, 500, |x, y| {
+            if x < 800 {
+                *source.get_pixel(x, y)
+            } else {
+                *decoded.get_pixel((x - 800) * 2 / 5, y * 2 / 5)
+            }
+        });
+        comparison
+            .save(std::path::Path::new(&dir).join("synthetic.jpg"))
+            .unwrap();
+    }
+}

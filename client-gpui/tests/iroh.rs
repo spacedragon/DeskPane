@@ -260,6 +260,8 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     }
 
     struct TestVideoProvider {
+        #[cfg(target_os = "macos")]
+        shade: Arc<std::sync::atomic::AtomicU8>,
         hevc_frame: Vec<u8>,
         h264_frame: Vec<u8>,
     }
@@ -275,6 +277,8 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
                 .first()
                 .copied()
                 .unwrap_or(VideoCodec::Hevc);
+            #[cfg(target_os = "macos")]
+            let shade = self.shade.clone();
             let (bytes, w, h) = match codec {
                 VideoCodec::H264 => (self.h264_frame.clone(), 960, 540),
                 _ => (self.hevc_frame.clone(), 640, 360),
@@ -293,6 +297,28 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
                     });
                 let mut seq = 0u64;
                 while !stop_task.load(Ordering::Acquire) {
+                    // Synthetic desktop only. The real decoder continues to
+                    // receive the original, full-resolution bitstream.
+                    #[cfg(target_os = "macos")]
+                    if let Some(control) = &config.recovery {
+                        let level = shade.load(Ordering::Acquire);
+                        event_tx.push(StreamPipelineEvent::Capture {
+                            acquire: deskpane_media_win::pipeline::AcquireSample {
+                                ordinary: Some(level != 0),
+                                protected: level == 0,
+                                ..Default::default()
+                            },
+                            polled_at: std::time::Instant::now(),
+                            desktop_id: 1,
+                            idle: false, reused: false, wait_us: 0, convert_us: 0, encode_us: 0,
+                            target_bps: 0, rate: (false, None),
+                        });
+                        if level != 0 && let Some(ticket) = control.preview.begin() {
+                            control.preview.sample(ticket, || {
+                                deskpane_host::preview::frost_bgra(128, 80, 512, &vec![level; 512*80])
+                            });
+                        }
+                    }
                     if !event_tx
                         .push(StreamPipelineEvent::Frame(EncodedVideoFrame {
                     recovery: Default::default(),
@@ -320,7 +346,11 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     let state = store.load_state().unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
     let mut rt = HostRuntime::new(store, state, desktop, true, None);
+    #[cfg(target_os = "macos")]
+    let shade = Arc::new(std::sync::atomic::AtomicU8::new(51));
     rt.video_stream_provider = Some(Arc::new(TestVideoProvider {
+        #[cfg(target_os = "macos")]
+        shade: shade.clone(),
         hevc_frame: hevc_idr,
         h264_frame: h264_idr,
     }));
@@ -441,6 +471,43 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     let old_epoch = (decoded_hevc.sequence >> 16) as u32;
     assert_ne!(old_epoch, 0);
     drop(decoded_hevc);
+
+    #[cfg(target_os = "macos")]
+    {
+        // Simulate presentation receipts. Exercise the real ordered control
+        // stream, saved pairing, pause switch and a same-epoch mask.
+        let next = || async {
+            loop {
+                if let HostClientEvent::VideoHealth(h, _, _, _) = event_rx.recv().await.unwrap()
+                    && let Some(seq) = h.latest
+                {
+                    client.send(WireMessage::v1(MessageBody::VideoPresented(
+                        deskpane_protocol::VideoPresented {epoch: h.epoch, seq},
+                    )));
+                    assert_ne!(h.ordinary, Some(true));
+                    return h.preview.map(|p| p.rgb().next().unwrap());
+                }
+            }
+        };
+        timeout(Duration::from_secs(10), async {
+            while next().await != Some(51) {}
+            runtime.set_control_enabled(false).await.unwrap();
+            while next().await.is_some() {}
+            assert!(next().await.is_none());
+            shade.store(102, Ordering::Release);
+            runtime.set_control_enabled(true).await.unwrap();
+            loop {
+                if let Some(level) = next().await { assert_eq!(level,102); break; }
+            }
+            shade.store(0, Ordering::Release);
+            while next().await.is_some() {}
+            assert!(next().await.is_none());
+            shade.store(153, Ordering::Release);
+            loop {
+                if let Some(level) = next().await { assert_eq!(level,153); break; }
+            }
+        }).await.expect("no fresh frosted preview after permission change");
+    }
 
     // Occlusion pauses only video. The stop acknowledgement fences old
     // control events. New media may arrive before the matching health pulse.

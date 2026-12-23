@@ -24,6 +24,7 @@ pub fn key_limit(target_bps: u32) -> usize {
 
 #[derive(Debug, Default)]
 pub struct RecoveryControl {
+    pub preview: crate::preview::Channel,
     pub pending: std::sync::Mutex<crate::encode::Recovery>,
     pub hold: AtomicBool,
     pub target_bps: AtomicU32,
@@ -698,10 +699,28 @@ fn run_windows_display_pipeline<F>(
                         sampler.wait(before).map_or(33, |w| w.as_micros().div_ceil(1000) as u32)
                             .min((1000 / cadence.fps()).clamp(4, 33))
                     };
+                    let ticket = config.recovery.as_ref()
+                        .filter(|_| capture.ordinary() && !masked)
+                        .and_then(|ctrl| ctrl.preview.begin());
                     let mut fresh = capture.acquire_frame(timeout).map_err(|e| {
                         media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
                         e.to_string()
                     })?;
+                    // Only a new DXGI image from this poll. Exclude the initial
+                    // GDI fallback, pointer-only repeats and the encoder's backlog.
+                    if let Some(control) = config.recovery.as_ref() {
+                        if !capture.ordinary() || capture.sample.protected || capture.sample.missing_texture {
+                            control.preview.clear();
+                        } else if let Some((ticket, frame)) = ticket.zip(fresh.as_ref()).filter(|_| {
+                            !capture.sample.wait_timeout && !capture.sample.pointer_only
+                                && capture.sample.snapshot == SnapshotResult::NotAttempted
+                        }) {
+                            control.preview.sample(ticket, || {
+                                if !capture.still_current() {return None;}
+                                crate::preview::readback(&frame.texture).filter(|_| capture.still_current())
+                            });
+                        }
+                    }
                     if capture.sample.protected && !masked {
                         // Retire the converter and delayed encoder output, including
                         // any cached unmasked texture. Never bootstrap from it.
