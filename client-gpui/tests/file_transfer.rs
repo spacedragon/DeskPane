@@ -260,6 +260,115 @@ async fn client_file_transfer_connection_e2e_upload_download_conflict_and_permis
     host.server.shutdown().await;
 }
 
+#[tokio::test]
+async fn first_download_counts_only_received_bytes() {
+    download_progress(false, false).await;
+}
+
+#[tokio::test]
+async fn verified_download_resume_counts_the_prefix_once() {
+    download_progress(true, false).await;
+}
+
+#[tokio::test]
+async fn changed_download_prefix_restarts_at_zero_without_double_counting() {
+    download_progress(true, true).await;
+}
+
+async fn download_progress(checkpoint: bool, change_source: bool) {
+    use deskpane_host::file_transfer::transfer::{StreamingEntryReader, TransferReceiver};
+    use deskpane_protocol::{FILE_TRANSFER_MAX_CHUNK_BYTES, FileTransferManifestEntry};
+
+    let host = LoopbackHost::start().await;
+    let local = tempfile::tempdir().unwrap();
+    let name = "download.bin";
+    let source = host.root_dir.path().join(name);
+    let chunk = FILE_TRANSFER_MAX_CHUNK_BYTES;
+    let mut bytes = vec![42; 3 * chunk + 17];
+    fs::write(&source, &bytes).unwrap();
+
+    // Persist exactly one chunk with the real receiver, without timing a network cut.
+    if checkpoint {
+        let entry = FileTransferManifestEntry {
+            entry_id: 1,
+            relative_path: name.into(),
+            is_dir: false,
+            size_bytes: bytes.len() as u64,
+            modified_unix_ms: None,
+            sha256: None,
+        };
+        let (mut receiver, _) = TransferReceiver::prepare(
+            "first".into(),
+            local.path(),
+            ConflictPolicy::Ask,
+            Some("stable".into()),
+            vec![entry],
+        )
+        .unwrap();
+        let mut reader = StreamingEntryReader::open(&source, 0, None).unwrap();
+        let (part, _) = reader.next_chunk("first", 1, chunk).unwrap().unwrap();
+        assert_eq!(receiver.apply_chunk(&part).acked_offset, chunk as u64);
+    }
+    if change_source {
+        bytes[0] ^= 1;
+        fs::write(&source, &bytes).unwrap();
+    }
+
+    let (conn, rx) = FileTransferConnection::new(
+        host.record("mac"),
+        "mac".into(),
+        "Mac".into(),
+        Arc::new(TlsTcpTransport),
+        VideoQueuePressure::new(),
+    );
+    conn.connect(None);
+    while !matches!(
+        next_transfer_event(&rx).await,
+        FileTransferClientEvent::Ready(_)
+    ) {}
+    assert!(conn.send(FileTransferCommand::Download {
+        transfer_id: "download".into(),
+        remote_source_path: source.to_string_lossy().into_owned(),
+        local_dest_dir: local.path().into(),
+        conflict_policy: ConflictPolicy::Ask,
+        resume_token: Some("stable".into()),
+    }));
+
+    let resume = checkpoint && !change_source;
+    let mut expected = if resume { chunk } else { 0 };
+    loop {
+        match next_transfer_event(&rx).await {
+            FileTransferClientEvent::TransferStarted { .. } => {}
+            FileTransferClientEvent::TransferProgress {
+                bytes_transferred,
+                total_bytes,
+                resumed,
+                ..
+            } => {
+                expected = (expected + chunk).min(bytes.len());
+                assert_eq!(bytes_transferred, expected as u64);
+                assert_eq!(total_bytes, bytes.len() as u64);
+                assert_eq!(resumed, resume);
+            }
+            FileTransferClientEvent::TransferCompleted {
+                success,
+                total_bytes,
+                ..
+            } => {
+                assert!(success);
+                assert_eq!(expected, bytes.len());
+                assert_eq!(total_bytes, bytes.len() as u64);
+                break;
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert!(fs::read(local.path().join(name)).unwrap() == bytes);
+    assert_eq!(fs::read_dir(local.path()).unwrap().count(), 1);
+    conn.close();
+    host.server.shutdown().await;
+}
+
 async fn next_transfer_event(
     rx: &async_channel::Receiver<deskpane_gpui::transport::FileTransferEvent>,
 ) -> FileTransferClientEvent {

@@ -275,6 +275,7 @@ impl FileTransferWorkspaceView {
             } => {
                 if let Some(rec) = self.transfers.iter_mut().find(|t| t.id == transfer_id) {
                     rec.total_bytes = total_bytes;
+                    rec.bytes_transferred = 0;
                     rec.status = TransferStatus::Running;
                     rec.started_at = Instant::now();
                 } else {
@@ -373,7 +374,7 @@ impl FileTransferWorkspaceView {
                     Some(ErrorCode::FileTransferPermissionDenied) => {
                         ConnectionStatus::PermissionDenied
                     }
-                    Some(ErrorCode::FileTransferUnavailable) => ConnectionStatus::Unsupported,
+                    Some(ErrorCode::Unsupported) => ConnectionStatus::Unsupported,
                     _ => ConnectionStatus::Disconnected(reason),
                 };
             }
