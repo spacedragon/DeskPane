@@ -1,9 +1,9 @@
-# Host video stalls and redirected logs
+# Host video stalls, desktop checks and redirected logs
 
 ## What the traces establish
 
-Two unpaused 4K60 runs had a long interval between the encoded picture
-and the completed write. Both were normal delta frames. The client's
+Two unpaused 4K60 runs on `c8e2d75` had a long interval between the encoded
+picture and the completed write. Both were normal delta frames. The client's
 presentation gaps were about 517 and 1,700 ms respectively. The next
 capture timestamp was already late on the host.
 
@@ -11,13 +11,20 @@ capture timestamp was already late on the host.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | GPU load | 1610 | 12.438 | 512.157 | 4.702 | 520.419 | 12 |
 | Scene changes | 1148 | 10.777 | 1679.210 | 5.602 | 1684.728 | 15 |
+| Earlier controller (C00) | 1453 | 7.760 | 1555.114 | 6.132 | 1557.053 | 20 |
 
-All 79,657 sends matched a unique picture by capture timestamp within
-their run. Only these two intervals reached 500 ms. A subsequent picture
-was available for 68,720 sends in 28 candidate runs and 10,932 in five
-earlier runs. The earlier build peaked at 198 ms and was tested only
-with single receiver pauses, so this comparison cannot establish a
-regression.
+In the 33-run retest, all 79,657 sends matched a unique picture by capture
+timestamp within their run. Only the first two intervals reached 500 ms.
+The 198 ms maximum for `ea5531e` applies only to the five single-pause
+runs in that retest.
+
+A wider search of 69 host logs subtracted queue and send times from
+each matched interval and looked for residuals above 250 ms followed
+by another write. It found zero among 27,077 matches on `4210911` (six
+logs), one among 87,955 on `ea5531e` (28 logs) and two among 68,725 on
+`c8e2d75` (35 logs). The earlier C00 frame in epoch 6 spent 0.087 ms
+queued and 6.045 ms sending. This symptom predates strategy D. Workloads
+and durations differed, so the counts cannot establish relative risk.
 
 The sender can yield to overdue frames for 150 ms. It can reset the
 accounting origin after yielding or credit earlier pacing, so the per-frame
@@ -35,6 +42,30 @@ loops check a shared 350 ms deadline and request a 50 ms query timeout.
 These limits cannot preempt a blocked driver call, lock or descheduled
 thread. The measured encode times put the long interval after those
 frames returned.
+
+## Waiting for the stream gate
+
+At `1fb4b88` the frame callback still took the shared gate **before**
+starting the queue clock. Health checks, input checks and media restart
+could hold it across `OpenInputDesktop`, `GetUserObjectInformationW`
+and `CloseDesktop`. These calls have no host deadline. A long call
+could delay submission, sender bookkeeping and the next capture while
+leaving short queue and write durations. The logs lack lock timings.
+
+Desktop checks now snapshot the binding and drop the gate. A separate
+mutex serializes checks of that binding. Rebinding even the same desktop
+creates a new mutex. After reacquiring the gate, a stale result grants
+no input and cannot revoke the replacement. A mismatch or query failure
+on the current binding still retires it. Input must be eligible both
+before and after the check. Secure boundaries revoke immediately.
+
+The producer's keyframe request also runs outside the gate. Remaining
+work inside includes local QUIC stats and stream reset, tracker updates,
+short internal locks, nonblocking channels and a release callback required
+to be nonblocking. There is no file write or wait for network delivery
+in that section. Lock contention and descheduling remain possible. The
+Windows calls can still delay their own callers, including capture's
+separate desktop validation and the session control loop.
 
 ## Why logging matters
 
@@ -62,9 +93,10 @@ the scene-change incident. It sampled during the GPU-load incident.
 A process-local lock cannot block an independent script. Shared storage
 latency or a system scheduling interruption could affect both. The
 audio report and monitor samples argue against a continuous whole-machine
-freeze spanning either entire interval. Disk retries were ongoing, with
-no verified volume mapping or per-write timings. The historical trigger
-remains unconfirmed.
+freeze spanning either entire interval. The sustained disk retries were
+on another volume on the same storage server. They provide no direct
+evidence of a slow log write. There are no per-write timings, and the
+historical trigger remains unconfirmed.
 
 ## Regression check and follow-up
 
@@ -78,13 +110,27 @@ reporting after recovery. Only the logging worker writes tracing output.
 It buffers at most 1,024 records of up to 64 KiB each and reports discarded
 records as `host_log dropped`. Shutdown allows 250 ms for draining.
 
-For a Windows retest, use local storage for the executable and an independent
-monitor. Enable `RUST_LOG=info,video_timing=trace` for short runs. Join
-`encode_return` to `enqueue` by capture timestamp and then to
-`send_admission` and `send_return` by epoch and sequence. Compare the
-next `capture_start` on the same stream. These events use a common
-monotonic microsecond clock. The logging worker measures each write and
-prints `host_log slow_write` with both endpoints after a write of at
-least 20 ms. Correlate with thread scheduling, storage I/O and GPU
-events. A blocked or disconnected sink may lose the final diagnostics.
-Repeat with tracing disabled and compare AMF, forced MFT and NVENC.
+`a_slow_desktop_query_does_not_block_capture_or_send` injects the same
+500 and 1,700 ms delays into a desktop check. Three capture callbacks
+and frame submissions traverse the real gate and channel, with simulated
+send admission and completion, before the query returns. Separate tests
+cover stale success and failure, input retirement and presentation races.
+
+For a Windows retest use local storage for the executable, logs and
+independent monitor. Set `RUST_LOG=info,video_timing=trace` for a short
+run of the unmodified build. All timings share one monotonic clock in
+microseconds and are disabled by default.
+
+- Join `encode_return` to `enqueue` by capture timestamp. Compare the next
+  `capture_start` on that stream. Check `desktop_query` by site for the
+  query interval and, for gate callers, when waiting for the probe began.
+- Join `enqueue`, `dequeue`, `send_admission` and `send_return` by epoch
+  and sequence. Admission precedes the paced QUIC write. A return with
+  `attempted=false` means the sender skipped the write.
+- Overlay `gate_wait` intervals of at least 1 ms by producer, control or
+  sender site. The logging worker prints `host_log slow_write` with both
+  endpoints after a successful record write of at least 20 ms.
+
+Correlate with scheduling, storage I/O and GPU events. An incomplete
+operation or a blocked sink may leave no final marker. Check for dropped
+records. Repeat with tracing disabled and compare AMF, forced MFT and NVENC.

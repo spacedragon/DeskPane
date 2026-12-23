@@ -5,6 +5,8 @@ mod software_chain_tests;
 mod link_tests;
 #[cfg(test)]
 mod logging_tests;
+#[cfg(test)]
+mod desktop_tests;
 use deskpane_media_win::{
     encode::Recovery,
     pipeline::{key_limit, monotonic_us, RecoveryControl, MAX_FPS, MIN_FPS},
@@ -26,7 +28,7 @@ use deskpane_protocol::{
     messages::{RecoveryCause, RecoveryTrigger, TraceStage, VideoTrace},
     HostWindow, VideoHealth, VideoPolicy, VideoPresented,
 };
-use std::sync::{atomic::AtomicU32, Mutex};
+use std::sync::{atomic::AtomicU32, Mutex, MutexGuard};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Weak,
@@ -316,6 +318,9 @@ struct Gate {
     scene_frames: crate::scene::Frames,
     capture_alive: Instant,
     desktop_id: Option<u64>,
+    // One identity per binding. Only desktop probes take this lock, always
+    // outside the gate, so a successful check cannot overtake a revocation.
+    desktop_probe: Arc<Mutex<()>>,
     input_epoch: Option<u32>,
     ordinary: Option<bool>,
     confirmed: bool,
@@ -370,6 +375,7 @@ impl Gate {
             scene_frames: Default::default(),
             capture_alive: Instant::now(),
             desktop_id: None,
+            desktop_probe: Arc::default(),
             input_epoch: None,
             ordinary: None,
             confirmed: false,
@@ -957,6 +963,7 @@ impl Gate {
             }
             self.failures = 0;
             self.desktop_id = desktop;
+            self.desktop_probe = Arc::default();
             self.input_epoch = desktop.map(|_| new_epoch());
             self.ordinary = None;
             self.confirmed = false;
@@ -971,15 +978,6 @@ impl Gate {
             desktop => {
                 self.bind(None);
                 self.bind(desktop);
-            }
-        }
-    }
-
-    fn refresh_desktop(&mut self) {
-        #[cfg(windows)]
-        if let Some(id) = self.desktop_id {
-            if deskpane_media_win::capture::dxgi::current_desktop_id() != Ok(id) {
-                self.bind(None);
             }
         }
     }
@@ -1069,6 +1067,68 @@ impl Gate {
     }
 }
 
+fn lock_gate<'a>(gate: &'a Mutex<Gate>, site: &'static str) -> MutexGuard<'a, Gate> {
+    let begin = tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+    let g = gate.lock().unwrap();
+    if let Some(begin_us) = begin {
+        let end_us = monotonic_us();
+        if end_us - begin_us >= 1_000 {
+            tracing::trace!(target: "video_timing", site, begin_us, end_us, epoch = g.epoch,
+                seq = g.seq, "gate_wait");
+        }
+    }
+    g
+}
+
+#[cfg(windows)]
+const DESKTOP_MATCHES: Option<fn(u64) -> bool> =
+    Some(|id| deskpane_media_win::capture::dxgi::current_desktop_id() == Ok(id));
+#[cfg(not(windows))]
+const DESKTOP_MATCHES: Option<fn(u64) -> bool> = None;
+
+// A desktop query may block indefinitely. Never apply its result to a
+// replacement binding, even if the same desktop has since been rebound.
+fn refresh_desktop<'a>(
+    gate: &'a Mutex<Gate>,
+    g: MutexGuard<'a, Gate>,
+    site: &'static str,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> (MutexGuard<'a, Gate>, bool) {
+    let (Some(id), Some(query)) = (g.desktop_id, query) else {
+        return (g, true);
+    };
+    let probe = g.desktop_probe.clone();
+    drop(g);
+    let waiting = tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+    let _serial = probe.lock().unwrap();
+    let begin = waiting.map(|_| monotonic_us());
+    let matches = query(id);
+    if let (Some(wait_start_us), Some(begin_us)) = (waiting, begin) {
+        tracing::trace!(target: "video_timing", site, wait_start_us, begin_us, end_us = monotonic_us(),
+            matches, "desktop_query");
+    }
+    let mut g = lock_gate(gate, site);
+    if !Arc::ptr_eq(&g.desktop_probe, &probe) {
+        return (g, false);
+    }
+    if !matches {
+        g.bind(None);
+    }
+    (g, matches)
+}
+
+fn checked_input(
+    gate: &Mutex<Gate>,
+    epoch: Option<u32>,
+    independent: bool,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> Option<MutexGuard<'_, Gate>> {
+    let g = lock_gate(gate, "input");
+    let eligible = g.accepts_input(epoch, independent);
+    let (g, current) = refresh_desktop(gate, g, "input", query);
+    (eligible && current && g.accepts_input(epoch, independent)).then_some(g)
+}
+
 /// The exact input token that a gamepad snapshot was accepted with.
 #[derive(Clone)]
 pub(crate) struct Permit {
@@ -1079,20 +1139,16 @@ pub(crate) struct Permit {
 
 impl Permit {
     pub(crate) fn valid(&self) -> bool {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        g.accepts_input(self.epoch, self.independent)
+        checked_input(&self.gate, self.epoch, self.independent, DESKTOP_MATCHES).is_some()
     }
 
     /// Closes the link as soon as the token ends. Returns whether it is valid.
     pub(crate) fn bind(&self, link: &Arc<crate::gamepad::Link>) -> bool {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        let valid = g.accepts_input(self.epoch, self.independent);
-        if valid {
-            g.gamepad = Arc::downgrade(link);
-        }
-        valid
+        let Some(mut g) = checked_input(&self.gate, self.epoch, self.independent, DESKTOP_MATCHES) else {
+            return false;
+        };
+        g.gamepad = Arc::downgrade(link);
+        true
     }
 
     #[cfg(test)]
@@ -1169,7 +1225,12 @@ impl VideoSink {
         if self.frames.is_closed() {
             return false;
         }
-        let mut g = self.gate.lock().unwrap();
+        let site = match &event {
+            StreamPipelineEvent::Capture { .. } => "capture",
+            StreamPipelineEvent::Frame(_) => "frame",
+            _ => "pipeline",
+        };
+        let mut g = lock_gate(&self.gate, site);
         let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
         let update = match event {
             StreamPipelineEvent::Started {
@@ -1450,8 +1511,8 @@ impl VideoSink {
                 } else {
                     g.invalidate();
                 }
-                g.refresh_desktop();
                 g.format = None;
+                drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
                 status(
                     stream_id,
                     VideoStreamState::SecureDesktopProtected,
@@ -1568,7 +1629,7 @@ impl ActiveVideoStream {
             let mut busy: Option<Instant> = None;
             let delivered = |event| {
                 let route = selected_route(&conn);
-                let mut g = shared.lock().unwrap();
+                let mut g = lock_gate(&shared, "delivery");
                 if let Some(route) = route {
                     g.select_route(route);
                     if g.rate.packets(Instant::now(), route.sent, route.lost) {
@@ -1596,18 +1657,20 @@ impl ActiveVideoStream {
                 else {
                     break;
                 };
+                tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+                    "dequeue");
                 let is_key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
                 let route = selected_route(&conn);
                 let rtt = route.map_or(Duration::from_millis(20), |r| r.rtt);
                 if let Some(route) = route {
-                    shared.lock().unwrap().select_route(route);
+                    lock_gate(&shared, "route").select_route(route);
                 }
                 let bytes = (frame.annex_b.len() + deskpane_protocol::MEDIA_HEADER_LEN) as u64;
                 let waiting = Instant::now();
                 let mut yielded = false;
                 while !is_key && waiting.elapsed() < YIELD {
                     {
-                        let mut g = shared.lock().unwrap();
+                        let mut g = lock_gate(&shared, "yield");
                         let period = frame_period(g.stats.target_fps);
                         if g.epoch != epoch
                             || g.ticket != ticket
@@ -1636,7 +1699,7 @@ impl ActiveVideoStream {
                     busy = Some(at);
                 }
                 let (target_bps, software, chain, base_ms, media, at, period, fps, pace_limit, (single, measured)) = {
-                    let mut g = shared.lock().unwrap();
+                    let mut g = lock_gate(&shared, "prepare");
                     if yielded {
                         g.set_paced_media(false);
                     }
@@ -1722,7 +1785,7 @@ impl ActiveVideoStream {
                         .saturating_sub(at.elapsed())
                         .min(Duration::from_millis(4));
                     tracker_task.wait_for_capacity(remain).await;
-                    let g = shared.lock().unwrap();
+                    let g = lock_gate(&shared, "capacity");
                     if g.epoch != epoch || g.ticket != ticket {
                         break;
                     }
@@ -1767,7 +1830,7 @@ impl ActiveVideoStream {
 
                 let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
                 let (probe, sample) = {
-                    let mut g = shared.lock().unwrap();
+                    let mut g = lock_gate(&shared, "admission");
                     if g.epoch != epoch || g.ticket != ticket {
                         g.stats.skipped += 1;
                         continue;
@@ -1824,7 +1887,7 @@ impl ActiveVideoStream {
                 let end = Instant::now();
                 tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
                     attempted = outcome.is_some(), "send_return");
-                let mut g = shared.lock().unwrap();
+                let mut g = lock_gate(&shared, "send_return");
                 g.active_send_cancel = None;
                 g.set_paced_media(false);
                 let send_us = start.elapsed().as_micros() as u64;
@@ -2005,6 +2068,7 @@ impl ActiveVideoStream {
             .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
         {
             g.last_request = Some(Instant::now());
+            drop(g);
             self.producer.request_idr();
         }
     }
@@ -2099,11 +2163,8 @@ impl ActiveVideoStream {
         epoch: Option<u32>,
         independent: bool,
     ) -> Result<crate::desktop::windows::InputScope, String> {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        if !g.accepts_input(epoch, independent) {
-            return Err("expired video".into());
-        }
+        let g = checked_input(&self.gate, epoch, independent, DESKTOP_MATCHES)
+            .ok_or("expired video")?;
         Ok(crate::desktop::windows::InputScope::new(g.desktop_id))
     }
 
@@ -2118,8 +2179,8 @@ impl ActiveVideoStream {
     }
 
     pub fn health(&self, independent: bool) -> VideoHealth {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
+        let g = lock_gate(&self.gate, "health");
+        let (mut g, current) = refresh_desktop(&self.gate, g, "health", DESKTOP_MATCHES);
         g.maintain();
         let retry = g.retry_at.is_none()
             && g.repair.is_none()
@@ -2129,8 +2190,8 @@ impl ActiveVideoStream {
             && g.capture_alive.elapsed() < LEASE;
         let health = VideoHealth {
             repair: g.repair.is_some_and(|r| r.plan == Recovery::Normal),
-            input_epoch: if independent { g.input_epoch } else { None },
-            ordinary: g.ordinary,
+            input_epoch: if independent && current { g.input_epoch } else { None },
+            ordinary: if current { g.ordinary } else { None },
             epoch: g.epoch,
             latest: g.sent.back().copied(),
             window: g.window(),

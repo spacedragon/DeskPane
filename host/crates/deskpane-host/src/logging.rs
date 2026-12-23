@@ -62,19 +62,22 @@ pub(crate) fn start(mut output: impl Write + Send + 'static) -> io::Result<(Writ
         .name("host-log".into())
         .spawn(move || {
             for record in rx {
-                let before = monotonic_us();
+                let before = tracing::enabled!(target: "video_timing", tracing::Level::TRACE)
+                    .then(monotonic_us);
                 let result = output.write_all(&record);
-                let after = monotonic_us();
                 if result.is_err() {
                     dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 // Never recurse through tracing from its own output thread.
-                if after - before >= 20_000 {
-                    let _ = writeln!(
-                        output,
-                        "host_log slow_write begin_us={before} end_us={after}"
-                    );
+                if let Some(before) = before {
+                    let after = monotonic_us();
+                    if after - before >= 20_000 {
+                        let _ = writeln!(
+                            output,
+                            "host_log slow_write begin_us={before} end_us={after}"
+                        );
+                    }
                 }
                 let count = dropped.swap(0, Ordering::Relaxed);
                 if count != 0 && writeln!(output, "host_log dropped={count}").is_err() {
