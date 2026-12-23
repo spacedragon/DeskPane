@@ -334,7 +334,7 @@ impl LocalHostPanel {
                 #[cfg(target_os = "linux")]
                 _cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 #[cfg(not(target_os = "linux"))]
-                NativeBridge::clipboard_write_string(&text);
+                let _ = NativeBridge::clipboard_write_string(&text);
             })
     }
 
@@ -1100,10 +1100,11 @@ impl LocalHostPanel {
                             ))
                             .child(row(
                                 tr::clipboard(),
-                                match (s.clipboard_allowed, s.clipboard_active) {
-                                    (false, _) => tr::not_allowed(),
-                                    (true, true) => tr::syncing_text(),
-                                    (true, false) => tr::not_used(),
+                                match (s.clipboard_allowed, viewing, s.clipboard_active) {
+                                    (false, _, _) => tr::not_allowed(),
+                                    (true, true, _) => tr::clipboard_view_only_status(),
+                                    (true, false, true) => tr::syncing_text(),
+                                    (true, false, false) => tr::not_used(),
                                 },
                             ))
                             .when(s.terminals > 0, |card| {

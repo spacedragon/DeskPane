@@ -331,6 +331,9 @@ impl HostRuntime {
             if let Some(clipboard) = &self.service_clipboard {
                 clipboard.allow(!next.clipboard_blocked);
             }
+            let _ = self
+                .control_tx
+                .send(HostControlCommand::SetClipboardAllowed(!next.clipboard_blocked));
         }
         *current = next;
     }

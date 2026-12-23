@@ -514,10 +514,12 @@ impl InputSessionController {
             self.control_held_locally = pressed;
         }
 
+        let shift_held = self.held_keys.contains(&KeyCode::ShiftLeft)
+            || self.held_keys.contains(&KeyCode::ShiftRight);
         let is_paste = pressed
             && !is_repeat
-            && key == KeyCode::KeyV
-            && (self.command_held_locally || self.control_held_locally);
+            && ((key == KeyCode::KeyV && (self.command_held_locally || self.control_held_locally))
+                || (key == KeyCode::Insert && shift_held));
 
         if self.command_held_locally && is_command_to_control_shortcut_key(key) {
             let mut out = Vec::new();

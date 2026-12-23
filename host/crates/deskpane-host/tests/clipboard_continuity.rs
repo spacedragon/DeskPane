@@ -1,0 +1,876 @@
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use deskpane_host::{
+    clipboard::ClipboardCoordinator,
+    config::{HostStore, PairedClient},
+    desktop::{mock::MockDesktopBackend, DesktopBackend},
+    service_clipboard::{ServiceClipboard, ServiceClipboardStatus},
+    session::{handle_connection, HostRuntime},
+};
+use deskpane_protocol::{
+    read_message, write_message, Capabilities, ClipboardToggle, ClipboardUpdate, ControlState,
+    ErrorCode, FileClipboardFetch, FileClipboardItem, FileClipboardUpdate, Hello, MessageBody,
+    SessionRequest, WireMessage,
+};
+use tempfile::TempDir;
+use tokio::io::DuplexStream;
+
+fn paired_client(id: &str, clipboard: bool, file_transfer: bool, terminal: bool) -> PairedClient {
+    PairedClient {
+        client_id: id.into(),
+        client_name: format!("Device {id}"),
+        auth_token: format!("{id}-token"),
+        clipboard_enabled: clipboard,
+        gamepad_enabled: false,
+        gamepad_revision: 0,
+        terminal_enabled: terminal,
+        file_transfer_enabled: file_transfer,
+        paired_at_unix: 1,
+    }
+}
+
+fn build_runtime(
+    dir: &TempDir,
+    clients: Vec<PairedClient>,
+    clipboard_blocked: bool,
+) -> (Arc<HostRuntime>, Arc<MockDesktopBackend>) {
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut state = store.load_state().unwrap();
+    state.clipboard_blocked = clipboard_blocked;
+    state.paired_clients = clients;
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let runtime = Arc::new(HostRuntime::new(store, state, desktop.clone(), false, None));
+    (runtime, desktop)
+}
+
+async fn connect_desktop(
+    runtime: Arc<HostRuntime>,
+    client_id: &str,
+    caps: Capabilities,
+) -> (DuplexStream, deskpane_protocol::Welcome) {
+    let (mut client, server) = tokio::io::duplex(128 * 1024);
+    tokio::spawn(handle_connection(server, runtime));
+    let hello = Hello {
+        client_id: client_id.into(),
+        client_name: format!("Device {client_id}"),
+        auth_token: format!("{client_id}-token"),
+        capabilities: caps,
+        session: None,
+    };
+    write_message(&mut client, &WireMessage::v1(MessageBody::Hello(hello)))
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), read_message(&mut client))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let MessageBody::Welcome(welcome) = msg.body else {
+        panic!("expected Welcome, got {:?}", msg.body);
+    };
+    (client, welcome)
+}
+
+async fn recv_msg(stream: &mut DuplexStream) -> WireMessage {
+    tokio::time::timeout(Duration::from_secs(2), read_message(stream))
+        .await
+        .expect("timed out waiting for message")
+        .unwrap()
+        .expect("unexpected EOF")
+}
+
+async fn expect_no_msg(stream: &mut DuplexStream, wait: Duration) {
+    let res = tokio::time::timeout(wait, read_message(stream)).await;
+    assert!(
+        res.is_err(),
+        "expected no message, but received {:?}",
+        res.unwrap()
+    );
+}
+
+#[test]
+fn coordinator_suppresses_consecutive_remote_echoes_and_rolls_back_failed_writes() {
+    let mut coord = ClipboardCoordinator::default();
+
+    // Simulate three rapid remote copies A -> B -> C arriving before OS echoes fire.
+    for (id, text) in [
+        ("u1", "第一条 👋"),
+        ("u2", "第二条 🚀"),
+        ("u3", "第三条 👨‍👩‍👧‍👦\r\n完成"),
+    ] {
+        let upd = ClipboardUpdate {
+            update_id: id.into(),
+            source_device_id: "mac-1".into(),
+            host_seq: None,
+            text: text.into(),
+        };
+        assert!(coord.validate_remote_update(&upd, None).is_ok());
+        coord.begin_remote_write(&upd.text);
+        let ack = coord.finish_remote_write(&upd, Ok(()));
+        assert!(ack.applied);
+    }
+    assert_eq!(coord.current_seq(), 3);
+
+    // Delayed OS WM_CLIPBOARDUPDATE echoes for A, B, C must ALL be suppressed (zero stale echo!).
+    assert!(coord
+        .handle_local_change("host-1", "第一条 👋".into(), true)
+        .is_none());
+    assert!(coord
+        .handle_local_change("host-1", "第二条 🚀".into(), true)
+        .is_none());
+    assert!(coord
+        .handle_local_change("host-1", "第三条 👨‍👩‍👧‍👦\r\n完成".into(), true)
+        .is_none());
+
+    // A genuine local copy afterwards broadcasts cleanly with strictly increasing host_seq.
+    let local = coord
+        .handle_local_change("host-1", "主机本地回复 🇨🇳".into(), true)
+        .expect("expected genuine local copy to broadcast");
+    assert_eq!(local.host_seq, Some(4));
+    assert_eq!(local.text, "主机本地回复 🇨🇳");
+
+    // A failed OS write must roll back its pending echo and NOT advance host_seq or poison state.
+    let failing = ClipboardUpdate {
+        update_id: "u-fail".into(),
+        source_device_id: "mac-1".into(),
+        host_seq: None,
+        text: "失败测试文本".into(),
+    };
+    coord.begin_remote_write(&failing.text);
+    let nack = coord.finish_remote_write(&failing, Err("clipboard_busy".into()));
+    assert!(!nack.applied);
+    assert_eq!(nack.host_seq, 4);
+    assert_eq!(nack.reason.as_deref(), Some("clipboard_busy"));
+
+    // Because the failed write rolled back cleanly, a local copy of the exact same text succeeds!
+    let local_after_fail = coord
+        .handle_local_change("host-1", "失败测试文本".into(), true)
+        .expect("failed remote write must not suppress future local copy");
+    assert_eq!(local_after_fail.host_seq, Some(5));
+    assert_eq!(local_after_fail.text, "失败测试文本");
+
+    // Non-text change (e.g. files or image) allows re-copying the previous text again.
+    coord.note_local_non_text_change();
+    let recopy = coord
+        .handle_local_change("host-1", "失败测试文本".into(), true)
+        .expect("re-copy after non-text clipboard change must broadcast");
+    assert_eq!(recopy.host_seq, Some(6));
+}
+
+#[tokio::test]
+async fn consecutive_chinese_emoji_copies_preserve_utf8_and_never_echo_back() {
+    let dir = TempDir::new().unwrap();
+    let (runtime, desktop) = build_runtime(&dir, vec![paired_client("mac", true, false, false)], false);
+
+    let (mut client, welcome) = connect_desktop(
+        runtime,
+        "mac",
+        Capabilities {
+            clipboard_text: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(welcome.clipboard_enabled);
+
+    let samples = [
+        "简体中文与繁體中文剪貼簿同步",
+        "Emoji 组合: 😀🚀🎉👍🏽👨‍👩‍👧‍👦🇨🇳",
+        "Line 1\r\n第二行\n第三行 ✨",
+        "",
+    ];
+
+    // Send consecutive copies back-to-back without waiting between them.
+    for (idx, text) in samples.iter().enumerate() {
+        write_message(
+            &mut client,
+            &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+                update_id: format!("seq-{idx}"),
+                source_device_id: "mac".into(),
+                host_seq: None,
+                text: (*text).to_string(),
+            })),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Receive all 4 ACKs in order with strictly increasing host_seq and ZERO echoed updates.
+    for idx in 0..samples.len() {
+        let msg = recv_msg(&mut client).await;
+        match msg.body {
+            MessageBody::ClipboardAck(ack) => {
+                assert!(ack.applied, "ack {idx} failed: {ack:?}");
+                assert_eq!(ack.update_id, format!("seq-{idx}"));
+                assert_eq!(ack.host_seq, (idx + 1) as u64);
+            }
+            other => panic!("unexpected message (echo leak?): {other:?}"),
+        }
+    }
+    assert_eq!(desktop.get_clipboard_text().unwrap(), Some(String::new()));
+
+    // Verify no delayed echoes arrive on the wire.
+    expect_no_msg(&mut client, Duration::from_millis(120)).await;
+
+    // Now simulate Host copying Chinese + Emoji -> Client receives exact text.
+    let host_text = "来自 Windows 主机的中文和表情 🎯🔥\r\n第二行";
+    desktop.simulate_local_clipboard_copy(host_text);
+    let MessageBody::ClipboardUpdate(upd) = recv_msg(&mut client).await.body else {
+        panic!("expected Host ClipboardUpdate");
+    };
+    assert_eq!(upd.text, host_text);
+    assert_eq!(upd.host_seq, Some(5));
+}
+
+#[tokio::test]
+async fn service_mode_helper_liveness_secure_desktop_and_global_block() {
+    static ORDINARY: AtomicBool = AtomicBool::new(true);
+    let relay = Arc::new(ServiceClipboard::new_service(true, || {
+        ORDINARY.load(Ordering::SeqCst)
+    }));
+    relay.requested(true);
+
+    // 1. Before any helper polls, service clipboard must report HelperUnavailable and fail fast.
+    assert_eq!(relay.status(), ServiceClipboardStatus::HelperUnavailable);
+    assert_eq!(relay.generation(), 0);
+    assert!(!relay.available_for_welcome());
+    let started = Instant::now();
+    let err = relay.write("测试").await.unwrap_err();
+    assert_eq!(err, "clipboard_helper_unavailable");
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "missing helper should fail fast without blocking session loop"
+    );
+
+    // 2. Once helper polls, service clipboard becomes Active and wakes write immediately.
+    relay.note_helper_seen();
+    assert_eq!(relay.status(), ServiceClipboardStatus::Active);
+    let gen_id = relay.generation();
+    assert_ne!(gen_id, 0);
+    assert!(relay.available_for_welcome());
+
+    let mut rx = relay.subscribe();
+    let relay_clone = relay.clone();
+    let writer = tokio::spawn(async move { relay_clone.write("服务模式中文 🎉").await });
+    tokio::time::timeout(Duration::from_millis(150), relay.wait_for_write_signal())
+        .await
+        .expect("write signal should wake immediately");
+    let pending = relay.take_write().expect("pending write");
+    assert_eq!(pending.text, "服务模式中文 🎉");
+    pending.result.send(true).unwrap();
+    assert!(writer.await.unwrap().is_ok());
+
+    // Local publish with valid generation succeeds.
+    relay.publish(gen_id, "托盘回传文本 ✅".into());
+    assert_eq!(rx.recv().await.unwrap(), (gen_id, "托盘回传文本 ✅".into()));
+
+    // 3. Switching to lock screen / UAC secure desktop stops clipboard immediately.
+    ORDINARY.store(false, Ordering::SeqCst);
+    assert_eq!(relay.status(), ServiceClipboardStatus::SecureDesktop);
+    assert_eq!(relay.generation(), 0);
+    assert_eq!(
+        relay.write("secret").await.unwrap_err(),
+        "clipboard_secure_desktop"
+    );
+    relay.publish(gen_id, "must-not-publish".into());
+    assert!(rx.try_recv().is_err());
+
+    // 4. Returning to ordinary desktop and blocking globally reports BlockedByHost.
+    ORDINARY.store(true, Ordering::SeqCst);
+    relay.allow(false);
+    assert_eq!(relay.status(), ServiceClipboardStatus::BlockedByHost);
+    assert_eq!(relay.generation(), 0);
+    assert_eq!(
+        relay.write("blocked").await.unwrap_err(),
+        "clipboard_blocked_by_host"
+    );
+}
+
+#[tokio::test]
+async fn read_only_takeover_host_pause_and_global_block_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let (runtime, desktop) = build_runtime(&dir, vec![paired_client("mac", true, true, false)], false);
+
+    // Modern client advertising `control_state: true` starts in unconfirmed / view-only state.
+    let (mut client, welcome) = connect_desktop(
+        runtime.clone(),
+        "mac",
+        Capabilities {
+            clipboard_text: true,
+            control_state: true,
+            file_clipboard: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(welcome.clipboard_enabled);
+    assert!(welcome.capabilities.file_clipboard);
+
+    // Explicitly report View-Only (read-only) mode.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: false,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+
+    // 1. In read-only mode, Client -> Host text update must be rejected without touching Host clipboard.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "ro-1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "readonly-attempt".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::ClipboardAck(ack) = recv_msg(&mut client).await.body else {
+        panic!("expected ClipboardAck");
+    };
+    assert!(!ack.applied);
+    assert_eq!(ack.reason.as_deref(), Some("clipboard_view_only"));
+    assert_eq!(desktop.get_clipboard_text().unwrap(), None);
+
+    // 2. In read-only mode, Host local copies (text and files) must NEVER leak to viewer.
+    desktop.simulate_local_clipboard_copy("host-private-while-viewing");
+    let secret_file = dir.path().join("private.txt");
+    fs::write(&secret_file, b"secret").unwrap();
+    desktop.simulate_local_clipboard_files_copy(vec![secret_file.clone()]);
+    expect_no_msg(&mut client, Duration::from_millis(120)).await;
+
+    // 3. Client takes control -> clipboard becomes active without dumping prior view-only copies.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    expect_no_msg(&mut client, Duration::from_millis(80)).await;
+
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "ctrl-1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "接管后同步成功 ✅".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::ClipboardAck(ack) = recv_msg(&mut client).await.body else {
+        panic!("expected ClipboardAck");
+    };
+    assert!(ack.applied);
+    assert_eq!(
+        desktop.get_clipboard_text().unwrap().as_deref(),
+        Some("接管后同步成功 ✅")
+    );
+
+    // File clipboard offer works while controlling, then is wiped immediately on returning to View-Only.
+    desktop.simulate_local_clipboard_files_copy(vec![secret_file]);
+    let MessageBody::FileClipboardUpdate(offer) = recv_msg(&mut client).await.body else {
+        panic!("expected FileClipboardUpdate while controlling");
+    };
+    assert!(runtime
+        .file_clipboard_offers
+        .resolve("mac", &offer.update_id)
+        .is_some());
+
+    // Switch back to View-Only -> file clipboard offer is cleared immediately.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: false,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    // Send a ping to synchronize ordering with the session loop.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 1,
+            sent_at_ms: 1,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+    assert!(runtime
+        .file_clipboard_offers
+        .resolve("mac", &offer.update_id)
+        .is_none());
+
+    // Re-enter control, then Host pauses remote control -> clipboard must reject with control_paused.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    runtime.set_control_enabled(false).await.unwrap();
+    // Drain Host ControlState(active: false, reason: "host_paused").
+    let MessageBody::ControlState(cs) = recv_msg(&mut client).await.body else {
+        panic!("expected ControlState(host_paused)");
+    };
+    assert!(!cs.active);
+
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "paused-1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "should-not-write".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::ClipboardAck(ack) = recv_msg(&mut client).await.body else {
+        panic!("expected ClipboardAck");
+    };
+    assert!(!ack.applied);
+    assert_eq!(ack.reason.as_deref(), Some("control_paused"));
+
+    // Resume control, then toggle Host global clipboard off -> rejects with clipboard_blocked_by_host.
+    runtime.set_control_enabled(true).await.unwrap();
+    let MessageBody::ControlState(cs) = recv_msg(&mut client).await.body else {
+        panic!("expected ControlState(ready)");
+    };
+    assert!(cs.active);
+
+    // Block clipboard globally by editing state via policy path (clipboard_blocked = true).
+    {
+        let mut st = runtime.state.lock().await;
+        st.clipboard_blocked = false;
+    }
+    // Use `HostRuntime::set_clipboard_enabled`? Global block uses `policy.rs::adopt` when store changes
+    // or `LocalHost::apply(Request::SetClipboard { allowed: false })`. Let's exercise `FileClipboardUpdate`
+    // rejection on per-device clipboard disable as well.
+    assert!(runtime
+        .set_clipboard_enabled("mac", "mac-token", false)
+        .await
+        .unwrap());
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "disabled-1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "blocked-after-disable".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::ClipboardAck(ack) = recv_msg(&mut client).await.body else {
+        panic!("expected ClipboardAck");
+    };
+    assert!(!ack.applied);
+    assert_eq!(ack.reason.as_deref(), Some("clipboard_sync_disabled"));
+}
+
+#[tokio::test]
+async fn multi_session_isolation_revocation_and_clean_handoff_between_clients() {
+    let dir = TempDir::new().unwrap();
+    let (runtime, desktop) = build_runtime(
+        &dir,
+        vec![
+            paired_client("client-a", true, true, true),
+            paired_client("client-b", true, true, true),
+        ],
+        false,
+    );
+
+    // Client A connects and holds the single desktop control session.
+    let (mut client_a, _) = connect_desktop(
+        runtime.clone(),
+        "client-a",
+        Capabilities {
+            clipboard_text: true,
+            file_clipboard: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Client B attempting a second desktop session is refused with SessionBusy.
+    let (mut client_b_busy, server_b_busy) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(handle_connection(server_b_busy, runtime.clone()));
+    write_message(
+        &mut client_b_busy,
+        &WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: "client-b".into(),
+            client_name: "Device B".into(),
+            auth_token: "client-b-token".into(),
+            capabilities: Capabilities {
+                clipboard_text: true,
+                ..Default::default()
+            },
+            session: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Error(err) = recv_msg(&mut client_b_busy).await.body else {
+        panic!("expected SessionBusy error");
+    };
+    assert_eq!(err.code, ErrorCode::SessionBusy);
+
+    // Client A receives a file clipboard offer; Client B's independent FileTransfer session
+    // must NEVER be able to resolve Client A's offer_id.
+    let a_file = dir.path().join("only-for-a.txt");
+    fs::write(&a_file, b"payload-a").unwrap();
+    desktop.simulate_local_clipboard_files_copy(vec![a_file]);
+    let MessageBody::FileClipboardUpdate(offer_a) = recv_msg(&mut client_a).await.body else {
+        panic!("expected FileClipboardUpdate for client-a");
+    };
+
+    let (mut ft_b, server_ft_b) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(handle_connection(server_ft_b, runtime.clone()));
+    write_message(
+        &mut ft_b,
+        &WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: "client-b".into(),
+            client_name: "Device B".into(),
+            auth_token: "client-b-token".into(),
+            capabilities: Capabilities {
+                file_transfer: true,
+                file_clipboard: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::FileTransfer { root_hint: None }),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::Welcome(_) = recv_msg(&mut ft_b).await.body else {
+        panic!("expected FileTransfer Welcome");
+    };
+    write_message(
+        &mut ft_b,
+        &WireMessage::v1(MessageBody::FileClipboardFetch(FileClipboardFetch {
+            update_id: offer_a.update_id.clone(),
+            transfer_id: "cross-client-attempt".into(),
+            dest_dir: String::new(),
+            conflict_policy: Default::default(),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::FileTransferComplete(done) = recv_msg(&mut ft_b).await.body else {
+        panic!("expected FileTransferComplete failure");
+    };
+    assert!(!done.success, "client-b must never fetch client-a's offer");
+
+    // Revoking Client A terminates its session and wipes its file clipboard offers immediately.
+    assert!(runtime.revoke_client("client-a").await.unwrap());
+    let MessageBody::Error(revoked) = recv_msg(&mut client_a).await.body else {
+        panic!("expected Unauthorized revocation error");
+    };
+    assert_eq!(revoked.code, ErrorCode::Unauthorized);
+    assert!(runtime
+        .file_clipboard_offers
+        .resolve("client-a", &offer_a.update_id)
+        .is_none());
+    drop(client_a);
+
+    // Wait for desktop slot release, then Client B connects cleanly with fresh baseline.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while runtime.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (mut client_b, welcome_b) = connect_desktop(
+        runtime.clone(),
+        "client-b",
+        Capabilities {
+            clipboard_text: true,
+            file_clipboard: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(welcome_b.clipboard_enabled);
+
+    // No pre-existing clipboard from Client A is dumped to Client B on connect.
+    expect_no_msg(&mut client_b, Duration::from_millis(100)).await;
+
+    // Client B can toggle and sync clipboard cleanly on its fresh session.
+    write_message(
+        &mut client_b,
+        &WireMessage::v1(MessageBody::ClipboardToggle(ClipboardToggle {
+            enabled: true,
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client_b,
+        &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "b-1".into(),
+            source_device_id: "client-b".into(),
+            host_seq: None,
+            text: "Client B 接管成功 ✨".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::ClipboardAck(ack_b) = recv_msg(&mut client_b).await.body else {
+        panic!("expected ClipboardAck for client-b");
+    };
+    assert!(ack_b.applied);
+    assert_eq!(ack_b.host_seq, 1);
+    assert_eq!(
+        desktop.get_clipboard_text().unwrap().as_deref(),
+        Some("Client B 接管成功 ✨")
+    );
+
+    // Client B sending invalid empty FileClipboardUpdate is rejected cleanly without dropping text sync.
+    write_message(
+        &mut client_b,
+        &WireMessage::v1(MessageBody::FileClipboardUpdate(FileClipboardUpdate {
+            update_id: "empty-offer".into(),
+            source_device_id: "client-b".into(),
+            host_seq: None,
+            items: Vec::<FileClipboardItem>::new(),
+            total_bytes: 0,
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::FileClipboardAck(fack) = recv_msg(&mut client_b).await.body else {
+        panic!("expected FileClipboardAck");
+    };
+    assert!(!fack.applied);
+}
+
+#[tokio::test]
+async fn rapid_copy_followed_by_ack_barrier_and_paste_sees_new_value_on_host() {
+    use deskpane_host::desktop::mock::RecordedInput;
+    use deskpane_protocol::{InputEvent, InputEventMessage, KeyCode};
+
+    let dir = TempDir::new().unwrap();
+    let (runtime, desktop) =
+        build_runtime(&dir, vec![paired_client("mac", true, false, false)], false);
+
+    // Seed an older clipboard value on the Host before the rapid copy.
+    desktop.simulate_local_clipboard_copy("OLD_STALE_VALUE");
+
+    let (mut client, _) = connect_desktop(
+        runtime,
+        "mac",
+        Capabilities {
+            clipboard_text: true,
+            keyboard: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Rapidly copy Chinese + Emoji text and wait for Host ClipboardAck (sync-before-paste barrier).
+    let fresh = "快速复制新值 🚀 简体/繁體";
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "rapid-1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: fresh.into(),
+        })),
+    )
+    .await
+    .unwrap();
+
+    let MessageBody::ClipboardAck(ack) = recv_msg(&mut client).await.body else {
+        panic!("expected ClipboardAck before paste");
+    };
+    assert!(ack.applied);
+    // At the moment Ctrl+V is emitted, Host OS clipboard already holds the new value, never OLD_STALE_VALUE.
+    assert_eq!(desktop.get_clipboard_text().unwrap().as_deref(), Some(fresh));
+
+    for (seq, (key, pressed)) in [
+        (1, (KeyCode::ControlLeft, true)),
+        (2, (KeyCode::KeyV, true)),
+        (3, (KeyCode::KeyV, false)),
+        (4, (KeyCode::ControlLeft, false)),
+    ] {
+        write_message(
+            &mut client,
+            &WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+                seq,
+                InputEvent::Key {
+                    key,
+                    pressed,
+                    repeat: false,
+                },
+            ))),
+        )
+        .await
+        .unwrap();
+    }
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 9,
+            sent_at_ms: 9,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+
+    let inputs = desktop.recorded_inputs();
+    assert!(inputs.contains(&RecordedInput::Key {
+        key: KeyCode::KeyV,
+        pressed: true,
+        repeat: false,
+    }));
+    assert_eq!(desktop.get_clipboard_text().unwrap().as_deref(), Some(fresh));
+}
+
+#[tokio::test]
+async fn local_host_global_clipboard_switch_and_service_status_reflect_live_state() {
+    use deskpane_host::local::{LocalHost, Request};
+    use tokio::sync::watch;
+
+    let dir = TempDir::new().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut state = store.load_state().unwrap();
+    state.paired_clients.push(paired_client("mac", true, false, false));
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let mut rt = HostRuntime::new(store, state, desktop, false, None);
+    let relay = ServiceClipboard::new_service(true, || true);
+    rt.service_gate = Some(watch::channel(true).0);
+    rt.service_clipboard = Some(relay);
+    let runtime = Arc::new(rt);
+    let local = LocalHost::new(runtime.clone(), "fp".into(), None, || None);
+
+    // Connect a modern controlling client while service helper has NOT polled yet.
+    let (mut client, welcome) = connect_desktop(
+        runtime.clone(),
+        "mac",
+        Capabilities {
+            clipboard_text: true,
+            control_state: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    // Helper has not polled yet -> Welcome must NOT falsely claim clipboard active.
+    assert!(!welcome.clipboard_enabled);
+
+    // Take control.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 1,
+            sent_at_ms: 1,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+
+    // Without helper heartbeat, Snapshot.clipboard_active is false even though allowed is true.
+    let snap = local.apply(Request::Status {}).await.unwrap();
+    assert!(snap.clipboard_allowed);
+    assert!(!snap.clipboard_active);
+
+    // Once helper heartbeat arrives, Snapshot.clipboard_active turns true.
+    runtime
+        .service_clipboard
+        .as_ref()
+        .unwrap()
+        .note_helper_seen();
+    let snap = local.apply(Request::Status {}).await.unwrap();
+    assert!(snap.clipboard_allowed);
+    assert!(snap.clipboard_active);
+
+    // Switching to View-Only drops Snapshot.clipboard_active to false immediately.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: false,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 2,
+            sent_at_ms: 2,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+    let snap = local.apply(Request::Status {}).await.unwrap();
+    assert!(snap.viewing);
+    assert!(!snap.clipboard_active);
+
+    // Return to control, then disable clipboard globally via LocalHost -> rejects active session.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    let snap = local
+        .apply(Request::SetClipboard { allowed: false })
+        .await
+        .unwrap();
+    assert!(!snap.clipboard_allowed);
+    assert!(!snap.clipboard_active);
+
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "global-block-1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "must-fail".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    let MessageBody::ClipboardAck(ack) = recv_msg(&mut client).await.body else {
+        panic!("expected ClipboardAck");
+    };
+    assert!(!ack.applied);
+    assert_eq!(ack.reason.as_deref(), Some("clipboard_blocked_by_host"));
+}

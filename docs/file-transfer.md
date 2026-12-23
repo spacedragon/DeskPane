@@ -25,7 +25,7 @@ DeskPane supports bidirectional file and directory transfers between the macOS/c
   - On reconnect/retry with the same `resume_token`, the receiver hashes the existing prefix with SHA-256 and advertises `(resume_offset, resume_prefix_sha256)`. The sender verifies its local file prefix matches before seeking; if the source changed, transfer restarts cleanly from byte 0.
   - Every chunk carries a per-chunk SHA-256 digest (`chunk_sha256`), and the final chunk carries the full-file SHA-256 digest (`file_sha256`). Finalization occurs only after streaming full-file SHA-256 verification succeeds; corrupt partials are discarded immediately.
 - **File Clipboard Isolation**:
-  - File clipboard metadata (`FileClipboardUpdate`) is exchanged only when **both** clipboard sync and file transfer permission are enabled (and remote control is active on an ordinary desktop).
+  - File clipboard metadata (`FileClipboardUpdate`) is exchanged only when **both** clipboard sync and file transfer permission are enabled, remote control is active (not paused or view-only), and the Host is on an ordinary desktop. See [Clipboard Continuity & Supported Formats](clipboard.md) for the full text/file/image support matrix and service-mode details.
   - Plain-text clipboard synchronization (`ClipboardUpdate`) remains intact and unaffected.
   - Raw Host file paths are never broadcast in clipboard updates; files are pulled on demand via authorized `FileClipboardFetch` over a dedicated file transfer connection.
 

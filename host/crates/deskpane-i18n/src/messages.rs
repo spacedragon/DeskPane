@@ -3806,3 +3806,35 @@ message!(ft_picker_select_dest,
     "Select download destination folder",
     "选择下载保存目录",
     "選擇下載儲存資料夾");
+message!(clipboard_view_only_status,
+    "Paused in view-only mode",
+    "仅观看模式已暂停",
+    "僅觀看模式已暫停");
+message!(clipboard_blocked_by_host,
+    "Clipboard sync is disabled on the Host.",
+    "主机已禁止剪贴板同步。",
+    "主機已禁止剪貼簿同步。");
+message!(clipboard_helper_unavailable,
+    "Host clipboard helper is unavailable. Open or restart the Host tray.",
+    "主机剪贴板辅助进程不可用，请打开或重启主机托盘。",
+    "主機剪貼簿輔助程序不可用，請開啟或重新啟動主機系統匣。");
+message!(clipboard_secure_desktop,
+    "Clipboard sync is paused on the lock screen or secure desktop.",
+    "锁屏或安全桌面期间已暂停剪贴板同步。",
+    "鎖定畫面或安全桌面期間已暫停剪貼簿同步。");
+message!(clipboard_write_failed,
+    "Host clipboard is busy. Try copying again.",
+    "主机剪贴板正忙，请重试复制。",
+    "主機剪貼簿忙碌中，請重試複製。");
+message!(clipboard_payload_too_large,
+    "Copied text exceeds the 64 KiB clipboard sync limit.",
+    "复制的文本超过 64 KiB 剪贴板同步上限。",
+    "複製的文字超過 64 KiB 剪貼簿同步上限。");
+message!(clipboard_view_only_rejected,
+    "Clipboard sync is available only while controlling the Host.",
+    "仅在键鼠控制模式下同步剪贴板。",
+    "僅在鍵盤與滑鼠控制模式下同步剪貼簿。");
+message!(clipboard_paused_control,
+    "Clipboard sync is paused while remote control is paused.",
+    "远程控制已暂停，剪贴板同步已暂停。",
+    "遠端控制已暫停，剪貼簿同步已暫停。");

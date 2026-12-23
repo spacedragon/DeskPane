@@ -139,7 +139,7 @@ unsafe extern "C" {
 
     fn dp_mac_clipboard_change_count() -> i64;
     fn dp_mac_clipboard_read_string() -> *mut c_char;
-    fn dp_mac_clipboard_write_string(text: *const c_char);
+    fn dp_mac_clipboard_write_string(text: *const c_char) -> u8;
     fn dp_mac_clipboard_read_file_paths() -> *mut c_char;
     fn dp_mac_clipboard_write_file_paths(json: *const c_char) -> u8;
     fn dp_mac_pick_local_paths(directories: u8, multiple: u8, title: *const c_char) -> *mut c_char;
@@ -649,10 +649,11 @@ impl NativeBridge {
         take_owned_cstring(raw)
     }
 
-    pub fn clipboard_write_string(text: &str) {
-        if let Ok(cstr) = CString::new(text) {
-            unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) };
-        }
+    pub fn clipboard_write_string(text: &str) -> bool {
+        let Ok(cstr) = CString::new(text) else {
+            return false;
+        };
+        unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) != 0 }
     }
 
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {

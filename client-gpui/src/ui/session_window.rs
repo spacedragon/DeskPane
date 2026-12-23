@@ -429,6 +429,9 @@ impl SessionWindowView {
             }
 
             if let Some(wire_btn) = Self::map_wire_button(event.button) {
+                if matches!(wire_btn, deskpane_protocol::MouseButton::Right) {
+                    ctrl.poll_local_clipboard_now();
+                }
                 if let Some(norm) =
                     normalized_video_point(pt, self.canvas_size, vw, vh, scale_mode, false)
                 {

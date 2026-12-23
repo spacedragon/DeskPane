@@ -12,7 +12,7 @@ use windows::Win32::{
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-            OpenClipboard, SetClipboardData,
+            IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::CF_UNICODETEXT,
@@ -29,7 +29,7 @@ struct Open;
 impl Open {
     /// Another process may hold the clipboard for a moment.
     fn new() -> Option<Self> {
-        for attempt in 0..5 {
+        for attempt in 0..10 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(4));
             }
@@ -64,39 +64,44 @@ pub fn read() -> Option<String> {
     let _open = Open::new()?;
     unsafe {
         // Explorer can publish a text representation alongside the file list.
-        if GetClipboardData(CF_HDROP_ID).is_ok() {
+        if IsClipboardFormatAvailable(CF_HDROP_ID).is_ok() {
             return None;
         }
         let memory = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0.into()).ok()?.0);
-        let units = GlobalSize(memory) / 2;
+        let units = (GlobalSize(memory) / 2).min(deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES + 1);
+        if units == 0 {
+            return None;
+        }
         let start = GlobalLock(memory).cast::<u16>();
         if start.is_null() {
             return None;
         }
         let words = std::slice::from_raw_parts(start, units);
         let end = words.iter().position(|&c| c == 0).unwrap_or(units);
-        let text = String::from_utf16(&words[..end]).ok();
+        let text = String::from_utf16_lossy(&words[..end]);
         let _ = GlobalUnlock(memory);
-        text
+        Some(text)
     }
 }
 
-pub fn write(text: &str) {
+pub fn write(text: &str) -> bool {
+    if text.contains('\0') {
+        return false;
+    }
     if let Some(path) = private() {
-        let _ = std::fs::write(path, text);
-        return;
+        return std::fs::write(path, text).is_ok();
     }
     let words: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let Some(_open) = Open::new() else {
         tracing::warn!("clipboard is busy");
-        return;
+        return false;
     };
     unsafe {
         if EmptyClipboard().is_err() {
-            return;
+            return false;
         }
         let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, words.len() * 2) else {
-            return;
+            return false;
         };
         let start = GlobalLock(memory).cast::<u16>();
         if !start.is_null() {
@@ -104,10 +109,11 @@ pub fn write(text: &str) {
             let _ = GlobalUnlock(memory);
             // Ownership moves to the system only on success.
             if SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(memory.0))).is_ok() {
-                return;
+                return true;
             }
         }
         let _ = GlobalFree(Some(memory));
+        false
     }
 }
 

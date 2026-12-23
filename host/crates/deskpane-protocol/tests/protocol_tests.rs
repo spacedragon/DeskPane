@@ -63,6 +63,29 @@ fn clipboard_limit_enforced() {
         text: "a".repeat(MAX_CLIPBOARD_TEXT_BYTES),
     }));
     assert!(encode_frame(&ok).is_ok());
+    assert!(deskpane_protocol::clipboard_text_fits_frame(
+        &"a".repeat(MAX_CLIPBOARD_TEXT_BYTES)
+    ));
+
+    // Chinese + emoji surrogate/ZWJ payloads fit within limits and round-trip losslessly.
+    let unicode = "简体中文 / 繁體中文 / 😀🚀🎉👍🏽👨‍👩‍👧‍👦🇨🇳\r\n第二行".to_string();
+    assert!(deskpane_protocol::clipboard_text_fits_frame(&unicode));
+    let unicode_msg = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+        update_id: "u-unicode".into(),
+        source_device_id: "mac-1".into(),
+        host_seq: Some(1),
+        text: unicode,
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&unicode_msg).unwrap()).unwrap(),
+        unicode_msg
+    );
+
+    // Heavily JSON-escaped text (< 64 KiB UTF-8, > 128 KiB JSON frame) is rejected up front
+    // before it can ever fail `encode_frame` and drop a live session.
+    let heavy_escape = "\u{0001}".repeat(25_000);
+    assert!(heavy_escape.len() < MAX_CLIPBOARD_TEXT_BYTES);
+    assert!(!deskpane_protocol::clipboard_text_fits_frame(&heavy_escape));
 
     let too_big = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
         update_id: "u2".into(),
@@ -71,6 +94,59 @@ fn clipboard_limit_enforced() {
         text: "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1),
     }));
     assert!(matches!(encode_frame(&too_big), Err(FrameError::Validation(_))));
+}
+
+#[test]
+fn prioritized_queue_coalesces_consecutive_clipboard_updates_and_drops_on_disable() {
+    use deskpane_protocol::{ClipboardToggle, FileClipboardItem, FileClipboardUpdate};
+
+    let mut q = PrioritizedOutboundQueue::new(16);
+    for (id, text) in [("c1", "first"), ("c2", "second"), ("c3", "third 中文 🎉")] {
+        assert!(q.push(WireMessage::v1(MessageBody::ClipboardUpdate(
+            ClipboardUpdate {
+                update_id: id.into(),
+                source_device_id: "mac".into(),
+                host_seq: None,
+                text: text.into(),
+            },
+        ))));
+    }
+    assert_eq!(q.len(), 1);
+    match q.pop().unwrap().body {
+        MessageBody::ClipboardUpdate(u) => {
+            assert_eq!(u.update_id, "c3");
+            assert_eq!(u.text, "third 中文 🎉");
+        }
+        other => panic!("expected coalesced ClipboardUpdate, got {other:?}"),
+    }
+
+    // Consecutive FileClipboardUpdate offers coalesce to the latest offer.
+    for (id, name) in [("f1", "a.txt"), ("f2", "b.txt")] {
+        assert!(q.push(WireMessage::v1(MessageBody::FileClipboardUpdate(
+            FileClipboardUpdate {
+                update_id: id.into(),
+                source_device_id: "mac".into(),
+                host_seq: None,
+                items: vec![FileClipboardItem {
+                    item_id: 1,
+                    name: name.into(),
+                    is_dir: false,
+                    size_bytes: 10,
+                }],
+                total_bytes: 10,
+            },
+        ))));
+    }
+    assert_eq!(q.len(), 1);
+    // Disabling clipboard purges unsent queued clipboard updates immediately.
+    assert!(q.push(WireMessage::v1(MessageBody::ClipboardToggle(
+        ClipboardToggle { enabled: false },
+    ))));
+    assert_eq!(q.len(), 1);
+    assert!(matches!(
+        q.pop().unwrap().body,
+        MessageBody::ClipboardToggle(ClipboardToggle { enabled: false })
+    ));
 }
 
 #[test]

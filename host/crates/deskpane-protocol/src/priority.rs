@@ -125,6 +125,40 @@ impl PrioritizedOutboundQueue {
             self.input.clear();
         }
 
+        // Coalesce consecutive clipboard updates at the tail of the clipboard queue so
+        // rapid copies send only the latest snapshot instead of queuing stale values.
+        if priority == MessagePriority::Clipboard {
+            match &msg.body {
+                MessageBody::ClipboardUpdate(_) => {
+                    if let Some(last) = self.clipboard.back_mut() {
+                        if matches!(last.body, MessageBody::ClipboardUpdate(_)) {
+                            *last = msg;
+                            return true;
+                        }
+                    }
+                }
+                MessageBody::FileClipboardUpdate(_) => {
+                    if let Some(last) = self.clipboard.back_mut() {
+                        if matches!(last.body, MessageBody::FileClipboardUpdate(_)) {
+                            *last = msg;
+                            return true;
+                        }
+                    }
+                }
+                MessageBody::ClipboardToggle(toggle) if !toggle.enabled => {
+                    let before = self.clipboard.len();
+                    self.clipboard.retain(|m| {
+                        !matches!(
+                            m.body,
+                            MessageBody::ClipboardUpdate(_) | MessageBody::FileClipboardUpdate(_)
+                        )
+                    });
+                    self.dropped_count += (before - self.clipboard.len()) as u64;
+                }
+                _ => {}
+            }
+        }
+
         // Coalesce consecutive mouse move events at the tail of the input queue.
         if priority == MessagePriority::Input {
             if let MessageBody::InputEvent(new_ev) = &msg.body {

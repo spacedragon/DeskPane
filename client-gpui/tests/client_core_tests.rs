@@ -302,6 +302,102 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
 }
 
 #[test]
+fn clipboard_controller_paste_barrier_view_only_unicode_and_write_failure() {
+    use deskpane_protocol::ClipboardAck;
+
+    let mut clip = ClipboardSyncController::new("client-1".into(), 10);
+    clip.set_session_connected(true, true, 10);
+
+    // Rapid local copy with Chinese + emoji + ZWJ arms pending ACK barrier.
+    let unicode = "简体/繁體 剪贴板 😀👨‍👩‍👧‍👦🇨🇳\r\n第二行";
+    let msg = clip
+        .poll_local_change(11, || Some(unicode.into()))
+        .expect("unicode copy must emit update");
+    let MessageBody::ClipboardUpdate(upd) = msg.body else {
+        panic!("expected ClipboardUpdate");
+    };
+    assert_eq!(upd.text, unicode);
+    assert!(clip.has_pending_ack());
+
+    // Host ACK resolves the barrier cleanly.
+    assert!(clip.handle_host_ack(&ClipboardAck {
+        update_id: upd.update_id,
+        host_seq: 1,
+        applied: true,
+        reason: None,
+    }));
+    assert!(!clip.has_pending_ack());
+    assert!(clip.last_host_rejection.is_none());
+
+    // NUL bytes and oversized JSON-escaped strings are rejected cleanly.
+    assert!(clip
+        .poll_local_change(12, || Some("bad\0text".into()))
+        .is_none());
+    assert!(clip
+        .poll_local_change(13, || Some("\u{0001}".repeat(25_000)))
+        .is_none());
+
+    // Rejected Host ACK clears pending barrier and records structured reason.
+    let msg2 = clip
+        .poll_local_change(14, || Some("retry".into()))
+        .expect("valid copy");
+    let MessageBody::ClipboardUpdate(upd2) = msg2.body else {
+        panic!("expected ClipboardUpdate");
+    };
+    assert!(clip.handle_host_ack(&ClipboardAck {
+        update_id: upd2.update_id,
+        host_seq: 1,
+        applied: false,
+        reason: Some("clipboard_helper_unavailable".into()),
+    }));
+    assert!(!clip.has_pending_ack());
+    assert_eq!(
+        clip.last_host_rejection.as_deref(),
+        Some("clipboard_helper_unavailable")
+    );
+
+    // Failed local OS write does not advance last_confirmed_host_seq or claim applied.
+    let remote = ClipboardUpdate {
+        update_id: "r-fail".into(),
+        source_device_id: "host-1".into(),
+        host_seq: Some(2),
+        text: "remote-value".into(),
+    };
+    assert!(clip.try_handle_remote_update(&remote, |_| None).is_none());
+    assert_eq!(clip.last_confirmed_host_seq, 1);
+
+    // Switching to view-only blocks both directions; taking control snapshots fresh baseline.
+    clip.set_controlling(false, 14);
+    assert!(clip
+        .poll_local_change(15, || Some("copied-while-viewing".into()))
+        .is_none());
+    assert!(clip
+        .try_handle_remote_update(&remote, |_| Some(16))
+        .is_none());
+
+    clip.set_controlling(true, 15);
+    // Unchanged change count 15 must NOT dump text copied while viewing.
+    assert!(clip
+        .poll_local_change(15, || Some("copied-while-viewing".into()))
+        .is_none());
+    // A fresh copy after taking control syncs immediately.
+    assert!(clip
+        .poll_local_change(16, || Some("copied-after-takeover".into()))
+        .is_some());
+
+    // Shift+Insert is also recognized as a paste shortcut alongside Cmd+V / Ctrl+V.
+    let mut input = InputSessionController::default();
+    input.set_host_state(true, true);
+    input.set_user_control_enabled(true);
+    input.set_video_signal_active(true);
+    input.set_window_focused(true);
+    let (_, paste_shift) = input.handle_key(KeyCode::ShiftLeft, true, false);
+    assert!(!paste_shift);
+    let (_, paste_insert) = input.handle_key(KeyCode::Insert, true, false);
+    assert!(paste_insert);
+}
+
+#[test]
 fn fullscreen_chrome_hides_and_toggles_controls() {
     let mut chrome = FullscreenChromeState::default();
     assert!(chrome.titlebar_visible());

@@ -155,21 +155,22 @@ async fn relay_clipboard(runtime: &HostRuntime, desktop: &dyn DesktopBackend) {
     let mut changes = desktop.subscribe_clipboard_changes();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
+        while let Some(write) = relay.take_write() {
+            let applied = desktop.set_clipboard_text(&write.text).is_ok();
+            let _ = write.result.send(applied);
+        }
         tokio::select! {
             change = changes.recv() => match change {
                 Ok(text) => relay.publish(relay.generation(), text),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     // This backend cannot watch the clipboard. Writes still work.
                     changes = changes.resubscribe();
                     tick.tick().await;
                 }
-                Err(_) => (),
             },
+            () = relay.wait_for_write_signal() => (),
             _ = tick.tick() => (),
-        }
-        if let Some(write) = relay.take_write() {
-            let applied = desktop.set_clipboard_text(&write.text).is_ok();
-            let _ = write.result.send(applied);
         }
     }
 }

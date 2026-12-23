@@ -1,7 +1,7 @@
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{WireMessage, MAX_FRAME_BYTES};
+use crate::{ClipboardUpdate, MessageBody, WireMessage, MAX_CLIPBOARD_TEXT_BYTES, MAX_FRAME_BYTES};
 
 #[derive(Debug, Error)]
 pub enum FrameError {
@@ -17,6 +17,36 @@ pub enum FrameError {
     Validation(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Returns whether `text` fits both `MAX_CLIPBOARD_TEXT_BYTES` and the 128 KiB
+/// JSON wire frame limit (`MAX_FRAME_BYTES`) even after JSON string escaping.
+pub fn clipboard_text_fits_frame(text: &str) -> bool {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return false;
+    }
+    // Worst-case JSON escaping expands each byte by at most 6x (`\u00XX`), plus
+    // envelope metadata (< 512 bytes). Fast-path small payloads without allocating.
+    const FAST_SAFE_BYTES: usize = (MAX_FRAME_BYTES - 1024) / 6;
+    if text.len() <= FAST_SAFE_BYTES {
+        return true;
+    }
+    serde_json::to_vec(text).is_ok_and(|encoded| encoded.len() + 1024 <= MAX_FRAME_BYTES)
+}
+
+/// Returns whether a concrete `ClipboardUpdate` encodes within `MAX_FRAME_BYTES`.
+pub fn clipboard_update_fits_frame(update: &ClipboardUpdate) -> bool {
+    if update.text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return false;
+    }
+    const FAST_SAFE_BYTES: usize = (MAX_FRAME_BYTES - 1024) / 6;
+    if update.text.len() <= FAST_SAFE_BYTES && update.update_id.len() + update.source_device_id.len() <= 256 {
+        return true;
+    }
+    encode_frame(&WireMessage::v1(MessageBody::ClipboardUpdate(
+        update.clone(),
+    )))
+    .is_ok()
 }
 
 pub fn encode_frame(msg: &WireMessage) -> Result<Vec<u8>, FrameError> {

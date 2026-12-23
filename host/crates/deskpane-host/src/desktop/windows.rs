@@ -3,10 +3,11 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
+use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint, MAX_CLIPBOARD_TEXT_BYTES};
 use tokio::sync::broadcast;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, BOOL, ERROR_ACCESS_DENIED, HANDLE, HGLOBAL, HWND,
@@ -19,11 +20,14 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -54,6 +58,8 @@ const UIPI_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 static CLIPBOARD_TX: OnceLock<broadcast::Sender<String>> = OnceLock::new();
 static CLIPBOARD_FILES_TX: OnceLock<broadcast::Sender<Vec<PathBuf>>> = OnceLock::new();
+static CLIPBOARD_LISTENER_HWND: AtomicUsize = AtomicUsize::new(0);
+static SELF_CLIPBOARD_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub struct WindowsDesktopBackend {
     managed_session: Option<u32>,
@@ -519,14 +525,83 @@ unsafe extern "system" fn enum_monitor_proc(
     1
 }
 
+/// Retries `OpenClipboard` with short backoff because other Windows apps (browsers,
+/// editors, clipboard managers) frequently hold transient clipboard locks during copy.
+/// Pattern shared by Chromium (`ui/base/clipboard/clipboard_win.cc`) and FreeRDP (`cliprdr`).
+unsafe fn open_clipboard_with_retry(hwnd: HWND) -> bool {
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        if OpenClipboard(hwnd) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn read_open_win32_clipboard_text() -> Result<Option<String>, String> {
+    if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+        return Ok(None);
+    }
+    let handle = GetClipboardData(CF_UNICODETEXT);
+    if handle.is_null() {
+        return Ok(None);
+    }
+    let units = (GlobalSize(handle) / 2).min(MAX_CLIPBOARD_TEXT_BYTES + 1);
+    if units == 0 {
+        return Ok(None);
+    }
+    let ptr = GlobalLock(handle) as *const u16;
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let words = std::slice::from_raw_parts(ptr, units);
+    let end = words.iter().position(|&c| c == 0).unwrap_or(units);
+    let text = String::from_utf16_lossy(&words[..end]);
+    GlobalUnlock(handle);
+    Ok(Some(text))
+}
+
+unsafe fn read_open_win32_clipboard_files() -> Result<Option<Vec<PathBuf>>, String> {
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    let handle = GetClipboardData(CF_HDROP);
+    if handle.is_null() {
+        return Ok(None);
+    }
+    let hdrop = handle as HDROP;
+    let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
+    if count == 0 {
+        return Ok(None);
+    }
+    let max_items = count.min(deskpane_protocol::FILE_CLIPBOARD_MAX_ITEMS as u32);
+    let mut paths = Vec::with_capacity(max_items as usize);
+    for i in 0..max_items {
+        let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+        if copied > 0 {
+            let path = PathBuf::from(OsString::from_wide(&buf[..copied as usize]));
+            paths.push(path);
+        }
+    }
+    Ok((!paths.is_empty()).then_some(paths))
+}
+
 fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
-    let mut wide: Vec<u16> = OsString::from(text).encode_wide().collect();
-    wide.push(0);
+    if text.contains('\0') {
+        return Err("invalid_clipboard_text".to_string());
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * size_of::<u16>();
 
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        let owner = CLIPBOARD_LISTENER_HWND.load(Ordering::Acquire) as HWND;
+        if !open_clipboard_with_retry(owner) {
+            return Err("clipboard_busy".to_string());
         }
         let result = (|| {
             if EmptyClipboard() == 0 {
@@ -538,14 +613,17 @@ fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
             }
             let locked = GlobalLock(hmem) as *mut u16;
             if locked.is_null() {
+                GlobalFree(hmem);
                 return Err("GlobalLock failed".to_string());
             }
             copy_nonoverlapping(wide.as_ptr(), locked, wide.len());
             GlobalUnlock(hmem);
 
             if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
                 return Err("SetClipboardData failed".to_string());
             }
+            SELF_CLIPBOARD_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::Release);
             Ok(())
         })();
         CloseClipboard();
@@ -555,27 +633,10 @@ fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
 
 fn get_win32_clipboard_text() -> Result<Option<String>, String> {
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        if !open_clipboard_with_retry(null_mut()) {
+            return Err("clipboard_busy".to_string());
         }
-        let result = (|| {
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            if handle.is_null() {
-                return Ok(None);
-            }
-            let ptr = GlobalLock(handle) as *const u16;
-            if ptr.is_null() {
-                return Ok(None);
-            }
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let text = OsString::from_wide(slice).to_string_lossy().into_owned();
-            GlobalUnlock(handle);
-            Ok(Some(text))
-        })();
+        let result = read_open_win32_clipboard_text();
         CloseClipboard();
         result
     }
@@ -618,6 +679,7 @@ fn spawn_clipboard_listener_thread() {
                 tracing::error!("Failed to create Win32 message-only window for clipboard");
                 return;
             }
+            CLIPBOARD_LISTENER_HWND.store(hwnd as usize, Ordering::Release);
             if AddClipboardFormatListener(hwnd) == 0 {
                 tracing::error!("AddClipboardFormatListener failed");
                 return;
@@ -638,13 +700,28 @@ unsafe extern "system" fn clipboard_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
-        if let Ok(Some(files)) = get_win32_clipboard_files() {
-            if let Some(tx) = CLIPBOARD_FILES_TX.get() {
-                let _ = tx.send(files);
-            }
-        } else if let Ok(Some(text)) = get_win32_clipboard_text() {
-            if let Some(tx) = CLIPBOARD_TX.get() {
-                let _ = tx.send(text);
+        let seq = GetClipboardSequenceNumber();
+        if (!hwnd.is_null() && GetClipboardOwner() == hwnd)
+            || (seq != 0 && seq == SELF_CLIPBOARD_WRITE_SEQ.load(Ordering::Acquire))
+        {
+            return 0;
+        }
+        if open_clipboard_with_retry(null_mut()) {
+            let files = read_open_win32_clipboard_files();
+            let text = if matches!(files, Ok(Some(_))) {
+                Ok(None)
+            } else {
+                read_open_win32_clipboard_text()
+            };
+            CloseClipboard();
+            if let Ok(Some(files)) = files {
+                if let Some(tx) = CLIPBOARD_FILES_TX.get() {
+                    let _ = tx.send(files);
+                }
+            } else if let Ok(Some(text)) = text {
+                if let Some(tx) = CLIPBOARD_TX.get() {
+                    let _ = tx.send(text);
+                }
             }
         }
         return 0;
@@ -662,37 +739,11 @@ struct DropFilesHeader {
 }
 
 fn get_win32_clipboard_files() -> Result<Option<Vec<PathBuf>>, String> {
-    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        if !open_clipboard_with_retry(null_mut()) {
+            return Err("clipboard_busy".to_string());
         }
-        let result = (|| {
-            let handle = GetClipboardData(CF_HDROP);
-            if handle.is_null() {
-                return Ok(None);
-            }
-            let hdrop = handle as HDROP;
-            let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
-            if count == 0 {
-                return Ok(None);
-            }
-            let max_items = count.min(deskpane_protocol::FILE_CLIPBOARD_MAX_ITEMS as u32);
-            let mut paths = Vec::with_capacity(max_items as usize);
-            for i in 0..max_items {
-                let len = DragQueryFileW(hdrop, i, null_mut(), 0);
-                if len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u16; (len as usize) + 1];
-                let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
-                if copied > 0 {
-                    let path = PathBuf::from(OsString::from_wide(&buf[..copied as usize]));
-                    paths.push(path);
-                }
-            }
-            Ok((!paths.is_empty()).then_some(paths))
-        })();
+        let result = read_open_win32_clipboard_files();
         CloseClipboard();
         result
     }
@@ -718,8 +769,9 @@ fn set_win32_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
     };
     let total_bytes = size_of::<DropFilesHeader>() + wide_paths.len() * 2;
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        let owner = CLIPBOARD_LISTENER_HWND.load(Ordering::Acquire) as HWND;
+        if !open_clipboard_with_retry(owner) {
+            return Err("clipboard_busy".to_string());
         }
         let result = (|| {
             if EmptyClipboard() == 0 {
@@ -749,6 +801,7 @@ fn set_win32_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
                 GlobalFree(hmem);
                 return Err("SetClipboardData(CF_HDROP) failed".to_string());
             }
+            SELF_CLIPBOARD_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::Release);
             Ok(())
         })();
         CloseClipboard();
