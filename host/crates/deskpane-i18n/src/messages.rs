@@ -3655,9 +3655,13 @@ message!(ft_permission_denied,
     "此设备尚未获得文件传输权限。请在主机的「本机被控」中为此设备开启文件传输权限。",
     "此裝置尚未獲得檔案傳輸權限。請在主機的「本機受控」中為此裝置開啟檔案傳輸權限。");
 message!(ft_host_unsupported,
-    "This Host version does not support file transfer yet.",
-    "此主机版本暂不支持文件传输。",
-    "此主機版本暫不支援檔案傳輸。");
+    "This Host version does not support file transfer. Update DeskPane on the Host, then reconnect.",
+    "此主机版本不支持文件传输。请更新主机上的 DeskPane，然后重新连接。",
+    "此主機版本不支援檔案傳輸。請更新主機上的 DeskPane，然後重新連線。");
+message!(ft_protocol_error,
+    "The file transfer handshake failed because a message was invalid.",
+    "文件传输握手失败，收到的消息无效。",
+    "檔案傳輸交握失敗，收到的訊息無效。");
 message!(ft_reconnect,
     "Reconnect",
     "重新连接",
