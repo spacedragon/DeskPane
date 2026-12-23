@@ -424,12 +424,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         enqueue(WireMessage::v1(MessageBody::FileTransferMkdirResult(reply)));
                     }
                     MessageBody::FileClipboardFetch(fetch) => {
-                        let authorized = hello.capabilities.file_clipboard
-                            && runtime.file_clipboard_allowed(&hello).await;
-                        let paths = if authorized {
+                        let generation = runtime.file_clipboard_generation(&hello).await;
+                        let paths = if hello.capabilities.file_clipboard && generation != 0 {
                             runtime
                                 .file_clipboard_offers
-                                .resolve(&hello.client_id, &fetch.update_id)
+                                .resolve(&hello.client_id, &fetch.update_id, generation)
                                 .filter(|paths| paths.iter().all(|p| p.to_str().is_some_and(|s|
                                     resolve_host_browse_path(Some(s), sandbox_root.as_deref()).is_ok())))
                         } else {

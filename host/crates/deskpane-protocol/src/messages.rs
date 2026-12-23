@@ -175,6 +175,9 @@ pub enum MessageBody {
     FileTransferAck(FileTransferAck),
     FileTransferCancel(FileTransferCancel),
     FileTransferComplete(FileTransferComplete),
+    /// Effective desktop permission after this many ControlState and
+    /// ClipboardToggle frames on this stream. Only sent when negotiated.
+    FileClipboardState { revision: u64, enabled: bool },
     FileClipboardUpdate(FileClipboardUpdate),
     FileClipboardAck(FileClipboardAck),
     FileClipboardFetch(FileClipboardFetch),
@@ -283,6 +286,9 @@ pub struct Capabilities {
     /// Optional authorized file clipboard copy/paste metadata sync support.
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_clipboard: bool,
+    /// Desktop file offers require explicit, live Host confirmation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_clipboard_state: bool,
 }
 
 impl Default for Capabilities {
@@ -312,6 +318,7 @@ impl Default for Capabilities {
             virtual_display: false,
             file_transfer: false,
             file_clipboard: false,
+            file_clipboard_state: false,
         }
     }
 }

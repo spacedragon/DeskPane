@@ -17,7 +17,7 @@ use deskpane_protocol::{
 };
 use uuid::Uuid;
 
-type Offers = HashMap<(String, String), Vec<PathBuf>>;
+type Offers = HashMap<(String, String, u64), Vec<PathBuf>>;
 
 /// Host-wide authorized store of active file clipboard offers so a client's
 /// dedicated file-transfer connection can pull copied files without exposing
@@ -33,17 +33,17 @@ impl FileClipboardOfferStore {
     }
 
     /// Registers the latest offer for `client_id`, replacing any previous offer for that client.
-    pub fn set_offer(&self, client_id: &str, update_id: String, paths: Vec<PathBuf>) {
+    pub fn set_offer(&self, client_id: &str, update_id: String, generation: u64, paths: Vec<PathBuf>) {
         let mut map = self.inner.lock().unwrap();
-        map.retain(|(cid, _), _| cid != client_id);
-        map.insert((client_id.to_string(), update_id), paths);
+        map.retain(|(cid, ..), _| cid != client_id);
+        map.insert((client_id.to_string(), update_id, generation), paths);
     }
 
-    pub fn resolve(&self, client_id: &str, update_id: &str) -> Option<Vec<PathBuf>> {
+    pub fn resolve(&self, client_id: &str, update_id: &str, generation: u64) -> Option<Vec<PathBuf>> {
         self.inner
             .lock()
             .unwrap()
-            .get(&(client_id.to_string(), update_id.to_string()))
+            .get(&(client_id.to_string(), update_id.to_string(), generation))
             .cloned()
     }
 
@@ -51,7 +51,7 @@ impl FileClipboardOfferStore {
         self.inner
             .lock()
             .unwrap()
-            .retain(|(cid, _), _| cid != client_id);
+            .retain(|(cid, ..), _| cid != client_id);
     }
 
     pub fn clear_all(&self) {

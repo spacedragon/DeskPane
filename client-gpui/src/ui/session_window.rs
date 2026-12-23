@@ -715,7 +715,9 @@ impl SessionWindowView {
             .child(div().flex_1())
             // File transfer quick button (opens independent file transfer window)
             .when_some(
-                ctrl.file_clipboard_controller.remote_offer.as_ref().map(|o| o.items.len()),
+                ctrl.file_clipboard_controller.remote_offer.as_ref()
+                    .filter(|_| ctrl.file_clipboard_controller.is_authorized())
+                    .map(|o| o.items.len()),
                 |bar, count| {
                     bar.child(
                         Button::new("sess-btn-clip-files")
@@ -732,7 +734,8 @@ impl SessionWindowView {
                 },
             )
             .when_some(
-                (!ctrl.file_clipboard_controller.local_offer_paths.is_empty())
+                (ctrl.file_clipboard_controller.is_authorized()
+                    && !ctrl.file_clipboard_controller.local_offer_paths.is_empty())
                     .then_some(ctrl.file_clipboard_controller.local_offer_paths.len()),
                 |bar, count| {
                     bar.child(

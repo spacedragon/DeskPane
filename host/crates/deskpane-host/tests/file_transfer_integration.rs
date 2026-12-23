@@ -753,6 +753,47 @@ async fn cancel_and_disconnect_do_not_affect_desktop_control_or_other_transfers(
 }
 
 #[tokio::test]
+async fn legacy_desktop_cannot_infer_file_permission_from_a_disabled_relay() {
+    let mut fx = make_fixture(vec![paired_device("mac", true, true)]);
+    Arc::get_mut(&mut fx.runtime).unwrap().service_clipboard =
+        Some(deskpane_host::service_clipboard::ServiceClipboard::new(false, || true));
+    let mut stream = spawn_session(fx.runtime.clone());
+    let hello = Hello {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        auth_token: "mac-token".into(),
+        capabilities: Capabilities {
+            file_transfer: true,
+            file_clipboard: true,
+            ..Default::default()
+        },
+        session: Some(SessionRequest::Desktop),
+    };
+    write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello))).await.unwrap();
+    let MessageBody::Welcome(w) = read_message(&mut stream).await.unwrap().unwrap().body else {
+        panic!("expected desktop welcome");
+    };
+    assert!(w.capabilities.clipboard_text);
+    assert!(!w.clipboard_enabled && !w.capabilities.file_clipboard && !w.capabilities.file_clipboard_state);
+    // Simulate an in-flight or non-compliant offer. The Host still checks independently.
+    let update = FileClipboardUpdate {
+        update_id: "late".into(),
+        source_device_id: "mac".into(),
+        host_seq: None,
+        items: vec![FileClipboardItem {
+            item_id: 1, name: "sample.txt".into(), is_dir: false, size_bytes: 6,
+        }],
+        total_bytes: 6,
+    };
+    write_message(&mut stream, &WireMessage::v1(MessageBody::FileClipboardUpdate(update))).await.unwrap();
+    let MessageBody::FileClipboardAck(ack) = read_message(&mut stream).await.unwrap().unwrap().body else {
+        panic!("expected rejection");
+    };
+    assert!(!ack.applied);
+    assert_eq!(ack.reason.as_deref(), Some("file_clipboard_unauthorized"));
+}
+
+#[tokio::test]
 async fn file_clipboard_isolated_to_authorized_sessions_and_preserves_text_sync() {
     // 1. Unauthorized device (file_transfer_enabled = false, clipboard_enabled = true):
     //    must keep plain-text clipboard sync working, while NEVER receiving file clipboard!

@@ -243,7 +243,6 @@ impl HostRuntime {
     /// state lock, so a connection authorized later never sees these commands.
     fn adopt(&self, current: &mut HostState, next: HostState) {
         let mut terminal_access_changed = false;
-        let mut file_transfer_access_changed = false;
         for old in &current.paired_clients {
             let kept = next
                 .paired_clients
@@ -281,7 +280,10 @@ impl HostRuntime {
                             self.file_transfers.close_client(&old.client_id);
                             self.file_clipboard_offers.clear_client(&old.client_id);
                         }
-                        file_transfer_access_changed = true;
+                        let _ = self.control_tx.send(HostControlCommand::FileTransferAccessChanged {
+                            client_id: old.client_id.clone(),
+                            enabled: new.file_transfer_enabled,
+                        });
                     }
                     if new.clipboard_enabled != old.clipboard_enabled {
                         if !new.clipboard_enabled {
@@ -302,11 +304,6 @@ impl HostRuntime {
                 .control_tx
                 .send(HostControlCommand::TerminalAccessChanged);
         }
-        if file_transfer_access_changed {
-            let _ = self
-                .control_tx
-                .send(HostControlCommand::FileTransferAccessChanged);
-        }
         if next.control_enabled != current.control_enabled {
             if !next.control_enabled {
                 self.gamepad.lock().unwrap().reset();
@@ -325,6 +322,7 @@ impl HostRuntime {
                 .send(HostControlCommand::SetControlEnabled(next.control_enabled));
         }
         if next.clipboard_blocked != current.clipboard_blocked {
+            let _ = self.control_tx.send(HostControlCommand::ClipboardPolicyChanged);
             if next.clipboard_blocked {
                 self.file_clipboard_offers.clear_all();
             }

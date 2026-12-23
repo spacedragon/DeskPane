@@ -53,6 +53,7 @@ impl MessagePriority {
             | MessageBody::ClipboardToggle(_)
             | MessageBody::ClipboardUpdate(_)
             | MessageBody::ClipboardAck(_)
+            | MessageBody::FileClipboardState { .. }
             | MessageBody::FileClipboardUpdate(_)
             | MessageBody::FileClipboardAck(_)
             | MessageBody::FileClipboardFetch(_) => Self::Clipboard,
@@ -107,6 +108,12 @@ impl PrioritizedOutboundQueue {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Retire unsent desktop offers and acknowledgements with their grant.
+    pub fn discard_file_clipboard(&mut self) {
+        self.clipboard.retain(|m| !matches!(m.body,
+            MessageBody::FileClipboardUpdate(_) | MessageBody::FileClipboardAck(_)));
     }
 
     pub fn dropped_count(&self) -> u64 {
