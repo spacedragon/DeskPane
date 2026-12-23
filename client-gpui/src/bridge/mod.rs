@@ -39,6 +39,13 @@ use headless as native;
 
 pub use native::{NativeBridge, PixelBuffer, SendablePixelBuffer, display};
 
+#[cfg(not(windows))]
+impl NativeBridge {
+    pub(crate) fn clipboard_read_for_sync() -> crate::model::clipboard::ClipboardRead {
+        Self::clipboard_read_string().into()
+    }
+}
+
 pub struct IncomingFrame {
     pub stream_id: u16,
     pub pixel_buffer: SendablePixelBuffer,

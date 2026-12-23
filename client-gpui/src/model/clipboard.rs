@@ -28,6 +28,19 @@ struct QueuedLocalUpdate {
     paste_bound: bool,
 }
 
+/// A successful read can positively identify files or other non-text data.
+/// Contention leaves the local copy unresolved until a later read succeeds.
+pub enum ClipboardRead {
+    Ready(Option<String>),
+    Busy,
+}
+
+impl From<Option<String>> for ClipboardRead {
+    fn from(text: Option<String>) -> Self {
+        Self::Ready(text)
+    }
+}
+
 /// Bidirectional plain-text clipboard sync state machine (matches Swift `ClipboardSyncManager`).
 #[derive(Debug)]
 pub struct ClipboardSyncController {
@@ -40,7 +53,9 @@ pub struct ClipboardSyncController {
     pub last_synced_at: Option<Instant>,
     pub last_host_rejection: Option<String>,
 
-    last_observed_change_count: i64,
+    /// None while the latest local copy could not be read. Even with an older
+    /// update in flight, the next poll or paste must retry the read.
+    last_observed_change_count: Option<i64>,
     suppressed_change_count: Option<i64>,
     in_flight_update: Option<InFlightUpdate>,
     queued_local_updates: VecDeque<QueuedLocalUpdate>,
@@ -59,7 +74,7 @@ impl ClipboardSyncController {
             last_confirmed_host_seq: 0,
             last_synced_at: None,
             last_host_rejection: None,
-            last_observed_change_count: initial_change_count,
+            last_observed_change_count: Some(initial_change_count),
             suppressed_change_count: None,
             in_flight_update: None,
             queued_local_updates: VecDeque::new(),
@@ -127,7 +142,9 @@ impl ClipboardSyncController {
     }
 
     fn mark_unconfirmed(&mut self, change_count: i64) {
-        if self.queued_local_updates.is_empty() && self.last_observed_change_count == change_count {
+        if self.queued_local_updates.is_empty()
+            && self.last_observed_change_count == Some(change_count)
+        {
             self.unconfirmed_change_count = Some(change_count);
         }
     }
@@ -167,7 +184,7 @@ impl ClipboardSyncController {
         self.connected = connected;
         self.enabled = initial_enabled;
         // Never dump pre-existing clipboard contents on connect.
-        self.last_observed_change_count = current_change_count;
+        self.last_observed_change_count = Some(current_change_count);
         self.suppressed_change_count = None;
         self.discard_local_updates();
         self.last_host_rejection = None;
@@ -183,7 +200,7 @@ impl ClipboardSyncController {
             return;
         }
         self.controlling = controlling;
-        self.last_observed_change_count = current_change_count;
+        self.last_observed_change_count = Some(current_change_count);
         self.suppressed_change_count = None;
         if !controlling {
             self.discard_local_updates();
@@ -194,13 +211,13 @@ impl ClipboardSyncController {
     /// clipboard download) so plain-text polling skips that change count cleanly.
     pub fn note_external_write(&mut self, new_change_count: i64) {
         self.suppressed_change_count = Some(new_change_count);
-        self.last_observed_change_count = new_change_count;
+        self.last_observed_change_count = Some(new_change_count);
         self.unconfirmed_change_count = None;
     }
 
     pub fn set_enabled(&mut self, enabled: bool, current_change_count: i64) -> Option<WireMessage> {
         self.enabled = enabled;
-        self.last_observed_change_count = current_change_count;
+        self.last_observed_change_count = Some(current_change_count);
         self.last_host_rejection = None;
         if !enabled {
             self.discard_local_updates();
@@ -214,12 +231,12 @@ impl ClipboardSyncController {
         }
     }
 
-    pub fn poll_local_change(
+    pub fn poll_local_change<R: Into<ClipboardRead>>(
         &mut self,
         current_change_count: i64,
-        read_text: impl FnOnce() -> Option<String>,
+        read_text: impl FnOnce() -> R,
     ) -> Option<WireMessage> {
-        if current_change_count == self.last_observed_change_count {
+        if Some(current_change_count) == self.last_observed_change_count {
             return None;
         }
         self.observe_local_change(current_change_count, read_text)
@@ -227,12 +244,12 @@ impl ClipboardSyncController {
 
     /// Polls local clipboard right before forwarding Paste: handles both newly copied text AND
     /// retrying an unchanged local value whose previous sync was rejected or timed out.
-    pub fn poll_local_change_for_paste(
+    pub fn poll_local_change_for_paste<R: Into<ClipboardRead>>(
         &mut self,
         current_change_count: i64,
-        read_text: impl FnOnce() -> Option<String>,
+        read_text: impl FnOnce() -> R,
     ) -> Option<WireMessage> {
-        if current_change_count != self.last_observed_change_count {
+        if Some(current_change_count) != self.last_observed_change_count {
             return self.observe_local_change(current_change_count, read_text);
         }
         if self.is_active()
@@ -244,12 +261,12 @@ impl ClipboardSyncController {
         None
     }
 
-    fn observe_local_change(
+    fn observe_local_change<R: Into<ClipboardRead>>(
         &mut self,
         current_change_count: i64,
-        read_text: impl FnOnce() -> Option<String>,
+        read_text: impl FnOnce() -> R,
     ) -> Option<WireMessage> {
-        self.last_observed_change_count = current_change_count;
+        self.last_observed_change_count = Some(current_change_count);
 
         if self.suppressed_change_count == Some(current_change_count) {
             self.suppressed_change_count = None;
@@ -266,7 +283,13 @@ impl ClipboardSyncController {
         if self.unconfirmed_change_count != Some(current_change_count) {
             self.unconfirmed_change_count = None;
         }
-        let text = read_text()?;
+        let text = match read_text().into() {
+            ClipboardRead::Ready(text) => text?,
+            ClipboardRead::Busy => {
+                self.last_observed_change_count = None;
+                return None;
+            }
+        };
         if text.len() > MAX_CLIPBOARD_TEXT_BYTES
             || text.contains('\0')
             || !clipboard_text_fits_frame(&text)
@@ -395,7 +418,7 @@ impl ClipboardSyncController {
                 self.last_confirmed_host_seq = seq;
             }
             self.suppressed_change_count = Some(new_count);
-            self.last_observed_change_count = new_count;
+            self.last_observed_change_count = Some(new_count);
             // The update in flight still gets its ACK. Forgetting it here would let the
             // next copy reach the Host before a paste that waits for this one.
             self.queued_local_updates.clear();
@@ -675,22 +698,24 @@ pub struct RoutedKey {
 
 /// Takes a local key event to the gate. A paste first offers the current clipboard
 /// and is then bound to the update that carries it.
-pub fn route_key(
+pub fn route_key<R: Into<ClipboardRead>>(
     clipboard: &mut ClipboardSyncController,
     gate: &mut PasteSyncGate,
     input: &mut InputSessionController,
     (key, pressed, is_repeat): (KeyCode, bool, bool),
     change_count: impl FnOnce() -> i64,
-    read_text: impl FnOnce() -> Option<String>,
+    read_text: impl FnOnce() -> R,
 ) -> RoutedKey {
     let (mut msgs, is_paste) = input.handle_key(key, pressed, is_repeat);
     let mut update = None;
     let mut pending = None;
     if is_paste && clipboard.is_active() {
         update = clipboard.poll_local_change_for_paste(change_count(), read_text);
-        if clipboard.unconfirmed_change_count.is_some() {
-            // Withhold the failed retry and its repeats, keeping any synthesized
-            // modifier in sequence. No local retry means remote paste is valid.
+        if clipboard.last_observed_change_count.is_none()
+            || clipboard.unconfirmed_change_count.is_some()
+        {
+            // Cancel this stroke and its repeats before binding to any older
+            // write. Keep synthesized modifiers in sequence.
             input.forget_key(key);
             msgs.retain(|m| !matches!(key_event(m), Some((k, _)) if k == key));
             return RoutedKey {

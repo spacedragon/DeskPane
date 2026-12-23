@@ -57,16 +57,33 @@ pub fn change_count() -> i64 {
     i64::from(unsafe { GetClipboardSequenceNumber() })
 }
 
-pub fn read() -> Option<String> {
+pub fn read() -> Result<Option<String>, ()> {
     if let Some(path) = private() {
-        return std::fs::read_to_string(path).ok();
+        return std::fs::read_to_string(path).map(Some).map_err(|_| ());
     }
-    let _open = Open::new()?;
+    read_with(
+        Open::new(),
+        |format| unsafe { IsClipboardFormatAvailable(format).is_ok() },
+        read_open_text,
+    )
+}
+
+fn read_with<G>(
+    open: Option<G>,
+    available: impl Fn(u32) -> bool,
+    text: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, ()> {
+    let _guard = open.ok_or(())?;
+    // Only classify the format while we hold the clipboard. Explorer can
+    // publish a text representation alongside the file list.
+    if available(CF_HDROP_ID) || !available(CF_UNICODETEXT.0.into()) {
+        return Ok(None);
+    }
+    text().map(Some).ok_or(())
+}
+
+fn read_open_text() -> Option<String> {
     unsafe {
-        // Explorer can publish a text representation alongside the file list.
-        if IsClipboardFormatAvailable(CF_HDROP_ID).is_ok() {
-            return None;
-        }
         let memory = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0.into()).ok()?.0);
         let units = (GlobalSize(memory) / 2).min(deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES + 1);
         if units == 0 {
@@ -82,6 +99,20 @@ pub fn read() -> Option<String> {
         let _ = GlobalUnlock(memory);
         Some(text)
     }
+}
+
+#[test]
+fn clipboard_busy_and_unreadable_text_are_distinct_from_non_text() {
+    let unicode = |format| format == u32::from(CF_UNICODETEXT.0);
+    let no_read = || panic!("must not read text");
+    assert_eq!(read_with(None::<()>, |_| panic!("not open"), no_read), Err(()));
+    assert_eq!(read_with(Some(()), unicode, || None), Err(()));
+    assert_eq!(read_with(Some(()), |_| false, no_read), Ok(None));
+    assert_eq!(read_with(Some(()), |_| true, no_read), Ok(None));
+    assert_eq!(
+        read_with(Some(()), unicode, || Some("new".into())),
+        Ok(Some("new".into()))
+    );
 }
 
 pub fn write(text: &str) -> bool {

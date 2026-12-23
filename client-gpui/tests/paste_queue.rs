@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use deskpane_gpui::model::clipboard::{
-    ClipboardSyncController, PasteKeyDecision, PasteSyncGate, Settled, route_key, settle_ack,
+    ClipboardRead, ClipboardSyncController, PasteKeyDecision, PasteSyncGate, Settled, route_key, settle_ack,
     settle_timeout,
 };
 use deskpane_gpui::model::input::InputSessionController;
@@ -112,7 +112,7 @@ impl Rig {
         self.key_with_read(key, pressed, repeat, Some(self.text.clone()));
     }
 
-    fn key_with_read(&mut self, key: KeyCode, pressed: bool, repeat: bool, text: Option<String>) {
+    fn key_with_read(&mut self, key: KeyCode, pressed: bool, repeat: bool, text: impl Into<ClipboardRead>) {
         let count = self.count;
         let routed = route_key(
             &mut self.clip, &mut self.gate, &mut self.input,
@@ -568,4 +568,90 @@ async fn a_gate_match_alone_cannot_release_a_paste_after_the_write_was_retired()
     let stale = r.settle(&late);
     assert!(stale.input.is_empty() && stale.clipboard.is_none() && !stale.restart_timer);
     assert_eq!(r.gate.bound_update_id(), Some(late.update_id.as_str()));
+}
+
+#[tokio::test]
+async fn busy_first_poll_retries_the_same_copy_before_paste() {
+    let mut r = Rig::new().await;
+    r.count += 1;
+    r.text = "after polling".into();
+    assert!(r.clip.poll_local_change(r.count, || ClipboardRead::Busy).is_none());
+    let update = r.clip.poll_local_change(r.count, || Some(r.text.clone()))
+        .expect("the first failed read must not consume this change");
+    r.queue.push(update);
+    r.key(ControlLeft, true, false);
+    r.tap(KeyV);
+    r.flush().await;
+    assert_eq!(r.host_text(), "after polling");
+    assert!(!r.keys().contains(&(KeyV, true)));
+    r.next_ack();
+    r.flush().await;
+    assert!(r.keys().contains(&(KeyV, true)));
+}
+
+#[tokio::test]
+async fn busy_first_paste_cancels_the_stroke_and_retries_on_next_paste() {
+    let mut r = Rig::new().await;
+    r.count += 1;
+    r.text = "after paste".into();
+    r.key(ControlLeft, true, false);
+    r.key_with_read(KeyV, true, false, ClipboardRead::Busy);
+    r.key(KeyV, true, true);
+    r.key(KeyV, false, false);
+    r.flush().await;
+    assert!(!r.keys().contains(&(KeyV, true)), "pasted stale Host text");
+    r.tap(KeyV);
+    r.flush().await;
+    assert_eq!(r.host_text(), "after paste");
+    assert!(!r.keys().contains(&(KeyV, true)));
+    r.next_ack();
+    r.flush().await;
+    assert_eq!(r.keys().iter().filter(|k| **k == (KeyV, true)).count(), 1);
+}
+
+#[tokio::test]
+async fn busy_second_copy_never_binds_a_paste_to_the_first_ack() {
+    let mut r = Rig::new().await;
+    r.copy("first");
+    r.flush().await;
+    let old = r.acks.remove(0);
+    r.count += 1;
+    r.text = "second".into();
+    assert!(r.clip.poll_local_change(r.count, || ClipboardRead::Busy).is_none());
+    r.key(ControlLeft, true, false);
+    r.key_with_read(KeyV, true, false, ClipboardRead::Busy);
+    r.key(KeyV, false, false);
+    r.tap(KeyV);
+    r.ack(&old);
+    r.flush().await;
+    assert!(!r.keys().contains(&(KeyV, true)), "old ACK released a new paste");
+    assert_eq!(r.host_text(), "second");
+    r.ack(&old);
+    r.flush().await;
+    assert!(!r.keys().contains(&(KeyV, true)));
+    r.next_ack();
+    r.flush().await;
+    assert_eq!(r.keys().iter().filter(|k| **k == (KeyV, true)).count(), 1);
+}
+
+#[tokio::test]
+async fn confirmed_non_text_or_a_new_grant_allows_intentional_remote_paste() {
+    for new_grant in [false, true] {
+        let mut r = Rig::new().await;
+        r.count += 1;
+        assert!(r.clip.poll_local_change(r.count, || ClipboardRead::Busy).is_none());
+        if new_grant {
+            r.clip.set_controlling(false, r.count);
+            r.clip.set_controlling(true, r.count);
+        } else {
+            assert!(r.clip.poll_local_change(r.count, || ClipboardRead::Ready(None)).is_none());
+        }
+        r.key(ControlLeft, true, false);
+        r.tap(KeyV);
+        r.key(ControlLeft, false, false);
+        r.flush().await;
+        assert_eq!(r.host_text(), "STALE");
+        assert!(r.acks.is_empty());
+        assert_eq!(r.keys(), [(ControlLeft, true), (KeyV, true), (KeyV, false), (ControlLeft, false)]);
+    }
 }

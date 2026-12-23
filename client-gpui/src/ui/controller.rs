@@ -1544,7 +1544,7 @@ impl AppController {
                         &mut self.input_controller,
                         (raw.key, raw.pressed, raw.is_repeat),
                         NativeBridge::clipboard_change_count,
-                        NativeBridge::clipboard_read_string,
+                        NativeBridge::clipboard_read_for_sync,
                     );
                     if let Some(update) = routed.clipboard {
                         self.send_clipboard_text(update);
@@ -3578,7 +3578,7 @@ impl AppController {
         }
         if let Some(msg) = self
             .clipboard_controller
-            .poll_local_change(count, NativeBridge::clipboard_read_string)
+            .poll_local_change(count, NativeBridge::clipboard_read_for_sync)
         {
             self.send_clipboard_text(msg);
         }
