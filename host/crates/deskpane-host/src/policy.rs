@@ -264,6 +264,7 @@ impl HostRuntime {
                     self.terminals.close_client(&old.client_id);
                     self.file_transfers.close_client(&old.client_id);
                     self.file_clipboard_offers.clear_client(&old.client_id);
+                    self.retire_clipboard(Some(&old.client_id));
                     let _ = self
                         .control_tx
                         .send(HostControlCommand::RevokeClient(old.client_id.clone()));
@@ -276,6 +277,7 @@ impl HostRuntime {
                         terminal_access_changed = true;
                     }
                     if new.file_transfer_enabled != old.file_transfer_enabled {
+                        self.clipboard_epochs.lock().unwrap().retire_files(&old.client_id);
                         if !new.file_transfer_enabled {
                             self.file_transfers.close_client(&old.client_id);
                             self.file_clipboard_offers.clear_client(&old.client_id);
@@ -289,6 +291,7 @@ impl HostRuntime {
                         if !new.clipboard_enabled {
                             self.file_clipboard_offers.clear_client(&old.client_id);
                         }
+                        self.retire_clipboard(Some(&old.client_id));
                         let _ = self
                             .control_tx
                             .send(HostControlCommand::SetClipboardEnabled {
@@ -305,6 +308,7 @@ impl HostRuntime {
                 .send(HostControlCommand::TerminalAccessChanged);
         }
         if next.control_enabled != current.control_enabled {
+            self.retire_clipboard(None);
             if !next.control_enabled {
                 self.gamepad.lock().unwrap().reset();
                 #[cfg(target_os = "linux")]
@@ -322,6 +326,7 @@ impl HostRuntime {
                 .send(HostControlCommand::SetControlEnabled(next.control_enabled));
         }
         if next.clipboard_blocked != current.clipboard_blocked {
+            self.retire_clipboard(None);
             let _ = self.control_tx.send(HostControlCommand::ClipboardPolicyChanged);
             if next.clipboard_blocked {
                 self.file_clipboard_offers.clear_all();
@@ -329,6 +334,9 @@ impl HostRuntime {
             if let Some(clipboard) = &self.service_clipboard {
                 clipboard.allow(!next.clipboard_blocked);
             }
+            let _ = self
+                .control_tx
+                .send(HostControlCommand::SetClipboardAllowed(!next.clipboard_blocked));
         }
         *current = next;
     }

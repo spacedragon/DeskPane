@@ -247,6 +247,18 @@ impl Language {
             "deskpane:encoder_qp_restore_failed" => self.encoder_qp_restore_failed(),
             "deskpane:encoder_config_invalid" => self.encoder_config_invalid(),
             "deskpane:encoder_backend_failed" => self.encoder_backend_failed(),
+            "clipboard_blocked_by_host" => self.clipboard_blocked_by_host(),
+            "clipboard_helper_unavailable" | "clipboard helper unavailable" => {
+                self.clipboard_helper_unavailable()
+            }
+            "clipboard_secure_desktop" | "clipboard unavailable on this desktop" => {
+                self.clipboard_secure_desktop()
+            }
+            "clipboard_write_failed" | "clipboard_busy" => self.clipboard_write_failed(),
+            "payload_too_large" => self.clipboard_payload_too_large(),
+            "invalid_clipboard_text" => self.clipboard_text_invalid(),
+            "clipboard_view_only" => self.clipboard_view_only_rejected(),
+            "control_paused" => self.clipboard_paused_control(),
             // These two diagnostic strings came from the previous protocol implementation.
             "video streaming requires an iroh QUIC connection" => self.network_video_required(),
             "audio streaming requires an iroh QUIC connection" => self.network_audio_required(),
@@ -343,6 +355,26 @@ mod tests {
                 let text = language.peer_message(id);
                 assert_ne!(text, id, "{language:?}: unresolved {id}");
                 assert!(!text.is_empty(), "{language:?}: empty {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_rejection_reasons_localize_in_all_three_languages() {
+        for reason in [
+            "clipboard_blocked_by_host",
+            "clipboard_helper_unavailable",
+            "clipboard_secure_desktop",
+            "clipboard_write_failed",
+            "payload_too_large",
+            "invalid_clipboard_text",
+            "clipboard_view_only",
+            "control_paused",
+        ] {
+            for language in [English, Simplified, Traditional] {
+                let text = language.peer_message(reason);
+                assert_ne!(text, reason, "{reason} must localize for {language:?}");
+                assert!(!text.trim().is_empty());
             }
         }
     }

@@ -138,8 +138,8 @@ unsafe extern "C" {
     fn dp_mac_set_key_capture(handle: *mut c_void, active: u8, forward_system_shortcuts: u8);
 
     fn dp_mac_clipboard_change_count() -> i64;
-    fn dp_mac_clipboard_read_string() -> *mut c_char;
-    fn dp_mac_clipboard_write_string(text: *const c_char);
+    fn dp_mac_clipboard_read_string(length: *mut isize) -> *mut c_char;
+    fn dp_mac_clipboard_write_string(text: *const c_char) -> u8;
     fn dp_mac_clipboard_read_file_paths() -> *mut c_char;
     fn dp_mac_clipboard_write_file_paths(json: *const c_char) -> u8;
     fn dp_mac_pick_local_paths(directories: u8, multiple: u8, title: *const c_char) -> *mut c_char;
@@ -645,14 +645,22 @@ impl NativeBridge {
     }
 
     pub fn clipboard_read_string() -> Option<String> {
-        let raw = unsafe { dp_mac_clipboard_read_string() };
-        take_owned_cstring(raw)
+        let mut length = 0;
+        let raw = unsafe { dp_mac_clipboard_read_string(&mut length) };
+        if raw.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), length as usize) };
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        unsafe { dp_mac_free_string(raw) };
+        Some(text)
     }
 
-    pub fn clipboard_write_string(text: &str) {
-        if let Ok(cstr) = CString::new(text) {
-            unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) };
-        }
+    pub fn clipboard_write_string(text: &str) -> bool {
+        let Ok(cstr) = CString::new(text) else {
+            return false;
+        };
+        unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) != 0 }
     }
 
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {

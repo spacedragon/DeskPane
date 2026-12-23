@@ -238,7 +238,9 @@ impl NativeBridge {
     pub fn clipboard_read_string() -> Option<String> {
         None
     }
-    pub fn clipboard_write_string(_text: &str) {}
+    pub fn clipboard_write_string(_text: &str) -> bool {
+        false
+    }
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
         None
     }

@@ -64,6 +64,44 @@ fn clipboard_limit_enforced() {
     }));
     assert!(encode_frame(&ok).is_ok());
 
+    // Chinese + emoji surrogate/ZWJ payloads fit within limits and round-trip losslessly.
+    let unicode = "简体中文 / 繁體中文 / 😀🚀🎉👍🏽👨‍👩‍👧‍👦🇨🇳\r\n第二行".to_string();
+    let unicode_msg = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+        update_id: "u-unicode".into(),
+        source_device_id: "mac-1".into(),
+        host_seq: Some(1),
+        text: unicode,
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&unicode_msg).unwrap()).unwrap(),
+        unicode_msg
+    );
+
+    // Escaping can push text within 64 KiB past the frame limit. The answer must match
+    // what the wire takes, to the byte and with the real identifiers.
+    for source in ["m".to_string(), "mac-client-\u{1}".repeat(40)] {
+        for (unit, encoded_len) in [("\u{1}", 6), ("\"", 2), ("\n", 2)] {
+            let mut update = ClipboardUpdate {
+                update_id: "0b1f6a52-7c1e-4f0e-9b59-0d3f5b2f8f11".into(),
+                source_device_id: source.clone(),
+                host_seq: Some(u64::MAX),
+                text: String::new(),
+            };
+            let frame_len = |u: &ClipboardUpdate| {
+                serde_json::to_vec(&WireMessage::v1(MessageBody::ClipboardUpdate(u.clone()))).unwrap().len()
+            };
+            let room = MAX_FRAME_BYTES - frame_len(&update);
+            update.text = unit.repeat(room / encoded_len) + &"a".repeat(room % encoded_len);
+            assert_eq!(frame_len(&update), MAX_FRAME_BYTES);
+            assert!(update.text.len() <= MAX_CLIPBOARD_TEXT_BYTES);
+            assert!(deskpane_protocol::clipboard_update_fits_frame(&update));
+            let msg = WireMessage::v1(MessageBody::ClipboardUpdate(update.clone()));
+            assert_eq!(decode_frame(&encode_frame(&msg).unwrap()).unwrap(), msg);
+            update.text.push('a');
+            assert!(!deskpane_protocol::clipboard_update_fits_frame(&update));
+        }
+    }
+
     let too_big = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
         update_id: "u2".into(),
         source_device_id: "mac-1".into(),
@@ -71,6 +109,87 @@ fn clipboard_limit_enforced() {
         text: "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1),
     }));
     assert!(matches!(encode_frame(&too_big), Err(FrameError::Validation(_))));
+}
+
+#[test]
+fn prioritized_queue_coalesces_consecutive_clipboard_updates_and_drops_on_disable() {
+    use deskpane_protocol::{ClipboardToggle, FileClipboardItem, FileClipboardUpdate};
+
+    let mut q = PrioritizedOutboundQueue::new(16);
+    for (id, text) in [("c1", "first"), ("c2", "second"), ("c3", "third 中文 🎉")] {
+        assert!(q.push(WireMessage::v1(MessageBody::ClipboardUpdate(
+            ClipboardUpdate {
+                update_id: id.into(),
+                source_device_id: "mac".into(),
+                host_seq: None,
+                text: text.into(),
+            },
+        ))));
+    }
+    assert_eq!(q.len(), 1);
+    match q.pop().unwrap().body {
+        MessageBody::ClipboardUpdate(u) => {
+            assert_eq!(u.update_id, "c3");
+            assert_eq!(u.text, "third 中文 🎉");
+        }
+        other => panic!("expected coalesced ClipboardUpdate, got {other:?}"),
+    }
+
+    // Consecutive FileClipboardUpdate offers coalesce to the latest offer.
+    for (id, name) in [("f1", "a.txt"), ("f2", "b.txt")] {
+        assert!(q.push(WireMessage::v1(MessageBody::FileClipboardUpdate(
+            FileClipboardUpdate {
+                update_id: id.into(),
+                source_device_id: "mac".into(),
+                host_seq: None,
+                items: vec![FileClipboardItem {
+                    item_id: 1,
+                    name: name.into(),
+                    is_dir: false,
+                    size_bytes: 10,
+                }],
+                total_bytes: 10,
+            },
+        ))));
+    }
+    assert_eq!(q.len(), 1);
+    // Disabling clipboard purges unsent queued clipboard updates immediately.
+    assert!(q.push(WireMessage::v1(MessageBody::ClipboardToggle(
+        ClipboardToggle { enabled: false },
+    ))));
+    assert_eq!(q.len(), 1);
+    assert!(matches!(
+        q.pop().unwrap().body,
+        MessageBody::ClipboardToggle(ClipboardToggle { enabled: false })
+    ));
+
+    // clear_file_clipboard_updates removes only file offers while keeping text and ACKs.
+    assert!(q.push(WireMessage::v1(MessageBody::ClipboardUpdate(
+        ClipboardUpdate {
+            update_id: "keep-txt".into(),
+            source_device_id: "host".into(),
+            host_seq: Some(1),
+            text: "keep".into(),
+        },
+    ))));
+    assert!(q.push(WireMessage::v1(MessageBody::FileClipboardUpdate(
+        FileClipboardUpdate {
+            update_id: "drop-file".into(),
+            source_device_id: "host".into(),
+            host_seq: Some(2),
+            items: vec![FileClipboardItem {
+                item_id: 1,
+                name: "x.txt".into(),
+                is_dir: false,
+                size_bytes: 1,
+            }],
+            total_bytes: 1,
+        },
+    ))));
+    assert_eq!(q.clear_file_clipboard_updates(), 1);
+    assert_eq!(q.len(), 1);
+    assert_eq!(q.clear_clipboard_updates(), 1);
+    assert!(q.is_empty());
 }
 
 #[test]

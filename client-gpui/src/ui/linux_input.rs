@@ -96,7 +96,12 @@ impl AppController {
         cx: &mut Context<Self>,
     ) {
         if gpui_linux::keymap_lost() {
-            self.host_client.send_batch(self.input_controller.linux_keymap_lost());
+            if self.paste_gate.is_active() {
+                // Buffered releases may already be absent from the local held keys.
+                self.send_release_all("linux_keymap_lost");
+            } else {
+                self.host_client.send_batch(self.input_controller.linux_keymap_lost());
+            }
             return;
         }
         if self.hud_visible || self.status_open || !self.input_controller.is_forwarding_active() {
@@ -129,8 +134,7 @@ impl AppController {
 
     pub(super) fn release_linux_input(&mut self, reason: &str) {
         if self.input_controller.is_forwarding_active() {
-            self.host_client
-                .send_batch(self.input_controller.release_all(reason));
+            self.send_release_all(reason);
         }
     }
 

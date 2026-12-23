@@ -54,7 +54,7 @@ pub fn run(id: u32) -> Result<()> {
     let gate = watch::channel(state.control_enabled).0;
     let desktop = Arc::new(WindowsDesktopBackend::for_console(id));
     let relay =
-        crate::service_clipboard::ServiceClipboard::new(!state.clipboard_blocked, ordinary);
+        crate::service_clipboard::ServiceClipboard::new_service(!state.clipboard_blocked, ordinary);
     let mut rt = HostRuntime::new(store, state, desktop.clone(), false, Some(tx));
     rt.audio_stream_provider = Some(Arc::new(
         crate::audio_stream::WindowsAudioStreamProvider(audio::source),

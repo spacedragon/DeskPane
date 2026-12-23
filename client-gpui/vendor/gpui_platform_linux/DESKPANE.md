@@ -16,3 +16,13 @@ To check hot-plug behavior, hold a repeating key, remove the keyboard capability
 and reattach with `NoKeymap`. Send modifiers and key events before installing an
 XKB map. The client should stay open without repeating or forwarding stale keys.
 After the map arrives, check that presses, releases and repeats work again.
+
+On X11 the window requests the KeymapNotify snapshot paired with FocusIn.
+Keys already down at that boundary are marked held until their own release.
+The session ignores repeats without a matching press in the focused window.
+XKB detectable repeat is requested for this connection only, so synthetic
+releases cannot clear the snapshot between event batches. On legacy servers,
+a matching release and press have the same window, keycode and X timestamp.
+If an inherited key's release was already dispatched before the next poll,
+the matching press restores its held status. A different timestamp starts
+a fresh press. Focus changes discard the pairing state.

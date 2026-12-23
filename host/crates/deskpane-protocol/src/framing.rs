@@ -1,7 +1,7 @@
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{WireMessage, MAX_FRAME_BYTES};
+use crate::{ClipboardUpdate, MessageBody, WireMessage, MAX_FRAME_BYTES};
 
 #[derive(Debug, Error)]
 pub enum FrameError {
@@ -17,6 +17,14 @@ pub enum FrameError {
     Validation(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Whether this exact update can be sent: its text is within
+/// `MAX_CLIPBOARD_TEXT_BYTES` and its encoded message within `MAX_FRAME_BYTES`.
+/// Encoding can double the size of quotes and grow control characters sixfold, so
+/// only the real update answers this, not the length of its text.
+pub fn clipboard_update_fits_frame(update: &ClipboardUpdate) -> bool {
+    encode_frame(&WireMessage::v1(MessageBody::ClipboardUpdate(update.clone()))).is_ok()
 }
 
 pub fn encode_frame(msg: &WireMessage) -> Result<Vec<u8>, FrameError> {

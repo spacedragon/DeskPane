@@ -256,11 +256,16 @@ impl NativeBridge {
     }
 
     pub fn clipboard_read_string() -> Option<String> {
-        clipboard::read()
+        clipboard::read().ok().flatten()
     }
 
-    pub fn clipboard_write_string(text: &str) {
-        clipboard::write(text);
+    pub(crate) fn clipboard_read_for_sync() -> crate::model::clipboard::ClipboardRead {
+        use crate::model::clipboard::ClipboardRead;
+        clipboard::read().map_or(ClipboardRead::Busy, ClipboardRead::Ready)
+    }
+
+    pub fn clipboard_write_string(text: &str) -> bool {
+        clipboard::write(text)
     }
 
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {

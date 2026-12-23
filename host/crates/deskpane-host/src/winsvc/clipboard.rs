@@ -1,9 +1,27 @@
 use super::*;
 use crate::service_clipboard::ServiceClipboard;
 use deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::Notify;
 use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+
+const CF_UNICODETEXT_ID: u32 = 13;
+const CF_HDROP_ID: u32 = 15;
+
+static CLIPBOARD_WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
+
+fn wake_handle() -> Arc<Notify> {
+    CLIPBOARD_WAKE.get_or_init(|| Arc::new(Notify::new())).clone()
+}
+
+/// Wakes the interactive clipboard helper immediately upon `WM_CLIPBOARDUPDATE`.
+pub(super) fn notify_changed() {
+    if let Some(wake) = CLIPBOARD_WAKE.get() {
+        wake.notify_one();
+    }
+}
 
 // One short transaction per poll on its own authenticated pipe. The sentinel
 // distinguishes "no change" from copying empty text.
@@ -31,10 +49,11 @@ async fn receive(pipe: &mut (impl AsyncReadExt + Unpin)) -> Result<Option<String
     if bytes.contains(&0) {
         return Err(denied());
     }
-    Ok(Some(String::from_utf8(bytes).map_err(|_| denied())?))
+    String::from_utf8(bytes).map(Some).map_err(|_| denied())
 }
 
 pub async fn exchange(pipe: &mut NamedPipeServer, relay: &ServiceClipboard) -> Result<()> {
+    relay.note_helper_seen();
     let id = relay.generation();
     let write = relay.take_write();
     pipe.write_u64(id).await?;
@@ -51,13 +70,30 @@ pub async fn exchange(pipe: &mut NamedPipeServer, relay: &ServiceClipboard) -> R
     pipe.write_u8(1).await
 }
 
+unsafe fn open_clipboard_with_retry(hwnd: HWND) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        match checked(OpenClipboard(hwnd)) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(denied))
+}
+
 unsafe fn read_text(hwnd: HWND) -> Result<Option<String>> {
-    checked(OpenClipboard(hwnd))?;
+    open_clipboard_with_retry(hwnd)?;
     let text = (|| {
-        if !ordinary() || GetClipboardOwner() == hwnd {
+        if !ordinary()
+            || GetClipboardOwner() == hwnd
+            || IsClipboardFormatAvailable(CF_HDROP_ID) != 0
+        {
             return None;
         }
-        let mem = GetClipboardData(13); // CF_UNICODETEXT
+        let mem = GetClipboardData(CF_UNICODETEXT_ID);
         if mem.is_null() {
             return None;
         }
@@ -70,18 +106,16 @@ unsafe fn read_text(hwnd: HWND) -> Result<Option<String>> {
             return None;
         }
         let words = std::slice::from_raw_parts(ptr.cast::<u16>(), units);
-        let text = words
-            .iter()
-            .position(|&c| c == 0)
-            .and_then(|n| String::from_utf16(&words[..n]).ok());
+        let end = words.iter().position(|&c| c == 0).unwrap_or(units);
+        let text = String::from_utf16_lossy(&words[..end]);
         GlobalUnlock(mem);
-        text.filter(|s| s.len() <= MAX_CLIPBOARD_TEXT_BYTES && ordinary())
+        (!text.contains('\0') && text.len() <= MAX_CLIPBOARD_TEXT_BYTES && ordinary()).then_some(text)
     })();
     CloseClipboard();
     Ok(text)
 }
 
-async fn poll(hwnd: HWND, baseline: &mut (u64, u32)) -> Result<()> {
+async fn poll(hwnd: HWND, baseline: &mut (u64, u32)) -> Result<bool> {
     let mut pipe = connect(Channel::Clipboard)?;
     let command = serde_json::to_vec(&Request::Clipboard {})?;
     pipe.write_u16(command.len() as _).await?;
@@ -97,12 +131,18 @@ async fn poll(hwnd: HWND, baseline: &mut (u64, u32)) -> Result<()> {
             let seq = GetClipboardSequenceNumber();
             if let Some(text) = remote {
                 applied = ui::copy(hwnd, text).is_ok();
-                *baseline = (id, GetClipboardSequenceNumber());
+                if applied {
+                    *baseline = (id, GetClipboardSequenceNumber());
+                }
             } else if baseline.0 != id || baseline.1 == 0 {
                 *baseline = (id, seq);
             } else if seq != baseline.1 {
-                local = read_text(hwnd)?;
-                *baseline = (id, seq);
+                // Keep baseline intact on transient clipboard contention so the
+                // next poll retries reading this sequence instead of dropping it.
+                if let Ok(read) = read_text(hwnd) {
+                    local = read;
+                    *baseline = (id, seq);
+                }
             }
         }
     }
@@ -112,13 +152,14 @@ async fn poll(hwnd: HWND, baseline: &mut (u64, u32)) -> Result<()> {
         *baseline = (0, 0);
     }
     send(&mut pipe, local.as_deref()).await?;
-    pipe.read_u8().await.map(|_| ())
+    pipe.read_u8().await.map(|_| id != 0)
 }
 
 /// This thread belongs to the interactive user process. In particular the
 /// SYSTEM agent never renders or parses Win32 clipboard handles.
 pub fn start(hwnd: HWND) {
     let window = hwnd as usize;
+    let wake = wake_handle();
     std::thread::spawn(move || {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -133,13 +174,18 @@ pub fn start(hwnd: HWND) {
                 let result =
                     tokio::time::timeout(Duration::from_millis(400), poll(hwnd, &mut baseline))
                         .await;
-                let ms = if matches!(result, Ok(Ok(()))) {
-                    120
-                } else {
-                    baseline = (0, 0);
-                    350
+                let ms = match result {
+                    Ok(Ok(true)) => 20,
+                    Ok(Ok(false)) => 250,
+                    _ => {
+                        baseline = (0, 0);
+                        350
+                    }
                 };
-                tokio::time::sleep(Duration::from_millis(ms)).await;
+                tokio::select! {
+                    () = wake.notified() => {}
+                    () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                }
             }
         });
     });

@@ -3,10 +3,11 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
+use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint, MAX_CLIPBOARD_TEXT_BYTES};
 use tokio::sync::broadcast;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, BOOL, ERROR_ACCESS_DENIED, HANDLE, HGLOBAL, HWND,
@@ -19,11 +20,14 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -52,14 +56,65 @@ const XBUTTON2: u32 = 0x0002;
 const UIPI_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const UIPI_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
-static CLIPBOARD_TX: OnceLock<broadcast::Sender<String>> = OnceLock::new();
-static CLIPBOARD_FILES_TX: OnceLock<broadcast::Sender<Vec<PathBuf>>> = OnceLock::new();
+// WM_CLIPBOARDUPDATE may arrive after a new grant. Each subscriber needs its
+// own native baseline, including when text and file grants start separately.
+struct ClipboardListeners<T>(Mutex<Vec<(u32, broadcast::Sender<T>)>>);
+
+impl<T: Clone> ClipboardListeners<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn subscribe(&self, capacity: usize, sequence: impl FnOnce() -> u32) -> broadcast::Receiver<T> {
+        let (tx, rx) = broadcast::channel(capacity);
+        let mut listeners = self.0.lock().unwrap();
+        listeners.retain(|(_, tx)| tx.receiver_count() != 0);
+        listeners.push((sequence(), tx));
+        rx
+    }
+
+    fn capture(&self, seq: u32, read: impl FnOnce() -> (Option<T>, u32)) {
+        if seq == 0 {
+            return;
+        }
+        // Snapshot recipients before asking another application to render
+        // data. A grant made during that read cannot inherit its result.
+        let mut recipients = Vec::new();
+        self.0.lock().unwrap().retain_mut(|(baseline, tx)| {
+            if tx.receiver_count() == 0 {
+                return false;
+            }
+            // Zero is unavailable. The first reliable sample only establishes
+            // a baseline. Reject duplicates, old reads and ambiguous wraparound.
+            if *baseline == 0 {
+                *baseline = seq;
+            } else if (seq.wrapping_sub(*baseline) as i32) > 0 {
+                *baseline = seq;
+                recipients.push(tx.clone());
+            }
+            true
+        });
+        if recipients.is_empty() {
+            return;
+        }
+        let (value, after) = read();
+        if let Some(value) = value.filter(|_| after == seq) {
+            for tx in recipients {
+                let _ = tx.send(value.clone());
+            }
+        }
+    }
+}
+
+static CLIPBOARD_LISTENER: OnceLock<()> = OnceLock::new();
+static CLIPBOARD_TEXT: ClipboardListeners<String> = ClipboardListeners::new();
+static CLIPBOARD_FILES: ClipboardListeners<Vec<PathBuf>> = ClipboardListeners::new();
+static CLIPBOARD_LISTENER_HWND: AtomicUsize = AtomicUsize::new(0);
+static SELF_CLIPBOARD_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub struct WindowsDesktopBackend {
     managed_session: Option<u32>,
     input_failure: Mutex<Option<String>>,
-    clipboard_tx: broadcast::Sender<String>,
-    clipboard_files_tx: broadcast::Sender<Vec<PathBuf>>,
     is_elevated: bool,
     uipi_limiter: Mutex<UipiWarnRateLimiter>,
 }
@@ -72,22 +127,11 @@ impl Default for WindowsDesktopBackend {
 
 impl WindowsDesktopBackend {
     pub fn new() -> Self {
-        let files_tx = CLIPBOARD_FILES_TX
-            .get_or_init(|| broadcast::channel(32).0)
-            .clone();
-        let tx = CLIPBOARD_TX
-            .get_or_init(|| {
-                let (tx, _) = broadcast::channel(64);
-                spawn_clipboard_listener_thread();
-                tx
-            })
-            .clone();
+        CLIPBOARD_LISTENER.get_or_init(spawn_clipboard_listener_thread);
         let is_elevated = is_process_elevated().unwrap_or(false);
         Self {
             managed_session: None,
             input_failure: Mutex::default(),
-            clipboard_tx: tx,
-            clipboard_files_tx: files_tx,
             is_elevated,
             uipi_limiter: Mutex::new(UipiWarnRateLimiter::new(
                 UIPI_PROBE_INTERVAL,
@@ -101,8 +145,6 @@ impl WindowsDesktopBackend {
         Self {
             managed_session: Some(session),
             input_failure: Mutex::default(),
-            clipboard_tx: broadcast::channel(1).0,
-            clipboard_files_tx: broadcast::channel(1).0,
             is_elevated: true,
             uipi_limiter: Mutex::new(UipiWarnRateLimiter::new(UIPI_PROBE_INTERVAL, UIPI_WARN_INTERVAL)),
         }
@@ -162,6 +204,10 @@ impl WindowsDesktopBackend {
 }
 
 impl DesktopBackend for WindowsDesktopBackend {
+    fn clipboard_filters_self_writes(&self) -> bool {
+        true
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
         let mut displays: Vec<DisplayInfo> = Vec::new();
         let ptr = (&mut displays as *mut Vec<DisplayInfo>) as LPARAM;
@@ -317,7 +363,10 @@ impl DesktopBackend for WindowsDesktopBackend {
     }
 
     fn subscribe_clipboard_changes(&self) -> broadcast::Receiver<String> {
-        self.clipboard_tx.subscribe()
+        if self.managed_session.is_some() {
+            return broadcast::channel(1).1;
+        }
+        CLIPBOARD_TEXT.subscribe(64, || unsafe { GetClipboardSequenceNumber() })
     }
 
     fn get_clipboard_files(&self) -> Result<Option<Vec<PathBuf>>, String> {
@@ -338,7 +387,7 @@ impl DesktopBackend for WindowsDesktopBackend {
         if self.managed_session.is_some() {
             return None;
         }
-        Some(self.clipboard_files_tx.subscribe())
+        Some(CLIPBOARD_FILES.subscribe(32, || unsafe { GetClipboardSequenceNumber() }))
     }
 }
 
@@ -519,14 +568,83 @@ unsafe extern "system" fn enum_monitor_proc(
     1
 }
 
+/// Retries `OpenClipboard` with short backoff because other Windows apps (browsers,
+/// editors, clipboard managers) frequently hold transient clipboard locks during copy.
+/// Pattern shared by Chromium (`ui/base/clipboard/clipboard_win.cc`) and FreeRDP (`cliprdr`).
+unsafe fn open_clipboard_with_retry(hwnd: HWND) -> bool {
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        if OpenClipboard(hwnd) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn read_open_win32_clipboard_text() -> Result<Option<String>, String> {
+    if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+        return Ok(None);
+    }
+    let handle = GetClipboardData(CF_UNICODETEXT);
+    if handle.is_null() {
+        return Ok(None);
+    }
+    let units = (GlobalSize(handle) / 2).min(MAX_CLIPBOARD_TEXT_BYTES + 1);
+    if units == 0 {
+        return Ok(None);
+    }
+    let ptr = GlobalLock(handle) as *const u16;
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let words = std::slice::from_raw_parts(ptr, units);
+    let end = words.iter().position(|&c| c == 0).unwrap_or(units);
+    let text = String::from_utf16_lossy(&words[..end]);
+    GlobalUnlock(handle);
+    Ok(Some(text))
+}
+
+unsafe fn read_open_win32_clipboard_files() -> Result<Option<Vec<PathBuf>>, String> {
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    let handle = GetClipboardData(CF_HDROP);
+    if handle.is_null() {
+        return Ok(None);
+    }
+    let hdrop = handle as HDROP;
+    let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
+    if count == 0 {
+        return Ok(None);
+    }
+    let max_items = count.min(deskpane_protocol::FILE_CLIPBOARD_MAX_ITEMS as u32);
+    let mut paths = Vec::with_capacity(max_items as usize);
+    for i in 0..max_items {
+        let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+        if copied > 0 {
+            let path = PathBuf::from(OsString::from_wide(&buf[..copied as usize]));
+            paths.push(path);
+        }
+    }
+    Ok((!paths.is_empty()).then_some(paths))
+}
+
 fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
-    let mut wide: Vec<u16> = OsString::from(text).encode_wide().collect();
-    wide.push(0);
+    if text.contains('\0') {
+        return Err("invalid_clipboard_text".to_string());
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * size_of::<u16>();
 
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        let owner = CLIPBOARD_LISTENER_HWND.load(Ordering::Acquire) as HWND;
+        if !open_clipboard_with_retry(owner) {
+            return Err("clipboard_busy".to_string());
         }
         let result = (|| {
             if EmptyClipboard() == 0 {
@@ -538,14 +656,17 @@ fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
             }
             let locked = GlobalLock(hmem) as *mut u16;
             if locked.is_null() {
+                GlobalFree(hmem);
                 return Err("GlobalLock failed".to_string());
             }
             copy_nonoverlapping(wide.as_ptr(), locked, wide.len());
             GlobalUnlock(hmem);
 
             if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
                 return Err("SetClipboardData failed".to_string());
             }
+            SELF_CLIPBOARD_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::Release);
             Ok(())
         })();
         CloseClipboard();
@@ -555,27 +676,10 @@ fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
 
 fn get_win32_clipboard_text() -> Result<Option<String>, String> {
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        if !open_clipboard_with_retry(null_mut()) {
+            return Err("clipboard_busy".to_string());
         }
-        let result = (|| {
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            if handle.is_null() {
-                return Ok(None);
-            }
-            let ptr = GlobalLock(handle) as *const u16;
-            if ptr.is_null() {
-                return Ok(None);
-            }
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let text = OsString::from_wide(slice).to_string_lossy().into_owned();
-            GlobalUnlock(handle);
-            Ok(Some(text))
-        })();
+        let result = read_open_win32_clipboard_text();
         CloseClipboard();
         result
     }
@@ -618,6 +722,7 @@ fn spawn_clipboard_listener_thread() {
                 tracing::error!("Failed to create Win32 message-only window for clipboard");
                 return;
             }
+            CLIPBOARD_LISTENER_HWND.store(hwnd as usize, Ordering::Release);
             if AddClipboardFormatListener(hwnd) == 0 {
                 tracing::error!("AddClipboardFormatListener failed");
                 return;
@@ -638,14 +743,32 @@ unsafe extern "system" fn clipboard_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
-        if let Ok(Some(files)) = get_win32_clipboard_files() {
-            if let Some(tx) = CLIPBOARD_FILES_TX.get() {
-                let _ = tx.send(files);
+        let seq = GetClipboardSequenceNumber();
+        if seq == 0
+            || (!hwnd.is_null() && GetClipboardOwner() == hwnd)
+            || seq == SELF_CLIPBOARD_WRITE_SEQ.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        if open_clipboard_with_retry(null_mut()) {
+            // Opening can block, and fetching a delayed format can itself
+            // change the sequence. Never attach a read to a different copy.
+            if GetClipboardSequenceNumber() != seq {
+                CloseClipboard();
+                return 0;
             }
-        } else if let Ok(Some(text)) = get_win32_clipboard_text() {
-            if let Some(tx) = CLIPBOARD_TX.get() {
-                let _ = tx.send(text);
+            if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+                CLIPBOARD_FILES.capture(seq, || {
+                    let files = read_open_win32_clipboard_files().ok().flatten();
+                    (files, GetClipboardSequenceNumber())
+                });
+            } else {
+                CLIPBOARD_TEXT.capture(seq, || {
+                    let text = read_open_win32_clipboard_text().ok().flatten();
+                    (text, GetClipboardSequenceNumber())
+                });
             }
+            CloseClipboard();
         }
         return 0;
     }
@@ -662,37 +785,11 @@ struct DropFilesHeader {
 }
 
 fn get_win32_clipboard_files() -> Result<Option<Vec<PathBuf>>, String> {
-    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        if !open_clipboard_with_retry(null_mut()) {
+            return Err("clipboard_busy".to_string());
         }
-        let result = (|| {
-            let handle = GetClipboardData(CF_HDROP);
-            if handle.is_null() {
-                return Ok(None);
-            }
-            let hdrop = handle as HDROP;
-            let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
-            if count == 0 {
-                return Ok(None);
-            }
-            let max_items = count.min(deskpane_protocol::FILE_CLIPBOARD_MAX_ITEMS as u32);
-            let mut paths = Vec::with_capacity(max_items as usize);
-            for i in 0..max_items {
-                let len = DragQueryFileW(hdrop, i, null_mut(), 0);
-                if len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u16; (len as usize) + 1];
-                let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
-                if copied > 0 {
-                    let path = PathBuf::from(OsString::from_wide(&buf[..copied as usize]));
-                    paths.push(path);
-                }
-            }
-            Ok((!paths.is_empty()).then_some(paths))
-        })();
+        let result = read_open_win32_clipboard_files();
         CloseClipboard();
         result
     }
@@ -718,8 +815,9 @@ fn set_win32_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
     };
     let total_bytes = size_of::<DropFilesHeader>() + wide_paths.len() * 2;
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        let owner = CLIPBOARD_LISTENER_HWND.load(Ordering::Acquire) as HWND;
+        if !open_clipboard_with_retry(owner) {
+            return Err("clipboard_busy".to_string());
         }
         let result = (|| {
             if EmptyClipboard() == 0 {
@@ -749,11 +847,55 @@ fn set_win32_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
                 GlobalFree(hmem);
                 return Err("SetClipboardData(CF_HDROP) failed".to_string());
             }
+            SELF_CLIPBOARD_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::Release);
             Ok(())
         })();
         CloseClipboard();
         result
     }
+}
+
+#[test]
+fn delayed_clipboard_notifications_cannot_cross_a_grant() {
+    fn check<T: Clone + std::fmt::Debug + PartialEq>(value: T) {
+        let listeners = ClipboardListeners::new();
+        for baseline in [10, 20] {
+            let mut rx = listeners.subscribe(8, || baseline);
+            // A delayed notification for an existing copy, a read started
+            // before the grant, and a change during the read are all unsafe.
+            for seq in [baseline, baseline - 1, 0, baseline + (1 << 31)] {
+                listeners.capture(seq, || panic!("unexpected read of old or ambiguous content"));
+            }
+            listeners.capture(baseline + 1, || (Some(value.clone()), baseline + 2));
+            listeners.capture(baseline + 2, || (Some(value.clone()), 0));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+
+            // A genuine new copy is allowed, but only for existing recipients.
+            let mut late = None;
+            listeners.capture(baseline + 3, || {
+                late = Some(listeners.subscribe(8, || baseline + 3));
+                (Some(value.clone()), baseline + 3)
+            });
+            assert_eq!(rx.try_recv().unwrap(), value);
+            assert!(late.unwrap().try_recv().is_err());
+            listeners.capture(baseline + 3, || panic!("duplicate notification"));
+        }
+    }
+    check("synthetic".to_string());
+    check(vec![PathBuf::from("synthetic.txt")]);
+}
+
+#[test]
+fn unavailable_clipboard_sequence_needs_a_baseline_before_sharing() {
+    let listeners = ClipboardListeners::new();
+    let mut rx = listeners.subscribe(8, || 0);
+    listeners.capture(0, || panic!("unavailable"));
+    listeners.capture(u32::MAX, || panic!("baseline"));
+    listeners.capture(1, || (Some("after wrap"), 1));
+    assert_eq!(rx.try_recv().unwrap(), "after wrap");
 }
 
 #[test]

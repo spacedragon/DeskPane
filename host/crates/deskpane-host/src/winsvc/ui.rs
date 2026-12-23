@@ -495,7 +495,17 @@ unsafe fn menu(hwnd: HWND) {
 
 pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
     let data = wide(text);
-    checked(OpenClipboard(hwnd))?;
+    let mut opened = Err(denied());
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        opened = checked(OpenClipboard(hwnd));
+        if opened.is_ok() {
+            break;
+        }
+    }
+    opened?;
     let result = (|| {
         if !ordinary() {
             return Err(denied());
@@ -1093,7 +1103,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 },
             );
         }
+        WM_CLIPBOARDUPDATE => clipboard::notify_changed(),
         WM_DESTROY => {
+            let _ = RemoveClipboardFormatListener(hwnd);
             tray::publish_service_icon(hwnd, false);
             let bar = view().bar;
             if !bar.is_null() {
@@ -1186,6 +1198,7 @@ pub fn run(show: bool) -> Result<()> {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        let _ = AddClipboardFormatListener(hwnd);
         clipboard::start(hwnd);
         refresh(hwnd);
         if show && !open_application(&view()) {

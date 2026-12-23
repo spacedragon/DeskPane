@@ -30,7 +30,10 @@ pub use file_transfer::{
     FILE_TRANSFER_MAX_CHUNK_BYTES, FILE_TRANSFER_MAX_CONCURRENT, FILE_TRANSFER_MAX_ENTRIES,
     FILE_TRANSFER_MAX_PATH_BYTES,
 };
-pub use framing::{decode_frame, encode_frame, read_message, write_message, FrameError};
+pub use framing::{
+    clipboard_update_fits_frame, decode_frame, encode_frame,
+    read_message, write_message, FrameError,
+};
 pub use input::{map_normalized_to_virtual_desktop, DisplayInfo, KeyCode, MouseButton, VirtualPoint};
 pub use media::{
     MediaDatagramHeader, MediaHeaderError, MediaKind, BROADCAST_STREAM_ID,

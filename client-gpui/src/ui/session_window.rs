@@ -372,7 +372,7 @@ impl SessionWindowView {
             {
                 if let Some(msg) = ctrl.input_controller.handle_mouse_move_abs(norm.x, norm.y) {
                     ctrl.note_pointer_move(norm.x, norm.y, dragging);
-                    ctrl.host_client.send(msg);
+                    ctrl.send_sequenced_input(msg);
                 }
             }
         });
@@ -429,6 +429,9 @@ impl SessionWindowView {
             }
 
             if let Some(wire_btn) = Self::map_wire_button(event.button) {
+                if matches!(wire_btn, deskpane_protocol::MouseButton::Right) {
+                    ctrl.poll_local_clipboard_now();
+                }
                 if let Some(norm) =
                     normalized_video_point(pt, self.canvas_size, vw, vh, scale_mode, false)
                 {
@@ -440,7 +443,7 @@ impl SessionWindowView {
                     if !msgs.is_empty() {
                         ctrl.note_pointer_button(true);
                     }
-                    ctrl.host_client.send_batch(msgs);
+                    ctrl.send_sequenced_inputs(msgs);
                 }
             }
         });
@@ -477,7 +480,7 @@ impl SessionWindowView {
                 if !msgs.is_empty() {
                     ctrl.note_pointer_button(false);
                 }
-                ctrl.host_client.send_batch(msgs);
+                ctrl.send_sequenced_inputs(msgs);
             }
         });
     }
@@ -507,7 +510,7 @@ impl SessionWindowView {
         self.controller.update(cx, |ctrl, _| {
             if let Some(msg) = ctrl.input_controller.handle_mouse_wheel(dx, dy) {
                 ctrl.note_scroll();
-                ctrl.host_client.send(msg);
+                ctrl.send_sequenced_input(msg);
             }
         });
     }

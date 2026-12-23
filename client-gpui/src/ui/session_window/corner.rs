@@ -346,8 +346,7 @@ impl SessionWindowView {
                     ctrl.hud_visible = self.saved_hud;
                 }
                 ctrl.cursor_state.pointer_over_hud = false;
-                ctrl.host_client
-                    .send_batch(ctrl.input_controller.release_all("fullscreen_transition"));
+                ctrl.send_release_all("fullscreen_transition");
                 ctrl.sync_native_control_hooks();
                 cx.notify();
             });
