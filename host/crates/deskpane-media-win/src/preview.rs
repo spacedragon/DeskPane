@@ -113,6 +113,8 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
 pub struct Channel {
     authorized: OnceLock<Check>,
     state: Mutex<State>,
+    #[cfg(test)]
+    clock: OnceLock<Mutex<Instant>>,
 }
 
 impl std::fmt::Debug for Channel {
@@ -168,6 +170,14 @@ impl State {
 pub struct Ticket(u64);
 
 impl Channel {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = self.clock.get() {
+            return *clock.lock().unwrap();
+        }
+        Instant::now()
+    }
+
     pub fn enable(&self, check: Check) {
         let _ = self.authorized.set(check);
     }
@@ -180,14 +190,14 @@ impl Channel {
         let check = self.authorized.get()?;
         let allowed = active && check();
         let mut state = self.state.lock().unwrap();
-        state.report(allowed, Instant::now())
+        state.report(allowed, self.now())
     }
 
     /// Take the ticket before polling the producer. A frame acquired under
     /// the previous permission must not become the first frame after resume.
     pub fn begin(&self) -> Option<Ticket> {
         self.authorized.get()?;
-        self.state.lock().unwrap().ticket(Instant::now())
+        self.state.lock().unwrap().ticket(self.now())
     }
 
     pub fn sample(
@@ -198,24 +208,28 @@ impl Channel {
         let Some(check) = self.authorized.get() else {
             return;
         };
-        {
+        let readback = {
             let mut state = self.state.lock().unwrap();
-            let now = Instant::now();
+            let now = self.now();
             if generation != state.generation || !state.permitted(now) || state.fresh(now) {
                 return;
             }
+            // A replacement may start before the next health report notices
+            // expiry. Retire the old reader before assigning a new timestamp.
+            state.generation = state.generation.wrapping_add(1);
             // Never lend this readback's new timestamp to the previous image.
             state.field = None;
             state.sampled = Some(now);
-        }
+            state.generation
+        };
         let field = if check() {
             read().filter(|_| check())
         } else {
             None
         };
         let mut state = self.state.lock().unwrap();
-        if generation == state.generation {
-            let now = Instant::now();
+        if readback == state.generation {
+            let now = self.now();
             if state.permitted(now) && state.fresh(now) && field.is_some() {
                 state.field = field;
             } else {
@@ -304,6 +318,95 @@ fn revoked_or_late_samples_require_a_new_frame() {
 mod freshness {
     use super::*;
     use crate::pipeline::AcquireSample;
+
+    // Hold the first read outside the mutex. No health report occurs between
+    // the first sample expiring at 3000 ms and its replacement at 3050 ms.
+    fn overlap(old_first: bool, failed: bool, revoke: bool) {
+        use std::sync::mpsc::sync_channel;
+        let channel = &Channel::default();
+        let start = Instant::now();
+        let clock = channel.clock.get_or_init(|| Mutex::new(start));
+        let at = |ms| *clock.lock().unwrap() = start + Duration::from_millis(ms);
+        channel.enable(Arc::new(|| true));
+        let field =
+            |shade| FrostedPreview::from_bgra(128, 80, 512, &vec![shade; 512 * 80]).unwrap();
+        let old = (!failed).then(|| field(51));
+        let new = Some(field(102));
+        assert_eq!(channel.report(true), None);
+        std::thread::scope(|scope| {
+            // Zero-capacity channels are barriers at read entry and release.
+            let (entered, wait) = sync_channel(0);
+            let (release, resume) = sync_channel(0);
+            let first = scope.spawn(move || {
+                channel.sample(channel.begin().unwrap(), || {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    old
+                });
+            });
+            wait.recv().unwrap();
+            let mut finish = Some(move || {
+                release.send(()).unwrap();
+                first.join().unwrap();
+            });
+            for ms in (100..=2900).step_by(200) {
+                at(ms);
+                assert_eq!(channel.report(true), None);
+                assert!(channel.begin().is_none());
+            }
+            if revoke {
+                at(2950);
+                assert_eq!(channel.report(false), None);
+                assert!(channel.begin().is_none());
+                at(3000);
+                assert_eq!(channel.report(true), None);
+            }
+            at(3050);
+            channel.sample(channel.begin().unwrap(), || {
+                if old_first {
+                    finish.take().unwrap()();
+                    assert_eq!(channel.report(true), None, "replacement still pending");
+                }
+                new
+            });
+            at(3100);
+            assert_eq!(channel.report(true), new);
+            if let Some(finish) = finish {
+                finish();
+            }
+            for ms in (3300..=5900).step_by(200) {
+                at(ms);
+                let shade = channel.report(true).map(|p| p.rgb().next().unwrap());
+                assert_eq!(shade, Some(102), "health at {ms} ms");
+                assert!(channel.begin().is_none());
+            }
+            at(6050);
+            assert_eq!(channel.report(true), None);
+            assert!(channel.begin().is_some());
+        });
+    }
+
+    #[test]
+    fn late_success_cannot_replace_a_newer_sample() {
+        overlap(false, false, false);
+    }
+
+    #[test]
+    fn late_failure_cannot_clear_a_newer_sample() {
+        overlap(false, true, false);
+    }
+
+    #[test]
+    fn superseded_callback_finishing_first_cannot_publish_or_cancel() {
+        overlap(true, false, false);
+        overlap(true, true, false);
+    }
+
+    #[test]
+    fn reauthorization_does_not_restore_pending_samples() {
+        overlap(false, false, true);
+        overlap(true, true, true);
+    }
 
     fn exercise(initial: bool, change_once: bool, pointer_only: bool) {
         let channel = Channel::default();
