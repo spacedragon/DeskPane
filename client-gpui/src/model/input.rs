@@ -836,6 +836,20 @@ mod linux_tests {
     }
 
     #[test]
+    fn a_repeat_inherited_on_refocus_cannot_start_a_paste() {
+        for (physical, code) in [(55, KeyCode::KeyV), (118, KeyCode::Insert)] {
+            let mut input = active();
+            input.linux_keycode(physical, Some(code), true, false);
+            input.handle_key(code, true, false);
+            assert_eq!(input.set_window_focused(false).len(), 1);
+            input.set_window_focused(true);
+            assert_eq!(input.linux_keycode(physical, Some(code), true, true), None);
+            assert_eq!(input.linux_keycode(physical, None, false, false), None);
+            assert_eq!(input.linux_keycode(physical, Some(code), true, false), Some(code));
+        }
+    }
+
+    #[test]
     fn no_keymap_releases_keys_without_blur_and_restored_presses_are_fresh() {
         let mut input = active();
         input.handle_mouse_button(MouseButton::Left, true, Some((0.5, 0.5)));
