@@ -22,6 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
 
+#[cfg(not(windows))]
 use crate::bridge::NativeBridge;
 use crate::model::store::PairedHostRecord;
 use crate::transport::HostTransport;
@@ -30,6 +31,35 @@ use crate::transport::file_transfer::{
 };
 use crate::ui::controller::{AppController, LanguageChanged};
 use crate::ui::theme::tokens;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Files,
+    Folder,
+    Destination,
+}
+
+impl Pick {
+    fn options(self) -> PathPromptOptions {
+        PathPromptOptions {
+            files: self == Self::Files,
+            directories: self != Self::Files,
+            multiple: self == Self::Files,
+            prompt: Some(
+                match self {
+                    Self::Files => tr::ft_picker_select_files(),
+                    Self::Folder => tr::ft_picker_select_folder(),
+                    Self::Destination => tr::ft_picker_select_dest(),
+                }
+                .into(),
+            ),
+        }
+    }
+
+    fn selection(self, paths: Option<Vec<PathBuf>>) -> Option<Vec<PathBuf>> {
+        paths.filter(|paths| !paths.is_empty() && (self == Self::Files || paths.len() == 1))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectionStatus {
@@ -323,6 +353,48 @@ impl FileTransferWorkspaceView {
             request_id: Uuid::new_v4().to_string(),
             path,
         });
+    }
+
+    fn pick(&mut self, kind: Pick, cx: &mut Context<Self>) {
+        let options = kind.options();
+        #[cfg(windows)]
+        {
+            // GPUI owns the native IFileOpenDialog and handles user cancellation.
+            let prompt = cx.prompt_for_paths(options);
+            cx.spawn(async move |this, cx| {
+                let result = prompt.await;
+                let _ = this.update(cx, |view, cx| match result {
+                    Ok(Ok(paths)) => view.picked(kind, paths, cx),
+                    Ok(Err(e)) => {
+                        view.error_banner = Some(e.to_string());
+                        cx.notify();
+                    }
+                    Err(_) => {}
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        {
+            let paths = NativeBridge::pick_local_paths(
+                options.directories,
+                options.multiple,
+                options.prompt.as_deref().unwrap_or_default(),
+            );
+            self.picked(kind, Some(paths), cx);
+        }
+    }
+
+    fn picked(&mut self, kind: Pick, paths: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
+        let Some(mut paths) = kind.selection(paths) else {
+            return;
+        };
+        if kind == Pick::Destination {
+            self.local_download_dir = paths.remove(0);
+            cx.notify();
+        } else {
+            self.start_upload(paths, cx);
+        }
     }
 
     fn start_upload(&mut self, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -760,12 +832,7 @@ impl Render for FileTransferWorkspaceView {
                                     .label(tr::ft_send_files())
                                     .disabled(!connected)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let picked = NativeBridge::pick_local_paths(
-                                            false,
-                                            true,
-                                            tr::ft_picker_select_files(),
-                                        );
-                                        this.start_upload(picked, cx);
+                                        this.pick(Pick::Files, cx);
                                     })),
                             )
                             .child(
@@ -773,12 +840,7 @@ impl Render for FileTransferWorkspaceView {
                                     .label(tr::ft_send_folder())
                                     .disabled(!connected)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let picked = NativeBridge::pick_local_paths(
-                                            true,
-                                            false,
-                                            tr::ft_picker_select_folder(),
-                                        );
-                                        this.start_upload(picked, cx);
+                                        this.pick(Pick::Folder, cx);
                                     })),
                             )
                             .child(
@@ -810,17 +872,7 @@ impl Render for FileTransferWorkspaceView {
                         Button::new("ft-choose-local")
                             .label(tr::ft_choose_local_dir())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(dir) = NativeBridge::pick_local_paths(
-                                    true,
-                                    false,
-                                    tr::ft_picker_select_dest(),
-                                )
-                                .into_iter()
-                                .next()
-                                {
-                                    this.local_download_dir = dir;
-                                    cx.notify();
-                                }
+                                this.pick(Pick::Destination, cx);
                             })),
                     ),
             )
@@ -1147,5 +1199,33 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::Pick;
+    use std::path::PathBuf;
+
+    #[test]
+    fn transfer_picker_modes_and_cancellation() {
+        let files = vec![PathBuf::from("a"), PathBuf::from("b")];
+        let opts = Pick::Files.options();
+        assert!(opts.files && opts.multiple && !opts.directories);
+        assert_eq!(
+            Pick::Files.selection(Some(files.clone())),
+            Some(files.clone())
+        );
+        for mode in [Pick::Folder, Pick::Destination] {
+            let opts = mode.options();
+            assert!(opts.directories && !opts.files && !opts.multiple);
+            assert!(mode.selection(Some(files.clone())).is_none());
+            let dir = vec![PathBuf::from("folder")];
+            assert_eq!(mode.selection(Some(dir.clone())), Some(dir));
+        }
+        for mode in [Pick::Files, Pick::Folder, Pick::Destination] {
+            assert!(mode.selection(None).is_none());
+            assert!(mode.selection(Some(Vec::new())).is_none());
+        }
     }
 }

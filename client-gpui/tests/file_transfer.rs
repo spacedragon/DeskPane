@@ -259,3 +259,191 @@ async fn client_file_transfer_connection_e2e_upload_download_conflict_and_permis
     drop(host.runtime);
     host.server.shutdown().await;
 }
+
+async fn next_transfer_event(
+    rx: &async_channel::Receiver<deskpane_gpui::transport::FileTransferEvent>,
+) -> FileTransferClientEvent {
+    let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .expect("transfer stalled")
+        .unwrap()
+        .event;
+    assert!(
+        !matches!(event, FileTransferClientEvent::Disconnected { .. }),
+        "{event:?}"
+    );
+    event
+}
+
+#[tokio::test]
+async fn failed_transfers_release_slots_and_leave_other_work_alive() {
+    use FileTransferClientEvent::*;
+    use deskpane_host::file_transfer::path_safety::part_file_paths;
+    let host = LoopbackHost::start().await;
+    let root = host.root_dir.path();
+    let local = tempfile::tempdir().unwrap();
+    let (conn, rx) = FileTransferConnection::new(
+        host.record("mac"),
+        "mac".into(),
+        "Mac".into(),
+        Arc::new(TlsTcpTransport),
+        VideoQueuePressure::new(),
+    );
+    conn.connect(None);
+    while !matches!(next_transfer_event(&rx).await, Ready(_)) {}
+    let upload = |id: &str, name: &str| {
+        assert!(conn.send(FileTransferCommand::Upload {
+            transfer_id: id.into(),
+            local_sources: vec![local.path().join(name)],
+            remote_dest_dir: String::new(),
+            conflict_policy: ConflictPolicy::Ask,
+            resume_token: None,
+        }));
+    };
+    let download = |id: &str, name: &str| {
+        assert!(conn.send(FileTransferCommand::Download {
+            transfer_id: id.into(),
+            remote_source_path: root.join(name).to_string_lossy().into_owned(),
+            local_dest_dir: local.path().to_owned(),
+            conflict_policy: ConflictPolicy::Ask,
+            resume_token: None,
+        }));
+    };
+    let resolve = |id: &str, entry_id| {
+        assert!(conn.send(FileTransferCommand::ResolveConflict {
+            transfer_id: id.into(),
+            entry_id,
+            decision: ConflictDecision::Overwrite,
+            apply_to_all: false,
+        }));
+    };
+
+    // Keep an unrelated transfer open across failures and count each completion once.
+    fs::write(root.join("held"), b"old").unwrap();
+    fs::write(local.path().join("held"), b"new").unwrap();
+    upload("held", "held");
+    let held = loop {
+        match next_transfer_event(&rx).await {
+            ConflictRequired { entry_id, .. } => break entry_id,
+            TransferCompleted { .. } => panic!("expected pending conflict"),
+            _ => {}
+        }
+    };
+    for id in [
+        "write",
+        "missing",
+        "short-up",
+        "short-down",
+        "large-up",
+        "large-down",
+    ] {
+        let source = if id.ends_with("down") {
+            root
+        } else {
+            local.path()
+        }
+        .join(id);
+        if id.starts_with("large") {
+            fs::create_dir(&source).unwrap();
+            for n in 0..1000 {
+                fs::write(source.join(format!("{n:04}-{}", "x".repeat(64))), []).unwrap();
+            }
+            if id == "large-down" {
+                assert!(conn.send(FileTransferCommand::ListDir {
+                    request_id: "listing".into(),
+                    path: Some(source.to_string_lossy().into_owned()),
+                }));
+                match next_transfer_event(&rx).await {
+                    DirListing(reply) => {
+                        assert!(reply.entries.is_empty());
+                        assert!(reply.error.unwrap().contains("too large"));
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        } else if id.starts_with("short") {
+            fs::write(&source, vec![1u8; 4 * 1024 * 1024]).unwrap();
+        } else {
+            fs::write(&source, b"body").unwrap();
+            if id == "write" {
+                let (part, _) = part_file_paths(root, id, id);
+                fs::create_dir(part).unwrap();
+            } else {
+                fs::write(root.join(id), b"old").unwrap();
+            }
+        }
+        if id.ends_with("down") {
+            download(id, id)
+        } else {
+            upload(id, id)
+        }
+        let mut shortened = false;
+        loop {
+            match next_transfer_event(&rx).await {
+                ConflictRequired {
+                    transfer_id,
+                    entry_id,
+                    ..
+                } => {
+                    assert_eq!(transfer_id, "missing");
+                    fs::remove_file(&source).unwrap();
+                    resolve(id, entry_id);
+                }
+                TransferProgress {
+                    transfer_id,
+                    bytes_transferred,
+                    ..
+                } if id.starts_with("short") && !shortened => {
+                    assert_eq!(transfer_id, id);
+                    assert!(bytes_transferred > 0);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&source)
+                        .unwrap()
+                        .set_len(0)
+                        .unwrap();
+                    shortened = true;
+                }
+                TransferCompleted {
+                    transfer_id,
+                    success,
+                    error_message,
+                    ..
+                } => {
+                    assert_eq!(transfer_id, id, "duplicate or unrelated completion");
+                    assert!(!success);
+                    let error = error_message.unwrap();
+                    let expected = match id {
+                        "write" => "staging file",
+                        "missing" => "cannot stat",
+                        "short-up" | "short-down" => "unexpected EOF",
+                        _ => "too large",
+                    };
+                    assert!(error.contains(expected), "{id}: {error}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    resolve("held", held);
+    fs::write(local.path().join("empty"), []).unwrap();
+    upload("after", "empty");
+    let mut remaining = std::collections::HashSet::from(["held", "after"]);
+    while !remaining.is_empty() {
+        if let TransferCompleted {
+            transfer_id,
+            success,
+            error_message,
+            ..
+        } = next_transfer_event(&rx).await
+        {
+            assert!(success, "{error_message:?}");
+            assert!(remaining.remove(transfer_id.as_str()));
+        }
+    }
+    assert_eq!(fs::read(root.join("held")).unwrap(), b"new");
+    assert_eq!(fs::metadata(root.join("empty")).unwrap().len(), 0);
+    conn.close();
+    host.server.shutdown().await;
+}

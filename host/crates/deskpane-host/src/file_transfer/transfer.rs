@@ -19,6 +19,22 @@ use super::path_safety::{
     ensure_safe_parent_dirs, finalize_part_safely, part_file_paths, resolve_safe_destination,
 };
 
+// Check the exact wire representation, including paths escaped by JSON.
+// Both directions use the same receiver for initial and updated plans.
+fn check_plan_frame(id: &str, plans: &[FileTransferEntryPlan]) -> Result<(), (ErrorCode, String)> {
+    use deskpane_protocol::{FileTransferAccept, MessageBody, WireMessage};
+    let frame = WireMessage::v1(MessageBody::FileTransferAccept(FileTransferAccept {
+        transfer_id: id.into(),
+        accepted: true,
+        resolved_entries: plans.to_vec(),
+        error_code: None,
+        error_message: None,
+    }));
+    deskpane_protocol::framing::encode_frame(&frame)
+        .map(|_| ())
+        .map_err(|e| (ErrorCode::PayloadTooLarge, format!("cannot send transfer plan: {e}")))
+}
+
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -279,6 +295,7 @@ impl TransferReceiver {
             );
         }
 
+        check_plan_frame(&transfer_id, &plans)?;
         let skipped_files = entries.values().filter(|e| e.skipped).count() as u32;
         Ok((
             Self {
@@ -355,6 +372,7 @@ impl TransferReceiver {
             }
             updated.push(entry.plan.clone());
         }
+        check_plan_frame(&self.transfer_id, &updated)?;
         Ok(updated)
     }
 
@@ -405,7 +423,8 @@ impl TransferReceiver {
             Err(e) => return make_err(ErrorCode::InvalidMessage, e),
         };
 
-        if entry.completed
+        if (!chunk.eof && raw.is_empty())
+            || entry.completed
             || chunk.offset.saturating_add(raw.len() as u64) > entry.manifest.size_bytes
         {
             return make_err(
@@ -743,7 +762,7 @@ impl StreamingEntryReader {
                 .read(&mut buf[filled..])
                 .map_err(|e| format!("read error: {e}"))?;
             if n == 0 {
-                break;
+                return Err("unexpected EOF: source file shortened during transfer".into());
             }
             filled += n;
         }
@@ -775,6 +794,30 @@ impl StreamingEntryReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_acceptance_is_rejected_even_when_the_manifest_fits() {
+        use deskpane_protocol::{FileTransferManifest, MessageBody, WireMessage};
+        let entries = (0..1600).map(|entry_id| FileTransferManifestEntry {
+            entry_id,
+            relative_path: format!("item-{entry_id}"),
+            is_dir: false,
+            size_bytes: 0,
+            modified_unix_ms: None,
+            sha256: None,
+        }).collect::<Vec<_>>();
+        let frame = WireMessage::v1(MessageBody::FileTransferManifest(FileTransferManifest {
+            transfer_id: "test".into(),
+            entries: entries.clone(),
+            total_bytes: 0,
+        }));
+        deskpane_protocol::framing::encode_frame(&frame).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let result = TransferReceiver::prepare(
+            "test".into(), dir.path(), ConflictPolicy::Ask, None, entries,
+        );
+        assert!(matches!(result, Err((ErrorCode::PayloadTooLarge, _))));
+    }
 
     #[test]
     fn resume_after_interruption_verifies_prefix_and_full_sha256() {

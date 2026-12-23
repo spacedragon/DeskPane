@@ -392,7 +392,16 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                 error: Some(e),
                             },
                         };
-                        enqueue(WireMessage::v1(MessageBody::FileTransferDirListing(reply)));
+                        let mut message = WireMessage::v1(MessageBody::FileTransferDirListing(reply));
+                        if let Err(error) = deskpane_protocol::framing::encode_frame(&message) {
+                            if let MessageBody::FileTransferDirListing(reply) = &mut message.body {
+                                reply.entries.clear();
+                                reply.path.clear();
+                                reply.parent_path = None;
+                                reply.error = Some(format!("cannot send directory listing: {error}"));
+                            }
+                        }
+                        enqueue(message);
                     }
                     MessageBody::FileTransferMkdir(req) => {
                         let reply = match resolve_host_browse_path(
@@ -514,6 +523,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                     }
                                 }
                                 Err((code, msg)) => {
+                                    uploads.remove(&resolve.transfer_id);
                                     enqueue(WireMessage::v1(MessageBody::FileTransferAccept(
                                         FileTransferAccept {
                                             transfer_id: resolve.transfer_id,
@@ -822,13 +832,27 @@ fn start_download_from_paths(
         .map(|(e, p)| (e.entry_id, (e, p)))
         .collect();
 
-    enqueue(WireMessage::v1(MessageBody::FileTransferManifest(
+    let manifest = WireMessage::v1(MessageBody::FileTransferManifest(
         FileTransferManifest {
             transfer_id: transfer_id.clone(),
             entries: manifest_entries,
             total_bytes,
         },
-    )));
+    ));
+    if let Err(error) = deskpane_protocol::framing::encode_frame(&manifest) {
+        enqueue(WireMessage::v1(MessageBody::FileTransferComplete(
+            FileTransferComplete {
+                transfer_id,
+                success: false,
+                transferred_files: 0,
+                skipped_files: 0,
+                total_bytes: 0,
+                error_message: Some(format!("cannot send transfer manifest: {error}")),
+            },
+        )));
+        return;
+    }
+    enqueue(manifest);
 
     let (plan_tx, plan_rx) = mpsc::unbounded_channel();
     let (ack_tx, ack_rx) = mpsc::unbounded_channel();

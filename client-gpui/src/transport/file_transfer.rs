@@ -237,9 +237,7 @@ impl Drop for FileTransferConnection {
 struct UploadHandle {
     plan_tx: mpsc::UnboundedSender<Vec<FileTransferEntryPlan>>,
     ack_tx: mpsc::UnboundedSender<FileTransferAck>,
-    cancel_tx: Option<oneshot::Sender<String>>,
-    label: String,
-    total_bytes: u64,
+    sender: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>>,
 }
 
 struct DownloadState {
@@ -276,6 +274,20 @@ impl Attempt {
                 event,
             })
             .await;
+    }
+
+    async fn transfer_failed(&self, transfer_id: String, reason: String) {
+        self.emit(FileTransferClientEvent::TransferCompleted {
+            transfer_id,
+            success: false,
+            transferred_files: 0,
+            skipped_files: 0,
+            total_bytes: 0,
+            saved_paths: Vec::new(),
+            error_message: Some(reason),
+            resumable: false,
+        })
+        .await;
     }
 
     async fn run(self, mut cmd_rx: mpsc::UnboundedReceiver<FileTransferCommand>) {
@@ -488,6 +500,30 @@ impl Attempt {
                         sent_at_ms: now_epoch_ms(),
                     })));
                 }
+                // Own the sender here so cancellation drops it synchronously and a
+                // late peer completion cannot finish the same upload a second time.
+                (id, result) = std::future::poll_fn(|cx| {
+                    for (id, up) in &mut uploads {
+                        if let Some(sender) = &mut up.sender {
+                            if let std::task::Poll::Ready(result) = sender.as_mut().poll(cx) {
+                                return std::task::Poll::Ready((id.clone(), result));
+                            }
+                        }
+                    }
+                    std::task::Poll::Pending
+                }) => {
+                    if let Err(reason) = result {
+                        uploads.remove(&id);
+                        enqueue(WireMessage::v1(MessageBody::FileTransferCancel(FileTransferCancel {
+                            transfer_id: id.clone(),
+                            reason: "upload failed".into(),
+                        })));
+                        self.transfer_failed(id, reason).await;
+                    } else if let Some(up) = uploads.get_mut(&id) {
+                        // All chunks acknowledged. Only the Host can confirm completion.
+                        up.sender = None;
+                    }
+                }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break; };
                     match cmd {
@@ -561,7 +597,7 @@ impl Attempt {
                             self.emit(FileTransferClientEvent::TransferStarted {
                                 transfer_id: transfer_id.clone(),
                                 direction: FileTransferDirection::Upload,
-                                label: label.clone(),
+                                label,
                                 total_files,
                                 total_bytes,
                                 resume_token: token.clone(),
@@ -569,19 +605,7 @@ impl Attempt {
 
                             let (plan_tx, plan_rx) = mpsc::unbounded_channel();
                             let (ack_tx, ack_rx) = mpsc::unbounded_channel();
-                            let (cancel_tx, cancel_rx) = oneshot::channel();
-                            uploads.insert(
-                                transfer_id.clone(),
-                                UploadHandle {
-                                    plan_tx,
-                                    ack_tx,
-                                    cancel_tx: Some(cancel_tx),
-                                    label,
-                                    total_bytes,
-                                },
-                            );
-
-                            enqueue(WireMessage::v1(MessageBody::FileTransferStart(
+                            let start = WireMessage::v1(MessageBody::FileTransferStart(
                                 FileTransferStart {
                                     transfer_id: transfer_id.clone(),
                                     direction: FileTransferDirection::Upload,
@@ -591,21 +615,27 @@ impl Attempt {
                                     resume_token: Some(token),
                                     entries,
                                 },
-                            )));
-
-                            tokio::spawn(run_paced_upload_sender(
+                            ));
+                            if let Err(error) = deskpane_protocol::framing::encode_frame(&start) {
+                                self.transfer_failed(transfer_id, format!("cannot start upload: {error}")).await;
+                                continue;
+                            }
+                            let sender = run_paced_upload_sender(
                                 self.generation,
-                                transfer_id,
+                                transfer_id.clone(),
                                 total_bytes,
                                 path_map,
                                 plan_rx,
                                 ack_rx,
-                                cancel_rx,
                                 outbound.clone(),
                                 outbound_notify.clone(),
                                 self.video_pressure.clone(),
                                 self.event_tx.clone(),
-                            ));
+                            );
+                            uploads.insert(transfer_id, UploadHandle {
+                                plan_tx, ack_tx, sender: Some(Box::pin(sender)),
+                            });
+                            enqueue(start);
                         }
                         FileTransferCommand::Download {
                             transfer_id,
@@ -634,9 +664,9 @@ impl Attempt {
                                     saved_paths: Vec::new(),
                                 },
                             );
-                            enqueue(WireMessage::v1(MessageBody::FileTransferStart(
+                            let start = WireMessage::v1(MessageBody::FileTransferStart(
                                 FileTransferStart {
-                                    transfer_id,
+                                    transfer_id: transfer_id.clone(),
                                     direction: FileTransferDirection::Download,
                                     source_path: remote_source_path,
                                     dest_dir: String::new(),
@@ -644,7 +674,13 @@ impl Attempt {
                                     resume_token: Some(token),
                                     entries: Vec::new(),
                                 },
-                            )));
+                            ));
+                            if let Err(error) = deskpane_protocol::framing::encode_frame(&start) {
+                                downloads.remove(&transfer_id);
+                                self.transfer_failed(transfer_id, format!("cannot start download: {error}")).await;
+                                continue;
+                            }
+                            enqueue(start);
                         }
                         FileTransferCommand::FetchClipboard {
                             transfer_id,
@@ -755,11 +791,8 @@ impl Attempt {
                             }
                         }
                         FileTransferCommand::Cancel { transfer_id, reason } => {
-                            if let Some(mut up) = uploads.remove(&transfer_id) {
-                                if let Some(tx) = up.cancel_tx.take() {
-                                    let _ = tx.send(reason.clone());
-                                }
-                                let _ = (up.label, up.total_bytes);
+                            if uploads.remove(&transfer_id).is_none() && !downloads.contains_key(&transfer_id) {
+                                continue;
                             }
                             if let Some(dl) = downloads.remove(&transfer_id) {
                                 if let Some(rx) = dl.receiver {
@@ -918,9 +951,6 @@ impl Attempt {
                         MessageBody::FileTransferAccept(accept) => {
                             if let Some(up) = uploads.get_mut(&accept.transfer_id) {
                                 if !accept.accepted {
-                                    if let Some(tx) = up.cancel_tx.take() {
-                                        let _ = tx.send("rejected".into());
-                                    }
                                     uploads.remove(&accept.transfer_id);
                                     self.emit(FileTransferClientEvent::TransferCompleted {
                                         transfer_id: accept.transfer_id,
@@ -1023,10 +1053,7 @@ impl Attempt {
                             }
                         }
                         MessageBody::FileTransferComplete(done) => {
-                            if let Some(mut up) = uploads.remove(&done.transfer_id) {
-                                if let Some(tx) = up.cancel_tx.take() {
-                                    let _ = tx.send("completed".into());
-                                }
+                            if uploads.remove(&done.transfer_id).is_some() {
                                 self.emit(FileTransferClientEvent::TransferCompleted {
                                     transfer_id: done.transfer_id,
                                     success: done.success,
@@ -1071,10 +1098,7 @@ impl Attempt {
         }
 
         // Notify interrupted transfers as resumable (partial `.part` checkpoints stay intact).
-        for (id, mut up) in uploads.drain() {
-            if let Some(tx) = up.cancel_tx.take() {
-                let _ = tx.send("disconnected".into());
-            }
+        for (id, _) in uploads.drain() {
             self.emit(FileTransferClientEvent::TransferCompleted {
                 transfer_id: id,
                 success: false,
@@ -1123,12 +1147,11 @@ async fn run_paced_upload_sender(
     entries: HashMap<u32, (FileTransferManifestEntry, PathBuf)>,
     mut plan_rx: mpsc::UnboundedReceiver<Vec<FileTransferEntryPlan>>,
     mut ack_rx: mpsc::UnboundedReceiver<FileTransferAck>,
-    mut cancel_rx: oneshot::Receiver<String>,
     outbound: Arc<Mutex<PrioritizedOutboundQueue>>,
     outbound_notify: Arc<Notify>,
     video_pressure: VideoQueuePressure,
     event_tx: Sender<FileTransferEvent>,
-) {
+) -> Result<(), String> {
     let enqueue = |msg: WireMessage| {
         outbound.lock().push(msg);
         outbound_notify.notify_one();
@@ -1138,13 +1161,7 @@ async fn run_paced_upload_sender(
     let mut plans: HashMap<u32, FileTransferEntryPlan> = HashMap::new();
     let mut sent_total = 0u64;
 
-    let initial = tokio::select! {
-        _ = &mut cancel_rx => return,
-        res = plan_rx.recv() => match res {
-            Some(list) => list,
-            None => return,
-        }
-    };
+    let initial = plan_rx.recv().await.ok_or("upload plan channel closed")?;
     for plan in initial {
         plans.insert(plan.entry_id, plan);
     }
@@ -1166,16 +1183,8 @@ async fn run_paced_upload_sender(
                     break p.clone();
                 }
             }
-            tokio::select! {
-                _ = &mut cancel_rx => return,
-                more = plan_rx.recv() => match more {
-                    Some(list) => {
-                        for p in list {
-                            plans.insert(p.entry_id, p);
-                        }
-                    }
-                    None => return,
-                }
+            for p in plan_rx.recv().await.ok_or("upload plan channel closed")? {
+                plans.insert(p.entry_id, p);
             }
         };
 
@@ -1183,14 +1192,11 @@ async fn run_paced_upload_sender(
             continue;
         }
 
-        let mut reader = match StreamingEntryReader::open(
+        let mut reader = StreamingEntryReader::open(
             path,
             plan.resume_offset,
             plan.resume_prefix_sha256.as_deref(),
-        ) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
+        )?;
         let resumed = reader.offset() > 0;
         sent_total = sent_total.saturating_add(reader.offset());
 
@@ -1201,8 +1207,8 @@ async fn run_paced_upload_sender(
                 if ack.entry_id != entry_id {
                     continue;
                 }
-                if ack.error_code.is_some() {
-                    return;
+                if let Some(code) = ack.error_code {
+                    return Err(ack.error_message.unwrap_or_else(|| format!("{code:?}")));
                 }
                 inflight = inflight.saturating_sub(1);
                 if ack.completed {
@@ -1216,10 +1222,7 @@ async fn run_paced_upload_sender(
             if !reader.is_finished() && inflight < MAX_INFLIGHT_CHUNKS {
                 let decision = pacer.next_step(video_pressure.snapshot());
                 if !decision.yield_before_send.is_zero() {
-                    tokio::select! {
-                        _ = &mut cancel_rx => return,
-                        _ = tokio::time::sleep(decision.yield_before_send) => {}
-                    }
+                    tokio::time::sleep(decision.yield_before_send).await;
                 }
                 match reader.next_chunk(&transfer_id, entry_id, decision.chunk_bytes) {
                     Ok(Some((chunk, sent_len))) => {
@@ -1241,35 +1244,25 @@ async fn run_paced_upload_sender(
                         let pace_delay =
                             FileTrafficPacer::delay_for_sent_bytes(sent_len, &decision);
                         if !pace_delay.is_zero() {
-                            tokio::select! {
-                                _ = &mut cancel_rx => return,
-                                _ = tokio::time::sleep(pace_delay) => {}
-                            }
+                            tokio::time::sleep(pace_delay).await;
                         }
                     }
                     Ok(None) => {}
-                    Err(_) => return,
+                    Err(error) => return Err(error),
                 }
             } else {
-                tokio::select! {
-                    _ = &mut cancel_rx => return,
-                    ack = ack_rx.recv() => match ack {
-                        Some(ack) if ack.entry_id == entry_id => {
-                            if ack.error_code.is_some() {
-                                return;
-                            }
-                            inflight = inflight.saturating_sub(1);
-                            if ack.completed {
-                                entry_done = true;
-                            }
-                        }
-                        Some(_) => {}
-                        None => return,
+                let ack = ack_rx.recv().await.ok_or("upload ACK channel closed")?;
+                if ack.entry_id == entry_id {
+                    if let Some(code) = ack.error_code {
+                        return Err(ack.error_message.unwrap_or_else(|| format!("{code:?}")));
                     }
+                    inflight = inflight.saturating_sub(1);
+                    entry_done = ack.completed;
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn now_epoch_ms() -> u64 {
