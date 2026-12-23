@@ -289,6 +289,7 @@ pub struct HostRuntime {
     pub video_pressure: crate::file_transfer::VideoQueuePressure,
     /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
     pub file_transfer_root: Option<std::path::PathBuf>,
+    pub(crate) snapshots: crate::snapshot::Limiter,
 }
 
 impl HostRuntime {
@@ -343,6 +344,7 @@ impl HostRuntime {
             file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
             video_pressure: crate::file_transfer::VideoQueuePressure::new(),
             file_transfer_root: None,
+            snapshots: Default::default(),
         }
     }
 
@@ -591,7 +593,7 @@ impl HostRuntime {
 }
 
 /// Whether the credential of this connection is still the paired one.
-fn paired<'a>(
+pub(crate) fn paired<'a>(
     state: &'a mut HostState,
     hello: &deskpane_protocol::Hello,
 ) -> Option<&'a mut PairedClient> {
@@ -720,6 +722,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(
                     deskpane_protocol::SessionRequest::Terminal { .. }
                         | deskpane_protocol::SessionRequest::FileTransfer { .. }
+                        | deskpane_protocol::SessionRequest::Snapshot
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
@@ -1119,6 +1122,12 @@ async fn handle_control_session<S>(
             control_rx,
         )
         .await;
+        return;
+    }
+
+    // One picture never takes the desktop control slot either.
+    if matches!(hello.session, Some(deskpane_protocol::SessionRequest::Snapshot)) {
+        crate::snapshot::handle(stream, &runtime, &hello).await;
         return;
     }
 
@@ -2416,7 +2425,7 @@ fn open_scene_source(runtime: &HostRuntime) -> Option<crate::scene::Source> {
         .ok()
 }
 
-fn resolve_selected_display_id(
+pub(crate) fn resolve_selected_display_id(
     displays: &[DisplayInfo],
     preferred: Option<&str>,
 ) -> Option<String> {

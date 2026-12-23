@@ -8,6 +8,8 @@ pub mod priority;
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 131_072; // 128 KiB
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 65_536; // 64 KiB
+/// Fits into one frame together with its Base64 overhead.
+pub const MAX_SNAPSHOT_BYTES: usize = 90 * 1024;
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 2_000;
 pub const DEFAULT_HEARTBEAT_TIMEOUT_MS: u32 = 6_000;
 pub const MAX_OUTBOUND_QUEUE_LEN: usize = 256;
@@ -41,7 +43,7 @@ pub use media::{
 pub use messages::{
     AppScene, Scene, HostWindow, VideoPolicy, VideoHealth, VideoPresented, VideoStartup,
     AudioCaptureMode, AudioCodec, AudioStreamState, AudioStreamStatus, Capabilities, CaptureTarget,
-    ClipboardAck, ClipboardToggle, ClipboardUpdate, ControlState, DisplayState, ErrorCode,
+    ClipboardAck, ClipboardToggle, ClipboardUpdate, ControlState, DesktopSnapshot, DisplayState, ErrorCode,
     ErrorMessage, Hello, InputEvent, InputEventMessage, InputTarget, MessageBody, PairRequest,
     PairResponse, Ping, Pong, ReleaseAllInput, RequestIdr, SelectDisplay, SessionRequest,
     StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, TerminalClose,

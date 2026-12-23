@@ -27,6 +27,15 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String>;
+    /// Whether `still` can work here at all.
+    fn still_supported(&self) -> bool {
+        false
+    }
+    /// One picture of a display, scaled down to `max_side`. May block. Only the
+    /// ordinary desktop: never a lock, login or elevation screen.
+    fn still(&self, _display_id: &str, _max_side: u32) -> Result<image::RgbImage, String> {
+        Err("no pictures on this platform".into())
+    }
     /// Turns on displays that only sleep, as any input of the visitor would.
     fn wake_displays(&self) {}
     fn inject_key(&self, key: KeyCode, pressed: bool, repeat: bool) -> Result<(), String>;

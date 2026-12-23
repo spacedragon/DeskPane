@@ -11,7 +11,7 @@ use crate::file_transfer::{
 };
 use crate::input::{DisplayInfo, KeyCode, MouseButton};
 use crate::{
-    MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
+    MAX_CLIPBOARD_TEXT_BYTES, MAX_SNAPSHOT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
     TERMINAL_MAX_ROWS,
 };
 
@@ -90,6 +90,9 @@ impl WireMessage {
             }
             MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode), .. }) => {
                 mode.validate()?;
+            }
+            MessageBody::DesktopSnapshot(snapshot) => {
+                snapshot.decode()?;
             }
             MessageBody::FileTransferMkdir(req) => {
                 validate_relative_transfer_path(&req.name)?;
@@ -178,6 +181,7 @@ pub enum MessageBody {
     FileClipboardUpdate(FileClipboardUpdate),
     FileClipboardAck(FileClipboardAck),
     FileClipboardFetch(FileClipboardFetch),
+    DesktopSnapshot(DesktopSnapshot),
     Error(ErrorMessage),
 }
 
@@ -353,14 +357,41 @@ pub enum SessionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_hint: Option<String>,
     },
+    /// One still picture of the desktop, then the connection ends. Hosts that
+    /// do not know it refuse the whole Hello and start nothing.
+    Snapshot,
 }
 
 impl SessionRequest {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
-            Self::Desktop | Self::FileTransfer { .. } => None,
+            Self::Desktop | Self::FileTransfer { .. } | Self::Snapshot => None,
         }
+    }
+}
+
+/// The answer to `SessionRequest::Snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopSnapshot {
+    /// Base64 of a JPEG file, at most `MAX_SNAPSHOT_BYTES` before encoding.
+    pub jpeg: String,
+}
+
+impl DesktopSnapshot {
+    pub fn new(jpeg: &[u8]) -> Self {
+        let jpeg = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        Self { jpeg }
+    }
+
+    pub fn decode(&self) -> Result<Vec<u8>, String> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.jpeg)
+            .map_err(|e| format!("invalid snapshot base64 data: {e}"))?;
+        if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(format!("snapshot must contain 1..={MAX_SNAPSHOT_BYTES} bytes"));
+        }
+        Ok(bytes)
     }
 }
 
@@ -882,6 +913,8 @@ pub enum ErrorCode {
     FileTransferIntegrityMismatch,
     FileTransferCancelled,
     FileTransferNotFound,
+    /// No picture right now, for example while the screen is locked.
+    SnapshotUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

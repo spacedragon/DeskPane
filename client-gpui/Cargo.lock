@@ -1875,6 +1875,7 @@ dependencies = [
  "deskpane-media-win",
  "deskpane-protocol",
  "evdev",
+ "image",
  "libc",
  "portable-pty",
  "rand 0.8.8",

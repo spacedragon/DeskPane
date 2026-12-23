@@ -2039,8 +2039,12 @@ impl AppController {
                     self.stream.update_metrics(metrics);
                 }
             }
-            HostClientEvent::HostError { message, fatal } => {
-                if fatal {
+            HostClientEvent::HostError { message, fatal, revoked } => {
+                if revoked {
+                    if let Some(host_id) = self.session_host().map(|h| h.host_id.clone()) {
+                        self.pairing_revoked(&host_id);
+                    }
+                } else if fatal {
                     self.keep_last_picture();
                 }
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
@@ -2216,6 +2220,7 @@ impl AppController {
                     self.save_preferences();
                 }
                 self.select_host(record.host_id.clone());
+                self.host_paired(&record.host_id, cx);
                 self.last_connect_error = None;
                 let _ = self.lifecycle.on_host_paired(&record.host_id);
                 self.pairing_status = Some(Ok(tr::paired_open_desktop(&record.host_name)));
@@ -2825,6 +2830,7 @@ impl AppController {
         }
         if let Ok(updated) = self.pairing_store.remove_host(host_id) {
             self.store_data = updated;
+            self.host_offline(host_id);
             self.forget_last_picture(host_id);
             self.close_terminal_window(host_id, cx);
             self.close_file_transfer_window(host_id, cx);

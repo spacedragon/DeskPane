@@ -172,6 +172,20 @@ impl DesktopBackend for WindowsDesktopBackend {
         Ok(displays)
     }
 
+    fn still_supported(&self) -> bool {
+        true
+    }
+
+    fn still(&self, display_id: &str, max_side: u32) -> Result<image::RgbImage, String> {
+        let still = deskpane_media_win::capture::still::capture(display_id, max_side)?;
+        let bytes = still.pixels.iter().flat_map(|p| {
+            let [_, r, g, b] = p.to_be_bytes();
+            [r, g, b]
+        });
+        image::RgbImage::from_raw(still.width, still.height, bytes.collect())
+            .ok_or_else(|| "incomplete picture".into())
+    }
+
     fn wake_displays(&self) {
         // The pointer moves by one pixel and back.
         for dx in [1, -1] {

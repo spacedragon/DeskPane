@@ -982,3 +982,22 @@ fn file_transfer_and_file_clipboard_protocol_roundtrip_limits_and_backcompat() {
     assert!(matches!(q.pop().unwrap().body, MessageBody::ClipboardUpdate(_)));
     assert!(matches!(q.pop().unwrap().body, MessageBody::FileTransferChunk(_)));
 }
+
+#[test]
+fn a_snapshot_is_bounded_and_its_request_is_unknown_to_older_hosts() {
+    use deskpane_protocol::{DesktopSnapshot, SessionRequest, MAX_FRAME_BYTES, MAX_SNAPSHOT_BYTES};
+    let request = serde_json::to_value(SessionRequest::Snapshot).unwrap();
+    assert_eq!(request, serde_json::json!({ "kind": "snapshot" }));
+    // Older Hosts have no such variant. Any unknown kind fails to parse, so
+    // they never fall back to a desktop session.
+    assert!(serde_json::from_str::<SessionRequest>(r#"{"kind":"future"}"#).is_err());
+
+    let message = |len| {
+        WireMessage::v1(MessageBody::DesktopSnapshot(DesktopSnapshot::new(&vec![7; len])))
+    };
+    let largest = message(MAX_SNAPSHOT_BYTES);
+    assert!(largest.validate().is_ok());
+    assert!(serde_json::to_vec(&largest).unwrap().len() <= MAX_FRAME_BYTES);
+    assert!(message(MAX_SNAPSHOT_BYTES + 1).validate().is_err());
+    assert!(message(0).validate().is_err());
+}

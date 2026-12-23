@@ -31,6 +31,10 @@ impl LastPictureStore {
         JpegEncoder::new_with_quality(&mut bytes, 80)
             .encode_image(picture)
             .map_err(io::Error::other)?;
+        self.save_jpeg(host_id, &bytes)
+    }
+
+    pub fn save_jpeg(&self, host_id: &str, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         // On Windows the user's local application data already grants access to
         // nobody but this user, the system and administrators.
@@ -41,7 +45,7 @@ impl LastPictureStore {
         }
         // Created with mode 0600, and published only when complete.
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.persist(self.path(host_id)).map_err(|e| e.error)?;
         Ok(())
     }
@@ -52,13 +56,7 @@ impl LastPictureStore {
         if !meta.is_file() || meta.len() > MAX_BYTES {
             return None;
         }
-        let bytes = fs::read(path).ok()?;
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        reader.limits(limits);
-        Some((reader.decode().ok()?.into_rgb8(), meta.modified().ok()?))
+        Some((decode(&fs::read(path).ok()?)?, meta.modified().ok()?))
     }
 
     pub fn remove(&self, host_id: &str) {
@@ -75,6 +73,15 @@ impl LastPictureStore {
             }
         }
     }
+}
+
+pub fn decode(jpeg: &[u8]) -> Option<RgbImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg), ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgb8())
 }
 
 fn remove(path: PathBuf) {
