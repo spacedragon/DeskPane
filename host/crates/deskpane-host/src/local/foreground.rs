@@ -153,16 +153,24 @@ async fn run(
 /// The service needs a helper process for this. Here both sides are local.
 async fn relay_clipboard(runtime: &HostRuntime, desktop: &dyn DesktopBackend) {
     let relay = runtime.service_clipboard.as_ref().expect("set at start");
+    // Sample before subscribing. A queued event belongs to this subscription,
+    // even if permission has already been restored by the time we receive it.
+    let mut generation = relay.generation();
     let mut changes = desktop.subscribe_clipboard_changes();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
+        let live = relay.generation();
+        if live != generation {
+            generation = live;
+            changes = changes.resubscribe();
+        }
         while let Some(write) = relay.take_write() {
             let applied = desktop.set_clipboard_text(&write.text).is_ok();
             let _ = write.result.send(applied);
         }
         tokio::select! {
             change = changes.recv() => match change {
-                Ok(text) => relay.publish(relay.generation(), text),
+                Ok(text) => relay.publish(generation, text),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     // This backend cannot watch the clipboard. Writes still work.
@@ -188,5 +196,61 @@ async fn publish_route(host: &LocalHost, listen: SocketAddr) {
             });
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::mock::MockDesktopBackend;
+
+    #[tokio::test]
+    async fn foreground_relay_discards_desktop_backlog_across_reauthorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let state = store.load_state().unwrap();
+        let desktop = Arc::new(MockDesktopBackend::default());
+        let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+        runtime.service_clipboard = Some(ServiceClipboard::new(true, || true));
+        let relay = runtime.service_clipboard.as_ref().unwrap();
+        relay.requested(true);
+        let mut received = relay.subscribe();
+        let mut worker = std::pin::pin!(relay_clipboard(&runtime, desktop.as_ref()));
+
+        // Drive the actual relay to its next wait, leaving it unpolled while
+        // the desktop queues events and the Host changes policy.
+        let mut pump = || {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(worker.as_mut(), &mut cx).is_pending());
+        };
+        pump();
+        desktop.simulate_local_clipboard_copy("baseline");
+        pump();
+        assert_eq!(received.try_recv().unwrap().1, "baseline");
+
+        for pause in [false, true] {
+            desktop.simulate_local_clipboard_copy("queued before");
+            if pause {
+                runtime.set_control_enabled(false).await.unwrap();
+            } else {
+                runtime.set_clipboard_allowed(false).await.unwrap();
+            }
+            desktop.simulate_local_clipboard_copy("private");
+            if pause {
+                runtime.set_control_enabled(true).await.unwrap();
+            } else {
+                runtime.set_clipboard_allowed(true).await.unwrap();
+            }
+            pump();
+            assert!(matches!(
+                received.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            for _ in 0..2 {
+                desktop.simulate_local_clipboard_copy("private");
+                pump();
+                assert_eq!(received.try_recv().unwrap(), (relay.generation(), "private".into()));
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@ use deskpane_host::{
     clipboard::ClipboardCoordinator,
     config::{HostStore, PairedClient},
     desktop::{mock::MockDesktopBackend, DesktopBackend},
+    file_transfer::transfer::TransferReceiver,
     service_clipboard::{ServiceClipboard, ServiceClipboardStatus},
     session::{handle_connection, HostRuntime},
 };
@@ -88,7 +89,7 @@ async fn try_fetch_file_clipboard_offer(
     client_id: &str,
     update_id: &str,
     root_hint: &std::path::Path,
-) -> Result<bool, ErrorCode> {
+) -> Result<Option<Vec<u8>>, ErrorCode> {
     let (mut ft, server_ft) = tokio::io::duplex(64 * 1024);
     tokio::spawn(handle_connection(server_ft, runtime));
     write_message(
@@ -125,10 +126,49 @@ async fn try_fetch_file_clipboard_offer(
     )
     .await
     .unwrap();
-    match recv_msg(&mut ft).await.body {
-        MessageBody::FileTransferManifest(_) => Ok(true),
-        MessageBody::FileTransferComplete(done) => Ok(done.success),
+    let manifest = match recv_msg(&mut ft).await.body {
+        MessageBody::FileTransferManifest(m) => m,
+        MessageBody::FileTransferComplete(done) if !done.success => return Ok(None),
         other => panic!("unexpected FileClipboardFetch response: {other:?}"),
+    };
+    assert_eq!(manifest.transfer_id, format!("fetch-{update_id}"));
+    assert_eq!(manifest.entries.len(), 1);
+    let dest = TempDir::new().unwrap();
+    let file = dest.path().join(&manifest.entries[0].relative_path);
+    let (mut receiver, resolved_entries) = TransferReceiver::prepare(
+        manifest.transfer_id.clone(),
+        dest.path(),
+        deskpane_protocol::ConflictPolicy::Ask,
+        None,
+        manifest.entries,
+    )
+    .unwrap();
+    let accept = deskpane_protocol::FileTransferAccept {
+        transfer_id: manifest.transfer_id.clone(),
+        accepted: true,
+        resolved_entries,
+        error_code: None,
+        error_message: None,
+    };
+    write_message(&mut ft, &WireMessage::v1(MessageBody::FileTransferAccept(accept)))
+        .await
+        .unwrap();
+    loop {
+        match recv_msg(&mut ft).await.body {
+            MessageBody::FileTransferChunk(chunk) => {
+                let ack = receiver.apply_chunk(&chunk);
+                assert!(ack.error_code.is_none());
+                write_message(&mut ft, &WireMessage::v1(MessageBody::FileTransferAck(ack)))
+                    .await
+                    .unwrap();
+            }
+            MessageBody::FileTransferComplete(done) => {
+                assert_eq!(done.transfer_id, manifest.transfer_id);
+                assert!(done.success && receiver.is_finished());
+                return Ok(Some(fs::read(file).unwrap()));
+            }
+            other => panic!("unexpected download response: {other:?}"),
+        }
     }
 }
 
@@ -442,7 +482,7 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     };
     assert_eq!(
         try_fetch_file_clipboard_offer(runtime.clone(), "mac", &offer.update_id, dir.path()).await,
-        Ok(true),
+        Ok(Some(b"secret".to_vec())),
         "controlling client must be able to fetch its live file clipboard offer"
     );
 
@@ -472,7 +512,7 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     let _ = recv_msg(&mut client).await;
     assert_eq!(
         try_fetch_file_clipboard_offer(runtime.clone(), "mac", &offer.update_id, dir.path()).await,
-        Ok(false),
+        Ok(None),
         "stale file clipboard offer must be rejected immediately in View-Only"
     );
 
@@ -1483,7 +1523,10 @@ async fn another_device_does_not_disturb_the_clipboard_of_this_one() {
 
         runtime.set_clipboard_enabled("other", "other-token", false).await.unwrap();
         runtime.set_file_transfer_enabled("other", false).await.unwrap();
-        assert_eq!(try_fetch_file_clipboard_offer(runtime.clone(), "mac", &id, dir.path()).await, Ok(true));
+        assert_eq!(
+            try_fetch_file_clipboard_offer(runtime.clone(), "mac", &id, dir.path()).await,
+            Ok(Some(b"mine".to_vec()))
+        );
         // The session reads this copy together with the news about the other device.
         if let Some(relay) = &runtime.service_clipboard {
             relay.publish(relay.generation(), "still mine".into());
@@ -1507,10 +1550,14 @@ async fn a_service_mode_clipboard_download_runs_to_its_end() {
     Arc::get_mut(&mut runtime).unwrap().service_clipboard = Some(relay);
     let mut client = controlling(&runtime).await;
     let file = dir.path().join("report.txt");
-    fs::write(&file, b"report").unwrap();
+    let bytes = (0..=255_u8).cycle().take(2 * deskpane_protocol::FILE_TRANSFER_MAX_CHUNK_BYTES + 17)
+        .collect::<Vec<_>>();
+    fs::write(&file, &bytes).unwrap();
     desktop.simulate_local_clipboard_files_copy(vec![file]);
     let id = file_offer(&[recv_msg(&mut client).await.body]).unwrap();
-    assert_eq!(try_fetch_file_clipboard_offer(runtime, "mac", &id, dir.path()).await, Ok(true));
+    let received = try_fetch_file_clipboard_offer(runtime, "mac", &id, dir.path()).await.unwrap().unwrap();
+    assert_eq!(received.len(), bytes.len());
+    assert!(received == bytes);
 }
 
 #[tokio::test]
