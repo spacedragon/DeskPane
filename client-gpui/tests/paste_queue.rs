@@ -109,10 +109,14 @@ impl Rig {
     }
 
     fn key(&mut self, key: KeyCode, pressed: bool, repeat: bool) {
-        let (count, text) = (self.count, self.text.clone());
+        self.key_with_read(key, pressed, repeat, Some(self.text.clone()));
+    }
+
+    fn key_with_read(&mut self, key: KeyCode, pressed: bool, repeat: bool, text: Option<String>) {
+        let count = self.count;
         let routed = route_key(
             &mut self.clip, &mut self.gate, &mut self.input,
-            (key, pressed, repeat), || count, || Some(text),
+            (key, pressed, repeat), || count, || text,
         );
         if let Some(m) = routed.clipboard {
             self.queue.push(m);
@@ -150,6 +154,14 @@ impl Rig {
         let id = self.clip.in_flight_update_id().unwrap().to_owned();
         self.queue.clear_clipboard_updates();
         self.ack(&ClipboardAck { update_id: id, host_seq: 0, applied: false, reason: Some("test".into()) });
+    }
+
+    fn expire(&mut self, now: std::time::Instant) -> bool {
+        let Some(settled) = self.clip.expire_stalled_update(now, &mut self.gate, &mut self.input) else {
+            return false;
+        };
+        self.send(settled);
+        true
     }
 
     fn timeout(&mut self) {
@@ -331,6 +343,8 @@ async fn losing_focus_while_waiting_sends_only_the_release() {
     r.gate.invalidate();
     for m in r.input.set_window_focused(false) { r.queue.push(m); }
     r.flush().await;
+    r.input.set_window_focused(true);
+    r.key(KeyV, true, true);
     r.next_ack();
     r.flush().await;
     assert_eq!(r.keys(), [(ControlLeft, true), (ControlLeft, false)]);
@@ -397,9 +411,8 @@ async fn a_lost_ack_does_not_hold_back_later_copies_forever() {
     r.queue.clear_clipboard_updates();
     r.copy("next");
     let now = std::time::Instant::now();
-    assert!(r.clip.expire_stalled_update(now).is_none());
-    let next = r.clip.expire_stalled_update(now + std::time::Duration::from_secs(3)).unwrap();
-    r.queue.push(next);
+    assert!(!r.expire(now));
+    assert!(r.expire(now + std::time::Duration::from_secs(3)));
     r.flush().await;
     assert_eq!(r.host_text(), "next");
 }
@@ -444,4 +457,115 @@ async fn a_late_ack_does_not_revive_a_paste_key_that_is_still_down() {
     r.flush().await;
     // The bare release of V ends the press that was withheld.
     assert_eq!(r.keys()[3..], [(KeyV, false), (KeyV, true), (KeyV, false), (ControlLeft, false)]);
+}
+
+#[tokio::test]
+async fn background_expiry_cancels_only_the_old_paste_before_promoting_the_next_copy() {
+    let mut r = Rig::new().await;
+    r.copy("first");
+    let sent = r.clip.last_synced_at.unwrap();
+    r.flush().await;
+    let late = r.acks.remove(0);
+    // The paste starts just before the background timeout, while the Host ACK is withheld.
+    assert!(!r.expire(sent + std::time::Duration::from_millis(1900)));
+    r.key(ControlLeft, true, false);
+    r.tap(KeyV);
+    r.tap(KeyA);
+    r.copy("second");
+    r.tap(KeyV);
+    r.key(ControlLeft, false, false);
+    assert!(r.expire(sent + std::time::Duration::from_secs(2)));
+    assert_eq!(r.gate.bound_update_id(), r.clip.in_flight_update_id());
+    r.flush().await;
+    assert_eq!(r.host_text(), "second");
+    r.ack(&late);
+    r.flush().await;
+    assert_eq!(r.keys(), [(ControlLeft, true), (KeyA, true), (KeyA, false)]);
+    assert_eq!(r.gate.bound_update_id(), r.clip.in_flight_update_id());
+    r.next_ack();
+    r.flush().await;
+    assert_eq!(r.keys()[3..], [(KeyV, true), (KeyV, false), (ControlLeft, false)]);
+}
+
+#[tokio::test]
+async fn failed_reread_keeps_the_retry_until_recovery_and_confirmation() {
+    for (modifier, timeout) in [(ControlLeft, false), (KeyCode::MetaLeft, true)] {
+        let mut r = Rig::new().await;
+        r.copy("local");
+        r.key(modifier, true, false);
+        r.tap(KeyV);
+        if timeout {
+            r.queue.clear_clipboard_updates();
+            r.timeout();
+        } else {
+            r.reject();
+        }
+        r.key(modifier, false, false);
+        r.key(modifier, true, false);
+        for _ in 0..2 {
+            r.key_with_read(KeyV, true, false, None);
+            r.key(KeyV, true, true);
+            r.key(KeyV, false, false);
+        }
+        r.tap(KeyA);
+        r.flush().await;
+        assert_eq!(r.host_text(), "STALE");
+        assert!(!r.keys().contains(&(KeyV, true)), "{:?}", r.keys());
+        let keys = r.keys();
+        let a = keys.iter().position(|k| *k == (KeyA, true)).unwrap();
+        assert_eq!(keys[..a].iter().rev().find(|k| k.0 == ControlLeft), Some(&(ControlLeft, true)));
+        r.tap(KeyV);
+        r.key(modifier, false, false);
+        r.flush().await;
+        assert_eq!(r.host_text(), "local");
+        assert!(!r.keys().contains(&(KeyV, true)));
+        r.next_ack();
+        r.flush().await;
+        assert_eq!(r.keys().iter().filter(|k| **k == (KeyV, true)).count(), 1);
+        assert_eq!(r.keys().last(), Some(&(ControlLeft, false)));
+    }
+}
+
+#[tokio::test]
+async fn takeover_and_reconnect_allow_intentional_remote_paste_without_local_text_sync() {
+    for reconnect in [false, true] {
+        let mut r = Rig::new().await;
+        r.copy("rejected");
+        r.reject();
+        if reconnect {
+            r.clip.set_session_connected(false, false, r.count);
+            r.clip.set_session_connected(true, true, 0);
+        } else {
+            r.clip.set_controlling(false, r.count);
+            r.copy("private while viewing");
+            r.clip.set_controlling(true, 0);
+        }
+        // Linux without a native text bridge reports a constant zero and no text.
+        r.count = 0;
+        r.key(ControlLeft, true, false);
+        r.key_with_read(KeyV, true, false, None);
+        r.key(KeyV, false, false);
+        r.key(ControlLeft, false, false);
+        r.flush().await;
+        assert_eq!(r.host_text(), "STALE");
+        assert!(r.acks.is_empty());
+        assert_eq!(r.keys(), [(ControlLeft, true), (KeyV, true), (KeyV, false), (ControlLeft, false)]);
+    }
+}
+
+#[tokio::test]
+async fn a_gate_match_alone_cannot_release_a_paste_after_the_write_was_retired() {
+    let mut r = Rig::new().await;
+    r.copy("retired");
+    r.key(ControlLeft, true, false);
+    r.tap(KeyV);
+    r.flush().await;
+    let late = r.acks.remove(0);
+    // Even if the gate still matches, the old ACK no longer belongs to an active write.
+    r.clip.on_update_timeout(&late.update_id);
+    r.copy("current");
+    r.flush().await;
+    let stale = r.settle(&late);
+    assert!(stale.input.is_empty() && stale.clipboard.is_none() && !stale.restart_timer);
+    assert_eq!(r.gate.bound_update_id(), Some(late.update_id.as_str()));
 }

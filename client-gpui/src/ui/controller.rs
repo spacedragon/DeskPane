@@ -505,7 +505,7 @@ impl AppController {
                     auto_exit_secs.is_some_and(|secs| start.elapsed() >= Duration::from_secs(secs));
                 let alive = this
                     .update(cx, |ctrl, cx| {
-                        ctrl.on_periodic_tick(ticks);
+                        ctrl.on_periodic_tick(ticks, cx);
                         ctrl.pictures.release(cx);
                         if should_exit {
                             ctrl.shutdown();
@@ -1339,7 +1339,7 @@ impl AppController {
         })));
     }
 
-    fn on_periodic_tick(&mut self, ticks: u64) {
+    fn on_periodic_tick(&mut self, ticks: u64, cx: &mut Context<Self>) {
         if self.network_video_active() {
             if let Some(ack) = self.stream.receipt() {
                 self.host_client
@@ -1403,6 +1403,13 @@ impl AppController {
         // 1. Poll local clipboard every 200ms while connected, enabled & controlling.
         // Plain-text sync stays intact; when authorized and file URLs are on the
         // pasteboard, also publish file clipboard metadata without dumping files eagerly.
+        if let Some(settled) = self.clipboard_controller.expire_stalled_update(
+            Instant::now(),
+            &mut self.paste_gate,
+            &mut self.input_controller,
+        ) {
+            self.send_settled(settled, cx);
+        }
         self.poll_local_clipboard_now();
 
         // 2. Refresh live audio peak dBFS telemetry every 400ms (2 ticks).

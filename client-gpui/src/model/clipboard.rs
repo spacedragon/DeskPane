@@ -132,15 +132,30 @@ impl ClipboardSyncController {
         }
     }
 
-    /// Lets copies continue after an ACK that never came and no paste waited for.
-    pub fn expire_stalled_update(&mut self, now: Instant) -> Option<WireMessage> {
+    /// A paste may have started just before a background write expired.
+    /// Cancel only that write's strokes before advancing to the next copy.
+    pub fn expire_stalled_update(
+        &mut self,
+        now: Instant,
+        gate: &mut PasteSyncGate,
+        input: &mut InputSessionController,
+    ) -> Option<Settled> {
         let stalled = self
             .in_flight_update
             .as_ref()
             .filter(|u| now.saturating_duration_since(u.sent_at) >= STALLED_UPDATE)?
             .update_id
             .clone();
-        self.on_update_timeout(&stalled)
+        let released = if gate.bound_update_id() == Some(&stalled) {
+            gate.on_timeout(input)
+        } else {
+            Vec::new()
+        };
+        Some(Settled {
+            input: released,
+            clipboard: self.on_update_timeout(&stalled),
+            restart_timer: true,
+        })
     }
 
     pub fn set_session_connected(
@@ -204,9 +219,6 @@ impl ClipboardSyncController {
         current_change_count: i64,
         read_text: impl FnOnce() -> Option<String>,
     ) -> Option<WireMessage> {
-        if let Some(next) = self.expire_stalled_update(Instant::now()) {
-            return Some(next);
-        }
         if current_change_count == self.last_observed_change_count {
             return None;
         }
@@ -249,15 +261,16 @@ impl ClipboardSyncController {
             return None;
         }
 
-        let Some(text) = read_text() else {
+        // A busy clipboard can fail a reread. Only a different copy supersedes
+        // the retry if we cannot build a new update.
+        if self.unconfirmed_change_count != Some(current_change_count) {
             self.unconfirmed_change_count = None;
-            return None;
-        };
+        }
+        let text = read_text()?;
         if text.len() > MAX_CLIPBOARD_TEXT_BYTES
             || text.contains('\0')
             || !clipboard_text_fits_frame(&text)
         {
-            self.unconfirmed_change_count = None;
             return None;
         }
 
@@ -268,7 +281,6 @@ impl ClipboardSyncController {
             text,
         };
         if !clipboard_update_fits_frame(&update) {
-            self.unconfirmed_change_count = None;
             return None;
         }
 
@@ -671,11 +683,21 @@ pub fn route_key(
     change_count: impl FnOnce() -> i64,
     read_text: impl FnOnce() -> Option<String>,
 ) -> RoutedKey {
-    let (msgs, is_paste) = input.handle_key(key, pressed, is_repeat);
+    let (mut msgs, is_paste) = input.handle_key(key, pressed, is_repeat);
     let mut update = None;
     let mut pending = None;
     if is_paste && clipboard.is_active() {
         update = clipboard.poll_local_change_for_paste(change_count(), read_text);
+        if clipboard.unconfirmed_change_count.is_some() {
+            // Withhold the failed retry and its repeats, keeping any synthesized
+            // modifier in sequence. No local retry means remote paste is valid.
+            input.forget_key(key);
+            msgs.retain(|m| !matches!(key_event(m), Some((k, _)) if k == key));
+            return RoutedKey {
+                clipboard: None,
+                decision: PasteKeyDecision::SendNow(gate.on_sequenced_input(msgs)),
+            };
+        }
         pending = clipboard.bind_paste();
     }
     RoutedKey {
@@ -700,6 +722,9 @@ pub fn settle_ack(
     input: &mut InputSessionController,
     ack: &ClipboardAck,
 ) -> Settled {
+    if clipboard.in_flight_update_id() != Some(ack.update_id.as_str()) {
+        return Settled { input: Vec::new(), clipboard: None, restart_timer: false };
+    }
     let head = gate.bound_update_id() == Some(ack.update_id.as_str());
     let released = gate.on_clipboard_ack(ack, input);
     let (_, next) = clipboard.handle_host_ack_and_next(ack);
