@@ -144,7 +144,7 @@ pub enum MessageBody {
     StopStream(StopStream),
     RequestIdr(RequestIdr),
     VideoStreamStatus(VideoStreamStatus),
-    VideoHealth(VideoHealth),
+    VideoHealth(Box<VideoHealth>),
     VideoPresented(VideoPresented),
     VideoTrace(Vec<VideoTrace>),
     PcmAvailable(bool),

@@ -96,7 +96,7 @@ pub enum HostClientEvent {
     FileClipboardUpdate(deskpane_protocol::FileClipboardUpdate),
     FileClipboardAck(deskpane_protocol::FileClipboardAck),
     VideoStreamStatus(VideoStreamStatus),
-    VideoHealth(deskpane_protocol::VideoHealth, Instant, u64),
+    VideoHealth(Box<deskpane_protocol::VideoHealth>, Instant, u64, u64),
     VideoGap(u32),
     VideoTrace(bool, Vec<deskpane_protocol::messages::VideoTrace>),
     VideoRequestWritten {
@@ -289,6 +289,7 @@ impl HostSessionClient {
                     app_scene: true,
                     gpui_bt601_surface: true,
                     video_visibility: true,
+                    frosted_preview: true,
                     desktop_input: true,
                     hevc_recovery: true,
                     video_policy: true,
@@ -557,7 +558,7 @@ impl HostSessionClient {
                                     MessageBody::VideoTrace(rows) => emit(HostClientEvent::VideoTrace(true,rows)).await,
                                     MessageBody::VideoHealth(health) => {
                                         let peak = std::mem::take(&mut input_times.lock().peak_us);
-                                        emit(HostClientEvent::VideoHealth(health,Instant::now(),peak)).await;
+                                        emit(HostClientEvent::VideoHealth(health,Instant::now(),peak,session_id)).await;
                                     }
                                     MessageBody::VideoStreamStatus(status) => {
                                         emit(HostClientEvent::VideoStreamStatus(status)).await;

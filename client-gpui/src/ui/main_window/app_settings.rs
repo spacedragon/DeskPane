@@ -161,22 +161,6 @@ impl MainWindowView {
             )
     }
 
-    fn privacy_card(&self, cx: &Context<Self>) -> Div {
-        let on = self.controller.read(cx).keeps_last_picture();
-        settings_card()
-            .child(section_title(LucideIcon::Image, tr::privacy()))
-            .child(setting_switch(
-                "keep-last-picture",
-                tr::keep_last_picture(),
-                tr::keep_last_picture_hint(),
-                on,
-                cx.listener(|this, keep: &bool, _, cx| {
-                    let saved = this.controller.update(cx, |ctrl, _| ctrl.set_keeps_last_picture(*keep));
-                    this.report_saved(saved, cx);
-                }),
-            ))
-    }
-
     fn report_saved(&mut self, saved: std::io::Result<()>, cx: &mut Context<Self>) {
         if let Err(error) = saved {
             tracing::warn!(%error, "failed to save a setting");
@@ -399,7 +383,6 @@ impl MainWindowView {
                     .flex_col()
                     .gap(px(20.))
                     .child(self.language_card(cx))
-                    .child(self.privacy_card(cx))
                     .child(self.about_card(cx)),
             )
     }

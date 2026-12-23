@@ -476,7 +476,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     })));
     let epoch = timeout(Duration::from_secs(5), async {
         loop {
-            if let HostClientEvent::VideoHealth(h, _, _) = event_rx.recv().await.unwrap()
+            if let HostClientEvent::VideoHealth(h, _, _, _) = event_rx.recv().await.unwrap()
                 && h.latest.is_some()
             {
                 break h.epoch;
@@ -514,7 +514,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
 
     let switched_epoch = timeout(Duration::from_secs(8), async {
         loop {
-            if let HostClientEvent::VideoHealth(h, _, _) = event_rx.recv().await.unwrap()
+            if let HostClientEvent::VideoHealth(h, _, _, _) = event_rx.recv().await.unwrap()
                 && h.latest.is_some() && h.epoch != epoch && h.epoch != old_epoch
             {
                 break h.epoch;

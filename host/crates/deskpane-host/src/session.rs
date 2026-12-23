@@ -1381,6 +1381,7 @@ async fn handle_control_session<S>(
         video_stream: hello.capabilities.video_stream && supports_video_stream,
         audio_stream: hello.capabilities.audio_stream && supports_audio_stream,
         video_visibility: visibility,
+        frosted_preview: hello.capabilities.frosted_preview && visibility && independent && supports_hevc_recovery,
         hevc_recovery: supports_hevc_recovery && independent,
         desktop_input: independent,
         gpui_bt601_surface: hello.capabilities.gpui_bt601_surface && supports_video_stream,
@@ -2140,7 +2141,7 @@ async fn handle_control_session<S>(
                     slot_guard.release_input();
                 }
                 if visibility {
-                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(health)));
+                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health))));
                 }
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
@@ -2425,7 +2426,7 @@ async fn handle_control_session<S>(
                     let health = video.health(independent);
                     let token = if independent { slot_guard.input_epoch.or(health.input_epoch) } else { Some(health.epoch) };
                     expired = !video.permits(token, independent);
-                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(health))); }
+                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}
                     }

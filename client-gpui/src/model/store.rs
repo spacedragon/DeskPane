@@ -492,7 +492,7 @@ pub struct ClientPrefsData {
     /// Empty follows the system. Other values are BCP 47 tags.
     #[serde(default)]
     pub language: String,
-    /// Do not keep the last picture of each Host.
+    /// Preserve the opt-out for downgrades. This client never stores remote pictures.
     #[serde(default)]
     pub skip_last_picture: bool,
     /// Only look for new releases when asked.

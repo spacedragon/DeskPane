@@ -515,6 +515,15 @@ impl Stream {
         )));
     }
 
+    /// Only renewed by an ordered Host report. A late decoder callback
+    /// cannot authorize a preview or extend its lifetime.
+    pub fn permits_preview(&self) -> bool {
+        !self.legacy && !self.holding && self.epoch().is_some()
+            && self.health.is_some_and(|(h, _)| {
+                h.ordinary.is_none() && !h.repair && h.input_epoch.is_some()
+            })
+    }
+
     /// Renew a static frame only if the producer still reports that same frame.
     pub fn receipt(&mut self) -> Option<VideoPresented> {
         let (shown, _, at) = self.display.lock().last?;

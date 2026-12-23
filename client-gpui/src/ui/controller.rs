@@ -2,7 +2,6 @@ use deskpane_i18n as tr;
 mod device;
 mod gamepad;
 mod preview;
-pub(super) use preview::HomePicture;
 use super::preferences::Surface;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -63,6 +62,7 @@ pub enum NoticeLevel {
 #[derive(Clone, Copy, Default)]
 pub(super) struct DesktopAccess {
     pub available: bool,
+    pub frosted_preview: bool,
     pub input: bool,
     pub clipboard: bool,
 }
@@ -75,6 +75,7 @@ impl DesktopAccess {
         }
         Self {
             available: true,
+            frosted_preview: caps.frosted_preview,
             input: caps.keyboard && caps.mouse_absolute,
             clipboard: caps.clipboard_text,
         }
@@ -161,7 +162,8 @@ pub struct AppController {
     pub video_devices: Vec<VideoDeviceInfo>,
     pub video_signal: VideoSignal,
     pub current_frame: Option<ActiveVideoFrame>,
-    pictures: preview::LastPictures,
+    preview: preview::Preview,
+    picture_cleanup: crate::model::last_picture::Cleanup,
     pub received_frames: u64,
     pub presented_frames: u64,
     pub dropped_frames: u64,
@@ -308,7 +310,6 @@ impl AppController {
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
 
-        let pictures = preview::LastPictures::open(&store_data.hosts);
         let mut controller = Self {
             bridge,
             shared_video,
@@ -343,7 +344,8 @@ impl AppController {
             video_devices,
             video_signal: VideoSignal::NoDevice,
             current_frame: None,
-            pictures,
+            preview: preview::Preview::default(),
+            picture_cleanup: crate::model::last_picture::Cleanup::start(crate::platform::profile_dir()),
             received_frames: 0,
             presented_frames: 0,
             dropped_frames: 0,
@@ -422,7 +424,6 @@ impl AppController {
             _tick_task: tick_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
-        controller.load_last_picture();
         controller
     }
 
@@ -470,6 +471,7 @@ impl AppController {
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         ctrl.handle_host_event(ev, cx);
+                        ctrl.prune_preview(cx);
                         cx.notify();
                     })
                     .is_ok();
@@ -494,7 +496,10 @@ impl AppController {
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         ctrl.on_periodic_tick(ticks);
-                        ctrl.pictures.release(cx);
+                        ctrl.prune_preview(cx);
+                        if ticks.is_multiple_of(50) {
+                            ctrl.picture_cleanup.retry();
+                        }
                         if should_exit {
                             ctrl.shutdown();
                             cx.quit();
@@ -510,7 +515,8 @@ impl AppController {
     }
 
     pub fn shutdown(&mut self) {
-        self.keep_last_picture();
+        self.preview.clear();
+        self.picture_cleanup.retry();
         self.record_active_session_history();
         self.finish_desktop_session("app_quit");
         self.session_window = None;
@@ -1231,6 +1237,7 @@ impl AppController {
 
     fn reset_video(&mut self, keep_epoch: Option<u32>, desktop: Option<u32>) {
         let hold = self.stream.same_desktop(self.input_controller.video_epoch, desktop);
+        self.preview.clear();
         self.stream.invalidate();
         self.bridge.discard_video(keep_epoch);
         if let Some(ep) = keep_epoch {
@@ -1272,7 +1279,6 @@ impl AppController {
         }
         match self.stream.visibility.change(visible, active) {
             Some(VideoAction::Stop) => {
-                self.keep_last_picture();
                 self.stream.note_suspension();
                 self.pause_video(None);
                 self.stream.clear_source();
@@ -1867,6 +1873,7 @@ impl AppController {
                 self.maybe_auto_apply_virtual_display();
             }
             HostClientEvent::ControlStateChanged(cs) => {
+                self.preview.clear();
                 if !self.desktop_access.input || !self.host_link().is_connected() {
                     return;
                 }
@@ -1942,7 +1949,11 @@ impl AppController {
             HostClientEvent::VideoRequestWritten { started, written, connect_to_welcome_ms } => {
                 self.stream.request_written(started, written, connect_to_welcome_ms);
             }
-            HostClientEvent::VideoHealth(h, at, input) => {
+            HostClientEvent::VideoHealth(h, at, input, session) => {
+                if !self.host_client.is_current_session(session) { return; }
+                let mut h = *h;
+                let preview = h.preview.take();
+                self.preview.clear();
                 if let Some(win) = h.window {
                     self.video_pressure
                         .record_video_sample(win.queue_max_us, win.peak_bytes as u64, win.idrs > 0);
@@ -1961,6 +1972,11 @@ impl AppController {
                         self.reset_video(Some(h.epoch), h.input_epoch);
                     }
                     self.stream.update(h, at, input);
+                    if let Some(field) = preview
+                        && self.preview_permitted(session)
+                    {
+                        self.preview.show(field, session);
+                    }
                     // The bounded control queue can evict messages. Reconcile the
                     // peer echo on stats windows, including after a reconnect.
                     if h.window.is_some_and(|w| w.policy != Some(self.video_policy())) {
@@ -2144,9 +2160,7 @@ impl AppController {
                 }
             }
             HostClientEvent::HostError { message, fatal } => {
-                if fatal {
-                    self.keep_last_picture();
-                }
+                self.preview.clear();
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
                 if fatal && self.lifecycle.session_open {
@@ -2162,9 +2176,8 @@ impl AppController {
                 }
             }
             HostClientEvent::Disconnected { reason } => {
+                self.preview.clear();
                 self.gamepad_task = None;
-                // Leaving on purpose has already kept it.
-                self.keep_last_picture();
                 self.app_scene = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
@@ -2319,7 +2332,6 @@ impl AppController {
             Ok(updated) => {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
-                self.forget_last_picture(&record.host_id);
                 self.close_terminal_window(&record.host_id, cx);
                 if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
                     self.save_preferences();
@@ -2363,7 +2375,6 @@ impl AppController {
         self.selected_host_id = Some(host_id);
         self.sync_selected_host_standby_prefs();
         self.reconcile_standby_preview_for_selected_host();
-        self.load_last_picture();
     }
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
@@ -2487,9 +2498,6 @@ impl AppController {
             HostLink::Connecting | HostLink::Disconnected => {}
         }
 
-        if reason != "unpair" {
-            self.keep_last_picture();
-        }
         self.record_active_session_history();
         let cmd = self.finish_desktop_session(reason);
         self.host_supports_video_stream = false;
@@ -2934,7 +2942,6 @@ impl AppController {
         }
         if let Ok(updated) = self.pairing_store.remove_host(host_id) {
             self.store_data = updated;
-            self.forget_last_picture(host_id);
             self.close_terminal_window(host_id, cx);
             self.close_file_transfer_window(host_id, cx);
             if self.selected_host_id.as_deref() == Some(host_id) {
@@ -2942,7 +2949,6 @@ impl AppController {
             }
             self.sync_selected_host_standby_prefs();
             self.reconcile_standby_preview_for_selected_host();
-            self.load_last_picture();
             self.prefs.video_limits_mbps.remove(host_id);
             self.prefs.frame_rates.remove(host_id);
             self.prefs.virtual_display_layouts.remove(host_id);

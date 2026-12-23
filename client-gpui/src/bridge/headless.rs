@@ -55,10 +55,6 @@ impl NativeBridge {
         false
     }
 
-    pub(crate) fn still(frame: &PixelBuffer) -> Option<image::RgbImage> {
-        match *frame {}
-    }
-
     pub fn new() -> (
         Self,
         Arc<SharedBridgeState>,
