@@ -1404,7 +1404,9 @@ impl AppController {
                     .file_clipboard_controller
                     .poll_local_files(count, NativeBridge::clipboard_read_file_paths)
                 {
-                    self.host_client.send(msg);
+                    if let Some(grant) = self.file_clipboard_controller.grant() {
+                        self.host_client.send_file_clipboard(grant, msg);
+                    }
                     self.clipboard_state = ClipboardSyncState::On {
                         last_synced_at: self.file_clipboard_controller.last_synced_at,
                     };
@@ -1637,11 +1639,13 @@ impl AppController {
                 self.push_notice(NoticeLevel::Info, tr::connecting_to_host(&address));
             }
             HostClientEvent::Connected {
+                session_id,
                 host_id,
                 transport,
                 welcome,
                 routes,
             } => {
+                if !self.host_client.is_current_session(session_id) { return; }
                 if self.is_session_open() && self.session_host_id() != Some(&host_id) { return; }
                 if self.lifecycle.on_host_connected(&host_id, transport).is_some() {
                     self.host_client.disconnect();
@@ -1733,12 +1737,7 @@ impl AppController {
                 };
                 self.clipboard_controller
                     .set_session_connected(supported, saved_clip, change_count);
-                self.file_clipboard_controller.set_session_state(
-                    supported,
-                    saved_clip && welcome.control_enabled,
-                    welcome.capabilities.file_clipboard,
-                    change_count,
-                );
+                self.file_clipboard_controller.reset();
                 if supported && saved_clip != welcome.clipboard_enabled {
                     if let Some(msg) = self.clipboard_controller.set_enabled(saved_clip, change_count) {
                         self.host_client.send(msg);
@@ -1885,10 +1884,9 @@ impl AppController {
                     self.input_controller.pause_for_displays()
                 } else {
                     self.host_control_enabled = self.desktop_access.input_enabled(cs.active);
-                    self.file_clipboard_controller.set_enabled(
-                        cs.active && self.clipboard_controller.enabled,
-                        NativeBridge::clipboard_change_count(),
-                    );
+                    if !cs.active {
+                        self.file_clipboard_controller.reset();
+                    }
                     self.input_controller
                         .set_host_state(self.lifecycle.host_link.is_connected(), self.host_control_enabled)
                 };
@@ -1930,18 +1928,33 @@ impl AppController {
                     };
                 }
             }
-            HostClientEvent::FileClipboardUpdate(update) => {
+            HostClientEvent::FileClipboardState(id, grant) => {
+                if !self.host_client.is_current_session(id) { return; }
+                self.file_clipboard_controller.reset();
+                if let Some(grant) = grant
+                    && grant.has_changed().is_ok()
+                    && self.desktop_access.clipboard && self.clipboard_controller.enabled
+                    && self.host_control_enabled && self.input_controller.user_control_enabled
+                {
+                    self.file_clipboard_controller.confirm(grant, NativeBridge::clipboard_change_count());
+                }
+            }
+            HostClientEvent::FileClipboardUpdate(id, update) => {
+                if !self.host_client.is_current_session(id) { return; }
                 if !self.desktop_access.clipboard || !self.file_clipboard_controller.is_authorized() {
                     return;
                 }
                 if let Some(ack_msg) = self.file_clipboard_controller.handle_remote_update(&update) {
-                    self.host_client.send(ack_msg);
+                    if let Some(grant) = self.file_clipboard_controller.grant() {
+                        self.host_client.send_file_clipboard(grant, ack_msg);
+                    }
                     self.clipboard_state = ClipboardSyncState::On {
                         last_synced_at: self.file_clipboard_controller.last_synced_at,
                     };
                 }
             }
-            HostClientEvent::FileClipboardAck(ack) => {
+            HostClientEvent::FileClipboardAck(id, ack) => {
+                if !self.host_client.is_current_session(id) { return; }
                 self.file_clipboard_controller.handle_host_ack(&ack);
             }
             HostClientEvent::VideoTrace(host,rows) => self.stream.trace(host,rows),
@@ -2384,6 +2397,7 @@ impl AppController {
         self.last_connect_error = None;
         self.lifecycle.active_host_id = Some(record.host_id.clone());
         self.lifecycle.host_link = HostLink::Connecting;
+        self.file_clipboard_controller.reset();
         self.host_client.connect_desktop(
             record,
             self.store_data.client_id.clone(),
@@ -2428,8 +2442,7 @@ impl AppController {
         self.host_control_enabled = false;
         let _ = self.input_controller.set_host_state(false, false);
         self.clipboard_controller.set_session_connected(false, false, 0);
-        self.file_clipboard_controller
-            .set_session_state(false, false, false, 0);
+        self.file_clipboard_controller.reset();
         self.video_pressure.set_video_inactive();
     }
 
@@ -2750,9 +2763,7 @@ impl AppController {
     /// Pulls the current authorized remote file clipboard offer into a local staging folder
     /// over a dedicated file transfer connection and places the local files onto the OS clipboard.
     pub fn fetch_remote_clipboard_files(&mut self, cx: &mut Context<Self>) {
-        if !self.file_clipboard_controller.is_authorized() {
-            return;
-        }
+        let Some(grant) = self.file_clipboard_controller.grant().cloned() else { return; };
         let Some(offer) = self.file_clipboard_controller.remote_offer.clone() else {
             return;
         };
@@ -2785,7 +2796,7 @@ impl AppController {
                 transport,
                 video_pressure,
             );
-            conn.connect(None);
+            conn.connect_clipboard(grant.clone());
             let transfer_id = uuid::Uuid::new_v4().to_string();
             let mut started = false;
             while let Ok(ev) = rx.recv().await {
@@ -2808,7 +2819,7 @@ impl AppController {
                     } if id == transfer_id => {
                         let _ = this.update(cx, |ctrl, cx| {
                             let clip = &ctrl.file_clipboard_controller;
-                            if !clip.is_authorized() || clip.remote_offer.as_ref().is_none_or(|current|
+                            if grant.has_changed().is_err() || !clip.is_authorized() || clip.remote_offer.as_ref().is_none_or(|current|
                                 current.update_id != offer.update_id || current.source_device_id != offer.source_device_id)
                             {
                                 return;
@@ -2852,9 +2863,8 @@ impl AppController {
     /// Uploads local files currently copied on the client clipboard to the Host's default
     /// transfer directory over a dedicated file transfer connection without auto-overwriting.
     pub fn send_local_clipboard_files(&mut self, cx: &mut Context<Self>) {
-        if !self.file_clipboard_controller.is_authorized() {
-            return;
-        }
+        let Some(grant) = self.file_clipboard_controller.grant().cloned() else { return; };
+        let offer_id = self.file_clipboard_controller.local_offer_id.clone();
         let sources = self.file_clipboard_controller.local_offer_paths.clone();
         if sources.is_empty() {
             return;
@@ -2875,7 +2885,7 @@ impl AppController {
                 transport,
                 video_pressure,
             );
-            conn.connect(None);
+            conn.connect_clipboard(grant.clone());
             let transfer_id = uuid::Uuid::new_v4().to_string();
             let mut started = false;
             while let Ok(ev) = rx.recv().await {
@@ -2897,8 +2907,12 @@ impl AppController {
                         ..
                     } if id == transfer_id => {
                         let _ = this.update(cx, |ctrl, cx| {
+                            if grant.has_changed().is_err() || ctrl.file_clipboard_controller.local_offer_id != offer_id {
+                                return;
+                            }
                             if success {
                                 ctrl.file_clipboard_controller.local_offer_paths.clear();
+                                ctrl.file_clipboard_controller.local_offer_id = None;
                                 ctrl.push_session_toast(
                                     NoticeLevel::Success,
                                     tr::ft_status_verifying().to_string(),
@@ -3443,8 +3457,7 @@ impl AppController {
             if let Some(msg) = self.clipboard_controller.set_enabled(enabled, change_count) {
                 self.host_client.send(msg);
             }
-            self.file_clipboard_controller
-                .set_enabled(enabled && self.host_control_enabled, change_count);
+            self.file_clipboard_controller.reset();
             self.clipboard_state = if enabled {
                 ClipboardSyncState::On { last_synced_at: self.clipboard_controller.last_synced_at }
             } else {

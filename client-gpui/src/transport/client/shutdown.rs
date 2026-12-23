@@ -1,0 +1,268 @@
+use super::*;
+use crate::transport::{BoxFuture, ConnectedTransport, TransportError};
+use deskpane_protocol::{VirtualDisplayRequest, framing::encode_frame};
+use tokio::io::{AsyncReadExt, DuplexStream, duplex};
+
+struct Pipe(Sender<DuplexStream>);
+
+impl HostTransport for Pipe {
+    fn name(&self) -> &'static str {
+        "pipe"
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _: &'a TransportTarget,
+    ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+        Box::pin(async move {
+            let (client, peer) = duplex(1024);
+            self.0.send(peer).await.unwrap();
+            Ok(ConnectedTransport {
+                stream: Box::new(client),
+                transport_kind: TransportKind::Lan,
+                peer_fingerprint: "test".into(),
+                endpoint: None,
+                iroh_connection: None,
+            })
+        })
+    }
+}
+
+async fn connect(
+    client: &HostSessionClient,
+    peers: &Receiver<DuplexStream>,
+    id: &str,
+    modern: bool,
+) -> DuplexStream {
+    client.connect(
+        PairedHostRecord {
+            host_id: id.into(),
+            host_name: id.into(),
+            address: "fixture".into(),
+            port: 1,
+            cert_fingerprint: "test".into(),
+            auth_token: "test".into(),
+            clipboard_enabled: true,
+            selected_display_id: None,
+        },
+        "client".into(),
+        "client".into(),
+    );
+    let mut peer = peers.recv().await.unwrap();
+    assert!(matches!(
+        read_message(&mut peer).await.unwrap().unwrap().body,
+        MessageBody::Hello(_)
+    ));
+    let welcome = Welcome {
+        session_id: id.into(),
+        host_id: id.into(),
+        host_name: id.into(),
+        capabilities: Capabilities {
+            file_clipboard: true,
+            file_clipboard_state: modern,
+            ..Default::default()
+        },
+        control_enabled: true,
+        clipboard_enabled: true,
+        selected_display: None,
+        displays: vec![],
+        route_ticket: None,
+        heartbeat_interval_ms: 60000,
+        heartbeat_timeout_ms: 120000,
+        file_transfer: None,
+        terminal: None,
+    };
+    write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_message(&mut peer).await.unwrap().unwrap().body,
+        MessageBody::Ping(_)
+    ));
+    peer
+}
+
+fn remove() -> WireMessage {
+    WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest {
+        mode: None,
+        layout: Default::default(),
+        exit: true,
+    }))
+}
+
+async fn block_write(client: &HostSessionClient, old: &mut DuplexStream) -> Vec<u8> {
+    let msg = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+        update_id: "flight".into(),
+        source_device_id: "client".into(),
+        host_seq: None,
+        text: "x".repeat(4096),
+    }));
+    let frame = encode_frame(&msg).unwrap();
+    client.send(msg);
+    // Reading the header proves writing has started. The frame cannot fit
+    // in the pipe until the receiver resumes below.
+    let mut header = [0; 4];
+    old.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, frame[..4]);
+
+    frame
+}
+
+#[tokio::test]
+async fn blocked_desktop_shutdown() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        for explicit in [false, true] {
+            let (tx, peers) = async_channel::unbounded();
+            let (client, _events) = HostSessionClient::new(Arc::new(Pipe(tx)));
+            let mut old = connect(&client, &peers, "old", true).await;
+            let frame = block_write(&client, &mut old).await;
+            client.send(WireMessage::v1(MessageBody::Ping(Ping {
+                seq: 42,
+                sent_at_ms: 0,
+            })));
+            if explicit {
+                client.disconnect_after_sending(remove());
+            } else {
+                client.disconnect();
+            }
+            client.disconnect_after_sending(remove());
+            let mut new = connect(&client, &peers, "new", true).await;
+            let mut payload = vec![0; frame.len() - 4];
+            old.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload, frame[4..]);
+            let mut tail = Vec::new();
+            old.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(
+                tail,
+                if explicit {
+                    encode_frame(&remove()).unwrap()
+                } else {
+                    vec![]
+                }
+            );
+            client.disconnect();
+            let mut other = vec![];
+            new.read_to_end(&mut other).await.unwrap();
+            assert!(other.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_or_stalled_write_cannot_hold_a_closing_session() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (tx, peers) = async_channel::unbounded();
+        let (client, _events) = HostSessionClient::new(Arc::new(Pipe(tx)));
+        for fail in [true, false] {
+            let mut old = connect(&client, &peers, "old", true).await;
+            let closed = client.active.lock().as_ref().unwrap().cancel_tx.clone();
+            let frame = block_write(&client, &mut old).await;
+            client.disconnect_after_sending(remove());
+            if fail {
+                drop(old);
+                closed.closed().await;
+            } else {
+                // Leave a full pipe unread until the writer exits on its own.
+                closed.closed().await;
+                let mut tail = vec![];
+                old.read_to_end(&mut tail).await.unwrap();
+                assert!(tail.len() < frame.len() - 4 && frame[4..].starts_with(&tail));
+            }
+        }
+        let mut new = connect(&client, &peers, "new", true).await;
+        client.disconnect_after_sending(remove());
+        let mut tail = vec![];
+        new.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, encode_frame(&remove()).unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_file_offers_require_the_current_connections_confirmation() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (tx, peers) = async_channel::unbounded();
+        let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
+        let msg = WireMessage::v1(MessageBody::FileClipboardUpdate(
+            deskpane_protocol::FileClipboardUpdate {
+                update_id: "offer".into(),
+                source_device_id: "test".into(),
+                host_seq: None,
+                items: vec![deskpane_protocol::FileClipboardItem {
+                    item_id: 1,
+                    name: "sample.txt".into(),
+                    is_dir: false,
+                    size_bytes: 6,
+                }],
+                total_bytes: 6,
+            },
+        ));
+        // An ordinary text message fences the same FIFO as the file offer.
+        let marker = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "marker".into(),
+            source_device_id: "client".into(),
+            host_seq: None,
+            text: "fixture".into(),
+        }));
+        let assert_silent =
+            async |peer: &mut DuplexStream, grant: &tokio::sync::watch::Receiver<()>| {
+                client.send(msg.clone());
+                client.send_file_clipboard(grant, msg.clone());
+                client.send(marker.clone());
+                assert_eq!(read_message(peer).await.unwrap(), Some(marker.clone()));
+            };
+        let set_state = async |peer: &mut DuplexStream, enabled| {
+            write_message(
+                peer,
+                &WireMessage::v1(MessageBody::FileClipboardState {
+                    revision: 1,
+                    enabled,
+                }),
+            )
+            .await
+            .unwrap();
+            loop {
+                if let HostClientEvent::FileClipboardState(_, grant) = events.recv().await.unwrap()
+                {
+                    assert_eq!(grant.is_some(), enabled);
+                    return grant;
+                }
+            }
+        };
+        let control = WireMessage::v1(MessageBody::ControlState(WireControlState {
+            active: true,
+            reason: "test".into(),
+        }));
+        let mut old = connect(&client, &peers, "old", true).await;
+        client.send(control.clone());
+        assert_eq!(read_message(&mut old).await.unwrap(), Some(control.clone()));
+        let (_tx, unrelated) = tokio::sync::watch::channel(());
+        assert_silent(&mut old, &unrelated).await;
+        set_state(&mut old, false).await;
+        assert_silent(&mut old, &unrelated).await;
+        let first = set_state(&mut old, true).await.unwrap();
+        client.send_file_clipboard(&first, msg.clone());
+        assert_eq!(read_message(&mut old).await.unwrap(), Some(msg.clone()));
+        set_state(&mut old, false).await;
+        assert_silent(&mut old, &first).await;
+        let second = set_state(&mut old, true).await.unwrap();
+        assert_silent(&mut old, &first).await;
+        client.send_file_clipboard(&second, msg.clone());
+        assert_eq!(read_message(&mut old).await.unwrap(), Some(msg.clone()));
+        let mut new = connect(&client, &peers, "new", true).await;
+        client.send(control.clone());
+        assert_eq!(read_message(&mut new).await.unwrap(), Some(control.clone()));
+        let fresh = set_state(&mut new, true).await.unwrap();
+        assert_silent(&mut new, &second).await;
+        let mut legacy = connect(&client, &peers, "legacy", false).await;
+        client.send(control.clone());
+        assert_eq!(read_message(&mut legacy).await.unwrap(), Some(control));
+        assert_silent(&mut legacy, &fresh).await;
+        client.disconnect();
+    })
+    .await
+    .unwrap();
+}

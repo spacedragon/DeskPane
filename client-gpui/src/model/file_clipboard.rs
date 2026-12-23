@@ -18,13 +18,12 @@ use uuid::Uuid;
 #[derive(Debug)]
 pub struct FileClipboardController {
     pub local_device_id: String,
-    pub connected: bool,
-    pub enabled: bool,
-    pub remote_supported: bool,
+    grant: Option<tokio::sync::watch::Receiver<()>>,
     pub last_confirmed_host_seq: u64,
     pub last_synced_at: Option<Instant>,
     /// Latest local file paths announced to the Host.
     pub local_offer_paths: Vec<PathBuf>,
+    pub(crate) local_offer_id: Option<String>,
     /// Latest remote file clipboard offer received from the Host.
     pub remote_offer: Option<FileClipboardUpdate>,
 
@@ -36,12 +35,11 @@ impl FileClipboardController {
     pub fn new(local_device_id: String, initial_change_count: i64) -> Self {
         Self {
             local_device_id,
-            connected: false,
-            enabled: false,
-            remote_supported: false,
+            grant: None,
             last_confirmed_host_seq: 0,
             last_synced_at: None,
             local_offer_paths: Vec::new(),
+            local_offer_id: None,
             remote_offer: None,
             last_observed_change_count: initial_change_count,
             suppressed_change_count: None,
@@ -49,38 +47,23 @@ impl FileClipboardController {
     }
 
     pub fn is_authorized(&self) -> bool {
-        self.connected && self.enabled && self.remote_supported
+        self.grant().is_some()
     }
 
-    pub fn set_session_state(
-        &mut self,
-        connected: bool,
-        clipboard_enabled: bool,
-        remote_supported: bool,
-        current_change_count: i64,
-    ) {
-        self.connected = connected;
-        self.enabled = clipboard_enabled;
-        self.remote_supported = remote_supported;
-        // Never dump pre-existing clipboard contents on connect.
-        self.last_observed_change_count = current_change_count;
-        self.suppressed_change_count = None;
-        if !self.is_authorized() {
-            self.local_offer_paths.clear();
-            self.remote_offer = None;
-        }
-        if !connected {
-            self.last_confirmed_host_seq = 0;
-        }
+    pub(crate) fn grant(&self) -> Option<&tokio::sync::watch::Receiver<()>> {
+        self.grant.as_ref().filter(|rx| rx.has_changed().is_ok())
     }
 
-    pub fn set_enabled(&mut self, enabled: bool, current_change_count: i64) {
-        self.enabled = enabled;
-        self.last_observed_change_count = current_change_count;
-        if !enabled {
-            self.local_offer_paths.clear();
-            self.remote_offer = None;
-        }
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.local_device_id.clone(), 0);
+    }
+
+    /// Each positive confirmation starts a fresh baseline, including a
+    /// replacement grant that arrived before we processed the revocation.
+    pub(crate) fn confirm(&mut self, grant: tokio::sync::watch::Receiver<()>, count: i64) {
+        self.reset();
+        self.grant = Some(grant);
+        self.last_observed_change_count = count;
     }
 
     /// Suppresses echo for the next pasteboard change after writing downloaded remote files.
@@ -112,6 +95,7 @@ impl FileClipboardController {
 
         // A new copy replaces the previous offer, including a plain-text copy.
         self.local_offer_paths.clear();
+        self.local_offer_id = None;
         let paths = read_files()?;
         if paths.is_empty() || paths.len() > FILE_CLIPBOARD_MAX_ITEMS {
             return None;
@@ -151,11 +135,13 @@ impl FileClipboardController {
         }
 
         self.local_offer_paths = safe_paths;
+        let update_id = Uuid::new_v4().to_string();
+        self.local_offer_id = Some(update_id.clone());
         self.last_synced_at = Some(Instant::now());
 
         Some(WireMessage::v1(MessageBody::FileClipboardUpdate(
             FileClipboardUpdate {
-                update_id: Uuid::new_v4().to_string(),
+                update_id,
                 source_device_id: self.local_device_id.clone(),
                 host_seq: None,
                 items,
@@ -201,7 +187,7 @@ impl FileClipboardController {
             }
         };
 
-        if self.connected && ack.applied {
+        if ack.applied {
             Some(WireMessage::v1(MessageBody::FileClipboardAck(ack)))
         } else {
             None
@@ -209,10 +195,9 @@ impl FileClipboardController {
     }
 
     pub fn handle_host_ack(&mut self, ack: &FileClipboardAck) {
-        if ack.reason.as_deref() == Some("file_transfer_revoked") {
-            self.remote_supported = false;
-            self.remote_offer = None;
-            self.local_offer_paths.clear();
+        if !ack.applied {
+            self.reset();
+            return;
         }
         if ack.host_seq > self.last_confirmed_host_seq {
             self.last_confirmed_host_seq = ack.host_seq;
@@ -240,7 +225,8 @@ mod tests {
                 .is_none()
         );
 
-        ctrl.set_session_state(true, true, true, 11);
+        let (_tx, grant) = tokio::sync::watch::channel(());
+        ctrl.confirm(grant, 11);
         // Same change count -> no initial dump.
         assert!(
             ctrl.poll_local_files(11, || Some(vec![file.clone()]))
@@ -266,7 +252,7 @@ mod tests {
                 .is_some()
         );
         // Disabling clears offers immediately.
-        ctrl.set_enabled(false, 14);
+        ctrl.reset();
         assert!(ctrl.local_offer_paths.is_empty());
         assert!(ctrl.remote_offer.is_none());
     }
