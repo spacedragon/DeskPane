@@ -96,23 +96,25 @@ async fn take(runtime: &HostRuntime, hello: &Hello) -> Result<Vec<u8>, Refusal> 
     Ok(jpeg)
 }
 
-/// Returns the display that a session would show first.
+/// Returns the display that a session would show first. Other processes change
+/// the policy too, so this reads what is saved and refuses if it cannot.
 async fn permit(runtime: &HostRuntime, hello: &Hello) -> Result<Option<String>, Refusal> {
-    let display = {
-        let mut st = runtime.state.lock().await;
-        if paired(&mut st, hello).is_none() {
-            return Err((ErrorCode::Unauthorized, "deskpane:invalid_token"));
-        }
-        let closed = runtime.panel_closed.as_ref().is_some_and(|closed| *closed.borrow());
-        if closed || !st.control_enabled {
-            return Err((ErrorCode::ControlDisabled, "host_paused"));
-        }
-        st.selected_display_id.clone()
-    };
     if runtime.active_session_client_id.lock().await.is_some() {
         return Err((ErrorCode::SessionBusy, "deskpane:control_busy"));
     }
-    Ok(display)
+    let mut st = runtime.state.lock().await;
+    if let Err(e) = runtime.refresh_state(&mut st) {
+        tracing::warn!("cannot read the saved pairings: {e}");
+        return Err((ErrorCode::Unauthorized, "deskpane:pairing_verification_failed"));
+    }
+    if paired(&mut st, hello).is_none() {
+        return Err((ErrorCode::Unauthorized, "deskpane:invalid_token"));
+    }
+    let closed = runtime.panel_closed.as_ref().is_some_and(|closed| *closed.borrow());
+    if closed || !st.control_enabled {
+        return Err((ErrorCode::ControlDisabled, "host_paused"));
+    }
+    Ok(st.selected_display_id.clone())
 }
 
 fn encode(picture: &RgbImage) -> Result<Vec<u8>, String> {
@@ -133,7 +135,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{HostStore, PairedClient},
-        desktop::mock::MockDesktopBackend,
+        desktop::mock::{MockDesktopBackend, StillSource},
         session::handle_connection,
     };
     use deskpane_protocol::{read_message, Capabilities, SessionRequest};
@@ -150,7 +152,7 @@ mod tests {
     }
 
     impl Host {
-        fn new(still: Option<Result<RgbImage, String>>) -> Self {
+        fn new(still: Option<StillSource>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = HostStore::new(dir.path()).unwrap();
             let mut state = store.load_state().unwrap();
@@ -208,7 +210,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_picture_without_a_session_and_not_again_at_once() {
-        let host = Host::new(Some(Ok(picture())));
+        let host = Host::new(Some(Box::new(|| Ok(picture()))));
         let MessageBody::DesktopSnapshot(snapshot) = host.ask("token").await else {
             panic!("no picture");
         };
@@ -222,7 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_whatever_opening_the_desktop_would_refuse() {
-        let host = Host::new(Some(Ok(picture())));
+        let host = Host::new(Some(Box::new(|| Ok(picture()))));
         assert_eq!(host.refused("other").await, ErrorCode::Unauthorized);
         *host.runtime.active_session_client_id.lock().await = Some("somebody".into());
         assert_eq!(host.refused("token").await, ErrorCode::SessionBusy);
@@ -238,10 +240,55 @@ mod tests {
 
     #[tokio::test]
     async fn a_locked_or_unsupported_desktop_sends_no_picture() {
-        let locked = Host::new(Some(Err("locked".into())));
+        let locked = Host::new(Some(Box::new(|| Err("locked".into()))));
         assert_eq!(locked.refused("token").await, ErrorCode::SnapshotUnavailable);
         let unsupported = Host::new(None);
         assert_eq!(unsupported.refused("token").await, ErrorCode::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn a_policy_changed_elsewhere_during_the_capture_holds_the_picture_back() {
+        type Change = fn(&HostStore);
+        let changes: [(Change, &str); 3] = [
+            (
+                |store| {
+                    let revoke = |st: &mut crate::config::HostState| {
+                        st.paired_clients.clear();
+                        Some(())
+                    };
+                    store.update_state(revoke).unwrap();
+                },
+                "deskpane:invalid_token",
+            ),
+            (
+                |store| {
+                    let pause = |st: &mut crate::config::HostState| {
+                        st.control_enabled = false;
+                        Some(())
+                    };
+                    store.update_state(pause).unwrap();
+                },
+                "host_paused",
+            ),
+            (
+                |store| std::fs::write(store.dir().join("host_state.json"), b"{").unwrap(),
+                "deskpane:pairing_verification_failed",
+            ),
+        ];
+        for (change, expected) in changes {
+            let host = Host::new(None);
+            // Another process: this Host is not told about the change.
+            let store = HostStore::new(host.runtime.store.dir()).unwrap();
+            let source: StillSource = Box::new(move || {
+                change(&store);
+                Ok(picture())
+            });
+            *host.desktop.still.lock().unwrap() = Some(source);
+            match host.ask("token").await {
+                MessageBody::Error(e) => assert_eq!(e.message, expected),
+                other => panic!("released: {other:?}"),
+            }
+        }
     }
 
     #[test]

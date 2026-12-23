@@ -34,6 +34,14 @@ pub struct Target {
     pub hint: Option<String>,
 }
 
+impl Target {
+    /// Where the check looks for a QUIC Host: the saved address and what the
+    /// same key announced since. Dial it with the paired key pinned.
+    pub fn address(&self) -> Option<String> {
+        route(self).map(|addr| format!("{PREFIX}{}", deskpane_iroh::EndpointTicket::new(addr)))
+    }
+}
+
 /// Announcements only add addresses. They cannot name another key or a relay.
 fn route(target: &Target) -> Option<EndpointAddr> {
     let mut addr = parse_ticket(target.host.address.strip_prefix(PREFIX)?).ok()?;

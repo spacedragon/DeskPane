@@ -30,18 +30,34 @@ enum State {
     Done,
 }
 
+#[derive(Debug)]
+struct Period {
+    state: State,
+    /// False while this computer cannot tell. Nothing is asked meanwhile.
+    certain: bool,
+}
+
 /// The Hosts that are online, each with the state of its picture.
 #[derive(Debug, Default)]
 pub struct OnlineSnapshots {
-    hosts: HashMap<String, State>,
+    hosts: HashMap<String, Period>,
     last_request: u64,
 }
 
 impl OnlineSnapshots {
     /// Repeating this while the Host stays online changes nothing.
     pub fn online(&mut self, host_id: &str, now: Instant) {
-        if !self.hosts.contains_key(host_id) {
-            self.renew(host_id, now);
+        match self.hosts.get_mut(host_id) {
+            Some(period) => period.certain = true,
+            None => self.renew(host_id, now),
+        }
+    }
+
+    /// This computer could not ask. That says nothing about the Host, so its
+    /// online period and the pause after a failure go on.
+    pub fn uncertain(&mut self, host_id: &str) {
+        if let Some(period) = self.hosts.get_mut(host_id) {
+            period.certain = false;
         }
     }
 
@@ -52,35 +68,38 @@ impl OnlineSnapshots {
 
     /// Asks again although the Host stayed online, after pairing it anew.
     pub fn renew(&mut self, host_id: &str, now: Instant) {
-        let wanted = State::Wanted { at: now, failures: 0 };
-        self.hosts.insert(host_id.to_owned(), wanted);
+        let period = Period {
+            state: State::Wanted { at: now, failures: 0 },
+            certain: true,
+        };
+        self.hosts.insert(host_id.to_owned(), period);
     }
 
     /// Voids every request and starts over with the Hosts that are online.
     pub fn restart(&mut self, now: Instant) {
-        for state in self.hosts.values_mut() {
-            *state = State::Wanted { at: now, failures: 0 };
+        for period in self.hosts.values_mut() {
+            period.state = State::Wanted { at: now, failures: 0 };
         }
     }
 
     /// A session left a newer picture than any request could bring.
     pub fn satisfied(&mut self, host_id: &str) {
-        if let Some(state) = self.hosts.get_mut(host_id) {
-            *state = State::Done;
+        if let Some(period) = self.hosts.get_mut(host_id) {
+            period.state = State::Done;
         }
     }
 
     pub fn due(&self, now: Instant) -> Vec<String> {
         self.hosts
             .iter()
-            .filter(|(_, state)| matches!(state, State::Wanted { at, .. } if *at <= now))
+            .filter(|(_, p)| p.certain && matches!(p.state, State::Wanted { at, .. } if at <= now))
             .map(|(id, _)| id.clone())
             .collect()
     }
 
     /// Returns the number that the answer has to name.
     pub fn ask(&mut self, host_id: &str) -> Option<u64> {
-        let state = self.hosts.get_mut(host_id)?;
+        let state = &mut self.hosts.get_mut(host_id)?.state;
         let State::Wanted { failures, .. } = *state else {
             return None;
         };
@@ -92,7 +111,7 @@ impl OnlineSnapshots {
 
     /// Whether the answer still counts. Anything else must be thrown away.
     pub fn answered(&mut self, host_id: &str, request: u64, outcome: Outcome, now: Instant) -> bool {
-        let Some(state) = self.hosts.get_mut(host_id) else {
+        let Some(Period { state, .. }) = self.hosts.get_mut(host_id) else {
             return false;
         };
         let State::Asked { request: current, failures } = *state else {
@@ -182,6 +201,30 @@ mod tests {
         let request = s.ask("a").unwrap();
         assert!(s.answered("a", request, Outcome::Unsupported, now));
         assert!(s.due(now + Duration::from_secs(86_400)).is_empty());
+    }
+
+    #[test]
+    fn not_knowing_neither_ends_the_period_nor_the_pause() {
+        let (mut s, now) = (OnlineSnapshots::default(), Instant::now());
+        s.online("a", now);
+        let request = s.ask("a").unwrap();
+        assert!(s.answered("a", request, Outcome::Unavailable, now));
+        s.uncertain("a");
+        s.online("a", now);
+        assert!(s.due(now + RETRY[0] / 2).is_empty(), "still pausing");
+        s.uncertain("a");
+        assert!(s.due(now + RETRY[0]).is_empty(), "nobody to ask");
+        s.online("a", now + RETRY[0]);
+        assert_eq!(s.due(now + RETRY[0]), ["a"]);
+
+        let request = s.ask("a").unwrap();
+        s.uncertain("a");
+        assert!(s.answered("a", request, Outcome::Taken, now));
+        s.online("a", now);
+        assert!(s.due(now + Duration::from_secs(86_400)).is_empty());
+        // Unknown before it was ever online starts nothing.
+        s.uncertain("b");
+        assert!(s.due(now).is_empty());
     }
 
     #[test]

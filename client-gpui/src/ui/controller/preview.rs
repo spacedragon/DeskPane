@@ -12,6 +12,7 @@ use crate::transport::{
 };
 use gpui_kit::{App, Context, RenderImage};
 use std::{
+    collections::{BTreeSet, HashMap},
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,18 +24,22 @@ pub(super) struct LastPictures {
     /// Replaced pictures, still in the image atlas of each window.
     replaced: Vec<Arc<RenderImage>>,
     online: OnlineSnapshots,
+    /// Where the last check found each Host, if it speaks QUIC.
+    routes: HashMap<String, String>,
 }
 
 impl LastPictures {
-    pub(super) fn open(hosts: &[PairedHostRecord]) -> Self {
+    pub(super) fn open(hosts: &[PairedHostRecord], withdrawn: BTreeSet<String>) -> Self {
         let dir = crate::platform::profile_dir().join("last_pictures");
-        let store = LastPictureStore::new(dir);
+        let mut store = LastPictureStore::new(dir, withdrawn);
+        store.clean();
         store.retain(hosts.iter().map(|h| h.host_id.as_str()));
         Self {
             store,
             shown: None,
             replaced: Vec::new(),
             online: OnlineSnapshots::default(),
+            routes: HashMap::new(),
         }
     }
 
@@ -92,7 +97,22 @@ impl AppController {
 
     pub(super) fn forget_last_picture(&mut self, host_id: &str) {
         self.pictures.store.remove(host_id);
+        self.save_withdrawn_pictures();
         self.load_last_picture();
+    }
+
+    /// So that a picture that could not be deleted stays hidden next time.
+    pub(super) fn save_withdrawn_pictures(&mut self) {
+        let withdrawn = self.pictures.store.withdrawn();
+        if self.prefs.withdrawn_pictures == *withdrawn {
+            return;
+        }
+        let saved = self
+            .prefs_store
+            .update(&mut self.prefs, |prefs| prefs.withdrawn_pictures = withdrawn.clone());
+        if let Err(error) = saved {
+            tracing::warn!(%error, "could not save which pictures are withdrawn");
+        }
     }
 
     /// Call while the session still runs. Anything the Host has not confirmed
@@ -134,17 +154,27 @@ impl AppController {
     }
 
     /// May be repeated: only the first time after `host_offline` counts.
-    pub(in crate::ui) fn host_online(&mut self, host_id: &str) {
+    pub(in crate::ui) fn host_online(&mut self, host_id: &str, route: Option<String>) {
+        if let Some(route) = route {
+            self.pictures.routes.insert(host_id.to_owned(), route);
+        }
         self.pictures.online.online(host_id, Instant::now());
     }
 
     pub(in crate::ui) fn host_offline(&mut self, host_id: &str) {
         self.pictures.online.offline(host_id);
+        self.pictures.routes.remove(host_id);
+    }
+
+    pub(in crate::ui) fn host_uncertain(&mut self, host_id: &str) {
+        self.pictures.online.uncertain(host_id);
     }
 
     /// It has just answered, so it is online.
     pub(super) fn host_paired(&mut self, host_id: &str, cx: &mut Context<Self>) {
         self.pictures.online.renew(host_id, Instant::now());
+        // Pairing has just used the saved address.
+        self.pictures.routes.remove(host_id);
         self.take_snapshots(cx);
     }
 
@@ -156,6 +186,8 @@ impl AppController {
 
     /// Asks every Host that is due. A session keeps its own picture at its end.
     pub(in crate::ui) fn take_snapshots(&mut self, cx: &mut Context<Self>) {
+        self.pictures.store.clean();
+        self.save_withdrawn_pictures();
         if self.prefs.skip_last_picture {
             return;
         }
@@ -167,12 +199,17 @@ impl AppController {
                 self.host_offline(&host_id);
                 continue;
             };
+            let mut record = record.clone();
+            if let Some(route) = self.pictures.routes.get(&host_id) {
+                // The key stays pinned, whatever was announced.
+                record.address.clone_from(route);
+            }
             let Some(request) = self.pictures.online.ask(&host_id) else {
                 continue;
             };
             let answer = shared_runtime().spawn(snapshot::fetch(
                 self.host_client.transport(),
-                record.clone(),
+                record,
                 self.store_data.client_id.clone(),
                 self.store_data.client_name.clone(),
             ));

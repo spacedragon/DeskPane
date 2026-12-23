@@ -290,12 +290,17 @@ impl MainWindowView {
                 hint: hints.get(&h.cert_fingerprint).cloned(),
             })
             .collect();
-        self.controller.update(cx, |ctrl, _| online.iter().for_each(|id| ctrl.host_online(id)));
+        self.controller.update(cx, |ctrl, _| online.iter().for_each(|id| ctrl.host_online(id, None)));
         self.presence.checked = Some(SystemTime::now());
         self.presence.again = false;
         if targets.is_empty() {
             return;
         }
+        // A device found at a new address is asked for its picture there.
+        let routes: HashMap<_, _> = targets
+            .iter()
+            .filter_map(|t| Some((t.host.host_id.clone(), t.address()?)))
+            .collect();
         self.presence.checking = true;
         let (tx, rx) = async_channel::unbounded();
         shared_runtime().spawn(presence::check(targets, move |host, reach| {
@@ -307,8 +312,9 @@ impl MainWindowView {
                     let shown = view.presence.answers.record(host.clone(), reach);
                     view.controller.update(cx, |ctrl, cx| {
                         match shown {
-                            Reach::Online => ctrl.host_online(&host),
-                            Reach::NotFound | Reach::Unknown => ctrl.host_offline(&host),
+                            Reach::Online => ctrl.host_online(&host, routes.get(&host).cloned()),
+                            Reach::NotFound => ctrl.host_offline(&host),
+                            Reach::Unknown => ctrl.host_uncertain(&host),
                         }
                         ctrl.take_snapshots(cx);
                     });

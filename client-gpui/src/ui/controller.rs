@@ -302,7 +302,7 @@ impl AppController {
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
 
-        let pictures = preview::LastPictures::open(&store_data.hosts);
+        let pictures = preview::LastPictures::open(&store_data.hosts, saved_prefs.withdrawn_pictures.clone());
         let mut controller = Self {
             bridge,
             shared_video,

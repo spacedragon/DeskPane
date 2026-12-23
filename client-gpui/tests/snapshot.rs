@@ -6,7 +6,8 @@ use std::sync::Arc;
 use deskpane_gpui::{
     model::{last_picture, store::PairedHostRecord},
     transport::{
-        DeskPaneTransport,
+        DeskPaneTransport, IrohTransport,
+        presence::Target,
         snapshot::{SnapshotError, fetch},
     },
 };
@@ -14,6 +15,7 @@ use deskpane_host::{
     desktop::mock::MockDesktopBackend,
     local::{ForegroundHost, ForegroundOptions, Request},
 };
+use deskpane_iroh::{EndpointAddr, EndpointTicket, parse_ticket};
 
 #[path = "support/pair.rs"]
 mod pairing;
@@ -60,11 +62,12 @@ fn a_paired_device_gets_one_picture_and_never_looks_like_a_visitor() {
     let first = pair("first");
     assert_eq!(ask(&first), Err(SnapshotError::Unsupported), "no pictures here");
 
-    *desktop.still.lock().unwrap() = Some(Err("locked".into()));
+    *desktop.still.lock().unwrap() = Some(Box::new(|| Err("locked".into())));
     assert_eq!(ask(&first), Err(SnapshotError::Unavailable), "locked");
 
-    let picture = image::RgbImage::from_fn(960, 540, |x, y| image::Rgb([x as u8, y as u8, 90]));
-    *desktop.still.lock().unwrap() = Some(Ok(picture));
+    *desktop.still.lock().unwrap() = Some(Box::new(|| {
+        Ok(image::RgbImage::from_fn(960, 540, |x, y| image::Rgb([x as u8, y as u8, 90])))
+    }));
     let second = pair("second");
     let jpeg = ask(&second).expect("a picture");
     assert_eq!(last_picture::decode(&jpeg).unwrap().dimensions(), (960, 540));
@@ -73,6 +76,27 @@ fn a_paired_device_gets_one_picture_and_never_looks_like_a_visitor() {
     let (mut record, transport) = pair("third");
     record.auth_token = "withdrawn".into();
     assert_eq!(ask(&(record, transport)), Err(SnapshotError::Revoked));
+
+    // The Host moved: nothing answers at the saved address any more, but the
+    // same key announces another one.
+    let (moved, transport) = pair("fourth");
+    drop(transport);
+    let ticket = moved.address.strip_prefix("iroh:").unwrap().to_owned();
+    let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let old = EndpointAddr::new(parse_ticket(&ticket).unwrap().id)
+        .with_ip_addr(gone.local_addr().unwrap());
+    let mut target = Target {
+        host: PairedHostRecord {
+            address: format!("iroh:{}", EndpointTicket::new(old)),
+            ..moved
+        },
+        hint: None,
+    };
+    let fresh = || Arc::new(DeskPaneTransport(IrohTransport::new(dir.path().join("fourth.key"))));
+    assert_eq!(ask(&(target.host.clone(), fresh())), Err(SnapshotError::Unavailable));
+    target.hint = Some(ticket);
+    target.host.address = target.address().unwrap();
+    assert!(ask(&(target.host, fresh())).is_ok(), "at the announced address");
 
     drop(host);
     assert_eq!(request(&first), Err(SnapshotError::Unavailable));

@@ -3,6 +3,7 @@
 
 use image::{ImageFormat, ImageReader, RgbImage, codecs::jpeg::JpegEncoder};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Cursor, Write as _},
     path::PathBuf,
@@ -13,11 +14,19 @@ const MAX_BYTES: u64 = 2 << 20;
 
 pub struct LastPictureStore {
     dir: PathBuf,
+    /// Hosts whose picture must not be shown but could not be deleted yet.
+    withdrawn: BTreeSet<String>,
 }
 
 impl LastPictureStore {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    /// `withdrawn` is what the store before a restart returned.
+    pub fn new(dir: PathBuf, withdrawn: BTreeSet<String>) -> Self {
+        Self { dir, withdrawn }
+    }
+
+    /// To be saved outside of the picture folder, which may be the problem.
+    pub fn withdrawn(&self) -> &BTreeSet<String> {
+        &self.withdrawn
     }
 
     /// Host IDs come from other computers. Never use one as a file name.
@@ -26,7 +35,7 @@ impl LastPictureStore {
         self.dir.join(format!("{name}.jpg"))
     }
 
-    pub fn save(&self, host_id: &str, picture: &RgbImage) -> io::Result<()> {
+    pub fn save(&mut self, host_id: &str, picture: &RgbImage) -> io::Result<()> {
         let mut bytes = Vec::new();
         JpegEncoder::new_with_quality(&mut bytes, 80)
             .encode_image(picture)
@@ -34,7 +43,7 @@ impl LastPictureStore {
         self.save_jpeg(host_id, &bytes)
     }
 
-    pub fn save_jpeg(&self, host_id: &str, bytes: &[u8]) -> io::Result<()> {
+    pub fn save_jpeg(&mut self, host_id: &str, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         // On Windows the user's local application data already grants access to
         // nobody but this user, the system and administrators.
@@ -47,10 +56,15 @@ impl LastPictureStore {
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
         file.write_all(bytes)?;
         file.persist(self.path(host_id)).map_err(|e| e.error)?;
+        // The old picture is gone.
+        self.withdrawn.remove(host_id);
         Ok(())
     }
 
     pub fn load(&self, host_id: &str) -> Option<(RgbImage, SystemTime)> {
+        if self.withdrawn.contains(host_id) {
+            return None;
+        }
         let path = self.path(host_id);
         let meta = fs::symlink_metadata(&path).ok()?;
         if !meta.is_file() || meta.len() > MAX_BYTES {
@@ -59,8 +73,17 @@ impl LastPictureStore {
         Some((decode(&fs::read(path).ok()?)?, meta.modified().ok()?))
     }
 
-    pub fn remove(&self, host_id: &str) {
-        remove(self.path(host_id));
+    /// The picture is out of use from now on, even if its file stays.
+    pub fn remove(&mut self, host_id: &str) {
+        self.withdrawn.insert(host_id.to_owned());
+        self.clean();
+    }
+
+    /// Tries again to delete what could not be deleted.
+    pub fn clean(&mut self) {
+        let mut withdrawn = std::mem::take(&mut self.withdrawn);
+        withdrawn.retain(|id| !remove(self.path(id)));
+        self.withdrawn = withdrawn;
     }
 
     /// Deletes every picture whose Host is not in `hosts`.
@@ -84,11 +107,14 @@ pub fn decode(jpeg: &[u8]) -> Option<RgbImage> {
     Some(reader.decode().ok()?.into_rgb8())
 }
 
-fn remove(path: PathBuf) {
-    if let Err(error) = fs::remove_file(&path)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(%error, "could not delete a saved picture");
+/// Whether the file is gone.
+fn remove(path: PathBuf) -> bool {
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            tracing::debug!(%error, "could not delete a saved picture");
+            false
+        }
+        _ => true,
     }
 }
 
@@ -103,12 +129,13 @@ mod tests {
     #[test]
     fn one_private_picture_per_host_until_it_is_removed() {
         let profile = tempfile::tempdir().unwrap();
-        let store = LastPictureStore::new(profile.path().join("previews"));
+        let mut store = LastPictureStore::new(profile.path().join("previews"), BTreeSet::new());
         assert!(store.load("a").is_none());
         store.save("a", &picture(10)).unwrap();
         store.save("../../b", &picture(200)).unwrap();
         store.save("a", &picture(90)).unwrap();
-        let files = || fs::read_dir(&store.dir).unwrap().flatten().collect::<Vec<_>>();
+        let folder = store.dir.clone();
+        let files = || fs::read_dir(&folder).unwrap().flatten().collect::<Vec<_>>();
         assert_eq!(files().len(), 2);
         #[cfg(unix)]
         {
@@ -138,7 +165,7 @@ mod tests {
     #[test]
     fn a_failed_replacement_leaves_no_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
-        let store = LastPictureStore::new(dir.path().into());
+        let mut store = LastPictureStore::new(dir.path().into(), BTreeSet::new());
         // No system replaces a directory with a file.
         let blocked = store.path("a");
         fs::create_dir(&blocked).unwrap();
@@ -148,14 +175,40 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[test]
+    fn a_withdrawn_picture_stays_hidden_across_restarts_until_it_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = LastPictureStore::new(dir.path().into(), BTreeSet::new());
+        store.save("a", &picture(10)).unwrap();
+        // No system deletes a directory as a file.
+        let (path, aside) = (store.path("a"), dir.path().join("aside"));
+        fs::rename(&path, &aside).unwrap();
+        fs::create_dir(&path).unwrap();
+        store.remove("a");
+        assert!(store.withdrawn().contains("a"));
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+        assert!(store.load("a").is_none(), "the file is back but withdrawn");
+
+        let mut store = LastPictureStore::new(dir.path().into(), store.withdrawn().clone());
+        assert!(path.exists() && store.load("a").is_none(), "after a restart");
+        store.clean();
+        assert!(!path.exists() && store.withdrawn().is_empty());
+
+        // A picture from a new pairing replaces a withdrawn one.
+        store.withdrawn.insert("a".into());
+        store.save("a", &picture(90)).unwrap();
+        assert!(store.load("a").is_some() && store.withdrawn().is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_picture_in_use_stays_whole_and_is_replaced_later() {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_SHARE_READ: u32 = 1;
         let dir = tempfile::tempdir().unwrap();
-        let store = LastPictureStore::new(dir.path().into());
-        let shade = || store.load("a").unwrap().0.get_pixel(5, 5).0[0];
+        let mut store = LastPictureStore::new(dir.path().into(), BTreeSet::new());
+        let shade = |store: &LastPictureStore| store.load("a").unwrap().0.get_pixel(5, 5).0[0];
         store.save("a", &picture(10)).unwrap();
         // Others may read it, but neither replace nor delete it.
         let reader = fs::OpenOptions::new()
@@ -164,18 +217,18 @@ mod tests {
             .open(store.path("a"))
             .unwrap();
         assert!(store.save("a", &picture(90)).is_err());
-        assert!(shade().abs_diff(10) < 3);
+        assert!(shade(&store).abs_diff(10) < 3);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         drop(reader);
         store.save("a", &picture(90)).unwrap();
-        assert!(shade().abs_diff(90) < 3);
+        assert!(shade(&store).abs_diff(90) < 3);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
     fn damaged_files_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        let store = LastPictureStore::new(dir.path().into());
+        let store = LastPictureStore::new(dir.path().into(), BTreeSet::new());
         for bytes in [vec![], b"not a picture".to_vec(), vec![0xff; MAX_BYTES as usize + 1]] {
             fs::write(store.path("a"), bytes).unwrap();
             assert!(store.load("a").is_none());

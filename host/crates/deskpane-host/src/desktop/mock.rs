@@ -24,6 +24,9 @@ pub enum RecordedInput {
     },
 }
 
+/// Runs for every picture, so that a test can act during the capture.
+pub type StillSource = Box<dyn Fn() -> Result<image::RgbImage, String> + Send>;
+
 /// Deterministic in-memory desktop backend for automated tests and macOS loopback smoke tests.
 pub struct MockDesktopBackend {
     displays: Mutex<Vec<DisplayInfo>>,
@@ -34,7 +37,7 @@ pub struct MockDesktopBackend {
     clipboard_files_tx: broadcast::Sender<Vec<PathBuf>>,
     wakes: std::sync::atomic::AtomicUsize,
     /// What `still` returns. Without one, pictures are not supported.
-    pub still: Mutex<Option<Result<image::RgbImage, String>>>,
+    pub still: Mutex<Option<StillSource>>,
 }
 
 impl Default for MockDesktopBackend {
@@ -127,7 +130,7 @@ impl DesktopBackend for MockDesktopBackend {
     }
 
     fn still(&self, _display_id: &str, _max_side: u32) -> Result<image::RgbImage, String> {
-        self.still.lock().unwrap().clone().expect("supported")
+        self.still.lock().unwrap().as_ref().expect("supported")()
     }
 
     fn wake_displays(&self) {
