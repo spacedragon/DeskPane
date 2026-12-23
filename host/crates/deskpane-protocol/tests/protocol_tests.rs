@@ -63,13 +63,9 @@ fn clipboard_limit_enforced() {
         text: "a".repeat(MAX_CLIPBOARD_TEXT_BYTES),
     }));
     assert!(encode_frame(&ok).is_ok());
-    assert!(deskpane_protocol::clipboard_text_fits_frame(
-        &"a".repeat(MAX_CLIPBOARD_TEXT_BYTES)
-    ));
 
     // Chinese + emoji surrogate/ZWJ payloads fit within limits and round-trip losslessly.
     let unicode = "简体中文 / 繁體中文 / 😀🚀🎉👍🏽👨‍👩‍👧‍👦🇨🇳\r\n第二行".to_string();
-    assert!(deskpane_protocol::clipboard_text_fits_frame(&unicode));
     let unicode_msg = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
         update_id: "u-unicode".into(),
         source_device_id: "mac-1".into(),
@@ -81,11 +77,30 @@ fn clipboard_limit_enforced() {
         unicode_msg
     );
 
-    // Heavily JSON-escaped text (< 64 KiB UTF-8, > 128 KiB JSON frame) is rejected up front
-    // before it can ever fail `encode_frame` and drop a live session.
-    let heavy_escape = "\u{0001}".repeat(25_000);
-    assert!(heavy_escape.len() < MAX_CLIPBOARD_TEXT_BYTES);
-    assert!(!deskpane_protocol::clipboard_text_fits_frame(&heavy_escape));
+    // Escaping can push text within 64 KiB past the frame limit. The answer must match
+    // what the wire takes, to the byte and with the real identifiers.
+    for source in ["m".to_string(), "mac-client-\u{1}".repeat(40)] {
+        for (unit, encoded_len) in [("\u{1}", 6), ("\"", 2), ("\n", 2)] {
+            let mut update = ClipboardUpdate {
+                update_id: "0b1f6a52-7c1e-4f0e-9b59-0d3f5b2f8f11".into(),
+                source_device_id: source.clone(),
+                host_seq: Some(u64::MAX),
+                text: String::new(),
+            };
+            let frame_len = |u: &ClipboardUpdate| {
+                serde_json::to_vec(&WireMessage::v1(MessageBody::ClipboardUpdate(u.clone()))).unwrap().len()
+            };
+            let room = MAX_FRAME_BYTES - frame_len(&update);
+            update.text = unit.repeat(room / encoded_len) + &"a".repeat(room % encoded_len);
+            assert_eq!(frame_len(&update), MAX_FRAME_BYTES);
+            assert!(update.text.len() <= MAX_CLIPBOARD_TEXT_BYTES);
+            assert!(deskpane_protocol::clipboard_update_fits_frame(&update));
+            let msg = WireMessage::v1(MessageBody::ClipboardUpdate(update.clone()));
+            assert_eq!(decode_frame(&encode_frame(&msg).unwrap()).unwrap(), msg);
+            update.text.push('a');
+            assert!(!deskpane_protocol::clipboard_update_fits_frame(&update));
+        }
+    }
 
     let too_big = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
         update_id: "u2".into(),

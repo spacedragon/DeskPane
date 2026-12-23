@@ -1154,6 +1154,25 @@ fn self_write_filtered_backend_and_ttl_expiry_never_suppress_genuine_local_recop
     assert_eq!(after_ttl.text, "A");
 }
 
+#[test]
+fn copying_the_same_host_text_again_is_a_new_copy_but_repeated_notifications_are_not() {
+    use deskpane_host::clipboard::ECHO_SUPPRESSION_TTL;
+
+    for filters in [false, true] {
+        let mut coord = ClipboardCoordinator::with_self_write_filter(filters);
+        let t0 = Instant::now();
+        let mut copy = |text: &str, at| coord.handle_local_change_at("host", text.into(), true, t0 + at);
+        assert!(copy("A 中文", Duration::ZERO).is_some());
+        assert!(copy("A 中文", Duration::from_millis(50)).is_none());
+        // The Client may have copied something since that it could not send.
+        assert!(copy("A 中文", ECHO_SUPPRESSION_TTL).is_some());
+        // Text too large for a frame still replaced the clipboard here.
+        let after = ECHO_SUPPRESSION_TTL + Duration::from_millis(10);
+        assert!(copy(&"\u{1}".repeat(25_000), after).is_none());
+        assert!(copy("A 中文", after * 2 - ECHO_SUPPRESSION_TTL).is_some());
+    }
+}
+
 #[tokio::test]
 async fn queued_local_text_and_file_events_never_cross_control_pause_or_revocation_boundaries() {
     let dir = TempDir::new().unwrap();

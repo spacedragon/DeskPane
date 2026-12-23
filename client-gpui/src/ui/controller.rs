@@ -1549,6 +1549,7 @@ impl AppController {
                     if let Some(update) = routed.clipboard {
                         self.send_clipboard_text(update);
                     }
+                    self.report_rejected_copy();
                     match routed.decision {
                         PasteKeyDecision::SendNow(out) => self.host_client.send_batch(out),
                         PasteKeyDecision::Armed => self.arm_paste_barrier_timer(_cx),
@@ -1936,17 +1937,7 @@ impl AppController {
                 } else if let Some(reason) = ack.reason.as_deref()
                     && !matches!(reason, "clipboard_sync_disabled" | "echo_ignored" | "stale_sequence")
                 {
-                    let should_toast = self
-                        .last_clipboard_notice
-                        .as_ref()
-                        .is_none_or(|(prev, at)| prev != reason || at.elapsed() >= Duration::from_secs(5));
-                    if should_toast {
-                        self.last_clipboard_notice = Some((reason.to_owned(), Instant::now()));
-                        self.push_session_toast(
-                            NoticeLevel::Warning,
-                            tr::peer_message(reason).to_owned(),
-                        );
-                    }
+                    self.push_clipboard_notice(reason);
                 }
             }
             HostClientEvent::FileClipboardState(id, grant) => {
@@ -1966,6 +1957,8 @@ impl AppController {
                     return;
                 }
                 if let Some(ack_msg) = self.file_clipboard_controller.handle_remote_update(&update) {
+                    // The Host clipboard holds these files now, so pasting them there is fine.
+                    self.clipboard_controller.forget_unsynced_copy();
                     if let Some(grant) = self.file_clipboard_controller.grant() {
                         self.host_client.send_file_clipboard(grant, ack_msg);
                     }
@@ -3581,6 +3574,24 @@ impl AppController {
             .poll_local_change(count, NativeBridge::clipboard_read_for_sync)
         {
             self.send_clipboard_text(msg);
+        }
+        self.report_rejected_copy();
+    }
+
+    fn report_rejected_copy(&mut self) {
+        if let Some(reason) = self.clipboard_controller.take_rejection_notice() {
+            self.push_clipboard_notice(reason);
+        }
+    }
+
+    fn push_clipboard_notice(&mut self, reason: &str) {
+        let recent = self
+            .last_clipboard_notice
+            .as_ref()
+            .is_some_and(|(prev, at)| prev == reason && at.elapsed() < Duration::from_secs(5));
+        if !recent {
+            self.last_clipboard_notice = Some((reason.to_owned(), Instant::now()));
+            self.push_session_toast(NoticeLevel::Warning, tr::peer_message(reason).to_owned());
         }
     }
 

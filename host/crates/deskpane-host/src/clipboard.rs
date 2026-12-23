@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use deskpane_protocol::{
-    clipboard_text_fits_frame, clipboard_update_fits_frame, ClipboardAck, ClipboardUpdate,
+    clipboard_update_fits_frame, ClipboardAck, ClipboardUpdate, MAX_CLIPBOARD_TEXT_BYTES,
 };
 use uuid::Uuid;
 
@@ -41,7 +41,9 @@ pub struct ClipboardCoordinator {
     filters_self_writes: bool,
     /// Pending OS echo notifications expected from remote writes in FIFO order.
     pending_echoes: VecDeque<PendingEcho>,
-    last_broadcast_text: Option<String>,
+    /// Text both sides last agreed on, and when. One copy can cause several OS
+    /// notifications in a row, but the same text later is a copy of its own.
+    last_broadcast_text: Option<(String, Instant)>,
 }
 
 impl ClipboardCoordinator {
@@ -75,7 +77,8 @@ impl ClipboardCoordinator {
             });
         }
 
-        if !clipboard_update_fits_frame(update) {
+        // It arrived in a frame, so only the limit of the text itself is left to check.
+        if update.text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Err(ClipboardAck {
                 update_id: update.update_id.clone(),
                 host_seq: self.host_seq,
@@ -119,7 +122,7 @@ impl ClipboardCoordinator {
         match write_result {
             Ok(()) => {
                 self.host_seq += 1;
-                self.last_broadcast_text = Some(update.text.clone());
+                self.last_broadcast_text = Some((update.text.clone(), Instant::now()));
                 ClipboardAck {
                     update_id: update.update_id.clone(),
                     host_seq: self.host_seq,
@@ -197,12 +200,10 @@ impl ClipboardCoordinator {
             return None;
         }
 
-        if !clipboard_text_fits_frame(&text) {
-            return None;
-        }
-
         // Ignore duplicate OS notifications with identical content.
-        if self.last_broadcast_text.as_deref() == Some(text.as_str()) {
+        if self.last_broadcast_text.as_ref().is_some_and(|(last, at)| {
+            *last == text && now.saturating_duration_since(*at) < ECHO_SUPPRESSION_TTL
+        }) {
             return None;
         }
 
@@ -213,11 +214,12 @@ impl ClipboardCoordinator {
             text: text.clone(),
         };
         if !clipboard_update_fits_frame(&update) {
+            self.last_broadcast_text = None;
             return None;
         }
 
         self.host_seq += 1;
-        self.last_broadcast_text = Some(text);
+        self.last_broadcast_text = Some((text, now));
         Some(update)
     }
 

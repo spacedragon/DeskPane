@@ -1,6 +1,6 @@
 use super::*;
 use crate::service_clipboard::ServiceClipboard;
-use deskpane_protocol::{clipboard_text_fits_frame, MAX_CLIPBOARD_TEXT_BYTES};
+use deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES;
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -28,11 +28,7 @@ pub(super) fn notify_changed() {
 async fn send(pipe: &mut (impl AsyncWriteExt + Unpin), text: Option<&str>) -> Result<()> {
     match text {
         None => pipe.write_u32(u32::MAX).await,
-        Some(s)
-            if s.len() <= MAX_CLIPBOARD_TEXT_BYTES
-                && clipboard_text_fits_frame(s)
-                && !s.contains('\0') =>
-        {
+        Some(s) if s.len() <= MAX_CLIPBOARD_TEXT_BYTES && !s.contains('\0') => {
             pipe.write_u32(s.len() as _).await?;
             pipe.write_all(s.as_bytes()).await
         }
@@ -53,11 +49,7 @@ async fn receive(pipe: &mut (impl AsyncReadExt + Unpin)) -> Result<Option<String
     if bytes.contains(&0) {
         return Err(denied());
     }
-    let text = String::from_utf8(bytes).map_err(|_| denied())?;
-    if !clipboard_text_fits_frame(&text) {
-        return Err(denied());
-    }
-    Ok(Some(text))
+    String::from_utf8(bytes).map(Some).map_err(|_| denied())
 }
 
 pub async fn exchange(pipe: &mut NamedPipeServer, relay: &ServiceClipboard) -> Result<()> {
@@ -117,7 +109,7 @@ unsafe fn read_text(hwnd: HWND) -> Result<Option<String>> {
         let end = words.iter().position(|&c| c == 0).unwrap_or(units);
         let text = String::from_utf16_lossy(&words[..end]);
         GlobalUnlock(mem);
-        (!text.contains('\0') && clipboard_text_fits_frame(&text) && ordinary()).then_some(text)
+        (!text.contains('\0') && text.len() <= MAX_CLIPBOARD_TEXT_BYTES && ordinary()).then_some(text)
     })();
     CloseClipboard();
     Ok(text)

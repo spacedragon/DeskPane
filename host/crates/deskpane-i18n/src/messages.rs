@@ -3827,9 +3827,13 @@ message!(clipboard_write_failed,
     "主机剪贴板正忙，请重试复制。",
     "主機剪貼簿忙碌中，請重試複製。");
 message!(clipboard_payload_too_large,
-    "Copied text exceeds the 64 KiB clipboard sync limit.",
-    "复制的文本超过 64 KiB 剪贴板同步上限。",
-    "複製的文字超過 64 KiB 剪貼簿同步上限。");
+    "The copied text is too large to paste on the Host. Copy less text and try again.",
+    "复制的文本过大，无法粘贴到主机。请减少内容后重新复制。",
+    "複製的文字過大，無法貼到主機。請減少內容後重新複製。");
+message!(clipboard_text_invalid,
+    "The copied text contains characters that cannot be pasted on the Host. Copy other text and try again.",
+    "复制的文本含有无法粘贴到主机的字符。请复制其他文本后重试。",
+    "複製的文字含有無法貼到主機的字元。請複製其他文字後重試。");
 message!(clipboard_view_only_rejected,
     "Clipboard sync is available only while controlling the Host.",
     "仅在键鼠控制模式下同步剪贴板。",

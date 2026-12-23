@@ -1045,30 +1045,52 @@ async fn congestion_pacing_shrinks_chunks_and_throttles_under_video_pressure() {
 
 #[tokio::test]
 async fn revoke_accepted_clipboard_download_only() {
-    for regrant in [false, true] {
-        tokio::time::timeout(Duration::from_secs(10), concurrent_downloads(regrant))
-            .await
-            .unwrap();
+    for service in [false, true] {
+        for regrant in [false, true] {
+            tokio::time::timeout(Duration::from_secs(10), concurrent_downloads(regrant, service))
+                .await
+                .unwrap();
+        }
     }
 }
 
-async fn concurrent_downloads(regrant: bool) {
-    let fx = make_fixture(vec![paired_device("mac", true, true)]);
+async fn concurrent_downloads(regrant: bool, service: bool) {
+    let mut fx = make_fixture(vec![paired_device("mac", true, true)]);
+    if service {
+        Arc::get_mut(&mut fx.runtime).unwrap().service_clipboard =
+            Some(deskpane_host::service_clipboard::ServiceClipboard::new(true, || true));
+    }
     let dest = tempfile::tempdir().unwrap();
     let bytes = vec![0x51; 10 * MAX_PACED_CHUNK_BYTES];
     let copied = fx.root_dir.path().join("copied.bin");
     let manual = fx.root_dir.path().join("manual.bin");
     fs::write(&copied, &bytes).unwrap();
     fs::write(&manual, &bytes).unwrap();
-    fx.runtime
-        .file_clipboard_offers
-        .set_offer("mac", "offer".into(), 1, vec![copied]);
+    let mut desk = spawn_session(fx.runtime.clone());
+    let hello = Hello {
+        client_id: "mac".into(),
+        client_name: "Mac".into(),
+        auth_token: "mac-token".into(),
+        capabilities: Capabilities {
+            clipboard_text: true,
+            file_transfer: true,
+            file_clipboard: true,
+            ..Default::default()
+        },
+        session: Some(SessionRequest::Desktop),
+    };
+    write_message(&mut desk, &WireMessage::v1(MessageBody::Hello(hello))).await.unwrap();
+    assert!(matches!(read_message(&mut desk).await.unwrap().unwrap().body, MessageBody::Welcome(_)));
+    fx.desktop.simulate_local_clipboard_files_copy(vec![copied]);
+    let MessageBody::FileClipboardUpdate(offer) = read_message(&mut desk).await.unwrap().unwrap().body else {
+        panic!("expected file offer");
+    };
     let (mut ft, _) = open_file_transfer(fx.runtime.clone(), "mac", true).await;
     let dest_dir = dest.path().to_string_lossy().into_owned();
     let requests = [
         MessageBody::FileClipboardFetch(FileClipboardFetch {
             transfer_id: "clip".into(),
-            update_id: "offer".into(),
+            update_id: offer.update_id,
             dest_dir: dest_dir.clone(),
             conflict_policy: ConflictPolicy::KeepBoth,
         }),

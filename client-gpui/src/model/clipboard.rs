@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use deskpane_protocol::{
     ClipboardAck, ClipboardToggle, ClipboardUpdate, InputEvent, KeyCode, MAX_CLIPBOARD_TEXT_BYTES,
-    MessageBody, WireMessage, clipboard_text_fits_frame, clipboard_update_fits_frame,
+    MessageBody, WireMessage, clipboard_update_fits_frame,
 };
 use uuid::Uuid;
 
@@ -62,6 +62,11 @@ pub struct ClipboardSyncController {
     /// Local change count whose last sync attempt was rejected or timed out, so an
     /// explicit paste retry re-sends and awaits fresh confirmation instead of pasting stale text.
     unconfirmed_change_count: Option<i64>,
+    /// Why the latest local copy can never be sent. The Host still has older text,
+    /// so pastes are withheld until something replaces this copy.
+    local_rejection: Option<&'static str>,
+    /// The user has yet to hear about `local_rejection`.
+    rejection_unreported: bool,
 }
 
 impl ClipboardSyncController {
@@ -79,6 +84,8 @@ impl ClipboardSyncController {
             in_flight_update: None,
             queued_local_updates: VecDeque::new(),
             unconfirmed_change_count: None,
+            local_rejection: None,
+            rejection_unreported: false,
         }
     }
 
@@ -111,7 +118,34 @@ impl ClipboardSyncController {
     fn discard_local_updates(&mut self) {
         self.in_flight_update = None;
         self.queued_local_updates.clear();
+        self.forget_unsynced_copy();
+    }
+
+    /// The local copy that could not be synchronized no longer matters, because
+    /// something newer replaced it here or on the Host.
+    pub fn forget_unsynced_copy(&mut self) {
         self.unconfirmed_change_count = None;
+        self.local_rejection = None;
+        self.rejection_unreported = false;
+    }
+
+    /// The Host clipboard is known not to hold the latest local copy.
+    fn paste_would_be_stale(&self) -> bool {
+        self.last_observed_change_count.is_none()
+            || self.unconfirmed_change_count.is_some()
+            || self.local_rejection.is_some()
+    }
+
+    fn reject_local_copy(&mut self, reason: &'static str) {
+        self.local_rejection = Some(reason);
+        self.rejection_unreported = true;
+    }
+
+    /// The reason to show after a copy was rejected or a paste withheld for it.
+    pub fn take_rejection_notice(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.rejection_unreported)
+            .then_some(self.local_rejection)
+            .flatten()
     }
 
     /// The update a paste pressed now must wait for. A queued copy stays queued
@@ -212,7 +246,7 @@ impl ClipboardSyncController {
     pub fn note_external_write(&mut self, new_change_count: i64) {
         self.suppressed_change_count = Some(new_change_count);
         self.last_observed_change_count = Some(new_change_count);
-        self.unconfirmed_change_count = None;
+        self.forget_unsynced_copy();
     }
 
     pub fn set_enabled(&mut self, enabled: bool, current_change_count: i64) -> Option<WireMessage> {
@@ -267,6 +301,8 @@ impl ClipboardSyncController {
         read_text: impl FnOnce() -> R,
     ) -> Option<WireMessage> {
         self.last_observed_change_count = Some(current_change_count);
+        self.local_rejection = None;
+        self.rejection_unreported = false;
 
         if self.suppressed_change_count == Some(current_change_count) {
             self.suppressed_change_count = None;
@@ -290,10 +326,8 @@ impl ClipboardSyncController {
                 return None;
             }
         };
-        if text.len() > MAX_CLIPBOARD_TEXT_BYTES
-            || text.contains('\0')
-            || !clipboard_text_fits_frame(&text)
-        {
+        if text.contains('\0') {
+            self.reject_local_copy("invalid_clipboard_text");
             return None;
         }
 
@@ -304,6 +338,7 @@ impl ClipboardSyncController {
             text,
         };
         if !clipboard_update_fits_frame(&update) {
+            self.reject_local_copy("payload_too_large");
             return None;
         }
 
@@ -383,9 +418,7 @@ impl ClipboardSyncController {
                 applied: false,
                 reason: Some("clipboard_view_only".to_string()),
             }
-        } else if update.text.len() > MAX_CLIPBOARD_TEXT_BYTES
-            || !clipboard_update_fits_frame(update)
-        {
+        } else if update.text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             ClipboardAck {
                 update_id: update.update_id.clone(),
                 host_seq: seq,
@@ -422,7 +455,7 @@ impl ClipboardSyncController {
             // The update in flight still gets its ACK. Forgetting it here would let the
             // next copy reach the Host before a paste that waits for this one.
             self.queued_local_updates.clear();
-            self.unconfirmed_change_count = None;
+            self.forget_unsynced_copy();
             self.last_synced_at = Some(Instant::now());
             self.last_host_rejection = None;
             ClipboardAck {
@@ -711,9 +744,8 @@ pub fn route_key<R: Into<ClipboardRead>>(
     let mut pending = None;
     if is_paste && clipboard.is_active() {
         update = clipboard.poll_local_change_for_paste(change_count(), read_text);
-        if clipboard.last_observed_change_count.is_none()
-            || clipboard.unconfirmed_change_count.is_some()
-        {
+        if clipboard.paste_would_be_stale() {
+            clipboard.rejection_unreported = clipboard.local_rejection.is_some();
             // Cancel this stroke and its repeats before binding to any older
             // write. Keep synthesized modifiers in sequence.
             input.forget_key(key);

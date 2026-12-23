@@ -31,7 +31,7 @@ pub use file_transfer::{
     FILE_TRANSFER_MAX_PATH_BYTES,
 };
 pub use framing::{
-    clipboard_text_fits_frame, clipboard_update_fits_frame, decode_frame, encode_frame,
+    clipboard_update_fits_frame, decode_frame, encode_frame,
     read_message, write_message, FrameError,
 };
 pub use input::{map_normalized_to_virtual_desktop, DisplayInfo, KeyCode, MouseButton, VirtualPoint};

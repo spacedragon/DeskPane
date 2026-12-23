@@ -256,6 +256,7 @@ impl Language {
             }
             "clipboard_write_failed" | "clipboard_busy" => self.clipboard_write_failed(),
             "payload_too_large" => self.clipboard_payload_too_large(),
+            "invalid_clipboard_text" => self.clipboard_text_invalid(),
             "clipboard_view_only" => self.clipboard_view_only_rejected(),
             "control_paused" => self.clipboard_paused_control(),
             // These two diagnostic strings came from the previous protocol implementation.
@@ -366,6 +367,7 @@ mod tests {
             "clipboard_secure_desktop",
             "clipboard_write_failed",
             "payload_too_large",
+            "invalid_clipboard_text",
             "clipboard_view_only",
             "control_paused",
         ] {

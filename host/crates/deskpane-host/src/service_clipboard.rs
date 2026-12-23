@@ -1,6 +1,6 @@
 //! Clipboard relay between an authenticated control session and the user's
 //! desktop. No clipboard APIs or windows are needed in the SYSTEM process.
-use deskpane_protocol::{clipboard_text_fits_frame, MAX_CLIPBOARD_TEXT_BYTES};
+use deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES;
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -190,7 +190,7 @@ impl ServiceClipboard {
     }
 
     pub async fn write(&self, text: &str) -> Result<(), String> {
-        if text.len() > MAX_CLIPBOARD_TEXT_BYTES || !clipboard_text_fits_frame(text) {
+        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Err("payload_too_large".into());
         }
         if text.contains('\0') {
@@ -238,7 +238,6 @@ impl ServiceClipboard {
     pub fn publish(&self, generation: u64, text: String) {
         if generation != 0
             && text.len() <= MAX_CLIPBOARD_TEXT_BYTES
-            && clipboard_text_fits_frame(&text)
             && !text.contains('\0')
             && generation == self.generation()
         {
@@ -286,6 +285,10 @@ mod tests {
         relay.requested(false);
         relay.requested(true);
         relay.publish(id, "stale".into());
+        // Quotes double in JSON, but the relay has no frames of its own to fit.
+        let dense = "\"".repeat(MAX_CLIPBOARD_TEXT_BYTES);
+        relay.publish(relay.generation(), dense.clone());
+        assert_eq!(rx.try_recv().unwrap().1, dense);
         relay.publish(relay.generation(), "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1));
         relay.allow(false);
         assert!(relay.write("disabled").await.is_err());

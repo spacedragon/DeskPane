@@ -1676,12 +1676,17 @@ public func dp_mac_clipboard_change_count() -> Int64 {
     Int64(NSPasteboard.general.changeCount)
 }
 
+/// Returns UTF-8 text with its length, because copied text can contain NUL.
 @_cdecl("dp_mac_clipboard_read_string")
-public func dp_mac_clipboard_read_string() -> UnsafeMutablePointer<CChar>? {
+public func dp_mac_clipboard_read_string(_ length: UnsafeMutablePointer<Int>) -> UnsafeMutablePointer<CChar>? {
     let pb = NSPasteboard.general
     guard pb.availableType(from: [.fileURL]) == nil,
           let str = pb.string(forType: .string) else { return nil }
-    return makeOwnedCString(str)
+    let bytes = Array(str.utf8)
+    guard let copy = malloc(max(bytes.count, 1)) else { return nil }
+    bytes.withUnsafeBytes { if let base = $0.baseAddress { memcpy(copy, base, $0.count) } }
+    length.pointee = bytes.count
+    return copy.assumingMemoryBound(to: CChar.self)
 }
 
 @_cdecl("dp_mac_clipboard_write_string")

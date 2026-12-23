@@ -13,8 +13,9 @@ use deskpane_host::desktop::DesktopBackend;
 use deskpane_host::desktop::mock::{MockDesktopBackend, RecordedInput};
 use deskpane_host::session::{HostRuntime, handle_connection};
 use deskpane_protocol::{
-    Capabilities, ClipboardAck, ControlState, Hello, KeyCode, MessageBody, MouseButton, Ping,
-    PrioritizedOutboundQueue, WireMessage, read_message, write_message,
+    Capabilities, ClipboardAck, ClipboardUpdate, ControlState, Hello, KeyCode,
+    MAX_CLIPBOARD_TEXT_BYTES, MessageBody, MouseButton, Ping, PrioritizedOutboundQueue,
+    WireMessage, encode_frame, read_message, write_message,
 };
 use tokio::io::DuplexStream;
 
@@ -201,6 +202,17 @@ impl Rig {
         self.desktop.recorded_inputs().iter().filter_map(|i| match i {
             RecordedInput::Key { key, pressed, .. } => Some((*key, *pressed)),
             _ => None,
+        }).collect()
+    }
+
+    /// Whether Control was down at each press of `key`.
+    fn shortcut_modifiers(&self, key: KeyCode) -> Vec<bool> {
+        let mut control = false;
+        self.keys().into_iter().filter_map(|(k, pressed)| {
+            if k == ControlLeft {
+                control = pressed;
+            }
+            (k == key && pressed).then_some(control)
         }).collect()
     }
 
@@ -653,5 +665,180 @@ async fn confirmed_non_text_or_a_new_grant_allows_intentional_remote_paste() {
         assert_eq!(r.host_text(), "STALE");
         assert!(r.acks.is_empty());
         assert_eq!(r.keys(), [(ControlLeft, true), (KeyV, true), (KeyV, false), (ControlLeft, false)]);
+    }
+}
+
+/// Quotes and backslashes take two bytes in JSON, so this fits 64 KiB but not a frame.
+fn too_large_once_encoded() -> String {
+    "\"".repeat(MAX_CLIPBOARD_TEXT_BYTES)
+}
+
+#[tokio::test]
+async fn a_rejected_copy_never_pastes_the_old_host_text() {
+    let oversized = [
+        "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1),
+        "中".repeat(MAX_CLIPBOARD_TEXT_BYTES / 3 + 1),
+        too_large_once_encoded(),
+        "before\0after".into(),
+    ];
+    for (modifier, polled) in [(ControlLeft, true), (ControlLeft, false), (KeyCode::MetaLeft, true)] {
+        for text in &oversized {
+            let mut r = Rig::new().await;
+            if polled {
+                r.copy(text);
+                assert!(r.clip.take_rejection_notice().is_some());
+            } else {
+                // The paste itself is the first to see this copy.
+                r.count += 1;
+                r.text = text.clone();
+            }
+            r.key(modifier, true, false);
+            for _ in 0..3 {
+                r.key(KeyV, true, false);
+                assert!(r.clip.take_rejection_notice().is_some(), "every attempt says why");
+                r.key(KeyV, true, true);
+                r.key(KeyV, false, false);
+                assert!(r.clip.take_rejection_notice().is_none(), "repeats say nothing");
+            }
+            r.tap(KeyA);
+            r.key(modifier, false, false);
+            r.flush().await;
+            assert_eq!(r.host_text(), "STALE");
+            assert!(r.acks.is_empty());
+            assert!(!r.keys().contains(&(KeyV, true)), "pasted old text: {:?}", r.keys());
+            assert_eq!(r.shortcut_modifiers(KeyA), [true], "{:?}", r.keys());
+            assert_eq!(r.keys().last(), Some(&(ControlLeft, false)));
+
+            // The next copy works at once.
+            r.copy("短文本 🚀");
+            r.key(modifier, true, false);
+            r.tap(KeyV);
+            assert!(r.clip.take_rejection_notice().is_none());
+            r.flush().await;
+            assert!(!r.keys().contains(&(KeyV, true)));
+            r.next_ack();
+            r.key(modifier, false, false);
+            r.flush().await;
+            assert_eq!(r.host_text(), "短文本 🚀");
+            assert_eq!(r.shortcut_modifiers(KeyV), [true]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_ack_of_the_copy_before_a_rejected_one_releases_only_its_own_paste() {
+    for pasted_before in [false, true] {
+        let mut r = Rig::new().await;
+        r.copy("first");
+        r.key(ControlLeft, true, false);
+        if pasted_before {
+            r.tap(KeyV);
+        }
+        r.flush().await;
+        r.copy(&too_large_once_encoded());
+        r.tap(KeyV);
+        r.key(KeyV, true, false);
+        r.key(KeyV, true, true);
+        r.next_ack();
+        r.key(KeyV, true, true);
+        r.key(KeyV, false, false);
+        r.tap(KeyV);
+        r.key(ControlLeft, false, false);
+        r.flush().await;
+        let presses = r.keys().iter().filter(|k| **k == (KeyV, true)).count();
+        assert_eq!(presses, usize::from(pasted_before), "{:?}", r.keys());
+        assert_eq!(r.keys().last(), Some(&(ControlLeft, false)));
+        assert_eq!(r.host_text(), "first");
+    }
+}
+
+#[tokio::test]
+async fn a_newer_remote_copy_files_or_a_new_grant_end_a_rejection() {
+    for case in 0..5 {
+        let mut r = Rig::new().await;
+        r.copy(&too_large_once_encoded());
+        match case {
+            0 => {
+                r.desktop.simulate_local_clipboard_copy("remote 远端");
+                r.flush().await;
+                let update = ClipboardUpdate {
+                    update_id: "remote".into(),
+                    source_device_id: "host".into(),
+                    host_seq: Some(1),
+                    text: "remote 远端".into(),
+                };
+                r.count += 1;
+                let count = r.count;
+                assert!(r.clip.try_handle_remote_update(&update, |_| Some(count)).is_some());
+            }
+            1 => {
+                // An image or files, copied locally on purpose.
+                r.count += 1;
+                assert!(r.clip.poll_local_change(r.count, || ClipboardRead::Ready(None)).is_none());
+            }
+            2 => r.clip.forget_unsynced_copy(), // the Host offered copied files
+            3 => {
+                r.clip.set_controlling(false, r.count);
+                r.clip.set_controlling(true, r.count);
+            }
+            _ => {
+                r.clip.set_enabled(false, r.count);
+                r.clip.set_enabled(true, r.count);
+            }
+        }
+        r.key(ControlLeft, true, false);
+        r.tap(KeyV);
+        r.key(ControlLeft, false, false);
+        r.flush().await;
+        assert_eq!(
+            r.keys(),
+            [(ControlLeft, true), (KeyV, true), (KeyV, false), (ControlLeft, false)],
+            "case {case}"
+        );
+    }
+}
+
+/// The largest text made of `unit` whose real update still fits one frame.
+fn largest_fitting(unit: &str) -> String {
+    let fits = |n: usize| {
+        let update = ClipboardUpdate {
+            update_id: uuid::Uuid::nil().to_string(),
+            source_device_id: "rig".into(),
+            host_seq: None,
+            text: unit.repeat(n),
+        };
+        encode_frame(&WireMessage::v1(MessageBody::ClipboardUpdate(update))).is_ok()
+    };
+    let (mut lo, mut hi) = (0, MAX_CLIPBOARD_TEXT_BYTES + 1);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if fits(mid) { lo = mid } else { hi = mid }
+    }
+    unit.repeat(lo)
+}
+
+#[tokio::test]
+async fn the_largest_text_that_fits_is_pasted_and_one_more_unit_is_not() {
+    // Plain, three and four byte characters meet the 64 KiB limit. The others
+    // grow when encoded and meet the frame limit first.
+    for unit in ["a", "中", "🚀", "\"", "\n", "\u{1}", "中\\\"\\\""] {
+        let text = largest_fitting(unit);
+        let mut r = Rig::new().await;
+        r.key(ControlLeft, true, false);
+        r.copy(&text);
+        r.tap(KeyV);
+        r.flush().await;
+        assert!(!r.keys().contains(&(KeyV, true)));
+        assert_eq!(r.acks.len(), 1, "{unit:?}: {} bytes were not sent", text.len());
+        r.next_ack();
+        r.flush().await;
+        assert!(r.host_text() == text, "{unit:?}");
+        assert_eq!(r.shortcut_modifiers(KeyV), [true], "{unit:?}");
+
+        r.copy(&format!("{text}{unit}"));
+        r.tap(KeyV);
+        r.flush().await;
+        assert!(r.acks.is_empty() && r.host_text() == text, "{unit:?}");
+        assert_eq!(r.shortcut_modifiers(KeyV), [true], "{unit:?}: pasted the old text");
     }
 }
