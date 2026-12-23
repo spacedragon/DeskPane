@@ -1,5 +1,6 @@
 use deskpane_i18n as tr;
 pub mod client;
+pub mod file_transfer;
 pub mod media;
 pub mod terminal;
 pub mod tls;
@@ -20,6 +21,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::model::state::TransportKind;
 
 pub use client::{HostClientEvent, HostSessionClient, PairOutcome};
+pub use file_transfer::{
+    FileTransferClientEvent, FileTransferCommand, FileTransferConnection, FileTransferEvent,
+};
 pub use terminal::{
     InputRejected, TerminalClientEvent, TerminalConnection, TerminalEvent, TerminalResumeState,
 };
@@ -42,6 +46,8 @@ pub struct TransportTarget {
     pub expected_fingerprint: Option<String>,
     pub(crate) lan_approval: bool,
     pub connect_timeout: Duration,
+    /// Optional QUIC stream priority override (defaults to `CONTROL_STREAM_PRIORITY`).
+    pub stream_priority: Option<i32>,
 }
 
 impl TransportTarget {
@@ -52,6 +58,7 @@ impl TransportTarget {
             expected_fingerprint: expected_fingerprint.filter(|s| !s.trim().is_empty()),
             lan_approval: false,
             connect_timeout: Duration::from_secs(5),
+            stream_priority: None,
         }
     }
 }

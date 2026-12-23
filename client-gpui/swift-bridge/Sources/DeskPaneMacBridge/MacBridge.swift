@@ -1673,7 +1673,9 @@ public func dp_mac_clipboard_change_count() -> Int64 {
 
 @_cdecl("dp_mac_clipboard_read_string")
 public func dp_mac_clipboard_read_string() -> UnsafeMutablePointer<CChar>? {
-    guard let str = NSPasteboard.general.string(forType: .string) else { return nil }
+    let pb = NSPasteboard.general
+    guard pb.availableType(from: [.fileURL]) == nil,
+          let str = pb.string(forType: .string) else { return nil }
     return makeOwnedCString(str)
 }
 
@@ -1684,6 +1686,70 @@ public func dp_mac_clipboard_write_string(_ textCStr: UnsafePointer<CChar>?) {
     let pb = NSPasteboard.general
     pb.clearContents()
     pb.setString(text, forType: .string)
+}
+
+@_cdecl("dp_mac_clipboard_read_file_paths")
+public func dp_mac_clipboard_read_file_paths() -> UnsafeMutablePointer<CChar>? {
+    let pb = NSPasteboard.general
+    let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+    guard let urls = pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
+          !urls.isEmpty
+    else {
+        return nil
+    }
+    let paths = urls.filter { $0.isFileURL }.map { $0.path }
+    guard !paths.isEmpty,
+          let data = try? JSONSerialization.data(withJSONObject: paths),
+          let json = String(data: data, encoding: .utf8)
+    else {
+        return nil
+    }
+    return makeOwnedCString(json)
+}
+
+@_cdecl("dp_mac_clipboard_write_file_paths")
+public func dp_mac_clipboard_write_file_paths(_ jsonCStr: UnsafePointer<CChar>?) -> UInt8 {
+    guard let jsonCStr else { return 0 }
+    let json = String(cString: jsonCStr)
+    guard let data = json.data(using: .utf8),
+          let paths = try? JSONSerialization.jsonObject(with: data) as? [String],
+          !paths.isEmpty
+    else {
+        return 0
+    }
+    let urls: [NSURL] = paths.map { NSURL(fileURLWithPath: $0) }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    return pb.writeObjects(urls) ? 1 : 0
+}
+
+@_cdecl("dp_mac_pick_local_paths")
+public func dp_mac_pick_local_paths(
+    _ directories: UInt8,
+    _ multiple: UInt8,
+    _ titleCStr: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>? {
+    let title = titleCStr.map { String(cString: $0) }
+    let runPanel: () -> [String] = {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = (directories == 0)
+        panel.canChooseDirectories = (directories != 0)
+        panel.allowsMultipleSelection = (multiple != 0)
+        panel.resolvesAliases = false
+        if let title, !title.isEmpty {
+            panel.message = title
+        }
+        guard panel.runModal() == .OK else { return [] }
+        return panel.urls.filter { $0.isFileURL }.map { $0.path }
+    }
+    let selected: [String] = Thread.isMainThread ? runPanel() : DispatchQueue.main.sync(execute: runPanel)
+    guard !selected.isEmpty,
+          let data = try? JSONSerialization.data(withJSONObject: selected),
+          let json = String(data: data, encoding: .utf8)
+    else {
+        return nil
+    }
+    return makeOwnedCString(json)
 }
 
 @_cdecl("dp_mac_toggle_key_window_fullscreen")

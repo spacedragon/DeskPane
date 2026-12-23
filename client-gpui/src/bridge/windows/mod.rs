@@ -258,6 +258,14 @@ impl NativeBridge {
     pub fn clipboard_write_string(text: &str) {
         clipboard::write(text);
     }
+
+    pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
+        clipboard::read_file_paths()
+    }
+
+    pub fn clipboard_write_file_paths(paths: &[std::path::PathBuf]) -> bool {
+        clipboard::write_file_paths(paths)
+    }
 }
 
 impl Drop for NativeBridge {

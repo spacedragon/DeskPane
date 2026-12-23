@@ -3465,3 +3465,199 @@ message!(vd_install_failed,
     "The installation failed.",
     "安装失败。",
     "安裝失敗。");
+message!(file_transfer_hint,
+    "Send and receive files without opening the desktop",
+    "无需进入桌面即可双向收发文件与文件夹",
+    "無須開啟桌面即可雙向收發檔案與資料夾");
+message!(file_transfer_window_title(host: Display),
+    "File transfer · {host}",
+    "文件传输 · {host}",
+    "檔案傳輸 · {host}");
+message!(pair_before_file_transfer,
+    "Pair a device before transferring files.",
+    "请先配对设备后再使用文件传输。",
+    "請先配對裝置後再使用檔案傳輸。");
+message!(can_transfer_files,
+    "File transfer allowed",
+    "已允许文件传输",
+    "已允許檔案傳輸");
+message!(allow_file_transfer,
+    "Allow files",
+    "允许传文件",
+    "允許傳檔案");
+message!(deny_file_transfer,
+    "Deny files",
+    "关闭传文件",
+    "停用傳檔案");
+message!(allow_file_transfer_question(name: Display, id: Display),
+    "Allow “{name}” ({id}) to transfer files with this computer?",
+    "允许「{name}」（{id}）与本机双向传输文件？",
+    "允許「{name}」（{id}）與本機雙向傳輸檔案？");
+message!(allow_file_transfer_detail,
+    "This device will be able to browse folders, upload and download files, and sync copied files when clipboard sync is on. Existing files are never overwritten automatically.",
+    "此设备将可以浏览目录、双向收发文件与文件夹，并在开启剪贴板同步时同步复制的文件。目标目录的同名文件绝不会自动覆盖。",
+    "此裝置將可以瀏覽資料夾、雙向收發檔案與資料夾，並在開啟剪貼簿同步時同步複製的檔案。目標資料夾的同名檔案絕不會自動覆寫。");
+message!(ft_connecting,
+    "Connecting to Host…",
+    "正在连接主机…",
+    "正在連線至主機…");
+message!(ft_connected,
+    "Connected",
+    "已连接",
+    "已連線");
+message!(ft_disconnected,
+    "Disconnected",
+    "已断开",
+    "已中斷");
+message!(ft_permission_denied,
+    "File transfer permission is not granted on this Host yet. Allow this device under Remote access on the Host.",
+    "此设备尚未获得文件传输权限。请在主机的「本机被控」中为此设备开启文件传输权限。",
+    "此裝置尚未獲得檔案傳輸權限。請在主機的「本機受控」中為此裝置開啟檔案傳輸權限。");
+message!(ft_host_unsupported,
+    "This Host version does not support file transfer yet.",
+    "此主机版本暂不支持文件传输。",
+    "此主機版本暫不支援檔案傳輸。");
+message!(ft_reconnect,
+    "Reconnect",
+    "重新连接",
+    "重新連線");
+message!(ft_refresh,
+    "Refresh",
+    "刷新",
+    "重新整理");
+message!(ft_parent_dir,
+    "Up",
+    "上级目录",
+    "上層資料夾");
+message!(ft_new_folder,
+    "New folder",
+    "新建文件夹",
+    "新增資料夾");
+message!(ft_send_files,
+    "Send files…",
+    "发送文件…",
+    "傳送檔案…");
+message!(ft_send_folder,
+    "Send folder…",
+    "发送文件夹…",
+    "傳送資料夾…");
+message!(ft_download_selected,
+    "Download",
+    "下载",
+    "下載");
+message!(ft_local_save_dir(path: Display),
+    "Download to: {path}",
+    "下载保存到：{path}",
+    "下載儲存至：{path}");
+message!(ft_choose_local_dir,
+    "Change folder…",
+    "更改目录…",
+    "變更資料夾…");
+message!(ft_conflict_policy,
+    "Name conflict",
+    "同名冲突",
+    "同名衝突");
+message!(ft_policy_ask,
+    "Ask",
+    "每次询问",
+    "每次詢問");
+message!(ft_policy_keep_both,
+    "Keep both",
+    "保留两者",
+    "保留兩者");
+message!(ft_policy_skip,
+    "Skip",
+    "跳过",
+    "跳過");
+message!(ft_policy_overwrite,
+    "Overwrite",
+    "覆盖",
+    "覆寫");
+message!(ft_conflict_prompt(path: Display),
+    "Destination already has “{path}”. Choose how to proceed:",
+    "目标位置已存在同名文件「{path}」，请选择处理方式：",
+    "目標位置已存在同名檔案「{path}」，請選擇處理方式：");
+message!(ft_apply_to_all,
+    "Apply to all",
+    "应用到全部",
+    "套用至全部");
+message!(ft_remote_files,
+    "Remote files",
+    "远端文件",
+    "遠端檔案");
+message!(ft_transfers,
+    "Transfers",
+    "传输队列",
+    "傳輸佇列");
+message!(ft_empty_dir,
+    "This folder is empty.",
+    "此目录为空。",
+    "此資料夾為空。");
+message!(ft_no_transfers,
+    "No transfers yet. Send files or folders, or pick a remote item to download.",
+    "暂无传输任务。可发送本地文件/文件夹，或选择远端项目下载。",
+    "尚無傳輸任務。可傳送本機檔案/資料夾，或選擇遠端項目下載。");
+message!(ft_direction_upload,
+    "Upload",
+    "上传",
+    "上傳");
+message!(ft_direction_download,
+    "Download",
+    "下载",
+    "下載");
+message!(ft_status_verifying,
+    "SHA-256 verified",
+    "SHA-256 校验通过",
+    "SHA-256 驗證通過");
+message!(ft_status_resuming,
+    "Resuming…",
+    "断点续传中…",
+    "斷點續傳中…");
+message!(ft_status_cancelled,
+    "Cancelled",
+    "已取消",
+    "已取消");
+message!(ft_status_failed(reason: Display),
+    "Failed · {reason}",
+    "失败 · {reason}",
+    "失敗 · {reason}");
+message!(ft_resume_transfer,
+    "Resume",
+    "继续传输",
+    "繼續傳輸");
+message!(ft_symlink_badge,
+    "Link (skipped)",
+    "链接（已跳过）",
+    "連結（已略過）");
+message!(ft_clipboard_banner(count: Display),
+    "Remote copied {count} file(s) · Paste to save locally",
+    "远端复制了 {count} 个文件 · 点击粘贴到本地剪贴板",
+    "遠端複製了 {count} 個檔案 · 點擊貼上至本機剪貼簿");
+message!(ft_clipboard_paste_now,
+    "Fetch to clipboard",
+    "拉取到剪贴板",
+    "擷取至剪貼簿");
+message!(ft_clipboard_send_local(count: Display),
+    "Send {count} copied file(s) to Host",
+    "发送剪贴板中的 {count} 个文件到主机",
+    "傳送剪貼簿中的 {count} 個檔案至主機");
+message!(ft_clipboard_failed,
+    "Could not put the received files on the clipboard.",
+    "无法将接收的文件放入剪贴板。",
+    "無法將接收的檔案放入剪貼簿。");
+message!(ft_clipboard_ready,
+    "Remote files fetched and ready to paste locally.",
+    "远端文件已拉取并写入本地剪贴板，可直接粘贴。",
+    "遠端檔案已擷取並寫入本機剪貼簿，可直接貼上。");
+message!(ft_picker_select_files,
+    "Select files to send",
+    "选择要发送的文件",
+    "選擇要傳送的檔案");
+message!(ft_picker_select_folder,
+    "Select folder to send",
+    "选择要发送的文件夹",
+    "選擇要傳送的資料夾");
+message!(ft_picker_select_dest,
+    "Select download destination folder",
+    "选择下载保存目录",
+    "選擇下載儲存資料夾");

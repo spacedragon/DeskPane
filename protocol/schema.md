@@ -240,3 +240,22 @@ Game evidence takes precedence over browser and playback hints. Full-screen film
   - `alone`: true when there is no other display, so nothing to replace or mirror, optional (absent means false). With `off` or `unavailable`, the Host has made sure that it has no display at all, and the client may add the virtual one. The Host sends this at most once per visit, and only to a visitor with confirmed control. While it is absent, nothing is known.
 
 `refresh_hz` is the display's refresh rate, not the stream frame rate.
+
+### 10. File Transfer, File Clipboard & Traffic Priority Isolation
+
+Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabilities` (absent means `false`). Existing peers omit these fields and remain fully compatible.
+
+- **Independent File Transfer Session**: Uses its own authenticated connection (`hello.session = { "kind": "file_transfer", "root_hint": optional string }`) and never occupies the desktop control slot or requires video/audio streams.
+  - `welcome.file_transfer`: `{ "session_id", "default_dir", "max_chunk_bytes", "max_concurrent_transfers", "supports_resume", "platform_separator" }`. Older Hosts omit `welcome.file_transfer` or respond with `session_busy`; clients treat both as unsupported and disconnect cleanly.
+  - **Permissions**: Paired devices default to `file_transfer_enabled = false`. The Host checks the device token, per-device file transfer permission, and remote control switch on open and whenever policy changes. Revocation immediately aborts active sessions and clears file clipboard offers.
+  - **Directory browsing**: `file_transfer_list_dir` / `file_transfer_dir_listing`, `file_transfer_mkdir` / `file_transfer_mkdir_result`.
+  - **Bidirectional transfer**: `file_transfer_start` (`direction`: `upload` | `download`, `conflict_policy`: `ask` [default] | `keep_both` | `skip` | `overwrite`, optional `resume_token`), `file_transfer_manifest`, `file_transfer_accept` (`action`: `write` | `resume` | `rename` | `skip` | `conflict_pending`, optional `resume_offset` + `resume_prefix_sha256`), `file_transfer_conflict_resolve`, `file_transfer_chunk` (bounded to `<= 48 KiB` raw bytes, with `chunk_sha256` and `file_sha256` on `eof`), `file_transfer_ack`, `file_transfer_cancel`, `file_transfer_complete`.
+  - **Safety**: Relative paths use forward slashes, preserve full UTF-8 (including CJK/Chinese paths), and reject `..`, `.`, drive prefixes, control chars, and Windows reserved names. Symbolic links are never followed or overwritten. Destinations are never overwritten automatically unless explicitly resolved with `overwrite`.
+- **Authorized File Clipboard**:
+  - `file_clipboard_update` / `file_clipboard_ack` carry item metadata (`update_id`, `item_id`, name, `is_dir`, `size_bytes`) without exposing raw Host paths. Plain-text `clipboard_update` continues unchanged.
+  - Only exchanged when both `clipboard_enabled` and `file_transfer_enabled` (plus `control_enabled` and ordinary desktop state) hold.
+  - `file_clipboard_fetch` pulls offered clipboard items over an authorized `file_transfer` session.
+- **Traffic Priority & Dynamic Pacing**:
+  - QUIC stream priority order: `CONTROL_STREAM_PRIORITY (10) > VIDEO_KEYFRAME_STREAM_PRIORITY (5) > VIDEO_STREAM_PRIORITY (0) > FILE_STREAM_PRIORITY (-10)`.
+  - Outbound control queue priority order: `Control` (including `file_transfer_cancel`) > `Input` > `Clipboard` > `FileTransfer`.
+  - Bulk file transfer chunks stay strictly bounded (`8..=48 KiB`) and dynamically reduce chunk size and send rate (with AIMD recovery) whenever active video queueing delay rises or a keyframe (IDR) is in flight. Cancelling a transfer or dropping a file-transfer connection does not affect desktop control, video, audio, terminals, or other transfers.

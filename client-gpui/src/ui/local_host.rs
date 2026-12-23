@@ -648,7 +648,7 @@ impl LocalHostPanel {
 
     fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
         let gamepad = device.clone();
-        let (terminal, revoke) = (device.clone(), device.clone());
+        let (terminal, files, revoke) = (device.clone(), device.clone(), device.clone());
         div()
             .pt(px(12.0))
             .border_t_1()
@@ -671,7 +671,10 @@ impl LocalHostPanel {
                     )
                     .child(div().truncate().child(device.name.clone()))
                     .child(muted(device.short_id()))
-                    .when(device.terminal, |el| el.child(muted(tr::can_open_terminal()))),
+                    .when(device.terminal, |el| el.child(muted(tr::can_open_terminal())))
+                    .when(device.file_transfer, |el| {
+                        el.child(muted(tr::can_transfer_files()))
+                    }),
             )
             .child(
                 div()
@@ -738,6 +741,44 @@ impl LocalHostPanel {
                                             danger: false,
                                             action: Action::Request(
                                                 |id| Request::AllowTerminal { id },
+                                                id,
+                                            ),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .disabled(self.busy),
+                    )
+                    .child(
+                        self.button(
+                            ("local-files", index),
+                            if device.file_transfer {
+                                tr::deny_file_transfer()
+                            } else {
+                                tr::allow_file_transfer()
+                            },
+                            cx,
+                            move |this, cx| {
+                                let id = files.id.clone();
+                                if files.file_transfer {
+                                    this.run(
+                                        Action::Request(|id| Request::DenyFileTransfer { id }, id),
+                                        cx,
+                                    );
+                                } else {
+                                    this.ask(
+                                        Confirm {
+                                            title: tr::allow_file_transfer_question(
+                                                &files.name,
+                                                files.short_id(),
+                                            ),
+                                            detail: tr::allow_file_transfer_detail().into(),
+                                            button: tr::allow_file_transfer(),
+                                            danger: false,
+                                            action: Action::Request(
+                                                |id| Request::AllowFileTransfer { id },
                                                 id,
                                             ),
                                         },

@@ -322,6 +322,7 @@ struct Gate {
     burst: std::collections::VecDeque<(Instant, u32)>,
     burst_bytes: u64,
     start: Instant,
+    video_pressure: Option<crate::file_transfer::VideoQueuePressure>,
 }
 
 impl Gate {
@@ -378,6 +379,7 @@ impl Gate {
                 target_fps: fps,
                 ..Default::default()
             },
+            video_pressure: None,
         }
     }
 
@@ -533,6 +535,9 @@ impl Gate {
     }
 
     fn congestion(&mut self, cause: &str) {
+        if let Some(pressure) = &self.video_pressure {
+            pressure.record_video_congestion();
+        }
         if let Some(r) = &mut self.repair {
             r.local_game_cut = false;
         }
@@ -1797,6 +1802,9 @@ impl ActiveVideoStream {
                 };
 
                 let mut g = shared.lock().unwrap();
+                if let Some(pressure) = &g.video_pressure {
+                    pressure.record_video_sample(queue_us, g.tracker.in_flight_bytes(), is_key);
+                }
                 g.active_send_cancel = None;
                 g.set_paced_media(false);
                 let send_us = start.elapsed().as_micros() as u64;
@@ -2107,9 +2115,16 @@ impl ActiveVideoStream {
         health
     }
 
+    pub fn set_video_pressure(&self, pressure: crate::file_transfer::VideoQueuePressure) {
+        self.gate.lock().unwrap().video_pressure = Some(pressure);
+    }
+
     pub fn stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             if let Ok(mut g) = self.gate.lock() {
+                if let Some(pressure) = &g.video_pressure {
+                    pressure.set_video_inactive();
+                }
                 if g.desktop_id.is_some() {
                     g.bind(None);
                 } else {

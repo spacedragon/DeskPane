@@ -350,6 +350,7 @@ async fn service_gate_cancels_active_iroh_session_and_rejects_while_paused() {
             gamepad_enabled: false,
             gamepad_revision: 0,
             terminal_enabled: true,
+            file_transfer_enabled: false,
             paired_at_unix: 1,
         });
     let desktop = Arc::new(MockDesktopBackend::default());
@@ -603,6 +604,7 @@ async fn check_video_session(independent: bool, policy: bool, scene:bool) {
             gamepad_enabled: false,
             gamepad_revision: 0,
             terminal_enabled: true,
+            file_transfer_enabled: false,
             paired_at_unix: 1,
         });
 

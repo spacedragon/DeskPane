@@ -79,7 +79,7 @@ fn each_action_activates_once_including_padding_at_both_window_sizes() {
             use DeviceAction::*;
             assert_eq!(
                 probe.0,
-                [Watch, Watch, Terminal, Terminal, Settings, Settings]
+                [Watch, Watch, Terminal, Terminal, Files, Files, Settings, Settings]
             );
             probe.0.clear();
         });
@@ -122,6 +122,7 @@ fn named_actions_are_focusable_and_activate_with_enter_and_space() {
             [
                 DeviceAction::Watch,
                 DeviceAction::Terminal,
+                DeviceAction::Files,
                 DeviceAction::Settings
             ]
         )

@@ -5,6 +5,7 @@
 use deskpane_i18n as tr;
 mod audio;
 pub mod display;
+mod picker;
 mod video;
 
 use std::{collections::HashMap, sync::Arc};
@@ -234,6 +235,19 @@ impl NativeBridge {
         None
     }
     pub fn clipboard_write_string(_text: &str) {}
+    pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
+        None
+    }
+    pub fn clipboard_write_file_paths(_paths: &[std::path::PathBuf]) -> bool {
+        false
+    }
+    pub fn pick_local_paths(
+        directories: bool,
+        multiple: bool,
+        title: &str,
+    ) -> Vec<std::path::PathBuf> {
+        picker::pick(directories, multiple, title)
+    }
 }
 
 impl Drop for NativeBridge {

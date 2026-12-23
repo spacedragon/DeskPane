@@ -198,6 +198,7 @@ pub struct AppController {
     pub last_connect_error: Option<(String, String)>,
     pub input_controller: InputSessionController,
     pub clipboard_controller: ClipboardSyncController,
+    pub file_clipboard_controller: crate::model::file_clipboard::FileClipboardController,
     pub clipboard_state: ClipboardSyncState,
     pub cursor_state: CursorPresentationState,
 
@@ -206,6 +207,8 @@ pub struct AppController {
     pub session_window: Option<AnyWindowHandle>,
     pub(super) awaiting_desktop: bool,
     pub terminal_windows: HashMap<String, AnyWindowHandle>,
+    pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
+    pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
     pub session_started_at: Option<Instant>,
     pub session_mode_was_control: bool,
@@ -365,6 +368,10 @@ impl AppController {
             selected_display_id,
             last_connect_error: None,
             input_controller: InputSessionController::native(),
+            file_clipboard_controller: crate::model::file_clipboard::FileClipboardController::new(
+                clipboard_controller.local_device_id.clone(),
+                NativeBridge::clipboard_change_count(),
+            ),
             clipboard_controller,
             clipboard_state: initial_clipboard_state,
             cursor_state: CursorPresentationState::default(),
@@ -372,6 +379,8 @@ impl AppController {
             session_window: None,
             awaiting_desktop: false,
             terminal_windows: HashMap::new(),
+            file_transfer_windows: HashMap::new(),
+            video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
             session_started_at: None,
             session_mode_was_control: false,
@@ -1307,8 +1316,21 @@ impl AppController {
             }
         }
         // 1. Poll local clipboard every 200ms while connected & enabled.
+        // Plain-text sync stays intact; when authorized and file URLs are on the
+        // pasteboard, also publish file clipboard metadata without dumping files eagerly.
         if self.clipboard_controller.connected && self.clipboard_controller.enabled {
             let count = NativeBridge::clipboard_change_count();
+            if self.file_clipboard_controller.is_authorized() {
+                if let Some(msg) = self
+                    .file_clipboard_controller
+                    .poll_local_files(count, NativeBridge::clipboard_read_file_paths)
+                {
+                    self.host_client.send(msg);
+                    self.clipboard_state = ClipboardSyncState::On {
+                        last_synced_at: self.file_clipboard_controller.last_synced_at,
+                    };
+                }
+            }
             if let Some(msg) = self
                 .clipboard_controller
                 .poll_local_change(count, NativeBridge::clipboard_read_string)
@@ -1622,6 +1644,12 @@ impl AppController {
                 };
                 self.clipboard_controller
                     .set_session_connected(supported, saved_clip, change_count);
+                self.file_clipboard_controller.set_session_state(
+                    supported,
+                    saved_clip && welcome.control_enabled,
+                    welcome.capabilities.file_clipboard,
+                    change_count,
+                );
                 if supported && saved_clip != welcome.clipboard_enabled {
                     if let Some(msg) = self.clipboard_controller.set_enabled(saved_clip, change_count) {
                         self.host_client.send(msg);
@@ -1767,6 +1795,10 @@ impl AppController {
                     self.input_controller.pause_for_displays()
                 } else {
                     self.host_control_enabled = self.desktop_access.input_enabled(cs.active);
+                    self.file_clipboard_controller.set_enabled(
+                        cs.active && self.clipboard_controller.enabled,
+                        NativeBridge::clipboard_change_count(),
+                    );
                     self.input_controller
                         .set_host_state(self.lifecycle.host_link.is_connected(), self.host_control_enabled)
                 };
@@ -1808,12 +1840,30 @@ impl AppController {
                     };
                 }
             }
+            HostClientEvent::FileClipboardUpdate(update) => {
+                if !self.desktop_access.clipboard || !self.file_clipboard_controller.is_authorized() {
+                    return;
+                }
+                if let Some(ack_msg) = self.file_clipboard_controller.handle_remote_update(&update) {
+                    self.host_client.send(ack_msg);
+                    self.clipboard_state = ClipboardSyncState::On {
+                        last_synced_at: self.file_clipboard_controller.last_synced_at,
+                    };
+                }
+            }
+            HostClientEvent::FileClipboardAck(ack) => {
+                self.file_clipboard_controller.handle_host_ack(&ack);
+            }
             HostClientEvent::VideoTrace(host,rows) => self.stream.trace(host,rows),
             HostClientEvent::VideoGap(epoch) => self.recover_video(Request::Gap(epoch)),
             HostClientEvent::VideoRequestWritten { started, written, connect_to_welcome_ms } => {
                 self.stream.request_written(started, written, connect_to_welcome_ms);
             }
             HostClientEvent::VideoHealth(h, at, input) => {
+                if let Some(win) = h.window {
+                    self.video_pressure
+                        .record_video_sample(win.queue_max_us, win.peak_bytes as u64, win.idrs > 0);
+                }
                 if self.network_video_active()
                     && !self.stream.legacy
                     && !self.stream.visibility.suspended()
@@ -2257,6 +2307,9 @@ impl AppController {
         self.host_control_enabled = false;
         let _ = self.input_controller.set_host_state(false, false);
         self.clipboard_controller.set_session_connected(false, false, 0);
+        self.file_clipboard_controller
+            .set_session_state(false, false, false, 0);
+        self.video_pressure.set_video_inactive();
     }
 
     pub fn disconnect_host(&mut self) {
@@ -2503,6 +2556,257 @@ impl AppController {
         }
     }
 
+    fn close_file_transfer_window(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        if let Some(handle) = self.file_transfer_windows.remove(host_id) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    pub fn open_file_transfer_window(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|host| host.host_id == id))
+            .cloned()
+        else {
+            self.push_notice(
+                NoticeLevel::Info,
+                tr::pair_before_file_transfer().to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        if let Some(handle) = self.file_transfer_windows.get(&host.host_id).copied() {
+            let alive = handle
+                .update(cx, |_, window, _| super::chrome::activate(window))
+                .is_ok();
+            if alive {
+                return;
+            }
+            self.file_transfer_windows.remove(&host.host_id);
+        }
+
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        let video_pressure = self.video_pressure.clone();
+        let controller = cx.entity().clone();
+        let map_host_id = host.host_id.clone();
+        let bounds = Bounds::centered(None, size(px(1080.0), px(680.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(760.0), px(480.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(tr::file_transfer_window_title(&host.host_name).into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            show: !super::chrome::hidden(),
+            focus: !super::chrome::hidden(),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let handle = window.window_handle();
+            let ctrl_for_view = controller.clone();
+            controller.update(cx, |ctrl, _| {
+                ctrl.file_transfer_windows
+                    .insert(map_host_id.clone(), handle);
+            });
+            cx.new(|cx| {
+                crate::ui::file_transfer::FileTransferWorkspaceView::new(
+                    host,
+                    client_id,
+                    client_name,
+                    transport,
+                    video_pressure,
+                    ctrl_for_view,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Pulls the current authorized remote file clipboard offer into a local staging folder
+    /// over a dedicated file transfer connection and places the local files onto the OS clipboard.
+    pub fn fetch_remote_clipboard_files(&mut self, cx: &mut Context<Self>) {
+        if !self.file_clipboard_controller.is_authorized() {
+            return;
+        }
+        let Some(offer) = self.file_clipboard_controller.remote_offer.clone() else {
+            return;
+        };
+        let Some(host) = self.session_host().cloned() else {
+            return;
+        };
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        let video_pressure = self.video_pressure.clone();
+        let root = deskpane_host::file_transfer::path_safety::default_transfer_dir();
+        let Ok(dest_dir) = deskpane_host::file_transfer::path_safety::ensure_safe_dir_entry(
+            &root, "DeskPane Clipboard",
+        ) else {
+            self.push_session_toast(NoticeLevel::Warning, tr::ft_clipboard_failed().to_string());
+            return;
+        };
+        let Ok(dest_dir) = deskpane_host::file_transfer::path_safety::ensure_safe_dir_entry(
+            &dest_dir, &uuid::Uuid::new_v4().to_string(),
+        ) else {
+            self.push_session_toast(NoticeLevel::Warning, tr::ft_clipboard_failed().to_string());
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let (conn, rx) = crate::transport::FileTransferConnection::new(
+                host,
+                client_id,
+                client_name,
+                transport,
+                video_pressure,
+            );
+            conn.connect(None);
+            let transfer_id = uuid::Uuid::new_v4().to_string();
+            let mut started = false;
+            while let Ok(ev) = rx.recv().await {
+                match ev.event {
+                    crate::transport::FileTransferClientEvent::Ready(_) if !started => {
+                        started = true;
+                        conn.send(crate::transport::FileTransferCommand::FetchClipboard {
+                            transfer_id: transfer_id.clone(),
+                            update_id: offer.update_id.clone(),
+                            local_dest_dir: dest_dir.clone(),
+                            conflict_policy: deskpane_protocol::ConflictPolicy::KeepBoth,
+                        });
+                    }
+                    crate::transport::FileTransferClientEvent::TransferCompleted {
+                        transfer_id: id,
+                        success,
+                        saved_paths,
+                        error_message,
+                        ..
+                    } if id == transfer_id => {
+                        let _ = this.update(cx, |ctrl, cx| {
+                            let clip = &ctrl.file_clipboard_controller;
+                            if !clip.is_authorized() || clip.remote_offer.as_ref().is_none_or(|current|
+                                current.update_id != offer.update_id || current.source_device_id != offer.source_device_id)
+                            {
+                                return;
+                            }
+                            if success && !saved_paths.is_empty() {
+                                if NativeBridge::clipboard_write_file_paths(&saved_paths) {
+                                    let count = NativeBridge::clipboard_change_count();
+                                    ctrl.file_clipboard_controller.note_written_local_files(count);
+                                } else {
+                                    ctrl.push_session_toast(NoticeLevel::Warning, tr::ft_clipboard_failed().to_string());
+                                    cx.notify();
+                                    return;
+                                }
+                                ctrl.file_clipboard_controller.remote_offer = None;
+                                ctrl.push_session_toast(
+                                    NoticeLevel::Success,
+                                    tr::ft_clipboard_ready().to_string(),
+                                );
+                            } else if let Some(err) = error_message {
+                                ctrl.push_session_toast(NoticeLevel::Warning, err);
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    crate::transport::FileTransferClientEvent::Disconnected { reason, .. } => {
+                        let _ = this.update(cx, |ctrl, cx| {
+                            ctrl.push_session_toast(NoticeLevel::Warning, reason);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            conn.close();
+        })
+        .detach();
+    }
+
+    /// Uploads local files currently copied on the client clipboard to the Host's default
+    /// transfer directory over a dedicated file transfer connection without auto-overwriting.
+    pub fn send_local_clipboard_files(&mut self, cx: &mut Context<Self>) {
+        if !self.file_clipboard_controller.is_authorized() {
+            return;
+        }
+        let sources = self.file_clipboard_controller.local_offer_paths.clone();
+        if sources.is_empty() {
+            return;
+        }
+        let Some(host) = self.session_host().cloned() else {
+            return;
+        };
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        let video_pressure = self.video_pressure.clone();
+
+        cx.spawn(async move |this, cx| {
+            let (conn, rx) = crate::transport::FileTransferConnection::new(
+                host,
+                client_id,
+                client_name,
+                transport,
+                video_pressure,
+            );
+            conn.connect(None);
+            let transfer_id = uuid::Uuid::new_v4().to_string();
+            let mut started = false;
+            while let Ok(ev) = rx.recv().await {
+                match ev.event {
+                    crate::transport::FileTransferClientEvent::Ready(welcome) if !started => {
+                        started = true;
+                        conn.send(crate::transport::FileTransferCommand::Upload {
+                            transfer_id: transfer_id.clone(),
+                            local_sources: sources.clone(),
+                            remote_dest_dir: welcome.default_dir,
+                            conflict_policy: deskpane_protocol::ConflictPolicy::KeepBoth,
+                            resume_token: Some(transfer_id.clone()),
+                        });
+                    }
+                    crate::transport::FileTransferClientEvent::TransferCompleted {
+                        transfer_id: id,
+                        success,
+                        error_message,
+                        ..
+                    } if id == transfer_id => {
+                        let _ = this.update(cx, |ctrl, cx| {
+                            if success {
+                                ctrl.file_clipboard_controller.local_offer_paths.clear();
+                                ctrl.push_session_toast(
+                                    NoticeLevel::Success,
+                                    tr::ft_status_verifying().to_string(),
+                                );
+                            } else if let Some(err) = error_message {
+                                ctrl.push_session_toast(NoticeLevel::Warning, err);
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    crate::transport::FileTransferClientEvent::Disconnected { reason, .. } => {
+                        let _ = this.update(cx, |ctrl, cx| {
+                            ctrl.push_session_toast(NoticeLevel::Warning, reason);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            conn.close();
+        })
+        .detach();
+    }
+
     pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
         if self.media_host_id.as_deref() == Some(host_id) && self.is_session_open() {
             let handle = self.session_window;
@@ -2523,6 +2827,7 @@ impl AppController {
             self.store_data = updated;
             self.forget_last_picture(host_id);
             self.close_terminal_window(host_id, cx);
+            self.close_file_transfer_window(host_id, cx);
             if self.selected_host_id.as_deref() == Some(host_id) {
                 self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
             }
@@ -3016,6 +3321,8 @@ impl AppController {
             if let Some(msg) = self.clipboard_controller.set_enabled(enabled, change_count) {
                 self.host_client.send(msg);
             }
+            self.file_clipboard_controller
+                .set_enabled(enabled && self.host_control_enabled, change_count);
             self.clipboard_state = if enabled {
                 ClipboardSyncState::On { last_synced_at: self.clipboard_controller.last_synced_at }
             } else {

@@ -159,4 +159,17 @@ impl NativeBridge {
         None
     }
     pub fn clipboard_write_string(_text: &str) {}
+    pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
+        None
+    }
+    pub fn clipboard_write_file_paths(_paths: &[std::path::PathBuf]) -> bool {
+        false
+    }
+    pub fn pick_local_paths(
+        _directories: bool,
+        _multiple: bool,
+        _title: &str,
+    ) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }

@@ -93,6 +93,8 @@ pub enum HostClientEvent {
     VirtualDisplayStatus(deskpane_protocol::VirtualDisplayStatus),
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
+    FileClipboardUpdate(deskpane_protocol::FileClipboardUpdate),
+    FileClipboardAck(deskpane_protocol::FileClipboardAck),
     VideoStreamStatus(VideoStreamStatus),
     VideoHealth(deskpane_protocol::VideoHealth, Instant, u64),
     VideoGap(u32),
@@ -298,6 +300,8 @@ impl HostSessionClient {
             };
             capabilities.diagnostic_ids = true;
             capabilities.control_state = true;
+            capabilities.file_transfer = true;
+            capabilities.file_clipboard = true;
             let explicit_iroh = explicit && transport_kind == TransportKind::Iroh;
             let hello = WireMessage::v1(MessageBody::Hello(Hello {
                 client_id,
@@ -542,6 +546,12 @@ impl HostSessionClient {
                                     }
                                     MessageBody::ClipboardAck(ack) => {
                                         emit(HostClientEvent::ClipboardAck(ack)).await;
+                                    }
+                                    MessageBody::FileClipboardUpdate(fcu) => {
+                                        emit(HostClientEvent::FileClipboardUpdate(fcu)).await;
+                                    }
+                                    MessageBody::FileClipboardAck(ack) => {
+                                        emit(HostClientEvent::FileClipboardAck(ack)).await;
                                     }
                                     MessageBody::VideoTrace(rows) => emit(HostClientEvent::VideoTrace(true,rows)).await,
                                     MessageBody::VideoHealth(health) => {

@@ -23,6 +23,7 @@ pub(crate) enum Withdrawal {
     Pairing(Credential),
     Gamepad(Credential),
     Terminal(Credential),
+    FileTransfer(Credential),
     DeviceClipboard(Credential),
     Control,
     Clipboard,
@@ -73,6 +74,9 @@ impl Withdrawal {
             Self::Terminal(credential) => credential
                 .find(state)
                 .is_some_and(|c| std::mem::take(&mut c.terminal_enabled)),
+            Self::FileTransfer(credential) => credential
+                .find(state)
+                .is_some_and(|c| std::mem::take(&mut c.file_transfer_enabled)),
             Self::DeviceClipboard(credential) => credential
                 .find(state)
                 .is_some_and(|c| std::mem::take(&mut c.clipboard_enabled)),
@@ -83,7 +87,11 @@ impl Withdrawal {
 
     fn credential(&self) -> Option<&Credential> {
         match self {
-            Self::Pairing(c) | Self::Gamepad(c) | Self::Terminal(c) | Self::DeviceClipboard(c) => Some(c),
+            Self::Pairing(c)
+            | Self::Gamepad(c)
+            | Self::Terminal(c)
+            | Self::FileTransfer(c)
+            | Self::DeviceClipboard(c) => Some(c),
             Self::Control | Self::Clipboard => None,
         }
     }
@@ -235,6 +243,7 @@ impl HostRuntime {
     /// state lock, so a connection authorized later never sees these commands.
     fn adopt(&self, current: &mut HostState, next: HostState) {
         let mut terminal_access_changed = false;
+        let mut file_transfer_access_changed = false;
         for old in &current.paired_clients {
             let kept = next
                 .paired_clients
@@ -254,6 +263,8 @@ impl HostRuntime {
                     #[cfg(target_os = "linux")]
                     let _ = self.disable_linux_share(Some(&old.client_id), false);
                     self.terminals.close_client(&old.client_id);
+                    self.file_transfers.close_client(&old.client_id);
+                    self.file_clipboard_offers.clear_client(&old.client_id);
                     let _ = self
                         .control_tx
                         .send(HostControlCommand::RevokeClient(old.client_id.clone()));
@@ -265,7 +276,17 @@ impl HostRuntime {
                         }
                         terminal_access_changed = true;
                     }
+                    if new.file_transfer_enabled != old.file_transfer_enabled {
+                        if !new.file_transfer_enabled {
+                            self.file_transfers.close_client(&old.client_id);
+                            self.file_clipboard_offers.clear_client(&old.client_id);
+                        }
+                        file_transfer_access_changed = true;
+                    }
                     if new.clipboard_enabled != old.clipboard_enabled {
+                        if !new.clipboard_enabled {
+                            self.file_clipboard_offers.clear_client(&old.client_id);
+                        }
                         let _ = self
                             .control_tx
                             .send(HostControlCommand::SetClipboardEnabled {
@@ -281,12 +302,19 @@ impl HostRuntime {
                 .control_tx
                 .send(HostControlCommand::TerminalAccessChanged);
         }
+        if file_transfer_access_changed {
+            let _ = self
+                .control_tx
+                .send(HostControlCommand::FileTransferAccessChanged);
+        }
         if next.control_enabled != current.control_enabled {
             if !next.control_enabled {
                 self.gamepad.lock().unwrap().reset();
                 #[cfg(target_os = "linux")]
                 let _ = self.disable_linux_share(None, false);
                 self.terminals.close_all();
+                self.file_transfers.close_all();
+                self.file_clipboard_offers.clear_all();
                 // Keep the switch of a managed Host in step.
                 if let Some(gate) = &self.service_gate {
                     gate.send_if_modified(std::mem::take);
@@ -297,6 +325,9 @@ impl HostRuntime {
                 .send(HostControlCommand::SetControlEnabled(next.control_enabled));
         }
         if next.clipboard_blocked != current.clipboard_blocked {
+            if next.clipboard_blocked {
+                self.file_clipboard_offers.clear_all();
+            }
             if let Some(clipboard) = &self.service_clipboard {
                 clipboard.allow(!next.clipboard_blocked);
             }
@@ -368,6 +399,7 @@ mod tests {
                 gamepad_enabled: true,
                 gamepad_revision: 0,
                 terminal_enabled: false,
+                file_transfer_enabled: false,
                 paired_at_unix: 1,
             });
         }

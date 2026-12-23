@@ -87,6 +87,7 @@ pub struct MainWindowView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeviceAction {
     Terminal,
+    Files,
     Watch,
     Settings,
 }
@@ -192,9 +193,9 @@ fn device_actions<V: 'static>(
         .child(button(
             "qa-files",
             tr::file_transfer(),
-            tr::coming_soon(),
+            tr::file_transfer_hint(),
             LucideIcon::ArrowUpDown,
-            None,
+            Some(DeviceAction::Files),
         ))
         .child(divider())
         .child(button(
@@ -411,6 +412,15 @@ impl MainWindowView {
                 if let Some(id) = id {
                     self.controller
                         .update(cx, |ctrl, cx| ctrl.open_terminal_window(Some(id), cx));
+                } else {
+                    self.open_pair_modal(cx);
+                }
+            }
+            DeviceAction::Files => {
+                let id = self.controller.read(cx).selected_host_id.clone();
+                if let Some(id) = id {
+                    self.controller
+                        .update(cx, |ctrl, cx| ctrl.open_file_transfer_window(Some(id), cx));
                 } else {
                     self.open_pair_modal(cx);
                 }

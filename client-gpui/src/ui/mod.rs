@@ -2,6 +2,7 @@
 mod linux_input;
 pub mod chrome;
 pub mod controller;
+pub mod file_transfer;
 pub mod local_host;
 pub mod main_window;
 pub mod session_window;

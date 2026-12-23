@@ -2,6 +2,8 @@
 //! shell and never touches the desktop control slot, displays or media.
 
 mod pty;
+#[cfg(windows)]
+pub(crate) use pty::FileUser;
 mod registry;
 
 use std::sync::{Arc, Mutex};
@@ -161,6 +163,7 @@ where
         selected_display: None,
         displays: Vec::new(),
         terminal: Some(attachment.welcome.clone()),
+        file_transfer: None,
         route_ticket: None,
     }));
     tracing::info!(

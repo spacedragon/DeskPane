@@ -122,7 +122,13 @@ impl IrohTransport {
             return Err(tr::host_identity_unverified().into());
         }
         let (send, recv) = conn.open_bi().await.map_err(|_| tr::network_error())?;
-        let _ = send.set_priority(deskpane_iroh::CONTROL_STREAM_PRIORITY);
+        let priority = target
+            .stream_priority
+            .unwrap_or(deskpane_iroh::CONTROL_STREAM_PRIORITY);
+        let _ = send.set_priority(priority);
+        if priority == deskpane_iroh::FILE_STREAM_PRIORITY {
+            deskpane_iroh::configure_file_transfer_stream(&send);
+        }
         Ok(ConnectedTransport {
             stream: Box::new(tokio::io::join(recv, send)),
             transport_kind: TransportKind::Iroh,
