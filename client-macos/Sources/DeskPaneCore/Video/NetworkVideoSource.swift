@@ -184,6 +184,9 @@ public final class NetworkVideoSource: VideoSource {
     private var fpsWindowStartNs: UInt64 = 0
     private var fpsWindowFrames: UInt64 = 0
     private var lastNeedKeyFrameNs: UInt64 = 0
+    // Keep failures across decoder rebuilds and IDR epochs, but never across streams.
+    private var failed444Keys = 0
+    private var signalled444Fallback = false
 
     public init(
         streamId: UInt16 = 0,
@@ -332,6 +335,8 @@ public final class NetworkVideoSource: VideoSource {
         let invalidateBlock = {
             self.resetDecoderState()
             self.decoderEpoch = nil
+            self.failed444Keys = 0
+            self.signalled444Fallback = false
         }
         if DispatchQueue.getSpecific(key: queueKey) == true {
             invalidateBlock()
@@ -373,6 +378,17 @@ public final class NetworkVideoSource: VideoSource {
         }
         stateLock.unlock()
         callback?(newState)
+    }
+
+    // A format change must reach the controller even just after an ordinary IDR request.
+    private func request420Fallback() {
+        guard !signalled444Fallback else { return }
+        stateLock.lock()
+        let callback = _onNeedKeyFrame
+        stateLock.unlock()
+        guard let callback else { return }
+        signalled444Fallback = true
+        callback("vt_444_unsupported")
     }
 
     private func notifyNeedKeyFrame(_ reason: String) {
@@ -656,15 +672,21 @@ public final class NetworkVideoSource: VideoSource {
             )
         }
 
-        if status == noErr && previous == frameSequence && (flagsOut.contains(.frameDropped) || !needsIDR) { recordDroppedFrame() }
+        guard isActive(generation: generation) else { return }
+        // Synchronous VT can report a failed submission, a dropped callback, or both.
+        // Count the access unit once, including a missing first IDR callback.
+        if previous == frameSequence {
+            if activeDestinationPixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange && isIdr {
+                failed444Keys += 1
+                if failed444Keys >= 2 { request420Fallback() }
+            }
+            recordDroppedFrame()
+        }
         if status != noErr {
             Self.logger.error("VTDecompressionSessionDecodeFrame failed: \(status)")
-            recordDroppedFrame()
-            // Invalidate broken session (e.g. hardware reset) and request IDR.
             if status == kVTInvalidSessionErr {
                 resetDecoderState()
             }
-            notifyNeedKeyFrame("vt_submit_error_\(status)")
         }
     }
 
@@ -770,7 +792,11 @@ public final class NetworkVideoSource: VideoSource {
         )
         guard createStatus == noErr, let validSession = newSession else {
             Self.logger.error("VTDecompressionSessionCreate failed (444=\(isHevc444)): \(createStatus)")
-            notifyNeedKeyFrame(isHevc444 ? "vt_444_unsupported" : "vt_session_create_error_\(createStatus)")
+            if isHevc444 {
+                request420Fallback()
+            } else {
+                notifyNeedKeyFrame("vt_session_create_error_\(createStatus)")
+            }
             return false
         }
 
@@ -800,11 +826,14 @@ public final class NetworkVideoSource: VideoSource {
         generation: UInt64, frameTag: UInt64?, queuedNs: UInt64
     ) {
         guard isActive(generation: generation) else { return }
-        guard status == noErr, let pixelBuffer = imageBuffer else {
-            recordDroppedFrame()
-            notifyNeedKeyFrame("vt_decode_cb_error_\(status)")
+        guard status == noErr, let pixelBuffer = imageBuffer else { return }
+        if activeDestinationPixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+           CVPixelBufferGetPixelFormatType(pixelBuffer) != kCVPixelFormatType_444YpCbCr8BiPlanarFullRange {
+            request420Fallback()
             return
         }
+        failed444Keys = 0
+        signalled444Fallback = false
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)

@@ -34,6 +34,44 @@ struct NetworkVideoSourceTests {
         #endif
     }
 
+    @Test("Failed 444 IDRs bypass the keyframe throttle and recover on a real 420 frame")
+    func failed444IdrsFallBackTo420() throws {
+        let frames = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 320, height: 180, frameCount: 1)
+        let first = try #require(frames.first)
+        let (vps, sps, pps) = NetworkVideoSource.syntheticHevc444ParameterSets()
+        // Valid parameter sets open the decoder. The IDR has no usable slice payload.
+        var broken = Data()
+        for nal in [vps, sps, pps, Data([0x26, 0x01, 0xff])] {
+            broken.append(contentsOf: [0, 0, 0, 1])
+            broken.append(nal)
+        }
+        let source = NetworkVideoSource(streamId: 0, codec: .hevc)
+        var reasons: [String] = []
+        var formats: [OSType] = []
+        source.onNeedKeyFrame = { reasons.append($0) }
+        source.onFrame = { formats.append(CVPixelBufferGetPixelFormatType($0.pixelBuffer)) }
+        source.start()
+        defer { source.stop() }
+        source.pushAccessUnit(Data([1]), ptsUs: 0, isIdr: true, frameTag: keyTag(1))
+        source.flushAndWait()
+        #expect(reasons == ["decode_drop"])
+        for n in 1...3 {
+            source.pushAccessUnit(broken, ptsUs: UInt64(n), isIdr: true, frameTag: keyTag(1))
+            source.flushAndWait()
+            if n == 1 && source.sessionCreations > 0 {
+                #expect(!reasons.contains("vt_444_unsupported"))
+            }
+        }
+        #if arch(arm64)
+        #expect(source.sessionCreations > 0)
+        #endif
+        #expect(reasons.filter { $0 == "vt_444_unsupported" }.count == 1)
+        #expect(formats.isEmpty)
+        source.pushAccessUnit(first.data, ptsUs: 1000, isIdr: true, frameTag: keyTag(2))
+        source.flushAndWait()
+        #expect(formats == [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange])
+    }
+
     @Test("Decoded 4:2:0 HEVC frames report actual 420f pixel format and half-resolution chroma plane")
     func decodedPixelFormatFollowsActualBufferAndNeverMislabels() throws {
         let frames = try encodeSyntheticAnnexBFrames(codec: .hevc, width: 640, height: 360, frameCount: 2)
