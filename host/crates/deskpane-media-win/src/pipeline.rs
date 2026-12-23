@@ -111,6 +111,13 @@ pub struct AcquireSample {
     pub foreground: Option<(u32, u32)>,
 }
 
+#[cfg(any(windows, test))]
+impl AcquireSample {
+    pub(crate) fn new_preview_image(&self) -> bool {
+        !self.wait_timeout && !self.pointer_only && self.snapshot == SnapshotResult::NotAttempted
+    }
+}
+
 #[derive(Debug)]
 pub enum StreamPipelineEvent {
     Started {
@@ -711,10 +718,8 @@ fn run_windows_display_pipeline<F>(
                     if let Some(control) = config.recovery.as_ref() {
                         if !capture.ordinary() || capture.sample.protected || capture.sample.missing_texture {
                             control.preview.clear();
-                        } else if let Some((ticket, frame)) = ticket.zip(fresh.as_ref()).filter(|_| {
-                            !capture.sample.wait_timeout && !capture.sample.pointer_only
-                                && capture.sample.snapshot == SnapshotResult::NotAttempted
-                        }) {
+                        } else if let Some((ticket, frame)) = ticket.zip(fresh.as_ref())
+                            .filter(|_| capture.sample.new_preview_image()) {
                             control.preview.sample(ticket, || {
                                 if !capture.still_current() {return None;}
                                 crate::preview::readback(&frame.texture).filter(|_| capture.still_current())

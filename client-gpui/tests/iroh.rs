@@ -431,6 +431,15 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
         }
     }
 
+    #[cfg(target_os = "macos")]
+    let mode = |active, reason: &str| {
+        client.send(WireMessage::v1(MessageBody::ControlState(
+            deskpane_protocol::ControlState { active, reason: reason.into() },
+        )));
+    };
+    #[cfg(target_os = "macos")]
+    mode(false, "user_toggle");
+
     // 1. Open NetworkVideoSource on stream_id = 0 and start HEVC 640x360 stream over iroh Uni-Streams.
     bridge
         .open_network_video(0, first_codec, Some("Test first codec iroh"))
@@ -490,10 +499,16 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
             }
         };
         timeout(Duration::from_secs(10), async {
+            // Viewing an authorized picture does not require sending input.
             while next().await != Some(51) {}
+            mode(true, "user_toggle");
+            assert_eq!(next().await, Some(51));
             runtime.set_control_enabled(false).await.unwrap();
             while next().await.is_some() {}
+            mode(false, "user_toggle");
+            mode(true, "user_toggle");
             assert!(next().await.is_none());
+            mode(false, "user_toggle");
             shade.store(102, Ordering::Release);
             runtime.set_control_enabled(true).await.unwrap();
             loop {
@@ -505,6 +520,21 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
             shade.store(153, Ordering::Release);
             loop {
                 if let Some(level) = next().await { assert_eq!(level,153); break; }
+            }
+            // Lose the picture and take control again inside one interval.
+            // A new input mode must not restore a pre-loss sample.
+            shade.store(204, Ordering::Release);
+            mode(false, "signal_lost");
+            mode(true, "ready");
+            // Earlier reports may already be in transit on the ordered stream.
+            while let Some(level) = next().await {
+                assert_eq!(level, 153, "missing blank report at signal loss");
+            }
+            loop {
+                if let Some(level) = next().await {
+                    assert_eq!(level, 204);
+                    break;
+                }
             }
         }).await.expect("no fresh frosted preview after permission change");
     }

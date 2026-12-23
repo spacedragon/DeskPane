@@ -306,6 +306,7 @@ struct Gate {
     ticket: u32,
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
+    preview_presented: bool,
     scene_frames: crate::scene::Frames,
     capture_alive: Instant,
     desktop_id: Option<u64>,
@@ -365,6 +366,7 @@ impl Gate {
             ticket: 0,
             sent: Default::default(),
             presented: None,
+            preview_presented: false,
             scene_frames: Default::default(),
             capture_alive: Instant::now(),
             desktop_id: None,
@@ -960,10 +962,17 @@ impl Gate {
         }
     }
 
-    fn invalidate(&mut self) {
+    // Losing the picture or the Host's permission cancels in-flight
+    // readbacks. Do not disturb the video encoder or its feedback history.
+    fn pause_preview(&mut self) {
+        self.preview_presented = false;
         if let Some(control) = &self.recovery {
             control.preview.clear();
         }
+    }
+
+    fn invalidate(&mut self) {
+        self.pause_preview();
         self.resume();
         self.key = None;
         self.written = None;
@@ -1053,6 +1062,7 @@ impl Gate {
         self.confirmed = self.desktop_id.is_some();
         self.rate.presented(ack.seq);
         self.presented = Some((ack.seq, Instant::now()));
+        self.preview_presented = true;
         self.key_arrived(ack.seq);
     }
 
@@ -1328,9 +1338,7 @@ impl VideoSink {
                 // separately from video. Neither proves this frame is safe.
                 g.ordinary = acquire.ordinary;
                 if acquire.ordinary != Some(true) || acquire.protected {
-                    if let Some(control) = &g.recovery {
-                        control.preview.clear();
-                    }
+                    g.pause_preview();
                 }
                 g.publish_rate();
                 g.capture_alive = Instant::now();
@@ -1455,6 +1463,7 @@ impl VideoSink {
                         g.epoch = new_epoch();
                         g.tracker.cancel_all();
                         g.presented = None;
+                        g.pause_preview();
                         g.sent.clear();
                         g.planned_ms.clear();
                         g.rate.reset(Instant::now());
@@ -2184,6 +2193,10 @@ impl ActiveVideoStream {
         self.gate.lock().unwrap().recovery.clone()
     }
 
+    pub(crate) fn pause_preview(&self) {
+        self.gate.lock().unwrap().pause_preview();
+    }
+
     /// Check again when the message leaves the priority queue. Never attach
     /// a field to an earlier generation, or while video is held for repair.
     pub(crate) fn attach_preview(&self, health: &mut VideoHealth, allowed: bool) {
@@ -2191,7 +2204,7 @@ impl ActiveVideoStream {
         let current = || {
             let mut gate = self.gate.lock().unwrap();
             gate.refresh_desktop();
-            gate.permits(Some(health.epoch))
+            gate.preview_presented && gate.permits(Some(health.epoch))
                 && gate.input_epoch.is_some() && gate.input_epoch == health.input_epoch
                 && gate.repair.is_none_or(|r| r.plan == Recovery::Anchor) && !gate.awaiting_key
                 && gate.ordinary == Some(true) && health.ordinary.is_none()
@@ -3328,6 +3341,37 @@ mod tests {
             assert!(tokens.iter().all(|t| !g.accepts_input(*t, true)));
             assert!(!g.permits(Some(ack.epoch)));
         }
+    }
+
+    #[test]
+    fn pausing_a_preview_fences_readback_without_resetting_live_video() {
+        let mut gate = Gate::new(60);
+        let control = Arc::new(RecoveryControl::default());
+        gate.recovery = Some(control.clone());
+        gate.bind(Some(1));
+        gate.sent.push_back(7);
+        let ack = VideoPresented { epoch: gate.epoch, seq: 7 };
+        gate.ack(ack);
+        assert!(gate.preview_presented);
+        let preview = &control.preview;
+        preview.enable(Arc::new(|| true));
+        let sample = |shade| crate::preview::frost_bgra(128, 80, 512, &vec![shade; 512 * 80]);
+        assert!(preview.report(true).is_none());
+        preview.sample(preview.begin().unwrap(), || {
+            gate.pause_preview();
+            assert!(!gate.preview_presented);
+            assert!(gate.permits(Some(ack.epoch)));
+            assert!(preview.begin().is_none());
+            gate.ack(VideoPresented { seq: 8, ..ack });
+            assert!(!gate.preview_presented);
+            gate.ack(ack);
+            assert!(gate.preview_presented);
+            assert!(preview.report(true).is_none());
+            sample(51)
+        });
+        assert!(preview.report(true).is_none());
+        preview.sample(preview.begin().unwrap(), || sample(102));
+        assert_eq!(preview.report(true), sample(102));
     }
 
     #[test]

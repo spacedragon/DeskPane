@@ -46,6 +46,7 @@ impl AppController {
             && self.desktop_access.available
             && self.desktop_access.frosted_preview
             && self.host_control_enabled
+            && self.input_controller.video_signal_active
             && !self.input_controller.display_paused
             && self.is_session_open()
             && self.host_client.is_current_session(session)

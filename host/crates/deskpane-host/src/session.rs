@@ -1603,6 +1603,8 @@ async fn handle_control_session<S>(
         while let Some(mut msg) = outbound.pop() {
             if let (MessageBody::VideoHealth(health), Some(video)) = (&mut msg.body, &slot_guard.active_video) {
                 if frosted_preview {
+                    // View only still authorizes watching the session. Input
+                    // ownership cannot grant or renew a picture by itself.
                     video.attach_preview(health, host_control_enabled && network_selected
                         && !control_paused_for_display_change && control_rx.is_empty());
                 }
@@ -1690,6 +1692,11 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ControlState(state) => {
+                                if !state.active && matches!(state.reason.as_str(), "signal_lost" | "awaiting_picture") {
+                                    if let Some(video) = &slot_guard.active_video {
+                                        video.pause_preview();
+                                    }
+                                }
                                 // A picture that stops takes no control away,
                                 // and gives a watching visitor none.
                                 // One who took control before there is a
@@ -2268,8 +2275,8 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
-                            if let Some(control) = slot_guard.active_video.as_ref().and_then(ActiveVideoStream::preview_control) {
-                                control.preview.clear();
+                            if let Some(video) = &slot_guard.active_video {
+                                video.pause_preview();
                             }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             publish_display_control(enabled && display_control);
@@ -2292,6 +2299,9 @@ async fn handle_control_session<S>(
                             })));
                         }
                         HostControlCommand::RevokeClient(revoked_id) if revoked_id == hello.client_id => {
+                            if let Some(video) = &slot_guard.active_video {
+                                video.pause_preview();
+                            }
                             let _ = write_message(
                                 &mut writer,
                                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
