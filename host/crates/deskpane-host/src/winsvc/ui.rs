@@ -285,7 +285,7 @@ unsafe fn refresh(hwnd: HWND) {
     v.fallback = recover || (fallback && old.fallback && IsIconic(hwnd) != 0);
     VIEW.with_borrow_mut(|state| *state = v.clone());
     layout(hwnd, &v);
-    let notice = v.snapshot.as_ref().and_then(Snapshot::control_notice);
+    let notice = v.snapshot.as_ref().and_then(Snapshot::notice);
     if v.snapshot.is_some() || v.status != Some(true) {
         bar::update(v.bar, notice);
     }

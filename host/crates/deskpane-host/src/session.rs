@@ -289,7 +289,7 @@ pub struct HostRuntime {
     pub video_pressure: crate::file_transfer::VideoQueuePressure,
     /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
     pub file_transfer_root: Option<std::path::PathBuf>,
-    pub(crate) snapshots: crate::snapshot::Limiter,
+    pub(crate) snapshots: crate::snapshot::Ledger,
 }
 
 impl HostRuntime {

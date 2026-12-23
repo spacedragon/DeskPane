@@ -372,6 +372,7 @@ pub fn state_file(name: &str) -> bool {
             | "host_key.pem"
             | "host_state.json"
             | "host_state.lock"
+            | "snapshots.log"
             | "host_iroh.key"
             | "iroh.json"
             | "scene_preferences.json"
@@ -1094,7 +1095,7 @@ mod tests {
                 "{name}"
             );
         }
-        for name in ["host_cert.pem", "host_state.json", "host_state.lock"] {
+        for name in ["host_cert.pem", "host_state.json", "host_state.lock", "snapshots.log"] {
             assert!(state_file(name), "{name}");
         }
         for name in [

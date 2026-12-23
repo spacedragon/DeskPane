@@ -155,6 +155,10 @@ message!(being_controlled,
     "Controlled",
     "被控中",
     "受控中");
+message!(picture_taken,
+    "Sent one still picture",
+    "已发送一张桌面静态图",
+    "已傳送一張桌面靜態圖");
 message!(lan,
     "LAN",
     "局域网",

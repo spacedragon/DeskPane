@@ -227,7 +227,7 @@ impl LocalHostPanel {
                 Incoming::Idle => tr::tip_paused().into(),
             },
             disconnect: snapshot.and_then(Snapshot::disconnect_target),
-            notice: snapshot.and_then(Snapshot::control_notice),
+            notice: snapshot.and_then(Snapshot::notice),
         }
     }
 

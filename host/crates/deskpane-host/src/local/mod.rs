@@ -23,6 +23,9 @@ pub struct Snapshot {
     /// Only returned for TrayStatus. Legacy readers reject unknown fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<DesktopVisit>,
+    /// A device just got a still picture. Only for TrayStatus as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<PictureTaken>,
     pub clipboard_allowed: bool,
     pub clipboard_active: bool,
     pub input_error: Option<String>,
@@ -91,12 +94,46 @@ pub struct DesktopVisit {
     pub control_seconds: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PictureTaken {
+    pub number: u64,
+    pub name: String,
+    /// `Device::short_id`, since names may repeat.
+    pub device: String,
+    pub seconds: u64,
+}
+
+/// What the active tray shows at the top of the screen for a moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ControlNotice {
-    pub id: String,
-    pub acquisition: u64,
+pub struct Notice {
+    pub kind: NoticeKind,
     pub name: String,
     pub elapsed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    Control { id: String, acquisition: u64 },
+    Picture { number: u64, device: String },
+}
+
+impl Notice {
+    /// Seconds left on the Host's monotonic clock.
+    pub fn remaining(&self) -> u64 {
+        let total = match self.kind {
+            NoticeKind::Control { .. } => NOTICE_SECONDS,
+            NoticeKind::Picture { .. } => PICTURE_SECONDS,
+        };
+        total.saturating_sub(self.elapsed)
+    }
+
+    pub fn target(&self) -> Option<DisconnectTarget> {
+        match &self.kind {
+            NoticeKind::Control { id, .. } => Some(DisconnectTarget::Desktop(id.clone())),
+            NoticeKind::Picture { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,18 +153,35 @@ impl Snapshot {
         }
     }
 
-    pub fn control_notice(&self) -> Option<ControlNotice> {
-        let desktop = self.desktop.as_ref()?;
-        let elapsed = desktop.control_seconds?;
-        if self.viewing || elapsed >= NOTICE_SECONDS {
-            return None;
-        }
-        Some(ControlNotice {
-            id: desktop.id.clone(),
-            acquisition: desktop.acquisition,
+    /// Control matters more than a picture taken before it.
+    pub fn notice(&self) -> Option<Notice> {
+        self.control_notice().or_else(|| self.picture_notice())
+    }
+
+    fn control_notice(&self) -> Option<Notice> {
+        let desktop = self.desktop.as_ref().filter(|_| !self.viewing)?;
+        let notice = Notice {
+            kind: NoticeKind::Control {
+                id: desktop.id.clone(),
+                acquisition: desktop.acquisition,
+            },
             name: self.controller.clone()?,
-            elapsed,
-        })
+            elapsed: desktop.control_seconds?,
+        };
+        (notice.remaining() > 0).then_some(notice)
+    }
+
+    fn picture_notice(&self) -> Option<Notice> {
+        let picture = self.picture.as_ref()?;
+        let notice = Notice {
+            kind: NoticeKind::Picture {
+                number: picture.number,
+                device: picture.device.clone(),
+            },
+            name: picture.name.clone(),
+            elapsed: picture.seconds,
+        };
+        (notice.remaining() > 0).then_some(notice)
     }
 }
 
@@ -146,6 +200,9 @@ impl DisconnectTarget {
 
 /// Both trays use the agent's monotonic control clock, independent of session age.
 pub const NOTICE_SECONDS: u64 = 3;
+/// Nobody asked for this one, so it stays a little longer. It must end before
+/// the Host takes another picture, see `snapshot.rs`.
+pub const PICTURE_SECONDS: u64 = 5;
 
 /// Device identities cross a command line and a pipe, so only the forms that
 /// pairing produces are accepted there.
@@ -378,7 +435,9 @@ mod tests {
                 let notice = snapshot.control_notice();
                 assert_eq!(notice.is_some(), seconds < NOTICE_SECONDS);
                 if let Some(notice) = notice {
-                    assert_eq!((notice.acquisition, notice.elapsed), (acquisition, seconds));
+                    let id = "same-session".to_owned();
+                    assert_eq!(notice.kind, NoticeKind::Control { id, acquisition });
+                    assert_eq!(notice.elapsed, seconds);
                 }
             }
         }
@@ -388,6 +447,32 @@ mod tests {
         assert!(snapshot.control_notice().is_none());
         let legacy = serde_json::to_string(&snapshot).unwrap();
         assert!(!legacy.contains("\"desktop\""));
+    }
+
+    #[test]
+    fn a_picture_is_announced_for_a_moment_but_never_instead_of_control() {
+        let mut snapshot = Snapshot {
+            picture: Some(PictureTaken {
+                number: 7,
+                name: "Laptop".into(),
+                device: "12345678…abcdef".into(),
+                seconds: 0,
+            }),
+            ..Snapshot::default()
+        };
+        let notice = snapshot.notice().unwrap();
+        assert_eq!((notice.name.as_str(), notice.remaining()), ("Laptop", PICTURE_SECONDS));
+        assert!(notice.target().is_none(), "there is nothing to disconnect");
+        snapshot.controller = Some("Visitor".into());
+        snapshot.desktop = Some(DesktopVisit {
+            id: "visit".into(),
+            acquisition: 1,
+            control_seconds: Some(0),
+        });
+        assert!(snapshot.notice().unwrap().target().is_some());
+        snapshot.desktop = None;
+        snapshot.picture.as_mut().unwrap().seconds = PICTURE_SECONDS;
+        assert!(snapshot.notice().is_none());
     }
 
     #[test]

@@ -248,8 +248,27 @@ impl LocalHost {
             });
             (active.clone(), elapsed, viewing, desktop)
         };
-        let (host, controller, devices) = {
+        let (host, controller, picture, devices) = {
             let st = rt.state.lock().await;
+            let picture = rt
+                .snapshots
+                .last()
+                .map(|p| (p.at.elapsed().as_secs(), p))
+                .filter(|(seconds, _)| tray && *seconds < PICTURE_SECONDS)
+                .map(|(seconds, p)| PictureTaken {
+                    number: p.number,
+                    // As approved here, not as the device calls itself now.
+                    name: st
+                        .paired_clients
+                        .iter()
+                        .find(|c| c.client_id == p.client_id)
+                        .map(|c| label(&c.client_name))
+                        .unwrap_or_default(),
+                    device: Some(&p.client_id)
+                        .filter(|id| valid_device_id(id))
+                        .map_or_else(|| short_hex(""), |id| short_hex(id.trim_start_matches("iroh:"))),
+                    seconds,
+                });
             let controller = active.map(|id| {
                 st.paired_clients
                     .iter()
@@ -270,7 +289,7 @@ impl LocalHost {
                     file_transfer: c.file_transfer_enabled,
                 })
                 .collect();
-            (label(&st.host_name), controller, devices)
+            (label(&st.host_name), controller, picture, devices)
         };
         let pairing = rt.active_pairing.lock().await;
         let win = pairing.as_ref().filter(|w| w.remaining_secs() > 0);
@@ -278,6 +297,7 @@ impl LocalHost {
         Ok(Snapshot {
             elapsed,
             desktop,
+            picture,
             clipboard_allowed: clipboard.allowed(),
             clipboard_active: clipboard.generation() != 0,
             input_error: (self.input_error)(),
@@ -326,7 +346,9 @@ impl LocalHost {
         (addresses, iroh)
     }
 
+    /// Call every ten seconds while serving.
     pub fn publish_addresses(&self, lan: Option<String>) {
+        self.runtime.snapshots.route(lan.as_deref(), Instant::now());
         self.lan.send_replace(lan.clone());
         let ticket = self.iroh.as_ref().and_then(|s| s.status().ticket);
         let addresses = HostAddresses { lan, ticket };

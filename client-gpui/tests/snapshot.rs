@@ -71,7 +71,11 @@ fn a_paired_device_gets_one_picture_and_never_looks_like_a_visitor() {
     let second = pair("second");
     let jpeg = ask(&second).expect("a picture");
     assert_eq!(last_picture::decode(&jpeg).unwrap().dimensions(), (960, 540));
-    assert_eq!(ask(&second), Err(SnapshotError::Unavailable), "not again at once");
+    let picture = host.call(Request::TrayStatus {}).unwrap().picture.expect("a notice");
+    assert_eq!(picture.name, "second");
+    let log = std::fs::read_to_string(dir.path().join("host/snapshots.log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "one line per picture");
+    assert_eq!(ask(&second), Err(SnapshotError::Unavailable), "not again");
 
     let (mut record, transport) = pair("third");
     record.auth_token = "withdrawn".into();
