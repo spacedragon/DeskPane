@@ -12,7 +12,7 @@ use async_channel::Receiver;
 use deskpane_protocol::{
     AUDIO_CHANNELS, AUDIO_FRAME_DURATION_MS, AUDIO_SAMPLE_RATE_HZ, AppScene, AudioCodec,
     AudioStreamState, BROADCAST_STREAM_ID, CaptureTarget, DisplayInfo, MessageBody, RequestIdr,
-    Scene, SelectDisplay, StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, VideoCodec,
+    Scene, SelectDisplay, StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, VideoChroma, VideoCodec,
     VideoPolicy, VideoStreamState, WireMessage,
 };
 use gpui_kit::*;
@@ -134,6 +134,8 @@ pub struct AppController {
     pub app_scene: Option<AppScene>,
     /// The Host can add a dedicated display for this visit.
     pub host_virtual_display: bool,
+    /// Both peers probed and negotiated Office 4:4:4 HEVC support for this session.
+    pub host_office_chroma_444: bool,
     /// Last report about that display.
     pub virtual_display: Option<deskpane_protocol::VirtualDisplayStatus>,
     /// The display ID this client last followed, which Windows can change.
@@ -173,6 +175,10 @@ pub struct AppController {
     pub host_supports_audio_stream: bool,
     pub network_video_codec: Option<VideoCodec>,
     pub network_video_encoder: Option<String>,
+    pub network_video_chroma: Option<VideoChroma>,
+    pub network_video_chroma_reason: Option<String>,
+    pub chroma_runtime_fallback: bool,
+    pub network_video_encoder_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     pub network_video_bitrate_mbps: f64,
     pub network_video_status_note: Option<String>,
     pub(super) stream: super::stream::Stream,
@@ -320,6 +326,7 @@ impl AppController {
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
+            host_office_chroma_444: false,
             virtual_display: None,
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
@@ -348,6 +355,10 @@ impl AppController {
             host_supports_audio_stream: false,
             network_video_codec: None,
             network_video_encoder: None,
+            network_video_chroma: None,
+            network_video_chroma_reason: None,
+            chroma_runtime_fallback: false,
+            network_video_encoder_diagnostics: None,
             network_video_bitrate_mbps: 0.0,
             network_video_status_note: None,
             stream: Default::default(),
@@ -688,14 +699,76 @@ impl AppController {
         self.media_host_id.as_deref()
     }
 
+    pub fn office_chroma_444_pref(&self, host_id: &str) -> bool {
+        self.prefs
+            .host_profiles
+            .get(host_id)
+            .is_some_and(|p| p.office_chroma_444)
+    }
+
+    pub fn set_office_chroma_444(
+        &mut self,
+        host_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(profile) = self.prefs.host_profiles.get_mut(host_id) {
+            profile.office_chroma_444 = enabled;
+        } else {
+            return;
+        }
+        if !enabled && self.session_host_id() == Some(host_id) {
+            self.chroma_runtime_fallback = false;
+        }
+        self.save_preferences();
+        if self.session_host_id() == Some(host_id) {
+            self.send_video_policy();
+        }
+        cx.notify();
+    }
+
+    pub fn chroma_display_state(&self, host_id: &str) -> crate::model::chroma::ChromaDisplayState {
+        let connected = self.is_host_connected_for(host_id);
+        let active_session_host = connected && self.session_host_id() == Some(host_id);
+        crate::model::chroma::ChromaDisplayState {
+            requested: self.office_chroma_444_pref(host_id),
+            client_supported: NativeBridge::supports_hevc_444_decode(),
+            host_supported: connected && self.host_office_chroma_444,
+            connected,
+            network_video_active: active_session_host && self.network_video_active(),
+            is_game_mode: active_session_host
+                && self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            runtime_decode_fallback: active_session_host && self.chroma_runtime_fallback,
+            host_reported_chroma: if active_session_host {
+                self.network_video_chroma
+            } else {
+                None
+            },
+            host_reported_reason: if active_session_host {
+                self.network_video_chroma_reason.clone()
+            } else {
+                None
+            },
+            decoded_pixel_format: if active_session_host {
+                self.current_frame.as_ref().map(|f| f.pixel_format)
+            } else {
+                None
+            },
+        }
+    }
+
     pub fn video_policy(&self) -> VideoPolicy {
         let max_mbps = self.session_host_id()
             .and_then(|id| self.prefs.video_limits_mbps.get(id).copied());
-        self.host_limits.policy(
+        let mut policy = self.host_limits.policy(
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             max_mbps,
             self.decoder_limit.current(self.target_fps()),
-        )
+        );
+        policy.office_chroma_444 = self
+            .session_host_id()
+            .is_some_and(|id| self.chroma_display_state(id).policy_requests_444());
+        policy
     }
 
     pub fn frame_rate(&self) -> FrameRate {
@@ -1486,6 +1559,11 @@ impl AppController {
             }
             BridgeEvent::NetworkNeedIdr(ev) => {
                 if ev.stream_id == 0 {
+                    if ev.reason == "vt_444_unsupported" && !self.chroma_runtime_fallback {
+                        tracing::warn!("macOS VideoToolbox rejected 4:4:4 session; reverting to 4:2:0");
+                        self.chroma_runtime_fallback = true;
+                        self.send_video_policy();
+                    }
                     self.recover_video(Request::Decoder);
                 }
             }
@@ -1589,6 +1667,11 @@ impl AppController {
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
                 self.host_virtual_display = welcome.capabilities.virtual_display;
+                self.host_office_chroma_444 = welcome.capabilities.office_chroma_444;
+                self.chroma_runtime_fallback = false;
+                self.network_video_chroma = None;
+                self.network_video_chroma_reason = None;
+                self.network_video_encoder_diagnostics = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
@@ -1909,12 +1992,22 @@ impl AppController {
                         let desktop = self.stream.health.and_then(|(h, _)| h.input_epoch);
                         self.reset_video(None, desktop);
                         self.stream.clear_source();
+                        self.network_video_chroma = None;
+                        self.network_video_chroma_reason = None;
+                        self.network_video_encoder_diagnostics = None;
                     }
                     if let Some(codec) = status.codec {
                         self.network_video_codec = Some(codec);
                     }
                     if let Some(enc) = status.encoder_name {
                         self.network_video_encoder = Some(enc);
+                    }
+                    if status.state == VideoStreamState::Running {
+                        self.network_video_chroma = status.chroma;
+                        self.network_video_chroma_reason = status.chroma_reason;
+                        self.network_video_encoder_diagnostics = status.encoder_diagnostics.clone();
+                    } else if let Some(diag) = status.encoder_diagnostics.clone() {
+                        self.network_video_encoder_diagnostics = Some(diag);
                     }
                     match status.state {
                         VideoStreamState::Starting => {
@@ -1943,9 +2036,13 @@ impl AppController {
                             // toast outlives the outage and used to obscure recovered video.
                             self.av_sync.lock().set_protected_desktop(true);
                             self.video_pacer.clear();
-                            let category = self.stream
-                                .unavailable(status.reason.as_deref().unwrap_or_default());
-                            self.network_video_status_note = Some(category.message().to_owned());
+                            let reason = status.reason.as_deref().unwrap_or_default();
+                            let category = self.stream.unavailable(reason);
+                            self.network_video_status_note = Some(if reason.starts_with("deskpane:encoder_") {
+                                tr::peer_message(reason).to_owned()
+                            } else {
+                                category.message().to_owned()
+                            });
                         }
                         VideoStreamState::Unsupported => {
                             let reason = status
@@ -1959,6 +2056,13 @@ impl AppController {
                             let reason = status
                                 .reason
                                 .map(|s| tr::peer_message(&s).to_owned())
+                                .or_else(|| {
+                                    status
+                                        .encoder_diagnostics
+                                        .as_ref()
+                                        .and_then(|d| d.last_failure.as_ref())
+                                        .map(|f| tr::peer_message(&f.diagnostic_id).to_owned())
+                                })
                                 .unwrap_or_else(|| tr::video_encoder_fault().to_string());
                             self.network_video_status_note = Some(reason.clone());
                             self.push_session_toast(NoticeLevel::Error, reason);
@@ -2089,11 +2193,16 @@ impl AppController {
                     self.pause_video(None);
                     self.network_video_codec = None;
                     self.network_video_encoder = None;
+                    self.network_video_chroma = None;
+                    self.network_video_chroma_reason = None;
+                    self.network_video_encoder_diagnostics = None;
                     self.network_video_bitrate_mbps = 0.0;
                     self.network_video_status_note = None;
                     self.bridge.close_network_video(0);
                     self.current_frame = None;
                 }
+                self.host_office_chroma_444 = false;
+                self.chroma_runtime_fallback = false;
                 if self.video_router.preference == VideoSourcePreference::NetworkIroh {
                     self.current_frame = None;
                     self.video_signal = Self::armed_network_video_signal();
@@ -2927,6 +3036,9 @@ impl AppController {
             self.av_sync.lock().set_video_active(false);
             self.network_video_codec = None;
             self.network_video_encoder = None;
+            self.network_video_chroma = None;
+            self.network_video_chroma_reason = None;
+            self.network_video_encoder_diagnostics = None;
             self.network_video_bitrate_mbps = 0.0;
             self.network_video_status_note = None;
             if self.lifecycle.host_link.is_connected() {
@@ -2957,6 +3069,9 @@ impl AppController {
         self.render_fps_start = Instant::now();
         self.network_video_bitrate_mbps = 0.0;
         self.network_video_codec = Some(VideoCodec::Hevc);
+        self.network_video_chroma = None;
+        self.network_video_chroma_reason = None;
+        self.network_video_encoder_diagnostics = None;
         self.network_video_status_note = None;
         self.video_router.network_video_active = true;
         self.pause_video(None);

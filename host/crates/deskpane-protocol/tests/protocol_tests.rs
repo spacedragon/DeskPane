@@ -283,7 +283,8 @@ fn media_datagram_header_roundtrip_and_stream_id_layout() {
 fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() {
     use deskpane_protocol::{
         AudioCaptureMode, CaptureTarget, InputTarget, RequestIdr, StartStream, StopStream,
-        StreamCursorMode, VideoCodec, VideoStreamState, VideoStreamStatus,
+        StreamCursorMode, VideoCodec, VideoEncoderAttempt, VideoEncoderDiagnostics,
+        VideoStreamState, VideoStreamStatus,
     };
 
     // 1. StartStream Display & Window targets.
@@ -340,6 +341,9 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
             height: Some(2160),
             fps: Some(60),
             reason: Some("uac_desktop_protected".into()),
+            chroma: None,
+            chroma_reason: None,
+            encoder_diagnostics: None,
         })),
         WireMessage::v1(MessageBody::AudioCaptureMode(
             AudioCaptureMode::SelectedWindows {
@@ -351,7 +355,62 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
         assert_eq!(decode_frame(&encoded).unwrap(), msg);
     }
 
-    // 3. InputEventMessage window target roundtrip while keeping v1 display JSON untouched.
+    // 3. VideoStreamStatus optional encoder_diagnostics backward compatibility.
+    let legacy_json = r#"{"version":1,"type":"video_stream_status","payload":{"stream_id":0,"state":"running","codec":"hevc","encoder_name":"NVENC"}}"#;
+    let legacy_msg: WireMessage = serde_json::from_str(legacy_json).unwrap();
+    let WireMessage {
+        body: MessageBody::VideoStreamStatus(legacy_status),
+        ..
+    } = legacy_msg
+    else {
+        panic!("expected VideoStreamStatus");
+    };
+    assert!(legacy_status.encoder_diagnostics.is_none());
+    let reencoded = serde_json::to_string(&WireMessage::v1(MessageBody::VideoStreamStatus(
+        legacy_status,
+    )))
+    .unwrap();
+    assert!(!reencoded.contains("encoder_diagnostics"));
+
+    let diag_msg = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        stream_id: 0,
+        state: VideoStreamState::Running,
+        codec: Some(VideoCodec::Hevc),
+        encoder_name: Some("MFT-HW".into()),
+        width: Some(2560),
+        height: Some(1440),
+        fps: Some(60),
+        reason: None,
+        chroma: Some(deskpane_protocol::VideoChroma::Yuv420),
+        chroma_reason: None,
+        encoder_diagnostics: Some(VideoEncoderDiagnostics {
+            backend: Some("MFT-HW".into()),
+            preference: "auto".into(),
+            pixel_format: "nv12".into(),
+            fallback_used: true,
+            recovery_retry_used: true,
+            last_failure: Some(VideoEncoderAttempt {
+                backend: "NVENC".into(),
+                codec: Some(VideoCodec::Hevc),
+                stage: "encode".into(),
+                reason: "timeout".into(),
+                code: None,
+                diagnostic_id: "deskpane:encoder_timeout".into(),
+            }),
+            attempts: vec![VideoEncoderAttempt {
+                backend: "NVENC".into(),
+                codec: Some(VideoCodec::Hevc),
+                stage: "cooldown".into(),
+                reason: "in_cooldown".into(),
+                code: Some(60),
+                diagnostic_id: "deskpane:encoder_in_cooldown".into(),
+            }],
+        }),
+    }));
+    let diag_encoded = encode_frame(&diag_msg).unwrap();
+    assert_eq!(decode_frame(&diag_encoded).unwrap(), diag_msg);
+
+    // 4. InputEventMessage window target roundtrip while keeping v1 display JSON untouched.
     let win_input = WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
         video_epoch: None,
         seq: 55,
@@ -720,6 +779,157 @@ fn gamepad_snapshots_roundtrip_and_release_discards_queued_state() {
     assert!(queue.push(release.clone()));
     assert_eq!(queue.pop(), Some(release));
     assert_eq!(queue.pop(), None);
+}
+
+#[test]
+fn office_chroma_444_fields_are_optional_and_backward_compatible() {
+    use deskpane_protocol::{
+        Capabilities, VideoChroma, VideoCodec, VideoPolicy, VideoStreamState, VideoStreamStatus,
+    };
+
+    // Default capabilities and policy omit office_chroma_444 on the wire.
+    let legacy_caps = serde_json::to_string(&Capabilities::default()).unwrap();
+    assert!(!legacy_caps.contains("office_chroma_444"));
+    assert!(!serde_json::from_str::<Capabilities>(&legacy_caps)
+        .unwrap()
+        .office_chroma_444);
+
+    let legacy_policy = serde_json::to_string(&VideoPolicy::default()).unwrap();
+    assert!(!legacy_policy.contains("office_chroma_444"));
+    assert!(!serde_json::from_str::<VideoPolicy>(&legacy_policy)
+        .unwrap()
+        .office_chroma_444);
+
+    // Explicit 4:4:4 negotiation and status round-trip cleanly.
+    let caps = Capabilities {
+        office_chroma_444: true,
+        ..Capabilities::default()
+    };
+    let caps_json = serde_json::to_string(&caps).unwrap();
+    assert!(caps_json.contains("\"office_chroma_444\":true"));
+    assert_eq!(serde_json::from_str::<Capabilities>(&caps_json).unwrap(), caps);
+
+    let policy = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy {
+        game: false,
+        max_mbps: Some(50),
+        max_fps: Some(60),
+        office_chroma_444: true,
+    }));
+    assert_eq!(decode_frame(&encode_frame(&policy).unwrap()).unwrap(), policy);
+
+    let status_444 = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        stream_id: 0,
+        state: VideoStreamState::Running,
+        codec: Some(VideoCodec::Hevc),
+        encoder_name: Some("NVENC".into()),
+        width: Some(2560),
+        height: Some(1440),
+        fps: Some(60),
+        reason: None,
+        encoder_diagnostics: None,
+        chroma: Some(VideoChroma::Yuv444),
+        chroma_reason: None,
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&status_444).unwrap()).unwrap(),
+        status_444
+    );
+
+    let status_fallback = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        stream_id: 0,
+        state: VideoStreamState::Running,
+        codec: Some(VideoCodec::Hevc),
+        encoder_name: Some("NVENC".into()),
+        width: Some(2560),
+        height: Some(1440),
+        fps: Some(60),
+        reason: None,
+        encoder_diagnostics: None,
+        chroma: Some(VideoChroma::Yuv420),
+        chroma_reason: Some("deskpane:chroma_game_mode".into()),
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&status_fallback).unwrap()).unwrap(),
+        status_fallback
+    );
+
+    // Legacy VideoStreamStatus without chroma fields still deserializes cleanly.
+    let legacy_status = r#"{"version":1,"type":"video_stream_status","payload":{"stream_id":0,"state":"running","codec":"hevc"}}"#;
+    let parsed: WireMessage = serde_json::from_str(legacy_status).unwrap();
+    match parsed.body {
+        MessageBody::VideoStreamStatus(st) => {
+            assert_eq!(st.chroma, None);
+            assert_eq!(st.chroma_reason, None);
+        }
+        other => panic!("unexpected body: {other:?}"),
+    }
+    assert_eq!(VideoChroma::Yuv420.label(), "4:2:0");
+    assert_eq!(VideoChroma::Yuv444.label(), "4:4:4");
+}
+
+#[test]
+fn reserved_encoder_diagnostics_and_future_fields_stay_compatible() {
+    use deskpane_protocol::{Capabilities, VideoChroma, VideoCodec, VideoPolicy, VideoStreamState};
+
+    // Encoder diagnostics
+    // must coexist cleanly with chroma and chroma_reason without breaking deserialization.
+    let status_with_diag = r#"{
+        "version": 1,
+        "type": "video_stream_status",
+        "payload": {
+            "stream_id": 0,
+            "state": "running",
+            "codec": "hevc",
+            "encoder_name": "NVENC",
+            "width": 2560,
+            "height": 1440,
+            "fps": 60,
+            "chroma": "yuv444",
+            "encoder_diagnostics": {
+                "backend": "NVENC",
+                "preference": "auto",
+                "pixel_format": "ayuv",
+                "supported_formats": ["nv12", "ayuv"],
+                "fallback_count": 0
+            }
+        }
+    }"#;
+    let parsed: WireMessage = serde_json::from_str(status_with_diag).unwrap();
+    match parsed.body {
+        MessageBody::VideoStreamStatus(st) => {
+            assert_eq!(st.state, VideoStreamState::Running);
+            assert_eq!(st.codec, Some(VideoCodec::Hevc));
+            assert_eq!(st.chroma, Some(VideoChroma::Yuv444));
+            assert_eq!(st.encoder_diagnostics.unwrap().pixel_format, "ayuv");
+            assert_eq!(st.chroma_reason, None);
+        }
+        other => panic!("unexpected body: {other:?}"),
+    }
+
+    // Future capability and policy fields (e.g. encoder_diagnostics, pixel_format) must be ignored cleanly.
+    let future_caps = r#"{
+        "keyboard": true,
+        "mouse_absolute": true,
+        "mouse_relative": false,
+        "clipboard_text": true,
+        "office_chroma_444": true,
+        "encoder_diagnostics": true,
+        "supported_formats": ["nv12", "ayuv"]
+    }"#;
+    let caps: Capabilities = serde_json::from_str(future_caps).unwrap();
+    assert!(caps.office_chroma_444);
+
+    let future_policy = r#"{
+        "game": false,
+        "max_mbps": 80,
+        "max_fps": 60,
+        "office_chroma_444": true,
+        "pixel_format": "ayuv"
+    }"#;
+    let policy: VideoPolicy = serde_json::from_str(future_policy).unwrap();
+    assert!(policy.office_chroma_444);
+    assert!(!policy.game);
+    assert_eq!(policy.max_mbps, Some(80));
 }
 
 #[test]

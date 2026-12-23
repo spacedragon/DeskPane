@@ -268,6 +268,8 @@ pub struct HostRuntime {
     pub service_clipboard: Option<crate::service_clipboard::ServiceClipboard>,
     pub addresses: tokio::sync::watch::Sender<HostAddresses>,
     pub video_stream_provider: Option<Arc<dyn VideoStreamProvider>>,
+    /// Test override for probed Host HEVC 4:4:4 support (`None` runs the real local probe).
+    pub office_chroma_444_override: Option<bool>,
     pub scene_source: Option<fn() -> Result<crate::scene::Source, String>>,
     pub audio_stream_provider: Option<Arc<dyn AudioStreamProvider>>,
     /// Service only: the dedicated display of the visitor with control.
@@ -320,6 +322,7 @@ impl HostRuntime {
             service_clipboard: None,
             addresses: tokio::sync::watch::channel(HostAddresses::default()).0,
             video_stream_provider: default_video_stream_provider(),
+            office_chroma_444_override: None,
             #[cfg(windows)]
             scene_source: Some(crate::scene::source),
             #[cfg(not(windows))]
@@ -344,6 +347,14 @@ impl HostRuntime {
             video_pressure: crate::file_transfer::VideoQueuePressure::new(),
             file_transfer_root: None,
         }
+    }
+
+    pub fn supports_office_chroma_444(&self) -> bool {
+        if let Some(override_val) = self.office_chroma_444_override {
+            return override_val;
+        }
+        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBED.get_or_init(deskpane_media_win::probe_hevc_444_support)
     }
 
     pub async fn start_pairing_window(&self, code: Option<String>, ttl: Duration) -> String {
@@ -1323,6 +1334,9 @@ async fn handle_control_session<S>(
     let visibility = hello.capabilities.video_visibility && supports_video_stream;
     let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
     let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    let office_chroma_444 = hello.capabilities.office_chroma_444
+        && video_policy
+        && runtime.supports_office_chroma_444();
     let pcm =
         hello.capabilities.pcm_s16le && hello.capabilities.audio_stream && supports_audio_stream;
     let host_scene =
@@ -1373,6 +1387,7 @@ async fn handle_control_session<S>(
         terminal: false,
         diagnostic_ids,
         control_state: false,
+        office_chroma_444,
         virtual_display: virtual_display.is_some(),
         file_transfer: false,
         file_clipboard: hello.capabilities.file_clipboard && supports_clipboard && file_transfer_enabled,
@@ -1771,6 +1786,9 @@ async fn handle_control_session<S>(
                                 if host_scene {
                                     policy.game = detector.current == deskpane_protocol::Scene::Game;
                                 }
+                                if !office_chroma_444 {
+                                    policy.office_chroma_444 = false;
+                                }
                                 if video_policy && policy.valid() {
                                     if let Some(video) = slot_guard.active_video.as_ref() {
                                         video.set_policy(policy);
@@ -1779,6 +1797,11 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::StartStream(mut req) => {
                                 if !video_policy { req.policy = None; }
+                                if !office_chroma_444 {
+                                    if let Some(policy) = req.policy.as_mut() {
+                                        policy.office_chroma_444 = false;
+                                    }
+                                }
                                 if matches!(req.target, CaptureTarget::Window { .. }) {
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
@@ -1792,6 +1815,9 @@ async fn handle_control_session<S>(
                                             reason: Some(
                                                 diagnostic("deskpane:single_window_unsupported"),
                                             ),
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                     outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -1821,6 +1847,9 @@ async fn handle_control_session<S>(
                                             height: None,
                                             fps: None,
                                             reason: None,
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                     match ActiveVideoStream::start(
@@ -1862,6 +1891,9 @@ async fn handle_control_session<S>(
                                                     height: None,
                                                     fps: None,
                                                     reason: None,
+                                                    chroma: None,
+                                                    chroma_reason: None,
+                                                    encoder_diagnostics: None,
                                                 }),
                                             ));
                                         }
@@ -1884,6 +1916,9 @@ async fn handle_control_session<S>(
                                             height: None,
                                             fps: None,
                                             reason: Some(diagnostic(reason)),
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                 }
@@ -1915,6 +1950,9 @@ async fn handle_control_session<S>(
                                         height: None,
                                         fps: None,
                                         reason: Some("stopped_by_client".into()),
+                                        chroma: None,
+                                        chroma_reason: None,
+                                        encoder_diagnostics: None,
                                     },
                                 )));
                             }
@@ -2089,9 +2127,14 @@ async fn handle_control_session<S>(
                     }
                 }
             }
-            Some((token, status)) = video_status_rx.recv() => {
+            Some((token, mut status)) = video_status_rx.recv() => {
                 let Some(video) = &slot_guard.active_video else {continue};
                 if video.token != token {continue;}
+                if let Some(reason) = status.chroma_reason.take() {
+                    status.chroma_reason = Some(
+                        deskpane_i18n::session_diagnostic(&reason, diagnostic_ids).to_owned(),
+                    );
+                }
                 let health = video.health(independent);
                 if (independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running) {
                     slot_guard.release_input();

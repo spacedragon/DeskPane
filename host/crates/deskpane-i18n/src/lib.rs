@@ -221,6 +221,32 @@ impl Language {
             "deskpane:network_audio_required" => self.network_audio_required(),
             "deskpane:portal_audio" => self.portal_audio(),
             "deskpane:network_audio_unsupported" => self.network_audio_unsupported(),
+            "deskpane:chroma_game_mode" => self.chroma_reason_game_mode(),
+            "deskpane:chroma_encoder_unsupported" => self.chroma_reason_encoder_unsupported(),
+            "deskpane:chroma_converter_unsupported" => self.chroma_reason_converter_unsupported(),
+            "deskpane:chroma_init_failed" => self.chroma_reason_init_failed(),
+            "deskpane:chroma_client_unsupported" => self.chroma_reason_client_unsupported(),
+            "deskpane:chroma_host_unsupported" => self.chroma_reason_host_unsupported(),
+            "deskpane:chroma_decode_fallback" => self.chroma_reason_decode_fallback(),
+            "deskpane:encoder_wrong_vendor" => self.encoder_wrong_vendor(),
+            "deskpane:encoder_disabled_by_preference" => self.encoder_disabled_by_preference(),
+            "deskpane:encoder_in_cooldown" => self.encoder_in_cooldown(),
+            "deskpane:encoder_not_implemented" => self.encoder_not_implemented(),
+            "deskpane:encoder_runtime_missing" => self.encoder_runtime_missing(),
+            "deskpane:encoder_api_unsupported" => self.encoder_api_unsupported(),
+            "deskpane:encoder_codec_unsupported" => self.encoder_codec_unsupported(),
+            "deskpane:encoder_format_unsupported" => self.encoder_format_unsupported(),
+            "deskpane:encoder_resolution_unsupported" => self.encoder_resolution_unsupported(),
+            "deskpane:encoder_fps_unsupported" => self.encoder_fps_unsupported(),
+            "deskpane:encoder_session_limit" => self.encoder_session_limit(),
+            "deskpane:encoder_param_invalid" => self.encoder_param_invalid(),
+            "deskpane:encoder_param_unsupported" => self.encoder_param_unsupported(),
+            "deskpane:encoder_device_lost" => self.encoder_device_lost(),
+            "deskpane:encoder_timeout" => self.encoder_timeout(),
+            "deskpane:encoder_output_mismatch" => self.encoder_output_mismatch(),
+            "deskpane:encoder_qp_restore_failed" => self.encoder_qp_restore_failed(),
+            "deskpane:encoder_config_invalid" => self.encoder_config_invalid(),
+            "deskpane:encoder_backend_failed" => self.encoder_backend_failed(),
             // These two diagnostic strings came from the previous protocol implementation.
             "video streaming requires an iroh QUIC connection" => self.network_video_required(),
             "audio streaming requires an iroh QUIC connection" => self.network_audio_required(),
@@ -268,6 +294,57 @@ mod tests {
             );
         }
         assert_eq!(super::session_diagnostic(id, false), English.invalid_token());
+    }
+
+    #[test]
+    fn chroma_diagnostics_resolve_in_all_languages() {
+        for id in [
+            "deskpane:chroma_game_mode",
+            "deskpane:chroma_encoder_unsupported",
+            "deskpane:chroma_converter_unsupported",
+            "deskpane:chroma_init_failed",
+            "deskpane:chroma_client_unsupported",
+            "deskpane:chroma_host_unsupported",
+            "deskpane:chroma_decode_fallback",
+        ] {
+            for language in [English, Simplified, Traditional] {
+                let text = language.peer_message(super::session_diagnostic(id, true));
+                assert!(!text.is_empty() && text != id, "{language:?}: {id}");
+            }
+            let english = super::session_diagnostic(id, false);
+            assert_eq!(english, English.peer_message(id));
+        }
+    }
+
+    #[test]
+    fn encoder_diagnostic_ids_resolve_in_all_three_languages() {
+        for id in [
+            "deskpane:encoder_wrong_vendor",
+            "deskpane:encoder_disabled_by_preference",
+            "deskpane:encoder_in_cooldown",
+            "deskpane:encoder_not_implemented",
+            "deskpane:encoder_runtime_missing",
+            "deskpane:encoder_api_unsupported",
+            "deskpane:encoder_codec_unsupported",
+            "deskpane:encoder_format_unsupported",
+            "deskpane:encoder_resolution_unsupported",
+            "deskpane:encoder_fps_unsupported",
+            "deskpane:encoder_session_limit",
+            "deskpane:encoder_param_invalid",
+            "deskpane:encoder_param_unsupported",
+            "deskpane:encoder_device_lost",
+            "deskpane:encoder_timeout",
+            "deskpane:encoder_output_mismatch",
+            "deskpane:encoder_qp_restore_failed",
+            "deskpane:encoder_config_invalid",
+            "deskpane:encoder_backend_failed",
+        ] {
+            for language in [English, Simplified, Traditional] {
+                let text = language.peer_message(id);
+                assert_ne!(text, id, "{language:?}: unresolved {id}");
+                assert!(!text.is_empty(), "{language:?}: empty {id}");
+            }
+        }
     }
 
     #[test]

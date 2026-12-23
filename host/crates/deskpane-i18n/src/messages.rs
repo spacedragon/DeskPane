@@ -715,6 +715,147 @@ message!(video_mode_unsupported,
     "The Host does not support this video mode",
     "主机不支持当前视频流模式",
     "主機不支援目前的視訊串流模式");
+message!(office_chroma_444,
+    "Office High-Clarity (4:4:4)",
+    "办公高清模式（4:4:4）",
+    "辦公高畫質模式（4:4:4）");
+message!(office_chroma_444_hint,
+    "Sharp text and UI colors in Office mode via HEVC 4:4:4. Games and unsupported devices stay 4:2:0.",
+    "在办公模式下使用 HEVC 4:4:4 呈现更锐利的文字与色彩；游戏和不支持的设备保持 4:2:0。",
+    "在辦公模式下使用 HEVC 4:4:4 呈現更銳利的文字與色彩；遊戲與不支援的裝置維持 4:2:0。");
+message!(chroma_next_connection,
+    "Applies in Office mode on next connection (4:2:0 in games)",
+    "下次连接在办公模式生效（游戏保持 4:2:0）",
+    "下次連線於辦公模式生效（遊戲維持 4:2:0）");
+message!(chroma_off_status,
+    "Off · 4:2:0",
+    "关闭 · 4:2:0",
+    "關閉 · 4:2:0");
+message!(chroma_active_444,
+    "Active · HEVC 4:4:4",
+    "已生效 · HEVC 4:4:4",
+    "已生效 · HEVC 4:4:4");
+message!(chroma_active_420,
+    "Active · 4:2:0",
+    "当前 · 4:2:0",
+    "目前 · 4:2:0");
+message!(chroma_fallback_status(reason: Display),
+    "4:2:0 · {reason}",
+    "4:2:0 · {reason}",
+    "4:2:0 · {reason}");
+message!(chroma_waiting_stream,
+    "Enabled · waiting for network stream",
+    "已开启 · 等待网络视频流",
+    "已開啟 · 正在等待網路視訊串流");
+message!(chroma_reason_game_mode,
+    "Game mode uses 4:2:0 for frame rate",
+    "游戏模式使用 4:2:0 以保持帧率",
+    "遊戲模式使用 4:2:0 以維持影格率");
+message!(chroma_reason_encoder_unsupported,
+    "Host encoder does not support HEVC 4:4:4",
+    "远端编码器不支持 HEVC 4:4:4",
+    "遠端編碼器不支援 HEVC 4:4:4");
+message!(chroma_reason_converter_unsupported,
+    "Host GPU cannot convert 4:4:4 frames",
+    "远端显卡不支持 4:4:4 转换",
+    "遠端顯示卡不支援 4:4:4 轉換");
+message!(chroma_reason_init_failed,
+    "Host 4:4:4 encoder failed to start",
+    "远端 4:4:4 编码器启动失败",
+    "遠端 4:4:4 編碼器啟動失敗");
+message!(chroma_reason_client_unsupported,
+    "This device cannot hardware-decode HEVC 4:4:4",
+    "当前设备不支持 HEVC 4:4:4 硬件解码",
+    "目前裝置不支援 HEVC 4:4:4 硬體解碼");
+message!(chroma_reason_host_unsupported,
+    "Host does not support HEVC 4:4:4 (older version or GPU)",
+    "远端不支持 HEVC 4:4:4（旧版本或显卡不支持）",
+    "遠端不支援 HEVC 4:4:4（舊版本或顯示卡不支援）");
+message!(chroma_reason_decode_fallback,
+    "Decoder fell back to 4:2:0",
+    "解码器已回退到 4:2:0",
+    "解碼器已退回至 4:2:0");
+message!(chroma_reason_fallback_generic,
+    "Running in 4:2:0",
+    "当前以 4:2:0 运行",
+    "目前以 4:2:0 運作");
+message!(encoder_wrong_vendor,
+    "The selected encoder does not match this graphics adapter",
+    "所选编码器与当前显卡不匹配",
+    "所選編碼器與目前顯示卡不相符");
+message!(encoder_disabled_by_preference,
+    "This encoder was skipped by manual encoder settings",
+    "手动编码器设置已跳过此编码器",
+    "手動編碼器設定已略過此編碼器");
+message!(encoder_in_cooldown,
+    "This encoder is temporarily paused after a recent failure",
+    "此编码器因近期故障已暂时冷却",
+    "此編碼器因近期故障已暫時冷卻");
+message!(encoder_not_implemented,
+    "This native encoder backend is not implemented yet",
+    "此原生编码器后端尚未实现",
+    "此原生編碼器後端尚未實作");
+message!(encoder_runtime_missing,
+    "The graphics encoder runtime could not be loaded",
+    "无法加载显卡编码器运行时",
+    "無法載入顯示卡編碼器執行環境");
+message!(encoder_api_unsupported,
+    "The graphics driver encoder API version is too old",
+    "显卡驱动的编码器 API 版本过旧",
+    "顯示卡驅動程式的編碼器 API 版本過舊");
+message!(encoder_codec_unsupported,
+    "This encoder does not support the requested video codec",
+    "此编码器不支持所请求的视频编码格式",
+    "此編碼器不支援所請求的視訊編碼格式");
+message!(encoder_format_unsupported,
+    "This encoder does not support the requested pixel format",
+    "此编码器不支持所请求的像素格式",
+    "此編碼器不支援所請求的像素格式");
+message!(encoder_resolution_unsupported,
+    "This encoder does not support the requested resolution",
+    "此编码器不支持所请求的分辨率",
+    "此編碼器不支援所請求的解析度");
+message!(encoder_fps_unsupported,
+    "This encoder does not support the requested frame rate",
+    "此编码器不支持所请求的帧率",
+    "此編碼器不支援所請求的影格率");
+message!(encoder_session_limit,
+    "The hardware encoder session limit was reached",
+    "已达到硬件编码器会话数量上限",
+    "已達到硬體編碼器工作階段數量上限");
+message!(encoder_param_invalid,
+    "The encoder rejected an invalid parameter",
+    "编码器拒绝了无效参数",
+    "編碼器拒絕了無效參數");
+message!(encoder_param_unsupported,
+    "The encoder does not support a required setting",
+    "编码器不支持所需的参数设置",
+    "編碼器不支援所需的參數設定");
+message!(encoder_device_lost,
+    "The graphics device was reset or removed while encoding",
+    "编码期间显卡设备被重置或移除",
+    "編碼期間顯示卡裝置被重設或移除");
+message!(encoder_timeout,
+    "The encoder timed out waiting for output",
+    "编码器等待输出超时",
+    "編碼器等待輸出逾時");
+message!(encoder_output_mismatch,
+    "The encoder returned an unexpected frame",
+    "编码器返回了不匹配的帧",
+    "編碼器傳回了不相符的影格");
+message!(encoder_qp_restore_failed,
+    "The encoder failed to restore quality settings and was restarted",
+    "编码器未能恢复画质设置，已触发重启",
+    "編碼器未能恢復畫質設定，已觸發重新啟動");
+message!(encoder_config_invalid,
+    "The encoder configuration or manual override is invalid",
+    "编码器配置或手动覆盖选项无效",
+    "編碼器設定或手動覆寫選項無效");
+message!(encoder_backend_failed,
+    "The encoder backend reported a failure",
+    "编码器后端报告故障",
+    "編碼器後端回報故障");
+
 message!(video_encoder_fault,
     "The network video encoder failed",
     "网络视频编码器异常",

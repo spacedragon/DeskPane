@@ -1,3 +1,4 @@
+pub mod chroma;
 pub mod clipboard;
 pub mod display_driver;
 pub mod file_clipboard;

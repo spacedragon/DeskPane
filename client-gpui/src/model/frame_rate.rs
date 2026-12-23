@@ -75,6 +75,7 @@ impl HostLimits {
             game,
             max_mbps: max_mbps.map(|n| n.clamp(VideoPolicy::MIN, self.max_mbps)),
             max_fps: self.max_fps.map(|_| self.start_fps(fps) as u16),
+            office_chroma_444: false,
         }
     }
 

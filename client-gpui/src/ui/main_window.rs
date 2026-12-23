@@ -2021,6 +2021,20 @@ impl MainWindowView {
                                             }),
                                     ),
                             )
+                            .when_some(ctrl.selected_host(), |card, host| {
+                                card.child(
+                                    div()
+                                        .pt(px(10.))
+                                        .border_t_1()
+                                        .border_color(rgb(tokens::BORDER_SUBTLE))
+                                        .child(preferences::office_chroma_444_row(
+                                            &self.controller,
+                                            host,
+                                            Surface::Settings,
+                                            cx,
+                                        )),
+                                )
+                            })
                             .child(self.volume_controls(cx)),
                     )
                     .child(

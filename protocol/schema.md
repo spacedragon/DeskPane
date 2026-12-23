@@ -202,6 +202,22 @@ When a local size check cuts a delta on a healthy game path with no outstanding 
 
 Optional `video_health.window.delta_spike` records the largest game delta above the smaller of the current flight window and 1 MiB, or a preflight rejection. `count` counts such deltas and `cuts` counts preflight rejections. The sample includes epoch, sequence, payload bytes, previous payload and capture gap, LTR marking, current and previous encoder settings, target rate, RTT, conservative receipt rate and in-flight bytes. Window and single-frame allowances include the header. `changed_permille` is the latest available foreground dirty-area fraction at the poll, not guaranteed to correspond to asynchronous encoder output. A pass through preflight does not guarantee delivery. Correlate with `recovery_trigger` and presentation by epoch and sequence.
 
+#### Office High-Clarity 4:4:4 Chroma Mode
+
+`office_chroma_444` is an optional capability (absent means false). Each peer advertises it only after probing real 4:4:4 support on the local machine:
+
+- Client (`hello.capabilities.office_chroma_444`): true only when the local decoder and renderer have been probed and verified to decode HEVC Main 4:4:4 (`chroma_format_idc = 3`) and present full-chroma surfaces without per-frame CPU copies (e.g. macOS VideoToolbox `444f` IOSurface + Metal).
+- Host (`welcome.capabilities.office_chroma_444`): true only when the client advertised it and the Host has probed and verified real hardware HEVC 4:4:4 encoding and GPU 4:4:4 conversion (currently Windows NVENC `NV_ENC_CAPS_SUPPORT_YUV444_ENCODE`, `NV_ENC_HEVC_PROFILE_FREXT_GUID`, `NV_ENC_BUFFER_FORMAT_AYUV`, and D3D11 `DXGI_FORMAT_AYUV` UAV).
+
+Policy and status extensions (all optional and omitted when off/absent for full backward compatibility):
+
+- `VideoPolicy.office_chroma_444`: optional bool (default false). Sent by the client only when both peers negotiated `office_chroma_444`. Default off per device.
+- `VideoStreamStatus.chroma`: optional `"yuv420"` or `"yuv444"`, reporting the actual effective chroma of the running stream. Absent from older Hosts.
+- `VideoStreamStatus.encoder_diagnostics` is optional. It reports the selected backend, preference, encoder input `pixel_format` (`nv12` or `ayuv`), fallback and recovery retry flags, last failure and at most 16 attempts. Each attempt includes the backend, codec, stage, reason, optional numeric code and a localizable diagnostic ID. Driver text and paths stay on the Host. Older clients ignore this object.
+- `VideoStreamStatus.chroma_reason`: optional `deskpane:chroma_*` diagnostic ID when 4:4:4 was requested but the stream is running in 4:2:0 (for example `deskpane:chroma_game_mode`, `deskpane:chroma_encoder_unsupported`, `deskpane:chroma_converter_unsupported`, `deskpane:chroma_init_failed`).
+
+Game mode (`policy.game = true`), unsupported adapters/encoders, and older peers always stay in 4:2:0. Clients also cross-check the actual decoded pixel buffer format (`444f` vs `420f`) so the UI never mislabels a 4:2:0 stream as 4:4:4.
+
 ### 8. Host Scenes
 
 `host_scene` is an optional capability that also requires `video_policy`.

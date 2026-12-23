@@ -162,6 +162,87 @@ fn clipboard_switch(surface: Surface, connected: bool, supported: bool, enabled:
         .disabled(blocked || (surface == Surface::Session && !connected))
 }
 
+fn office_chroma_444_switch(
+    surface: Surface,
+    state: &crate::model::chroma::ChromaDisplayState,
+) -> Switch {
+    let disabled = state.switch_disabled(surface == Surface::Settings);
+    let checked = state.requested && state.client_supported && (!state.connected || state.host_supported);
+    Switch::new("office-chroma-444")
+        .accessibility_label(tr::office_chroma_444())
+        .checked(checked)
+        .color(rgb(0x3B82F6))
+        .disabled(disabled)
+}
+
+/// Shared per-device Office 4:4:4 toggle + actual effective format / fallback reason
+/// row for Settings and the in-session Control Center.
+pub fn office_chroma_444_row(
+    controller: &Entity<AppController>,
+    host: &PairedHostRecord,
+    surface: Surface,
+    cx: &App,
+) -> Div {
+    let dark = surface == Surface::Session;
+    let ctrl = controller.read(cx);
+    let state = ctrl.chroma_display_state(&host.host_id);
+    let host_id = host.host_id.clone();
+    let controller = controller.clone();
+    let status_color = if state.is_fallback_warning() {
+        if dark { 0xFDE68A } else { tokens::WARNING_FG }
+    } else if state.effective_chroma() == Some(deskpane_protocol::VideoChroma::Yuv444) {
+        if dark { 0x86EFAC } else { tokens::PRIMARY_HOVER }
+    } else if dark {
+        0xA1A1AA
+    } else {
+        tokens::MUTED_FG
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(if dark { 12. } else { 13. }))
+                                .text_color(rgb(if dark { 0xF4F4F5 } else { tokens::FG }))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(tr::office_chroma_444()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(status_color))
+                                .child(state.status_line()),
+                        ),
+                )
+                .child(
+                    office_chroma_444_switch(surface, &state).on_change(move |checked, _, cx| {
+                        controller.update(cx, |ctrl, cx| {
+                            ctrl.set_office_chroma_444(&host_id, *checked, cx);
+                        });
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(if dark { 0xA1A1AA } else { tokens::MUTED_FG }))
+                .child(tr::office_chroma_444_hint()),
+        )
+}
+
 fn virtual_display_switch(
     surface: Surface,
     connected: bool,
@@ -565,7 +646,7 @@ pub fn bind_volume<V: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Surface, clipboard_switch, virtual_display_switch};
+    use super::{Surface, clipboard_switch, office_chroma_444_switch, virtual_display_switch};
     use deskpane_protocol::{VirtualDisplayState, VirtualDisplayStatus};
     use gpui_kit::{Context, IntoElement, Modifiers, Render, TestAppContext, Window, point, px};
 
@@ -688,6 +769,68 @@ mod tests {
             cx.run_until_parked();
             cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
             view.read_with(cx, |probe, _| assert_eq!(probe.enabled, expected));
+        }
+    }
+
+    struct ChromaSwitchProbe {
+        surface: Surface,
+        state: crate::model::chroma::ChromaDisplayState,
+    }
+
+    impl Render for ChromaSwitchProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            office_chroma_444_switch(self.surface, &self.state).on_change(cx.listener(
+                |this, enabled, _, cx| {
+                    this.state.requested = *enabled;
+                    cx.notify();
+                },
+            ))
+        }
+    }
+
+    #[test]
+    fn office_chroma_444_switch_presets_offline_and_gates_unsupported_peers() {
+        use crate::model::chroma::ChromaDisplayState;
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let initial = ChromaDisplayState {
+            requested: false,
+            client_supported: true,
+            host_supported: false,
+            connected: false,
+            network_video_active: false,
+            is_game_mode: false,
+            runtime_decode_fallback: false,
+            host_reported_chroma: None,
+            host_reported_reason: None,
+            decoded_pixel_format: None,
+        };
+        let (view, cx) = app.add_window_view(|_, _| ChromaSwitchProbe {
+            surface: Surface::Settings,
+            state: initial.clone(),
+        });
+        for (surface, client_ok, host_ok, connected, expected) in [
+            // Capable client offline in Settings: can preset ON.
+            (Surface::Settings, true, false, false, true),
+            // Unsupported client: cannot toggle (remains true from previous step because disabled).
+            (Surface::Settings, false, true, true, true),
+            // Connected unsupported Host: disabled (remains true).
+            (Surface::Session, true, false, true, true),
+            // Connected capable Host: can toggle OFF live.
+            (Surface::Session, true, true, true, false),
+            // Connected capable Host in Settings: can toggle ON live.
+            (Surface::Settings, true, true, true, true),
+        ] {
+            view.update(cx, |probe, cx| {
+                probe.surface = surface;
+                probe.state.client_supported = client_ok;
+                probe.state.host_supported = host_ok;
+                probe.state.connected = connected;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+            view.read_with(cx, |probe, _| assert_eq!(probe.state.requested, expected));
         }
     }
 }
