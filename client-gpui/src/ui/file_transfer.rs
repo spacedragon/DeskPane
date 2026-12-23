@@ -106,7 +106,41 @@ struct TransferRecord {
     conflict_policy: ConflictPolicy,
 }
 
+// Own one dialog result per view. A new picker, reconnect or directory change
+// invalidates any outstanding choice, even if a native dialog is still closing.
+#[derive(Default)]
+struct PickerScope(u64);
+
+impl PickerScope {
+    fn advance(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+
+    fn take(&mut self, token: u64) -> bool {
+        if token != self.0 {
+            return false;
+        }
+        self.advance();
+        true
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn background_dialog(
+    pick: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
+) -> std::io::Result<Receiver<Vec<PathBuf>>> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("file-picker".into())
+        .spawn(move || {
+            let _ = tx.try_send(pick());
+        })?;
+    Ok(rx)
+}
+
 pub struct FileTransferWorkspaceView {
+    picker: PickerScope,
     host: PairedHostRecord,
     connection: Arc<FileTransferConnection>,
     status: ConnectionStatus,
@@ -158,6 +192,7 @@ impl FileTransferWorkspaceView {
         let focus_handle = cx.focus_handle();
 
         Self {
+            picker: PickerScope::default(),
             host,
             connection,
             status: ConnectionStatus::Connecting,
@@ -203,6 +238,7 @@ impl FileTransferWorkspaceView {
                 self.error_banner = None;
             }
             FileTransferClientEvent::Ready(welcome) => {
+                self.picker.advance();
                 self.status = ConnectionStatus::Connected;
                 self.error_banner = None;
                 self.current_remote_dir = welcome.default_dir.clone();
@@ -213,6 +249,9 @@ impl FileTransferWorkspaceView {
                     self.error_banner = Some(err);
                 } else {
                     self.error_banner = None;
+                    if self.current_remote_dir != listing.path {
+                        self.picker.advance();
+                    }
                     self.current_remote_dir = listing.path;
                     self.parent_remote_dir = listing.parent_path;
                     self.remote_entries = listing.entries;
@@ -328,6 +367,7 @@ impl FileTransferWorkspaceView {
                 }
             }
             FileTransferClientEvent::Disconnected { reason, code, .. } => {
+                self.picker.advance();
                 self.pending_conflicts.clear();
                 self.status = match code {
                     Some(ErrorCode::FileTransferPermissionDenied) => {
@@ -341,6 +381,7 @@ impl FileTransferWorkspaceView {
     }
 
     fn reconnect(&mut self, cx: &mut Context<Self>) {
+        self.picker.advance();
         self.status = ConnectionStatus::Connecting;
         self.error_banner = None;
         let hint = (!self.current_remote_dir.is_empty()).then(|| self.current_remote_dir.clone());
@@ -356,6 +397,7 @@ impl FileTransferWorkspaceView {
     }
 
     fn pick(&mut self, kind: Pick, cx: &mut Context<Self>) {
+        let token = self.picker.advance();
         let options = kind.options();
         #[cfg(windows)]
         {
@@ -363,25 +405,59 @@ impl FileTransferWorkspaceView {
             let prompt = cx.prompt_for_paths(options);
             cx.spawn(async move |this, cx| {
                 let result = prompt.await;
-                let _ = this.update(cx, |view, cx| match result {
-                    Ok(Ok(paths)) => view.picked(kind, paths, cx),
-                    Ok(Err(e)) => {
-                        view.error_banner = Some(e.to_string());
-                        cx.notify();
+                let _ = this.update(cx, |view, cx| {
+                    if !view.picker.take(token) {
+                        return;
                     }
-                    Err(_) => {}
+                    match result {
+                        Ok(Ok(paths)) => view.picked(kind, paths, cx),
+                        Ok(Err(e)) => {
+                            view.error_banner = Some(e.to_string());
+                            cx.notify();
+                        }
+                        Err(_) => {}
+                    }
                 });
             })
             .detach();
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
+            let title = options.prompt.as_deref().unwrap_or_default().to_owned();
+            let (directories, multiple) = (options.directories, options.multiple);
+            let rx = match background_dialog(move || {
+                NativeBridge::pick_local_paths(directories, multiple, &title)
+            }) {
+                Ok(rx) => rx,
+                Err(error) => {
+                    self.error_banner = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            cx.spawn(async move |this, cx| {
+                if let Ok(paths) = rx.recv().await {
+                    // The weak entity cannot keep a closed window alive.
+                    let _ = this.update(cx, |view, cx| {
+                        if view.picker.take(token) {
+                            view.picked(kind, Some(paths), cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            // AppKit must present the picker on the main thread.
             let paths = NativeBridge::pick_local_paths(
                 options.directories,
                 options.multiple,
                 options.prompt.as_deref().unwrap_or_default(),
             );
-            self.picked(kind, Some(paths), cx);
+            if self.picker.take(token) {
+                self.picked(kind, Some(paths), cx);
+            }
         }
     }
 
@@ -1204,7 +1280,32 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod picker_tests {
-    use super::Pick;
+    use super::{Pick, PickerScope, background_dialog};
+
+    #[test]
+    fn background_selection_is_scoped_to_one_view_and_one_session() {
+        let caller = std::thread::current().id();
+        let mut picker = PickerScope::default();
+        let old = picker.advance();
+        let rx = background_dialog(move || {
+            assert_ne!(caller, std::thread::current().id());
+            vec![PathBuf::from("selected")]
+        })
+        .unwrap();
+        picker.advance(); // reconnect or navigate while the dialog is open
+        assert_eq!(rx.recv_blocking().unwrap(), [PathBuf::from("selected")]);
+        assert!(!picker.take(old));
+        let new = picker.advance();
+        assert!(picker.take(new));
+        assert!(!picker.take(new));
+        let cancelled = background_dialog(Vec::new).unwrap();
+        assert!(
+            Pick::Files
+                .selection(Some(cancelled.recv_blocking().unwrap()))
+                .is_none()
+        );
+    }
+
     use std::path::PathBuf;
 
     #[test]

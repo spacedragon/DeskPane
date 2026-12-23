@@ -5,6 +5,7 @@
 use deskpane_i18n as tr;
 mod audio;
 pub mod display;
+mod picker;
 mod video;
 
 use std::{collections::HashMap, sync::Arc};
@@ -241,11 +242,11 @@ impl NativeBridge {
         false
     }
     pub fn pick_local_paths(
-        _directories: bool,
-        _multiple: bool,
-        _title: &str,
+        directories: bool,
+        multiple: bool,
+        title: &str,
     ) -> Vec<std::path::PathBuf> {
-        Vec::new()
+        picker::pick(directories, multiple, title)
     }
 }
 
