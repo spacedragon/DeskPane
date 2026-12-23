@@ -185,6 +185,14 @@ impl FileTransferConnection {
     }
 
     pub fn connect(&self, root_hint: Option<String>) {
+        self.start(root_hint, None);
+    }
+
+    pub(crate) fn connect_clipboard(&self, grant: tokio::sync::watch::Receiver<()>) {
+        self.start(None, Some(grant));
+    }
+
+    fn start(&self, root_hint: Option<String>, mut grant: Option<tokio::sync::watch::Receiver<()>>) {
         let generation = self.last_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -205,12 +213,30 @@ impl FileTransferConnection {
             video_pressure: self.video_pressure.clone(),
             event_tx: self.event_tx.clone(),
             root_hint,
-            ready,
+            clipboard_grant: grant.clone(),
+            ready: ready.clone(),
         };
+        let events = self.event_tx.clone();
         shared_runtime().spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel_rx => {}
+                () = async {
+                    match grant.as_mut() {
+                        Some(rx) => { let _ = rx.changed().await; }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    ready.store(false, Ordering::SeqCst);
+                    let _ = events.send(FileTransferEvent {
+                        generation,
+                        event: FileTransferClientEvent::Disconnected {
+                            reason: tr::ft_clipboard_failed().into(),
+                            code: None,
+                            retryable: false,
+                        },
+                    }).await;
+                }
                 () = attempt.run(cmd_rx) => {}
             }
         });
@@ -271,6 +297,7 @@ struct DownloadState {
 }
 
 struct Attempt {
+    clipboard_grant: Option<tokio::sync::watch::Receiver<()>>,
     generation: u64,
     record: PairedHostRecord,
     client_id: String,
@@ -477,10 +504,15 @@ impl Attempt {
 
         let out_q = outbound.clone();
         let out_n = outbound_notify.clone();
+        let clipboard_grant = self.clipboard_grant.clone();
         let writer_fut = async move {
             loop {
                 let next = out_q.lock().pop();
                 if let Some(msg) = next {
+                    // A manifest can take time to collect after the user clicked Send.
+                    if clipboard_grant.as_ref().is_some_and(|rx| rx.has_changed().is_err()) {
+                        return;
+                    }
                     if write_message(&mut writer, &msg).await.is_err() {
                         return;
                     }

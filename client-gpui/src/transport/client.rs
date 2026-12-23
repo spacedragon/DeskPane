@@ -79,6 +79,7 @@ pub enum HostClientEvent {
         port: u16,
     },
     Connected {
+        session_id: u64,
         host_id: String,
         transport: TransportKind,
         welcome: Welcome,
@@ -93,8 +94,9 @@ pub enum HostClientEvent {
     VirtualDisplayStatus(deskpane_protocol::VirtualDisplayStatus),
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
-    FileClipboardUpdate(deskpane_protocol::FileClipboardUpdate),
-    FileClipboardAck(deskpane_protocol::FileClipboardAck),
+    FileClipboardState(u64, Option<tokio::sync::watch::Receiver<()>>),
+    FileClipboardUpdate(u64, deskpane_protocol::FileClipboardUpdate),
+    FileClipboardAck(u64, deskpane_protocol::FileClipboardAck),
     VideoStreamStatus(VideoStreamStatus),
     VideoHealth(deskpane_protocol::VideoHealth, Instant, u64),
     VideoGap(u32),
@@ -144,11 +146,65 @@ impl InputTimes {
     }
 }
 
+// A grant lives only until the next local intent, Host state or disconnect.
+// Dropping its sole sender also cancels deferred clipboard transfers, even
+// when the UI hasn't drained the network events yet.
+#[derive(Default)]
+struct DesktopOutbound {
+    queue: PrioritizedOutboundQueue,
+    revision: u64,
+    controlling: bool,
+    clipboard_disabled: bool,
+    grant: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl DesktopOutbound {
+    fn invalidate(&mut self) {
+        self.grant = None;
+        self.queue.discard_file_clipboard();
+    }
+
+    fn push(&mut self, msg: WireMessage) {
+        match &msg.body {
+            MessageBody::ControlState(state) => self.controlling = state.active,
+            MessageBody::ClipboardToggle(toggle) => self.clipboard_disabled = !toggle.enabled,
+            MessageBody::FileClipboardUpdate(_) | MessageBody::FileClipboardAck(_) => return,
+            _ => {
+                self.queue.push(msg);
+                return;
+            }
+        }
+        // Count even a dropped request. The Host cannot confirm a revision
+        // it never received, so queue saturation can only disable sharing.
+        self.revision += 1;
+        self.invalidate();
+        self.queue.push(msg);
+    }
+
+    fn confirm(&mut self, revision: u64, enabled: bool) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.invalidate();
+        if !enabled || !self.controlling || self.clipboard_disabled || revision != self.revision {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::watch::channel(());
+        self.grant = Some(tx);
+        Some(rx)
+    }
+}
+
 struct ActiveSessionHandle {
     input_times: Arc<Mutex<InputTimes>>,
-    outbound: Arc<Mutex<PrioritizedOutboundQueue>>,
+    outbound: Arc<Mutex<DesktopOutbound>>,
     outbound_notify: Arc<Notify>,
     cancel_tx: mpsc::UnboundedSender<Option<WireMessage>>,
+}
+
+struct RevokeOnDrop(Arc<Mutex<DesktopOutbound>>);
+
+impl Drop for RevokeOnDrop {
+    fn drop(&mut self) {
+        self.0.lock().invalidate();
+    }
 }
 
 pub struct HostSessionClient {
@@ -202,7 +258,7 @@ impl HostSessionClient {
         let session_id = self.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.active_session_id.store(session_id, Ordering::SeqCst);
 
-        let outbound = Arc::new(Mutex::new(PrioritizedOutboundQueue::default()));
+        let outbound = Arc::new(Mutex::new(DesktopOutbound::default()));
         let outbound_notify = Arc::new(Notify::new());
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<Option<WireMessage>>();
 
@@ -220,6 +276,7 @@ impl HostSessionClient {
         let media_bridge = self.media_bridge.lock().clone();
 
         shared_runtime().spawn(async move {
+            let _revoke = RevokeOnDrop(outbound.clone());
             let is_current = || active_session_id.load(Ordering::SeqCst) == session_id;
             let emit = |ev: HostClientEvent| {
                 let tx = event_tx.clone();
@@ -302,7 +359,8 @@ impl HostSessionClient {
             capabilities.diagnostic_ids = true;
             capabilities.control_state = true;
             capabilities.file_transfer = true;
-            capabilities.file_clipboard = true;
+            // Legacy Hosts must not send offers before a confirmed grant.
+            capabilities.file_clipboard_state = true;
             let explicit_iroh = explicit && transport_kind == TransportKind::Iroh;
             let hello = WireMessage::v1(MessageBody::Hello(Hello {
                 client_id,
@@ -391,7 +449,13 @@ impl HostSessionClient {
             let routes = iroh_conn.as_ref().and_then(|conn| {
                 super::RouteRefresh::after_welcome(&record, conn, welcome.route_ticket.as_deref())
             });
+            let file_state = welcome.capabilities.file_clipboard_state
+                && welcome.capabilities.file_clipboard
+                && welcome.capabilities.clipboard_text
+                && welcome.capabilities.keyboard
+                && welcome.capabilities.mouse_absolute;
             emit(HostClientEvent::Connected {
+                session_id,
                 routes: routes.map(Box::new),
                 host_id: record.host_id.clone(),
                 transport: transport_kind,
@@ -448,29 +512,39 @@ impl HostSessionClient {
             ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut watchdog_timer = tokio::time::interval(Duration::from_millis(500));
 
-            let disconnect_reason: String;
+            // Cancellation is per connection. Finish an in-flight frame before
+            // appending the optional exit request, never a partially written frame.
+            const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
             let next = deskpane_protocol::framing::read_next(reader);
             tokio::pin!(next);
 
-            loop {
-                if !is_current() {
-                    return;
-                }
-
-                // Flush prioritized outbound queue first.
+            let shutdown = 'session: loop {
+                // Dequeue and disconnection use the same lock. Once the
+                // handle is retired, only its cancellation path can write.
                 loop {
-                    let next_msg = { outbound.lock().pop() };
+                    let next_msg = {
+                        let mut out = outbound.lock();
+                        if is_current() { out.queue.pop() } else { None }
+                    };
                     match next_msg {
                         Some(msg) => {
                             if let MessageBody::InputEvent(ev) = &msg.body { input_times.lock().sent(ev.seq); }
                             let video_start = matches!(msg.body, MessageBody::StartStream(_)).then(Instant::now);
-                            if let Err(e) = write_message(&mut writer, &msg).await {
-                                disconnect_reason = tr::send_failed(&e);
-                                emit(HostClientEvent::Disconnected {
-                                    reason: disconnect_reason,
-                                })
-                                .await;
-                                return;
+                            let write = write_message(&mut writer, &msg);
+                            tokio::pin!(write);
+                            tokio::select! {
+                                biased;
+                                final_msg = cancel_rx.recv() => {
+                                    if !matches!(tokio::time::timeout(CLOSE_TIMEOUT, write).await, Ok(Ok(()))) {
+                                        return;
+                                    }
+                                    break 'session Ok(final_msg.flatten());
+                                }
+                                result = &mut write => {
+                                    if let Err(e) = result {
+                                        break 'session Err(tr::send_failed(&e));
+                                    }
+                                }
                             }
                             if let Some(started) = video_start {
                                 emit(HostClientEvent::VideoRequestWritten {
@@ -485,16 +559,8 @@ impl HostSessionClient {
                 }
 
                 tokio::select! {
-                    final_msg = cancel_rx.recv() => {
-                        if let Some(Some(msg)) = final_msg {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(250),
-                                write_message(&mut writer, &msg),
-                            )
-                            .await;
-                        }
-                        return;
-                    }
+                    biased;
+                    final_msg = cancel_rx.recv() => break Ok(final_msg.flatten()),
                     _ = outbound_notify.notified() => {
                         continue;
                     }
@@ -510,8 +576,7 @@ impl HostSessionClient {
                     }
                     _ = watchdog_timer.tick() => {
                         if last_rx.elapsed() > heartbeat_timeout {
-                            disconnect_reason = tr::heartbeat_timeout().to_string();
-                            break;
+                            break Err(tr::heartbeat_timeout().to_string());
                         }
                     }
                     (reader, incoming) = &mut next => {
@@ -537,6 +602,9 @@ impl HostSessionClient {
                                         emit(HostClientEvent::DisplayStateChanged(ds)).await;
                                     }
                                     MessageBody::ControlState(cs) => {
+                                        if !cs.active {
+                                            outbound.lock().invalidate();
+                                        }
                                         emit(HostClientEvent::ControlStateChanged(cs)).await;
                                     }
                                     MessageBody::VirtualDisplayStatus(status) => {
@@ -548,11 +616,18 @@ impl HostSessionClient {
                                     MessageBody::ClipboardAck(ack) => {
                                         emit(HostClientEvent::ClipboardAck(ack)).await;
                                     }
-                                    MessageBody::FileClipboardUpdate(fcu) => {
-                                        emit(HostClientEvent::FileClipboardUpdate(fcu)).await;
+                                    MessageBody::FileClipboardState { revision, enabled } if file_state => {
+                                        let grant = outbound.lock().confirm(revision, enabled);
+                                        emit(HostClientEvent::FileClipboardState(session_id, grant)).await;
+                                    }
+                                    MessageBody::FileClipboardUpdate(fcu) if outbound.lock().grant.is_some() => {
+                                        emit(HostClientEvent::FileClipboardUpdate(session_id, fcu)).await;
                                     }
                                     MessageBody::FileClipboardAck(ack) => {
-                                        emit(HostClientEvent::FileClipboardAck(ack)).await;
+                                        if !ack.applied {
+                                            outbound.lock().invalidate();
+                                        }
+                                        emit(HostClientEvent::FileClipboardAck(session_id, ack)).await;
                                     }
                                     MessageBody::VideoTrace(rows) => emit(HostClientEvent::VideoTrace(true,rows)).await,
                                     MessageBody::VideoHealth(health) => {
@@ -576,31 +651,37 @@ impl HostSessionClient {
                                             fatal,
                                         }).await;
                                         if fatal {
-                                            disconnect_reason = tr::host_error(&msg_text);
-                                            break;
+                                            break Err(tr::host_error(&msg_text));
                                         }
                                     }
                                     _ => {}
                                 }
                             }
-                            Ok(None) => {
-                                disconnect_reason = tr::host_closed_connection().to_string();
-                                break;
-                            }
-                            Err(e) => {
-                                disconnect_reason = tr::connection_lost(&e);
-                                break;
-                            }
+                            Ok(None) => break Err(tr::host_closed_connection().to_string()),
+                            Err(e) => break Err(tr::connection_lost(&e)),
                         }
                     }
                 }
-            }
+            };
 
-            emit(HostClientEvent::Disconnected {
-                reason: disconnect_reason,
-            })
-            .await;
+            match shutdown {
+                Ok(Some(msg)) => {
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, write_message(&mut writer, &msg)).await;
+                }
+                Ok(None) => {}
+                Err(reason) => emit(HostClientEvent::Disconnected { reason }).await,
+            }
         });
+    }
+
+    pub(crate) fn send_file_clipboard(&self, grant: &tokio::sync::watch::Receiver<()>, msg: WireMessage) {
+        if let Some(handle) = self.active.lock().as_ref() {
+            let mut outbound = handle.outbound.lock();
+            if outbound.grant.as_ref().is_some_and(|tx| grant.same_channel(&tx.subscribe())) {
+                outbound.queue.push(msg);
+                handle.outbound_notify.notify_one();
+            }
+        }
     }
 
     pub fn send(&self, msg: WireMessage) {
@@ -634,18 +715,21 @@ impl HostSessionClient {
     }
 
     pub fn disconnect(&self) {
-        self.active_session_id.store(0, Ordering::SeqCst);
-        if let Some(handle) = self.active.lock().take() {
-            let _ = handle.cancel_tx.send(None);
-        }
+        self.shutdown(None);
     }
 
     /// Sends one final control message (e.g. removing the virtual display on
     /// explicit exit) before closing the session.
     pub fn disconnect_after_sending(&self, msg: WireMessage) {
-        self.active_session_id.store(0, Ordering::SeqCst);
+        self.shutdown(Some(msg));
+    }
+
+    fn shutdown(&self, final_msg: Option<WireMessage>) {
         if let Some(handle) = self.active.lock().take() {
-            let _ = handle.cancel_tx.send(Some(msg));
+            let mut out = handle.outbound.lock();
+            self.active_session_id.store(0, Ordering::SeqCst);
+            out.invalidate();
+            let _ = handle.cancel_tx.send(final_msg);
         }
     }
 
@@ -918,3 +1002,9 @@ async fn only_explicit_desktop_waits_for_consent_heartbeats() {
         assert_eq!(received, Some(expected));
     }
 }
+
+#[cfg(test)]
+mod file_clipboard;
+
+#[cfg(test)]
+mod shutdown;

@@ -83,6 +83,55 @@ async fn recv_msg(stream: &mut DuplexStream) -> WireMessage {
         .expect("unexpected EOF")
 }
 
+async fn try_fetch_file_clipboard_offer(
+    runtime: Arc<HostRuntime>,
+    client_id: &str,
+    update_id: &str,
+    root_hint: &std::path::Path,
+) -> Result<bool, ErrorCode> {
+    let (mut ft, server_ft) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(handle_connection(server_ft, runtime));
+    write_message(
+        &mut ft,
+        &WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: client_id.into(),
+            client_name: format!("Device {client_id}"),
+            auth_token: format!("{client_id}-token"),
+            capabilities: Capabilities {
+                file_transfer: true,
+                file_clipboard: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::FileTransfer {
+                root_hint: Some(root_hint.to_string_lossy().into_owned()),
+            }),
+        })),
+    )
+    .await
+    .unwrap();
+    match recv_msg(&mut ft).await.body {
+        MessageBody::Welcome(_) => {}
+        MessageBody::Error(e) => return Err(e.code),
+        other => panic!("unexpected FileTransfer handshake response: {other:?}"),
+    }
+    write_message(
+        &mut ft,
+        &WireMessage::v1(MessageBody::FileClipboardFetch(FileClipboardFetch {
+            transfer_id: format!("fetch-{update_id}"),
+            update_id: update_id.into(),
+            dest_dir: String::new(),
+            conflict_policy: deskpane_protocol::ConflictPolicy::Ask,
+        })),
+    )
+    .await
+    .unwrap();
+    match recv_msg(&mut ft).await.body {
+        MessageBody::FileTransferManifest(_) => Ok(true),
+        MessageBody::FileTransferComplete(done) => Ok(done.success),
+        other => panic!("unexpected FileClipboardFetch response: {other:?}"),
+    }
+}
+
 async fn expect_no_msg(stream: &mut DuplexStream, wait: Duration) {
     let res = tokio::time::timeout(wait, read_message(stream)).await;
     assert!(
@@ -303,6 +352,7 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
             clipboard_text: true,
             control_state: true,
             file_clipboard: true,
+            file_clipboard_state: true,
             ..Default::default()
         },
     )
@@ -320,6 +370,9 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     )
     .await
     .unwrap();
+    let MessageBody::FileClipboardState { enabled: false, .. } = recv_msg(&mut client).await.body else {
+        panic!("expected FileClipboardState(enabled=false) on initial View-Only");
+    };
 
     // 1. In read-only mode, Client -> Host text update must be rejected without touching Host clipboard.
     write_message(
@@ -347,7 +400,7 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     desktop.simulate_local_clipboard_files_copy(vec![secret_file.clone()]);
     expect_no_msg(&mut client, Duration::from_millis(120)).await;
 
-    // 3. Client takes control -> clipboard becomes active without dumping prior view-only copies.
+    // 3. Client takes control -> Host emits FileClipboardState(enabled=true) without dumping prior view-only copies.
     write_message(
         &mut client,
         &WireMessage::v1(MessageBody::ControlState(ControlState {
@@ -357,6 +410,9 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     )
     .await
     .unwrap();
+    let MessageBody::FileClipboardState { enabled: true, .. } = recv_msg(&mut client).await.body else {
+        panic!("expected FileClipboardState(enabled=true) on taking control");
+    };
     expect_no_msg(&mut client, Duration::from_millis(80)).await;
 
     write_message(
@@ -384,12 +440,13 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     let MessageBody::FileClipboardUpdate(offer) = recv_msg(&mut client).await.body else {
         panic!("expected FileClipboardUpdate while controlling");
     };
-    assert!(runtime
-        .file_clipboard_offers
-        .resolve("mac", &offer.update_id)
-        .is_some());
+    assert_eq!(
+        try_fetch_file_clipboard_offer(runtime.clone(), "mac", &offer.update_id, dir.path()).await,
+        Ok(true),
+        "controlling client must be able to fetch its live file clipboard offer"
+    );
 
-    // Switch back to View-Only -> file clipboard offer is cleared immediately.
+    // Switch back to View-Only -> file clipboard offer is cleared immediately and FileClipboardState(false) sent.
     write_message(
         &mut client,
         &WireMessage::v1(MessageBody::ControlState(ControlState {
@@ -399,6 +456,9 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     )
     .await
     .unwrap();
+    let MessageBody::FileClipboardState { enabled: false, .. } = recv_msg(&mut client).await.body else {
+        panic!("expected FileClipboardState(enabled=false) on View-Only");
+    };
     // Send a ping to synchronize ordering with the session loop.
     write_message(
         &mut client,
@@ -410,10 +470,54 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     .await
     .unwrap();
     let _ = recv_msg(&mut client).await;
-    assert!(runtime
-        .file_clipboard_offers
-        .resolve("mac", &offer.update_id)
-        .is_none());
+    assert_eq!(
+        try_fetch_file_clipboard_offer(runtime.clone(), "mac", &offer.update_id, dir.path()).await,
+        Ok(false),
+        "stale file clipboard offer must be rejected immediately in View-Only"
+    );
+
+    // While desktop session is in View-Only (blocking clipboard & file clipboard metadata),
+    // an independent FileTransfer session STILL works!
+    let (mut ft_indep, server_ft_indep) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(handle_connection(server_ft_indep, runtime.clone()));
+    write_message(
+        &mut ft_indep,
+        &WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: "mac".into(),
+            client_name: "mac".into(),
+            auth_token: "mac-token".into(),
+            capabilities: Capabilities {
+                file_transfer: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::FileTransfer {
+                root_hint: Some(dir.path().to_string_lossy().into_owned()),
+            }),
+        })),
+    )
+    .await
+    .unwrap();
+    let msg_ft = recv_msg(&mut ft_indep).await;
+    let MessageBody::Welcome(ft_welcome) = msg_ft.body else {
+        panic!("expected independent FileTransfer Welcome in View-Only, got {:?}", msg_ft.body);
+    };
+    assert!(ft_welcome.file_transfer.is_some());
+    write_message(
+        &mut ft_indep,
+        &WireMessage::v1(MessageBody::FileTransferListDir(
+            deskpane_protocol::FileTransferListDirRequest {
+                request_id: "ft-list-1".into(),
+                path: Some(dir.path().to_string_lossy().into_owned()),
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    let MessageBody::FileTransferDirListing(listing) = recv_msg(&mut ft_indep).await.body else {
+        panic!("expected FileTransferDirListing in View-Only");
+    };
+    assert!(listing.error.is_none());
+    drop(ft_indep);
 
     // Re-enter control, then Host pauses remote control -> clipboard must reject with control_paused.
     write_message(
@@ -425,12 +529,23 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     )
     .await
     .unwrap();
-    runtime.set_control_enabled(false).await.unwrap();
-    // Drain Host ControlState(active: false, reason: "host_paused").
-    let MessageBody::ControlState(cs) = recv_msg(&mut client).await.body else {
-        panic!("expected ControlState(host_paused)");
+    let MessageBody::FileClipboardState { enabled: true, .. } = recv_msg(&mut client).await.body else {
+        panic!("expected FileClipboardState(enabled=true) on re-entering control");
     };
-    assert!(!cs.active);
+    runtime.set_control_enabled(false).await.unwrap();
+    // Drain Host ControlState(active: false, reason: "host_paused") & FileClipboardState(enabled: false).
+    let mut saw_paused = false;
+    for _ in 0..2 {
+        match recv_msg(&mut client).await.body {
+            MessageBody::ControlState(cs) => {
+                assert!(!cs.active);
+                saw_paused = true;
+            }
+            MessageBody::FileClipboardState { enabled: false, .. } => {}
+            other => panic!("unexpected msg on pause: {other:?}"),
+        }
+    }
+    assert!(saw_paused);
 
     write_message(
         &mut client,
@@ -451,10 +566,18 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
 
     // Resume control, then toggle Host global clipboard off -> rejects with clipboard_blocked_by_host.
     runtime.set_control_enabled(true).await.unwrap();
-    let MessageBody::ControlState(cs) = recv_msg(&mut client).await.body else {
-        panic!("expected ControlState(ready)");
-    };
-    assert!(cs.active);
+    let mut saw_ready = false;
+    for _ in 0..2 {
+        match recv_msg(&mut client).await.body {
+            MessageBody::ControlState(cs) => {
+                assert!(cs.active);
+                saw_ready = true;
+            }
+            MessageBody::FileClipboardState { enabled: true, .. } => {}
+            other => panic!("unexpected msg on resume: {other:?}"),
+        }
+    }
+    assert!(saw_ready);
 
     // Block clipboard globally by editing state via policy path (clipboard_blocked = true).
     {
@@ -479,8 +602,12 @@ async fn read_only_takeover_host_pause_and_global_block_boundaries() {
     )
     .await
     .unwrap();
-    let MessageBody::ClipboardAck(ack) = recv_msg(&mut client).await.body else {
-        panic!("expected ClipboardAck");
+    let ack = loop {
+        match recv_msg(&mut client).await.body {
+            MessageBody::ClipboardAck(ack) => break ack,
+            MessageBody::FileClipboardState { enabled: false, .. } => continue,
+            other => panic!("expected ClipboardAck or FileClipboardState(false), got {other:?}"),
+        }
     };
     assert!(!ack.applied);
     assert_eq!(ack.reason.as_deref(), Some("clipboard_sync_disabled"));
@@ -585,10 +712,12 @@ async fn multi_session_isolation_revocation_and_clean_handoff_between_clients() 
         panic!("expected Unauthorized revocation error");
     };
     assert_eq!(revoked.code, ErrorCode::Unauthorized);
-    assert!(runtime
-        .file_clipboard_offers
-        .resolve("client-a", &offer_a.update_id)
-        .is_none());
+    assert_eq!(
+        try_fetch_file_clipboard_offer(runtime.clone(), "client-a", &offer_a.update_id, dir.path())
+            .await,
+        Err(ErrorCode::Unauthorized),
+        "revoked client-a must be rejected from fetching its prior offer"
+    );
     drop(client_a);
 
     // Wait for desktop slot release, then Client B connects cleanly with fresh baseline.
@@ -998,6 +1127,7 @@ async fn queued_local_text_and_file_events_never_cross_control_pause_or_revocati
             clipboard_text: true,
             control_state: true,
             file_clipboard: true,
+            file_clipboard_state: true,
             ..Default::default()
         },
     )
@@ -1021,7 +1151,18 @@ async fn queued_local_text_and_file_events_never_cross_control_pause_or_revocati
     )
     .await
     .unwrap();
-    let _ = recv_msg(&mut client).await;
+    let mut saw_pong1 = false;
+    for _ in 0..2 {
+        match recv_msg(&mut client).await.body {
+            MessageBody::Pong(_) => {
+                saw_pong1 = true;
+                break;
+            }
+            MessageBody::FileClipboardState { enabled: true, .. } => {}
+            other => panic!("expected Pong/FileClipboardState(true), got {other:?}"),
+        }
+    }
+    assert!(saw_pong1);
 
     let secret_file = dir.path().join("boundary-secret.txt");
     fs::write(&secret_file, b"secret").unwrap();
@@ -1077,7 +1218,18 @@ async fn queued_local_text_and_file_events_never_cross_control_pause_or_revocati
     )
     .await
     .unwrap();
-    let _ = recv_msg(&mut client).await;
+    let mut saw_pong2 = false;
+    for _ in 0..2 {
+        match recv_msg(&mut client).await.body {
+            MessageBody::Pong(_) => {
+                saw_pong2 = true;
+                break;
+            }
+            MessageBody::FileClipboardState { enabled: false, .. } => {}
+            other => panic!("expected Pong/FileClipboardState(false), got {other:?}"),
+        }
+    }
+    assert!(saw_pong2);
 
     desktop.simulate_local_clipboard_copy("SECRET_WHILE_VIEW_ONLY");
     desktop.simulate_local_clipboard_files_copy(vec![secret_file.clone()]);
@@ -1099,25 +1251,27 @@ async fn queued_local_text_and_file_events_never_cross_control_pause_or_revocati
     )
     .await
     .unwrap();
-    let msg = recv_msg(&mut client).await;
-    assert!(
-        matches!(msg.body, MessageBody::Pong(_)),
-        "expected Pong without leaked View-Only clipboard events, got {:?}",
-        msg.body
-    );
+    let mut saw_pong3 = false;
+    for _ in 0..2 {
+        match recv_msg(&mut client).await.body {
+            MessageBody::Pong(_) => {
+                saw_pong3 = true;
+                break;
+            }
+            MessageBody::FileClipboardState { enabled: true, .. } => {}
+            other => panic!("expected Pong/FileClipboardState(true) without leaked events, got {other:?}"),
+        }
+    }
+    assert!(saw_pong3);
     expect_no_msg(&mut client, Duration::from_millis(80)).await;
 
-    // 3. File-transfer revocation immediately blocks queued local file copies.
+    // 3. File-transfer revocation immediately emits FileClipboardState(enabled=false) and blocks queued local file copies.
     assert!(runtime.set_file_transfer_enabled("mac", false).await.unwrap());
     desktop.simulate_local_clipboard_files_copy(vec![secret_file.clone()]);
     let msg = recv_msg(&mut client).await;
     assert!(
-        matches!(
-            msg.body,
-            MessageBody::FileClipboardAck(ref ack)
-                if !ack.applied && ack.reason.as_deref() == Some("file_transfer_revoked")
-        ),
-        "expected FileClipboardAck(file_transfer_revoked), got {:?}",
+        matches!(msg.body, MessageBody::FileClipboardState { enabled: false, .. }),
+        "expected FileClipboardState(enabled=false), got {:?}",
         msg.body
     );
     expect_no_msg(&mut client, Duration::from_millis(60)).await;
