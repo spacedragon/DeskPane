@@ -162,7 +162,8 @@ async fn relay_clipboard(runtime: &HostRuntime, desktop: &dyn DesktopBackend) {
         let live = relay.generation();
         if live != generation {
             generation = live;
-            changes = changes.resubscribe();
+            // A fresh Windows subscription also samples the native sequence.
+            changes = desktop.subscribe_clipboard_changes();
         }
         while let Some(write) = relay.take_write() {
             let applied = desktop.set_clipboard_text(&write.text).is_ok();

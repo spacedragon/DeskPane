@@ -56,16 +56,65 @@ const XBUTTON2: u32 = 0x0002;
 const UIPI_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const UIPI_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
-static CLIPBOARD_TX: OnceLock<broadcast::Sender<String>> = OnceLock::new();
-static CLIPBOARD_FILES_TX: OnceLock<broadcast::Sender<Vec<PathBuf>>> = OnceLock::new();
+// WM_CLIPBOARDUPDATE may arrive after a new grant. Each subscriber needs its
+// own native baseline, including when text and file grants start separately.
+struct ClipboardListeners<T>(Mutex<Vec<(u32, broadcast::Sender<T>)>>);
+
+impl<T: Clone> ClipboardListeners<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn subscribe(&self, capacity: usize, sequence: impl FnOnce() -> u32) -> broadcast::Receiver<T> {
+        let (tx, rx) = broadcast::channel(capacity);
+        let mut listeners = self.0.lock().unwrap();
+        listeners.retain(|(_, tx)| tx.receiver_count() != 0);
+        listeners.push((sequence(), tx));
+        rx
+    }
+
+    fn capture(&self, seq: u32, read: impl FnOnce() -> (Option<T>, u32)) {
+        if seq == 0 {
+            return;
+        }
+        // Snapshot recipients before asking another application to render
+        // data. A grant made during that read cannot inherit its result.
+        let mut recipients = Vec::new();
+        self.0.lock().unwrap().retain_mut(|(baseline, tx)| {
+            if tx.receiver_count() == 0 {
+                return false;
+            }
+            // Zero is unavailable. The first reliable sample only establishes
+            // a baseline. Reject duplicates, old reads and ambiguous wraparound.
+            if *baseline == 0 {
+                *baseline = seq;
+            } else if (seq.wrapping_sub(*baseline) as i32) > 0 {
+                *baseline = seq;
+                recipients.push(tx.clone());
+            }
+            true
+        });
+        if recipients.is_empty() {
+            return;
+        }
+        let (value, after) = read();
+        if let Some(value) = value.filter(|_| after == seq) {
+            for tx in recipients {
+                let _ = tx.send(value.clone());
+            }
+        }
+    }
+}
+
+static CLIPBOARD_LISTENER: OnceLock<()> = OnceLock::new();
+static CLIPBOARD_TEXT: ClipboardListeners<String> = ClipboardListeners::new();
+static CLIPBOARD_FILES: ClipboardListeners<Vec<PathBuf>> = ClipboardListeners::new();
 static CLIPBOARD_LISTENER_HWND: AtomicUsize = AtomicUsize::new(0);
 static SELF_CLIPBOARD_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub struct WindowsDesktopBackend {
     managed_session: Option<u32>,
     input_failure: Mutex<Option<String>>,
-    clipboard_tx: broadcast::Sender<String>,
-    clipboard_files_tx: broadcast::Sender<Vec<PathBuf>>,
     is_elevated: bool,
     uipi_limiter: Mutex<UipiWarnRateLimiter>,
 }
@@ -78,22 +127,11 @@ impl Default for WindowsDesktopBackend {
 
 impl WindowsDesktopBackend {
     pub fn new() -> Self {
-        let files_tx = CLIPBOARD_FILES_TX
-            .get_or_init(|| broadcast::channel(32).0)
-            .clone();
-        let tx = CLIPBOARD_TX
-            .get_or_init(|| {
-                let (tx, _) = broadcast::channel(64);
-                spawn_clipboard_listener_thread();
-                tx
-            })
-            .clone();
+        CLIPBOARD_LISTENER.get_or_init(spawn_clipboard_listener_thread);
         let is_elevated = is_process_elevated().unwrap_or(false);
         Self {
             managed_session: None,
             input_failure: Mutex::default(),
-            clipboard_tx: tx,
-            clipboard_files_tx: files_tx,
             is_elevated,
             uipi_limiter: Mutex::new(UipiWarnRateLimiter::new(
                 UIPI_PROBE_INTERVAL,
@@ -107,8 +145,6 @@ impl WindowsDesktopBackend {
         Self {
             managed_session: Some(session),
             input_failure: Mutex::default(),
-            clipboard_tx: broadcast::channel(1).0,
-            clipboard_files_tx: broadcast::channel(1).0,
             is_elevated: true,
             uipi_limiter: Mutex::new(UipiWarnRateLimiter::new(UIPI_PROBE_INTERVAL, UIPI_WARN_INTERVAL)),
         }
@@ -327,7 +363,10 @@ impl DesktopBackend for WindowsDesktopBackend {
     }
 
     fn subscribe_clipboard_changes(&self) -> broadcast::Receiver<String> {
-        self.clipboard_tx.subscribe()
+        if self.managed_session.is_some() {
+            return broadcast::channel(1).1;
+        }
+        CLIPBOARD_TEXT.subscribe(64, || unsafe { GetClipboardSequenceNumber() })
     }
 
     fn get_clipboard_files(&self) -> Result<Option<Vec<PathBuf>>, String> {
@@ -348,7 +387,7 @@ impl DesktopBackend for WindowsDesktopBackend {
         if self.managed_session.is_some() {
             return None;
         }
-        Some(self.clipboard_files_tx.subscribe())
+        Some(CLIPBOARD_FILES.subscribe(32, || unsafe { GetClipboardSequenceNumber() }))
     }
 }
 
@@ -705,28 +744,31 @@ unsafe extern "system" fn clipboard_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
         let seq = GetClipboardSequenceNumber();
-        if (!hwnd.is_null() && GetClipboardOwner() == hwnd)
-            || (seq != 0 && seq == SELF_CLIPBOARD_WRITE_SEQ.load(Ordering::Acquire))
+        if seq == 0
+            || (!hwnd.is_null() && GetClipboardOwner() == hwnd)
+            || seq == SELF_CLIPBOARD_WRITE_SEQ.load(Ordering::Acquire)
         {
             return 0;
         }
         if open_clipboard_with_retry(null_mut()) {
-            let files = read_open_win32_clipboard_files();
-            let text = if matches!(files, Ok(Some(_))) {
-                Ok(None)
-            } else {
-                read_open_win32_clipboard_text()
-            };
-            CloseClipboard();
-            if let Ok(Some(files)) = files {
-                if let Some(tx) = CLIPBOARD_FILES_TX.get() {
-                    let _ = tx.send(files);
-                }
-            } else if let Ok(Some(text)) = text {
-                if let Some(tx) = CLIPBOARD_TX.get() {
-                    let _ = tx.send(text);
-                }
+            // Opening can block, and fetching a delayed format can itself
+            // change the sequence. Never attach a read to a different copy.
+            if GetClipboardSequenceNumber() != seq {
+                CloseClipboard();
+                return 0;
             }
+            if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+                CLIPBOARD_FILES.capture(seq, || {
+                    let files = read_open_win32_clipboard_files().ok().flatten();
+                    (files, GetClipboardSequenceNumber())
+                });
+            } else {
+                CLIPBOARD_TEXT.capture(seq, || {
+                    let text = read_open_win32_clipboard_text().ok().flatten();
+                    (text, GetClipboardSequenceNumber())
+                });
+            }
+            CloseClipboard();
         }
         return 0;
     }
@@ -811,6 +853,49 @@ fn set_win32_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
         CloseClipboard();
         result
     }
+}
+
+#[test]
+fn delayed_clipboard_notifications_cannot_cross_a_grant() {
+    fn check<T: Clone + std::fmt::Debug + PartialEq>(value: T) {
+        let listeners = ClipboardListeners::new();
+        for baseline in [10, 20] {
+            let mut rx = listeners.subscribe(8, || baseline);
+            // A delayed notification for an existing copy, a read started
+            // before the grant, and a change during the read are all unsafe.
+            for seq in [baseline, baseline - 1, 0, baseline + (1 << 31)] {
+                listeners.capture(seq, || panic!("unexpected read of old or ambiguous content"));
+            }
+            listeners.capture(baseline + 1, || (Some(value.clone()), baseline + 2));
+            listeners.capture(baseline + 2, || (Some(value.clone()), 0));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+
+            // A genuine new copy is allowed, but only for existing recipients.
+            let mut late = None;
+            listeners.capture(baseline + 3, || {
+                late = Some(listeners.subscribe(8, || baseline + 3));
+                (Some(value.clone()), baseline + 3)
+            });
+            assert_eq!(rx.try_recv().unwrap(), value);
+            assert!(late.unwrap().try_recv().is_err());
+            listeners.capture(baseline + 3, || panic!("duplicate notification"));
+        }
+    }
+    check("synthetic".to_string());
+    check(vec![PathBuf::from("synthetic.txt")]);
+}
+
+#[test]
+fn unavailable_clipboard_sequence_needs_a_baseline_before_sharing() {
+    let listeners = ClipboardListeners::new();
+    let mut rx = listeners.subscribe(8, || 0);
+    listeners.capture(0, || panic!("unavailable"));
+    listeners.capture(u32::MAX, || panic!("baseline"));
+    listeners.capture(1, || (Some("after wrap"), 1));
+    assert_eq!(rx.try_recv().unwrap(), "after wrap");
 }
 
 #[test]
