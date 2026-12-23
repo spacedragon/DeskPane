@@ -1,12 +1,28 @@
 ## Send files without opening the remote desktop
 
-Open **File transfer** on a paired device to send or download files and folders, including nested folders with Chinese names. Update both ends first. If the Host still runs RC.2, DeskPane prompts you to update the Host and reconnect. Your desktop session can stay open.
+Update both devices first. If the Host still runs RC.2, DeskPane prompts you to update the Host and reconnect.
 
-- **Grant access on the Host.** Under **Remote access**, turn on **Allow files** only for devices you trust. File access is off by default, even for previously paired devices. A grant lets the device read and modify files the signed-in user can access, including files outside Downloads. Granting access through the Windows service requires administrator approval. Revoking access stops active transfers.
-- **Resolve name conflicts.** Choose **Keep both**, **Skip** or **Overwrite** when a file already exists.
+**On the Host**, file access is off by default, including for devices paired before this update. In **Remote access**, find the trusted device, choose **Allow files** and confirm. The Windows service requires administrator approval and uses the signed-in console user's file permissions.
+
+**Access persists across sessions.** The device can browse folders, download files and write to locations the Host can access, including folders outside Downloads. The Host user does not approve individual transfers. Choose **Deny files** to stop that device's active transfers and revoke access.
+
+**On the client**, open **File transfer** for the paired Host. If you tried before access was granted, choose **Reconnect**. You can transfer files and nested folders, including those with Chinese names.
+
+- **Send or download.** In the transfer window, open the remote destination folder and choose **Send files…** or **Send folder…**. To download, select a remote item, check the local destination and choose **Download**.
+- **Resolve name conflicts.** The client asks by default. Choose **Keep both**, **Skip** or **Overwrite** when a file already exists.
 - **Resume after a disconnect.** In the same transfer window, choose **Reconnect**, then **Resume**. DeskPane checks the saved portion against the source. Progress includes verified bytes once. If the contents no longer match, that file starts again from zero. DeskPane verifies the completed file with SHA-256.
 - **Keep working during transfers.** Files use a separate connection. Transfers slow down when video queues grow. Cancelling a transfer leaves desktop control connected.
-- **Share files through the clipboard.** During desktop control, enable both clipboard sync and file access to offer copied files. The recipient requests the contents separately. Text sync still works without file access.
+
+## Share copied files during desktop control
+
+On a Mac or Windows client, enable clipboard sync with file access granted. If the desktop was already open when you granted access, reconnect it first. Text sync works independently of file access.
+
+- **Host to client.** Copy files on a Windows Host running as a foreground app. On the client, choose **Fetch to clipboard**, then paste locally.
+- **Client to Host.** On the client, copy local files and choose **Send … copied file(s) to Host**. DeskPane saves them in the Host's default transfer folder and keeps both copies if names conflict. The Host user does not need to request the upload.
+
+The Windows service clipboard relay supports text only. Linux does not support file clipboard sync. Use **File transfer** in either case.
+
+**Privacy.** With file access and clipboard sync enabled, copying files can share their names and sizes before you send them. Turn off clipboard sync on the client before copying sensitive files, even if the Host's clipboard relay is off.
 
 ## Windows video and Office mode
 
