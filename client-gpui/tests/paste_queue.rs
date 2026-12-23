@@ -418,3 +418,30 @@ async fn command_v_retries_with_command_still_held() {
     r.flush().await;
     assert_eq!(r.keys(), [(ControlLeft, true), (KeyV, true), (KeyV, false), (ControlLeft, false)]);
 }
+
+#[tokio::test]
+async fn a_late_ack_does_not_revive_a_paste_key_that_is_still_down() {
+    let mut r = Rig::new().await;
+    r.key(ControlLeft, true, false);
+    r.copy("value");
+    r.key(KeyV, true, false);
+    r.flush().await;
+    let late = r.acks.remove(0);
+    r.timeout();
+    r.key(KeyV, true, true);
+    r.ack(&late);
+    r.key(KeyV, true, true);
+    r.tap(KeyA);
+    r.flush().await;
+    assert_eq!(r.keys(), [(ControlLeft, true), (KeyA, true), (KeyA, false)]);
+    assert!(r.acks.is_empty() && !r.gate.is_active(), "a held key writes nothing");
+
+    r.key(KeyV, false, false);
+    r.tap(KeyV);
+    r.key(ControlLeft, false, false);
+    r.flush().await;
+    r.next_ack();
+    r.flush().await;
+    // The bare release of V ends the press that was withheld.
+    assert_eq!(r.keys()[3..], [(KeyV, false), (KeyV, true), (KeyV, false), (ControlLeft, false)]);
+}

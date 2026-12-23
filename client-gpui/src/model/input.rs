@@ -323,6 +323,9 @@ pub struct InputSessionController {
     linux_chord: ReleaseChord,
     #[cfg(target_os = "linux")]
     linux_keys: std::collections::HashMap<u32, KeyCode>,
+    /// Keys of cancelled pastes that are still down.
+    #[cfg(target_os = "linux")]
+    withheld_keys: HashSet<KeyCode>,
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
     command_held_locally: bool,
@@ -349,7 +352,11 @@ impl InputSessionController {
             Some(code)
         } else {
             let code = self.linux_keys.remove(&physical)?;
-            (!self.linux_keys.values().any(|held| *held == code)).then_some(code)
+            if self.linux_keys.values().any(|held| *held == code) {
+                return None;
+            }
+            self.withheld_keys.remove(&code);
+            Some(code)
         }
     }
 
@@ -370,7 +377,7 @@ impl InputSessionController {
     #[cfg(target_os = "linux")]
     pub(crate) fn linux_transition(&mut self, key: KeyCode, down: bool, repeat: bool) -> (bool, ChordOutcome) {
         // X11 can coalesce the synthetic release and omit the repeat flag.
-        if down && (repeat || self.key_held(key)) {
+        if down && (repeat || self.key_held(key) || self.withheld_keys.contains(&key)) {
             (true, ChordOutcome::None)
         } else {
             (false, self.linux_chord.on_key(key, down))
@@ -639,7 +646,10 @@ impl InputSessionController {
     pub(crate) fn forget_key(&mut self, key: KeyCode) {
         if self.held_keys.remove(&key) {
             #[cfg(target_os = "linux")]
-            self.linux_chord.on_key(key, false);
+            {
+                self.linux_chord.on_key(key, false);
+                self.withheld_keys.insert(key);
+            }
         }
     }
 
@@ -673,6 +683,7 @@ impl InputSessionController {
         {
             self.linux_chord = ReleaseChord::default();
             self.linux_keys.clear();
+            self.withheld_keys.clear();
         }
         self.held_keys.clear();
         self.command_held_locally = false;
@@ -765,6 +776,62 @@ mod linux_tests {
             host_control_enabled: true,
             video_signal_active: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_unmarked_repeat_of_a_cancelled_paste_waits_for_a_release() {
+        use crate::model::clipboard::*;
+        use deskpane_protocol::ClipboardAck;
+        for (modifier, code) in [(KeyCode::ControlLeft, KeyCode::KeyV), (KeyCode::ShiftLeft, KeyCode::Insert)] {
+            for timeout in [false, true] {
+                let mut input = InputSessionController {
+                    window_focused: true,
+                    user_control_enabled: true,
+                    host_connected: true,
+                    host_control_enabled: true,
+                    video_signal_active: true,
+                    ..Default::default()
+                };
+                let mut clip = ClipboardSyncController::new("test".into(), 1);
+                clip.set_session_connected(true, true, 1);
+                let mut gate = PasteSyncGate::default();
+                input.linux_transition(modifier, true, false);
+                input.handle_key(modifier, true, false);
+                // X11 may leave out both the synthetic release and the repeat flag.
+                let press = |input: &mut InputSessionController, clip: &mut _, gate: &mut _| {
+                    let key = input.linux_keycode(55, Some(code), true, false).unwrap();
+                    let (repeat, _) = input.linux_transition(key, true, false);
+                    route_key(clip, gate, input, (key, true, repeat), || 2, || Some("sample".into()))
+                };
+                let first = press(&mut input, &mut clip, &mut gate);
+                assert_eq!(first.decision, PasteKeyDecision::Armed);
+                let mut ack = ClipboardAck {
+                    update_id: clip.in_flight_update_id().unwrap().into(),
+                    host_seq: 0,
+                    applied: false,
+                    reason: None,
+                };
+                if timeout {
+                    settle_timeout(&mut clip, &mut gate, &mut input);
+                } else {
+                    settle_ack(&mut clip, &mut gate, &mut input, &ack);
+                }
+                ack.applied = true;
+                for _ in 0..2 {
+                    let late = settle_ack(&mut clip, &mut gate, &mut input, &ack);
+                    assert!(late.input.is_empty() && late.clipboard.is_none());
+                    let held = press(&mut input, &mut clip, &mut gate);
+                    assert!(held.clipboard.is_none(), "{code:?} {timeout}");
+                    assert_eq!(held.decision, PasteKeyDecision::SendNow(Vec::new()));
+                }
+                assert_eq!(input.linux_keycode(55, None, false, false), Some(code));
+                let retry = press(&mut input, &mut clip, &mut gate);
+                assert!(retry.clipboard.is_some());
+                assert_eq!(retry.decision, PasteKeyDecision::Armed);
+                let late = settle_ack(&mut clip, &mut gate, &mut input, &ack);
+                assert!(late.input.is_empty() && gate.is_active());
+            }
         }
     }
 
