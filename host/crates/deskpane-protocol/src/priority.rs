@@ -231,4 +231,31 @@ impl PrioritizedOutboundQueue {
             .or_else(|| self.clipboard.pop_front())
             .or_else(|| self.file_transfer.pop_front())
     }
+
+    /// Discards any unsent outbound clipboard text or file updates while keeping
+    /// acknowledgements and toggles intact. Used when clipboard authorization is
+    /// withdrawn or paused so queued updates never cross a permission boundary.
+    pub fn clear_clipboard_updates(&mut self) -> usize {
+        let before = self.clipboard.len();
+        self.clipboard.retain(|m| {
+            !matches!(
+                m.body,
+                MessageBody::ClipboardUpdate(_) | MessageBody::FileClipboardUpdate(_)
+            )
+        });
+        let removed = before - self.clipboard.len();
+        self.dropped_count += removed as u64;
+        removed
+    }
+
+    /// Discards only unsent `FileClipboardUpdate` entries while keeping plain-text
+    /// clipboard updates and acknowledgements intact.
+    pub fn clear_file_clipboard_updates(&mut self) -> usize {
+        let before = self.clipboard.len();
+        self.clipboard
+            .retain(|m| !matches!(m.body, MessageBody::FileClipboardUpdate(_)));
+        let removed = before - self.clipboard.len();
+        self.dropped_count += removed as u64;
+        removed
+    }
 }

@@ -634,6 +634,32 @@ impl InputSessionController {
         }
     }
 
+    /// Re-applies local held key/button state for trailing sequenced inputs emitted
+    /// immediately after a `ReleaseAllInput` (such as cancelling a failed paste barrier).
+    pub fn reconcile_deferred_events(&mut self, trailing: &[WireMessage]) {
+        for msg in trailing {
+            if let MessageBody::InputEvent(ev) = &msg.body {
+                match ev.event {
+                    InputEvent::Key { key, pressed, .. } => {
+                        if pressed {
+                            self.held_keys.insert(key);
+                        } else {
+                            self.held_keys.remove(&key);
+                        }
+                    }
+                    InputEvent::MouseButton { button, pressed } => {
+                        if pressed {
+                            self.held_buttons.insert(button);
+                        } else {
+                            self.held_buttons.remove(&button);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn emit_key(&mut self, key: KeyCode, pressed: bool, repeat: bool) -> WireMessage {
         if pressed {
             self.held_keys.insert(key);

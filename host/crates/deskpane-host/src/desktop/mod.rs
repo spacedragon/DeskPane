@@ -26,6 +26,13 @@ pub trait DesktopBackend: Send + Sync {
         true
     }
 
+    /// True when the OS clipboard listener already filters DeskPane's own writes
+    /// (for example via Win32 `GetClipboardOwner()` and `GetClipboardSequenceNumber()`),
+    /// so `ClipboardCoordinator` should not retain unconsumed text echoes.
+    fn clipboard_filters_self_writes(&self) -> bool {
+        false
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String>;
     /// Turns on displays that only sleep, as any input of the visitor would.
     fn wake_displays(&self) {}

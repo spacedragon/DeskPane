@@ -147,6 +147,34 @@ fn prioritized_queue_coalesces_consecutive_clipboard_updates_and_drops_on_disabl
         q.pop().unwrap().body,
         MessageBody::ClipboardToggle(ClipboardToggle { enabled: false })
     ));
+
+    // clear_file_clipboard_updates removes only file offers while keeping text and ACKs.
+    assert!(q.push(WireMessage::v1(MessageBody::ClipboardUpdate(
+        ClipboardUpdate {
+            update_id: "keep-txt".into(),
+            source_device_id: "host".into(),
+            host_seq: Some(1),
+            text: "keep".into(),
+        },
+    ))));
+    assert!(q.push(WireMessage::v1(MessageBody::FileClipboardUpdate(
+        FileClipboardUpdate {
+            update_id: "drop-file".into(),
+            source_device_id: "host".into(),
+            host_seq: Some(2),
+            items: vec![FileClipboardItem {
+                item_id: 1,
+                name: "x.txt".into(),
+                is_dir: false,
+                size_bytes: 1,
+            }],
+            total_bytes: 1,
+        },
+    ))));
+    assert_eq!(q.clear_file_clipboard_updates(), 1);
+    assert_eq!(q.len(), 1);
+    assert_eq!(q.clear_clipboard_updates(), 1);
+    assert!(q.is_empty());
 }
 
 #[test]

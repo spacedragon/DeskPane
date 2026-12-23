@@ -168,6 +168,10 @@ impl WindowsDesktopBackend {
 }
 
 impl DesktopBackend for WindowsDesktopBackend {
+    fn clipboard_filters_self_writes(&self) -> bool {
+        true
+    }
+
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
         let mut displays: Vec<DisplayInfo> = Vec::new();
         let ptr = (&mut displays as *mut Vec<DisplayInfo>) as LPARAM;

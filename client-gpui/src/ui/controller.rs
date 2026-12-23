@@ -27,7 +27,7 @@ use crate::sync::{
     VideoPacingQueue,
 };
 use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
-use crate::model::clipboard::ClipboardSyncController;
+use crate::model::clipboard::{ClipboardSyncController, PasteKeyDecision, PasteSyncGate};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
     ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
@@ -206,9 +206,8 @@ pub struct AppController {
     pub clipboard_controller: ClipboardSyncController,
     pub file_clipboard_controller: crate::model::file_clipboard::FileClipboardController,
     pub clipboard_state: ClipboardSyncState,
-    /// Input events queued briefly while waiting for the Host to acknowledge a
-    /// freshly synced local clipboard update right before Paste (`Cmd+V`/`Ctrl+V`).
-    pending_paste_inputs: Vec<WireMessage>,
+    /// Synchronizes keyboard + pointer sequence order around paste ACK barriers.
+    pub paste_gate: PasteSyncGate,
     pending_paste_generation: u64,
     pending_paste_task: Option<Task<()>>,
     last_clipboard_notice: Option<(String, Instant)>,
@@ -391,7 +390,7 @@ impl AppController {
             ),
             clipboard_controller,
             clipboard_state: initial_clipboard_state,
-            pending_paste_inputs: Vec::new(),
+            paste_gate: PasteSyncGate::default(),
             pending_paste_generation: 0,
             pending_paste_task: None,
             last_clipboard_notice: None,
@@ -1269,6 +1268,7 @@ impl AppController {
     fn pause_network_input(&mut self) {
         self.input_since = Instant::now();
         self.input_controller.video_epoch = None;
+        self.clear_pending_paste_inputs();
         let msgs = self.input_controller.set_video_signal_active(false);
         self.host_client.send_batch(msgs);
         self.sync_native_control_hooks();
@@ -1288,8 +1288,7 @@ impl AppController {
                 self.stream.clear_source();
                 self.network_video_bitrate_mbps = 0.;
                 // ReleaseAllInput also removes unsent input from the priority queue.
-                self.host_client
-                    .send_batch(self.input_controller.release_all("window_hidden"));
+                self.send_release_all("window_hidden");
                 self.host_client
                     .send(WireMessage::v1(MessageBody::StopStream(StopStream {
                         stream_id: 0,
@@ -1535,8 +1534,7 @@ impl AppController {
                             .handle_key(code, raw.pressed, raw.is_repeat);
                     if is_paste && self.clipboard_controller.is_active() {
                         // Sync latest local pasteboard immediately before forwarding Paste,
-                        // and hold the paste keystroke behind a bounded ACK barrier so
-                        // InputEvent never overtakes ClipboardUpdate on the wire.
+                        // and bind the paste shortcut to that update's positive ACK.
                         let count = NativeBridge::clipboard_change_count();
                         if let Some(clip_msg) = self
                             .clipboard_controller
@@ -1548,17 +1546,18 @@ impl AppController {
                             };
                         }
                     }
-                    if !msgs.is_empty()
-                        && (is_paste || !self.pending_paste_inputs.is_empty())
-                        && self.clipboard_controller.is_active()
-                        && self.clipboard_controller.has_pending_ack()
+                    let pending_id = self
+                        .clipboard_controller
+                        .is_active()
+                        .then(|| self.clipboard_controller.pending_ack_update_id())
+                        .flatten();
+                    match self
+                        .paste_gate
+                        .on_key(code, raw.pressed, msgs, is_paste, pending_id)
                     {
-                        self.enqueue_paste_barrier_inputs(msgs, _cx);
-                    } else {
-                        if !self.pending_paste_inputs.is_empty() {
-                            self.flush_pending_paste_inputs();
-                        }
-                        self.host_client.send_batch(msgs);
+                        PasteKeyDecision::SendNow(out) => self.host_client.send_batch(out),
+                        PasteKeyDecision::Armed => self.arm_paste_barrier_timer(_cx),
+                        PasteKeyDecision::Deferred => {}
                     }
                 }
             }
@@ -1615,6 +1614,9 @@ impl AppController {
 
         let now_active = self.video_signal.has_signal();
         if prev_active != now_active {
+            if !now_active {
+                self.clear_pending_paste_inputs();
+            }
             let msgs = self.input_controller.set_video_signal_active(now_active);
             self.host_client.send_batch(msgs);
             self.sync_native_control_hooks();
@@ -1827,8 +1829,7 @@ impl AppController {
                     self.cached_displays_by_host.insert(host_id, ds.displays);
                 }
                 self.selected_display_id = ds.selected_display_id;
-                let msgs = self.input_controller.release_all("display_changed");
-                self.host_client.send_batch(msgs);
+                self.send_release_all("display_changed");
                 // If VirtualDisplayStatus arrived before DisplayStateChanged listed the new ID, follow it now.
                 if let Some(pending_id) = self.pending_follow_virtual_id.clone()
                     && self.remote_displays.iter().any(|d| d.id == pending_id)
@@ -1885,6 +1886,7 @@ impl AppController {
                 // control away. Nothing would ever say it is back.
                 let displays_changed = !cs.active && cs.reason == "display_changed";
                 let msgs = if displays_changed {
+                    self.clear_pending_paste_inputs();
                     self.input_controller.pause_for_displays()
                 } else {
                     self.host_control_enabled = self.desktop_access.input_enabled(cs.active);
@@ -1923,10 +1925,14 @@ impl AppController {
                 }
             }
             HostClientEvent::ClipboardAck(ack) => {
-                let resolved = self.clipboard_controller.handle_host_ack(&ack);
-                if resolved && !self.pending_paste_inputs.is_empty() {
-                    self.flush_pending_paste_inputs();
+                let _ = self.clipboard_controller.handle_host_ack(&ack);
+                let out = self
+                    .paste_gate
+                    .on_clipboard_ack(&ack, &mut self.input_controller);
+                if !self.paste_gate.is_active() {
+                    self.cancel_paste_timer();
                 }
+                self.host_client.send_batch(out);
                 if ack.applied {
                     if self.clipboard_state.is_on() {
                         self.clipboard_state = ClipboardSyncState::On {
@@ -2452,8 +2458,7 @@ impl AppController {
         self.gamepad_task = None;
         self.manual_disconnect = true;
         self.stop_network_video_stream("disconnect");
-        let msgs = self.input_controller.release_all("disconnect");
-        self.host_client.send_batch(msgs);
+        self.send_release_all("disconnect");
         self.host_client.disconnect();
         self.host_supports_video_stream = false;
         self.host_supports_audio_stream = false;
@@ -2474,7 +2479,7 @@ impl AppController {
             self.virtual_display.as_ref(),
         );
         self.stop_network_video_stream(reason);
-        self.host_client.send_batch(self.input_controller.release_all(reason));
+        self.send_release_all(reason);
         if remove {
             self.host_client.disconnect_after_sending(WireMessage::v1(
                 MessageBody::VirtualDisplay(deskpane_protocol::VirtualDisplayRequest { mode: None, layout, exit: true }),
@@ -3084,8 +3089,7 @@ impl AppController {
 
     fn start_active_network_video_stream(&mut self, start_audio: bool) {
         // Safety gate: always release all held remote keys/buttons before switching video sources!
-        let release_msgs = self.input_controller.release_all("video_source_switch");
-        self.host_client.send_batch(release_msgs);
+        self.send_release_all("video_source_switch");
 
         let host_label = self
             .session_host()
@@ -3217,8 +3221,7 @@ impl AppController {
 
     fn select_video_device(&mut self, device_id: &str) {
         // Safety gate: always release all held remote keys/buttons before switching video sources!
-        let release_msgs = self.input_controller.release_all("video_source_switch");
-        self.host_client.send_batch(release_msgs);
+        self.send_release_all("video_source_switch");
 
         let had_video = self.video_router.network_video_active;
         let had_audio = self.video_router.network_audio_active;
@@ -3465,7 +3468,7 @@ impl AppController {
                 self.host_client.send(msg);
             }
             if !enabled {
-                self.flush_pending_paste_inputs();
+                self.cancel_pending_paste_safely();
             }
             let controlling = self.host_control_enabled
                 && self.lifecycle.desired_control_state == ControlState::Controlling;
@@ -3520,6 +3523,9 @@ impl AppController {
                 }
             }
         }
+        if self.lifecycle.desired_control_state != ControlState::Controlling {
+            self.clear_pending_paste_inputs();
+        }
         let msgs = self.input_controller.set_user_control_enabled(
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
@@ -3527,6 +3533,22 @@ impl AppController {
         self.sync_clipboard_control_gate();
         self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
+    }
+
+    pub(super) fn send_sequenced_input(&mut self, msg: WireMessage) {
+        let out = self.paste_gate.on_sequenced_input(vec![msg]);
+        self.host_client.send_batch(out);
+    }
+
+    pub(super) fn send_sequenced_inputs(&mut self, msgs: Vec<WireMessage>) {
+        let out = self.paste_gate.on_sequenced_input(msgs);
+        self.host_client.send_batch(out);
+    }
+
+    pub(super) fn send_release_all(&mut self, reason: &str) {
+        self.clear_pending_paste_inputs();
+        let msgs = self.input_controller.release_all(reason);
+        self.host_client.send_batch(msgs);
     }
 
     pub(super) fn poll_local_clipboard_now(&mut self) {
@@ -3572,41 +3594,38 @@ impl AppController {
             .set_enabled(controlling && self.clipboard_controller.enabled, count);
     }
 
-    fn enqueue_paste_barrier_inputs(&mut self, msgs: Vec<WireMessage>, cx: &mut Context<Self>) {
+    fn arm_paste_barrier_timer(&mut self, cx: &mut Context<Self>) {
         const PASTE_BARRIER_TIMEOUT: Duration = Duration::from_millis(250);
-        let was_empty = self.pending_paste_inputs.is_empty();
-        self.pending_paste_inputs.extend(msgs);
-        if was_empty {
-            self.pending_paste_generation = self.pending_paste_generation.wrapping_add(1);
-            let generation = self.pending_paste_generation;
-            self.pending_paste_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(PASTE_BARRIER_TIMEOUT).await;
-                let _ = this.update(cx, |ctrl, cx| {
-                    if ctrl.pending_paste_generation == generation
-                        && !ctrl.pending_paste_inputs.is_empty()
-                    {
-                        ctrl.clipboard_controller.clear_pending_ack();
-                        ctrl.flush_pending_paste_inputs();
-                        cx.notify();
-                    }
-                });
-            }));
-        }
+        self.pending_paste_generation = self.pending_paste_generation.wrapping_add(1);
+        let generation = self.pending_paste_generation;
+        self.pending_paste_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PASTE_BARRIER_TIMEOUT).await;
+            let _ = this.update(cx, |ctrl, cx| {
+                if ctrl.pending_paste_generation == generation && ctrl.paste_gate.is_active() {
+                    ctrl.clipboard_controller.clear_pending_ack();
+                    let out = ctrl.paste_gate.on_timeout(&mut ctrl.input_controller);
+                    ctrl.host_client.send_batch(out);
+                    ctrl.pending_paste_task = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
-    fn flush_pending_paste_inputs(&mut self) {
+    fn cancel_paste_timer(&mut self) {
         self.pending_paste_generation = self.pending_paste_generation.wrapping_add(1);
         self.pending_paste_task = None;
-        if !self.pending_paste_inputs.is_empty() {
-            let queued = std::mem::take(&mut self.pending_paste_inputs);
-            self.host_client.send_batch(queued);
-        }
+    }
+
+    fn cancel_pending_paste_safely(&mut self) {
+        self.cancel_paste_timer();
+        let out = self.paste_gate.on_timeout(&mut self.input_controller);
+        self.host_client.send_batch(out);
     }
 
     fn clear_pending_paste_inputs(&mut self) {
-        self.pending_paste_generation = self.pending_paste_generation.wrapping_add(1);
-        self.pending_paste_task = None;
-        self.pending_paste_inputs.clear();
+        self.cancel_paste_timer();
+        self.paste_gate.invalidate();
     }
 
     pub fn set_session_window_focused(&mut self, focused: bool) {
@@ -3662,7 +3681,7 @@ impl AppController {
 
     pub fn enter_local_controls(&mut self) {
         if self.input_controller.pointer_down() {
-            self.host_client.send_batch(self.input_controller.release_all("local_controls"));
+            self.send_release_all("local_controls");
         }
         self.update_pointer_state(false, true);
     }
@@ -3670,7 +3689,7 @@ impl AppController {
     pub(super) fn set_status_open(&mut self, open: bool) {
         self.status_open = open;
         if open {
-            self.host_client.send_batch(self.input_controller.release_all("session_status"));
+            self.send_release_all("session_status");
             self.enter_local_controls();
         }
         self.sync_native_control_hooks();
@@ -3680,7 +3699,7 @@ impl AppController {
         self.status_open = false;
         self.hud_visible = !self.hud_visible;
         if self.hud_visible {
-            self.host_client.send_batch(self.input_controller.release_all("control_center"));
+            self.send_release_all("control_center");
         }
         self.sync_native_control_hooks();
     }

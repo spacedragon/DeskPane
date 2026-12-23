@@ -397,6 +397,321 @@ fn clipboard_controller_paste_barrier_view_only_unicode_and_write_failure() {
     assert!(paste_insert);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn paste_sync_gate_preserves_pointer_keyboard_order_and_handles_focus_rejection_timeout_and_second_copy() {
+    use deskpane_gpui::model::clipboard::{PasteKeyDecision, PasteSyncGate};
+    use deskpane_host::desktop::mock::{MockDesktopBackend, RecordedInput};
+    use deskpane_host::desktop::DesktopBackend;
+    use deskpane_host::session::handle_connection;
+    use deskpane_protocol::{
+        Capabilities, ClipboardAck, ControlState, Hello, read_message, write_message,
+    };
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    // Spin up a real HostRuntime session to verify strict sequence ordering end-to-end.
+    let dir = TempDir::new().unwrap();
+    let store = deskpane_host::config::HostStore::new(dir.path()).unwrap();
+    let mut state = store.load_state().unwrap();
+    state.paired_clients.push(deskpane_host::config::PairedClient {
+        client_id: "mac-gate".into(),
+        client_name: "MacGate".into(),
+        auth_token: "gate-token".into(),
+        clipboard_enabled: true,
+        gamepad_enabled: false,
+        gamepad_revision: 0,
+        terminal_enabled: false,
+        file_transfer_enabled: false,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let runtime = Arc::new(deskpane_host::session::HostRuntime::new(
+        store,
+        state,
+        desktop.clone(),
+        false,
+        None,
+    ));
+    let (mut wire, server) = tokio::io::duplex(128 * 1024);
+    tokio::spawn(handle_connection(server, runtime));
+
+    write_message(
+        &mut wire,
+        &WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: "mac-gate".into(),
+            client_name: "MacGate".into(),
+            auth_token: "gate-token".into(),
+            capabilities: Capabilities {
+                keyboard: true,
+                mouse_absolute: true,
+                clipboard_text: true,
+                control_state: true,
+                ..Default::default()
+            },
+            session: None,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = read_message(&mut wire).await.unwrap().unwrap();
+    write_message(
+        &mut wire,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+
+    let mut input = InputSessionController::default();
+    input.set_host_state(true, true);
+    input.set_user_control_enabled(true);
+    input.set_video_signal_active(true);
+    input.set_window_focused(true);
+
+    let mut clip = ClipboardSyncController::new("mac-gate".into(), 10);
+    clip.set_session_connected(true, true, 10);
+    clip.set_controlling(true, 10);
+
+    let mut gate = PasteSyncGate::default();
+
+    // --- Scenario 1: Pointer moves + key release during paste wait preserve strict monotonic seq ---
+    let (ctrl_d, is_p0) = input.handle_key(KeyCode::ControlLeft, true, false);
+    assert!(!is_p0);
+    let PasteKeyDecision::SendNow(send_ctrl) =
+        gate.on_key(KeyCode::ControlLeft, true, ctrl_d, false, None)
+    else {
+        panic!("expected immediate Ctrl down");
+    };
+    for m in send_ctrl {
+        write_message(&mut wire, &m).await.unwrap();
+    }
+
+    let clip_msg = clip.poll_local_change(11, || Some("新值_指针共存 🚀".into())).unwrap();
+    let u1_id = match &clip_msg.body {
+        MessageBody::ClipboardUpdate(u) => u.update_id.clone(),
+        _ => unreachable!(),
+    };
+    write_message(&mut wire, &clip_msg).await.unwrap();
+
+    let (v_d, is_paste) = input.handle_key(KeyCode::KeyV, true, false);
+    assert!(is_paste);
+    assert_eq!(
+        gate.on_key(
+            KeyCode::KeyV,
+            true,
+            v_d,
+            true,
+            clip.pending_ack_update_id()
+        ),
+        PasteKeyDecision::Armed
+    );
+
+    // While awaiting ACK(u1_id), user moves pointer AND releases V & Ctrl!
+    let move1 = input.handle_mouse_move_abs(0.25, 0.25).unwrap();
+    let move2 = input.handle_mouse_move_abs(0.75, 0.75).unwrap();
+    assert!(gate.on_sequenced_input(vec![move1]).is_empty());
+    assert!(gate.on_sequenced_input(vec![move2]).is_empty());
+    let (v_u, _) = input.handle_key(KeyCode::KeyV, false, false);
+    assert_eq!(
+        gate.on_key(KeyCode::KeyV, false, v_u, false, clip.pending_ack_update_id()),
+        PasteKeyDecision::Deferred
+    );
+    let (c_u, _) = input.handle_key(KeyCode::ControlLeft, false, false);
+    assert_eq!(
+        gate.on_key(KeyCode::ControlLeft, false, c_u, false, clip.pending_ack_update_id()),
+        PasteKeyDecision::Deferred
+    );
+
+    // Second copy arrives during wait -> paste MUST stay bound to u1_id, NOT u2_id!
+    let clip_msg2 = clip.poll_local_change(12, || Some("第二次复制".into())).unwrap();
+    let u2_id = match &clip_msg2.body {
+        MessageBody::ClipboardUpdate(u) => u.update_id.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(gate.bound_update_id(), Some(u1_id.as_str()));
+    assert!(gate
+        .on_clipboard_ack(
+            &ClipboardAck {
+                update_id: u2_id,
+                host_seq: 99,
+                applied: true,
+                reason: None,
+            },
+            &mut input,
+        )
+        .is_empty());
+    assert!(gate.is_active());
+
+    // Positive ACK(u1_id) arrives from real Host -> flushes paste + trailing pointer + releases in strict seq order!
+    let MessageBody::ClipboardAck(ack1) = read_message(&mut wire).await.unwrap().unwrap().body
+    else {
+        panic!("expected Host ClipboardAck");
+    };
+    assert!(ack1.applied && ack1.update_id == u1_id);
+    let flushed = gate.on_clipboard_ack(&ack1, &mut input);
+    assert!(!gate.is_active());
+    for m in flushed {
+        write_message(&mut wire, &m).await.unwrap();
+    }
+    write_message(
+        &mut wire,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 1,
+            sent_at_ms: 1,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = read_message(&mut wire).await.unwrap().unwrap();
+
+    // Host MUST have received BOTH KeyV down/up AND ControlLeft up (no stuck Ctrl, no dropped paste!).
+    let recorded = desktop.recorded_inputs();
+    assert!(recorded.contains(&RecordedInput::Key {
+        key: KeyCode::KeyV,
+        pressed: true,
+        repeat: false,
+    }));
+    assert!(recorded.contains(&RecordedInput::Key {
+        key: KeyCode::KeyV,
+        pressed: false,
+        repeat: false,
+    }));
+    assert!(recorded.contains(&RecordedInput::Key {
+        key: KeyCode::ControlLeft,
+        pressed: false,
+        repeat: false,
+    }));
+    assert_eq!(
+        desktop.get_clipboard_text().unwrap().as_deref(),
+        Some("新值_指针共存 🚀")
+    );
+
+    // --- Scenario 2: Negative ACK cancels paste shortcut, releases modifiers, preserves trailing input ---
+    desktop.clear_recorded_inputs();
+    let (c_d2, _) = input.handle_key(KeyCode::ControlLeft, true, false);
+    for m in c_d2 {
+        write_message(&mut wire, &m).await.unwrap();
+    }
+    let clip_reject = clip.poll_local_change(13, || Some("会被拒绝".into())).unwrap();
+    let u_rej = match &clip_reject.body {
+        MessageBody::ClipboardUpdate(u) => u.update_id.clone(),
+        _ => unreachable!(),
+    };
+    let (v_d2, is_p2) = input.handle_key(KeyCode::KeyV, true, false);
+    assert!(is_p2);
+    assert_eq!(
+        gate.on_key(KeyCode::KeyV, true, v_d2, true, Some(&u_rej)),
+        PasteKeyDecision::Armed
+    );
+    let (v_u2, _) = input.handle_key(KeyCode::KeyV, false, false);
+    assert_eq!(
+        gate.on_key(KeyCode::KeyV, false, v_u2, false, Some(&u_rej)),
+        PasteKeyDecision::Deferred
+    );
+    let trailing_key = input.handle_key(KeyCode::KeyA, true, false).0;
+    assert_eq!(
+        gate.on_key(KeyCode::KeyA, true, trailing_key, false, Some(&u_rej)),
+        PasteKeyDecision::Deferred
+    );
+    let trailing_up = input.handle_key(KeyCode::KeyA, false, false).0;
+    assert_eq!(
+        gate.on_key(KeyCode::KeyA, false, trailing_up, false, Some(&u_rej)),
+        PasteKeyDecision::Deferred
+    );
+
+    let out_rej = gate.on_clipboard_ack(
+        &ClipboardAck {
+            update_id: u_rej,
+            host_seq: 1,
+            applied: false,
+            reason: Some("clipboard_helper_unavailable".into()),
+        },
+        &mut input,
+    );
+    assert!(matches!(out_rej[0].body, MessageBody::ReleaseAllInput(_)));
+    for m in out_rej {
+        write_message(&mut wire, &m).await.unwrap();
+    }
+    write_message(
+        &mut wire,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 2,
+            sent_at_ms: 2,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = read_message(&mut wire).await.unwrap().unwrap();
+    let recorded2 = desktop.recorded_inputs();
+    // Stale paste KeyV MUST NOT be emitted, Ctrl was released, and trailing KeyA arrived in order!
+    assert!(!recorded2.contains(&RecordedInput::Key {
+        key: KeyCode::KeyV,
+        pressed: true,
+        repeat: false,
+    }));
+    assert!(recorded2.contains(&RecordedInput::Key {
+        key: KeyCode::ControlLeft,
+        pressed: false,
+        repeat: false,
+    }));
+    assert!(recorded2.contains(&RecordedInput::Key {
+        key: KeyCode::KeyA,
+        pressed: true,
+        repeat: false,
+    }));
+
+    // --- Scenario 3: Timeout cancels paste shortcut & releases modifiers; late ACK is ignored ---
+    let (v_d3, _) = input.handle_key(KeyCode::KeyV, true, false);
+    assert_eq!(
+        gate.on_key(KeyCode::KeyV, true, v_d3, true, Some("u-timeout")),
+        PasteKeyDecision::Armed
+    );
+    let out_timeout = gate.on_timeout(&mut input);
+    assert!(matches!(out_timeout[0].body, MessageBody::ReleaseAllInput(_)));
+    assert!(!out_timeout.iter().any(|m| matches!(
+        &m.body,
+        MessageBody::InputEvent(e) if matches!(e.event, InputEvent::Key { key: KeyCode::KeyV, .. })
+    )));
+    // Late ACK arriving after timeout emits nothing.
+    assert!(gate
+        .on_clipboard_ack(
+            &ClipboardAck {
+                update_id: "u-timeout".into(),
+                host_seq: 5,
+                applied: true,
+                reason: None,
+            },
+            &mut input,
+        )
+        .is_empty());
+
+    // --- Scenario 4: Focus loss (ReleaseAllInput) before ACK invalidates buffered paste & trailing pointer ---
+    let (v_d4, _) = input.handle_key(KeyCode::KeyV, true, false);
+    assert_eq!(
+        gate.on_key(KeyCode::KeyV, true, v_d4, true, Some("u-blur")),
+        PasteKeyDecision::Armed
+    );
+    let m_blur = input.handle_mouse_move_abs(0.4, 0.4).unwrap();
+    assert!(gate.on_sequenced_input(vec![m_blur]).is_empty());
+    gate.invalidate();
+    let _ = input.set_window_focused(false);
+    assert!(!gate.is_active());
+    assert!(gate
+        .on_clipboard_ack(
+            &ClipboardAck {
+                update_id: "u-blur".into(),
+                host_seq: 6,
+                applied: true,
+                reason: None,
+            },
+            &mut input,
+        )
+        .is_empty());
+}
+
 #[test]
 fn fullscreen_chrome_hides_and_toggles_controls() {
     let mut chrome = FullscreenChromeState::default();

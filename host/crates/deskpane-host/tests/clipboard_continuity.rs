@@ -850,6 +850,18 @@ async fn local_host_global_clipboard_switch_and_service_status_reflect_live_stat
     )
     .await
     .unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 3,
+            sent_at_ms: 3,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+    let prev_gen = runtime.service_clipboard.as_ref().unwrap().generation();
+    assert_ne!(prev_gen, 0);
     let snap = local
         .apply(Request::SetClipboard { allowed: false })
         .await
@@ -873,4 +885,249 @@ async fn local_host_global_clipboard_switch_and_service_status_reflect_live_stat
     };
     assert!(!ack.applied);
     assert_eq!(ack.reason.as_deref(), Some("clipboard_blocked_by_host"));
+    // Local copies simulated with the prior generation while blocked or right after unblock must not leak.
+    runtime
+        .service_clipboard
+        .as_ref()
+        .unwrap()
+        .publish(prev_gen, "SECRET_ON_GLOBAL_BLOCK".into());
+    expect_no_msg(&mut client, Duration::from_millis(60)).await;
+    let snap = local
+        .apply(Request::SetClipboard { allowed: true })
+        .await
+        .unwrap();
+    assert!(snap.clipboard_allowed);
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 4,
+            sent_at_ms: 4,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+    let snap = local.apply(Request::Status {}).await.unwrap();
+    assert!(snap.clipboard_active);
+    runtime
+        .service_clipboard
+        .as_ref()
+        .unwrap()
+        .publish(prev_gen, "STALE_FROM_BEFORE_BLOCK".into());
+    expect_no_msg(&mut client, Duration::from_millis(60)).await;
+}
+
+#[test]
+fn self_write_filtered_backend_and_ttl_expiry_never_suppress_genuine_local_recopy() {
+    use deskpane_host::clipboard::ECHO_SUPPRESSION_TTL;
+
+    // 1. Backends whose OS listener filters self-writes (Windows foreground & service mode):
+    //    Remote writes A then B emit no listener events; a genuine local copy of A must forward at once.
+    let mut win_coord = ClipboardCoordinator::with_self_write_filter(true);
+    for (id, text) in [("r1", "A 中文"), ("r2", "B 🚀")] {
+        let u = ClipboardUpdate {
+            update_id: id.into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: text.into(),
+        };
+        win_coord.begin_remote_write(&u.text);
+        assert!(win_coord.finish_remote_write(&u, Ok(())).applied);
+    }
+    let genuine = win_coord
+        .handle_local_change("host-win", "A 中文".into(), true)
+        .expect("self-filtered backend must forward genuine local copy of A immediately");
+    assert_eq!(genuine.host_seq, Some(3));
+    assert_eq!(genuine.text, "A 中文");
+
+    // 2. Non-self-filtering backends: unmatched pending echoes expire after ECHO_SUPPRESSION_TTL.
+    let mut coord = ClipboardCoordinator::default();
+    let t0 = Instant::now();
+    for (id, text) in [("m1", "A"), ("m2", "B")] {
+        let u = ClipboardUpdate {
+            update_id: id.into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: text.into(),
+        };
+        coord.begin_remote_write_at(&u.text, t0);
+        assert!(coord.finish_remote_write(&u, Ok(())).applied);
+    }
+    // Before TTL expires, unmatched echo is suppressed.
+    assert!(coord
+        .handle_local_change_at("host-mock", "A".into(), true, t0 + Duration::from_millis(100))
+        .is_none());
+    // Re-add A -> B and advance past TTL: expired record must not suppress genuine local copy.
+    let u3 = ClipboardUpdate {
+        update_id: "m3".into(),
+        source_device_id: "mac".into(),
+        host_seq: None,
+        text: "A".into(),
+    };
+    let u4 = ClipboardUpdate {
+        update_id: "m4".into(),
+        source_device_id: "mac".into(),
+        host_seq: None,
+        text: "B".into(),
+    };
+    coord.begin_remote_write_at(&u3.text, t0);
+    assert!(coord.finish_remote_write(&u3, Ok(())).applied);
+    coord.begin_remote_write_at(&u4.text, t0);
+    assert!(coord.finish_remote_write(&u4, Ok(())).applied);
+    let after_ttl = coord
+        .handle_local_change_at(
+            "host-mock",
+            "A".into(),
+            true,
+            t0 + ECHO_SUPPRESSION_TTL + Duration::from_millis(1),
+        )
+        .expect("expired echo record must not suppress genuine local copy");
+    assert_eq!(after_ttl.text, "A");
+}
+
+#[tokio::test]
+async fn queued_local_text_and_file_events_never_cross_control_pause_or_revocation_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let (runtime, desktop) =
+        build_runtime(&dir, vec![paired_client("mac", true, true, false)], false);
+
+    let (mut client, _) = connect_desktop(
+        runtime.clone(),
+        "mac",
+        Capabilities {
+            clipboard_text: true,
+            control_state: true,
+            file_clipboard: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 1,
+            sent_at_ms: 1,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+
+    let secret_file = dir.path().join("boundary-secret.txt");
+    fs::write(&secret_file, b"secret").unwrap();
+
+    // 1. Repeated simultaneous pause + local text/file copies must NEVER leak across pause boundary.
+    for i in 0..8 {
+        runtime.set_control_enabled(false).await.unwrap();
+        desktop.simulate_local_clipboard_copy(format!("SECRET_ON_PAUSE_{i}"));
+        desktop.simulate_local_clipboard_files_copy(vec![secret_file.clone()]);
+        while let Ok(Ok(Some(msg))) =
+            tokio::time::timeout(Duration::from_millis(30), read_message(&mut client)).await
+        {
+            assert!(
+                !matches!(
+                    msg.body,
+                    MessageBody::ClipboardUpdate(_) | MessageBody::FileClipboardUpdate(_)
+                ),
+                "leaked clipboard event across pause boundary: {:?}",
+                msg.body
+            );
+        }
+        runtime.set_control_enabled(true).await.unwrap();
+        while let Ok(Ok(Some(msg))) =
+            tokio::time::timeout(Duration::from_millis(30), read_message(&mut client)).await
+        {
+            assert!(
+                !matches!(
+                    msg.body,
+                    MessageBody::ClipboardUpdate(_) | MessageBody::FileClipboardUpdate(_)
+                ),
+                "stale pre-resume clipboard event leaked after resume: {:?}",
+                msg.body
+            );
+        }
+    }
+
+    // 2. Copies buffered during View-Only must be drained when returning to Controlling.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: false,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 2,
+            sent_at_ms: 2,
+        })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+
+    desktop.simulate_local_clipboard_copy("SECRET_WHILE_VIEW_ONLY");
+    desktop.simulate_local_clipboard_files_copy(vec![secret_file.clone()]);
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping {
+            seq: 3,
+            sent_at_ms: 3,
+        })),
+    )
+    .await
+    .unwrap();
+    let msg = recv_msg(&mut client).await;
+    assert!(
+        matches!(msg.body, MessageBody::Pong(_)),
+        "expected Pong without leaked View-Only clipboard events, got {:?}",
+        msg.body
+    );
+    expect_no_msg(&mut client, Duration::from_millis(80)).await;
+
+    // 3. File-transfer revocation immediately blocks queued local file copies.
+    assert!(runtime.set_file_transfer_enabled("mac", false).await.unwrap());
+    desktop.simulate_local_clipboard_files_copy(vec![secret_file.clone()]);
+    let msg = recv_msg(&mut client).await;
+    assert!(
+        matches!(
+            msg.body,
+            MessageBody::FileClipboardAck(ref ack)
+                if !ack.applied && ack.reason.as_deref() == Some("file_transfer_revoked")
+        ),
+        "expected FileClipboardAck(file_transfer_revoked), got {:?}",
+        msg.body
+    );
+    expect_no_msg(&mut client, Duration::from_millis(60)).await;
+
+    // 4. Revocation immediately blocks queued local copies.
+    assert!(runtime.revoke_client("mac").await.unwrap());
+    desktop.simulate_local_clipboard_copy("SECRET_ON_REVOKE");
+    let msg = recv_msg(&mut client).await;
+    assert!(matches!(
+        msg.body,
+        MessageBody::Error(ref e) if e.code == ErrorCode::Unauthorized
+    ));
 }

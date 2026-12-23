@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use deskpane_protocol::{
     clipboard_text_fits_frame, clipboard_update_fits_frame, ClipboardAck, ClipboardUpdate,
@@ -7,12 +8,28 @@ use uuid::Uuid;
 
 const MAX_PENDING_ECHOES: usize = 8;
 
+/// Maximum window during which an unmatched OS echo notification is suppressed on
+/// backends that do not filter self-writes by clipboard owner/sequence. Expired
+/// records are pruned so a later genuine local copy of the same text is never lost.
+pub const ECHO_SUPPRESSION_TTL: Duration = Duration::from_millis(750);
+
+#[derive(Debug, Clone)]
+struct PendingEcho {
+    text: String,
+    expires_at: Instant,
+}
+
 /// Coordinates bidirectional plain-text clipboard synchronization on the Host.
 ///
 /// Design invariants:
 /// - Host assigns strictly increasing `host_seq` to all accepted updates in both directions.
-/// - Bounded multi-entry echo suppression prevents re-broadcasting text written from a remote
-///   client, even when consecutive remote updates arrive faster than OS notifications.
+/// - On backends whose OS clipboard listener already filters DeskPane's own writes (e.g.
+///   Win32 `GetClipboardOwner()` + `GetClipboardSequenceNumber()`), no unconsumed text
+///   echo records are retained, so a genuine local re-copy of an earlier remote value is
+///   always forwarded immediately.
+/// - On backends that emit synthetic echo notifications on self-writes, bounded FIFO
+///   echo suppression with TTL expiry prevents re-broadcasting remote text even under
+///   consecutive rapid copies while expiring unmatched records automatically.
 /// - Failed OS writes roll back their pending echo entry and never advance `host_seq` or
 ///   poison `last_broadcast_text`.
 /// - Preserves Unicode (including Chinese and emoji surrogate/ZWJ sequences) and newlines,
@@ -20,14 +37,27 @@ const MAX_PENDING_ECHOES: usize = 8;
 #[derive(Debug, Default)]
 pub struct ClipboardCoordinator {
     host_seq: u64,
+    /// True when the OS clipboard listener already filters DeskPane's own writes.
+    filters_self_writes: bool,
     /// Pending OS echo notifications expected from remote writes in FIFO order.
-    pending_echoes: VecDeque<String>,
+    pending_echoes: VecDeque<PendingEcho>,
     last_broadcast_text: Option<String>,
 }
 
 impl ClipboardCoordinator {
+    pub fn with_self_write_filter(filters_self_writes: bool) -> Self {
+        Self {
+            filters_self_writes,
+            ..Self::default()
+        }
+    }
+
     pub fn current_seq(&self) -> u64 {
         self.host_seq
+    }
+
+    fn prune_expired_echoes(&mut self, now: Instant) {
+        self.pending_echoes.retain(|entry| entry.expires_at > now);
     }
 
     /// Validates an incoming update before writing it to the local OS clipboard.
@@ -60,10 +90,22 @@ impl ClipboardCoordinator {
     /// Records an expected OS echo right before writing remote text into the local clipboard.
     /// Must be paired with `finish_remote_write` once the OS write finishes.
     pub fn begin_remote_write(&mut self, text: &str) {
+        self.begin_remote_write_at(text, Instant::now());
+    }
+
+    /// Deterministic clock variant of `begin_remote_write` for tests.
+    pub fn begin_remote_write_at(&mut self, text: &str, now: Instant) {
+        if self.filters_self_writes {
+            return;
+        }
+        self.prune_expired_echoes(now);
         if self.pending_echoes.len() >= MAX_PENDING_ECHOES {
             self.pending_echoes.pop_front();
         }
-        self.pending_echoes.push_back(text.to_string());
+        self.pending_echoes.push_back(PendingEcho {
+            text: text.to_string(),
+            expires_at: now + ECHO_SUPPRESSION_TTL,
+        });
     }
 
     /// Finalizes a remote write after the OS clipboard write succeeds or fails.
@@ -89,7 +131,7 @@ impl ClipboardCoordinator {
                 if let Some(pos) = self
                     .pending_echoes
                     .iter()
-                    .rposition(|pending| pending == &update.text)
+                    .rposition(|pending| pending.text == update.text)
                 {
                     self.pending_echoes.remove(pos);
                 }
@@ -126,10 +168,22 @@ impl ClipboardCoordinator {
         text: String,
         clipboard_enabled: bool,
     ) -> Option<ClipboardUpdate> {
+        self.handle_local_change_at(host_id, text, clipboard_enabled, Instant::now())
+    }
+
+    /// Deterministic clock variant of `handle_local_change` for tests.
+    pub fn handle_local_change_at(
+        &mut self,
+        host_id: &str,
+        text: String,
+        clipboard_enabled: bool,
+        now: Instant,
+    ) -> Option<ClipboardUpdate> {
+        self.prune_expired_echoes(now);
         if let Some(idx) = self
             .pending_echoes
             .iter()
-            .position(|expected_echo| expected_echo == &text)
+            .position(|expected_echo| expected_echo.text == text)
         {
             // Discard this echo and any older coalesced/superseded remote echoes while
             // keeping newer pending writes intact so consecutive remote copies never echo back.

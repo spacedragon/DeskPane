@@ -38,22 +38,38 @@ pub struct ServiceClipboard {
     state: Mutex<State>,
     ordinary: fn() -> bool,
     requires_helper: bool,
+    filters_self_writes: bool,
     changes: broadcast::Sender<(u64, String)>,
     write_notify: Notify,
 }
 
 impl ServiceClipboard {
     pub fn new(allowed: bool, ordinary: fn() -> bool) -> Self {
-        Self::with_helper_tracking(allowed, ordinary, false)
+        Self::with_helper_tracking(allowed, ordinary, false, false)
     }
 
     /// Creates a service-mode clipboard relay that tracks liveness of the
     /// interactive user helper process polling `Channel::Clipboard`.
+    /// The helper filters its own writes via `GetClipboardOwner()` and sequence numbers.
     pub fn new_service(allowed: bool, ordinary: fn() -> bool) -> Self {
-        Self::with_helper_tracking(allowed, ordinary, true)
+        Self::with_helper_tracking(allowed, ordinary, true, true)
     }
 
-    fn with_helper_tracking(allowed: bool, ordinary: fn() -> bool, requires_helper: bool) -> Self {
+    pub fn with_self_write_filter(mut self, filters: bool) -> Self {
+        self.filters_self_writes = filters;
+        self
+    }
+
+    pub fn filters_self_writes(&self) -> bool {
+        self.filters_self_writes
+    }
+
+    fn with_helper_tracking(
+        allowed: bool,
+        ordinary: fn() -> bool,
+        requires_helper: bool,
+        filters_self_writes: bool,
+    ) -> Self {
         Self {
             state: Mutex::new(State {
                 allowed,
@@ -61,6 +77,7 @@ impl ServiceClipboard {
             }),
             ordinary,
             requires_helper,
+            filters_self_writes,
             changes: broadcast::channel(32).0,
             write_notify: Notify::new(),
         }

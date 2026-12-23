@@ -1441,7 +1441,11 @@ async fn handle_control_session<S>(
         "control session established"
     );
 
-    let mut clipboard = ClipboardCoordinator::default();
+    let self_write_filtered = bridge.map_or_else(
+        || desktop.clipboard_filters_self_writes(),
+        |b| b.filters_self_writes(),
+    );
+    let mut clipboard = ClipboardCoordinator::with_self_write_filter(self_write_filtered);
     clipboard.reset_for_new_session();
     let mut file_clipboard = crate::file_transfer::FileClipboardCoordinator::default();
     let client_supports_file_clipboard = hello.capabilities.file_clipboard;
@@ -1503,6 +1507,33 @@ async fn handle_control_session<S>(
     let mut clipboard_files_rx = desktop.subscribe_clipboard_file_changes();
     let mut managed_rx = bridge.map(|b| b.subscribe());
     let mut effective_clipboard_active = initial_effective_clipboard;
+    // Discard any pre-transition clipboard events buffered in broadcast receivers
+    // whenever authorization changes (turning off OR turning on).
+    macro_rules! drain_clipboard_buffers {
+        () => {{
+            if let Some(rx) = clipboard_rx.as_mut() {
+                while !matches!(
+                    rx.try_recv(),
+                    Err(broadcast::error::TryRecvError::Empty
+                        | broadcast::error::TryRecvError::Closed)
+                ) {}
+            }
+            if let Some(rx) = managed_rx.as_mut() {
+                while !matches!(
+                    rx.try_recv(),
+                    Err(broadcast::error::TryRecvError::Empty
+                        | broadcast::error::TryRecvError::Closed)
+                ) {}
+            }
+            if let Some(rx) = clipboard_files_rx.as_mut() {
+                while !matches!(
+                    rx.try_recv(),
+                    Err(broadcast::error::TryRecvError::Empty
+                        | broadcast::error::TryRecvError::Closed)
+                ) {}
+            }
+        }};
+    }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut display_poll = tokio::time::interval(Duration::from_secs(2));
 
@@ -1660,7 +1691,9 @@ async fn handle_control_session<S>(
                                     && clipboard_enabled;
                                 if next_clipboard_active != effective_clipboard_active {
                                     effective_clipboard_active = next_clipboard_active;
+                                    drain_clipboard_buffers!();
                                     if !effective_clipboard_active {
+                                        outbound.clear_clipboard_updates();
                                         clipboard.reset_for_new_session();
                                         file_clipboard.clear();
                                         runtime.file_clipboard_offers.clear_client(&hello.client_id);
@@ -1731,6 +1764,7 @@ async fn handle_control_session<S>(
                                             && clipboard_enabled;
                                         if next_clipboard_active != effective_clipboard_active {
                                             effective_clipboard_active = next_clipboard_active;
+                                            drain_clipboard_buffers!();
                                             if let Some(bridge) = bridge {
                                                 bridge.requested(effective_clipboard_active);
                                             }
@@ -1775,7 +1809,9 @@ async fn handle_control_session<S>(
                                     && clipboard_enabled;
                                 if next_clipboard_active != effective_clipboard_active {
                                     effective_clipboard_active = next_clipboard_active;
+                                    drain_clipboard_buffers!();
                                     if !effective_clipboard_active {
+                                        outbound.clear_clipboard_updates();
                                         clipboard.reset_for_new_session();
                                         file_clipboard.clear();
                                         runtime.file_clipboard_offers.clear_client(&hello.client_id);
@@ -2248,7 +2284,17 @@ async fn handle_control_session<S>(
                 }
             } => {
                 if let Some(text) = local_clip {
-                    if let Some(update) = clipboard.handle_local_change(&host_id, text, effective_clipboard_active) {
+                    // Revalidate live policy under the state lock so a local event captured
+                    // just before pause, global block, per-device disable, or revocation can
+                    // never cross an authorization boundary ahead of control_rx.
+                    let live_allowed = effective_clipboard_active && {
+                        let mut st = runtime.state.lock().await;
+                        st.control_enabled
+                            && !st.clipboard_blocked
+                            && paired(&mut st, &hello).is_some_and(|c| c.clipboard_enabled)
+                            && bridge.is_none_or(|b| b.generation() != 0)
+                    };
+                    if let Some(update) = clipboard.handle_local_change(&host_id, text, live_allowed) {
                         // A genuine local plain-text copy supersedes any prior file clipboard offer.
                         file_clipboard.clear();
                         runtime.file_clipboard_offers.clear_client(&hello.client_id);
@@ -2306,7 +2352,9 @@ async fn handle_control_session<S>(
                                 && clipboard_enabled;
                             if next_clipboard_active != effective_clipboard_active {
                                 effective_clipboard_active = next_clipboard_active;
+                                drain_clipboard_buffers!();
                                 if !effective_clipboard_active {
+                                    outbound.clear_clipboard_updates();
                                     clipboard.reset_for_new_session();
                                     file_clipboard.clear();
                                     runtime.file_clipboard_offers.clear_client(&hello.client_id);
@@ -2334,6 +2382,11 @@ async fn handle_control_session<S>(
                             })));
                         }
                         HostControlCommand::RevokeClient(revoked_id) if revoked_id == hello.client_id => {
+                            drain_clipboard_buffers!();
+                            outbound.clear_clipboard_updates();
+                            clipboard.reset_for_new_session();
+                            file_clipboard.clear();
+                            runtime.file_clipboard_offers.clear_client(&hello.client_id);
                             let _ = write_message(
                                 &mut writer,
                                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -2356,7 +2409,9 @@ async fn handle_control_session<S>(
                                 && clipboard_enabled;
                             if next_clipboard_active != effective_clipboard_active {
                                 effective_clipboard_active = next_clipboard_active;
+                                drain_clipboard_buffers!();
                                 if !effective_clipboard_active {
+                                    outbound.clear_clipboard_updates();
                                     clipboard.reset_for_new_session();
                                     file_clipboard.clear();
                                     runtime.file_clipboard_offers.clear_client(&hello.client_id);
@@ -2375,7 +2430,9 @@ async fn handle_control_session<S>(
                                 && clipboard_enabled;
                             if next_clipboard_active != effective_clipboard_active {
                                 effective_clipboard_active = next_clipboard_active;
+                                drain_clipboard_buffers!();
                                 if !effective_clipboard_active {
+                                    outbound.clear_clipboard_updates();
                                     clipboard.reset_for_new_session();
                                     file_clipboard.clear();
                                     runtime.file_clipboard_offers.clear_client(&hello.client_id);
@@ -2389,6 +2446,7 @@ async fn handle_control_session<S>(
                             let allowed = paired(&mut *runtime.state.lock().await, &hello)
                                 .is_some_and(|c| c.file_transfer_enabled);
                             if file_transfer_enabled && !allowed && client_supports_file_clipboard {
+                                outbound.clear_file_clipboard_updates();
                                 outbound.push(WireMessage::v1(MessageBody::FileClipboardAck(
                                     deskpane_protocol::FileClipboardAck {
                                         update_id: String::new(),
@@ -2400,6 +2458,13 @@ async fn handle_control_session<S>(
                             }
                             file_transfer_enabled &= allowed;
                             if !file_transfer_enabled {
+                                if let Some(rx) = clipboard_files_rx.as_mut() {
+                                    while !matches!(
+                                        rx.try_recv(),
+                                        Err(broadcast::error::TryRecvError::Empty
+                                            | broadcast::error::TryRecvError::Closed)
+                                    ) {}
+                                }
                                 file_clipboard.clear();
                                 runtime.file_clipboard_offers.clear_client(&hello.client_id);
                             }

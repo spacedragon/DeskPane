@@ -104,7 +104,8 @@ async fn run(
             .load_or_generate_tls(&state.host_name)
             .map_err(io::Error::other)?;
         let gate = watch::channel(state.control_enabled).0;
-        let relay = ServiceClipboard::new(!state.clipboard_blocked, options.ordinary);
+        let relay = ServiceClipboard::new(!state.clipboard_blocked, options.ordinary)
+            .with_self_write_filter(options.desktop.clipboard_filters_self_writes());
         let mut runtime = HostRuntime::new(store, state, options.desktop, false, Some(approval_tx));
         runtime.service_gate = Some(gate);
         runtime.service_clipboard = Some(relay);
