@@ -515,15 +515,6 @@ impl Stream {
         )));
     }
 
-    /// Only a live generation that actually reached this window qualifies.
-    /// A replacement frame can already be decoded while Metal presents its predecessor.
-    /// The Host must also have confirmed an ordinary desktop without masked content.
-    pub fn can_preview(&mut self, sequence: u64) -> bool {
-        sequence >> 63 != 0 && !self.holding
-            && self.health.is_some_and(|(h, _)| h.ordinary == Some(true))
-            && self.receipt().is_some_and(|shown| shown.epoch == (sequence >> 16) as u32)
-    }
-
     /// Renew a static frame only if the producer still reports that same frame.
     pub fn receipt(&mut self) -> Option<VideoPresented> {
         let (shown, _, at) = self.display.lock().last?;
@@ -866,6 +857,7 @@ mod tests {
             repair: false,
             input_epoch: None,
             ordinary: Some(true),
+            preview: None,
             latest: Some(seq),
             window: None,
         }
@@ -1178,34 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn standby_preview_requires_a_presented_network_generation() {
-        let mut s = Stream::default();
-        let tag = (1u64 << 63) | (9 << 16) | 10;
-        s.update(health(9, 10), Instant::now(), 0);
-        assert!(!s.can_preview(tag));
-        s.display.lock().presented(VideoPresented { epoch: 9, seq: 10 }, 1.);
-        assert!(s.can_preview(tag));
-        assert!(!s.can_preview((9 << 16) | 10)); // Local capture.
-        assert!(!s.can_preview(tag + (1 << 16)));
-        // A lock screen, masked content or a Host that cannot tell.
-        for ordinary in [Some(false), None] {
-            s.update(VideoHealth { ordinary, ..health(9, 10) }, Instant::now(), 0);
-            assert!(!s.can_preview(tag));
-        }
-        s.update(health(9, 10), Instant::now(), 0);
-        assert!(s.can_preview(tag));
-        s.holding = true;
-        assert!(!s.can_preview(tag));
-        s.holding = false;
-        s.visibility.change(false, true);
-        assert!(!s.can_preview(tag));
-        s.visibility.change(true, true);
-        s.visibility.stopped();
-        s.unavailable("protected desktop");
-        assert!(!s.can_preview(tag));
-    }
-
-    #[test]
     fn visible_generation_requires_non_skipped_metal_receipt_and_live_health() {
         let mut s = Stream::default();
         let ack = VideoPresented { epoch: 9, seq: 10 };
@@ -1214,6 +1178,7 @@ mod tests {
             repair: false,
             input_epoch: None,
             ordinary: Some(true),
+            preview: None,
             latest: Some(10),
             window: None,
         };

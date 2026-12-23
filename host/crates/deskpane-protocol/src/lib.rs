@@ -4,6 +4,8 @@ pub mod input;
 pub mod media;
 pub mod messages;
 pub mod priority;
+mod preview;
+pub use preview::FrostedPreview;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 131_072; // 128 KiB

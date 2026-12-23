@@ -1315,7 +1315,10 @@ impl VideoSink {
                 }
                 g.bind(Some(desktop_id));
                 g.follow_fps(acquire.fps);
-                g.ordinary = acquire.ordinary;
+                // Do not authorize previews on older clients. Windows can show
+                // the lock cover on Default. Linux reports screensaver state
+                // separately from video. Neither proves this frame is safe.
+                g.ordinary = acquire.ordinary.filter(|ordinary| !ordinary);
                 g.publish_rate();
                 g.capture_alive = Instant::now();
                 // Scenes are told by all updates, not only by the sampled ones.
@@ -2182,6 +2185,7 @@ impl ActiveVideoStream {
             repair: g.repair.is_some_and(|r| r.plan == Recovery::Normal),
             input_epoch: if independent { g.input_epoch } else { None },
             ordinary: g.ordinary,
+            preview: None,
             epoch: g.epoch,
             latest: g.sent.back().copied(),
             window: g.window(),
@@ -3288,7 +3292,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_desktop_is_only_reported_for_the_bound_desktop() {
+    fn desktop_identity_never_authorizes_a_preview() {
         use deskpane_media_win::pipeline::AcquireSample;
         let gate = Arc::new(Mutex::new(Gate::new(60)));
         let (frames, _rx) = mpsc::channel(2);
@@ -3319,10 +3323,10 @@ mod tests {
             gate.lock().unwrap().ordinary
         };
         assert_eq!(gate.lock().unwrap().ordinary, None);
-        assert_eq!(poll(1, Some(true)), Some(true));
+        assert_eq!(poll(1, Some(true)), None);
         assert_eq!(poll(1, Some(false)), Some(false)); // Masked content.
         assert_eq!(poll(2, Some(false)), Some(false)); // Lock screen.
-        assert_eq!(poll(1, Some(true)), Some(true));
+        assert_eq!(poll(1, Some(true)), None);
         gate.lock().unwrap().bind(None);
         assert_eq!(gate.lock().unwrap().ordinary, None);
         assert_eq!(poll(1, None), None); // Unknown is never a promise.
