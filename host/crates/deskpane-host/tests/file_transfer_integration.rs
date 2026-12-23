@@ -1042,3 +1042,138 @@ async fn congestion_pacing_shrinks_chunks_and_throttles_under_video_pressure() {
     assert_eq!(back.chunk_bytes, MAX_PACED_CHUNK_BYTES);
     assert_eq!(back.yield_before_send, Duration::ZERO);
 }
+
+#[tokio::test]
+async fn revoke_accepted_clipboard_download_only() {
+    for regrant in [false, true] {
+        tokio::time::timeout(Duration::from_secs(10), concurrent_downloads(regrant))
+            .await
+            .unwrap();
+    }
+}
+
+async fn concurrent_downloads(regrant: bool) {
+    let fx = make_fixture(vec![paired_device("mac", true, true)]);
+    let dest = tempfile::tempdir().unwrap();
+    let bytes = vec![0x51; 10 * MAX_PACED_CHUNK_BYTES];
+    let copied = fx.root_dir.path().join("copied.bin");
+    let manual = fx.root_dir.path().join("manual.bin");
+    fs::write(&copied, &bytes).unwrap();
+    fs::write(&manual, &bytes).unwrap();
+    fx.runtime
+        .file_clipboard_offers
+        .set_offer("mac", "offer".into(), 1, vec![copied]);
+    let (mut ft, _) = open_file_transfer(fx.runtime.clone(), "mac", true).await;
+    let dest_dir = dest.path().to_string_lossy().into_owned();
+    let requests = [
+        MessageBody::FileClipboardFetch(FileClipboardFetch {
+            transfer_id: "clip".into(),
+            update_id: "offer".into(),
+            dest_dir: dest_dir.clone(),
+            conflict_policy: ConflictPolicy::KeepBoth,
+        }),
+        MessageBody::FileTransferStart(FileTransferStart {
+            transfer_id: "normal".into(),
+            direction: FileTransferDirection::Download,
+            source_path: manual.to_string_lossy().into_owned(),
+            dest_dir,
+            conflict_policy: ConflictPolicy::KeepBoth,
+            resume_token: None,
+            entries: vec![],
+        }),
+    ];
+    let mut receivers = std::collections::HashMap::new();
+    let mut accepts = Vec::new();
+    for request in requests {
+        write_message(&mut ft, &WireMessage::v1(request))
+            .await
+            .unwrap();
+        let MessageBody::FileTransferManifest(manifest) =
+            read_message(&mut ft).await.unwrap().unwrap().body
+        else {
+            panic!("expected manifest");
+        };
+        let id = manifest.transfer_id;
+        let (rx, plans) = TransferReceiver::prepare(
+            id.clone(),
+            dest.path(),
+            ConflictPolicy::KeepBoth,
+            None,
+            manifest.entries,
+        )
+        .unwrap();
+        receivers.insert(id.clone(), rx);
+        accepts.push(MessageBody::FileTransferAccept(FileTransferAccept {
+            transfer_id: id,
+            accepted: true,
+            resolved_entries: plans,
+            error_code: None,
+            error_message: None,
+        }));
+    }
+    for accept in accepts {
+        write_message(&mut ft, &WireMessage::v1(accept))
+            .await
+            .unwrap();
+    }
+    // Exhaust both four-chunk windows. A fifth chunk can only be
+    // produced after an ACK, which we withhold until after withdrawal.
+    let mut acks = Vec::new();
+    for _ in 0..8 {
+        let MessageBody::FileTransferChunk(chunk) =
+            read_message(&mut ft).await.unwrap().unwrap().body
+        else {
+            panic!("expected chunk");
+        };
+        let ack = receivers
+            .get_mut(&chunk.transfer_id)
+            .unwrap()
+            .apply_chunk(&chunk);
+        assert!(ack.error_code.is_none() && !ack.completed);
+        acks.push(ack);
+    }
+    assert_eq!(acks.iter().filter(|a| a.transfer_id == "clip").count(), 4);
+    assert!(fx
+        .runtime
+        .set_clipboard_enabled("mac", "mac-token", false)
+        .await
+        .unwrap());
+    if regrant {
+        assert!(fx
+            .runtime
+            .set_clipboard_enabled("mac", "mac-token", true)
+            .await
+            .unwrap());
+        fx.runtime
+            .file_clipboard_offers
+            .set_offer("mac", "next".into(), 1, vec![manual]);
+    }
+    for ack in acks {
+        write_message(&mut ft, &WireMessage::v1(MessageBody::FileTransferAck(ack)))
+            .await
+            .unwrap();
+    }
+    while !receivers.is_empty() {
+        match read_message(&mut ft).await.unwrap().unwrap().body {
+            MessageBody::FileTransferChunk(chunk) => {
+                assert_eq!(
+                    chunk.transfer_id, "normal",
+                    "new chunk after revocation at offset {}",
+                    chunk.offset
+                );
+                let ack = receivers.get_mut("normal").unwrap().apply_chunk(&chunk);
+                assert!(ack.error_code.is_none());
+                write_message(&mut ft, &WireMessage::v1(MessageBody::FileTransferAck(ack)))
+                    .await
+                    .unwrap();
+            }
+            MessageBody::FileTransferComplete(done) => {
+                assert_eq!(done.success, done.transfer_id == "normal");
+                assert!(receivers.remove(&done.transfer_id).is_some());
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+    assert_eq!(fs::read(dest.path().join("manual.bin")).unwrap(), bytes);
+    assert!(!dest.path().join("copied.bin").exists());
+}

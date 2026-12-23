@@ -178,6 +178,39 @@ async fn exercise(managed: bool) {
         crate::transport::FileTransferClientEvent::Ready(_)
     ) {}
 
+    let upload = tempfile::tempdir().unwrap();
+    let manual = upload.path().join("manual.txt");
+    fs::write(&manual, b"manual").unwrap();
+    assert!(files.send(crate::transport::FileTransferCommand::Upload {
+        transfer_id: "ordinary".into(),
+        local_sources: vec![manual],
+        remote_dest_dir: root.path().to_string_lossy().into_owned(),
+        conflict_policy: deskpane_protocol::ConflictPolicy::KeepBoth,
+        resume_token: None,
+    }));
+    loop {
+        if let crate::transport::FileTransferClientEvent::TransferCompleted { success, .. } =
+            transfers.recv().await.unwrap().event
+        {
+            assert!(success);
+            break;
+        }
+    }
+    assert_eq!(fs::read(root.path().join("manual.txt")).unwrap(), b"manual");
+    let mut starts = 0;
+    while let Ok(body) = wire.try_recv() {
+        match body {
+            MessageBody::FileTransferStart(start) => {
+                assert_eq!(start.transfer_id, "ordinary");
+                assert_eq!(start.entries[0].relative_path, "manual.txt");
+                starts += 1;
+            }
+            MessageBody::FileClipboardUpdate(_) => panic!("clipboard offer during manual upload"),
+            _ => {}
+        }
+    }
+    assert_eq!(starts, 1);
+
     let relay = runtime.service_clipboard.as_ref().unwrap();
     relay.allow(true);
     let grant = next_state(true).await.unwrap();

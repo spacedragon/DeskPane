@@ -512,30 +512,39 @@ impl HostSessionClient {
             ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut watchdog_timer = tokio::time::interval(Duration::from_millis(500));
 
-            let disconnect_reason: String;
+            // Cancellation is per connection. Finish an in-flight frame before
+            // appending the optional exit request, never a partially written frame.
+            const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
             let next = deskpane_protocol::framing::read_next(reader);
             tokio::pin!(next);
 
-            loop {
-                if !is_current() {
-                    return;
-                }
-
-                // Flush prioritized outbound queue first.
+            let shutdown = 'session: loop {
+                // Dequeue and disconnection use the same lock. Once the
+                // handle is retired, only its cancellation path can write.
                 loop {
-                    if !is_current() { return; }
-                    let next_msg = { outbound.lock().queue.pop() };
+                    let next_msg = {
+                        let mut out = outbound.lock();
+                        if is_current() { out.queue.pop() } else { None }
+                    };
                     match next_msg {
                         Some(msg) => {
                             if let MessageBody::InputEvent(ev) = &msg.body { input_times.lock().sent(ev.seq); }
                             let video_start = matches!(msg.body, MessageBody::StartStream(_)).then(Instant::now);
-                            if let Err(e) = write_message(&mut writer, &msg).await {
-                                disconnect_reason = tr::send_failed(&e);
-                                emit(HostClientEvent::Disconnected {
-                                    reason: disconnect_reason,
-                                })
-                                .await;
-                                return;
+                            let write = write_message(&mut writer, &msg);
+                            tokio::pin!(write);
+                            tokio::select! {
+                                biased;
+                                final_msg = cancel_rx.recv() => {
+                                    if !matches!(tokio::time::timeout(CLOSE_TIMEOUT, write).await, Ok(Ok(()))) {
+                                        return;
+                                    }
+                                    break 'session Ok(final_msg.flatten());
+                                }
+                                result = &mut write => {
+                                    if let Err(e) = result {
+                                        break 'session Err(tr::send_failed(&e));
+                                    }
+                                }
                             }
                             if let Some(started) = video_start {
                                 emit(HostClientEvent::VideoRequestWritten {
@@ -550,16 +559,8 @@ impl HostSessionClient {
                 }
 
                 tokio::select! {
-                    final_msg = cancel_rx.recv() => {
-                        if let Some(Some(msg)) = final_msg {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(250),
-                                write_message(&mut writer, &msg),
-                            )
-                            .await;
-                        }
-                        return;
-                    }
+                    biased;
+                    final_msg = cancel_rx.recv() => break Ok(final_msg.flatten()),
                     _ = outbound_notify.notified() => {
                         continue;
                     }
@@ -575,8 +576,7 @@ impl HostSessionClient {
                     }
                     _ = watchdog_timer.tick() => {
                         if last_rx.elapsed() > heartbeat_timeout {
-                            disconnect_reason = tr::heartbeat_timeout().to_string();
-                            break;
+                            break Err(tr::heartbeat_timeout().to_string());
                         }
                     }
                     (reader, incoming) = &mut next => {
@@ -651,30 +651,26 @@ impl HostSessionClient {
                                             fatal,
                                         }).await;
                                         if fatal {
-                                            disconnect_reason = tr::host_error(&msg_text);
-                                            break;
+                                            break Err(tr::host_error(&msg_text));
                                         }
                                     }
                                     _ => {}
                                 }
                             }
-                            Ok(None) => {
-                                disconnect_reason = tr::host_closed_connection().to_string();
-                                break;
-                            }
-                            Err(e) => {
-                                disconnect_reason = tr::connection_lost(&e);
-                                break;
-                            }
+                            Ok(None) => break Err(tr::host_closed_connection().to_string()),
+                            Err(e) => break Err(tr::connection_lost(&e)),
                         }
                     }
                 }
-            }
+            };
 
-            emit(HostClientEvent::Disconnected {
-                reason: disconnect_reason,
-            })
-            .await;
+            match shutdown {
+                Ok(Some(msg)) => {
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, write_message(&mut writer, &msg)).await;
+                }
+                Ok(None) => {}
+                Err(reason) => emit(HostClientEvent::Disconnected { reason }).await,
+            }
         });
     }
 
@@ -719,20 +715,21 @@ impl HostSessionClient {
     }
 
     pub fn disconnect(&self) {
-        self.active_session_id.store(0, Ordering::SeqCst);
-        if let Some(handle) = self.active.lock().take() {
-            handle.outbound.lock().invalidate();
-            let _ = handle.cancel_tx.send(None);
-        }
+        self.shutdown(None);
     }
 
     /// Sends one final control message (e.g. removing the virtual display on
     /// explicit exit) before closing the session.
     pub fn disconnect_after_sending(&self, msg: WireMessage) {
-        self.active_session_id.store(0, Ordering::SeqCst);
+        self.shutdown(Some(msg));
+    }
+
+    fn shutdown(&self, final_msg: Option<WireMessage>) {
         if let Some(handle) = self.active.lock().take() {
-            handle.outbound.lock().invalidate();
-            let _ = handle.cancel_tx.send(Some(msg));
+            let mut out = handle.outbound.lock();
+            self.active_session_id.store(0, Ordering::SeqCst);
+            out.invalidate();
+            let _ = handle.cancel_tx.send(final_msg);
         }
     }
 
@@ -1008,3 +1005,6 @@ async fn only_explicit_desktop_waits_for_consent_heartbeats() {
 
 #[cfg(test)]
 mod file_clipboard;
+
+#[cfg(test)]
+mod shutdown;

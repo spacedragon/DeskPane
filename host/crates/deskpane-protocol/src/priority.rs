@@ -116,6 +116,16 @@ impl PrioritizedOutboundQueue {
             MessageBody::FileClipboardUpdate(_) | MessageBody::FileClipboardAck(_)));
     }
 
+    /// Discard only this download's unsent data. The completion and
+    /// concurrent transfers on the same connection must still be delivered.
+    pub fn discard_download(&mut self, transfer_id: &str) {
+        self.file_transfer.retain(|msg| match &msg.body {
+            MessageBody::FileTransferManifest(m) => m.transfer_id != transfer_id,
+            MessageBody::FileTransferChunk(c) => c.transfer_id != transfer_id,
+            _ => true,
+        });
+    }
+
     pub fn dropped_count(&self) -> u64 {
         self.dropped_count
     }

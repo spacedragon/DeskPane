@@ -119,6 +119,20 @@ impl Drop for SessionGuard {
     }
 }
 
+struct ClipboardDownload {
+    grant: std::sync::Weak<()>,
+    generation: u64,
+}
+
+impl ClipboardDownload {
+    fn revoked(&mut self, runtime: &HostRuntime) -> bool {
+        if runtime.service_clipboard.as_ref().is_some_and(|b| b.generation() != self.generation) {
+            self.grant = std::sync::Weak::new();
+        }
+        self.grant.strong_count() == 0
+    }
+}
+
 struct DownloadTaskHandle {
     sender: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
     plan_tx: mpsc::UnboundedSender<Vec<FileTransferEntryPlan>>,
@@ -267,12 +281,26 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let outbound_notify = Arc::new(Notify::new());
     let (writer_stop_tx, mut writer_stop_rx) = oneshot::channel::<Option<WireMessage>>();
 
+    // A file session can multiplex ordinary and clipboard downloads.
+    // Keep the grant until the writer passes the last queued frame, even
+    // when the sender has finished or been cancelled under backpressure.
+    let clipboard = Mutex::new(HashMap::<String, ClipboardDownload>::new());
+    let pending = &clipboard;
+    let host = &runtime;
     let out_q = outbound.clone();
     let out_n = outbound_notify.clone();
     let writer_fut = async move {
         loop {
             let next = out_q.lock().unwrap().pop();
             if let Some(msg) = next {
+                let id = match &msg.body {
+                    MessageBody::FileTransferManifest(m) => Some(&m.transfer_id),
+                    MessageBody::FileTransferChunk(c) => Some(&c.transfer_id),
+                    _ => None,
+                };
+                if id.is_some_and(|id| pending.lock().unwrap().get_mut(id).is_some_and(|d| d.revoked(host))) {
+                    continue;
+                }
                 if write_message(&mut writer, &msg).await.is_err() {
                     return;
                 }
@@ -313,6 +341,27 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut writer_alive = true;
 
     loop {
+        // Drop the sender and its queued frames together. Only a frame
+        // already being written may finish, preserving stream framing.
+        clipboard.lock().unwrap().retain(|id, grant| {
+            if downloads.contains_key(id) && !grant.revoked(&runtime) {
+                return true;
+            }
+            outbound.lock().unwrap().discard_download(id);
+            if downloads.remove(id).is_some() {
+                enqueue(WireMessage::v1(MessageBody::FileTransferComplete(
+                    FileTransferComplete {
+                        transfer_id: id.clone(),
+                        success: false,
+                        transferred_files: 0,
+                        skipped_files: 0,
+                        total_bytes: 0,
+                        error_message: Some("file clipboard access withdrawn".into()),
+                    },
+                )));
+            }
+            false
+        });
         tokio::select! {
             biased;
             _ = &mut registry_cancel_rx => {
@@ -424,26 +473,35 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         enqueue(WireMessage::v1(MessageBody::FileTransferMkdirResult(reply)));
                     }
                     MessageBody::FileClipboardFetch(fetch) => {
+                        if downloads.contains_key(&fetch.transfer_id) || uploads.contains_key(&fetch.transfer_id) {
+                            continue;
+                        }
                         let generation = runtime.file_clipboard_generation(&hello).await;
                         let paths = if hello.capabilities.file_clipboard && generation != 0 {
                             runtime
                                 .file_clipboard_offers
                                 .resolve(&hello.client_id, &fetch.update_id, generation)
-                                .filter(|paths| paths.iter().all(|p| p.to_str().is_some_and(|s|
+                                .filter(|(paths, _)| paths.iter().all(|p| p.to_str().is_some_and(|s|
                                     resolve_host_browse_path(Some(s), sandbox_root.as_deref()).is_ok())))
                         } else {
                             None
                         };
                         match paths {
-                            Some(paths) => start_download_from_paths(
-                                fetch.transfer_id,
-                                &paths,
-                                uploads.len() + downloads.len(),
-                                &mut downloads,
-                                outbound.clone(),
-                                outbound_notify.clone(),
-                                runtime.video_pressure.clone(),
-                            ),
+                            Some((paths, grant)) => {
+                                let id = fetch.transfer_id;
+                                start_download_from_paths(
+                                    id.clone(),
+                                    &paths,
+                                    uploads.len() + downloads.len(),
+                                    &mut downloads,
+                                    outbound.clone(),
+                                    outbound_notify.clone(),
+                                    runtime.video_pressure.clone(),
+                                );
+                                if downloads.contains_key(&id) {
+                                    clipboard.lock().unwrap().insert(id, ClipboardDownload { grant, generation });
+                                }
+                            }
                             None => {
                                 enqueue(WireMessage::v1(MessageBody::FileTransferComplete(
                                     FileTransferComplete {
@@ -461,6 +519,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     MessageBody::FileTransferStart(start) => {
+                        if clipboard.lock().unwrap().contains_key(&start.transfer_id) {
+                            continue;
+                        }
                         handle_transfer_start(
                             start,
                             sandbox_root.as_deref(),
