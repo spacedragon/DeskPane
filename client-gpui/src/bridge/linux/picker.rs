@@ -105,11 +105,11 @@ mod tests {
                     "--getopenfilename"
                 ]
             );
-            output(0, "/tmp/中文 a\n/tmp/b | c \n")
+            output(0, "/tmp/\u{4e2d}\u{6587} a\n/tmp/b | c \n")
         });
         assert_eq!(
             paths,
-            [PathBuf::from("/tmp/中文 a"), PathBuf::from("/tmp/b | c ")]
+            [PathBuf::from("/tmp/\u{4e2d}\u{6587} a"), PathBuf::from("/tmp/b | c ")]
         );
     }
 
@@ -121,9 +121,9 @@ mod tests {
                     cmd.get_args().collect::<Vec<_>>(),
                     ["--title", title, "--getexistingdirectory"]
                 );
-                output(0, "/tmp/目录 name\n")
+                output(0, "/tmp/\u{76ee}\u{5f55} name\n")
             });
-            assert_eq!(paths, [PathBuf::from("/tmp/目录 name")]);
+            assert_eq!(paths, [PathBuf::from("/tmp/\u{76ee}\u{5f55} name")]);
         }
     }
 
