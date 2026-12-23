@@ -11,6 +11,8 @@ use tokio::sync::{broadcast, oneshot, Notify};
 /// as unavailable (e.g. tray exited or user signed out).
 pub const HELPER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(2);
 
+const RELAY_BITS: u64 = u32::MAX as u64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceClipboardStatus {
     Active,
@@ -101,6 +103,11 @@ impl ServiceClipboard {
         self.change(|s| s.allowed = allowed);
     }
 
+    /// Voids captured text and a write that the helper has not taken yet.
+    pub(crate) fn retire(&self) {
+        self.change(|_| {});
+    }
+
     pub fn requested(&self, requested: bool) {
         let mut state = self.state.lock().unwrap();
         if state.requested == requested {
@@ -161,6 +168,20 @@ impl ServiceClipboard {
         } else {
             0
         }
+    }
+
+    /// Combines the policy epoch with the generation of this relay, zero if it is off.
+    pub(crate) fn stamp(&self, epoch: u64) -> u64 {
+        match self.generation() {
+            0 => 0,
+            generation => (epoch << 32) | (generation & RELAY_BITS),
+        }
+    }
+
+    /// Whether the relay is still in the generation that `stamp` recorded.
+    pub(crate) fn covers(&self, stamp: u64) -> bool {
+        let generation = self.generation();
+        generation != 0 && generation & RELAY_BITS == stamp & RELAY_BITS
     }
 
     /// Wakes a local or pipe clipboard helper as soon as a remote write is queued.

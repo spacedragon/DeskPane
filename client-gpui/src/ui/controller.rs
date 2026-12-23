@@ -27,7 +27,10 @@ use crate::sync::{
     VideoPacingQueue,
 };
 use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
-use crate::model::clipboard::{ClipboardSyncController, PasteKeyDecision, PasteSyncGate};
+use crate::model::clipboard::{
+    ClipboardSyncController, PasteKeyDecision, PasteSyncGate, Settled, route_key, settle_ack,
+    settle_timeout,
+};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
     ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
@@ -1528,33 +1531,18 @@ impl AppController {
                     self.note_key_activity(raw.pressed, raw.is_repeat);
                 }
                 {
-                    let code = raw.key;
-                    let (msgs, is_paste) =
-                        self.input_controller
-                            .handle_key(code, raw.pressed, raw.is_repeat);
-                    if is_paste && self.clipboard_controller.is_active() {
-                        // Sync latest local pasteboard immediately before forwarding Paste,
-                        // and bind the paste shortcut to that update's positive ACK.
-                        let count = NativeBridge::clipboard_change_count();
-                        if let Some(clip_msg) = self
-                            .clipboard_controller
-                            .poll_local_change(count, NativeBridge::clipboard_read_string)
-                        {
-                            self.host_client.send(clip_msg);
-                            self.clipboard_state = ClipboardSyncState::On {
-                                last_synced_at: self.clipboard_controller.last_synced_at,
-                            };
-                        }
+                    let routed = route_key(
+                        &mut self.clipboard_controller,
+                        &mut self.paste_gate,
+                        &mut self.input_controller,
+                        (raw.key, raw.pressed, raw.is_repeat),
+                        NativeBridge::clipboard_change_count,
+                        NativeBridge::clipboard_read_string,
+                    );
+                    if let Some(update) = routed.clipboard {
+                        self.send_clipboard_text(update);
                     }
-                    let pending_id = self
-                        .clipboard_controller
-                        .is_active()
-                        .then(|| self.clipboard_controller.pending_ack_update_id())
-                        .flatten();
-                    match self
-                        .paste_gate
-                        .on_key(code, raw.pressed, msgs, is_paste, pending_id)
-                    {
+                    match routed.decision {
                         PasteKeyDecision::SendNow(out) => self.host_client.send_batch(out),
                         PasteKeyDecision::Armed => self.arm_paste_barrier_timer(_cx),
                         PasteKeyDecision::Deferred => {}
@@ -1925,14 +1913,13 @@ impl AppController {
                 }
             }
             HostClientEvent::ClipboardAck(ack) => {
-                let _ = self.clipboard_controller.handle_host_ack(&ack);
-                let out = self
-                    .paste_gate
-                    .on_clipboard_ack(&ack, &mut self.input_controller);
-                if !self.paste_gate.is_active() {
-                    self.cancel_paste_timer();
-                }
-                self.host_client.send_batch(out);
+                let settled = settle_ack(
+                    &mut self.clipboard_controller,
+                    &mut self.paste_gate,
+                    &mut self.input_controller,
+                    &ack,
+                );
+                self.send_settled(settled, cx);
                 if ack.applied {
                     if self.clipboard_state.is_on() {
                         self.clipboard_state = ClipboardSyncState::On {
@@ -3211,8 +3198,7 @@ impl AppController {
                 self.start_active_network_video_stream(start_audio);
             }
             NetworkSelectAction::ArmStandby { connect_host } => {
-                let release_msgs = self.input_controller.release_all("video_source_switch");
-                self.host_client.send_batch(release_msgs);
+                self.send_release_all("video_source_switch");
                 self.network_video_bitrate_mbps = 0.;
                 self.network_video_status_note = None;
                 self.activate_preview();
@@ -3587,10 +3573,7 @@ impl AppController {
             .clipboard_controller
             .poll_local_change(count, NativeBridge::clipboard_read_string)
         {
-            self.host_client.send(msg);
-            self.clipboard_state = ClipboardSyncState::On {
-                last_synced_at: self.clipboard_controller.last_synced_at,
-            };
+            self.send_clipboard_text(msg);
         }
     }
 
@@ -3604,6 +3587,7 @@ impl AppController {
         };
         if !controlling {
             self.clear_pending_paste_inputs();
+            self.host_client.discard_clipboard_text();
         }
         self.clipboard_controller
             .set_controlling(controlling, count);
@@ -3620,14 +3604,35 @@ impl AppController {
             cx.background_executor().timer(PASTE_BARRIER_TIMEOUT).await;
             let _ = this.update(cx, |ctrl, cx| {
                 if ctrl.pending_paste_generation == generation && ctrl.paste_gate.is_active() {
-                    ctrl.clipboard_controller.clear_pending_ack();
-                    let out = ctrl.paste_gate.on_timeout(&mut ctrl.input_controller);
-                    ctrl.host_client.send_batch(out);
-                    ctrl.pending_paste_task = None;
+                    let settled = settle_timeout(
+                        &mut ctrl.clipboard_controller,
+                        &mut ctrl.paste_gate,
+                        &mut ctrl.input_controller,
+                    );
+                    ctrl.send_settled(settled, cx);
                     cx.notify();
                 }
             });
         }));
+    }
+
+    fn send_clipboard_text(&mut self, update: WireMessage) {
+        self.host_client.send(update);
+        self.clipboard_state = ClipboardSyncState::On {
+            last_synced_at: self.clipboard_controller.last_synced_at,
+        };
+    }
+
+    fn send_settled(&mut self, settled: Settled, cx: &mut Context<Self>) {
+        self.host_client.send_batch(settled.input);
+        if let Some(update) = settled.clipboard {
+            self.send_clipboard_text(update);
+        }
+        if !self.paste_gate.is_active() {
+            self.cancel_paste_timer();
+        } else if settled.restart_timer {
+            self.arm_paste_barrier_timer(cx);
+        }
     }
 
     fn cancel_paste_timer(&mut self) {
@@ -3637,7 +3642,7 @@ impl AppController {
 
     fn cancel_pending_paste_safely(&mut self) {
         self.cancel_paste_timer();
-        let out = self.paste_gate.on_timeout(&mut self.input_controller);
+        let out = self.paste_gate.cancel_all(&mut self.input_controller);
         self.host_client.send_batch(out);
     }
 
@@ -3679,7 +3684,7 @@ impl AppController {
         if msgs.is_empty() {
             return;
         }
-        self.host_client.send_batch(msgs);
+        self.send_sequenced_inputs(msgs);
         self.push_session_toast(NoticeLevel::Info, tr::sent_ctrl_alt_del());
     }
 
@@ -3891,10 +3896,14 @@ impl AppController {
             }
         }
 
+        if self.lifecycle.desired_control_state != ControlState::Controlling {
+            self.clear_pending_paste_inputs();
+        }
         let msgs = self.input_controller.set_user_control_enabled(
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
         self.host_client.send_batch(msgs);
+        self.sync_clipboard_control_gate();
         self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
 

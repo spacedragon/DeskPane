@@ -126,7 +126,7 @@ struct ClipboardDownload {
 
 impl ClipboardDownload {
     fn revoked(&mut self, runtime: &HostRuntime) -> bool {
-        if runtime.service_clipboard.as_ref().is_some_and(|b| b.generation() != self.generation) {
+        if runtime.service_clipboard.as_ref().is_some_and(|b| !b.covers(self.generation)) {
             self.grant = std::sync::Weak::new();
         }
         self.grant.strong_count() == 0

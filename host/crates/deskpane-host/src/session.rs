@@ -268,6 +268,7 @@ pub struct HostRuntime {
     /// Service only. Changing the generation cancels even a blocked read/write.
     pub service_gate: Option<tokio::sync::watch::Sender<bool>>,
     pub service_clipboard: Option<crate::service_clipboard::ServiceClipboard>,
+    pub(crate) clipboard_epochs: std::sync::Mutex<crate::clipboard::ClipboardEpochs>,
     pub addresses: tokio::sync::watch::Sender<HostAddresses>,
     pub video_stream_provider: Option<Arc<dyn VideoStreamProvider>>,
     /// Test override for probed Host HEVC 4:4:4 support (`None` runs the real local probe).
@@ -322,6 +323,7 @@ impl HostRuntime {
             heartbeat_timeout: Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS as u64),
             service_gate: None,
             service_clipboard: None,
+            clipboard_epochs: Default::default(),
             addresses: tokio::sync::watch::channel(HostAddresses::default()).0,
             video_stream_provider: default_video_stream_provider(),
             office_chroma_444_override: None,
@@ -548,6 +550,34 @@ impl HostRuntime {
         Ok(())
     }
 
+    /// Voids what was captured under a clipboard permission of one device, or of all.
+    /// The caller holds the state lock.
+    pub(crate) fn retire_clipboard(&self, client_id: Option<&str>) {
+        self.clipboard_epochs.lock().unwrap().retire(client_id);
+        // The relay serves only the session in control. If that cannot be told
+        // right now, a copy too many is dropped rather than sent.
+        let elsewhere = client_id.is_some_and(|id| {
+            self.active_session_client_id
+                .try_lock()
+                .is_ok_and(|active| active.as_deref() != Some(id))
+        });
+        if let Some(relay) = self.service_clipboard.as_ref().filter(|_| !elsewhere) {
+            relay.retire();
+        }
+    }
+
+    /// The epoch in which this device may share text, or zero.
+    pub(crate) async fn text_clipboard_epoch(&self, hello: &deskpane_protocol::Hello) -> u64 {
+        let mut state = self.state.lock().await;
+        let allowed = state.control_enabled
+            && !state.clipboard_blocked
+            && paired(&mut state, hello).is_some_and(|c| c.clipboard_enabled);
+        if !allowed {
+            return 0;
+        }
+        self.clipboard_epochs.lock().unwrap().text(&hello.client_id)
+    }
+
     pub(crate) async fn file_clipboard_allowed(&self, hello: &deskpane_protocol::Hello) -> bool {
         self.file_clipboard_generation(hello).await != 0
     }
@@ -559,7 +589,8 @@ impl HostRuntime {
         {
             return 0;
         }
-        self.service_clipboard.as_ref().map_or(1, |b| b.generation())
+        let epoch = self.clipboard_epochs.lock().unwrap().files(&hello.client_id);
+        self.service_clipboard.as_ref().map_or(epoch, |b| b.stamp(epoch))
     }
 
     pub async fn set_control_enabled(&self, enabled: bool) -> Result<(), String> {
@@ -1525,10 +1556,20 @@ async fn handle_control_session<S>(
     let mut control_paused_for_display_change = false;
     let mut last_activity = Instant::now();
 
-    let mut clipboard_rx = Some(desktop.subscribe_clipboard_changes());
     let mut clipboard_files_rx: Option<broadcast::Receiver<Vec<std::path::PathBuf>>> = None;
-    let mut managed_rx = bridge.map(|b| b.subscribe());
     let mut effective_clipboard_active = initial_effective_clipboard;
+    // The policy epoch that text is captured under, zero while it may not be shared,
+    // and what the update waiting in `outbound` was captured with.
+    let mut text_epoch = if effective_clipboard_active {
+        runtime.text_clipboard_epoch(&hello).await
+    } else {
+        0
+    };
+    let mut managed_rx = bridge.filter(|_| text_epoch != 0).map(|b| b.subscribe());
+    let mut clipboard_rx = (text_epoch != 0 && bridge.is_none())
+        .then(|| desktop.subscribe_clipboard_changes());
+    let mut queued_text: Option<(u64, Option<u64>)> = None;
+    let mut check_text = true;
     // Discard any pre-transition clipboard events buffered in broadcast receivers
     // whenever authorization changes (turning off OR turning on).
     macro_rules! drain_clipboard_buffers {
@@ -1611,6 +1652,38 @@ async fn handle_control_session<S>(
 
     loop {
         let queued_generation = file_generation;
+        if check_text {
+            check_text = false;
+            let next_effective = supports_clipboard
+                && host_control_enabled
+                && display_control
+                && host_clipboard_allowed
+                && clipboard_enabled;
+            if next_effective != effective_clipboard_active {
+                effective_clipboard_active = next_effective;
+                if let Some(bridge) = bridge {
+                    bridge.requested(effective_clipboard_active);
+                }
+            }
+            let live = if effective_clipboard_active {
+                runtime.text_clipboard_epoch(&hello).await
+            } else {
+                0
+            };
+            if live != text_epoch {
+                text_epoch = live;
+                outbound.clear_clipboard_updates();
+                clipboard.reset_for_new_session();
+                // New receivers only see what is copied from now on.
+                managed_rx = bridge.filter(|_| live != 0).map(|b| b.subscribe());
+                clipboard_rx = (live != 0 && bridge.is_none())
+                    .then(|| desktop.subscribe_clipboard_changes());
+                if live == 0 {
+                    file_clipboard.clear();
+                    runtime.file_clipboard_offers.clear_client(&hello.client_id);
+                }
+            }
+        }
         if check_files && (file_state || legacy_active) {
             check_files = false;
             let generation = if effective_clipboard_active && host_control_enabled && clipboard_enabled && file_transfer_enabled
@@ -1651,6 +1724,19 @@ async fn handle_control_session<S>(
         }
         // Drain prioritized outbound messages first.
         while let Some(msg) = outbound.pop() {
+            // The permission may have changed since the text was queued, also twice.
+            if matches!(msg.body, MessageBody::ClipboardUpdate(_)) {
+                let captured = queued_text.take().filter(|(epoch, relayed)| {
+                    *epoch == text_epoch
+                        && relayed.is_none_or(|g| bridge.is_some_and(|b| b.generation() == g))
+                });
+                if captured.is_none() || text_epoch == 0
+                    || runtime.text_clipboard_epoch(&hello).await != text_epoch
+                {
+                    check_text = true;
+                    continue;
+                }
+            }
             // Metadata collection may have spanned a relay or policy change.
             if matches!(msg.body, MessageBody::FileClipboardUpdate(_))
                 && (file_generation == 0 || file_generation != queued_generation
@@ -1742,6 +1828,7 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ControlState(state) => {
+                                check_text = true;
                                 check_files = true;
                                 if file_state { file_revision += 1; }
                                 // A picture that stops takes no control away,
@@ -1826,6 +1913,8 @@ async fn handle_control_session<S>(
                                     if !control_confirmed {
                                         control_confirmed = true;
                                         display_control = true;
+                                        check_text = true;
+                                        check_files = true;
                                         publish_control(true);
                                         publish_display_control(true);
                                         let next_clipboard_active = supports_clipboard
@@ -1865,6 +1954,7 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ClipboardToggle(toggle) if supports_clipboard => {
+                                check_text = true;
                                 check_files = true;
                                 if file_state { file_revision += 1; }
                                 let saved = runtime
@@ -2338,8 +2428,8 @@ async fn handle_control_session<S>(
                     loop {
                         match rx.recv().await {
                             Ok((generation, text)) => {
-                                if generation == bridge.generation() {
-                                    break Some(text);
+                                if generation != 0 && generation == bridge.generation() {
+                                    break Some((Some(generation), text));
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -2349,7 +2439,7 @@ async fn handle_control_session<S>(
                 } else if let Some(rx) = clipboard_rx.as_mut() {
                     loop {
                         match rx.recv().await {
-                            Ok(text) => break Some(text),
+                            Ok(text) => break Some((None, text)),
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => break None,
                         }
@@ -2358,21 +2448,18 @@ async fn handle_control_session<S>(
                     std::future::pending().await
                 }
             } => {
-                if let Some(text) = local_clip {
-                    // Revalidate live policy under the state lock so a local event captured
-                    // just before pause, global block, per-device disable, or revocation can
-                    // never cross an authorization boundary ahead of control_rx.
-                    let live_allowed = effective_clipboard_active && {
-                        let mut st = runtime.state.lock().await;
-                        st.control_enabled
-                            && !st.clipboard_blocked
-                            && paired(&mut st, &hello).is_some_and(|c| c.clipboard_enabled)
-                            && bridge.is_none_or(|b| b.generation() != 0)
-                    };
-                    if let Some(update) = clipboard.handle_local_change(&host_id, text, live_allowed) {
+                if let Some((relayed, text)) = local_clip {
+                    let current = effective_clipboard_active
+                        && text_epoch != 0
+                        && runtime.text_clipboard_epoch(&hello).await == text_epoch
+                        && relayed.is_none_or(|g| bridge.is_some_and(|b| b.generation() == g));
+                    if !current {
+                        check_text = true;
+                    } else if let Some(update) = clipboard.handle_local_change(&host_id, text, true) {
                         // A genuine local plain-text copy supersedes any prior file clipboard offer.
                         file_clipboard.clear();
                         runtime.file_clipboard_offers.clear_client(&hello.client_id);
+                        queued_text = Some((text_epoch, relayed));
                         outbound.push(WireMessage::v1(MessageBody::ClipboardUpdate(update)));
                     }
                 } else {
@@ -2416,6 +2503,7 @@ async fn handle_control_session<S>(
             cmd = control_rx.recv() => {
                 // If commands were lost we cannot rule out revocation.
                 if let Ok(cmd) = cmd {
+                    check_text = true;
                     check_files = true;
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {

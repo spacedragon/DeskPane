@@ -684,6 +684,14 @@ impl HostSessionClient {
         }
     }
 
+    /// Drops local copies that were not sent before control ended, so that taking
+    /// control again soon does not deliver them.
+    pub(crate) fn discard_clipboard_text(&self) {
+        if let Some(handle) = self.active.lock().as_ref() {
+            handle.outbound.lock().queue.clear_clipboard_updates();
+        }
+    }
+
     pub fn send(&self, msg: WireMessage) {
         let guard = self.active.lock();
         if let Some(handle) = guard.as_ref() {

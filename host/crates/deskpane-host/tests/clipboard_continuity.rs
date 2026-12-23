@@ -1285,3 +1285,277 @@ async fn queued_local_text_and_file_events_never_cross_control_pause_or_revocati
         MessageBody::Error(ref e) if e.code == ErrorCode::Unauthorized
     ));
 }
+
+#[tokio::test]
+async fn rapid_withdraw_copy_regrant_never_leaks_stale_text_across_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let (runtime, desktop) =
+        build_runtime(&dir, vec![paired_client("mac", true, true, false)], false);
+
+    let (mut client, _) = connect_desktop(
+        runtime.clone(),
+        "mac",
+        Capabilities {
+            clipboard_text: true,
+            control_state: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::ControlState(ControlState {
+            active: true,
+            reason: "user_toggle".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping { seq: 1, sent_at_ms: 1 })),
+    )
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut client).await;
+
+    // Rapid pause -> local copy during pause -> resume BEFORE session loop processes pause.
+    for i in 0..8 {
+        runtime.set_control_enabled(false).await.unwrap();
+        desktop.simulate_local_clipboard_copy(format!("SECRET_RAPID_PAUSE_{i}"));
+        runtime.set_control_enabled(true).await.unwrap();
+    }
+    while let Ok(Ok(Some(msg))) =
+        tokio::time::timeout(Duration::from_millis(80), read_message(&mut client)).await
+    {
+        assert!(
+            !matches!(msg.body, MessageBody::ClipboardUpdate(_)),
+            "leaked text copied during rapid pause->resume cycle: {:?}",
+            msg.body
+        );
+    }
+
+    // Rapid per-device disable -> local copy -> re-enable must also NEVER leak.
+    for i in 0..8 {
+        assert!(runtime.set_clipboard_enabled("mac", "mac-token", false).await.unwrap());
+        desktop.simulate_local_clipboard_copy(format!("SECRET_RAPID_DISABLE_{i}"));
+        assert!(runtime.set_clipboard_enabled("mac", "mac-token", true).await.unwrap());
+    }
+    while let Ok(Ok(Some(msg))) =
+        tokio::time::timeout(Duration::from_millis(80), read_message(&mut client)).await
+    {
+        assert!(
+            !matches!(msg.body, MessageBody::ClipboardUpdate(_)),
+            "leaked text copied during rapid disable->enable cycle: {:?}",
+            msg.body
+        );
+    }
+
+    // Genuine new copy AFTER resume/re-enable settles MUST still be delivered.
+    write_message(
+        &mut client,
+        &WireMessage::v1(MessageBody::Ping(deskpane_protocol::Ping { seq: 2, sent_at_ms: 2 })),
+    )
+    .await
+    .unwrap();
+    while !matches!(recv_msg(&mut client).await.body, MessageBody::Pong(_)) {}
+    desktop.simulate_local_clipboard_copy("AFTER_REGRANT_FRESH_OK");
+    let msg = recv_msg(&mut client).await;
+    match msg.body {
+        MessageBody::ClipboardUpdate(u) => assert_eq!(u.text, "AFTER_REGRANT_FRESH_OK"),
+        other => panic!("expected fresh ClipboardUpdate after re-grant, got {other:?}"),
+    }
+}
+
+async fn settle(client: &mut DuplexStream) -> Vec<MessageBody> {
+    let ping = deskpane_protocol::Ping { seq: 99, sent_at_ms: 0 };
+    write_message(client, &WireMessage::v1(MessageBody::Ping(ping))).await.unwrap();
+    let mut seen = Vec::new();
+    loop {
+        match recv_msg(client).await.body {
+            MessageBody::Pong(_) => return seen,
+            other => seen.push(other),
+        }
+    }
+}
+
+async fn controlling(runtime: &Arc<HostRuntime>) -> DuplexStream {
+    let caps = Capabilities {
+        clipboard_text: true,
+        control_state: true,
+        keyboard: true,
+        mouse_absolute: true,
+        file_clipboard: true,
+        file_clipboard_state: true,
+        ..Default::default()
+    };
+    let (mut client, _) = connect_desktop(runtime.clone(), "mac", caps).await;
+    let on = ControlState { active: true, reason: "user_toggle".into() };
+    write_message(&mut client, &WireMessage::v1(MessageBody::ControlState(on))).await.unwrap();
+    settle(&mut client).await;
+    client
+}
+
+fn texts(seen: &[MessageBody]) -> Vec<&str> {
+    seen.iter().filter_map(|m| match m {
+        MessageBody::ClipboardUpdate(u) => Some(u.text.as_str()),
+        _ => None,
+    }).collect()
+}
+
+fn file_offer(seen: &[MessageBody]) -> Option<String> {
+    seen.iter().find_map(|m| match m {
+        MessageBody::FileClipboardUpdate(u) => Some(u.update_id.clone()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn copies_captured_before_a_withdrawal_are_dropped_even_if_it_was_undone_at_once() {
+    let dir = TempDir::new().unwrap();
+    let (runtime, desktop) = build_runtime(&dir, vec![paired_client("mac", true, true, false)], false);
+    let mut client = controlling(&runtime).await;
+    let file = dir.path().join("secret.txt");
+    fs::write(&file, b"secret").unwrap();
+    // The session cannot run in between, so it sees the copy and the new grant at once.
+    for i in 0..16 {
+        desktop.simulate_local_clipboard_copy(format!("before {i}"));
+        runtime.set_clipboard_enabled("mac", "mac-token", false).await.unwrap();
+        desktop.simulate_local_clipboard_copy(format!("during {i}"));
+        desktop.simulate_local_clipboard_files_copy(vec![file.clone()]);
+        runtime.set_clipboard_enabled("mac", "mac-token", true).await.unwrap();
+        let seen = settle(&mut client).await;
+        assert!(texts(&seen).is_empty(), "{seen:?}");
+        assert!(file_offer(&seen).is_none(), "{seen:?}");
+    }
+    // The session has read every policy command now. Copying the same text again
+    // is a new copy.
+    settle(&mut client).await;
+    for _ in 0..2 {
+        desktop.simulate_local_clipboard_copy("during 15");
+        assert_eq!(texts(&[recv_msg(&mut client).await.body]), ["during 15"]);
+        desktop.simulate_local_clipboard_files_copy(vec![file.clone()]);
+        assert!(matches!(recv_msg(&mut client).await.body, MessageBody::FileClipboardUpdate(_)));
+    }
+}
+
+#[tokio::test]
+async fn files_copied_while_file_access_was_withdrawn_are_never_offered() {
+    // Both events are ready at once and the session picks one at random.
+    for _ in 0..24 {
+        let dir = TempDir::new().unwrap();
+        let (runtime, desktop) =
+            build_runtime(&dir, vec![paired_client("mac", true, true, false)], false);
+        let mut client = controlling(&runtime).await;
+        let file = dir.path().join("secret.txt");
+        fs::write(&file, b"secret").unwrap();
+        runtime.set_file_transfer_enabled("mac", false).await.unwrap();
+        desktop.simulate_local_clipboard_files_copy(vec![file]);
+        runtime.set_file_transfer_enabled("mac", true).await.unwrap();
+        desktop.simulate_local_clipboard_copy("text goes on");
+        let mut seen = settle(&mut client).await;
+        seen.extend(settle(&mut client).await);
+        assert!(file_offer(&seen).is_none(), "{seen:?}");
+        assert_eq!(texts(&seen), ["text goes on"], "file access does not concern text");
+    }
+}
+
+#[tokio::test]
+async fn another_device_does_not_disturb_the_clipboard_of_this_one() {
+    let dir = TempDir::new().unwrap();
+    for service in [false, true] {
+        let (mut runtime, desktop) = build_runtime(
+            &dir,
+            vec![paired_client("mac", true, true, false), paired_client("other", true, true, false)],
+            false,
+        );
+        if service {
+            let relay = ServiceClipboard::new_service(true, || true);
+            relay.note_helper_seen();
+            Arc::get_mut(&mut runtime).unwrap().service_clipboard = Some(relay);
+        }
+        let mut client = controlling(&runtime).await;
+        let file = dir.path().join("mine.txt");
+        fs::write(&file, b"mine").unwrap();
+        desktop.simulate_local_clipboard_files_copy(vec![file]);
+        let id = file_offer(&[recv_msg(&mut client).await.body]).unwrap();
+
+        runtime.set_clipboard_enabled("other", "other-token", false).await.unwrap();
+        runtime.set_file_transfer_enabled("other", false).await.unwrap();
+        assert_eq!(try_fetch_file_clipboard_offer(runtime.clone(), "mac", &id, dir.path()).await, Ok(true));
+        // The session reads this copy together with the news about the other device.
+        if let Some(relay) = &runtime.service_clipboard {
+            relay.publish(relay.generation(), "still mine".into());
+        } else {
+            desktop.simulate_local_clipboard_copy("still mine");
+        }
+        runtime.revoke_client("other").await.unwrap();
+        // The first answer may overtake the copy, as the session picks at random.
+        let mut seen = settle(&mut client).await;
+        seen.extend(settle(&mut client).await);
+        assert_eq!(texts(&seen), ["still mine"], "service: {service}");
+    }
+}
+
+#[tokio::test]
+async fn a_service_mode_clipboard_download_runs_to_its_end() {
+    let dir = TempDir::new().unwrap();
+    let (mut runtime, desktop) = build_runtime(&dir, vec![paired_client("mac", true, true, false)], false);
+    let relay = ServiceClipboard::new_service(true, || true);
+    relay.note_helper_seen();
+    Arc::get_mut(&mut runtime).unwrap().service_clipboard = Some(relay);
+    let mut client = controlling(&runtime).await;
+    let file = dir.path().join("report.txt");
+    fs::write(&file, b"report").unwrap();
+    desktop.simulate_local_clipboard_files_copy(vec![file]);
+    let id = file_offer(&[recv_msg(&mut client).await.body]).unwrap();
+    assert_eq!(try_fetch_file_clipboard_offer(runtime, "mac", &id, dir.path()).await, Ok(true));
+}
+
+#[tokio::test]
+async fn a_helper_text_or_write_from_before_a_withdrawal_is_dropped() {
+    let dir = TempDir::new().unwrap();
+    let (mut runtime, _) = build_runtime(&dir, vec![paired_client("mac", true, true, false)], false);
+    let relay = ServiceClipboard::new_service(true, || true);
+    Arc::get_mut(&mut runtime).unwrap().service_clipboard = Some(relay);
+    let mut client = controlling(&runtime).await;
+    let relay = runtime.service_clipboard.as_ref().unwrap();
+
+    // The helper only appears after the session took control.
+    relay.note_helper_seen();
+    relay.publish(relay.generation(), "first".into());
+    let first = loop {
+        // File sharing also starts once the helper is there.
+        let body = recv_msg(&mut client).await.body;
+        if !matches!(body, MessageBody::FileClipboardState { .. }) { break body; }
+    };
+    assert!(matches!(&first, MessageBody::ClipboardUpdate(u) if u.text == "first"), "{first:?}");
+
+    for i in 0..8 {
+        relay.note_helper_seen();
+        relay.publish(relay.generation(), format!("before {i}"));
+        runtime.set_control_enabled(false).await.unwrap();
+        runtime.set_control_enabled(true).await.unwrap();
+        let seen = settle(&mut client).await;
+        assert!(texts(&seen).is_empty(), "{seen:?}");
+    }
+
+    // A write that the helper has not taken yet ends with the permission.
+    relay.note_helper_seen();
+    let update = ClipboardUpdate {
+        update_id: "w".into(),
+        source_device_id: "mac".into(),
+        host_seq: None,
+        text: "too late".into(),
+    };
+    write_message(&mut client, &WireMessage::v1(MessageBody::ClipboardUpdate(update))).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(400), relay.wait_for_write_signal()).await.unwrap();
+    runtime.set_clipboard_enabled("mac", "mac-token", false).await.unwrap();
+    assert!(relay.take_write().is_none());
+    let ack = settle(&mut client).await.into_iter().find_map(|m| match m {
+        MessageBody::ClipboardAck(ack) => Some(ack),
+        _ => None,
+    });
+    assert!(!ack.unwrap().applied);
+}

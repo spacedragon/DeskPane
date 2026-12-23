@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use deskpane_protocol::{
@@ -232,5 +232,46 @@ impl ClipboardCoordinator {
     pub fn reset_for_new_session(&mut self) {
         self.pending_echoes.clear();
         self.last_broadcast_text = None;
+    }
+}
+
+/// Numbers every change of who may share the clipboard. A copy is only sent under the
+/// number it was captured with, so a permission that was withdrawn and given back at
+/// once does not cover it. Changes for one device leave the others alone.
+#[derive(Debug)]
+pub(crate) struct ClipboardEpochs {
+    latest: u64,
+    everyone: u64,
+    text: HashMap<String, u64>,
+    files: HashMap<String, u64>,
+}
+
+impl Default for ClipboardEpochs {
+    fn default() -> Self {
+        Self { latest: 1, everyone: 1, text: HashMap::new(), files: HashMap::new() }
+    }
+}
+
+impl ClipboardEpochs {
+    /// Text and files, of one device or of all.
+    pub fn retire(&mut self, client_id: Option<&str>) {
+        self.latest += 1;
+        match client_id {
+            Some(id) => { self.text.insert(id.into(), self.latest); }
+            None => self.everyone = self.latest,
+        }
+    }
+
+    pub fn retire_files(&mut self, client_id: &str) {
+        self.latest += 1;
+        self.files.insert(client_id.into(), self.latest);
+    }
+
+    pub fn text(&self, client_id: &str) -> u64 {
+        self.text.get(client_id).copied().unwrap_or(0).max(self.everyone)
+    }
+
+    pub fn files(&self, client_id: &str) -> u64 {
+        self.files.get(client_id).copied().unwrap_or(0).max(self.text(client_id))
     }
 }
