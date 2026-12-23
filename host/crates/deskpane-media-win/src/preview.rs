@@ -408,6 +408,31 @@ mod freshness {
         overlap(true, true, true);
     }
 
+    #[test]
+    fn a_permit_gap_during_readback_requires_a_new_image() {
+        for gap_ms in [599, 600, 601] {
+            let channel = Channel::default();
+            channel.enable(Arc::new(|| true));
+            let start = Instant::now();
+            let clock = channel.clock.get_or_init(|| Mutex::new(start));
+            let field = |shade| FrostedPreview::from_bgra(128, 80, 512, &vec![shade; 512 * 80]);
+            assert_eq!(channel.report(true), None);
+            channel.sample(channel.begin().unwrap(), || {
+                *clock.lock().unwrap() = start + Duration::from_millis(gap_ms);
+                assert_eq!(channel.report(true), None);
+                field(51)
+            });
+            if gap_ms < 600 {
+                assert_eq!(channel.report(true), field(51));
+                assert!(channel.begin().is_none());
+            } else {
+                assert_eq!(channel.report(true), None);
+                channel.sample(channel.begin().unwrap(), || field(102));
+                assert_eq!(channel.report(true), field(102));
+            }
+        }
+    }
+
     fn exercise(initial: bool, change_once: bool, pointer_only: bool) {
         let channel = Channel::default();
         channel.enable(Arc::new(|| true));
