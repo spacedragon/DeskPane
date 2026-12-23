@@ -724,7 +724,8 @@ impl X11Client {
                                     // Only legacy servers synthesize releases during repeat.
                                     if detectable_repeat
                                         || key_release.detail != key_press.detail
-                                        || key_press.time.saturating_sub(key_release.time) > 20
+                                        || key_release.event != key_press.event
+                                        || key_release.time != key_press.time
                                     {
                                         events.push(Event::KeyRelease(key_release));
                                     }
@@ -1093,7 +1094,7 @@ impl X11Client {
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
-                state.focus_keys.focus_in();
+                state.focus_keys.focus_in(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
@@ -1181,6 +1182,7 @@ impl X11Client {
 
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
+                let is_held = state.focus_keys.press(event.event, event.detail, event.time);
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
@@ -1232,7 +1234,6 @@ impl X11Client {
                     }
                     keystroke
                 };
-                let is_held = state.focus_keys.held(event.detail);
                 drop(state);
                 crate::dispatch_key(event.detail.into(), || {
                     window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
@@ -1245,7 +1246,8 @@ impl X11Client {
             Event::KeyRelease(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
-                state.focus_keys.release(event.detail);
+                let detectable = state.detectable_repeat;
+                state.focus_keys.release(event.event, event.detail, event.time, detectable);
 
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
