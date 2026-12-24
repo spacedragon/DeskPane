@@ -250,7 +250,10 @@ public final class CaptureVideoSource: NSObject, VideoSource {
     }
 
     /// Discovers connected video capture devices (prioritizing external UVC capture cards).
-    public static func listDevices(includeTestPattern: Bool = true) -> [VideoDeviceDescriptor] {
+    /// Both UI clients use the same opt-in for initial discovery, hot-plug and selection.
+    public static func listDevices(
+        includeTestPattern: Bool = CommandLine.arguments.contains("--test")
+    ) -> [VideoDeviceDescriptor] {
         var deviceTypes: [AVCaptureDevice.DeviceType] = []
         if #available(macOS 14.0, *) {
             deviceTypes.append(.external)

@@ -346,13 +346,13 @@ private final class MacBridgeController {
     // MARK: - Video Discovery & Switching
 
     func listVideoDevicesJSON() -> String {
-        let latest = CaptureVideoSource.listDevices(includeTestPattern: true)
+        let latest = CaptureVideoSource.listDevices()
         let dtos = latest.map(VideoDeviceDTO.init)
         return encodeJSON(dtos) ?? "[]"
     }
 
     func selectVideoDevice(id: String?) -> Int32 {
-        let devices = CaptureVideoSource.listDevices(includeTestPattern: true)
+        let devices = CaptureVideoSource.listDevices()
 
         let target: VideoDeviceDescriptor?
         if let id, !id.isEmpty {

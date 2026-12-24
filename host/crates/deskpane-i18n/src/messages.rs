@@ -1461,9 +1461,9 @@ message!(video_unavailable(reason: Display),
     "网络视频不可用 · {reason}",
     "無法使用網路視訊 · {reason}");
 message!(remembered_card(name: Display),
-    "The desktop opens with network video and audio · Saved capture card “{name}”",
-    "进入桌面时使用网络音视频 · 已记住采集卡「{name}」",
-    "開啟桌面時使用網路影音 · 已記住擷取卡「{name}」");
+    "The desktop opens with network video and audio · Saved external input “{name}”",
+    "进入桌面时使用网络音视频 · 已记住外部输入「{name}」",
+    "開啟桌面時使用網路影音 · 已記住外部輸入「{name}」");
 message!(auto_av,
     "Connect video and audio when opening the desktop",
     "进入桌面时自动连接视频和音频",
@@ -2020,10 +2020,18 @@ message!(test_pattern,
     "4K test pattern",
     "4K 测试图",
     "4K 測試圖");
-message!(card_name(name: Display),
-    "Capture card · {name}",
-    "采集卡 · {name}",
-    "擷取卡 · {name}");
+message!(external_input,
+    "External input",
+    "外部输入",
+    "外部輸入");
+message!(external_input_name(name: Display),
+    "External input · {name}",
+    "外部输入 · {name}",
+    "外部輸入 · {name}");
+message!(no_external_input,
+    "No external input detected",
+    "未检测到外部输入",
+    "未偵測到外部輸入");
 message!(desktop_changed,
     "The Host desktop changed or is unavailable. Check for prompts on the Host.",
     "主机桌面已切换或无法访问。请在电脑前查看系统提示。",
@@ -3449,14 +3457,30 @@ message!(vd_modes_available(modes: Display),
     "Available: {modes}",
     "可用：{modes}",
     "可用：{modes}");
-message!(vd_layout_replace,
-    "Replace main",
-    "替代主屏",
-    "取代主螢幕");
+message!(vd_on_connect,
+    "Enabled for the next connection",
+    "已开启，下次连接时应用",
+    "已開啟，下次連線時套用");
+message!(vd_layout,
+    "Display mode",
+    "显示模式",
+    "顯示模式");
 message!(vd_layout_replace_only,
-    "Turn off main",
-    "仅关闭主屏",
-    "僅關閉主螢幕");
+    "Turn off original display",
+    "关闭原主屏",
+    "關閉原主螢幕");
+message!(vd_replace_only_hint,
+    "Use the virtual display as the main display. Restore the original display when you disconnect.",
+    "虚拟屏接替原主屏，断开后恢复原主屏。",
+    "虛擬螢幕接替原主螢幕，中斷連線後恢復原主螢幕。");
+message!(vd_mirror_hint,
+    "Show the same picture on both displays. Windows may use a lower resolution or refresh rate.",
+    "两块屏幕显示相同画面，分辨率或刷新率可能降低。",
+    "兩個螢幕顯示相同畫面，解析度或更新率可能降低。");
+message!(vd_extend_hint,
+    "Add a separate desktop area without changing the main display.",
+    "保留主屏，增加一块独立的桌面区域。",
+    "保留主螢幕，新增獨立的桌面區域。");
 message!(vd_layout_mirror,
     "Mirror",
     "复制",
