@@ -1493,13 +1493,13 @@ message!(last_session_image(time: Display),
     "上次画面 · {time}",
     "上次畫面 · {time}");
 message!(keep_last_picture,
-    "Keep the last picture of each device",
-    "保留每台设备的上次画面",
-    "保留每台裝置的上次畫面");
+    "Show blurred desktop previews",
+    "显示模糊处理的桌面预览",
+    "顯示模糊處理的桌面預覽");
 message!(keep_last_picture_hint,
-    "Shown on the device page when you are not connected. Stored only on this computer. Turning this off deletes the saved pictures.",
-    "未连接时显示在设备主页，只保存在本机。关闭后会删除已保存的画面。",
-    "未連線時顯示在裝置主頁，只儲存在這台電腦。關閉後會刪除已儲存的畫面。");
+    "The Host blurs the preview before sending it. Turning this off hides it immediately. Turn it on for the next connection.",
+    "主机会在发送前模糊处理预览。关闭后立即隐藏，开启后下次连接时生效。",
+    "主機會在傳送前模糊處理預覽。關閉後立即隱藏，開啟後下次連線時生效。");
 message!(preferences_save_failed,
     "Couldn’t save the setting",
     "无法保存设置",

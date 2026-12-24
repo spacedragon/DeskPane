@@ -14,6 +14,13 @@ pub mod iroh_server;
 pub mod linux;
 pub mod local;
 pub mod pairing;
+pub mod preview {
+    use deskpane_protocol::FrostedPreview;
+
+    pub fn frost_bgra(width: u32, height: u32, stride: usize, pixels: &[u8]) -> Option<FrostedPreview> {
+        FrostedPreview::from_bgra(width, height, stride, pixels)
+    }
+}
 pub mod role;
 mod policy;
 #[cfg(test)]

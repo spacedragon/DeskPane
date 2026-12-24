@@ -3,6 +3,7 @@ pub mod capture;
 pub mod color;
 pub mod encode;
 pub mod pipeline;
+pub mod preview;
 
 pub use audio::{
     AudioCaptureBackend, AudioCaptureConfig, AudioCaptureError, AudioPipelineEvent,

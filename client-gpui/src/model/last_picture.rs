@@ -1,177 +1,238 @@
-//! The last picture of every Host, one small file each, in the profile of this
-//! user. The time of the file is the time of the picture.
-
-use image::{ImageFormat, ImageReader, RgbImage, codecs::jpeg::JpegEncoder};
+//! Only a Host-filtered color field may reach the remote preview. There is
+//! no disk reader or writer. Old profiles can contain clear JPEGs, including
+//! temporary files left behind after an interrupted write.
+use deskpane_protocol::FrostedPreview;
+use gpui_kit::RenderImage;
 use std::{
-    fs,
-    io::{self, Cursor, Write as _},
-    path::PathBuf,
-    time::SystemTime,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
-const MAX_BYTES: u64 = 2 << 20;
-
-pub struct LastPictureStore {
-    dir: PathBuf,
+pub(crate) fn render(preview: &FrostedPreview) -> Arc<RenderImage> {
+    let rgb = image::RgbImage::from_raw(
+        FrostedPreview::WIDTH,
+        FrostedPreview::HEIGHT,
+        preview.rgb().collect(),
+    )
+    .expect("fixed-size RGB field");
+    let mut pixels = image::DynamicImage::ImageRgb8(rgb)
+        .resize_exact(320, 200, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+    // GPUI expects BGRA.
+    pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
+    Arc::new(RenderImage::new([image::Frame::new(pixels)]))
 }
 
-impl LastPictureStore {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+pub(crate) struct Cleanup(Option<PathBuf>);
+
+impl Cleanup {
+    pub(crate) fn start(profile: PathBuf) -> Self {
+        let mut cleanup = Self(Some(profile.join("last_pictures")));
+        cleanup.retry();
+        if cleanup.0.is_some() {
+            tracing::warn!("could not delete all old previews; will retry");
+        }
+        cleanup
     }
 
-    /// Host IDs come from other computers. Never use one as a file name.
-    fn path(&self, host_id: &str) -> PathBuf {
-        let name = super::store::sha256_hex(host_id.as_bytes());
-        self.dir.join(format!("{name}.jpg"))
-    }
-
-    pub fn save(&self, host_id: &str, picture: &RgbImage) -> io::Result<()> {
-        let mut bytes = Vec::new();
-        JpegEncoder::new_with_quality(&mut bytes, 80)
-            .encode_image(picture)
-            .map_err(io::Error::other)?;
-        fs::create_dir_all(&self.dir)?;
-        // On Windows the user's local application data already grants access to
-        // nobody but this user, the system and administrators.
-        #[cfg(unix)]
+    pub(crate) fn retry(&mut self) {
+        if let Some(dir) = &self.0
+            && purge(dir).is_ok()
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
-        }
-        // Created with mode 0600, and published only when complete.
-        let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        file.write_all(&bytes)?;
-        file.persist(self.path(host_id)).map_err(|e| e.error)?;
-        Ok(())
-    }
-
-    pub fn load(&self, host_id: &str) -> Option<(RgbImage, SystemTime)> {
-        let path = self.path(host_id);
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_BYTES {
-            return None;
-        }
-        let bytes = fs::read(path).ok()?;
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        reader.limits(limits);
-        Some((reader.decode().ok()?.into_rgb8(), meta.modified().ok()?))
-    }
-
-    pub fn remove(&self, host_id: &str) {
-        remove(self.path(host_id));
-    }
-
-    /// Deletes every picture whose Host is not in `hosts`.
-    pub fn retain<'a>(&self, hosts: impl Iterator<Item = &'a str>) {
-        let keep: Vec<_> = hosts.map(|id| self.path(id)).collect();
-        let files = fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        for path in files.map(|entry| entry.path()) {
-            if !keep.contains(&path) {
-                remove(path);
-            }
+            self.0 = None;
         }
     }
 }
 
-fn remove(path: PathBuf) {
-    if let Err(error) = fs::remove_file(&path)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(%error, "could not delete a saved picture");
+fn purge(dir: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if !meta.is_dir() {
+        return Ok(());
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Never enumerate a junction or other reparse point.
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(());
+        }
+    }
+    let mut result = Ok(());
+    for entry in fs::read_dir(dir)? {
+        // A locked JPEG must not prevent removal of its neighbors.
+        if let Err(error) = entry.and_then(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".jpg") || name.starts_with(".tmp") {
+                fs::remove_file(entry.path())?;
+            }
+            Ok(())
+        }) {
+            result = Err(error);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn picture(shade: u8) -> RgbImage {
-        RgbImage::from_pixel(960, 540, image::Rgb([shade; 3]))
-    }
-
     #[test]
-    fn one_private_picture_per_host_until_it_is_removed() {
+    fn cleanup_retries_without_reading_or_recreating_pictures() {
         let profile = tempfile::tempdir().unwrap();
-        let store = LastPictureStore::new(profile.path().join("previews"));
-        assert!(store.load("a").is_none());
-        store.save("a", &picture(10)).unwrap();
-        store.save("../../b", &picture(200)).unwrap();
-        store.save("a", &picture(90)).unwrap();
-        let files = || fs::read_dir(&store.dir).unwrap().flatten().collect::<Vec<_>>();
-        assert_eq!(files().len(), 2);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&store.dir), 0o700);
-            for file in files() {
-                assert_eq!(mode(&file.path()), 0o600);
-                assert!(file.metadata().unwrap().len() < 200_000);
-            }
-        }
-        let (loaded, at) = store.load("a").unwrap();
-        assert_eq!(loaded.dimensions(), (960, 540));
-        assert!(loaded.get_pixel(5, 5).0[0].abs_diff(90) < 3);
-        assert!(at.elapsed().unwrap().as_secs() < 60);
-
-        store.remove("a");
-        store.remove("a");
-        assert!(store.load("a").is_none() && store.load("../../b").is_some());
-        store.save("a", &picture(1)).unwrap();
-        store.retain(["a"].into_iter());
-        assert!(store.load("a").is_some() && store.load("../../b").is_none());
-        store.retain(std::iter::empty());
-        assert!(files().is_empty());
+        let start = || Cleanup::start(profile.path().to_owned());
+        let dir = profile.path().join("last_pictures");
+        assert!(start().0.is_none());
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        let blocked = dir.join("blocked.jpg");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(dir.join("old.jpg"), b"old").unwrap();
+        fs::write(dir.join(".tmp123456"), b"partial").unwrap();
+        let mut pending = start();
+        assert!(pending.0.is_some());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir(&blocked).unwrap();
+        fs::write(&blocked, b"old").unwrap();
+        pending.retry();
+        assert!(!blocked.exists());
+        fs::write(&blocked, b"stale").unwrap();
+        assert!(start().0.is_none());
+        assert!(!blocked.exists());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_failed_replacement_leaves_no_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LastPictureStore::new(dir.path().into());
-        // No system replaces a directory with a file.
-        let blocked = store.path("a");
-        fs::create_dir(&blocked).unwrap();
-        fs::write(blocked.join("kept"), b"kept").unwrap();
-        assert!(store.save("a", &picture(90)).is_err());
-        assert_eq!(fs::read(blocked.join("kept")).unwrap(), b"kept");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    fn never_follows_a_redirected_cache() {
+        let profile = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("photo.jpg");
+        fs::write(&file, b"keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), profile.path().join("last_pictures")).unwrap();
+        Cleanup::start(profile.path().to_owned());
+        assert!(file.is_file());
     }
 
     #[cfg(windows)]
     #[test]
-    fn a_picture_in_use_stays_whole_and_is_replaced_later() {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_SHARE_READ: u32 = 1;
-        let dir = tempfile::tempdir().unwrap();
-        let store = LastPictureStore::new(dir.path().into());
-        let shade = || store.load("a").unwrap().0.get_pixel(5, 5).0[0];
-        store.save("a", &picture(10)).unwrap();
-        // Others may read it, but neither replace nor delete it.
+    fn a_sharing_violation_cannot_restore_a_picture() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path().join("last_pictures");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("locked.jpg");
+        fs::write(&file, b"old").unwrap();
         let reader = fs::OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(store.path("a"))
+            .share_mode(1)
+            .open(&file)
             .unwrap();
-        assert!(store.save("a", &picture(90)).is_err());
-        assert!(shade().abs_diff(10) < 3);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let mut cleanup = Cleanup::start(profile.path().to_owned());
+        assert!(cleanup.0.is_some());
         drop(reader);
-        store.save("a", &picture(90)).unwrap();
-        assert!(shade().abs_diff(90) < 3);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        cleanup.retry();
+        assert!(!file.exists());
     }
+}
 
-    #[test]
-    fn damaged_files_are_ignored() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LastPictureStore::new(dir.path().into());
-        for bytes in [vec![], b"not a picture".to_vec(), vec![0xff; MAX_BYTES as usize + 1]] {
-            fs::write(store.path("a"), bytes).unwrap();
-            assert!(store.load("a").is_none());
+// Decode the actual control message, not an image blurred by the UI.
+// The optional output is a synthetic comparison for manual inspection.
+#[test]
+fn preview_wire_omits_text_icons_and_metadata_but_keeps_layout() {
+    use deskpane_protocol::{MessageBody, VideoHealth, WireMessage, decode_frame, encode_frame};
+    use image::{Rgb, RgbImage};
+    let mut source = RgbImage::from_fn(800, 500, |x, y| {
+        Rgb(match (x, y) {
+            (_, 0..60) => [26, 39, 68],
+            (0..=175, _) => [59, 82, 176],
+            (176..490, _) => [237, 242, 248],
+            (_, 60..300) => [232, 120, 70],
+            _ => [18, 164, 129],
+        })
+    });
+    let frost = |img: &RgbImage| {
+        let mut bgra = image::DynamicImage::ImageRgb8(img.clone()).into_rgba8();
+        bgra.pixels_mut().for_each(|p| p.0.swap(0, 2));
+        deskpane_host::preview::frost_bgra(800, 500, 3200, &bgra).unwrap()
+    };
+    let plain = frost(&source);
+    // Synthetic "1234" in 10x14 type and a 20px checkerboard icon.
+    for (i, glyph) in [
+        [4, 12, 4, 4, 4, 4, 14],
+        [14, 17, 1, 2, 4, 8, 31],
+        [30, 1, 1, 14, 1, 1, 30],
+        [2, 6, 10, 18, 31, 2, 2],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for y in 0..14 {
+            for x in 0..10 {
+                if glyph[y / 2] & (16 >> (x / 2)) != 0 {
+                    source.put_pixel(246 + i as u32 * 14 + x, 175 + y as u32, Rgb([0; 3]));
+                }
+            }
         }
+    }
+    for y in 0..20 {
+        for x in 0..20 {
+            source.put_pixel(
+                210 + x,
+                172 + y,
+                Rgb(if (x / 5 + y / 5) % 2 == 0 {
+                    [0; 3]
+                } else {
+                    [255; 3]
+                }),
+            );
+        }
+    }
+    let h = VideoHealth {
+        ordinary: None,
+        preview: Some(frost(&source)),
+        epoch: 1,
+        input_epoch: Some(2),
+        latest: Some(3),
+        repair: false,
+        window: None,
+    };
+    let wire = encode_frame(&WireMessage::v1(MessageBody::VideoHealth(Box::new(h)))).unwrap();
+    assert!(wire.len() < 512);
+    let MessageBody::VideoHealth(health) = decode_frame(&wire).unwrap().body else {
+        panic!()
+    };
+    let preview = health.preview.unwrap();
+    let differences = preview
+        .rgb()
+        .zip(plain.rgb())
+        .map(|(a, b)| a.abs_diff(b))
+        .collect::<Vec<_>>();
+    assert!(differences.iter().all(|&delta| delta <= 17));
+    assert!(differences.iter().filter(|&&delta| delta != 0).count() < 32);
+    let image = render(&preview);
+    let pixels = image.as_bytes(0).unwrap();
+    let decoded = RgbImage::from_fn(320, 200, |x, y| {
+        let i = ((320 * y + x) * 4) as usize;
+        Rgb([pixels[i + 2], pixels[i + 1], pixels[i]])
+    });
+    assert!(decoded.get_pixel(25, 125)[2] > 140);
+    assert!(decoded.get_pixel(265, 75)[0] > 200);
+    assert!(decoded.get_pixel(265, 170)[1] > 130);
+    if let Some(dir) = std::env::var_os("DESKPANE_PREVIEW_TEST_DIR") {
+        let comparison = RgbImage::from_fn(1600, 500, |x, y| {
+            if x < 800 {
+                *source.get_pixel(x, y)
+            } else {
+                *decoded.get_pixel((x - 800) * 2 / 5, y * 2 / 5)
+            }
+        });
+        comparison
+            .save(std::path::Path::new(&dir).join("synthetic.jpg"))
+            .unwrap();
     }
 }

@@ -98,7 +98,7 @@ pub enum HostClientEvent {
     FileClipboardUpdate(u64, deskpane_protocol::FileClipboardUpdate),
     FileClipboardAck(u64, deskpane_protocol::FileClipboardAck),
     VideoStreamStatus(VideoStreamStatus),
-    VideoHealth(deskpane_protocol::VideoHealth, Instant, u64),
+    VideoHealth(Box<deskpane_protocol::VideoHealth>, Instant, u64, u64),
     VideoGap(u32),
     VideoTrace(bool, Vec<deskpane_protocol::messages::VideoTrace>),
     VideoRequestWritten {
@@ -248,10 +248,10 @@ impl HostSessionClient {
     }
 
     pub fn connect(&self, record: PairedHostRecord, client_id: String, client_name: String) {
-        self.connect_desktop(record, client_id, client_name, true);
+        self.connect_desktop(record, client_id, client_name, true, true);
     }
 
-    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool) {
+    pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool, frosted_preview: bool) {
         self.disconnect();
         let connecting = Instant::now();
 
@@ -346,6 +346,7 @@ impl HostSessionClient {
                     app_scene: true,
                     gpui_bt601_surface: true,
                     video_visibility: true,
+                    frosted_preview,
                     desktop_input: true,
                     hevc_recovery: true,
                     video_policy: true,
@@ -632,7 +633,7 @@ impl HostSessionClient {
                                     MessageBody::VideoTrace(rows) => emit(HostClientEvent::VideoTrace(true,rows)).await,
                                     MessageBody::VideoHealth(health) => {
                                         let peak = std::mem::take(&mut input_times.lock().peak_us);
-                                        emit(HostClientEvent::VideoHealth(health,Instant::now(),peak)).await;
+                                        emit(HostClientEvent::VideoHealth(health,Instant::now(),peak,session_id)).await;
                                     }
                                     MessageBody::VideoStreamStatus(status) => {
                                         emit(HostClientEvent::VideoStreamStatus(status)).await;

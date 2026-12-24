@@ -262,6 +262,7 @@ impl NativeBridge {
         *PROBED.get_or_init(|| unsafe { dp_mac_supports_hevc_444_decode() != 0 })
     }
 
+    #[cfg(test)]
     /// An independent, downscaled copy. The decoder surface is only read here.
     pub(crate) fn still(frame: &PixelBuffer) -> Option<image::RgbImage> {
         use objc2_core_video::*;

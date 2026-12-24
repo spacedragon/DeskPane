@@ -515,13 +515,13 @@ impl Stream {
         )));
     }
 
-    /// Only a live generation that actually reached this window qualifies.
-    /// A replacement frame can already be decoded while Metal presents its predecessor.
-    /// The Host must also have confirmed an ordinary desktop without masked content.
-    pub fn can_preview(&mut self, sequence: u64) -> bool {
-        sequence >> 63 != 0 && !self.holding
-            && self.health.is_some_and(|(h, _)| h.ordinary == Some(true))
-            && self.receipt().is_some_and(|shown| shown.epoch == (sequence >> 16) as u32)
+    /// Only renewed by an ordered Host report. A late decoder callback
+    /// cannot authorize a preview or extend its lifetime.
+    pub fn permits_preview(&self) -> bool {
+        !self.legacy && !self.holding && self.epoch().is_some()
+            && self.health.is_some_and(|(h, _)| {
+                h.ordinary.is_none() && !h.repair && h.input_epoch.is_some()
+            })
     }
 
     /// Renew a static frame only if the producer still reports that same frame.
@@ -866,6 +866,7 @@ mod tests {
             repair: false,
             input_epoch: None,
             ordinary: Some(true),
+            preview: None,
             latest: Some(seq),
             window: None,
         }
@@ -1178,31 +1179,35 @@ mod tests {
     }
 
     #[test]
-    fn standby_preview_requires_a_presented_network_generation() {
+    fn preview_authority_expires_independently_of_decoded_frames() {
         let mut s = Stream::default();
-        let tag = (1u64 << 63) | (9 << 16) | 10;
-        s.update(health(9, 10), Instant::now(), 0);
-        assert!(!s.can_preview(tag));
-        s.display.lock().presented(VideoPresented { epoch: 9, seq: 10 }, 1.);
-        assert!(s.can_preview(tag));
-        assert!(!s.can_preview((9 << 16) | 10)); // Local capture.
-        assert!(!s.can_preview(tag + (1 << 16)));
-        // A lock screen, masked content or a Host that cannot tell.
-        for ordinary in [Some(false), None] {
-            s.update(VideoHealth { ordinary, ..health(9, 10) }, Instant::now(), 0);
-            assert!(!s.can_preview(tag));
+        let h = VideoHealth {ordinary: None, input_epoch: Some(5), ..health(9, 10)};
+        assert!(!s.permits_preview());
+        s.update(h, Instant::now(), 0);
+        assert!(s.permits_preview());
+        for invalid in [
+            VideoHealth {ordinary: Some(true), ..h}, // Legacy Host.
+            VideoHealth {ordinary: Some(false), ..h},
+            VideoHealth {repair: true, ..h},
+            VideoHealth {input_epoch: None, ..h},
+            VideoHealth {latest: None, ..h},
+        ] {
+            s.update(invalid, Instant::now(), 0);
+            assert!(!s.permits_preview());
         }
-        s.update(health(9, 10), Instant::now(), 0);
-        assert!(s.can_preview(tag));
+        s.update(h, Instant::now()-Duration::from_secs(2), 0);
+        s.display.lock().presented(VideoPresented {epoch:9,seq:10},1.);
+        assert!(!s.permits_preview());
+        s.update(h, Instant::now(), 0);
         s.holding = true;
-        assert!(!s.can_preview(tag));
+        assert!(!s.permits_preview());
         s.holding = false;
-        s.visibility.change(false, true);
-        assert!(!s.can_preview(tag));
-        s.visibility.change(true, true);
+        s.visibility.change(false,true);
+        assert!(!s.permits_preview());
+        s.clear_source();
+        s.visibility.change(true,true);
         s.visibility.stopped();
-        s.unavailable("protected desktop");
-        assert!(!s.can_preview(tag));
+        assert!(!s.permits_preview());
     }
 
     #[test]
@@ -1214,6 +1219,7 @@ mod tests {
             repair: false,
             input_epoch: None,
             ordinary: Some(true),
+            preview: None,
             latest: Some(10),
             window: None,
         };

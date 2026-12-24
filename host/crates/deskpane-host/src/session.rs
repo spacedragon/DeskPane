@@ -176,6 +176,35 @@ mod control_notice_tests {
         }
     }
 
+    #[tokio::test]
+    async fn preview_requires_both_saved_and_in_memory_permission() {
+        let visit = Visit::start(Capabilities::default()).await;
+        let host = &visit.runtime;
+        let hello = Hello {
+            client_id: "visitor".into(),
+            client_name: "Visitor".into(),
+            auth_token: "token".into(),
+            capabilities: Capabilities::default(),
+            session: None,
+        };
+        assert!(host.preview_pairing(&hello));
+        host.set_control_enabled(false).await.unwrap();
+        assert!(!host.preview_pairing(&hello));
+        host.set_control_enabled(true).await.unwrap();
+        assert!(host.preview_pairing(&hello));
+        let saved = host.store.read_state().unwrap();
+        let mut other = saved.clone();
+        other.paired_clients[0].auth_token = "repaired".into();
+        host.store.save_state(&other).unwrap();
+        assert!(!host.preview_pairing(&hello));
+        host.store.save_state(&saved).unwrap();
+        assert!(host.revoke_client("visitor").await.unwrap());
+        assert!(!host.preview_pairing(&hello));
+        // A failed withdrawal write may leave old credentials on disk.
+        host.store.save_state(&saved).unwrap();
+        assert!(!host.preview_pairing(&hello));
+    }
+
     fn reporting() -> [Capabilities; 2] {
         [
             Capabilities {
@@ -473,6 +502,26 @@ impl HostRuntime {
             });
         }
         self.withdraw(&mut st, withdrawal).map(|()| true)
+    }
+
+    /// Check both the saved pairing and any unsaved withdrawal. Never
+    /// create a missing state file or wait for the policy lock on the capture thread.
+    fn preview_allowed(&self, hello: &deskpane_protocol::Hello) -> bool {
+        #[cfg(windows)]
+        if !deskpane_media_win::preview::unlocked() {
+            return false;
+        }
+        if self.panel_closed.as_ref().is_some_and(|closed| *closed.borrow()) {
+            return false;
+        }
+        self.preview_pairing(hello)
+    }
+
+    fn preview_pairing(&self, hello: &deskpane_protocol::Hello) -> bool {
+        let Ok(mut saved) = self.store.read_state() else { return false };
+        let Ok(mut state) = self.state.try_lock() else {return false};
+        state.control_enabled && saved.control_enabled
+            && paired(&mut state, hello).is_some() && paired(&mut saved, hello).is_some()
     }
 
     /// Checked when a terminal opens or resumes and again whenever pairing,
@@ -1387,6 +1436,7 @@ async fn handle_control_session<S>(
         && !hello.capabilities.control_state && !hello.capabilities.desktop_input
         && clipboard_enabled && file_transfer_enabled && host_control_enabled
         && runtime.file_clipboard_allowed(&hello).await;
+    let frosted_preview = hello.capabilities.frosted_preview && independent && supports_hevc_recovery;
     let negotiated_caps = Capabilities {
         gamepad: slot_guard.gamepad.is_some(),
         app_scene: preferences.is_some(),
@@ -1402,6 +1452,7 @@ async fn handle_control_session<S>(
         video_stream: hello.capabilities.video_stream && supports_video_stream,
         audio_stream: hello.capabilities.audio_stream && supports_audio_stream,
         video_visibility: visibility,
+        frosted_preview,
         hevc_recovery: supports_hevc_recovery && independent,
         desktop_input: independent,
         gpui_bt601_surface: hello.capabilities.gpui_bt601_surface && supports_video_stream,
@@ -1610,7 +1661,7 @@ async fn handle_control_session<S>(
             }
         }
         // Drain prioritized outbound messages first.
-        while let Some(msg) = outbound.pop() {
+        while let Some(mut msg) = outbound.pop() {
             // Metadata collection may have spanned a relay or policy change.
             if matches!(msg.body, MessageBody::FileClipboardUpdate(_))
                 && (file_generation == 0 || file_generation != queued_generation
@@ -1618,6 +1669,14 @@ async fn handle_control_session<S>(
             {
                 runtime.file_clipboard_offers.clear_client(&hello.client_id);
                 continue;
+            }
+            if let (MessageBody::VideoHealth(health), Some(video)) = (&mut msg.body, &slot_guard.active_video) {
+                if frosted_preview {
+                    // View only still authorizes watching the session. Input
+                    // ownership cannot grant or renew a picture by itself.
+                    video.attach_preview(health, host_control_enabled && network_selected
+                        && !control_paused_for_display_change && control_rx.is_empty());
+                }
             }
             if let Err(e) = write_message(&mut writer, &msg).await {
                 tracing::info!("session write failed: {e}");
@@ -1704,6 +1763,11 @@ async fn handle_control_session<S>(
                             MessageBody::ControlState(state) => {
                                 check_files = true;
                                 if file_state { file_revision += 1; }
+                                if !state.active && matches!(state.reason.as_str(), "signal_lost" | "awaiting_picture") {
+                                    if let Some(video) = &slot_guard.active_video {
+                                        video.pause_preview();
+                                    }
+                                }
                                 // A picture that stops takes no control away,
                                 // and gives a watching visitor none.
                                 // One who took control before there is a
@@ -1947,6 +2011,16 @@ async fn handle_control_session<S>(
                                             }
                                             active.set_pcm(slot_guard.active_audio.as_ref().is_some_and(|a| a.pcm));
                                             active.set_video_pressure(runtime.video_pressure.clone());
+                                            if frosted_preview {
+                                                if let Some(control) = active.preview_control() {
+                                                    let runtime = Arc::downgrade(&runtime);
+                                                    let hello = hello.clone();
+                                                    control.preview.enable(Arc::new(move || {
+                                                        let Some(runtime) = runtime.upgrade() else {return false};
+                                                        runtime.preview_allowed(&hello)
+                                                    }));
+                                                }
+                                            }
                                             slot_guard.active_video = Some(active);
                                         }
                                         Err(reason) => {
@@ -2213,7 +2287,7 @@ async fn handle_control_session<S>(
                     slot_guard.release_input();
                 }
                 if visibility {
-                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(health)));
+                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health))));
                 }
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
@@ -2274,6 +2348,9 @@ async fn handle_control_session<S>(
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
+                            if let Some(video) = &slot_guard.active_video {
+                                video.pause_preview();
+                            }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             publish_display_control(enabled && display_control);
                             if !enabled {
@@ -2295,6 +2372,9 @@ async fn handle_control_session<S>(
                             })));
                         }
                         HostControlCommand::RevokeClient(revoked_id) if revoked_id == hello.client_id => {
+                            if let Some(video) = &slot_guard.active_video {
+                                video.pause_preview();
+                            }
                             let _ = write_message(
                                 &mut writer,
                                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -2489,7 +2569,7 @@ async fn handle_control_session<S>(
                     let health = video.health(independent);
                     let token = if independent { slot_guard.input_epoch.or(health.input_epoch) } else { Some(health.epoch) };
                     expired = !video.permits(token, independent);
-                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(health))); }
+                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}
                     }

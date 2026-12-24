@@ -144,7 +144,7 @@ pub enum MessageBody {
     StopStream(StopStream),
     RequestIdr(RequestIdr),
     VideoStreamStatus(VideoStreamStatus),
-    VideoHealth(VideoHealth),
+    VideoHealth(Box<VideoHealth>),
     VideoPresented(VideoPresented),
     VideoTrace(Vec<VideoTrace>),
     PcmAvailable(bool),
@@ -251,6 +251,8 @@ pub struct Capabilities {
     pub gpui_bt601_surface: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_visibility: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub frosted_preview: bool,
     /// Use a desktop-scoped input token across video codec resets.
     #[serde(default, skip_serializing_if = "is_false")]
     pub desktop_input: bool,
@@ -306,6 +308,7 @@ impl Default for Capabilities {
             app_scene: false,
             gpui_bt601_surface: false,
             video_visibility: false,
+            frosted_preview: false,
             desktop_input: false,
             hevc_recovery: false,
             video_policy: false,
@@ -1412,6 +1415,9 @@ pub struct VideoHealth {
     /// Host cannot tell. Clients keep a picture only when it is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinary: Option<bool>,
+    /// Only the Host may derive this color field. Never authorize local extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::preview::optional")]
+    pub preview: Option<crate::FrostedPreview>,
     pub epoch: u32,
     pub latest: Option<u16>,
     pub window: Option<HostWindow>,
