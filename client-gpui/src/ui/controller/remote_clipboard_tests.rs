@@ -23,8 +23,9 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
 };
 
+const MODULE: &str = "remote_clipboard_tests";
 const HOST_COMMAND: &str = "DESKPANE_TEST_HOST_COMMAND";
-const CHILD: &str = "DESKPANE_TEST_REMOTE_CLIPBOARD_CHILD";
+pub(super) const CHILD: &str = "DESKPANE_TEST_REMOTE_CLIPBOARD_CHILD";
 
 fn reply(line: &str) {
     println!("\nfixture {line}");
@@ -32,10 +33,10 @@ fn reply(line: &str) {
 }
 
 /// Starts a test of this binary by itself, away from the user's profile.
-fn alone(name: &str, profile: &std::path::Path) -> Command {
+pub(super) fn alone(module: &str, name: &str, profile: &std::path::Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", &format!("ui::controller::remote_clipboard_tests::{name}")])
+        .args(["--exact", &format!("ui::controller::{module}::{name}")])
         .args(["--ignored", "--nocapture"])
         .env(CHILD, "1")
         .env(crate::platform::PROFILE_VAR, profile);
@@ -82,20 +83,27 @@ impl Drop for Host {
     }
 }
 
-struct Session<'a> {
-    app: &'a mut TestAppContext,
-    ctrl: Entity<AppController>,
-    host: Host,
+/// This end. `H` is how the test reaches the other one.
+pub(super) struct Session<'a, H> {
+    pub app: &'a mut TestAppContext,
+    pub ctrl: Entity<AppController>,
+    pub host: H,
 }
 
-impl Session<'_> {
+impl<H> Session<'_, H> {
     /// Handles what the network delivered, until `done`.
     #[track_caller]
-    fn until(&mut self, what: &str, done: impl Fn(&AppController) -> bool) {
+    pub fn until(&mut self, what: &str, done: impl Fn(&AppController) -> bool) {
         let start = Instant::now();
         loop {
             self.app.run_until_parked();
-            self.ctrl.update(self.app, |ctrl, _| ctrl.on_periodic_tick(1));
+            self.ctrl.update(self.app, |ctrl, _| {
+                // The window would draw the picture and report it.
+                if let Some(frame) = ctrl.current_frame.as_ref().map(|frame| frame.sequence) {
+                    ctrl.stream.draw_without_window(frame);
+                }
+                ctrl.on_periodic_tick(1);
+            });
             if self.ctrl.read_with(self.app, |ctrl, _| done(ctrl)) {
                 return;
             }
@@ -105,20 +113,11 @@ impl Session<'_> {
         }
     }
 
-    /// Lets the Host act, while events here keep being handled.
-    #[track_caller]
-    fn check(&mut self, command: &str) {
-        writeln!(self.host.input, "{command}").unwrap();
-        let lines = self.host.lines.clone();
-        self.until(command, |_| !lines.is_empty());
-        assert_eq!(self.host.read(), "ok", "{command}");
-    }
-
-    fn copy(&mut self, text: &str) {
+    pub fn copy(&mut self, text: &str) {
         assert!(NativeBridge::local_clipboard_write_string(text));
     }
 
-    fn shortcut(&mut self) {
+    pub fn shortcut(&mut self) {
         for (key, pressed) in [
             (KeyCode::ControlLeft, true),
             (KeyCode::KeyV, true),
@@ -137,8 +136,53 @@ impl Session<'_> {
         }
     }
 
-    fn waiting(&self) -> bool {
+    pub fn waiting(&self) -> bool {
         self.ctrl.read_with(self.app, |ctrl, _| ctrl.input_controller.paste_waiting_since().is_some())
+    }
+
+    pub fn connect(&mut self, host_id: &str) {
+        self.ctrl.update(self.app, |ctrl, _| {
+            ctrl.selected_host_id = Some(host_id.to_owned());
+            ctrl.media_host_id = Some(host_id.to_owned());
+            // No sound here, whatever the Host offers.
+            ctrl.video_router.preference = VideoSourcePreference::NetworkIroh;
+            ctrl.video_router.network_audio_active = true;
+            assert!(ctrl.lifecycle.enter_desktop(Some(host_id)).is_some());
+            ctrl.connect_host_by_id(host_id);
+        });
+        self.until("connection", |ctrl| ctrl.host_link().is_connected());
+        self.until("a picture, if there is video", |ctrl| {
+            !ctrl.network_video_active() || ctrl.current_frame.is_some()
+        });
+        self.ctrl.update(self.app, |ctrl, _| {
+            ctrl.set_session_window_focused(true);
+            if !ctrl.network_video_active() {
+                // Without a picture nothing may judge its health.
+                ctrl.stream.legacy = true;
+                let msgs = ctrl.input_controller.set_video_signal_active(true);
+                ctrl.send_control(msgs);
+            }
+            ctrl.sync_native_control_hooks();
+        });
+        self.until("clipboard access", |ctrl| ctrl.clipboard_lease.permitted());
+    }
+
+    pub fn save(&mut self, record: &PairedHostRecord) {
+        self.ctrl.update(self.app, |ctrl, _| {
+            ctrl.store_data = ctrl.pairing_store.upsert_host(record.clone()).unwrap();
+            ctrl.prefs.initialize_profiles(&ctrl.store_data.hosts, Default::default());
+        });
+    }
+}
+
+impl Session<'_, Host> {
+    /// Lets the Host act, while events here keep being handled.
+    #[track_caller]
+    fn check(&mut self, command: &str) {
+        writeln!(self.host.input, "{command}").unwrap();
+        let lines = self.host.lines.clone();
+        self.until(command, |_| !lines.is_empty());
+        assert_eq!(self.host.read(), "ok", "{command}");
     }
 
     #[track_caller]
@@ -148,32 +192,12 @@ impl Session<'_> {
         self.until("paste", |ctrl| ctrl.input_controller.paste_waiting_since().is_none());
         self.check(&format!("expect {text}"));
     }
-
-    fn connect(&mut self, host_id: &str) {
-        self.ctrl.update(self.app, |ctrl, _| {
-            ctrl.selected_host_id = Some(host_id.to_owned());
-            ctrl.media_host_id = Some(host_id.to_owned());
-            assert!(ctrl.lifecycle.enter_desktop(Some(host_id)).is_some());
-            ctrl.connect_host_by_id(host_id);
-        });
-        self.until("connection", |ctrl| ctrl.host_link().is_connected());
-        self.ctrl.update(self.app, |ctrl, _| {
-            // Nobody draws the picture here, so nothing may judge its health.
-            ctrl.stream.legacy = true;
-            ctrl.set_session_window_focused(true);
-            let msgs = ctrl.input_controller.set_video_signal_active(true);
-            ctrl.send_control(msgs);
-            ctrl.sync_native_control_hooks();
-        });
-        self.until("clipboard access", |ctrl| ctrl.clipboard_lease.permitted());
-        self.check("active");
-    }
 }
 
 #[test]
 fn a_private_pasteboard_syncs_with_a_host_over_quic() {
     let profile = tempfile::tempdir().unwrap();
-    let mut command = alone("child", profile.path());
+    let mut command = alone(MODULE, "child", profile.path());
     command.env("DESKPANE_PASTEBOARD", format!("com.deskpane.test.remote.{}", std::process::id()));
     if std::env::var_os(HOST_COMMAND).is_none() {
         command.env("DESKPANE_LOOPBACK_ONLY", "1");
@@ -198,7 +222,7 @@ fn child() {
             shell.args(["-c", command]);
             shell
         }
-        None => alone("host_fixture", host_profile.path()),
+        None => alone(MODULE, "host_fixture", host_profile.path()),
     });
 
     let mut app = TestAppContext::single();
@@ -222,17 +246,12 @@ fn child() {
         selected_display_id: None,
     };
     let mut session = Session { app: &mut app, ctrl, host };
-    let save = |session: &mut Session, record: &PairedHostRecord| {
-        session.ctrl.update(session.app, |ctrl, _| {
-            ctrl.store_data = ctrl.pairing_store.upsert_host(record.clone()).unwrap();
-            ctrl.prefs.initialize_profiles(&ctrl.store_data.hosts, Default::default());
-        });
-    };
-    save(&mut session, &record);
+    session.save(&record);
 
     // What was there before the session stays here.
     session.copy("private before the session");
     session.connect(&pair.host_id);
+    session.check("active");
     session.check("quiet");
 
     // From here to the Host, pasted once each.
@@ -285,8 +304,9 @@ fn child() {
     session.ctrl.update(session.app, |ctrl, _| ctrl.disconnect_host());
     session.copy("private between sessions");
     record.address = session.host.command("disconnect");
-    save(&mut session, &record);
+    session.save(&record);
     session.connect(&pair.host_id);
+    session.check("active");
     session.check("quiet");
     session.paste("connected again");
     assert_eq!(session.host.command("revoke"), "revoked");

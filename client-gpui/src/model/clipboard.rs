@@ -128,6 +128,12 @@ impl ClipboardSyncController {
         self.suppressed_change_count = None;
     }
 
+    /// The Host has not answered yet.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn unconfirmed(&self) -> bool {
+        self.pending_ack_update_id.is_some()
+    }
+
     /// Text that had not left yet was taken back along with the permission.
     pub fn withdrawn(&mut self) {
         self.pending_ack_update_id = None;

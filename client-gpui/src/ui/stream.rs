@@ -354,6 +354,14 @@ impl Stream {
         self.desktop_input && active.is_some() && active == next && !self.visibility.suspended()
     }
 
+    /// Counts the picture of `sequence` as drawn, for tests without a window.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn draw_without_window(&mut self, sequence: u64) {
+        let frame = VideoPresented { epoch: (sequence >> 16) as u32, seq: sequence as u16 };
+        let now = crate::bridge::NativeBridge::mach_now_ns() as f64 / 1e9;
+        self.display.lock().presented(frame, now);
+    }
+
     pub fn input_token(&self, ack: VideoPresented) -> Option<u32> {
         if self.desktop_input {
             self.health

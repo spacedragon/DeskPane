@@ -6,6 +6,8 @@ mod paste_tests;
 mod preview;
 #[cfg(all(test, target_os = "macos"))]
 mod remote_clipboard_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod handed_over_host_tests;
 use super::preferences::Surface;
 use std::collections::HashMap;
 use std::sync::Arc;

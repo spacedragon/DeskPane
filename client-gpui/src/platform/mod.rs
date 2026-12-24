@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 pub mod display;
 pub mod local_host;
-mod mock_media;
+pub(crate) mod mock_media;
 pub mod tray;
 
 use std::path::PathBuf;

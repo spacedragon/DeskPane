@@ -645,6 +645,8 @@ impl HostSessionClient {
                                     if let Err(e) = result {
                                         break 'session Err(tr::send_failed(&e));
                                     }
+                                    #[cfg(test)]
+                                    wire_log::note(&msg.body);
                                 }
                             }
                             if let Some(started) = video_start {
@@ -685,6 +687,8 @@ impl HostSessionClient {
                         match incoming {
                             Ok(Some(msg)) => {
                                 last_rx = Instant::now();
+                                #[cfg(test)]
+                                wire_log::note(&msg.body);
                                 match msg.body {
                                     MessageBody::Pong(pong) => {
                                         if let Some(quality) = probes.pong(pong.seq, Instant::now(), losses()) {
@@ -1129,6 +1133,8 @@ async fn only_explicit_desktop_waits_for_consent_heartbeats() {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod wire_log;
 #[cfg(test)]
 mod file_clipboard;
 

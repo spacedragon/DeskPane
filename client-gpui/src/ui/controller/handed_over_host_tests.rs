@@ -1,0 +1,487 @@
+//! Follows a fixed order of synthetic copies with a Host on another computer,
+//! which acts on what arrives in its clipboard. The Host leaves its address and
+//! pairing code in a private directory, and nobody prints them. Before the code
+//! is used, the Host must have the public key that people agreed on.
+//!
+//! 1. `identity` makes the key of this end in `DESKPANE_TEST_PROFILE` and
+//!    prints the digest of its public half for the other end to check. It also
+//!    binds `DESKPANE_TEST_ADDRESS` once, and tries `DESKPANE_TEST_HANDOFF`.
+//! 2. `the_agreed_order_works_with_a_handed_over_host` runs with
+//!    `DESKPANE_TEST_HANDOFF` (`ssh-name:/directory`), `DESKPANE_TEST_HOST_DIGEST`,
+//!    `DESKPANE_TEST_ADDRESS` (the one local address to use) and the profile.
+//!    It deletes the profile at the end.
+//!
+//! With `DESKPANE_TEST_MORE_STEPS` the Host also has to follow `pause`,
+//! `resume`, `reopen` and `revoke`: such a file appears in the directory, and
+//! the Host answers with `<name>.done`, mode 0600.
+//!
+//! Without these variables the test plays both ends on loopback.
+use super::remote_clipboard_tests::{CHILD, Session, alone};
+use super::*;
+use crate::transport::client::wire_log::{self, Wire};
+use core::prelude::v1::test; // not the one of gpui
+use deskpane_host::{
+    config::HostStore,
+    desktop::{DesktopBackend, mock::{MockDesktopBackend, RecordedInput}},
+    iroh_server::IrohServer,
+    session::HostRuntime,
+};
+use deskpane_iroh::{EndpointId, iroh::TransportAddr};
+use deskpane_protocol::KeyCode;
+use gpui_kit::TestAppContext;
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const MODULE: &str = "handed_over_host_tests";
+const HANDOFF: &str = "DESKPANE_TEST_HANDOFF";
+const HOST_DIGEST: &str = "DESKPANE_TEST_HOST_DIGEST";
+const PROFILE: &str = "DESKPANE_TEST_PROFILE";
+/// Includes the wait until the Host has started.
+const LIMIT: Duration = Duration::from_secs(240);
+/// Pairing and the session each.
+const STAGE: Duration = Duration::from_secs(120);
+
+const M1: &str = "DP-M1-中文🙂";
+const M2: &str = "DP-M2";
+const M3: &str = "DP-M3";
+const M4: &str = "DP-M4";
+const M5: &str = "DP-M5";
+const M6: &str = "DP-M6";
+const D1: &str = "DP-D1-回传🚀";
+const D2: &str = "DP-D2";
+const D3: &str = "DP-D3";
+/// These must never reach the Host.
+const OFF: &str = "DP-OFF";
+const PAUSED: &str = "DP-PAUSED";
+const BETWEEN: &str = "DP-BETWEEN";
+const REVOKED: &str = "DP-REVOKED";
+
+/// SHA-256 of the 32 bytes of the public key, in lower case.
+fn digest(id: &EndpointId) -> String {
+    Sha256::digest(id.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[derive(serde::Deserialize)]
+struct Handed {
+    address: String,
+    code: String,
+}
+
+/// A directory with mode 0700, on this computer or behind an SSH name.
+struct Handoff {
+    ssh: Option<String>,
+    dir: String,
+}
+
+impl Handoff {
+    fn new(place: &str) -> Self {
+        match place.split_once(':') {
+            Some((name, dir)) => Self { ssh: Some(name.into()), dir: dir.into() },
+            None => Self { ssh: None, dir: place.into() },
+        }
+    }
+
+    /// Waits for a file with mode 0600, and deletes it once read. The output
+    /// is never part of an error.
+    fn take(&self, before: &str, file: &str, limit: Duration) -> Vec<u8> {
+        assert!(self.dir.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)));
+        let script = format!(
+            r#"set -e; umask 077; cd {}; [ -n "$(find . -maxdepth 0 -perm 700)" ]; {before}
+            n=0; until [ -e {file} ]; do n=$((n+1)); [ $n -lt {} ]; sleep 0.2; done
+            [ -n "$(find {file} -type f -perm 600)" ]; cat {file}; rm {file}"#,
+            self.dir,
+            limit.as_secs() * 5
+        );
+        let mut command = match &self.ssh {
+            Some(name) => {
+                let mut ssh = Command::new("ssh");
+                ssh.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", name]);
+                ssh
+            }
+            None => {
+                let mut shell = Command::new("/bin/sh");
+                shell.arg("-c");
+                shell
+            }
+        };
+        let output = command.arg(script).output().unwrap();
+        assert!(output.status.success(), "no usable {file}");
+        output.stdout
+    }
+
+    /// Has the other end do something that no copied text can tell it.
+    fn ask(&self, step: &str) {
+        self.take(&format!(": > {step}"), &format!("{step}.done"), Duration::from_secs(20));
+    }
+}
+
+/// The key, the pairing and the pasteboard are gone after the run.
+struct Cleanup {
+    profile: PathBuf,
+    pasteboard: String,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let release = format!(
+            r#"ObjC.import("AppKit"); $.NSPasteboard.pasteboardWithName("{}").releaseGlobally"#,
+            self.pasteboard
+        );
+        let _ = Command::new("/usr/bin/osascript").args(["-l", "JavaScript", "-e", &release]).output();
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::Permissions::from_mode(0o700);
+    tempfile::Builder::new().permissions(mode).tempdir().unwrap()
+}
+
+fn private(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    dir.symlink_metadata().is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o777 == 0o700)
+}
+
+/// What another program finds on the pasteboard of this test.
+fn seen_by_others(pasteboard: &str) -> String {
+    let script = format!(
+        r#"ObjC.import("AppKit");
+        ObjC.unwrap($.NSPasteboard.pasteboardWithName("{pasteboard}")
+            .stringForType("public.utf8-plain-text"))"#
+    );
+    let output = Command::new("/usr/bin/osascript").args(["-l", "JavaScript", "-e", &script]).output().unwrap();
+    String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+}
+
+#[test]
+#[ignore = "prepares a run with another computer"]
+fn identity() {
+    let profile = PathBuf::from(std::env::var_os(PROFILE).unwrap());
+    assert!(private(&profile));
+    let key = profile.join("client_iroh.key");
+    println!("digest {}", digest(&deskpane_iroh::load_secret(&key).unwrap().public()));
+
+    let runtime = crate::transport::client::shared_runtime();
+    let endpoint = runtime.block_on(crate::transport::IrohTransport::new(key).rehearse());
+    only_one_address();
+    println!("bound to {:?} only", endpoint.bound_sockets());
+    runtime.block_on(endpoint.close());
+
+    // Use an own directory there, not the one of the Host.
+    if let Ok(place) = std::env::var(HANDOFF) {
+        let found = Handoff::new(&place).take("echo 中文🙂 > probe", "probe", Duration::from_secs(5));
+        assert_eq!(found, "中文🙂\n".as_bytes());
+        println!("picked up a file and deleted it");
+    }
+}
+
+#[test]
+fn the_agreed_order_works_with_a_handed_over_host() {
+    let remote = std::env::var_os(HANDOFF).is_some();
+    let profile = match std::env::var_os(PROFILE).filter(|_| remote) {
+        Some(profile) => PathBuf::from(profile),
+        None => private_dir().keep(),
+    };
+    assert!(private(&profile));
+    let cleanup = Cleanup {
+        pasteboard: format!("com.deskpane.test.handed-over.{}", std::process::id()),
+        profile,
+    };
+    let mut command = alone(MODULE, "child", &cleanup.profile);
+    command.env("DESKPANE_PASTEBOARD", &cleanup.pasteboard);
+    if remote {
+        assert!(cleanup.profile.join("client_iroh.key").exists());
+        assert!(std::env::var_os("DESKPANE_TEST_ADDRESS").is_some());
+        command.env_remove("DESKPANE_LOOPBACK_ONLY");
+    } else {
+        command.env("DESKPANE_LOOPBACK_ONLY", "1").env_remove("DESKPANE_TEST_ADDRESS");
+    }
+    let output = command.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && text.contains("1 passed"), "{text}");
+    for line in text.lines().filter(|line| line.starts_with("step ")) {
+        println!("{line}");
+    }
+}
+
+#[test]
+#[ignore = "started by the_agreed_order_works_with_a_handed_over_host"]
+fn child() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
+    let pasteboard = std::env::var("DESKPANE_PASTEBOARD").unwrap();
+    assert!(pasteboard.starts_with("com.deskpane.test."));
+    std::thread::spawn(|| {
+        std::thread::sleep(LIMIT);
+        eprintln!("the run took too long");
+        std::process::exit(1);
+    });
+    let more = std::env::var_os(HANDOFF).is_none() || std::env::var_os("DESKPANE_TEST_MORE_STEPS").is_some();
+    let start = Instant::now();
+    let step = |name: &str| println!("\nstep {:.1}s {name}", start.elapsed().as_secs_f32());
+
+    let local = private_dir();
+    let (handoff, expected, other_end) = match std::env::var(HANDOFF) {
+        Ok(place) => (Handoff::new(&place), std::env::var(HOST_DIGEST).unwrap(), None),
+        Err(_) => {
+            let (digest, end) = other_end(local.path());
+            (Handoff::new(local.path().to_str().unwrap()), digest, Some(end))
+        }
+    };
+    let remote = other_end.is_none();
+
+    // The pairing code goes only to the key that was agreed on.
+    let handed: Handed = serde_json::from_slice(&handoff.take("", "session.json", STAGE)).unwrap();
+    let ticket = handed.address.strip_prefix(deskpane_iroh::PREFIX).unwrap();
+    let address = deskpane_iroh::parse_ticket(ticket).ok().unwrap();
+    assert_eq!(digest(&address.id), expected);
+    let routes: Vec<_> = address.addrs.iter().collect();
+    assert!(
+        matches!(routes[..], [TransportAddr::Ip(std::net::SocketAddr::V4(route))]
+            if if remote { route.ip().is_private() } else { route.ip().is_loopback() }),
+        "not a single private address"
+    );
+    step("identity of the Host checked");
+
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    let (transport, id) =
+        ctrl.read_with(&app, |ctrl, _| (ctrl.host_client.transport(), ctrl.store_data.client_id.clone()));
+    let name = "Clipboard test".to_owned();
+    let pairing =
+        HostSessionClient::pair_async(transport, handed.address.clone(), 0, None, id, name, handed.code);
+    let pairing = async { tokio::time::timeout(STAGE, pairing).await };
+    let pair = crate::transport::client::shared_runtime().block_on(pairing).unwrap().unwrap();
+    assert!(pair.approved);
+    let host_id = pair.host_id.clone();
+    let mut session = Session { app: &mut app, ctrl, host: handoff };
+    session.save(&PairedHostRecord {
+        host_id: pair.host_id,
+        host_name: pair.host_name,
+        address: handed.address,
+        port: 0,
+        cert_fingerprint: pair.cert_fingerprint,
+        auth_token: pair.auth_token.unwrap(),
+        clipboard_enabled: true,
+        selected_display_id: None,
+    });
+    session.copy("private before the session");
+    let session_start = Instant::now();
+    session.connect(&host_id);
+    let size = session.ctrl.read_with(session.app, |ctrl, _| {
+        ctrl.current_frame.as_ref().map(|frame| (frame.width, frame.height, ctrl.network_video_codec))
+    });
+    step(&format!("in control, picture {size:?}"));
+    session.settle();
+
+    only_one_address();
+
+    session.copy(M1);
+    assert_eq!(seen_by_others(&pasteboard), M1);
+    session.arrives(D1);
+    assert_eq!(seen_by_others(&pasteboard), D1);
+    step("M1 there and D1 back");
+    session.confirmed(M2);
+    session.confirmed(M3);
+    session.arrives(D2);
+    step("M2 and M3 confirmed, D2 back");
+
+    wire_log::take();
+    session.switch(&host_id, false);
+    session.copy(OFF);
+    session.settle();
+    session.switch(&host_id, true);
+    session.pasted(M4);
+    session.settle();
+    session.settle();
+    assert_eq!(NativeBridge::local_clipboard_read_string().as_deref(), Some(M4));
+    step("OFF kept here, no echo of M4");
+    assert!(session_start.elapsed() < STAGE);
+    if !more {
+        session.ctrl.update(session.app, |ctrl, _| ctrl.disconnect_host());
+        session.settle();
+        step("disconnected");
+        return;
+    }
+
+    session.host.ask("pause");
+    session.copy(PAUSED);
+    session.settle();
+    session.host.ask("resume");
+    session.settle();
+    session.confirmed(M5);
+    step("PAUSED not written, M5 confirmed after access came back");
+
+    session.ctrl.update(session.app, |ctrl, _| ctrl.disconnect_host());
+    session.copy(BETWEEN);
+    session.host.ask("reopen");
+    session.connect(&host_id);
+    only_one_address();
+    session.settle();
+    session.confirmed(M6);
+    session.arrives(D3);
+    step("connected again, BETWEEN kept here, M6 there and D3 back");
+
+    session.host.ask("revoke");
+    session.until("the end of the session", |ctrl| !ctrl.host_link().is_connected());
+    session.copy(REVOKED);
+    session.settle();
+    assert_eq!(seen_by_others(&pasteboard), REVOKED);
+    step("revoked");
+    if let Some(end) = other_end {
+        assert_eq!(end.join().unwrap(), [M1, D1, M2, M3, D2, M4, M5, M6, D3]);
+    }
+}
+
+impl Session<'_, Handoff> {
+    fn text() -> Option<String> {
+        NativeBridge::local_clipboard_read_string()
+    }
+
+    /// Time for anything unwanted to happen.
+    fn settle(&mut self) {
+        let start = Instant::now();
+        self.until("a second", |_| start.elapsed() > Duration::from_secs(1));
+    }
+
+    /// Text of the Host, which must not go back there.
+    #[track_caller]
+    fn arrives(&mut self, text: &str) {
+        self.until(text, |_| Self::text().as_deref() == Some(text));
+        let count = NativeBridge::clipboard_change_count();
+        self.settle();
+        assert_eq!(NativeBridge::clipboard_change_count(), count);
+    }
+
+    #[track_caller]
+    fn confirmed(&mut self, text: &str) {
+        let synced = |ctrl: &AppController| ctrl.clipboard_controller.last_synced_at;
+        let before = self.ctrl.read_with(self.app, |ctrl, _| synced(ctrl));
+        self.copy(text);
+        // The next text of the Host may already be here, but does not count.
+        self.until(text, |ctrl| synced(ctrl) != before && !ctrl.clipboard_controller.unconfirmed());
+    }
+
+    fn switch(&mut self, host_id: &str, on: bool) {
+        self.ctrl.update(self.app, |ctrl, _| ctrl.set_clipboard_sync(host_id, on));
+    }
+
+    /// Copies and pastes at once. The shortcut waits for the confirmation.
+    #[track_caller]
+    fn pasted(&mut self, text: &str) {
+        let synced = |ctrl: &AppController| ctrl.clipboard_controller.last_synced_at;
+        let before = self.ctrl.read_with(self.app, |ctrl, _| synced(ctrl));
+        self.copy(text);
+        self.shortcut();
+        assert!(self.waiting());
+        self.until("paste", |ctrl| {
+            let waiting = ctrl.input_controller.paste_waiting_since().is_some();
+            assert!(waiting || synced(ctrl) != before, "sent without a confirmation");
+            !waiting
+        });
+        let refused = self.ctrl.read_with(self.app, |ctrl, _| {
+            ctrl.session_toast.as_ref().is_some_and(|toast| toast.level == NoticeLevel::Warning)
+        });
+        assert!(!refused);
+        self.settle();
+        // Control alone may leave earlier. It does nothing by itself.
+        let mut log = wire_log::take();
+        log.retain(|entry| !matches!(entry, Wire::Key(KeyCode::ControlLeft, _)));
+        let [Wire::Copy(sent), Wire::Answer(answered, true), keys @ ..] = &log[..] else {
+            panic!("{log:?}")
+        };
+        assert_eq!(sent, answered);
+        assert_eq!(keys, [Wire::Key(KeyCode::KeyV, true), Wire::Key(KeyCode::KeyV, false)]);
+        println!("\nstep on the wire: 1 copy, its answer \"written\", then V down and up once");
+    }
+}
+
+/// This process has no socket on any other address, also not for discovery.
+#[track_caller]
+fn only_one_address() {
+    let mine = std::env::var("DESKPANE_TEST_ADDRESS").unwrap_or("127.0.0.1".into());
+    let pid = std::process::id().to_string();
+    let output = Command::new("/usr/sbin/lsof").args(["-nP", "-a", "-p", &pid, "-i", "-Fn"]).output().unwrap();
+    let output = String::from_utf8(output.stdout).unwrap();
+    let sockets: Vec<_> = output.lines().filter_map(|line| line.strip_prefix('n')).collect();
+    assert!(!sockets.is_empty() && sockets.iter().all(|s| s.starts_with(&format!("{mine}:"))), "{sockets:?}");
+}
+
+/// The other end for loopback. It returns every text its clipboard had.
+fn other_end(dir: &Path) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let (ready, started) = std::sync::mpsc::channel();
+    let dir = dir.to_owned();
+    let end = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let write = |file: &str, text: &str| {
+                use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                let part = dir.join(format!("{file}.part"));
+                let mut options = std::fs::OpenOptions::new();
+                let mut out = options.write(true).create_new(true).mode(0o600).open(&part).unwrap();
+                out.write_all(text.as_bytes()).unwrap();
+                std::fs::rename(part, dir.join(file)).unwrap();
+            };
+            let store = HostStore::new(tempfile::tempdir().unwrap().keep()).unwrap();
+            let state = store.load_state().unwrap();
+            let desktop = Arc::new(MockDesktopBackend::default());
+            let mut changes = desktop.subscribe_clipboard_changes();
+            let mut host = HostRuntime::new(store.clone(), state, desktop.clone(), true, None);
+            crate::platform::mock_media::install(&mut host);
+            let host = Arc::new(host);
+            let server = IrohServer::start_with_options(host.clone(), 0, true).await.unwrap().unwrap();
+            while server.status().ticket.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let status = server.status();
+            ready.send(digest(&status.endpoint_id.parse().unwrap())).unwrap();
+            let code = host.start_pairing_window(None, Duration::from_secs(45)).await;
+            let address = format!("iroh:{}", status.ticket.unwrap());
+            write("session.json", &serde_json::json!({ "address": address, "code": code }).to_string());
+
+            let mut seen = Vec::new();
+            let mut steps = ["pause", "resume", "reopen", "revoke"].into_iter().peekable();
+            loop {
+                while let Ok(text) = changes.try_recv() {
+                    match text.as_str() {
+                        M1 => desktop.simulate_local_clipboard_copy(D1),
+                        M3 => desktop.simulate_local_clipboard_copy(D2),
+                        M6 => desktop.simulate_local_clipboard_copy(D3),
+                        _ => {}
+                    }
+                    seen.push(text);
+                }
+                if let Some(step) = steps.next_if(|step| std::fs::remove_file(dir.join(step)).is_ok()) {
+                    let device = host.state.lock().await.paired_clients[0].clone();
+                    let (id, token) = (&device.client_id, &device.auth_token);
+                    match step {
+                        "pause" => {
+                            let paste =
+                                RecordedInput::Key { key: KeyCode::KeyV, pressed: true, repeat: false };
+                            assert_eq!(desktop.recorded_inputs().iter().filter(|i| **i == paste).count(), 1);
+                            assert!(host.set_clipboard_enabled(id, token, false).await.unwrap());
+                        }
+                        "resume" => assert!(host.set_clipboard_enabled(id, token, true).await.unwrap()),
+                        "revoke" => assert!(host.revoke_client(id).await.unwrap()),
+                        _ => {}
+                    }
+                    write(&format!("{step}.done"), "");
+                } else if steps.peek().is_none() {
+                    // Long enough for the last copy of the other end.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    seen.extend(std::iter::from_fn(|| changes.try_recv().ok()));
+                    server.shutdown().await;
+                    let _ = std::fs::remove_dir_all(store.dir());
+                    return seen;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    });
+    (started.recv().unwrap(), end)
+}
