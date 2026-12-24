@@ -1683,12 +1683,21 @@ public func dp_mac_clipboard_change_count() -> Int64 {
     Int64(clipboardBoard.changeCount)
 }
 
-@_cdecl("dp_mac_clipboard_read_string")
-public func dp_mac_clipboard_read_string() -> UnsafeMutablePointer<CChar>? {
+/// UTF-8 with its length, because text can contain NUL. Free the result with
+/// `dp_mac_free_bytes`.
+@_cdecl("dp_mac_clipboard_read_text")
+public func dp_mac_clipboard_read_text(
+    _ length: UnsafeMutablePointer<Int>
+) -> UnsafeMutablePointer<UInt8>? {
     let pb = clipboardBoard
     guard pb.availableType(from: [.fileURL]) == nil,
-          let str = pb.string(forType: .string) else { return nil }
-    return makeOwnedCString(str)
+          let bytes = pb.string(forType: .string).map({ Array($0.utf8) }),
+          let copy = malloc(max(bytes.count, 1)) else { return nil }
+    bytes.withUnsafeBytes { source in
+        if let start = source.baseAddress { memcpy(copy, start, source.count) }
+    }
+    length.pointee = bytes.count
+    return copy.assumingMemoryBound(to: UInt8.self)
 }
 
 @_cdecl("dp_mac_clipboard_write_string")

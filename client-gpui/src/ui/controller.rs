@@ -20,7 +20,7 @@ use gpui_kit::*;
 
 use super::stream::{Request, VideoAction};
 use crate::bridge::{
-    AudioSnapshot, BridgeEvent, ClipboardText, IncomingFrame, NativeBridge, PixelBuffer, SharedBridgeState, VideoDeviceInfo,
+    AudioSnapshot, BridgeEvent, ClipboardAccess, ClipboardText, IncomingFrame, NativeBridge, PixelBuffer, SharedBridgeState, VideoDeviceInfo,
     VideoSignalSnapshot, format_fourcc,
 };
 use crate::sync::{
@@ -1235,7 +1235,7 @@ impl AppController {
             };
             if !self.network_video_active() {
                 let msgs = self.input_controller.set_video_signal_active(true);
-                self.host_client.send_batch(msgs);
+                self.send_control(msgs);
                 self.sync_native_control_hooks();
             }
         } else if let VideoSignal::Signal {
@@ -1289,7 +1289,7 @@ impl AppController {
         self.input_since = Instant::now();
         self.input_controller.video_epoch = None;
         let msgs = self.input_controller.set_video_signal_active(false);
-        self.host_client.send_batch(msgs);
+        self.send_control(msgs);
         self.sync_native_control_hooks();
     }
 
@@ -1302,6 +1302,7 @@ impl AppController {
         match self.stream.visibility.change(visible, active) {
             Some(VideoAction::Stop) => {
                 self.stream.note_suspension();
+                self.input_controller.hide_picture();
                 self.pause_video(None);
                 self.stream.clear_source();
                 self.network_video_bitrate_mbps = 0.;
@@ -1365,7 +1366,7 @@ impl AppController {
                     self.input_since = Instant::now();
                     self.input_controller.video_epoch = Some(token);
                     let msgs = self.input_controller.set_video_signal_active(true);
-                    self.host_client.send_batch(msgs);
+                    self.send_control(msgs);
                     self.sync_native_control_hooks();
                 }
             } else if self.is_session_open()
@@ -1640,7 +1641,7 @@ impl AppController {
         let now_active = self.video_signal.has_signal();
         if prev_active != now_active {
             let msgs = self.input_controller.set_video_signal_active(now_active);
-            self.host_client.send_batch(msgs);
+            self.send_control(msgs);
             self.sync_native_control_hooks();
         }
     }
@@ -1911,7 +1912,7 @@ impl AppController {
                     self.input_controller
                         .set_host_state(self.lifecycle.host_link.is_connected(), self.host_control_enabled)
                 };
-                self.host_client.send_batch(msgs);
+                self.send_control(msgs);
                 if displays_changed {
                     self.push_session_toast(NoticeLevel::Info, tr::displays_changed_input_paused().to_owned());
                 } else if !cs.active {
@@ -2042,7 +2043,9 @@ impl AppController {
                         // Health and status are ordered on the same control stream.
                         // A desktop boundary has already revoked the token here.
                         let desktop = self.stream.health.and_then(|(h, _)| h.input_epoch);
+                        self.input_controller.picture_failed();
                         self.reset_video(None, desktop);
+                        self.sync_clipboard_access();
                         self.stream.clear_source();
                         self.network_video_chroma = None;
                         self.network_video_chroma_reason = None;
@@ -3481,11 +3484,12 @@ impl AppController {
                 return;
             }
             let change_count = NativeBridge::clipboard_change_count();
-            if let Some(msg) = self.clipboard_controller.set_enabled(enabled, change_count) {
+            let msg = self.clipboard_controller.set_enabled(enabled, change_count);
+            self.sync_clipboard_access();
+            if let Some(msg) = msg {
                 self.host_client.send(msg);
             }
             self.file_clipboard_controller.reset();
-            self.sync_clipboard_access();
             self.clipboard_state = if enabled {
                 ClipboardSyncState::On { last_synced_at: self.clipboard_controller.last_synced_at }
             } else {
@@ -3536,7 +3540,7 @@ impl AppController {
         let msgs = self.input_controller.set_user_control_enabled(
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
-        self.host_client.send_batch(msgs);
+        self.send_control(msgs);
         self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
     }
@@ -3618,15 +3622,25 @@ impl AppController {
         let permitted = self.clipboard_controller.connected
             && self.clipboard_controller.enabled
             && self.host_control_enabled
-            && self.input_controller.user_control_enabled;
+            && self.input_controller.has_control();
         let granted_before = self.clipboard_lease.permitted();
         if let Some(access) = self.clipboard_lease.update(permitted, self.input_controller.window_focused) {
             NativeBridge::clipboard_set_access(access);
+            if access == ClipboardAccess::Off && self.host_client.withdraw_clipboard_text() {
+                self.clipboard_controller.withdrawn();
+            }
             // A copy made while access was withdrawn is never news.
             if !granted_before {
                 self.clipboard_controller.rebaseline(self.local_clipboard.change_count());
             }
         }
+    }
+
+    /// Sends what a change of control resulted in. If it ends clipboard
+    /// access, copied text must not leave after it.
+    fn send_control(&mut self, msgs: Vec<WireMessage>) {
+        self.sync_clipboard_access();
+        self.host_client.send_batch(msgs);
     }
 
     /// Sends text the user copied since the last look, if there is any.
@@ -3854,7 +3868,7 @@ impl AppController {
         let msgs = self.input_controller.set_user_control_enabled(
             self.lifecycle.desired_control_state == ControlState::Controlling,
         );
-        self.host_client.send_batch(msgs);
+        self.send_control(msgs);
         self.maybe_auto_apply_virtual_display();
         self.sync_native_control_hooks();
 

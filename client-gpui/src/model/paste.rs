@@ -78,16 +78,27 @@ impl PasteGate {
         self.newest = Newest::Undelivered(reason);
     }
 
-    /// What was unreadable turned out to have nothing for the Host.
-    pub fn nothing_to_send(&mut self) {
-        if self.is_unread() {
-            self.newest = Newest::Settled;
+    /// The newest copy has no text. A waiting paste was not for it. A new one
+    /// takes what the Host has, once `in_flight` has arrived there.
+    pub fn nothing_to_send(&mut self, in_flight: Option<String>) {
+        self.replace(in_flight.map_or(Newest::Settled, Newest::Sending));
+    }
+
+    fn is_sending(&self, update_id: &str) -> bool {
+        matches!(&self.newest, Newest::Sending(id) if id == update_id)
+    }
+
+    /// The Host refused `update_id` because sync is off there. Its clipboard
+    /// then stands alone, unless the user has copied something since.
+    pub fn sync_disabled(&mut self, update_id: &str) {
+        if self.is_sending(update_id) {
+            self.settle();
         }
     }
 
     /// The Host answered. Only the answer about the newest copy matters.
     pub fn answered(&mut self, update_id: &str, applied: bool) {
-        if matches!(&self.newest, Newest::Sending(id) if id == update_id) {
+        if self.is_sending(update_id) {
             self.newest = if applied {
                 Newest::Settled
             } else {

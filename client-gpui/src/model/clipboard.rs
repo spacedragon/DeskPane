@@ -128,6 +128,12 @@ impl ClipboardSyncController {
         self.suppressed_change_count = None;
     }
 
+    /// Text that had not left yet was taken back along with the permission.
+    pub fn withdrawn(&mut self) {
+        self.pending_ack_update_id = None;
+        self.paste.refused(Undelivered::Failed);
+    }
+
     pub fn set_enabled(&mut self, enabled: bool, current_change_count: i64) -> Option<WireMessage> {
         self.enabled = enabled;
         self.paste.settle();
@@ -212,6 +218,11 @@ impl ClipboardSyncController {
             other => other,
         };
         let text = match text {
+            // Clipboards that end text with NUL would keep only a part of it.
+            ClipboardText::Text(text) if text.contains('\0') => {
+                self.paste.refused(Undelivered::Failed);
+                return None;
+            }
             ClipboardText::Text(text) => text,
             ClipboardText::TooLarge => {
                 self.paste.refused(Undelivered::TooLarge);
@@ -222,7 +233,7 @@ impl ClipboardSyncController {
                 return None;
             }
             ClipboardText::None => {
-                self.paste.nothing_to_send();
+                self.paste.nothing_to_send(self.pending_ack_update_id.clone());
                 return None;
             }
         };
@@ -283,7 +294,8 @@ impl ClipboardSyncController {
                 reason: Some("stale_sequence".to_string()),
             }
         } else {
-            let new_count = write_text(&update.text)?;
+            // See `poll_local_change` about NUL.
+            let new_count = (!update.text.contains('\0')).then(|| write_text(&update.text))??;
             if seq > 0 {
                 self.last_confirmed_host_seq = seq;
             }
@@ -312,10 +324,10 @@ impl ClipboardSyncController {
 
     pub fn handle_host_ack(&mut self, ack: &ClipboardAck) {
         if ack.reason.as_deref() == Some("clipboard_sync_disabled") {
-            // Without sync the remote clipboard stands alone.
-            self.paste.settle();
+            self.paste.sync_disabled(&ack.update_id);
+        } else {
+            self.paste.answered(&ack.update_id, ack.applied);
         }
-        self.paste.answered(&ack.update_id, ack.applied);
         if ack.host_seq > self.last_confirmed_host_seq {
             self.last_confirmed_host_seq = ack.host_seq;
         }
@@ -456,9 +468,8 @@ mod tests {
             let old = copy(&mut clip, 1);
             assert_eq!(clip.poll_local_change(2, || text.clone()), Some(Err(TextTooLarge)));
             assert_eq!(clip.paste.paste(0), refused);
-            // Neither pasting again, nor files, nor a late answer help.
+            // Neither pasting again nor a late answer helps.
             assert!(clip.poll_local_change(2, || panic!("unchanged")).is_none());
-            assert!(clip.poll_local_change(3, || ClipboardText::None).is_none());
             assert_eq!(clip.paste.paste(0), refused);
             // The Host sent this before the older copy replaced it there.
             assert!(clip.handle_remote_update(&remote(1), |_| Some(4)).is_some());
@@ -479,6 +490,16 @@ mod tests {
             assert_eq!(clip.paste.outcome(), Some(Paste::Refuse(Undelivered::Failed)));
             clip.set_enabled(false, 7);
             assert_eq!(clip.paste.paste(0), Paste::Now, "the remote clipboard stands alone");
+
+            // Files copied later replace the refused text. The Host gets the
+            // text before that first.
+            clip.set_enabled(true, 7);
+            let old = copy(&mut clip, 8);
+            assert_eq!(clip.poll_local_change(9, || text.clone()), Some(Err(TextTooLarge)));
+            assert!(clip.poll_local_change(10, || ClipboardText::None).is_none());
+            assert_eq!(clip.paste.paste(0), Paste::Wait);
+            answer(&mut clip, old, true);
+            assert_eq!(clip.paste.paste(0), Paste::Now);
         }
     }
 

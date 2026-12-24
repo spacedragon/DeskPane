@@ -326,6 +326,10 @@ pub struct InputSessionController {
     /// confirmed again. It has not taken control away.
     pub display_paused: bool,
     pub video_signal_active: bool,
+    /// The picture stopped only because the session window was covered or
+    /// minimized during control. The user looks away, as when another window
+    /// has the focus, and control goes on with the next picture.
+    picture_hidden: bool,
     pub video_epoch: Option<u32>,
     /// The local keyboard already has a Windows key and Ctrl shortcuts, so
     /// nothing is translated from Command.
@@ -409,12 +413,26 @@ impl InputSessionController {
     }
 
     pub fn is_forwarding_active(&self) -> bool {
-        self.window_focused
-            && self.user_control_enabled
+        self.window_focused && self.video_signal_active && self.has_control()
+    }
+
+    /// Whether the user controls the Host, wherever the focus is.
+    pub fn has_control(&self) -> bool {
+        self.user_control_enabled
             && self.host_connected
             && self.host_control_enabled
             && !self.display_paused
-            && self.video_signal_active
+            && (self.video_signal_active || self.picture_hidden)
+    }
+
+    /// Call before the picture stops because the window can no longer be seen.
+    pub fn hide_picture(&mut self) {
+        self.picture_hidden = self.has_control();
+    }
+
+    /// There is no picture to come back to.
+    pub fn picture_failed(&mut self) {
+        self.picture_hidden = false;
     }
 
     /// The Host paused input because its displays changed. Any message that
@@ -422,6 +440,7 @@ impl InputSessionController {
     pub fn pause_for_displays(&mut self) -> Vec<WireMessage> {
         let was_active = self.is_forwarding_active();
         self.display_paused = true;
+        self.picture_hidden = false;
         if was_active { self.release_all("display_changed") } else { Vec::new() }
     }
 
@@ -438,6 +457,7 @@ impl InputSessionController {
     pub fn set_user_control_enabled(&mut self, enabled: bool) -> Vec<WireMessage> {
         let was_active = self.is_forwarding_active();
         self.user_control_enabled = enabled;
+        self.picture_hidden &= enabled;
         let mut out = Vec::new();
         if self.host_connected {
             if enabled && self.video_signal_active {
@@ -467,6 +487,7 @@ impl InputSessionController {
         let was_active = self.is_forwarding_active();
         self.host_connected = connected;
         self.host_control_enabled = host_control_enabled;
+        self.picture_hidden &= connected && host_control_enabled;
         if was_active && !self.is_forwarding_active() {
             if connected {
                 self.release_all("host_paused")
@@ -482,6 +503,7 @@ impl InputSessionController {
     pub fn set_video_signal_active(&mut self, active: bool) -> Vec<WireMessage> {
         let was_active = self.is_forwarding_active();
         self.video_signal_active = active;
+        self.picture_hidden &= !active;
         let mut out = Vec::new();
         if !active && self.host_connected {
             out.push(WireMessage::v1(MessageBody::ControlState(

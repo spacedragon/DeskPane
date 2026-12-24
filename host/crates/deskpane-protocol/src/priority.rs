@@ -119,6 +119,13 @@ impl PrioritizedOutboundQueue {
             MessageBody::FileClipboardUpdate(_) | MessageBody::FileClipboardAck(_)));
     }
 
+    /// Retire unsent copied text. Returns whether there was any.
+    pub fn discard_clipboard_text(&mut self) -> bool {
+        let before = self.clipboard.len();
+        self.clipboard.retain(|m| !matches!(m.body, MessageBody::ClipboardUpdate(_)));
+        self.clipboard.len() != before
+    }
+
     /// Discard only this download's unsent data. The completion and
     /// concurrent transfers on the same connection must still be delivered.
     pub fn discard_download(&mut self, transfer_id: &str) {
