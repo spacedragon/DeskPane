@@ -2112,6 +2112,18 @@ message!(paste_text_too_large,
     "Not pasted: the text you copied is too large to sync. Copy less text, or use Paste in the remote app's menu for what is on the remote clipboard.",
     "未粘贴：复制的文字过大，无法同步。请减少复制的内容；如需粘贴远端剪贴板中的内容，请使用远端应用菜单中的“粘贴”。",
     "未貼上：複製的文字過大，無法同步。請減少複製的內容；如需貼上遠端剪貼簿中的內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_not_delivered,
+    "Not pasted: what you copied did not reach the remote clipboard. Copy it again, or use Paste in the remote app's menu for what is there now.",
+    "未粘贴：复制的内容没有送达远端剪贴板。请重新复制；如需粘贴远端剪贴板中现有的内容，请使用远端应用菜单中的“粘贴”。",
+    "未貼上：複製的內容沒有送達遠端剪貼簿。請重新複製；如需貼上遠端剪貼簿中現有的內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_waiting,
+    "Sending what you copied. It will be pasted when it arrives.",
+    "正在发送复制的内容，送达后会自动粘贴。",
+    "正在傳送複製的內容，送達後會自動貼上。");
+message!(paste_overtaken,
+    "Not pasted, because you pressed another key or clicked before the copied content arrived. Paste again.",
+    "未粘贴：复制的内容送达前，您按了其他键或点击了鼠标。请重新粘贴。",
+    "未貼上：複製的內容送達前，您按了其他按鍵或點按了滑鼠。請重新貼上。");
 message!(select_first,
     "Drag to select text first",
     "请先拖动鼠标选择要复制的内容",

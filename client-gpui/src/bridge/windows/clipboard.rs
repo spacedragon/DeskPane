@@ -57,11 +57,16 @@ pub fn change_count() -> i64 {
     i64::from(unsafe { GetClipboardSequenceNumber() })
 }
 
-pub fn read() -> Option<String> {
+/// `None` if another program holds the clipboard, `Some(None)` without text.
+pub fn read() -> Option<Option<String>> {
     if let Some(path) = private() {
-        return std::fs::read_to_string(path).ok();
+        return Some(std::fs::read_to_string(path).ok());
     }
     let _open = Open::new()?;
+    Some(read_open())
+}
+
+fn read_open() -> Option<String> {
     unsafe {
         // Explorer can publish a text representation alongside the file list.
         if GetClipboardData(CF_HDROP_ID).is_ok() {

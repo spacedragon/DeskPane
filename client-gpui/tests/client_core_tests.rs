@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use deskpane_gpui::bridge::ClipboardText;
 use deskpane_gpui::model::clipboard::ClipboardSyncController;
 use deskpane_gpui::model::input::{InputSessionController, map_mac_keycode};
 use deskpane_gpui::model::link::LinkQuality;
@@ -268,11 +269,11 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
     clip.set_session_connected(true, true, 10);
 
     // Unchanged count does not dump pre-existing clipboard.
-    assert!(clip.poll_local_change(10, || Some("old".into())).is_none());
+    assert!(clip.poll_local_change(10, || ClipboardText::Text("old".into())).is_none());
 
     // Local change produces ClipboardUpdate.
     let msg = clip
-        .poll_local_change(11, || Some("hello world".into()))
+        .poll_local_change(11, || ClipboardText::Text("hello world".into()))
         .unwrap()
         .unwrap();
     assert!(matches!(msg.body, MessageBody::ClipboardUpdate(_)));
@@ -290,7 +291,7 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
     assert!(matches!(ack.body, MessageBody::ClipboardAck(ref a) if a.applied && a.host_seq == 5));
     // Polling changeCount 12 must be suppressed (no echo loop!).
     assert!(
-        clip.poll_local_change(12, || Some("from windows".into()))
+        clip.poll_local_change(12, || ClipboardText::Text("from windows".into()))
             .is_none()
     );
 

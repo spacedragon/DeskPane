@@ -2,7 +2,8 @@
 //! Such a copy must never reach the wire, where it would end the session.
 use super::shutdown::{Pipe, connect};
 use super::*;
-use crate::model::clipboard::ClipboardSyncController;
+use crate::bridge::ClipboardText;
+use crate::model::{clipboard::ClipboardSyncController, paste::{Paste, Undelivered}};
 use deskpane_protocol::{
     ClipboardAck, InputEvent, InputEventMessage, KeyCode, MAX_CLIPBOARD_TEXT_BYTES, MAX_FRAME_BYTES,
 };
@@ -64,13 +65,14 @@ async fn an_oversize_copy_is_refused_and_the_session_goes_on() {
 
     // Exactly at the limit still goes out.
     let largest = text_for(MAX_FRAME_BYTES);
-    client.send(clip.poll_local_change(1, || Some(largest.clone())).unwrap().unwrap());
+    client.send(clip.poll_local_change(1, || ClipboardText::Text(largest.clone())).unwrap().unwrap());
     let MessageBody::ClipboardUpdate(first) = received().await else { panic!() };
     assert_eq!(first.text, largest);
 
     // One byte more is refused while the first is still unconfirmed.
-    assert!(clip.poll_local_change(2, || Some(text_for(MAX_FRAME_BYTES + 1))).unwrap().is_err());
-    assert!(clip.paste_blocked());
+    assert!(clip.poll_local_change(2, || ClipboardText::Text(text_for(MAX_FRAME_BYTES + 1))).unwrap().is_err());
+    let refused = Paste::Refuse(Undelivered::TooLarge);
+    assert_eq!(clip.paste.paste(), refused);
     client.send(key(1));
     assert!(matches!(received().await, MessageBody::InputEvent(e) if e.seq == 1));
 
@@ -82,46 +84,18 @@ async fn an_oversize_copy_is_refused_and_the_session_goes_on() {
         reason: None,
     });
     assert!(clip.last_synced_at.is_some() && clip.last_confirmed_host_seq == 1);
-    assert!(clip.paste_blocked());
+    assert_eq!(clip.paste.paste(), refused);
 
-    client.send(clip.poll_local_change(3, || Some("next".into())).unwrap().unwrap());
-    assert!(matches!(received().await, MessageBody::ClipboardUpdate(u) if u.text == "next"));
-    assert!(!clip.paste_blocked());
+    client.send(clip.poll_local_change(3, || ClipboardText::Text("next".into())).unwrap().unwrap());
+    let MessageBody::ClipboardUpdate(next) = received().await else { panic!() };
+    assert_eq!(next.text, "next");
+    assert_eq!(clip.paste.paste(), Paste::Wait);
+    let ack = ClipboardAck { update_id: next.update_id, host_seq: 2, applied: true, reason: None };
+    clip.handle_host_ack(&ack);
+    assert_eq!(clip.paste.outcome(), Some(Paste::Now));
     client.send(key(2));
     assert!(matches!(received().await, MessageBody::InputEvent(e) if e.seq == 2));
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(event, HostClientEvent::Disconnected { .. }));
     }
-}
-
-#[tokio::test]
-async fn a_paste_never_overtakes_its_text() {
-    let (tx, peers) = async_channel::unbounded();
-    let (client, _events) = HostSessionClient::new(Arc::new(Pipe(tx)));
-    let mut peer = within(connect(&client, &peers, "host", true)).await;
-    // Larger than the pipe, so everything after it waits in the queue.
-    client.send(WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
-        update_id: "flight".into(),
-        source_device_id: "client".into(),
-        host_seq: None,
-        text: "x".repeat(4096),
-    })));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    client.send(key(1));
-    client.send(WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
-        update_id: "paste".into(),
-        source_device_id: "client".into(),
-        host_seq: None,
-        text: "new".into(),
-    })));
-    client.send_paste(vec![key(2)]);
-    let mut order = Vec::new();
-    for _ in 0..4 {
-        order.push(match within(read_message(&mut peer)).await.unwrap().unwrap().body {
-            MessageBody::ClipboardUpdate(u) => u.update_id,
-            MessageBody::InputEvent(e) => e.seq.to_string(),
-            other => panic!("{other:?}"),
-        });
-    }
-    assert_eq!(order, ["flight", "1", "paste", "2"]);
 }

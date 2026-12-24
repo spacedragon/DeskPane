@@ -253,8 +253,13 @@ impl NativeBridge {
         clipboard::change_count()
     }
 
-    pub fn clipboard_read_string() -> Option<String> {
-        clipboard::read()
+    /// Every copy raises the change count at once, so none is ever pending.
+    pub fn clipboard_pending() -> Option<i64> {
+        None
+    }
+
+    pub fn clipboard_read_text() -> super::ClipboardText {
+        clipboard::read().map_or(super::ClipboardText::Busy, super::ClipboardText::from_read)
     }
 
     pub fn clipboard_write_string(text: &str) -> bool {
@@ -264,7 +269,7 @@ impl NativeBridge {
     /// For something the user does on this computer, such as copying from a
     /// terminal. Works without a session. Desktop sync must never use it.
     pub fn local_clipboard_read_string() -> Option<String> {
-        Self::clipboard_read_string()
+        clipboard::read().flatten()
     }
 
     /// See `local_clipboard_read_string`. False if the copy failed.
