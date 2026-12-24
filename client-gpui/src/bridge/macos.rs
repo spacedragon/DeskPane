@@ -142,7 +142,7 @@ unsafe extern "C" {
     fn dp_mac_set_key_capture(handle: *mut c_void, active: u8, forward_system_shortcuts: u8);
 
     fn dp_mac_clipboard_change_count() -> i64;
-    fn dp_mac_clipboard_read_string() -> *mut c_char;
+    fn dp_mac_clipboard_read_text(length: *mut isize) -> *mut u8;
     fn dp_mac_clipboard_write_string(text: *const c_char) -> u8;
     fn dp_mac_clipboard_read_file_paths() -> *mut c_char;
     fn dp_mac_clipboard_write_file_paths(json: *const c_char) -> u8;
@@ -668,7 +668,15 @@ impl NativeBridge {
     /// For something the user does on this computer, such as copying from a
     /// terminal. Works without a session. Desktop sync must never use it.
     pub fn local_clipboard_read_string() -> Option<String> {
-        take_owned_cstring(unsafe { dp_mac_clipboard_read_string() })
+        let mut length = 0;
+        let start = unsafe { dp_mac_clipboard_read_text(&mut length) };
+        if start.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(start, length as usize) };
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        unsafe { dp_mac_free_bytes(start) };
+        Some(text)
     }
 
     /// See `local_clipboard_read_string`. False if the copy failed.

@@ -7,6 +7,7 @@ use core::prelude::v1::test; // not the one of gpui
 use deskpane_protocol::{ClipboardAck, InputEvent, KeyCode, read_message};
 use gpui_kit::{Entity, TestAppContext};
 use std::process::Command;
+use tokio::io::AsyncReadExt;
 
 const CHILD: &str = "DESKPANE_TEST_PASTE_CHILD";
 
@@ -40,6 +41,8 @@ struct Session<'a> {
     clipboard: Fake,
     peer: tokio::io::DuplexStream,
     updates: Vec<(String, String)>,
+    /// Bytes already taken from `peer`.
+    begun: Vec<u8>,
 }
 
 impl<'a> Session<'a> {
@@ -66,6 +69,7 @@ impl<'a> Session<'a> {
             clipboard,
             peer,
             updates: Vec::new(),
+            begun: Vec::new(),
         };
         session.connect();
         session.clipboard.copy(1, "A");
@@ -148,9 +152,10 @@ impl<'a> Session<'a> {
         let mut presses = 0;
         loop {
             let runtime = crate::transport::client::shared_runtime();
+            let begun = std::mem::take(&mut self.begun);
+            let mut peer = begun.chain(&mut self.peer);
             let message = runtime.block_on(async {
-                let read =
-                    tokio::time::timeout(Duration::from_secs(5), read_message(&mut self.peer));
+                let read = tokio::time::timeout(Duration::from_secs(5), read_message(&mut peer));
                 read.await.unwrap().unwrap().unwrap()
             });
             match message.body {
@@ -292,4 +297,213 @@ fn child() {
     session.connect();
     session.confirm(0);
     session.over(2);
+
+    access_ends_with_control(&mut app);
+    copies_without_text(&mut app);
+    late_answers_that_sync_is_off(&mut app);
+}
+
+impl Session<'_> {
+    fn host_says(&mut self, event: HostClientEvent) {
+        self.ctrl.update(self.app, |ctrl, cx| ctrl.handle_host_event(event, cx));
+    }
+
+    fn picture(&mut self, active: bool) {
+        self.ctrl.update(self.app, |ctrl, _| {
+            if active {
+                let msgs = ctrl.input_controller.set_video_signal_active(true);
+                ctrl.send_control(msgs);
+                ctrl.sync_native_control_hooks();
+            } else {
+                ctrl.pause_network_input();
+            }
+        });
+    }
+
+    /// Waits until the next message has begun to leave.
+    fn begins_to_send(&mut self) {
+        let mut first = [0];
+        crate::transport::client::shared_runtime().block_on(async {
+            let read = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.peer.read_exact(&mut first),
+            );
+            read.await.unwrap().unwrap();
+        });
+        self.begun.extend(first);
+    }
+
+    fn permitted(&self) -> bool {
+        self.ctrl.read_with(self.app, |ctrl, _| ctrl.clipboard_lease.permitted())
+    }
+
+    fn sync_is_off(&mut self, index: usize) {
+        let ack = ClipboardAck {
+            update_id: self.updates[index].0.clone(),
+            host_seq: 0,
+            applied: false,
+            reason: Some("clipboard_sync_disabled".into()),
+        };
+        self.host_says(HostClientEvent::ClipboardAck(ack));
+    }
+}
+
+fn display_changed() -> HostClientEvent {
+    HostClientEvent::ControlStateChanged(deskpane_protocol::ControlState {
+        active: false,
+        reason: "display_changed".into(),
+    })
+}
+
+fn access_ends_with_control(app: &mut TestAppContext) {
+    for displays in [false, true] {
+        // Nothing copied while the picture is lost or the displays change is
+        // sent, neither then nor later.
+        let mut session = Session::waiting(app);
+        let pause = |session: &mut Session| {
+            if displays {
+                session.host_says(display_changed());
+            } else {
+                session.picture(false);
+            }
+        };
+        pause(&mut session);
+        assert!(!session.permitted());
+        session.clipboard.copy(2, "private");
+        session.tick();
+        session.confirm(0);
+        session.picture(true);
+        assert!(session.permitted());
+        session.tick();
+        assert_eq!(session.pasted(), 0);
+        assert_eq!(session.texts(), ["A"]);
+        session.over(3);
+
+        // Text that has not left yet is taken back. The first copy fills the
+        // pipe, so the second one still waits behind it.
+        let long = "x".repeat(8000);
+        session.clipboard.copy(4, &long);
+        session.tick();
+        session.begins_to_send();
+        session.clipboard.copy(5, "unsent");
+        session.tick();
+        pause(&mut session);
+        session.picture(true);
+        session.tick();
+        assert_eq!(session.pasted(), 0);
+        assert_eq!(session.texts(), ["A", "B", &long]);
+        session.shortcut();
+        session.confirm(2);
+        assert_eq!(session.pasted(), 0, "the Host never got the newest copy");
+        session.over(6);
+    }
+
+    // A window that is covered or minimized only lost the user's attention.
+    let mut session = Session::waiting(app);
+    session.confirm(0);
+    assert_eq!(session.pasted(), 1);
+    let status = |state: VideoStreamState, reason: &str| {
+        let status = serde_json::json!({ "stream_id": 0, "state": state, "reason": reason });
+        HostClientEvent::VideoStreamStatus(serde_json::from_value(status).unwrap())
+    };
+    session.ctrl.update(session.app, |ctrl, _| {
+        ctrl.video_router.network_video_active = true;
+        ctrl.set_session_window_focused(false);
+        ctrl.set_session_visible(false);
+        assert!(!ctrl.input_controller.video_signal_active);
+    });
+    assert!(session.permitted());
+    session.clipboard.copy(2, "from the window on top");
+    session.tick();
+    assert_eq!(session.pasted(), 0);
+    assert_eq!(session.texts(), ["A", "from the window on top"]);
+    session.clipboard.copy(3, "just before returning");
+    session.ctrl.update(session.app, |ctrl, _| {
+        ctrl.set_session_visible(true);
+        ctrl.set_session_window_focused(true);
+    });
+    session.host_says(status(VideoStreamState::Stopped, "stopped_by_client"));
+    session.picture(true);
+    session.shortcut();
+    assert_eq!(session.pasted(), 0);
+    assert_eq!(session.texts().last(), Some(&"just before returning"));
+    session.confirm(2);
+    assert_eq!(session.pasted(), 1);
+
+    // But not if the Host ends control meanwhile, or the picture fails.
+    for failure in [display_changed(), status(VideoStreamState::Error, "test")] {
+        let mut session = Session::waiting(app);
+        session.ctrl.update(session.app, |ctrl, _| {
+            ctrl.video_router.network_video_active = true;
+            ctrl.set_session_visible(false);
+            ctrl.set_session_visible(true);
+        });
+        session.host_says(status(VideoStreamState::Stopped, "stopped_by_client"));
+        assert!(session.permitted());
+        session.host_says(failure);
+        assert!(!session.permitted());
+        session.clipboard.copy(2, "private");
+        session.tick();
+        session.picture(true);
+        session.tick();
+        assert_eq!(session.pasted(), 0);
+        assert_eq!(session.texts(), ["A"]);
+    }
+}
+
+fn copies_without_text(app: &mut TestAppContext) {
+    for busy in [false, true] {
+        let mut session = Session::waiting(app);
+        if busy {
+            session.clipboard.set(None, 2, ClipboardText::Busy);
+            session.tick();
+        }
+        session.clipboard.set(None, 2, ClipboardText::None);
+        session.confirm(0);
+        session.tick();
+        assert_eq!(session.pasted(), 0, "the shortcut was for A");
+        // A new one takes what the Host has.
+        session.shortcut();
+        assert_eq!(session.pasted(), 1);
+        session.over(3);
+    }
+
+    // The same before A has arrived. The new shortcut waits for it.
+    let mut session = Session::waiting(app);
+    session.clipboard.set(None, 2, ClipboardText::None);
+    session.tick();
+    session.shortcut();
+    session.tick();
+    assert_eq!(session.pasted(), 0);
+    session.confirm(0);
+    assert_eq!(session.pasted(), 1);
+}
+
+fn late_answers_that_sync_is_off(app: &mut TestAppContext) {
+    // B is on its way, or was refused here.
+    let mut session = Session::waiting(app);
+    session.clipboard.copy(2, "B");
+    session.tick();
+    assert_eq!(session.pasted(), 0);
+    session.sync_is_off(0);
+    session.shortcut();
+    session.tick();
+    assert_eq!(session.pasted(), 0);
+    session.confirm(1);
+    assert_eq!(session.pasted(), 1);
+
+    let mut session = Session::waiting(app);
+    session.clipboard.set(None, 2, ClipboardText::TooLarge);
+    session.tick();
+    session.sync_is_off(0);
+    session.shortcut();
+    session.tick();
+    assert_eq!(session.pasted(), 0);
+
+    // It counts for the copy that it answers.
+    let mut session = Session::waiting(app);
+    session.sync_is_off(0);
+    assert_eq!(session.pasted(), 0);
+    session.shortcut();
+    assert_eq!(session.pasted(), 1);
 }

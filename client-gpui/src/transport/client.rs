@@ -156,9 +156,15 @@ struct DesktopOutbound {
     controlling: bool,
     clipboard_disabled: bool,
     grant: Option<tokio::sync::watch::Sender<()>>,
+    /// Copied text was discarded, and the UI does not know yet.
+    text_withdrawn: bool,
 }
 
 impl DesktopOutbound {
+    fn withdraw_text(&mut self) {
+        self.text_withdrawn |= self.queue.discard_clipboard_text();
+    }
+
     fn invalidate(&mut self) {
         self.grant = None;
         self.queue.discard_file_clipboard();
@@ -615,7 +621,9 @@ impl HostSessionClient {
                                     }
                                     MessageBody::ControlState(cs) => {
                                         if !cs.active {
-                                            outbound.lock().invalidate();
+                                            let mut out = outbound.lock();
+                                            out.invalidate();
+                                            out.withdraw_text();
                                         }
                                         emit(HostClientEvent::ControlStateChanged(cs)).await;
                                     }
@@ -720,6 +728,16 @@ impl HostSessionClient {
             }
             handle.outbound_notify.notify_one();
         }
+    }
+
+    /// Takes back copied text that has not left yet. Returns whether there was
+    /// any since the last call, also if the Host ended control meanwhile.
+    pub(crate) fn withdraw_clipboard_text(&self) -> bool {
+        self.active.lock().as_ref().is_some_and(|handle| {
+            let mut out = handle.outbound.lock();
+            out.withdraw_text();
+            std::mem::take(&mut out.text_withdrawn)
+        })
     }
 
     pub(crate) fn is_current_session(&self, id: u64) -> bool {
