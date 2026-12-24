@@ -4,6 +4,8 @@ mod gamepad;
 #[cfg(test)]
 mod paste_tests;
 mod preview;
+#[cfg(all(test, target_os = "macos"))]
+mod remote_clipboard_tests;
 use super::preferences::Surface;
 use std::collections::HashMap;
 use std::sync::Arc;
