@@ -302,6 +302,7 @@ fn child() {
 
     access_ends_with_control(&mut app);
     the_host_ends_control_before_the_news_arrives(&mut app);
+    a_copy_right_after_access_returned_is_news(&mut app);
     copies_without_text(&mut app);
     late_answers_that_sync_is_off(&mut app);
 }
@@ -334,6 +335,45 @@ impl Session<'_> {
             read.await.unwrap().unwrap();
         });
         self.begun.extend(first);
+    }
+
+    /// The Host sends this. Returns what the controller has yet to handle.
+    fn network_hears(&mut self, active: bool, reason: &str) -> HostClientEvent {
+        let state = deskpane_protocol::ControlState { active, reason: reason.into() };
+        let message = WireMessage::v1(MessageBody::ControlState(state.clone()));
+        crate::transport::client::shared_runtime().block_on(async {
+            deskpane_protocol::write_message(&mut self.peer, &message).await.unwrap();
+        });
+        loop {
+            if let HostClientEvent::ControlStateChanged(news) = self.events.recv_blocking().unwrap() {
+                assert_eq!(news, state);
+                return HostClientEvent::ControlStateChanged(news);
+            }
+        }
+    }
+
+    fn host_control(&mut self, active: bool, reason: &str) {
+        let news = self.network_hears(active, reason);
+        self.host_says(news);
+    }
+
+    /// The user turns clipboard sync on or off.
+    fn sync(&mut self, enabled: bool) {
+        self.ctrl.update(self.app, |ctrl, _| {
+            ctrl.desktop_access.clipboard = true;
+            ctrl.lifecycle.active_host_id = Some("host".into());
+            ctrl.store_data.hosts = vec![PairedHostRecord {
+                host_id: "host".into(),
+                host_name: "host".into(),
+                address: "fixture".into(),
+                port: 1,
+                cert_fingerprint: "test".into(),
+                auth_token: "test".into(),
+                clipboard_enabled: !enabled,
+                selected_display_id: None,
+            }];
+            ctrl.set_clipboard_sync("host", enabled);
+        });
     }
 
     fn permitted(&self) -> bool {
@@ -456,29 +496,12 @@ fn access_ends_with_control(app: &mut TestAppContext) {
 
 fn the_host_ends_control_before_the_news_arrives(app: &mut TestAppContext) {
     let mut session = Session::waiting(app);
-    let say = |session: &mut Session, active| {
-        let state = deskpane_protocol::ControlState { active, reason: "test".into() };
-        let message = WireMessage::v1(MessageBody::ControlState(state.clone()));
-        crate::transport::client::shared_runtime().block_on(async {
-            deskpane_protocol::write_message(&mut session.peer, &message).await.unwrap();
-        });
-        // The network has it now, but not the controller.
-        loop {
-            match session.events.recv_blocking().unwrap() {
-                HostClientEvent::ControlStateChanged(news) => {
-                    assert_eq!(news, state);
-                    return HostClientEvent::ControlStateChanged(news);
-                }
-                _ => {}
-            }
-        }
-    };
-    let ended = say(&mut session, false);
+    let ended = session.network_hears(false, "test");
     session.clipboard.copy(2, "late");
     session.tick();
     assert!(!session.permitted());
     session.shortcut();
-    let returned = say(&mut session, true);
+    let returned = session.network_hears(true, "test");
     session.clipboard.copy(3, "meanwhile");
     session.tick();
     session.host_says(ended);
@@ -491,6 +514,36 @@ fn the_host_ends_control_before_the_news_arrives(app: &mut TestAppContext) {
     session.pasted();
     assert_eq!(session.texts(), ["A"]);
     session.over(5);
+}
+
+fn a_copy_right_after_access_returned_is_news(app: &mut TestAppContext) {
+    for displays in [false, true] {
+        let mut session = Session::waiting(app);
+        session.confirm(0);
+        assert_eq!(session.pasted(), 1);
+        if displays {
+            session.host_control(false, "display_changed");
+        } else {
+            session.sync(false);
+        }
+        assert!(!session.permitted());
+        session.clipboard.copy(2, "private");
+        session.tick();
+        if displays {
+            session.picture(true);
+        } else {
+            session.sync(true);
+        }
+        assert!(session.permitted());
+        // Before the next tick.
+        session.clipboard.copy(3, "new");
+        session.shortcut();
+        session.tick();
+        assert_eq!(session.pasted(), 0);
+        assert_eq!(session.texts(), ["A", "new"]);
+        session.confirm(1);
+        assert_eq!(session.pasted(), 1);
+    }
 }
 
 fn copies_without_text(app: &mut TestAppContext) {
