@@ -1184,6 +1184,46 @@ message!(deny_terminal,
     "Remove terminal permission",
     "取消终端权限",
     "取消終端機權限");
+message!(gamepad_driver_title,
+    "Virtual gamepad driver",
+    "虚拟手柄驱动",
+    "虛擬手把驅動程式");
+message!(gamepad_install,
+    "Install gamepad driver",
+    "安装手柄驱动",
+    "安裝手把驅動程式");
+message!(gamepad_missing,
+    "Install ViGEmBus on this PC to use a remote gamepad.",
+    "在这台电脑上安装 ViGEmBus 后，即可使用远程手柄。",
+    "在這台電腦上安裝 ViGEmBus 後，即可使用遠端手把。");
+message!(gamepad_install_hint,
+    "DeskPane downloads and verifies ViGEmBus 1.22.0, a discontinued third-party driver. Approve the Windows prompt and finish setup.",
+    "DeskPane 将下载并验证已停止维护的第三方驱动 ViGEmBus 1.22.0。请确认 Windows 管理员提示并完成安装。",
+    "DeskPane 將下載並驗證已停止維護的第三方驅動程式 ViGEmBus 1.22.0。請確認 Windows 系統管理員提示並完成安裝。");
+message!(gamepad_installing,
+    "Setting up ViGEmBus… Follow any prompts from Windows and the installer.",
+    "正在安装 ViGEmBus… 请按 Windows 和安装程序的提示操作。",
+    "正在安裝 ViGEmBus… 請依照 Windows 與安裝程式的提示操作。");
+message!(gamepad_installed,
+    "ViGEmBus is installed. Choose Allow gamepad for a trusted device, then reconnect.",
+    "已安装 ViGEmBus。请为受信任的设备选择「允许手柄」，然后重新连接。",
+    "已安裝 ViGEmBus。請為信任的裝置選擇「允許手把」，然後重新連線。");
+message!(gamepad_restart,
+    "Restart Windows to finish installing ViGEmBus.",
+    "请重启 Windows 以完成 ViGEmBus 安装。",
+    "請重新啟動 Windows 以完成 ViGEmBus 安裝。");
+message!(gamepad_cancelled,
+    "Installation cancelled.",
+    "已取消安装。",
+    "已取消安裝。");
+message!(gamepad_failed,
+    "Could not install ViGEmBus. Check your network and administrator permissions, then try again.",
+    "未能安装 ViGEmBus。请检查网络和管理员权限后重试。",
+    "無法安裝 ViGEmBus。請檢查網路和系統管理員權限後再試一次。");
+message!(gamepad_unknown,
+    "Unable to check whether ViGEmBus is installed.",
+    "无法确认是否已安装 ViGEmBus。",
+    "無法確認是否已安裝 ViGEmBus。");
 message!(allow_gamepad,
     "Allow gamepad",
     "允许手柄",
