@@ -3,7 +3,7 @@ use crate::transport::{BoxFuture, ConnectedTransport, TransportError};
 use deskpane_protocol::{VirtualDisplayRequest, framing::encode_frame};
 use tokio::io::{AsyncReadExt, DuplexStream, duplex};
 
-pub(super) struct Pipe(pub(super) Sender<DuplexStream>);
+pub(crate) struct Pipe(pub(crate) Sender<DuplexStream>);
 
 impl HostTransport for Pipe {
     fn name(&self) -> &'static str {
@@ -28,7 +28,7 @@ impl HostTransport for Pipe {
     }
 }
 
-pub(super) async fn connect(
+pub(crate) async fn connect(
     client: &HostSessionClient,
     peers: &Receiver<DuplexStream>,
     id: &str,

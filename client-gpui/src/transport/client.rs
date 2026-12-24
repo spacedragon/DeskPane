@@ -1022,4 +1022,4 @@ mod file_clipboard;
 mod clipboard_limit;
 
 #[cfg(test)]
-mod shutdown;
+pub(crate) mod shutdown;

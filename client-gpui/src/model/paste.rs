@@ -132,7 +132,7 @@ pub enum Settled {
 pub fn settle(
     input: &mut InputSessionController,
     clip: &mut ClipboardSyncController,
-    local: &mut impl LocalClipboard,
+    local: &mut dyn LocalClipboard,
     lease: &ClipboardLease,
     now: Instant,
 ) -> (Option<Result<WireMessage, TextTooLarge>>, Option<Settled>) {
