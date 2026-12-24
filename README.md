@@ -33,9 +33,15 @@ Each paired device shows **Connected**, **Online** (it answers, but you are not 
 
 ### Desktop previews and connection details
 
-Network video starts when you open a desktop and ends when you leave it. The device page shows the live picture while connected. Otherwise it shows the last picture of the previous session, dimmed and labeled **Last session** with its time. Looking at the page never opens a connection.
+Network video starts when you open a desktop and ends when you leave it. Looking at the device page never opens a connection.
 
-DeskPane keeps one picture per device, at most 960 pixels wide, in `last_pictures` in the client's data folder (`~/.deskpane`, on Windows `%LOCALAPPDATA%\DeskPane\Client`). The folder and its files are readable by your account only. A picture is saved only while the Host confirms that it shows the ordinary desktop: never a lock, login or elevation screen, and never while protected content is masked. Hosts older than this feature cannot confirm it, so no picture appears until they are updated. Removing a device deletes its picture. **Settings → Privacy** turns the feature off and deletes all of them.
+While a network desktop is open, its device page can show a blurred preview. The Host shrinks the desktop to 16 × 10 averaged cells and blurs them before sending. Ordinary text and icons are averaged away, but the rough layout, large shapes and colors remain visible. The session window still shows the normal picture. A local capture card also appears on the device page. That picture stays on this computer and is dimmed, not blurred.
+
+Previews need an updated client and an updated Windows Host. Linux Hosts do not send them. The Host withholds the preview when remote access is off, the pairing is no longer valid, or its checks do not confirm an unlocked desktop without protected content. The preview can also disappear while the desktop is still, because each sample expires after 3 seconds.
+
+The client keeps previews in memory only and shows none after the session. Earlier versions saved one clear picture per device in `last_pictures` in the client's data folder (`~/.deskpane`, on Windows `%LOCALAPPDATA%\DeskPane\Client`). The updated client no longer reads or writes pictures there and deletes the old ones at startup. If a file is locked, it stays on disk while DeskPane retries every 10 seconds and on quitting. Clients that have not been updated can keep their saved pictures and still show the clear picture on the device page.
+
+**Settings → Privacy → Show blurred desktop previews** is on by default. Turning it off hides the preview immediately. Turning it on takes effect with the next connection. It does not change the session window or local capture cards.
 
 Click the signal icon in a session to inspect round-trip time, video rates and, where available, the client's QUIC send losses since the last probe. A still desktop or a picture being repaired does not lower the connection rating. Press Esc to close the details.
 
