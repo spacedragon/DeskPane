@@ -1398,10 +1398,10 @@ impl AppController {
             }
         }
         self.sync_clipboard_access();
-        // 1. Poll local clipboard every 200ms while connected & enabled.
+        // 1. Poll local clipboard every 200ms while the session may use it.
         // Plain-text sync stays intact; when authorized and file URLs are on the
         // pasteboard, also publish file clipboard metadata without dumping files eagerly.
-        if self.clipboard_controller.connected && self.clipboard_controller.enabled {
+        if self.clipboard_lease.permitted() {
             let count = NativeBridge::clipboard_change_count();
             if self.file_clipboard_controller.is_authorized() {
                 if let Some(msg) = self
@@ -1556,7 +1556,7 @@ impl AppController {
                     let (msgs, is_paste) =
                         self.input_controller
                             .handle_key(code, raw.pressed, raw.is_repeat);
-                    if is_paste && self.clipboard_controller.connected && self.clipboard_controller.enabled {
+                    if is_paste && self.clipboard_lease.permitted() {
                         // Sync latest Mac pasteboard immediately before forwarding Ctrl+V!
                         let count = NativeBridge::clipboard_change_count();
                         if let Some(clip_msg) = self
@@ -1908,7 +1908,8 @@ impl AppController {
                 self.sync_native_control_hooks();
             }
             HostClientEvent::ClipboardUpdate(update) => {
-                if !self.desktop_access.clipboard || !self.clipboard_controller.connected {
+                self.sync_clipboard_access();
+                if !self.clipboard_lease.permitted() {
                     return;
                 }
                 if let Some(ack_msg) = self
@@ -3600,8 +3601,13 @@ impl AppController {
             && self.clipboard_controller.enabled
             && self.host_control_enabled
             && self.input_controller.user_control_enabled;
+        let granted_before = self.clipboard_lease.permitted();
         if let Some(access) = self.clipboard_lease.update(permitted, self.input_controller.window_focused) {
             NativeBridge::clipboard_set_access(access);
+            // A copy made while access was withdrawn is never news.
+            if !granted_before {
+                self.clipboard_controller.rebaseline(NativeBridge::clipboard_change_count());
+            }
         }
     }
 

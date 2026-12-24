@@ -659,6 +659,17 @@ impl NativeBridge {
             .is_ok_and(|cstr| unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) != 0 })
     }
 
+    /// For something the user does on this computer, such as copying from a
+    /// terminal. Works without a session. Desktop sync must never use it.
+    pub fn local_clipboard_read_string() -> Option<String> {
+        Self::clipboard_read_string()
+    }
+
+    /// See `local_clipboard_read_string`. False if the copy failed.
+    pub fn local_clipboard_write_string(text: &str) -> bool {
+        Self::clipboard_write_string(text)
+    }
+
     /// Whether text on the clipboard can be read and written here.
     pub fn clipboard_supported() -> bool {
         true

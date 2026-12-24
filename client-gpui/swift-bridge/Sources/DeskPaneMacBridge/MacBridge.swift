@@ -1671,14 +1671,21 @@ public func dp_mac_set_key_capture(
 
 // MARK: - Clipboard & Window Helpers
 
+/// Tests name a private pasteboard, so that they never touch the user's own.
+private let clipboardBoard: NSPasteboard = {
+    guard let name = ProcessInfo.processInfo.environment["DESKPANE_PASTEBOARD"], !name.isEmpty
+    else { return .general }
+    return NSPasteboard(name: .init(name))
+}()
+
 @_cdecl("dp_mac_clipboard_change_count")
 public func dp_mac_clipboard_change_count() -> Int64 {
-    Int64(NSPasteboard.general.changeCount)
+    Int64(clipboardBoard.changeCount)
 }
 
 @_cdecl("dp_mac_clipboard_read_string")
 public func dp_mac_clipboard_read_string() -> UnsafeMutablePointer<CChar>? {
-    let pb = NSPasteboard.general
+    let pb = clipboardBoard
     guard pb.availableType(from: [.fileURL]) == nil,
           let str = pb.string(forType: .string) else { return nil }
     return makeOwnedCString(str)
@@ -1688,14 +1695,14 @@ public func dp_mac_clipboard_read_string() -> UnsafeMutablePointer<CChar>? {
 public func dp_mac_clipboard_write_string(_ textCStr: UnsafePointer<CChar>?) -> UInt8 {
     guard let textCStr else { return 0 }
     let text = String(cString: textCStr)
-    let pb = NSPasteboard.general
+    let pb = clipboardBoard
     pb.clearContents()
     return pb.setString(text, forType: .string) ? 1 : 0
 }
 
 @_cdecl("dp_mac_clipboard_read_file_paths")
 public func dp_mac_clipboard_read_file_paths() -> UnsafeMutablePointer<CChar>? {
-    let pb = NSPasteboard.general
+    let pb = clipboardBoard
     let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
     guard let urls = pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
           !urls.isEmpty
@@ -1723,7 +1730,7 @@ public func dp_mac_clipboard_write_file_paths(_ jsonCStr: UnsafePointer<CChar>?)
         return 0
     }
     let urls: [NSURL] = paths.map { NSURL(fileURLWithPath: $0) }
-    let pb = NSPasteboard.general
+    let pb = clipboardBoard
     pb.clearContents()
     return pb.writeObjects(urls) ? 1 : 0
 }

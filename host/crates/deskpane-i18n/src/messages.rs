@@ -2100,6 +2100,10 @@ message!(copied,
     "Selection copied",
     "已复制选中内容",
     "已複製選取的內容");
+message!(copy_failed,
+    "Could not copy to this computer's clipboard",
+    "无法复制到本机剪贴板",
+    "無法複製到本機剪貼簿");
 message!(select_first,
     "Drag to select text first",
     "请先拖动鼠标选择要复制的内容",

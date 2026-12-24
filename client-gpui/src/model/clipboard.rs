@@ -42,8 +42,12 @@ impl ClipboardLease {
         self.generation
     }
 
+    pub fn permitted(&self) -> bool {
+        self.access != ClipboardAccess::Off
+    }
+
     pub fn holds(&self, generation: u64) -> bool {
-        self.access != ClipboardAccess::Off && generation == self.generation
+        self.permitted() && generation == self.generation
     }
 }
 
@@ -90,6 +94,12 @@ impl ClipboardSyncController {
         if !connected {
             self.last_confirmed_host_seq = 0;
         }
+    }
+
+    /// Whatever is on the clipboard now is old news.
+    pub fn rebaseline(&mut self, current_change_count: i64) {
+        self.last_observed_change_count = current_change_count;
+        self.suppressed_change_count = None;
     }
 
     pub fn set_enabled(&mut self, enabled: bool, current_change_count: i64) -> Option<WireMessage> {
@@ -237,6 +247,27 @@ mod tests {
         assert_eq!(lease.update(true, true), None);
         assert!(!lease.holds(started), "late work must not land in a new session");
         assert!(lease.holds(lease.generation()));
+    }
+
+    #[test]
+    fn a_copy_syncs_after_losing_focus_but_not_after_losing_permission() {
+        let mut lease = ClipboardLease::default();
+        let mut clip = ClipboardSyncController::new("client".into(), 0);
+        clip.set_session_connected(true, true, 0);
+        let mut enter = |clip: &mut ClipboardSyncController, permitted, focused, count| {
+            let before = lease.permitted();
+            if lease.update(permitted, focused).is_some() && !before {
+                clip.rebaseline(count);
+            }
+        };
+        enter(&mut clip, true, true, 0);
+        enter(&mut clip, true, false, 1);
+        enter(&mut clip, true, true, 1);
+        assert!(clip.poll_local_change(1, || Some("from another window".into())).is_some());
+        enter(&mut clip, false, true, 1);
+        enter(&mut clip, true, true, 2);
+        assert!(clip.poll_local_change(2, || panic!("read a private copy")).is_none());
+        assert!(clip.poll_local_change(3, || Some("new".into())).is_some());
     }
 
     #[test]

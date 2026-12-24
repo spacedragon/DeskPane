@@ -241,6 +241,17 @@ impl NativeBridge {
         false
     }
 
+    /// For something the user does on this computer, such as copying from a
+    /// terminal. Works without a session. Desktop sync must never use it.
+    pub fn local_clipboard_read_string() -> Option<String> {
+        None
+    }
+
+    /// See `local_clipboard_read_string`. False if the copy failed.
+    pub fn local_clipboard_write_string(_text: &str) -> bool {
+        false
+    }
+
     /// Whether text on the clipboard can be read and written here.
     pub fn clipboard_supported() -> bool {
         false

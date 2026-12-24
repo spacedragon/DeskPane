@@ -42,17 +42,22 @@ pub use native::{NativeBridge, PixelBuffer, PreparedImage, SendablePixelBuffer, 
 
 /// What the session may do with the local clipboard right now.
 ///
-/// Reads return nothing and writes fail unless `Active`. Leaving `Active`
-/// drops everything that was read. Some platforms ignore this, because their
-/// clipboard is always available.
+/// While `Off`, the shared controller does not touch the clipboard, and the
+/// platform refuses as well: reads return nothing and writes fail. Entering
+/// `Off` drops everything that was read.
+///
+/// This only governs desktop sync. What the user copies or pastes on this
+/// computer goes through `local_clipboard_read_string` and its counterpart.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardAccess {
     /// No session, no permission or no control. What is on the clipboard when
     /// access starts again is the new baseline, never news.
     #[default]
     Off,
-    /// Still permitted, but the window lost focus. A copy made meanwhile must
-    /// raise the change count on return. An unchanged clipboard must not.
+    /// Still permitted, but the window lost focus. Where the clipboard stays
+    /// available, sync continues: people switch to another window to paste
+    /// what they just copied. Otherwise a copy made meanwhile must raise the
+    /// change count on return, and an unchanged clipboard must not.
     Paused,
     Active,
 }
