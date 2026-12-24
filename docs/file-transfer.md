@@ -41,7 +41,7 @@ Files and folders can be dragged from Finder to a Host. Dragging copies: sources
 | **Elsewhere in the file transfer window** | The window asks for a remote folder, as above. |
 
 - The Host does not report which folder or window lies under the pointer, so DeskPane never guesses a target from the drop position on the picture. A file drag is not forwarded as remote mouse input.
-- Without permission or a connection, dropped files stay in the window as a pending choice. After access is granted, reconnect and confirm the folder.
+- Without permission or a connection, dropped files stay in the window as a pending choice. After access is granted, reconnect and confirm the folder. Further drops join the pending ones.
 - Dragging remote files to this computer is not available. Use **Download**. Single application windows do not exist in DeskPane yet, so they cannot accept drops.
 - Windows and Linux clients share this window code. Dropping on them has not been tested on a real desktop.
 

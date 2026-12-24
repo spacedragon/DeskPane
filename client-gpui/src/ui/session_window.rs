@@ -85,12 +85,19 @@ mod corner;
 
 const FILE_DROP_GROUP: &str = "session-canvas";
 
-/// Accepts files from this computer without forwarding the drag as remote input.
+/// Accepts files from this computer. GPUI reports their drag as a pressed mouse,
+/// which must not reach `on_move` and become remote input.
 fn accept_files<V: 'static>(
     canvas: Stateful<Div>,
     cx: &Context<V>,
+    on_move: fn(&mut V, &MouseMoveEvent, &mut Window, &mut Context<V>),
     accept: fn(&mut V, Vec<std::path::PathBuf>, &mut Context<V>),
 ) -> Stateful<Div> {
+    let canvas = canvas.on_mouse_move(cx.listener(move |view, ev, window, cx| {
+        if !cx.has_active_drag() {
+            on_move(view, ev, window, cx);
+        }
+    }));
     canvas.on_drop(cx.listener(move |view, files: &ExternalPaths, _, cx| {
         accept(view, files.paths().to_vec(), cx);
     }))
@@ -374,10 +381,6 @@ impl SessionWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // GPUI reports a file drag as a pressed mouse. It is not remote input.
-        if cx.has_active_drag() {
-            return;
-        }
         let titlebar_vis = self
             .controller
             .read(cx)
@@ -2255,7 +2258,6 @@ impl Render for SessionWindowView {
                             .id("session-input")
                             .absolute()
                             .inset_0()
-                            .on_mouse_move(cx.listener(Self::handle_canvas_mouse_move))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(Self::handle_canvas_mouse_down),
@@ -2288,7 +2290,7 @@ impl Render for SessionWindowView {
                             })
                             .on_scroll(cx.listener(Self::handle_canvas_scroll))
                             .map(|canvas| {
-                                accept_files(canvas, cx, |this, paths, cx| {
+                                accept_files(canvas, cx, Self::handle_canvas_mouse_move, |this, paths, cx| {
                                     this.controller.update(cx, |ctrl, cx| {
                                         ctrl.drop_files_on_desktop(paths, cx);
                                     });

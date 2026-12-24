@@ -380,6 +380,7 @@ impl FileTransferWorkspaceView {
             FileTransferClientEvent::Disconnected { reason, code, .. } => {
                 self.picker.advance();
                 self.pending_conflicts.clear();
+                self.interrupt();
                 self.status = match code {
                     Some(ErrorCode::FileTransferPermissionDenied) => {
                         ConnectionStatus::PermissionDenied
@@ -391,16 +392,29 @@ impl FileTransferWorkspaceView {
         }
     }
 
-    fn reconnect(&mut self, cx: &mut Context<Self>) {
-        self.picker.advance();
-        self.pending_conflicts.clear();
-        // The old connection ends without reporting its transfers.
+    /// Ends transfers that a lost or replaced connection can no longer report,
+    /// including commands that it never read.
+    fn interrupt(&mut self) {
         for rec in &mut self.transfers {
             if matches!(rec.status, TransferStatus::Running | TransferStatus::Resuming) {
                 rec.status = TransferStatus::Failed(tr::ft_disconnected().into());
                 rec.resumable = true;
             }
         }
+    }
+
+    /// The connection refuses commands only once it has ended.
+    fn start(&mut self, cmd: FileTransferCommand, cx: &mut Context<Self>) {
+        if !self.connection.send(cmd) {
+            self.interrupt();
+        }
+        cx.notify();
+    }
+
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        self.picker.advance();
+        self.pending_conflicts.clear();
+        self.interrupt();
         self.status = ConnectionStatus::Connecting;
         self.error_banner = None;
         let hint = (!self.current_remote_dir.is_empty()).then(|| self.current_remote_dir.clone());
@@ -495,10 +509,12 @@ impl FileTransferWorkspaceView {
     /// Holds dropped files until the user confirms a remote folder. Nothing about
     /// them, not even a name, leaves this computer before that.
     pub fn offer_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if !paths.is_empty() {
-            self.dropped = paths;
-            cx.notify();
+        for path in paths {
+            if !self.dropped.contains(&path) {
+                self.dropped.push(path);
+            }
         }
+        cx.notify();
     }
 
     /// Files dropped on a remote folder shown in the list.
@@ -558,14 +574,13 @@ impl FileTransferWorkspaceView {
                 conflict_policy: self.conflict_policy,
             },
         );
-        self.connection.send(FileTransferCommand::Upload {
+        self.start(FileTransferCommand::Upload {
             transfer_id,
             local_sources: sources,
             remote_dest_dir: dir,
             conflict_policy: self.conflict_policy,
             resume_token: Some(resume_token),
-        });
-        cx.notify();
+        }, cx);
     }
 
     fn start_download(&mut self, remote_path: String, cx: &mut Context<Self>) {
@@ -599,14 +614,13 @@ impl FileTransferWorkspaceView {
                 conflict_policy: self.conflict_policy,
             },
         );
-        self.connection.send(FileTransferCommand::Download {
+        self.start(FileTransferCommand::Download {
             transfer_id,
             remote_source_path: remote_path,
             local_dest_dir: self.local_download_dir.clone(),
             conflict_policy: self.conflict_policy,
             resume_token: Some(resume_token),
-        });
-        cx.notify();
+        }, cx);
     }
 
     fn resume_transfer(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -642,8 +656,7 @@ impl FileTransferWorkspaceView {
                 }
             }
         };
-        self.connection.send(cmd);
-        cx.notify();
+        self.start(cmd, cx);
     }
 
     fn cancel_transfer(&mut self, transfer_id: String, cx: &mut Context<Self>) {

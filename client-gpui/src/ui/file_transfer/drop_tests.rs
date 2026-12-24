@@ -16,9 +16,9 @@ use super::*;
 use crate::transport::TlsTcpTransport;
 
 struct Host {
-    tokio: tokio::runtime::Runtime,
+    tokio: Option<tokio::runtime::Runtime>,
     runtime: Arc<HostRuntime>,
-    server: Option<RunningHostServer>,
+    _server: RunningHostServer,
     files: TempDir,
     record: PairedHostRecord,
     _state: TempDir,
@@ -60,11 +60,11 @@ impl Host {
             clipboard_enabled: false,
             selected_display_id: None,
         };
-        Self { tokio, runtime, server: Some(server), files, record, _state: state_dir }
+        Self { tokio: Some(tokio), runtime, _server: server, files, record, _state: state_dir }
     }
 
     fn allow(&self, enabled: bool) {
-        self.tokio.block_on(self.runtime.set_file_transfer_enabled("mac", enabled)).unwrap();
+        self.tokio.as_ref().unwrap().block_on(self.runtime.set_file_transfer_enabled("mac", enabled)).unwrap();
     }
 
     fn names(&self) -> Vec<String> {
@@ -238,7 +238,7 @@ fn interrupted(
     after: impl FnOnce(&Host, &View, &mut VisualTestContext, &[u8]),
 ) {
     let mut host = Host::start(true);
-    let big: Vec<u8> = (0..24 * 1024 * 1024u32).map(|n| (n % 251) as u8).collect();
+    let big: Vec<u8> = (0..64 * 1024 * 1024u32).map(|n| (n % 251) as u8).collect();
     let local = tempfile::tempdir().unwrap();
     let folder = local.path().join("docs");
     fs::create_dir(&folder).unwrap();
@@ -250,7 +250,13 @@ fn interrupted(
     });
     view.update(cx, |v, cx| v.offer_dropped(vec![folder.clone()], cx));
     view.update(cx, |v, cx| v.send_dropped(v.current_remote_dir.clone(), cx));
-    wait(&view, cx, "progress", |v| v.transfers[0].bytes_transferred > 0);
+    // Wait for data on the Host, not only in the send queue.
+    wait(&view, cx, "checkpoint", |_| {
+        let size = |e: fs::DirEntry| e.metadata().map_or(0, |m| m.len());
+        let entries: Vec<_> = fs::read_dir(host.files.path()).unwrap().flatten().collect();
+        let has = |suffix: &str| entries.iter().any(|e| e.path().extension().is_some_and(|x| x == suffix));
+        has("meta") && entries.into_iter().any(|e| e.path().extension().is_some_and(|x| x == "part") && size(e) > 0)
+    });
     stop(&mut host, &view, cx);
     wait(&view, cx, "end", |v| v.transfers[0].status != TransferStatus::Running);
     assert!(!host.files.path().join("docs/big").exists());
@@ -306,9 +312,15 @@ fn a_dropped_upload_resumes_after_a_reconnect_and_arrives_intact() {
             wait(view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
             view.update(cx, |v, cx| {
                 assert!(v.transfers[0].resumable);
+                v.transfers[0].bytes_transferred = 0;
                 v.resume_transfer(0, cx);
             });
-            wait(view, cx, "resume", |v| completed(v) == 1);
+            // Progress from byte zero would report Running instead.
+            wait(view, cx, "resumed offset", |v| {
+                let t = &v.transfers[0];
+                t.status == TransferStatus::Resuming && t.bytes_transferred > 0
+            });
+            wait(view, cx, "completion", |v| completed(v) == 1);
             assert_eq!(fs::read(host.files.path().join("docs/big")).unwrap(), big);
             assert!(!partials(host));
         },
@@ -319,10 +331,38 @@ fn a_dropped_upload_resumes_after_a_reconnect_and_arrives_intact() {
 fn losing_the_host_fails_a_dropped_upload() {
     interrupted(
         |host, view, cx| {
-            host.tokio.block_on(host.server.take().unwrap().shutdown());
-            host.runtime.file_transfers.close_all();
-            wait(view, cx, "loss", |v| v.status != ConnectionStatus::Connected);
+            // Drops every task and socket, as when the Host process dies.
+            host.tokio.take().unwrap().shutdown_background();
+            wait(view, cx, "loss", |v| matches!(v.status, ConnectionStatus::Disconnected(_)));
         },
         |_, view, cx, _| view.read_with(cx, |v, _| assert!(v.transfers[0].resumable)),
     );
+}
+
+#[test]
+fn a_send_that_the_connection_never_read_ends_and_can_be_resumed() {
+    let host = Host::start(true);
+    let local = tempfile::tempdir().unwrap();
+    let files = ["a.txt", "b.txt"].map(|name| local.path().join(name));
+    files.iter().for_each(|f| fs::write(f, "mine").unwrap());
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&host, &mut app);
+    wait(&view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
+    view.update(cx, |v, cx| {
+        // A second drop joins the first. Dropping the same file twice sends it once.
+        v.offer_dropped(vec![files[0].clone()], cx);
+        v.offer_dropped(files.to_vec(), cx);
+        assert_eq!(v.dropped, files);
+        // The view still shows the connection that has just ended.
+        v.connection.close();
+        v.send_dropped(v.current_remote_dir.clone(), cx);
+        assert!(matches!(v.transfers[0].status, TransferStatus::Failed(_)));
+        assert!(v.transfers[0].resumable);
+        v.reconnect(cx);
+    });
+    wait(&view, cx, "reconnection", |v| v.status == ConnectionStatus::Connected);
+    assert!(host.names().is_empty());
+    view.update(cx, |v, cx| v.resume_transfer(0, cx));
+    wait(&view, cx, "upload", |v| completed(v) == 1);
+    assert_eq!(host.names(), ["a.txt", "b.txt"]);
 }

@@ -349,7 +349,12 @@ fn files_over_the_picture_show_the_hint_and_never_become_remote_input() {
                 .group(super::FILE_DROP_GROUP)
                 .relative()
                 .size_full()
-                .child(super::accept_files(canvas, cx, |p, paths, _| p.dropped = paths))
+                .child(super::accept_files(
+                    canvas,
+                    cx,
+                    |p, _, _, _| p.forwarded += 1,
+                    |p, paths, _| p.dropped = paths,
+                ))
                 .child(super::file_drop_hint(self.hint.marker()))
         }
     }
@@ -382,4 +387,7 @@ fn files_over_the_picture_show_the_hint_and_never_become_remote_input() {
         assert_eq!(p.dropped, [file.clone()]);
         assert_eq!(p.forwarded, 0);
     });
+    // Ordinary input works again after the drop.
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    view.read_with(cx, |p, _| assert_eq!(p.forwarded, 1));
 }
