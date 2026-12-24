@@ -15,6 +15,7 @@ use std::{
 };
 
 use async_channel::Receiver;
+use deskpane_host::clipboard_image::{EncodedImage, ImageError};
 use deskpane_protocol::VideoCodec;
 use gpui_d3d11::video::VideoFrame;
 use parking_lot::Mutex;
@@ -23,6 +24,9 @@ use super::*;
 
 pub type PixelBuffer = Arc<VideoFrame>;
 pub struct SendablePixelBuffer(pub PixelBuffer);
+
+/// An image in the form that the local clipboard takes.
+pub type PreparedImage = EncodedImage;
 
 /// QueryPerformanceCounter in nanoseconds. WASAPI and the renderer report
 /// times on the same clock.
@@ -253,8 +257,37 @@ impl NativeBridge {
         clipboard::read()
     }
 
-    pub fn clipboard_write_string(text: &str) {
-        clipboard::write(text);
+    pub fn clipboard_write_string(text: &str) -> bool {
+        clipboard::write(text)
+    }
+
+    /// Whether text on the clipboard can be read and written here.
+    pub fn clipboard_supported() -> bool {
+        true
+    }
+
+    pub fn clipboard_set_access(_access: super::ClipboardAccess) {}
+
+    /// Independent of `clipboard_supported`, which covers text.
+    pub fn clipboard_image_supported() -> bool {
+        false
+    }
+
+    /// Takes the raw bytes. Nothing if the clipboard also has text or files.
+    pub fn clipboard_read_image() -> Option<super::PendingImage> {
+        None
+    }
+
+    /// Verifies and converts. Slow, so call it on a worker.
+    pub fn clipboard_prepare_image(image: EncodedImage) -> Result<PreparedImage, ImageError> {
+        image.decode()?;
+        Ok(image)
+    }
+
+    /// Writes only while the change count is still `expected`, and returns
+    /// the new one. Otherwise a newer copy stays on the clipboard.
+    pub fn clipboard_write_image(_image: PreparedImage, _expected: i64) -> Option<i64> {
+        None
     }
 
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {

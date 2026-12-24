@@ -274,6 +274,14 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
   - `file_clipboard_update` / `file_clipboard_ack` carry item metadata (`update_id`, `item_id`, name, `is_dir`, `size_bytes`) without exposing raw Host paths. Plain-text `clipboard_update` continues unchanged.
   - Only exchanged when both `clipboard_enabled` and `file_transfer_enabled` (plus `control_enabled` and ordinary desktop state) hold.
   - `file_clipboard_fetch` pulls offered clipboard items over an authorized `file_transfer` session.
+- **Image Clipboard** (optional capability `clipboard_image`, absent means `false`):
+  - Needs clipboard permission and control, but not file transfer permission. It is negotiated separately from `clipboard_text`. Neither side sends any message below before both have announced the capability.
+  - `clipboard_image_state` with `{ revision, enabled }` works like `file_clipboard_state` and uses the same revision.
+  - `clipboard_image_offer` announces a copy: `update_id`, `source_device_id`, `host_seq` (set by the Host, from the same sequence as `clipboard_update`), `width`, `height`, `size_bytes`, `sha256`. The control stream never carries pixels.
+  - `clipboard_image_ack` answers with `update_id`, `host_seq`, `stage` and an optional `reason`. The Host sends `accepted` when it expects the upload. Either side sends `applied` once the image is on its clipboard, or `rejected`.
+  - Each image uses its own authenticated connection at `FILE_STREAM_PRIORITY`: `hello.session = { "kind": "clipboard_image", "update_id", "direction": "upload" | "download" }`, seen from the client. After `welcome` the sender writes exactly `size_bytes` bytes of PNG. The Host only accepts an `update_id` that the running desktop session of the same client registered.
+  - Limits: 32 MiB encoded, 33,177,600 pixels, 16,384 pixels per side.
+  - A newer copy of any kind, lost control, withdrawn permission or a disconnect cancels an image that is still under way.
 - **Traffic Priority & Dynamic Pacing**:
   - QUIC stream priority order: `CONTROL_STREAM_PRIORITY (10) > VIDEO_KEYFRAME_STREAM_PRIORITY (5) > VIDEO_STREAM_PRIORITY (0) > FILE_STREAM_PRIORITY (-10)`.
   - Outbound control queue priority order: `Control` (including `file_transfer_cancel`) > `Input` > `Clipboard` > `FileTransfer`.

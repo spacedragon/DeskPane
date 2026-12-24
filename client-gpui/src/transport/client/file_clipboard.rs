@@ -342,6 +342,36 @@ async fn exercise(managed: bool) {
     );
 }
 
+#[tokio::test]
+async fn no_clipboard_capability_without_a_local_clipboard() {
+    let root = tempfile::tempdir().unwrap();
+    let store = HostStore::new(root.path()).unwrap();
+    let state = store.load_state().unwrap();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
+    for supported in [false, true] {
+        let (tx, wire) = async_channel::unbounded();
+        let (client, _events) = HostSessionClient::new(Arc::new(Loopback(tx, runtime.clone())));
+        client.set_local_clipboard(supported);
+        let record = PairedHostRecord {
+            host_id: "example".into(),
+            host_name: "example".into(),
+            address: "loopback".into(),
+            port: 1,
+            cert_fingerprint: "test".into(),
+            auth_token: "test".into(),
+            clipboard_enabled: true,
+            selected_display_id: None,
+        };
+        client.connect(record, "fixture".into(), "fixture".into());
+        let hello = tokio::time::timeout(Duration::from_secs(5), wire.recv()).await.unwrap();
+        let Ok(MessageBody::Hello(hello)) = hello else { panic!("missing hello") };
+        let caps = hello.capabilities;
+        assert_eq!((caps.clipboard_text, caps.file_clipboard_state), (supported, supported));
+        assert!(!caps.clipboard_image && caps.keyboard && caps.file_transfer);
+    }
+}
+
 #[test]
 fn queue_drops_unconfirmed_and_superseded_offers() {
     let mut q = super::DesktopOutbound::default();

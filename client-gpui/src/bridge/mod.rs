@@ -38,7 +38,32 @@ mod headless;
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 use headless as native;
 
-pub use native::{NativeBridge, PixelBuffer, SendablePixelBuffer, display};
+pub use native::{NativeBridge, PixelBuffer, PreparedImage, SendablePixelBuffer, display};
+
+/// What the session may do with the local clipboard right now.
+///
+/// Reads return nothing and writes fail unless `Active`. Leaving `Active`
+/// drops everything that was read. Some platforms ignore this, because their
+/// clipboard is always available.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardAccess {
+    /// No session, no permission or no control. What is on the clipboard when
+    /// access starts again is the new baseline, never news.
+    #[default]
+    Off,
+    /// Still permitted, but the window lost focus. A copy made meanwhile must
+    /// raise the change count on return. An unchanged clipboard must not.
+    Paused,
+    Active,
+}
+
+/// Bytes taken from the clipboard. Call it on a worker to get the pixels.
+pub type PendingImage = Box<
+    dyn FnOnce() -> Result<
+            deskpane_host::clipboard_image::ClipboardImage,
+            deskpane_host::clipboard_image::ImageError,
+        > + Send,
+>;
 
 pub struct IncomingFrame {
     pub stream_id: u16,

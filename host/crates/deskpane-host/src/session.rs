@@ -788,6 +788,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(
                     deskpane_protocol::SessionRequest::Terminal { .. }
                         | deskpane_protocol::SessionRequest::FileTransfer { .. }
+                        | deskpane_protocol::SessionRequest::ClipboardImage { .. }
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
@@ -1190,6 +1191,16 @@ async fn handle_control_session<S>(
         return;
     }
 
+    // Never offered yet, and it must not fall through to the desktop.
+    if let Some(deskpane_protocol::SessionRequest::ClipboardImage { .. }) = hello.session {
+        let _ = write_message(stream, &WireMessage::v1(MessageBody::Error(ErrorMessage {
+            code: ErrorCode::Unsupported,
+            message: "clipboard images are not available".into(),
+            fatal: true,
+        }))).await;
+        return;
+    }
+
     if runtime.terminal_only {
         let _ = write_message(stream, &WireMessage::v1(MessageBody::Error(ErrorMessage {
             code: ErrorCode::Unauthorized,
@@ -1464,6 +1475,7 @@ async fn handle_control_session<S>(
         file_transfer: false,
         file_clipboard: file_state || legacy_files,
         file_clipboard_state: file_state,
+        clipboard_image: false,
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),

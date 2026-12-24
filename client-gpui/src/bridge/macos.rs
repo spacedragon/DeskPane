@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_channel::Receiver;
+use deskpane_host::clipboard_image::{EncodedImage, ImageError};
 use deskpane_protocol::VideoCodec;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
@@ -14,6 +15,9 @@ use super::*;
 use crate::model::input::map_mac_keycode;
 
 pub type PixelBuffer = CFRetained<CVPixelBuffer>;
+
+/// An image in the form that the local clipboard takes.
+pub type PreparedImage = EncodedImage;
 
 /// Thread-safe retained `CVPixelBuffer` wrapper (CFRetain/CFRelease are thread-safe).
 pub struct SendablePixelBuffer(pub PixelBuffer);
@@ -139,7 +143,7 @@ unsafe extern "C" {
 
     fn dp_mac_clipboard_change_count() -> i64;
     fn dp_mac_clipboard_read_string() -> *mut c_char;
-    fn dp_mac_clipboard_write_string(text: *const c_char);
+    fn dp_mac_clipboard_write_string(text: *const c_char) -> u8;
     fn dp_mac_clipboard_read_file_paths() -> *mut c_char;
     fn dp_mac_clipboard_write_file_paths(json: *const c_char) -> u8;
     fn dp_mac_pick_local_paths(directories: u8, multiple: u8, title: *const c_char) -> *mut c_char;
@@ -650,10 +654,38 @@ impl NativeBridge {
         take_owned_cstring(raw)
     }
 
-    pub fn clipboard_write_string(text: &str) {
-        if let Ok(cstr) = CString::new(text) {
-            unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) };
-        }
+    pub fn clipboard_write_string(text: &str) -> bool {
+        CString::new(text)
+            .is_ok_and(|cstr| unsafe { dp_mac_clipboard_write_string(cstr.as_ptr()) != 0 })
+    }
+
+    /// Whether text on the clipboard can be read and written here.
+    pub fn clipboard_supported() -> bool {
+        true
+    }
+
+    pub fn clipboard_set_access(_access: super::ClipboardAccess) {}
+
+    /// Independent of `clipboard_supported`, which covers text.
+    pub fn clipboard_image_supported() -> bool {
+        false
+    }
+
+    /// Takes the raw bytes. Nothing if the clipboard also has text or files.
+    pub fn clipboard_read_image() -> Option<super::PendingImage> {
+        None
+    }
+
+    /// Verifies and converts. Slow, so call it on a worker.
+    pub fn clipboard_prepare_image(image: EncodedImage) -> Result<PreparedImage, ImageError> {
+        image.decode()?;
+        Ok(image)
+    }
+
+    /// Writes only while the change count is still `expected`, and returns
+    /// the new one. Otherwise a newer copy stays on the clipboard.
+    pub fn clipboard_write_image(_image: PreparedImage, _expected: i64) -> Option<i64> {
+        None
     }
 
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {

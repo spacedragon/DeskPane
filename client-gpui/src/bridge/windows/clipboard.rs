@@ -81,22 +81,21 @@ pub fn read() -> Option<String> {
     }
 }
 
-pub fn write(text: &str) {
+pub fn write(text: &str) -> bool {
     if let Some(path) = private() {
-        let _ = std::fs::write(path, text);
-        return;
+        return std::fs::write(path, text).is_ok();
     }
     let words: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let Some(_open) = Open::new() else {
         tracing::warn!("clipboard is busy");
-        return;
+        return false;
     };
     unsafe {
         if EmptyClipboard().is_err() {
-            return;
+            return false;
         }
         let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, words.len() * 2) else {
-            return;
+            return false;
         };
         let start = GlobalLock(memory).cast::<u16>();
         if !start.is_null() {
@@ -104,10 +103,11 @@ pub fn write(text: &str) {
             let _ = GlobalUnlock(memory);
             // Ownership moves to the system only on success.
             if SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(memory.0))).is_ok() {
-                return;
+                return true;
             }
         }
         let _ = GlobalFree(Some(memory));
+        false
     }
 }
 

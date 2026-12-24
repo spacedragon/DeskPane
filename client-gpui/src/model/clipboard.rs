@@ -6,6 +6,47 @@ use deskpane_protocol::{
 };
 use uuid::Uuid;
 
+use crate::bridge::ClipboardAccess;
+
+/// Tracks the session's right to use the local clipboard.
+///
+/// Slow work, such as converting an image, keeps the `generation` it started
+/// with. The result counts only while that generation still holds. Losing
+/// focus keeps it. Any loss of permission ends it for good, also when
+/// permission returns before the work is done.
+#[derive(Debug, Default)]
+pub struct ClipboardLease {
+    access: ClipboardAccess,
+    generation: u64,
+}
+
+impl ClipboardLease {
+    /// Returns the new access if the platform must hear about it.
+    pub fn update(&mut self, permitted: bool, focused: bool) -> Option<ClipboardAccess> {
+        let next = match (permitted, focused) {
+            (false, _) => ClipboardAccess::Off,
+            (true, true) => ClipboardAccess::Active,
+            (true, false) => ClipboardAccess::Paused,
+        };
+        if next == self.access {
+            return None;
+        }
+        if next == ClipboardAccess::Off {
+            self.generation += 1;
+        }
+        self.access = next;
+        Some(next)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn holds(&self, generation: u64) -> bool {
+        self.access != ClipboardAccess::Off && generation == self.generation
+    }
+}
+
 /// Bidirectional plain-text clipboard sync state machine (matches Swift `ClipboardSyncManager`).
 #[derive(Debug)]
 pub struct ClipboardSyncController {
@@ -97,14 +138,15 @@ impl ClipboardSyncController {
             text,
         };
         self.pending_ack_update_id = Some(update.update_id.clone());
-        self.last_synced_at = Some(Instant::now());
         Some(WireMessage::v1(MessageBody::ClipboardUpdate(update)))
     }
 
+    /// `write_text` returns the new change count, or nothing if it failed. A
+    /// failed write is never confirmed and leaves the baseline alone.
     pub fn handle_remote_update(
         &mut self,
         update: &ClipboardUpdate,
-        write_text: impl FnOnce(&str) -> i64,
+        write_text: impl FnOnce(&str) -> Option<i64>,
     ) -> Option<WireMessage> {
         let seq = update.host_seq.unwrap_or(0);
         let ack = if !self.enabled {
@@ -136,10 +178,12 @@ impl ClipboardSyncController {
                 reason: Some("stale_sequence".to_string()),
             }
         } else {
+            let Some(new_count) = write_text(&update.text) else {
+                return None;
+            };
             if seq > 0 {
                 self.last_confirmed_host_seq = seq;
             }
-            let new_count = write_text(&update.text);
             self.suppressed_change_count = Some(new_count);
             self.last_observed_change_count = new_count;
             self.last_synced_at = Some(Instant::now());
@@ -164,7 +208,52 @@ impl ClipboardSyncController {
         }
         if self.pending_ack_update_id.as_deref() == Some(ack.update_id.as_str()) {
             self.pending_ack_update_id = None;
-            self.last_synced_at = Some(Instant::now());
+            if ack.applied {
+                self.last_synced_at = Some(Instant::now());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ClipboardAccess::*;
+
+    #[test]
+    fn permission_lost_and_regained_while_unfocused_starts_over() {
+        let mut lease = ClipboardLease::default();
+        assert_eq!(lease.update(false, true), None);
+        assert_eq!(lease.update(true, true), Some(Active));
+        let started = lease.generation();
+        assert_eq!(lease.update(true, false), Some(Paused));
+        assert!(lease.holds(started), "losing focus alone keeps the work");
+        // The platform must see both steps, or it would report the copy made
+        // while access was withdrawn.
+        assert_eq!(lease.update(false, false), Some(Off));
+        assert!(!lease.holds(started) && !lease.holds(lease.generation()));
+        assert_eq!(lease.update(true, false), Some(Paused));
+        assert_eq!(lease.update(true, true), Some(Active));
+        assert_eq!(lease.update(true, true), None);
+        assert!(!lease.holds(started), "late work must not land in a new session");
+        assert!(lease.holds(lease.generation()));
+    }
+
+    #[test]
+    fn only_a_confirmed_write_counts_as_synced() {
+        let mut clip = ClipboardSyncController::new("client".into(), 0);
+        clip.set_session_connected(true, true, 0);
+        for applied in [false, true] {
+            let sent = clip.poll_local_change(i64::from(applied) + 1, || Some("text".into()));
+            let Some(MessageBody::ClipboardUpdate(sent)) = sent.map(|m| m.body) else { panic!() };
+            assert!(clip.last_synced_at.is_none());
+            clip.handle_host_ack(&ClipboardAck {
+                update_id: sent.update_id,
+                host_seq: 1,
+                applied,
+                reason: None,
+            });
+            assert_eq!(clip.last_synced_at.is_some(), applied);
         }
     }
 }

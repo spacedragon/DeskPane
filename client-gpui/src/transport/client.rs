@@ -1,5 +1,5 @@
 use deskpane_i18n as tr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -213,6 +213,8 @@ pub struct HostSessionClient {
     pair_task: Mutex<Option<tokio::task::AbortHandle>>,
     active: Mutex<Option<ActiveSessionHandle>>,
     media_bridge: Mutex<Option<Arc<NativeBridge>>>,
+    /// Whether text on the local clipboard can be used at all.
+    local_clipboard: AtomicBool,
     session_seq: AtomicU64,
     active_session_id: Arc<AtomicU64>,
 }
@@ -227,6 +229,7 @@ impl HostSessionClient {
                 pair_task: Mutex::new(None),
                 active: Mutex::new(None),
                 media_bridge: Mutex::new(None),
+                local_clipboard: AtomicBool::new(true),
                 session_seq: AtomicU64::new(0),
                 active_session_id: Arc::new(AtomicU64::new(0)),
             },
@@ -241,6 +244,12 @@ impl HostSessionClient {
 
     pub fn set_media_bridge(&self, bridge: Arc<NativeBridge>) {
         *self.media_bridge.lock() = Some(bridge);
+    }
+
+    /// Applies to later connections. Without it the client offers no
+    /// clipboard capability, neither for text nor for files or images.
+    pub fn set_local_clipboard(&self, supported: bool) {
+        self.local_clipboard.store(supported, Ordering::SeqCst);
     }
 
     pub fn with_default_tls() -> (Self, Receiver<HostClientEvent>) {
@@ -274,6 +283,7 @@ impl HostSessionClient {
         let event_tx = self.event_tx.clone();
         let active_session_id = self.active_session_id.clone();
         let media_bridge = self.media_bridge.lock().clone();
+        let local_clipboard = self.local_clipboard.load(Ordering::SeqCst);
 
         shared_runtime().spawn(async move {
             let _revoke = RevokeOnDrop(outbound.clone());
@@ -361,7 +371,8 @@ impl HostSessionClient {
             capabilities.control_state = true;
             capabilities.file_transfer = true;
             // Legacy Hosts must not send offers before a confirmed grant.
-            capabilities.file_clipboard_state = true;
+            capabilities.file_clipboard_state = local_clipboard;
+            capabilities.clipboard_text = local_clipboard;
             let explicit_iroh = explicit && transport_kind == TransportKind::Iroh;
             let hello = WireMessage::v1(MessageBody::Hello(Hello {
                 client_id,

@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 
+use crate::clipboard_image::{ClipboardImage, EncodedImage};
+
 /// Platform abstraction for Windows desktop operations (displays, input injection, clipboard).
 pub trait DesktopBackend: Send + Sync {
     fn simulated(&self) -> bool {
@@ -50,6 +52,37 @@ pub trait DesktopBackend: Send + Sync {
     /// Subscribes to local OS file clipboard copy events, if supported.
     fn subscribe_clipboard_file_changes(&self) -> Option<broadcast::Receiver<Vec<PathBuf>>> {
         None
+    }
+
+    /// Whether this build can read and write images on the desktop clipboard.
+    /// Independent of `clipboard_supported`, which covers text.
+    fn clipboard_image_supported(&self) -> bool {
+        false
+    }
+
+    /// Says that the user copied an image, without reading it. Never reports
+    /// what `set_clipboard_image` wrote, nor a copy that has text or files.
+    fn subscribe_clipboard_image_changes(&self) -> Option<broadcast::Receiver<()>> {
+        None
+    }
+
+    /// The image on the clipboard now. `None` if there is none, or if the
+    /// clipboard also has text or files. Blocks, so call it from a worker.
+    fn read_clipboard_image(&self) -> Result<Option<ClipboardImage>, String> {
+        Ok(None)
+    }
+
+    /// Replaces the clipboard with an image. Blocks, so call it from a worker.
+    ///
+    /// Convert first. Then, with the clipboard open and before emptying it,
+    /// give up if `current` returns false: permission or a newer copy came
+    /// between.
+    fn set_clipboard_image(
+        &self,
+        _image: &EncodedImage,
+        _current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), String> {
+        Err("image clipboard unsupported on this desktop backend".into())
     }
 }
 

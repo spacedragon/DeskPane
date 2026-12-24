@@ -1,6 +1,7 @@
 pub mod audio_stream;
 pub mod capabilities;
 pub mod clipboard;
+pub mod clipboard_image;
 pub mod cli;
 pub mod config;
 pub mod gamepad;

@@ -283,7 +283,9 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
         host_seq: Some(5),
         text: "from windows".into(),
     };
-    let ack = clip.handle_remote_update(&remote, |_| 12).unwrap();
+    assert!(clip.handle_remote_update(&remote, |_| None).is_none());
+    assert_eq!(clip.last_confirmed_host_seq, 0);
+    let ack = clip.handle_remote_update(&remote, |_| Some(12)).unwrap();
     assert!(matches!(ack.body, MessageBody::ClipboardAck(ref a) if a.applied && a.host_seq == 5));
     // Polling changeCount 12 must be suppressed (no echo loop!).
     assert!(
@@ -298,7 +300,7 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
         host_seq: Some(4),
         text: "stale".into(),
     };
-    assert!(clip.handle_remote_update(&stale, |_| 13).is_none());
+    assert!(clip.handle_remote_update(&stale, |_| Some(13)).is_none());
 }
 
 #[test]

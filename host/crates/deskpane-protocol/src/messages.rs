@@ -114,6 +114,9 @@ impl WireMessage {
             MessageBody::FileClipboardUpdate(update) => {
                 validate_file_clipboard_update(update)?;
             }
+            MessageBody::ClipboardImageOffer(offer) => {
+                crate::clipboard_image::validate_clipboard_image_offer(offer)?;
+            }
             _ => {}
         }
 
@@ -181,6 +184,10 @@ pub enum MessageBody {
     FileClipboardUpdate(FileClipboardUpdate),
     FileClipboardAck(FileClipboardAck),
     FileClipboardFetch(FileClipboardFetch),
+    /// Like `FileClipboardState`, for images. Only sent when negotiated.
+    ClipboardImageState { revision: u64, enabled: bool },
+    ClipboardImageOffer(crate::ClipboardImageOffer),
+    ClipboardImageAck(crate::ClipboardImageAck),
     Error(ErrorMessage),
 }
 
@@ -291,6 +298,9 @@ pub struct Capabilities {
     /// Desktop file offers require explicit, live Host confirmation.
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_clipboard_state: bool,
+    /// Copied images over their own connection, after live Host confirmation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipboard_image: bool,
 }
 
 impl Default for Capabilities {
@@ -322,6 +332,7 @@ impl Default for Capabilities {
             file_transfer: false,
             file_clipboard: false,
             file_clipboard_state: false,
+            clipboard_image: false,
         }
     }
 }
@@ -367,13 +378,19 @@ pub enum SessionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_hint: Option<String>,
     },
+    /// One image of the desktop session of the same client. After `welcome`
+    /// the sender writes exactly the offered number of PNG bytes.
+    ClipboardImage {
+        update_id: String,
+        direction: crate::ClipboardImageDirection,
+    },
 }
 
 impl SessionRequest {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
-            Self::Desktop | Self::FileTransfer { .. } => None,
+            Self::Desktop | Self::FileTransfer { .. } | Self::ClipboardImage { .. } => None,
         }
     }
 }

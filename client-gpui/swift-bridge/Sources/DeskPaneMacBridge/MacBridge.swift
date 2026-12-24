@@ -1685,12 +1685,12 @@ public func dp_mac_clipboard_read_string() -> UnsafeMutablePointer<CChar>? {
 }
 
 @_cdecl("dp_mac_clipboard_write_string")
-public func dp_mac_clipboard_write_string(_ textCStr: UnsafePointer<CChar>?) {
-    guard let textCStr else { return }
+public func dp_mac_clipboard_write_string(_ textCStr: UnsafePointer<CChar>?) -> UInt8 {
+    guard let textCStr else { return 0 }
     let text = String(cString: textCStr)
     let pb = NSPasteboard.general
     pb.clearContents()
-    pb.setString(text, forType: .string)
+    return pb.setString(text, forType: .string) ? 1 : 0
 }
 
 @_cdecl("dp_mac_clipboard_read_file_paths")

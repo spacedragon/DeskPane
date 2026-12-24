@@ -56,7 +56,10 @@ impl MessagePriority {
             | MessageBody::FileClipboardState { .. }
             | MessageBody::FileClipboardUpdate(_)
             | MessageBody::FileClipboardAck(_)
-            | MessageBody::FileClipboardFetch(_) => Self::Clipboard,
+            | MessageBody::FileClipboardFetch(_)
+            | MessageBody::ClipboardImageState { .. }
+            | MessageBody::ClipboardImageOffer(_)
+            | MessageBody::ClipboardImageAck(_) => Self::Clipboard,
             MessageBody::FileTransferListDir(_)
             | MessageBody::FileTransferDirListing(_)
             | MessageBody::FileTransferMkdir(_)

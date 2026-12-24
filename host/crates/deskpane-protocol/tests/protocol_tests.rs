@@ -1192,3 +1192,63 @@ fn file_transfer_and_file_clipboard_protocol_roundtrip_limits_and_backcompat() {
     assert!(matches!(q.pop().unwrap().body, MessageBody::ClipboardUpdate(_)));
     assert!(matches!(q.pop().unwrap().body, MessageBody::FileTransferChunk(_)));
 }
+
+#[test]
+fn clipboard_image_messages_are_small_optional_and_bounded() {
+    use deskpane_protocol::*;
+    // Older peers neither send nor see the capability.
+    let old = serde_json::to_value(Capabilities::default()).unwrap();
+    assert!(old.get("clipboard_image").is_none());
+    assert!(!serde_json::from_value::<Capabilities>(old).unwrap().clipboard_image);
+
+    let offer = ClipboardImageOffer {
+        update_id: "image-1".into(),
+        source_device_id: "mac".into(),
+        host_seq: None,
+        width: 7680,
+        height: 4320,
+        size_bytes: CLIPBOARD_IMAGE_MAX_BYTES,
+        sha256: "ab".repeat(32),
+    };
+    let ack = ClipboardImageAck {
+        update_id: "image-1".into(),
+        host_seq: 4,
+        stage: ClipboardImageStage::Rejected,
+        reason: Some("superseded".into()),
+    };
+    for body in [
+        MessageBody::ClipboardImageState { revision: 3, enabled: true },
+        MessageBody::ClipboardImageOffer(offer.clone()),
+        MessageBody::ClipboardImageAck(ack),
+    ] {
+        let msg = WireMessage::v1(body);
+        assert_eq!(MessagePriority::for_message(&msg), MessagePriority::Clipboard);
+        let frame = encode_frame(&msg).unwrap();
+        assert!(frame.len() < 1024);
+        assert_eq!(decode_frame(&frame).unwrap(), msg);
+    }
+
+    let refuse = |change: fn(&mut ClipboardImageOffer)| {
+        let mut bad = offer.clone();
+        change(&mut bad);
+        assert!(encode_frame(&WireMessage::v1(MessageBody::ClipboardImageOffer(bad))).is_err());
+    };
+    refuse(|o| o.size_bytes = 0);
+    refuse(|o| o.size_bytes += 1);
+    refuse(|o| o.width = 0);
+    refuse(|o| o.height += 1);
+    refuse(|o| (o.width, o.height) = (CLIPBOARD_IMAGE_MAX_SIDE + 1, 1));
+    refuse(|o| (o.width, o.height) = (u32::MAX, u32::MAX));
+    refuse(|o| o.sha256 = "short".into());
+    refuse(|o| o.update_id.clear());
+    refuse(|o| o.update_id = "x".repeat(200));
+
+    let session = SessionRequest::ClipboardImage {
+        update_id: "image-1".into(),
+        direction: ClipboardImageDirection::Upload,
+    };
+    assert_eq!(
+        serde_json::to_value(&session).unwrap(),
+        serde_json::json!({ "kind": "clipboard_image", "update_id": "image-1", "direction": "upload" })
+    );
+}

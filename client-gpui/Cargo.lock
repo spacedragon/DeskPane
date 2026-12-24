@@ -1876,6 +1876,7 @@ dependencies = [
  "deskpane-protocol",
  "evdev",
  "libc",
+ "png",
  "portable-pty",
  "rand 0.8.8",
  "rcgen 0.13.2",

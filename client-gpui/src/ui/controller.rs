@@ -26,7 +26,7 @@ use crate::sync::{
     VideoPacingQueue,
 };
 use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
-use crate::model::clipboard::ClipboardSyncController;
+use crate::model::clipboard::{ClipboardLease, ClipboardSyncController};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
     ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
@@ -208,6 +208,7 @@ pub struct AppController {
     pub clipboard_controller: ClipboardSyncController,
     pub file_clipboard_controller: crate::model::file_clipboard::FileClipboardController,
     pub clipboard_state: ClipboardSyncState,
+    clipboard_lease: ClipboardLease,
     pub cursor_state: CursorPresentationState,
 
     // Session UX state
@@ -271,6 +272,7 @@ impl AppController {
         let transport = crate::transport::DeskPaneTransport(crate::transport::IrohTransport::new(key));
         let (host_client, host_event_rx) = HostSessionClient::new(Arc::new(transport));
         host_client.set_media_bridge(bridge.clone());
+        host_client.set_local_clipboard(NativeBridge::clipboard_supported());
         let host_client = Arc::new(host_client);
 
         let store_data = pairing_store.load();
@@ -387,6 +389,7 @@ impl AppController {
             ),
             clipboard_controller,
             clipboard_state: initial_clipboard_state,
+            clipboard_lease: ClipboardLease::default(),
             cursor_state: CursorPresentationState::default(),
             main_window: None,
             session_window: None,
@@ -1394,6 +1397,7 @@ impl AppController {
                 }
             }
         }
+        self.sync_clipboard_access();
         // 1. Poll local clipboard every 200ms while connected & enabled.
         // Plain-text sync stays intact; when authorized and file URLs are on the
         // pasteboard, also publish file clipboard metadata without dumping files eagerly.
@@ -1910,8 +1914,8 @@ impl AppController {
                 if let Some(ack_msg) = self
                     .clipboard_controller
                     .handle_remote_update(&update, |text| {
-                        NativeBridge::clipboard_write_string(text);
-                        NativeBridge::clipboard_change_count()
+                        NativeBridge::clipboard_write_string(text)
+                            .then(NativeBridge::clipboard_change_count)
                     })
                 {
                     self.host_client.send(ack_msg);
@@ -2397,7 +2401,10 @@ impl AppController {
         self.last_connect_error = None;
         self.lifecycle.active_host_id = Some(record.host_id.clone());
         self.lifecycle.host_link = HostLink::Connecting;
+        // Nothing copied for the previous Host may reach the next one.
+        self.clipboard_controller.set_session_connected(false, false, 0);
         self.file_clipboard_controller.reset();
+        self.sync_clipboard_access();
         self.host_client.connect_desktop(
             record,
             self.store_data.client_id.clone(),
@@ -2443,6 +2450,7 @@ impl AppController {
         let _ = self.input_controller.set_host_state(false, false);
         self.clipboard_controller.set_session_connected(false, false, 0);
         self.file_clipboard_controller.reset();
+        self.sync_clipboard_access();
         self.video_pressure.set_video_inactive();
     }
 
@@ -3458,6 +3466,7 @@ impl AppController {
                 self.host_client.send(msg);
             }
             self.file_clipboard_controller.reset();
+            self.sync_clipboard_access();
             self.clipboard_state = if enabled {
                 ClipboardSyncState::On { last_synced_at: self.clipboard_controller.last_synced_at }
             } else {
@@ -3584,7 +3593,20 @@ impl AppController {
         self.sync_native_control_hooks();
     }
 
+    /// Tells the platform at once when the session gains or loses the right to
+    /// use the local clipboard, so that nothing read earlier outlives it.
+    fn sync_clipboard_access(&mut self) {
+        let permitted = self.clipboard_controller.connected
+            && self.clipboard_controller.enabled
+            && self.host_control_enabled
+            && self.input_controller.user_control_enabled;
+        if let Some(access) = self.clipboard_lease.update(permitted, self.input_controller.window_focused) {
+            NativeBridge::clipboard_set_access(access);
+        }
+    }
+
     pub fn sync_native_control_hooks(&mut self) {
+        self.sync_clipboard_access();
         let controlling = self.effective_control_state() == ControlState::Controlling;
         self.cursor_state.host_connected = self.lifecycle.host_link.is_connected();
         self.cursor_state.control_active = controlling;
