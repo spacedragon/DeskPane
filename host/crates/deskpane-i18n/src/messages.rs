@@ -1961,9 +1961,17 @@ message!(confirm_unpair(host_name: Display),
     "取消配对 {host_name}？",
     "取消配對 {host_name}？");
 message!(unpair_warning,
-    "This removes the saved token and disconnects now. You will need to pair again to connect.",
-    "取消配对将删除本地保存的授权令牌并立即断开当前连接，下次连接前需要重新配对。",
-    "取消配對將刪除本機儲存的授權權杖並立即中斷目前連線，下次連線前需要重新配對。");
+    "This removes the pairing from this computer and closes any sessions with this device. You’ll need to pair again to reconnect.",
+    "将从本机移除此配对，并关闭与这台设备的所有会话。下次连接前需要重新配对。",
+    "將從本機移除此配對，並關閉與這台裝置的所有工作階段。下次連線前需要重新配對。");
+message!(unpair_device(name: Display, status: Display),
+    "Unpair {name} ({status})…",
+    "取消配对 {name}（{status}）…",
+    "取消配對 {name}（{status}）…");
+message!(unpair_failed,
+    "Couldn’t update the local pairing file. Check that it’s writable and hasn’t changed, then try again.",
+    "无法更新本地配对文件。请检查文件是否可写、内容是否已更改，然后重试。",
+    "無法更新本機配對檔案。請檢查檔案是否可寫入、內容是否已變更，然後再試。");
 message!(do_unpair,
     "Unpair",
     "确认取消配对",

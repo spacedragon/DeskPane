@@ -191,5 +191,9 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&fs::read(pairs.path()).unwrap()).unwrap()
                 == json
         );
+        let mut delayed = update.original.clone();
+        pairs.remove_host(&delayed.host_id, &pairs.load()).unwrap();
+        assert!(!update.apply(&pairs, &mut delayed).unwrap());
+        assert!(pairs.load().hosts.is_empty());
     }
 }

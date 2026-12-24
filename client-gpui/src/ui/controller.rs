@@ -3,7 +3,7 @@ mod device;
 mod gamepad;
 mod preview;
 use super::preferences::Surface;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -102,6 +102,49 @@ pub struct ActiveVideoFrame {
 
 pub struct LanguageChanged;
 impl EventEmitter<LanguageChanged> for AppController {}
+
+// The Host ID may only become known when approval arrives. An older
+// request cannot restore a pairing removed while it was waiting.
+struct PendingPair {
+    address: String,
+    port: u16,
+    removed: HashSet<String>,
+}
+
+impl PendingPair {
+    fn new(address: String, port: u16) -> Self {
+        Self {
+            address,
+            port,
+            removed: HashSet::new(),
+        }
+    }
+
+    fn target_for(self, host_id: &str) -> Option<(String, u16)> {
+        (!self.removed.contains(host_id)).then_some((self.address, self.port))
+    }
+}
+
+// Selection can change independently of an open desktop.
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopAfterUnpair {
+    Exit,
+    RefreshStandby,
+    Keep,
+}
+
+fn desktop_after_unpair(
+    removed: &str,
+    selected: bool,
+    session_open: bool,
+    media_host: Option<&str>,
+) -> DesktopAfterUnpair {
+    match (session_open, media_host) {
+        (true, Some(id)) if id == removed => DesktopAfterUnpair::Exit,
+        (false, _) if selected => DesktopAfterUnpair::RefreshStandby,
+        _ => DesktopAfterUnpair::Keep,
+    }
+}
 
 pub fn sync_component_locale() {
     gpui_kit::component::set_locale(match tr::current() {
@@ -238,7 +281,7 @@ pub struct AppController {
     pub pairing_in_progress: bool,
     pub pairing_status: Option<Result<String, String>>,
     pair_generation: u64,
-    pending_pair_target: Option<(String, u16)>,
+    pending_pair_target: Option<PendingPair>,
 
     // Notifications log
     pub notices: Vec<AppNotice>,
@@ -2324,7 +2367,11 @@ impl AppController {
             self.pairing_status = Some(Err(tr::no_auth_token().to_string()));
             return;
         };
-        let Some((address, port)) = self.pending_pair_target.take() else {
+        let Some((address, port)) = self
+            .pending_pair_target
+            .take()
+            .and_then(|request| request.target_for(&outcome.host_id))
+        else {
             self.pairing_status = Some(Err(tr::pairing_request_stale().into()));
             return;
         };
@@ -2669,7 +2716,7 @@ impl AppController {
         self.pair_generation = self.pair_generation.wrapping_add(1);
         self.pairing_in_progress = true;
         self.pairing_status = None;
-        self.pending_pair_target = Some((address.clone(), port));
+        self.pending_pair_target = Some(PendingPair::new(address.clone(), port));
         self.host_client.pair(
             address,
             port,
@@ -2939,14 +2986,33 @@ impl AppController {
         .detach();
     }
 
-    pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
-        if self.media_host_id.as_deref() == Some(host_id) && self.is_session_open() {
-            let handle = self.session_window;
-            self.exit_desktop_session("unpair", cx);
-            if let Some(handle) = handle {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
+    pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
+        // Commit first. A failed write must leave even a live session untouched.
+        let updated = self.pairing_store.remove_host(host_id, &self.store_data)?;
+        if let Some(request) = &mut self.pending_pair_target {
+            request.removed.insert(host_id.to_owned());
         }
+        let selected = self.selected_host_id.as_deref() == Some(host_id);
+        if selected {
+            self.selected_host_id = updated.hosts.first().map(|h| h.host_id.clone());
+        }
+        match desktop_after_unpair(host_id, selected, self.is_session_open(), self.session_host_id()) {
+            DesktopAfterUnpair::Exit => {
+                let handle = self.session_window;
+                self.exit_desktop_session("unpair", cx);
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+            DesktopAfterUnpair::RefreshStandby => {
+                self.sync_selected_host_standby_prefs();
+                self.reconcile_standby_preview_for_selected_host();
+            }
+            DesktopAfterUnpair::Keep => {}
+        }
+        self.store_data = updated;
+        self.close_terminal_window(host_id, cx);
+        self.close_file_transfer_window(host_id, cx);
         self.cached_displays_by_host.remove(host_id);
         if self
             .last_connect_error
@@ -2955,23 +3021,15 @@ impl AppController {
         {
             self.last_connect_error = None;
         }
-        if let Ok(updated) = self.pairing_store.remove_host(host_id) {
-            self.store_data = updated;
-            self.close_terminal_window(host_id, cx);
-            self.close_file_transfer_window(host_id, cx);
-            if self.selected_host_id.as_deref() == Some(host_id) {
-                self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
-            }
-            self.sync_selected_host_standby_prefs();
-            self.reconcile_standby_preview_for_selected_host();
-            self.prefs.video_limits_mbps.remove(host_id);
-            self.prefs.frame_rates.remove(host_id);
-            self.prefs.virtual_display_layouts.remove(host_id);
-            self.prefs.virtual_displays.remove(host_id);
-            self.prefs.host_profiles.remove(host_id);
-            self.save_preferences();
-            self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
-        }
+        self.prefs.video_limits_mbps.remove(host_id);
+        self.prefs.frame_rates.remove(host_id);
+        self.prefs.virtual_display_layouts.remove(host_id);
+        self.prefs.virtual_displays.remove(host_id);
+        self.prefs.host_profiles.remove(host_id);
+        self.save_preferences();
+        self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
+        cx.notify();
+        Ok(())
     }
 
     pub fn audio_quality(&self) -> NetworkAudioQuality {
@@ -3439,7 +3497,7 @@ impl AppController {
             }
         }
         host.selected_display_id = Some(display_id);
-        if let Ok(updated) = self.pairing_store.upsert_host(host) {
+        if let Ok(updated) = self.pairing_store.update_host_settings(&host, &self.store_data) {
             self.store_data = updated;
             self.sync_selected_host_standby_prefs();
         }
@@ -3465,7 +3523,7 @@ impl AppController {
             };
         }
         host.clipboard_enabled = enabled;
-        if let Ok(updated) = self.pairing_store.upsert_host(host) {
+        if let Ok(updated) = self.pairing_store.update_host_settings(&host, &self.store_data) {
             self.store_data = updated;
             self.sync_selected_host_standby_prefs();
         }
@@ -3820,8 +3878,31 @@ pub fn transport_kind_for_host(host: &PairedHostRecord) -> TransportKind {
 
 #[cfg(test)]
 mod tests {
-    use super::should_auto_select_network_video;
+    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
     use crate::model::state::VideoSourcePreference;
+
+    #[test]
+    fn unpair_does_not_follow_selection_to_another_session() {
+        for selected in [false, true] {
+            assert_eq!(desktop_after_unpair("idle", selected, true, Some("live")), Keep);
+            assert_eq!(desktop_after_unpair("live", selected, true, Some("live")), Exit);
+            assert_eq!(desktop_after_unpair("idle", selected, true, None), Keep);
+        }
+        assert_eq!(desktop_after_unpair("idle", true, false, Some("idle")), RefreshStandby);
+        assert_eq!(desktop_after_unpair("idle", false, false, Some("live")), Keep);
+    }
+
+    #[test]
+    fn unpair_blocks_only_older_approval_for_that_host() {
+        let request = || PendingPair::new("192.0.2.1".into(), 1);
+        let mut stale = request();
+        stale.removed.insert("idle".into());
+        assert!(stale.target_for("idle").is_none());
+        let mut other = request();
+        other.removed.insert("idle".into());
+        assert!(other.target_for("live").is_some());
+        assert!(request().target_for("idle").is_some());
+    }
 
     #[test]
     fn desktop_access_respects_negotiation_even_when_control_resumes() {
