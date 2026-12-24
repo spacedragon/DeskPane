@@ -172,11 +172,15 @@ struct FrameDemand {
     woken: Cell<bool>,
     /// Whether GPUI has presented since the previous tick began.
     presented: Cell<bool>,
+    // DeskPane modification. An early draw calls begin_frame too, so only a
+    // native tick may allow the next extra video draw.
+    extra_used: Cell<bool>,
 }
 
 impl FrameDemand {
     fn stop(&self) {
         self.active.set(false);
+        self.extra_used.set(false);
         self.presented.set(false);
     }
 
@@ -214,6 +218,11 @@ thread_local! {
 pub struct EarlyFrame(Weak<FrameSource>);
 
 impl FrameSource {
+    fn tick(self: &Rc<Self>) {
+        self.demand.extra_used.set(false);
+        self.run();
+    }
+
     fn run(self: &Rc<Self>) {
         struct Restore(Option<EarlyFrame>);
         impl Drop for Restore {
@@ -234,13 +243,27 @@ impl EarlyFrame {
     /// After a GPUI update returns, serve only already-invalidated content
     /// in an unused refresh interval. Never recurse or wake a stopped link.
     pub fn request(self) {
-        if let Some(source) = self.0.upgrade()
-            && source.demand.can_draw_early()
-            && source.demand.woken.get()
-            && CURRENT.with_borrow(Option::is_none)
-        {
-            source.run();
+        self.draw(false);
+    }
+
+    /// Two video pictures can arrive between native ticks. Draw the second one
+    /// too, once per tick, instead of letting a third picture replace it.
+    pub fn request_video(self) {
+        self.draw(true);
+    }
+
+    fn draw(self, extra: bool) {
+        let Some(source) = self.0.upgrade() else {
+            return;
+        };
+        let demand = &source.demand;
+        if !demand.active.get() || !demand.woken.get() || CURRENT.with_borrow(Option::is_some) {
+            return;
         }
+        if demand.presented.get() && (!extra || demand.extra_used.replace(true)) {
+            return;
+        }
+        source.run();
     }
 }
 
@@ -267,7 +290,7 @@ impl DisplayLinkFrames {
         let tick = source.clone();
         Self {
             link: RefCell::new(DisplayLink::new_paused(main_thread, create, move || {
-                tick.run()
+                tick.tick()
             })),
             source,
         }
@@ -391,6 +414,33 @@ mod tests {
         replacement.demand.wake();
         token.request();
         assert_eq!(count.get(), 2);
+    }
+
+    #[test]
+    fn video_gets_one_extra_draw_per_native_tick() {
+        let count = Rc::new(Cell::new(0));
+        let window = video_source(count.clone());
+        let token = EarlyFrame(Rc::downgrade(&window));
+        window.demand.active.set(true);
+        for _ in 0..3 {
+            window.demand.wake();
+            token.clone().request_video();
+        }
+        assert_eq!(count.get(), 2);
+        // The tick draws the third picture and allows one more extra draw.
+        window.tick();
+        token.clone().request_video();
+        assert_eq!(count.get(), 3);
+        // Input keeps its limit of one draw between ticks.
+        window.demand.wake();
+        token.clone().request();
+        assert_eq!(count.get(), 3);
+        token.clone().request_video();
+        assert_eq!(count.get(), 4);
+        window.demand.stop();
+        window.demand.wake();
+        token.request_video();
+        assert_eq!(count.get(), 4);
     }
 
     #[test]
