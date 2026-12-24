@@ -57,6 +57,10 @@ enum Commands {
         #[cfg(target_os = "linux")]
         #[arg(long, requires = "share_with")]
         share_input: bool,
+        /// Authorize plain-text clipboard sync for this device during control.
+        #[cfg(target_os = "linux")]
+        #[arg(long, requires = "share_input")]
+        share_clipboard: bool,
         /// Also authorize sharing the full default output mix with this device.
         #[cfg(target_os = "linux")]
         #[arg(long, requires = "share_with")]
@@ -170,6 +174,8 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
         #[cfg(target_os = "linux")]
         share_input: false,
         #[cfg(target_os = "linux")]
+        share_clipboard: false,
+        #[cfg(target_os = "linux")]
         share_audio: false,
         listen: "0.0.0.0:39450".to_string(),
         open_pairing: true,
@@ -266,6 +272,8 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
             no_relay,
             #[cfg(target_os = "linux")]
             share_input,
+            #[cfg(target_os = "linux")]
+            share_clipboard,
             #[cfg(target_os = "linux")]
             share_audio,
             listen,
@@ -385,14 +393,14 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 let mut runtime = runtime;
                 if on_demand {
                     runtime
-                        .enable_on_demand(&id, share_input, share_audio)
+                        .enable_on_demand(&id, share_input, share_audio, share_clipboard)
                         .map_err(std::io::Error::other)?;
                 } else {
                     if diagnostics {
                         eprintln!("deskpane-portal host requesting");
                     }
                     runtime
-                        .share_linux_desktop(&id, share_input, share_audio)
+                        .share_linux_desktop(&id, share_input, share_audio, share_clipboard)
                         .await
                         .inspect_err(|_| {
                             if diagnostics {
@@ -660,9 +668,42 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
     Ok(())
 }
 
+/// Dispatch before tracing and GUI initialization. Keep the old executable
+/// name as a symlink so existing scripts retain their complete argument list.
+#[cfg(target_os = "linux")]
+pub fn run_linux_host_if_requested() {
+    let mut args = std::env::args_os();
+    let program = args.next().unwrap_or_default();
+    let legacy = std::path::Path::new(&program).file_name() == Some("deskpane-host".as_ref());
+    if !legacy {
+        match args.next().as_deref().and_then(|arg| arg.to_str()) {
+            Some("--host") => {}
+            Some("--version") => {
+                println!("deskpane {}", env!("DESKPANE_FULL_VERSION"));
+                std::process::exit(0);
+            }
+            _ => return,
+        }
+    }
+    let cli = std::iter::once(std::ffi::OsString::from("deskpane-host")).chain(args);
+    if let Err(error) = run(cli) {
+        eprintln!("deskpane-host: {error}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_requires_local_input_consent() {
+        let args = ["deskpane-host", "serve", "--share-with", "fixture", "--share-clipboard"];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--share-input"])).is_ok());
+    }
 
     #[test]
     fn cli_parses_terminal_access() {
@@ -729,29 +770,4 @@ mod tests {
             other => panic!("expected Serve, got {other:?}"),
         }
     }
-}
-
-/// Dispatch before tracing and GUI initialization. Keep the old executable
-/// name as a symlink so existing scripts retain their complete argument list.
-#[cfg(target_os = "linux")]
-pub fn run_linux_host_if_requested() {
-    let mut args = std::env::args_os();
-    let program = args.next().unwrap_or_default();
-    let legacy = std::path::Path::new(&program).file_name() == Some("deskpane-host".as_ref());
-    if !legacy {
-        match args.next().as_deref().and_then(|arg| arg.to_str()) {
-            Some("--host") => {}
-            Some("--version") => {
-                println!("deskpane {}", env!("DESKPANE_FULL_VERSION"));
-                std::process::exit(0);
-            }
-            _ => return,
-        }
-    }
-    let cli = std::iter::once(std::ffi::OsString::from("deskpane-host")).chain(args);
-    if let Err(error) = run(cli) {
-        eprintln!("deskpane-host: {error}");
-        std::process::exit(1);
-    }
-    std::process::exit(0);
 }
