@@ -40,6 +40,7 @@ struct Session<'a> {
     ctrl: Entity<AppController>,
     clipboard: Fake,
     peer: tokio::io::DuplexStream,
+    events: Receiver<HostClientEvent>,
     updates: Vec<(String, String)>,
     /// Bytes already taken from `peer`.
     begun: Vec<u8>,
@@ -49,7 +50,7 @@ impl<'a> Session<'a> {
     /// A session with control. The user copied "A" and pasted it.
     fn waiting(app: &'a mut TestAppContext) -> Self {
         let (tx, peers) = async_channel::unbounded();
-        let (client, _events) = HostSessionClient::new(Arc::new(Pipe(tx)));
+        let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
         let peer = crate::transport::client::shared_runtime()
             .block_on(connect(&client, &peers, "host", true));
         let clipboard = Fake(Arc::new(parking_lot::Mutex::new((
@@ -68,6 +69,7 @@ impl<'a> Session<'a> {
             ctrl,
             clipboard,
             peer,
+            events,
             updates: Vec::new(),
             begun: Vec::new(),
         };
@@ -299,6 +301,7 @@ fn child() {
     session.over(2);
 
     access_ends_with_control(&mut app);
+    the_host_ends_control_before_the_news_arrives(&mut app);
     copies_without_text(&mut app);
     late_answers_that_sync_is_off(&mut app);
 }
@@ -449,6 +452,45 @@ fn access_ends_with_control(app: &mut TestAppContext) {
         assert_eq!(session.pasted(), 0);
         assert_eq!(session.texts(), ["A"]);
     }
+}
+
+fn the_host_ends_control_before_the_news_arrives(app: &mut TestAppContext) {
+    let mut session = Session::waiting(app);
+    let say = |session: &mut Session, active| {
+        let state = deskpane_protocol::ControlState { active, reason: "test".into() };
+        let message = WireMessage::v1(MessageBody::ControlState(state.clone()));
+        crate::transport::client::shared_runtime().block_on(async {
+            deskpane_protocol::write_message(&mut session.peer, &message).await.unwrap();
+        });
+        // The network has it now, but not the controller.
+        loop {
+            match session.events.recv_blocking().unwrap() {
+                HostClientEvent::ControlStateChanged(news) => {
+                    assert_eq!(news, state);
+                    return HostClientEvent::ControlStateChanged(news);
+                }
+                _ => {}
+            }
+        }
+    };
+    let ended = say(&mut session, false);
+    session.clipboard.copy(2, "late");
+    session.tick();
+    assert!(!session.permitted());
+    session.shortcut();
+    let returned = say(&mut session, true);
+    session.clipboard.copy(3, "meanwhile");
+    session.tick();
+    session.host_says(ended);
+    session.clipboard.copy(4, "meanwhile, too");
+    session.tick();
+    session.host_says(returned);
+    session.tick();
+    assert!(session.permitted());
+    session.confirm(0);
+    session.pasted();
+    assert_eq!(session.texts(), ["A"]);
+    session.over(5);
 }
 
 fn copies_without_text(app: &mut TestAppContext) {

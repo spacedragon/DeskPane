@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::model::state::TransportKind;
 
-pub use client::{HostClientEvent, HostSessionClient, PairOutcome};
+pub use client::{HostClientEvent, HostSessionClient, PairOutcome, TextGrant};
 pub use file_transfer::{
     FileTransferClientEvent, FileTransferCommand, FileTransferConnection, FileTransferEvent,
 };
