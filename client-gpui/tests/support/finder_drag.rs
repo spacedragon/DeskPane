@@ -17,6 +17,8 @@ use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, point, px, 
 
 const NAME: &str = "deskpane-synthetic-drag.bin";
 const ORIGIN: f64 = 60.0;
+/// Narrow enough to leave the desktop icons on the right uncovered at 1024x768.
+const SIZE: (f64, f64) = (780.0, 600.0);
 /// The empty lower part of the remote list, from the window's corner.
 const LIST: (f64, f64) = (200.0, 500.0);
 
@@ -32,6 +34,11 @@ unsafe extern "C" {
     fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, at: CGPoint, button: u32)
     -> *mut c_void;
     fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CGEventCreate(source: *const c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayPixelsWide(display: u32) -> usize;
+    fn CGDisplayPixelsHigh(display: u32) -> usize;
     fn CFRelease(object: *mut c_void);
 }
 
@@ -46,13 +53,34 @@ fn mouse(kind: u32, at: CGPoint) {
     thread::sleep(Duration::from_millis(30));
 }
 
+fn pointer() -> CGPoint {
+    // SAFETY: Reads the pointer position from an event that is released once.
+    unsafe {
+        let event = CGEventCreate(std::ptr::null());
+        assert!(!event.is_null());
+        let at = CGEventGetLocation(event);
+        CFRelease(event);
+        at
+    }
+}
+
+/// Saves the screen when DESKPANE_DRAG_SCREENSHOTS names a folder.
+fn screenshot(name: &str) {
+    if let Some(folder) = std::env::var_os("DESKPANE_DRAG_SCREENSHOTS") {
+        let _ = fs::create_dir_all(&folder);
+        let _ = Command::new("screencapture").arg("-x").arg(Path::new(&folder).join(name)).status();
+    }
+}
+
 fn drag(from: CGPoint, to: CGPoint) {
     const DOWN: u32 = 1;
     const UP: u32 = 2;
     const MOVED: u32 = 5;
     const DRAGGED: u32 = 6;
+    screenshot("before.png");
     mouse(MOVED, from);
     thread::sleep(Duration::from_millis(300));
+    println!("pointer at {:?} before the press", pointer());
     mouse(DOWN, from);
     thread::sleep(Duration::from_millis(300));
     for step in 1..=40 {
@@ -64,6 +92,8 @@ fn drag(from: CGPoint, to: CGPoint) {
     }
     // Let the destination accept the item before the button goes up.
     thread::sleep(Duration::from_millis(800));
+    println!("pointer at {:?} before the release", pointer());
+    screenshot("over-list.png");
     mouse(DRAGGED, to);
     mouse(UP, to);
 }
@@ -95,7 +125,16 @@ fn icon_position() -> Result<CGPoint, String> {
 fn drag_in(remote: &Path, local: &Path, content: &[u8]) -> Result<(), String> {
     let icon = icon_position()?;
     let list = CGPoint { x: ORIGIN + LIST.0, y: ORIGIN + LIST.1 };
-    println!("dragging from {icon:?} to {list:?}");
+    // SAFETY: Plain queries about the main display.
+    let (wide, high) = unsafe {
+        let display = CGMainDisplayID();
+        (CGDisplayPixelsWide(display), CGDisplayPixelsHigh(display))
+    };
+    println!("dragging from {icon:?} to {list:?} on a {wide}x{high} display");
+    let covered = |at: f64, length: f64| (ORIGIN..=ORIGIN + length).contains(&at);
+    if covered(icon.x, SIZE.0) && covered(icon.y, SIZE.1) {
+        return Err("the transfer window covers the desktop icon".into());
+    }
     drag(icon, list);
     if !wait_for(remote, content) {
         return Err("the Finder file did not reach the remote folder".into());
@@ -153,9 +192,7 @@ pub fn run() {
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(5));
         let result = drag_in(&remote, &local, &content);
-        if let Some(path) = std::env::var_os("DESKPANE_DRAG_SCREENSHOT") {
-            let _ = Command::new("screencapture").arg("-x").arg(path).status();
-        }
+        screenshot("after.png");
         let _ = fs::remove_file(&local);
         if let Err(error) = &result {
             println!("FAILED: {error}");
@@ -167,7 +204,7 @@ pub fn run() {
         gpui_kit::init(cx);
         let bounds = Bounds::new(
             point(px(ORIGIN as f32), px(ORIGIN as f32)),
-            size(px(1080.), px(600.)),
+            size(px(SIZE.0 as f32), px(SIZE.1 as f32)),
         );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
