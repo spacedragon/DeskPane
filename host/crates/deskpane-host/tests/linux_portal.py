@@ -23,6 +23,65 @@ def method(name, args, reply='o'):
     return f'<method name="{name}">{inputs}{output}</method>'
 
 
+def check_lock_observer(portal):
+    # All peers are connections to the temporary bus created by this test.
+    name = 'org.freedesktop.ScreenSaver'
+    path = '/org/freedesktop/ScreenSaver'
+    info = Gio.DBusNodeInfo.new_for_xml(
+        f'<node><interface name="{name}">{method("GetActive", [], "b")}</interface></node>')
+    states, queries = [], []
+
+    def service():
+        flags = Gio.DBusConnectionFlags
+        peer = Gio.DBusConnection.new_for_address_sync(
+            os.environ['DBUS_SESSION_BUS_ADDRESS'],
+            flags.AUTHENTICATION_CLIENT | flags.MESSAGE_BUS_CONNECTION, None, None)
+        peer.register_object(path, info.interfaces[0], lambda *args: queries.append(args[-1]), None, None)
+        return peer
+
+    def claim(peer, acquire):
+        action = 'RequestName' if acquire else 'ReleaseName'
+        args = V('(su)', (name, 4)) if acquire else V('(s)', (name,))
+        assert peer.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
+                              'org.freedesktop.DBus', action, args, None,
+                              Gio.DBusCallFlags.NONE, 1000, None).unpack() == (1,)
+
+    def wait(predicate):
+        deadline = GLib.get_monotonic_time() + 2_000_000
+        while not predicate():
+            assert GLib.get_monotonic_time() < deadline, states
+            GLib.MainContext.default().iteration(False)
+            GLib.usleep(1000)
+
+    first, second = service(), service()
+    portal.watch_lock(states.append)
+    wait(lambda: states)
+    assert states == [None]
+    claim(first, True)
+    wait(lambda: queries)
+    queries.pop().return_value(V('(b)', (False,)))
+    wait(lambda: states[-1] is False)
+    claim(first, False)
+    wait(lambda: states[-1] is None)
+    claim(second, True)
+    wait(lambda: queries)
+    stale = queries.pop()
+    claim(second, False)
+    claim(first, True)
+    wait(lambda: queries)
+    states.clear()
+    stale.return_value(V('(b)', (False,)))
+    second.emit_signal(None, path, name, 'ActiveChanged', V('(b)', (False,)))
+    queries.pop().return_value(V('(b)', (True,)))
+    wait(lambda: states and states[-1] is True)
+    assert False not in states
+    first.emit_signal(None, path, name, 'ActiveChanged', V('(b)', (False,)))
+    wait(lambda: states[-1] is False)
+    first.close_sync(None)
+    wait(lambda: states[-1] is None)
+    second.close_sync(None)
+
+
 def check(home):
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     owner = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
@@ -91,6 +150,7 @@ def check(home):
     thread.start()
     try:
         grant = Portal(True)
+        check_lock_observer(grant)
         assert grant.size == (1280, 800) and grant.input
         assert [name for name, _ in calls] == ['CreateSession', 'SelectDevices', 'SelectSources', 'Start']
         assert calls[1][1][-1]['types'] == 3 and calls[2][1][-1]['types'] == 1
@@ -147,7 +207,11 @@ def check(home):
             child = subprocess.run(['/usr/bin/python3', '-I', '-c', helper.read_text()] + (['input'] if ask else []),
                                    input=b'', capture_output=True, timeout=5, env=env)
             kind, generation, length = struct.unpack('!cII', child.stdout[:9])
-            assert generation == 0 and length == len(child.stdout) - 9
+            assert generation == 0 and length <= len(child.stdout) - 9
+            # The initial name watch can also report the missing lock service
+            # before the helper processes EOF.
+            tail = child.stdout[9 + length:]
+            assert tail in (b'', struct.pack('!cII', b'L', 0, 1) + b'?')
             assert (child.returncode == 0) == (kind == b'H')
             if response_code is None:
                 assert b'deskpane-portal session closed' in child.stderr
@@ -159,7 +223,7 @@ def check(home):
                 assert f'deskpane-portal source {source_trace}\n'.encode() in child.stderr
             if encoding:
                 assert f'deskpane-portal source_encoding {encoding}\n'.encode() in child.stderr
-            return kind, child.stdout[9:]
+            return kind, child.stdout[9:9 + length]
 
         # A stale credential is consumed exactly once. Never retry a denial
         # or print the credential. A fresh click starts without it.

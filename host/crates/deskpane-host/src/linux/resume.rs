@@ -12,6 +12,7 @@ pub(crate) struct OnDemand {
     client: String,
     input: bool,
     audio: bool,
+    pub(super) clipboard: bool,
     vault: Vault,
     disabled: watch::Sender<bool>,
     active: Mutex<Option<Arc<Portal>>>,
@@ -260,6 +261,7 @@ impl OnDemand {
             client: client.into(),
             input,
             audio,
+            clipboard: false,
             vault,
             disabled: watch::channel(false).0,
             active: Mutex::default(),
@@ -336,7 +338,7 @@ impl OnDemand {
                 tracing::warn!("portal consent could not be saved");
             }
         }
-        let portal = Arc::new(portal);
+        let portal = Arc::new(portal.with_clipboard(self.clipboard));
         *self.active.lock().unwrap() = Some(portal.clone());
         Ok(portal)
     }

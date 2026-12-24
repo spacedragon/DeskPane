@@ -4,6 +4,8 @@ pub mod clipboard;
 pub mod cli;
 pub mod config;
 pub mod gamepad;
+#[cfg(any(windows, test))]
+pub mod gamepad_driver;
 pub mod desktop;
 pub mod display_driver;
 pub mod elevation;
