@@ -90,12 +90,14 @@ impl HostStatus {
 struct Answers(HashMap<String, (Reach, bool)>);
 
 impl Answers {
-    fn record(&mut self, host: String, reach: Reach) {
+    /// Returns what is shown from now on.
+    fn record(&mut self, host: String, reach: Reach) -> Reach {
         let entry = self.0.entry(host).or_insert((reach, false));
         *entry = match *entry {
             (Reach::Online, false) if reach == Reach::NotFound => (Reach::Online, true),
             _ => (reach, false),
         };
+        entry.0
     }
 
     fn doubtful(&self) -> bool {
@@ -244,6 +246,8 @@ impl MainWindowView {
             self.presence.discovery = None;
             self.watch_network(true, cx);
         }
+        // Those that failed before, or waited for a session to end.
+        self.controller.update(cx, |ctrl, cx| ctrl.take_snapshots(cx));
         let wait = if self.presence.answers.doubtful() { SETTLE } else { REFRESH };
         if changed || self.presence.older_than(wait) {
             self.check_presence(cx);
@@ -274,8 +278,10 @@ impl MainWindowView {
             let link = ctrl.lifecycle.host_link_for(Some(&h.host_id));
             link.is_connected() || link.is_connecting()
         });
+        let mut online = Vec::new();
         for host in connected.into_iter().filter(|h| ctrl.is_host_connected_for(&h.host_id)) {
             self.presence.answers.record(host.host_id.clone(), Reach::Online);
+            online.push(host.host_id.clone());
         }
         let targets: Vec<_> = idle
             .into_iter()
@@ -284,11 +290,17 @@ impl MainWindowView {
                 hint: hints.get(&h.cert_fingerprint).cloned(),
             })
             .collect();
+        self.controller.update(cx, |ctrl, _| online.iter().for_each(|id| ctrl.host_online(id, None)));
         self.presence.checked = Some(SystemTime::now());
         self.presence.again = false;
         if targets.is_empty() {
             return;
         }
+        // A device found at a new address is asked for its picture there.
+        let routes: HashMap<_, _> = targets
+            .iter()
+            .filter_map(|t| Some((t.host.host_id.clone(), t.address()?)))
+            .collect();
         self.presence.checking = true;
         let (tx, rx) = async_channel::unbounded();
         shared_runtime().spawn(presence::check(targets, move |host, reach| {
@@ -297,7 +309,15 @@ impl MainWindowView {
         cx.spawn(async move |this, cx| {
             while let Ok((host, reach)) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
-                    view.presence.answers.record(host, reach);
+                    let shown = view.presence.answers.record(host.clone(), reach);
+                    view.controller.update(cx, |ctrl, cx| {
+                        match shown {
+                            Reach::Online => ctrl.host_online(&host, routes.get(&host).cloned()),
+                            Reach::NotFound => ctrl.host_offline(&host),
+                            Reach::Unknown => ctrl.host_uncertain(&host),
+                        }
+                        ctrl.take_snapshots(cx);
+                    });
                     cx.notify();
                 });
             }

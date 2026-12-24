@@ -117,6 +117,8 @@ pub enum HostClientEvent {
     HostError {
         message: String,
         fatal: bool,
+        /// The Host no longer accepts this device.
+        revoked: bool,
     },
     Disconnected {
         reason: String,
@@ -394,6 +396,7 @@ impl HostSessionClient {
                         emit(HostClientEvent::HostError {
                             message: tr::peer_message(&err.message).to_owned(),
                             fatal: err.fatal,
+                            revoked: err.message == "deskpane:invalid_token",
                         })
                         .await;
                         emit(HostClientEvent::Disconnected {
@@ -649,6 +652,8 @@ impl HostSessionClient {
                                         emit(HostClientEvent::HostError {
                                             message: msg_text.clone(),
                                             fatal,
+                                            // An established session gets this code for nothing else.
+                                            revoked: err.code == deskpane_protocol::ErrorCode::Unauthorized,
                                         }).await;
                                         if fatal {
                                             break Err(tr::host_error(&msg_text));

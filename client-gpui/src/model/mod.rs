@@ -7,6 +7,7 @@ pub mod input;
 pub mod last_picture;
 pub mod link;
 pub mod local_host;
+pub mod online_snapshot;
 pub mod state;
 pub mod store;
 pub mod terminal;

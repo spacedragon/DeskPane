@@ -4,7 +4,7 @@ use super::first_image::{checked_snapshot, classify, Acquired, FirstImage};
 use crate::pipeline::{AcquireSample, SnapshotResult};
 
 #[path = "snapshot.rs"]
-mod snapshot;
+pub(super) mod snapshot;
 use std::os::windows::ffi::OsStringExt;
 
 use deskpane_protocol::CaptureTarget;
@@ -456,11 +456,11 @@ impl DxgiCaptureBackend {
 
 // Bind before enumerating adapters. Restore the original desktop before
 // closing the owned handle (CloseDesktop fails on an attached handle).
-struct BoundDesktop {
+pub(super) struct BoundDesktop {
     original: HDESK,
     attached: HDESK,
-    id: u64,
-    ordinary: bool,
+    pub(super) id: u64,
+    pub(super) ordinary: bool,
 }
 
 fn desktop_identity(handle: HDESK) -> Result<(u64, bool), String> {
@@ -514,7 +514,7 @@ pub fn current_desktop_id() -> Result<u64, String> {
 }
 
 impl BoundDesktop {
-    fn attach() -> Result<Self, String> {
+    pub(super) fn attach() -> Result<Self, String> {
         unsafe {
             let original =
                 GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId())

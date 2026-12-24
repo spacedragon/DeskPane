@@ -6,6 +6,8 @@ pub mod dxgi;
 #[cfg(any(windows, test))]
 mod first_image;
 pub mod region;
+#[cfg(windows)]
+pub mod still;
 
 #[cfg(windows)]
 use windows::Win32::Graphics::{

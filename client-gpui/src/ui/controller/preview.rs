@@ -1,12 +1,20 @@
-//! What the device page shows: the live picture of an open session, otherwise
-//! the last picture of that Host's previous session. Showing it never opens a
-//! connection or asks for a stream.
+//! What the device page shows: one still picture per Host, also while its
+//! desktop is open. It is taken when the Host comes online and when a session
+//! ends. Showing it never opens a connection or asks for a stream.
 use super::{AppController, NativeBridge, PairedHostRecord, PixelBuffer};
-use crate::model::last_picture::LastPictureStore;
-use gpui_kit::{App, RenderImage};
+use crate::model::{
+    last_picture::LastPictureStore,
+    online_snapshot::{OnlineSnapshots, Outcome},
+};
+use crate::transport::{
+    client::shared_runtime,
+    snapshot::{self, SnapshotError},
+};
+use gpui_kit::{App, Context, RenderImage};
 use std::{
+    collections::{BTreeSet, HashMap},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(super) struct LastPictures {
@@ -15,17 +23,23 @@ pub(super) struct LastPictures {
     shown: Option<(String, Arc<RenderImage>, SystemTime)>,
     /// Replaced pictures, still in the image atlas of each window.
     replaced: Vec<Arc<RenderImage>>,
+    online: OnlineSnapshots,
+    /// Where the last check found each Host, if it speaks QUIC.
+    routes: HashMap<String, String>,
 }
 
 impl LastPictures {
-    pub(super) fn open(hosts: &[PairedHostRecord]) -> Self {
+    pub(super) fn open(hosts: &[PairedHostRecord], withdrawn: BTreeSet<String>) -> Self {
         let dir = crate::platform::profile_dir().join("last_pictures");
-        let store = LastPictureStore::new(dir);
+        let mut store = LastPictureStore::new(dir, withdrawn);
+        store.clean();
         store.retain(hosts.iter().map(|h| h.host_id.as_str()));
         Self {
             store,
             shown: None,
             replaced: Vec::new(),
+            online: OnlineSnapshots::default(),
+            routes: HashMap::new(),
         }
     }
 
@@ -48,7 +62,8 @@ impl LastPictures {
 }
 
 pub(in crate::ui) enum HomePicture {
-    Live(PixelBuffer),
+    /// A capture card or camera of this computer, never a Host's stream.
+    Local(PixelBuffer),
     /// With the Unix time it was shown.
     Last(Arc<RenderImage>, i64),
 }
@@ -63,6 +78,7 @@ impl AppController {
             .update(&mut self.prefs, |prefs| prefs.skip_last_picture = !keep)?;
         if !keep {
             self.pictures.store.retain(std::iter::empty());
+            self.pictures.online.restart(Instant::now());
         }
         self.load_last_picture();
         Ok(())
@@ -81,7 +97,22 @@ impl AppController {
 
     pub(super) fn forget_last_picture(&mut self, host_id: &str) {
         self.pictures.store.remove(host_id);
+        self.save_withdrawn_pictures();
         self.load_last_picture();
+    }
+
+    /// So that a picture that could not be deleted stays hidden next time.
+    pub(super) fn save_withdrawn_pictures(&mut self) {
+        let withdrawn = self.pictures.store.withdrawn();
+        if self.prefs.withdrawn_pictures == *withdrawn {
+            return;
+        }
+        let saved = self
+            .prefs_store
+            .update(&mut self.prefs, |prefs| prefs.withdrawn_pictures = withdrawn.clone());
+        if let Err(error) = saved {
+            tracing::warn!(%error, "could not save which pictures are withdrawn");
+        }
     }
 
     /// Call while the session still runs. Anything the Host has not confirmed
@@ -112,17 +143,115 @@ impl AppController {
             return;
         };
         match self.pictures.store.save(&host_id, &picture) {
-            Ok(()) if self.selected_host_id.as_ref() == Some(&host_id) => self.load_last_picture(),
-            Ok(()) => {}
+            Ok(()) => {
+                self.pictures.online.satisfied(&host_id);
+                if self.selected_host_id.as_ref() == Some(&host_id) {
+                    self.load_last_picture();
+                }
+            }
             Err(error) => tracing::warn!(%error, "could not keep the last picture"),
+        }
+    }
+
+    /// May be repeated: only the first time after `host_offline` counts.
+    pub(in crate::ui) fn host_online(&mut self, host_id: &str, route: Option<String>) {
+        if let Some(route) = route {
+            self.pictures.routes.insert(host_id.to_owned(), route);
+        }
+        self.pictures.online.online(host_id, Instant::now());
+    }
+
+    pub(in crate::ui) fn host_offline(&mut self, host_id: &str) {
+        self.pictures.online.offline(host_id);
+        self.pictures.routes.remove(host_id);
+    }
+
+    pub(in crate::ui) fn host_uncertain(&mut self, host_id: &str) {
+        self.pictures.online.uncertain(host_id);
+    }
+
+    /// It has just answered, so it is online.
+    pub(super) fn host_paired(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        self.pictures.online.renew(host_id, Instant::now());
+        // Pairing has just used the saved address.
+        self.pictures.routes.remove(host_id);
+        self.take_snapshots(cx);
+    }
+
+    /// A device that lost its access keeps no picture of the desktop.
+    pub(super) fn pairing_revoked(&mut self, host_id: &str) {
+        self.pictures.online.satisfied(host_id);
+        self.forget_last_picture(host_id);
+    }
+
+    /// Asks every Host that is due. A session keeps its own picture at its end.
+    pub(in crate::ui) fn take_snapshots(&mut self, cx: &mut Context<Self>) {
+        self.pictures.store.clean();
+        self.save_withdrawn_pictures();
+        if self.prefs.skip_last_picture {
+            return;
+        }
+        for host_id in self.pictures.online.due(Instant::now()) {
+            if self.is_host_connected_for(&host_id) || self.is_host_connecting_for(&host_id) {
+                continue;
+            }
+            let Some(record) = self.store_data.hosts.iter().find(|h| h.host_id == host_id) else {
+                self.host_offline(&host_id);
+                continue;
+            };
+            let mut record = record.clone();
+            if let Some(route) = self.pictures.routes.get(&host_id) {
+                // The key stays pinned, whatever was announced.
+                record.address.clone_from(route);
+            }
+            let Some(request) = self.pictures.online.ask(&host_id) else {
+                continue;
+            };
+            let answer = shared_runtime().spawn(snapshot::fetch(
+                self.host_client.transport(),
+                record,
+                self.store_data.client_id.clone(),
+                self.store_data.client_name.clone(),
+            ));
+            cx.spawn(async move |this, cx| {
+                let answer = answer.await.unwrap_or(Err(SnapshotError::Unavailable));
+                let _ = this.update(cx, |ctrl, cx| {
+                    ctrl.snapshot_arrived(&host_id, request, answer);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn snapshot_arrived(&mut self, host_id: &str, request: u64, answer: Result<Vec<u8>, SnapshotError>) {
+        let outcome = match &answer {
+            Ok(_) => Outcome::Taken,
+            Err(SnapshotError::Unavailable) => Outcome::Unavailable,
+            Err(SnapshotError::Unsupported | SnapshotError::Revoked) => Outcome::Unsupported,
+        };
+        if !self.pictures.online.answered(host_id, request, outcome, Instant::now()) {
+            return;
+        }
+        match answer {
+            Ok(jpeg) => match self.pictures.store.save_jpeg(host_id, &jpeg) {
+                Ok(()) if self.selected_host_id.as_deref() == Some(host_id) => self.load_last_picture(),
+                Ok(()) => {}
+                Err(error) => tracing::warn!(%error, "could not keep a desktop snapshot"),
+            },
+            Err(SnapshotError::Revoked) => self.pairing_revoked(host_id),
+            // The picture from before stays, with its own time.
+            Err(reason) => tracing::debug!(?reason, "no desktop snapshot"),
         }
     }
 
     pub(in crate::ui) fn home_picture(&self) -> Option<HomePicture> {
         if self.selected_is_live()
+            && !self.is_session_open()
+            && !self.network_video_active()
             && let Some(frame) = &self.current_frame
         {
-            return Some(HomePicture::Live(frame.pixel_buffer.clone()));
+            return Some(HomePicture::Local(frame.pixel_buffer.clone()));
         }
         let (host, image, at) = self.pictures.shown.as_ref()?;
         if self.selected_host_id.as_ref() != Some(host) {
@@ -130,13 +259,6 @@ impl AppController {
         }
         let at = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         Some(HomePicture::Last(image.clone(), at))
-    }
-
-    /// Whether the desktop of the selected Host was ever entered from here.
-    pub(in crate::ui) fn selected_was_opened(&self) -> bool {
-        self.session_history
-            .iter()
-            .any(|entry| Some(&entry.host_id) == self.selected_host_id.as_ref())
     }
 }
 

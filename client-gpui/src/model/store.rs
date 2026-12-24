@@ -495,6 +495,9 @@ pub struct ClientPrefsData {
     /// Do not keep the last picture of each Host.
     #[serde(default)]
     pub skip_last_picture: bool,
+    /// Hosts whose picture must stay hidden until its file can be deleted.
+    #[serde(default)]
+    pub withdrawn_pictures: std::collections::BTreeSet<String>,
     /// Only look for new releases when asked.
     #[serde(default)]
     pub skip_update_check: bool,

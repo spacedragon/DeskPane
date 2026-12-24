@@ -12,6 +12,7 @@ deskpane-iroh = { path = "../deskpane-iroh" }
 deskpane-media-win = { path = "../deskpane-media-win" }
 deskpane-protocol = { path = "../deskpane-protocol" }
 clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rand = "0.8"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

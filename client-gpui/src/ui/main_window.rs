@@ -866,18 +866,15 @@ impl MainWindowView {
         // Why there is no picture. A local source says so in its own line.
         let empty_hint = (picture.is_none() && network_selected && selected_host.is_some())
             .then(|| {
-                if !ctrl.selected_was_opened() {
-                    tr::never_opened_hint()
-                } else if ctrl.keeps_last_picture() {
+                if ctrl.keeps_last_picture() {
                     tr::no_last_picture_hint()
                 } else {
                     tr::standby_video_hint()
                 }
             });
         let picture_tag = match &picture {
-            Some(HomePicture::Live(_)) if network_selected => Some(tr::live_picture().to_string()),
             Some(HomePicture::Last(_, at)) => {
-                Some(tr::last_session_image(format_relative_time(*at)))
+                Some(tr::last_picture_at(format_relative_time(*at)))
             }
             _ => None,
         };
@@ -1004,7 +1001,7 @@ impl MainWindowView {
                                     .bg(rgb(tokens::VIDEO_SURFACE))
                                     .overflow_hidden()
                                     .when_some(picture, |box_el, picture| match picture {
-                                        HomePicture::Live(frame) => box_el.child(
+                                        HomePicture::Local(frame) => box_el.child(
                                             video_surface(frame)
                                                 .object_fit(ObjectFit::Contain)
                                                 .size_full(),

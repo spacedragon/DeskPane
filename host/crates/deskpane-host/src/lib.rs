@@ -22,6 +22,7 @@ pub mod scene;
 pub mod server;
 pub mod service_clipboard;
 pub mod session;
+mod snapshot;
 pub mod terminal;
 pub mod video_stream;
 pub mod virtual_display;

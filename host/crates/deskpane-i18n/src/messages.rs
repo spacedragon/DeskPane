@@ -1476,20 +1476,12 @@ message!(standby_video_hint,
     "Open the desktop to start video",
     "进入桌面后开始显示画面",
     "開啟桌面後開始顯示畫面");
-message!(never_opened_hint,
-    "Not opened yet. The picture appears after you open the desktop",
-    "还没有打开过，进入桌面后这里会显示画面",
-    "尚未開啟過，開啟桌面後這裡會顯示畫面");
 message!(no_last_picture_hint,
-    "No saved picture. An up-to-date Host leaves one after the next session",
-    "没有保存的画面，主机为最新版本时会在下次离开桌面后保留",
-    "沒有儲存的畫面，主機為最新版本時會在下次離開桌面後保留");
-message!(live_picture,
-    "Live",
-    "实时画面",
-    "即時畫面");
-message!(last_session_image(time: Display),
-    "Last session · {time}",
+    "No picture yet. An up-to-date Windows Host sends one when it comes online",
+    "还没有画面，最新版本的 Windows 主机上线时会自动获取一张",
+    "尚無畫面，最新版本的 Windows 主機上線時會自動取得一張");
+message!(last_picture_at(time: Display),
+    "Last picture · {time}",
     "上次画面 · {time}",
     "上次畫面 · {time}");
 message!(keep_last_picture,
@@ -1497,9 +1489,9 @@ message!(keep_last_picture,
     "保留每台设备的上次画面",
     "保留每台裝置的上次畫面");
 message!(keep_last_picture_hint,
-    "Shown on the device page when you are not connected. Stored only on this computer. Turning this off deletes the saved pictures.",
-    "未连接时显示在设备主页，只保存在本机。关闭后会删除已保存的画面。",
-    "未連線時顯示在裝置主頁，只儲存在這台電腦。關閉後會刪除已儲存的畫面。");
+    "One still picture is taken when a device comes online and when you leave its desktop. It is shown on the device page and stored only on this computer. Turning this off stops both and deletes the saved pictures.",
+    "设备上线时和离开桌面时各取一张静态画面，显示在设备主页，只保存在本机。关闭后不再获取，并删除已保存的画面。",
+    "裝置上線時和離開桌面時各取一張靜態畫面，顯示在裝置主頁，只儲存在這台電腦。關閉後不再取得，並刪除已儲存的畫面。");
 message!(preferences_save_failed,
     "Couldn’t save the setting",
     "无法保存设置",

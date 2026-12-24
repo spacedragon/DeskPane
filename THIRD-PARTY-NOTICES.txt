@@ -446,6 +446,7 @@ Components
   proc-macro2 1.0.107  [Linux]  MIT
   profiling 1.0.18  [Linux, Windows, macOS]  MIT
   pxfm 0.2.1  [Linux, Windows, macOS]  Apache-2.0
+  pxfm 0.2.2  [Windows]  Apache-2.0
   qoi 0.4.1  [Linux, Windows, macOS]  MIT
   quick-error 2.0.1  [Linux, Windows, macOS]  MIT
   quick-xml 0.42.0  [macOS]  MIT
@@ -697,8 +698,10 @@ Components
   zocket 0.2.1  [Linux]  MIT
   zruntime 0.2.5  [Linux]  MIT
   zune-core 0.5.4  [Linux, Windows, macOS]  MIT
+  zune-core 0.5.5  [Windows]  MIT
   zune-inflate 0.2.54  [Linux, Windows, macOS]  MIT
   zune-jpeg 0.5.15  [Linux, Windows, macOS]  MIT
+  zune-jpeg 0.5.17  [Windows]  MIT
   zvariant 5.15.1  [Linux]  MIT
   zvariant_utils 4.2.0  [Linux]  MIT
 
@@ -1811,6 +1814,7 @@ Apache-2.0
 Used by:
   - moxcms 0.8.2
   - pxfm 0.2.1
+  - pxfm 0.2.2
 ------------------------------------------------------------------------------
 
 Apache License
@@ -13862,7 +13866,9 @@ MIT
 
 Used by:
   - zune-core 0.5.4
+  - zune-core 0.5.5
   - zune-jpeg 0.5.15
+  - zune-jpeg 0.5.17
 ------------------------------------------------------------------------------
 
 MIT License
