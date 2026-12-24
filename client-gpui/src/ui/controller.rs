@@ -3486,12 +3486,9 @@ impl AppController {
             if !self.desktop_access.clipboard {
                 return;
             }
-            let change_count = NativeBridge::clipboard_change_count();
+            let change_count = self.local_clipboard.change_count();
             let msg = self.clipboard_controller.set_enabled(enabled, change_count);
-            self.sync_clipboard_access();
-            if let Some(msg) = msg {
-                self.host_client.send(msg);
-            }
+            self.send_control(msg.into_iter().collect());
             self.file_clipboard_controller.reset();
             self.clipboard_state = if enabled {
                 ClipboardSyncState::On { last_synced_at: self.clipboard_controller.last_synced_at }
@@ -3653,11 +3650,14 @@ impl AppController {
         }
     }
 
-    /// Sends what a change of control resulted in. If it ends clipboard
-    /// access, copied text must not leave after it.
+    /// Sends what a change of control or of clipboard sync resulted in. If it
+    /// ends clipboard access, copied text must not leave after it. If it
+    /// starts access, that begins right after it. Were it left to the next
+    /// tick, a copy made until then would count as old.
     fn send_control(&mut self, msgs: Vec<WireMessage>) {
         self.sync_clipboard_access();
         self.host_client.send_batch(msgs);
+        self.sync_clipboard_access();
     }
 
     /// Sends text the user copied since the last look, if there is any.
