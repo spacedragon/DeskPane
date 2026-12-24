@@ -145,7 +145,7 @@ impl ClipboardSyncController {
     }
 
     /// Looks for text that the user copied since the last time.
-    pub fn poll(&mut self, local: &mut impl LocalClipboard) -> Option<Result<WireMessage, TextTooLarge>> {
+    pub fn poll(&mut self, local: &mut dyn LocalClipboard) -> Option<Result<WireMessage, TextTooLarge>> {
         // In this order, so that a copy completed in between is not missed.
         let pending = local.pending();
         let count = local.change_count();

@@ -1,6 +1,8 @@
 use deskpane_i18n as tr;
 mod device;
 mod gamepad;
+#[cfg(test)]
+mod paste_tests;
 mod preview;
 use super::preferences::Surface;
 use std::collections::HashMap;
@@ -210,6 +212,7 @@ pub struct AppController {
     pub file_clipboard_controller: crate::model::file_clipboard::FileClipboardController,
     pub clipboard_state: ClipboardSyncState,
     clipboard_lease: ClipboardLease,
+    local_clipboard: Box<dyn LocalClipboard>,
     pub cursor_state: CursorPresentationState,
 
     // Session UX state
@@ -405,6 +408,7 @@ impl AppController {
             clipboard_controller,
             clipboard_state: initial_clipboard_state,
             clipboard_lease: ClipboardLease::default(),
+            local_clipboard: Box::new(DesktopClipboard),
             cursor_state: CursorPresentationState::default(),
             main_window: None,
             session_window: None,
@@ -3620,14 +3624,14 @@ impl AppController {
             NativeBridge::clipboard_set_access(access);
             // A copy made while access was withdrawn is never news.
             if !granted_before {
-                self.clipboard_controller.rebaseline(NativeBridge::clipboard_change_count());
+                self.clipboard_controller.rebaseline(self.local_clipboard.change_count());
             }
         }
     }
 
     /// Sends text the user copied since the last look, if there is any.
     fn send_local_text(&mut self) -> bool {
-        let news = self.clipboard_controller.poll(&mut DesktopClipboard);
+        let news = self.clipboard_controller.poll(&mut *self.local_clipboard);
         self.send_text(news)
     }
 
@@ -3654,7 +3658,7 @@ impl AppController {
         let (news, settled) = paste::settle(
             &mut self.input_controller,
             &mut self.clipboard_controller,
-            &mut DesktopClipboard,
+            &mut *self.local_clipboard,
             &self.clipboard_lease,
             Instant::now(),
         );
