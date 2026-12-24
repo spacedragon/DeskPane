@@ -26,7 +26,7 @@ pub type PixelBuffer = Arc<VideoFrame>;
 pub struct SendablePixelBuffer(pub PixelBuffer);
 
 /// An image in the form that the local clipboard takes.
-pub type PreparedImage = EncodedImage;
+pub use clipboard::PreparedImage;
 
 /// QueryPerformanceCounter in nanoseconds. WASAPI and the renderer report
 /// times on the same clock.
@@ -249,27 +249,31 @@ impl NativeBridge {
             .set(&self.shared, active, forward_system_shortcuts);
     }
 
+    /// Moves only for copies made while the session had access, focused or
+    /// not, and for its own writes.
     pub fn clipboard_change_count() -> i64 {
         clipboard::change_count()
     }
 
+    /// For desktop sync. Nothing while access is `Off`.
     pub fn clipboard_read_string() -> Option<String> {
-        clipboard::read()
+        clipboard::sync_read_text()
     }
 
+    /// For desktop sync. Fails while access is `Off`.
     pub fn clipboard_write_string(text: &str) -> bool {
-        clipboard::write(text)
+        clipboard::sync_write_text(text)
     }
 
     /// For something the user does on this computer, such as copying from a
     /// terminal. Works without a session. Desktop sync must never use it.
     pub fn local_clipboard_read_string() -> Option<String> {
-        Self::clipboard_read_string()
+        clipboard::read_text()
     }
 
     /// See `local_clipboard_read_string`. False if the copy failed.
     pub fn local_clipboard_write_string(text: &str) -> bool {
-        Self::clipboard_write_string(text)
+        clipboard::write_text(text)
     }
 
     /// Whether text on the clipboard can be read and written here.
@@ -277,28 +281,30 @@ impl NativeBridge {
         true
     }
 
-    pub fn clipboard_set_access(_access: super::ClipboardAccess) {}
+    /// Repeating the current access changes nothing.
+    pub fn clipboard_set_access(access: super::ClipboardAccess) {
+        clipboard::set_access(access);
+    }
 
     /// Independent of `clipboard_supported`, which covers text.
     pub fn clipboard_image_supported() -> bool {
-        false
+        clipboard::image_supported()
     }
 
     /// Takes the raw bytes. Nothing if the clipboard also has text or files.
     pub fn clipboard_read_image() -> Option<super::PendingImage> {
-        None
+        clipboard::read_image()
     }
 
     /// Verifies and converts. Slow, so call it on a worker.
     pub fn clipboard_prepare_image(image: EncodedImage) -> Result<PreparedImage, ImageError> {
-        image.decode()?;
-        Ok(image)
+        clipboard::prepare_image(image)
     }
 
     /// Writes only while the change count is still `expected`, and returns
     /// the new one. Otherwise a newer copy stays on the clipboard.
-    pub fn clipboard_write_image(_image: PreparedImage, _expected: i64) -> Option<i64> {
-        None
+    pub fn clipboard_write_image(image: PreparedImage, expected: i64) -> Option<i64> {
+        clipboard::write_image(image, expected)
     }
 
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {

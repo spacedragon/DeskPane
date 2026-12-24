@@ -47,6 +47,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::elevation::{is_process_elevated, UipiWarnRateLimiter};
 
 use super::DesktopBackend;
+use crate::clipboard_image::{ClipboardImage, EncodedImage};
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
@@ -64,6 +65,7 @@ pub struct WindowsDesktopBackend {
     input_failure: Mutex<Option<String>>,
     clipboard_tx: broadcast::Sender<String>,
     clipboard_files_tx: broadcast::Sender<Vec<PathBuf>>,
+    clipboard_image_tx: broadcast::Sender<()>,
     is_elevated: bool,
     uipi_limiter: Mutex<UipiWarnRateLimiter>,
 }
@@ -79,6 +81,10 @@ impl WindowsDesktopBackend {
         let files_tx = CLIPBOARD_FILES_TX
             .get_or_init(|| broadcast::channel(32).0)
             .clone();
+        // Before the listener starts below.
+        let image_tx = CLIPBOARD_IMAGE_TX
+            .get_or_init(|| broadcast::channel(8).0)
+            .clone();
         let tx = CLIPBOARD_TX
             .get_or_init(|| {
                 let (tx, _) = broadcast::channel(64);
@@ -92,6 +98,7 @@ impl WindowsDesktopBackend {
             input_failure: Mutex::default(),
             clipboard_tx: tx,
             clipboard_files_tx: files_tx,
+            clipboard_image_tx: image_tx,
             is_elevated,
             uipi_limiter: Mutex::new(UipiWarnRateLimiter::new(
                 UIPI_PROBE_INTERVAL,
@@ -107,6 +114,7 @@ impl WindowsDesktopBackend {
             input_failure: Mutex::default(),
             clipboard_tx: broadcast::channel(1).0,
             clipboard_files_tx: broadcast::channel(1).0,
+            clipboard_image_tx: broadcast::channel(1).0,
             is_elevated: true,
             uipi_limiter: Mutex::new(UipiWarnRateLimiter::new(UIPI_PROBE_INTERVAL, UIPI_WARN_INTERVAL)),
         }
@@ -343,6 +351,44 @@ impl DesktopBackend for WindowsDesktopBackend {
             return None;
         }
         Some(self.clipboard_files_tx.subscribe())
+    }
+
+    /// The SYSTEM agent has no clipboard of its own; its user helper does not
+    /// carry images yet.
+    fn clipboard_image_supported(&self) -> bool {
+        self.managed_session.is_none()
+    }
+
+    fn subscribe_clipboard_image_changes(&self) -> Option<broadcast::Receiver<()>> {
+        self.clipboard_image_supported()
+            .then(|| self.clipboard_image_tx.subscribe())
+    }
+
+    fn read_clipboard_image(&self) -> Result<Option<ClipboardImage>, String> {
+        if !self.clipboard_image_supported() {
+            return Ok(None);
+        }
+        // The clipboard is only open while bytes are copied.
+        let Some(raw) = read_win32_clipboard_image()? else {
+            return Ok(None);
+        };
+        clipboard_image_win32::decode_raw_image(raw)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_clipboard_image(
+        &self,
+        image: &EncodedImage,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), String> {
+        if !self.clipboard_image_supported() {
+            return Err("clipboard unavailable in service mode".into());
+        }
+        // A copy made while converting wins over this older image.
+        let expected = clipboard_sequence();
+        let dib = clipboard_image_win32::dibv5_for(image).map_err(|error| error.to_string())?;
+        write_host_clipboard_image(image.png(), &dib, expected, current).map(drop)
     }
 }
 
@@ -887,14 +933,13 @@ fn win32_clipboard_offers_image() -> bool {
     clipboard_image_win32::offers_image(&Win32ClipboardFormats, &png_clipboard_formats())
 }
 
-pub(crate) fn clipboard_sequence() -> u32 {
+pub fn clipboard_sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
 /// Copies the preferred image representation off the clipboard. Decoding
 /// happens later, away from the clipboard lock.
-pub(crate) fn read_win32_clipboard_image() -> Result<Option<clipboard_image_win32::RawImage>, String>
-{
+pub fn read_win32_clipboard_image() -> Result<Option<clipboard_image_win32::RawImage>, String> {
     if !win32_clipboard_offers_image() {
         return Ok(None);
     }
@@ -929,14 +974,38 @@ unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
 /// `expected` was read or the write stopped being `current`. Both are checked
 /// with the clipboard open, before anything is emptied. Returns the new
 /// sequence number.
-pub(crate) fn write_win32_clipboard_image(
+///
+/// For the Windows client. A Host in the same process still reports this
+/// write to its own visitors, as any other application's copy.
+pub fn write_win32_clipboard_image(
     png: &[u8],
     dibv5: &[u8],
     expected: u32,
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<u32, String> {
+    place_clipboard_image(png, dibv5, expected, current, false)
+}
+
+/// The Host's own write, which its listener does not report back.
+fn write_host_clipboard_image(
+    png: &[u8],
+    dibv5: &[u8],
+    expected: u32,
+    current: &(dyn Fn() -> bool + Sync),
+) -> Result<u32, String> {
+    place_clipboard_image(png, dibv5, expected, current, true)
+}
+
+fn place_clipboard_image(
+    png: &[u8],
+    dibv5: &[u8],
+    expected: u32,
+    current: &(dyn Fn() -> bool + Sync),
+    own: bool,
+) -> Result<u32, String> {
     let png_format = png_clipboard_formats()[0];
-    let open = OpenClipboardGuard::open_as(LISTENER_WINDOW.load(Ordering::SeqCst) as HWND)?;
+    let owner = if own { LISTENER_WINDOW.load(Ordering::SeqCst) } else { 0 };
+    let open = OpenClipboardGuard::open_as(owner as HWND)?;
     if !current() {
         return Err("clipboard image is no longer current".into());
     }
@@ -956,7 +1025,7 @@ pub(crate) fn write_win32_clipboard_image(
         drop(open);
         // Closing the clipboard can advance the sequence again.
         let sequence = clipboard_sequence();
-        if result.is_ok() {
+        if own && result.is_ok() {
             OWN_IMAGE_SEQUENCE.store(sequence, Ordering::SeqCst);
         }
         result.map(|()| sequence)
@@ -967,10 +1036,14 @@ pub(crate) fn write_win32_clipboard_image(
 /// the Windows client parse untrusted `CF_DIB`, `CF_DIBV5` and registered PNG
 /// blocks the same way. Pixels are straight-alpha RGBA8, top row first.
 pub mod clipboard_image_win32 {
-    // TODO(C0): use the shared limits from `crate::clipboard_image` once available.
-    pub const MAX_SIDE: u32 = 16_384;
-    pub const MAX_PIXELS: u64 = 33_177_600;
-    pub const MAX_ENCODED_BYTES: usize = 32 * 1024 * 1024;
+    use crate::clipboard_image::{ClipboardImage, EncodedImage, ImageError};
+    use deskpane_protocol::{
+        CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS, CLIPBOARD_IMAGE_MAX_SIDE,
+    };
+
+    pub const MAX_SIDE: u32 = CLIPBOARD_IMAGE_MAX_SIDE;
+    pub const MAX_PIXELS: u64 = CLIPBOARD_IMAGE_MAX_PIXELS;
+    pub const MAX_ENCODED_BYTES: usize = CLIPBOARD_IMAGE_MAX_BYTES as usize;
 
     pub const CF_TEXT: u32 = 1;
     pub const CF_BITMAP: u32 = 2;
@@ -1321,7 +1394,9 @@ pub mod clipboard_image_win32 {
     pub fn dib_to_rgba(bytes: &[u8]) -> Result<Rgba, DibError> {
         let layout = Layout::parse(bytes)?;
         let palette: Vec<[u8; 3]> = bytes[layout.pixels - layout.palette * 4..layout.pixels]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| [c[2], c[1], c[0]])
             .collect();
         let (w, h) = (layout.width, layout.height);
@@ -1380,9 +1455,9 @@ pub mod clipboard_image_win32 {
             }
         }
         if has_alpha && !any_alpha {
-            out.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+            out.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
         } else if has_alpha && !straight {
-            for p in out.chunks_exact_mut(4) {
+            for p in out.as_chunks_mut::<4>().0 {
                 let a = u16::from(p[3]);
                 if a == 0 {
                     p[..3].fill(0);
@@ -1397,6 +1472,30 @@ pub mod clipboard_image_win32 {
             width: w as u32,
             height: h as u32,
             pixels: out,
+        })
+    }
+
+    /// Decodes what `take_raw_image` copied. Slow, so call it from a worker.
+    pub fn decode_raw_image(raw: RawImage) -> Result<ClipboardImage, ImageError> {
+        match raw {
+            RawImage::Png(png) => ClipboardImage::from_png(&png),
+            RawImage::Dib(dib) => {
+                let image = dib_to_rgba(&dib).map_err(|error| match error {
+                    DibError::TooLarge => ImageError::TooLarge,
+                    other => ImageError::Invalid(other.to_string()),
+                })?;
+                ClipboardImage::new(image.width, image.height, image.pixels)
+            }
+        }
+    }
+
+    /// Verifies every pixel of a received PNG and builds the `CF_DIBV5` that
+    /// goes next to it. Slow, so call it from a worker.
+    pub fn dibv5_for(image: &EncodedImage) -> Result<Vec<u8>, ImageError> {
+        let pixels = image.decode()?;
+        rgba_to_dibv5(pixels.width(), pixels.height(), pixels.rgba()).map_err(|error| match error {
+            DibError::TooLarge => ImageError::TooLarge,
+            other => ImageError::Invalid(other.to_string()),
         })
     }
 
@@ -1434,7 +1533,7 @@ pub mod clipboard_image_win32 {
         put(108, LCS_GM_IMAGES);
         out.extend_from_slice(&header);
         for row in rgba.chunks_exact(w * 4).rev() {
-            out.extend(row.chunks_exact(4).flat_map(|p| {
+            out.extend(row.as_chunks::<4>().0.iter().flat_map(|p| {
                 let a = u16::from(p[3]);
                 let pre = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
                 [pre(p[2]), pre(p[1]), pre(p[0]), p[3]]
@@ -1558,7 +1657,7 @@ mod clipboard_image_win32_tests {
         for mask in [0xF800u32, 0x07E0, 0x001F] {
             rgb565.extend(mask.to_le_bytes());
         }
-        rgb565.extend((0b00000_111111_00000u16).to_le_bytes());
+        rgb565.extend((0b0000_0111_1110_0000_u16).to_le_bytes());
         rgb565.extend([0, 0]);
         assert_eq!(dib_extent(&rgb565), Ok(40 + 12 + 4));
         assert_eq!(dib_to_rgba(&rgb565).unwrap().pixels, [0, 255, 0, 255]);
@@ -1887,6 +1986,82 @@ mod clipboard_image_private_station_tests {
         Win32ClipboardFormats.with_data(format, &mut |block| Some(block.to_vec()))
     }
 
+    /// Through `DesktopBackend`, with real PNG encoding. The backend is built
+    /// by hand: `new` would start a listener thread outside this station.
+    fn backend_round_trip() {
+        use crate::clipboard_image::{ClipboardImage, EncodedImage};
+        let backend = WindowsDesktopBackend {
+            managed_session: None,
+            input_failure: Mutex::default(),
+            clipboard_tx: broadcast::channel(1).0,
+            clipboard_files_tx: broadcast::channel(1).0,
+            clipboard_image_tx: CLIPBOARD_IMAGE_TX.get().unwrap().clone(),
+            is_elevated: false,
+            uipi_limiter: Mutex::new(UipiWarnRateLimiter::new(UIPI_PROBE_INTERVAL, UIPI_WARN_INTERVAL)),
+        };
+        assert!(backend.clipboard_image_supported());
+        let mut notices = backend.subscribe_clipboard_image_changes().unwrap();
+        let (w, h) = (37u32, 11u32);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| [i as u8, (i * 3) as u8, (i * 7) as u8, (i * 5) as u8])
+            .collect();
+        let image = ClipboardImage::new(w, h, rgba).unwrap();
+        let encoded = EncodedImage::encode(&image).unwrap();
+
+        assert!(backend.set_clipboard_image(&encoded, &|| false).is_err());
+        let before = clipboard_sequence();
+        backend.set_clipboard_image(&encoded, &|| true).unwrap();
+        assert_ne!(clipboard_sequence(), before);
+        unsafe { clipboard_wnd_proc(null_mut(), WM_CLIPBOARDUPDATE, 0, 0) };
+        assert!(notices.try_recv().is_err(), "own write reported back");
+        // Lossless through PNG.
+        assert_eq!(backend.read_clipboard_image().unwrap(), Some(image.clone()));
+
+        // An application that offers only a bitmap: premultiplied, so close.
+        let dib = rgba_to_dibv5(w, h, image.rgba()).unwrap();
+        unsafe {
+            let open = OpenClipboardGuard::open().unwrap();
+            assert_ne!(EmptyClipboard(), 0);
+            set_clipboard_bytes(CF_DIBV5, &dib).unwrap();
+            drop(open);
+            clipboard_wnd_proc(null_mut(), WM_CLIPBOARDUPDATE, 0, 0);
+        }
+        assert!(notices.try_recv().is_ok());
+        let got = backend.read_clipboard_image().unwrap().unwrap();
+        assert_eq!((got.width(), got.height()), (w, h));
+        for (a, b) in got.rgba().chunks(4).zip(image.rgba().chunks(4)) {
+            assert_eq!(a[3], b[3]);
+            if b[3] >= 64 {
+                assert!(a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 4), "{a:?} {b:?}");
+            }
+        }
+
+        // A PNG whose chunks look whole but whose data is damaged is refused
+        // at decoding, not passed on.
+        let png_format = png_clipboard_formats()[0];
+        unsafe {
+            let open = OpenClipboardGuard::open().unwrap();
+            assert_ne!(EmptyClipboard(), 0);
+            let mut broken = encoded.png().to_vec();
+            let middle = broken.len() / 2;
+            broken[middle] ^= 0xFF;
+            set_clipboard_bytes(png_format, &broken).unwrap();
+            drop(open);
+        }
+        assert!(backend.read_clipboard_image().is_err());
+    }
+
+    #[test]
+    fn service_mode_has_no_image_clipboard() {
+        let desktop = WindowsDesktopBackend::for_console(1);
+        assert!(!desktop.clipboard_image_supported());
+        assert!(desktop.subscribe_clipboard_image_changes().is_none());
+        assert_eq!(desktop.read_clipboard_image(), Ok(None));
+        let image = crate::clipboard_image::ClipboardImage::new(1, 1, vec![1, 2, 3, 255]).unwrap();
+        let encoded = crate::clipboard_image::EncodedImage::encode(&image).unwrap();
+        assert!(desktop.set_clipboard_image(&encoded, &|| true).is_err());
+    }
+
     #[test]
     fn image_clipboard_in_private_window_station() {
         let exe = std::env::current_exe().unwrap();
@@ -1960,10 +2135,17 @@ mod clipboard_image_private_station_tests {
         let png = structural_png(w, h);
         let dib = rgba_to_dibv5(w, h, &rgba).unwrap();
         let before = clipboard_sequence();
-        let written = write_win32_clipboard_image(&png, &dib, before, &|| true).unwrap();
+        let written = write_host_clipboard_image(&png, &dib, before, &|| true).unwrap();
         assert_ne!(written, before);
         assert_eq!(clipboard_sequence(), written);
         // The Host's own write is not announced.
+        listener();
+        assert!(notices.try_recv().is_err());
+        // The same write by a client in this process is, like any copy.
+        let client = write_win32_clipboard_image(&png, &dib, written, &|| true).unwrap();
+        listener();
+        assert!(notices.try_recv().is_ok());
+        let written = write_host_clipboard_image(&png, &dib, client, &|| true).unwrap();
         listener();
         assert!(notices.try_recv().is_err());
 
@@ -1984,6 +2166,8 @@ mod clipboard_image_private_station_tests {
         // Stale sequence or a write that is no longer current leaves the
         // clipboard alone.
         let other = rgba_to_dibv5(1, 1, &[9, 9, 9, 255]).unwrap();
+        assert!(write_host_clipboard_image(&png, &other, written - 1, &|| true).is_err());
+        assert!(write_host_clipboard_image(&png, &other, written, &|| false).is_err());
         assert!(write_win32_clipboard_image(&png, &other, written - 1, &|| true).is_err());
         assert!(write_win32_clipboard_image(&png, &other, written, &|| false).is_err());
         assert_eq!(clipboard_sequence(), written);
@@ -2020,6 +2204,8 @@ mod clipboard_image_private_station_tests {
             drop(open);
         }
         assert_eq!(read_win32_clipboard_image(), Ok(None));
+
+        backend_round_trip();
 
         // Leave nothing behind in the station.
         unsafe {

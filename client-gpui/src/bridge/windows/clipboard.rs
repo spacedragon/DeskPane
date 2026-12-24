@@ -1,4 +1,10 @@
-//! Unicode text clipboard for the interactive user.
+//! Text, file and image clipboard for the interactive user.
+//!
+//! Desktop sync goes through a gate that follows `ClipboardAccess`. Only local
+//! actions that the user starts, such as copying in a terminal tab, use the
+//! clipboard directly. The Windows clipboard stays available to an unfocused
+//! window, so `Paused` keeps syncing: people copy here and paste elsewhere,
+//! or copy elsewhere while a remote copy is still arriving.
 
 use std::{
     ffi::OsString,
@@ -46,7 +52,9 @@ impl Drop for Open {
     }
 }
 
-pub fn change_count() -> i64 {
+/// Clipboard sequence, or the mtime of the stand-in file. Zero when Windows
+/// gives no answer, for example without access to the window station.
+fn sequence() -> i64 {
     if let Some(path) = private() {
         return std::fs::metadata(path)
             .and_then(|file| file.modified())
@@ -57,7 +65,7 @@ pub fn change_count() -> i64 {
     i64::from(unsafe { GetClipboardSequenceNumber() })
 }
 
-pub fn read() -> Option<String> {
+pub fn read_text() -> Option<String> {
     if let Some(path) = private() {
         return std::fs::read_to_string(path).ok();
     }
@@ -81,7 +89,7 @@ pub fn read() -> Option<String> {
     }
 }
 
-pub fn write(text: &str) -> bool {
+pub fn write_text(text: &str) -> bool {
     if let Some(path) = private() {
         return std::fs::write(path, text).is_ok();
     }
@@ -122,7 +130,7 @@ struct DropFilesHeader {
     f_wide: i32,
 }
 
-pub fn read_file_paths() -> Option<Vec<PathBuf>> {
+fn read_files() -> Option<Vec<PathBuf>> {
     if private().is_some() {
         return None;
     }
@@ -172,7 +180,7 @@ pub fn read_file_paths() -> Option<Vec<PathBuf>> {
     }
 }
 
-pub fn write_file_paths(paths: &[PathBuf]) -> bool {
+fn write_files(paths: &[PathBuf]) -> bool {
     if private().is_some() || paths.is_empty() {
         return false;
     }
@@ -219,5 +227,512 @@ pub fn write_file_paths(paths: &[PathBuf]) -> bool {
         }
         let _ = GlobalFree(Some(memory));
         false
+    }
+}
+
+/// Follows `ClipboardAccess` and turns the system sequence into the change
+/// count that desktop sync sees. The count only moves for a copy made while
+/// the session had access, or for this side's own write. Whatever was on the
+/// clipboard before access started is a baseline, never news.
+#[derive(Debug, Default)]
+struct Gate {
+    access: ClipboardAccess,
+    count: i64,
+    /// Sequence of the last selection that was accounted for. `None` until
+    /// there is reliable evidence.
+    seen: Option<i64>,
+    /// Changes whenever access ends or starts, so that an image prepared
+    /// under one grant is never written under the next.
+    epoch: u64,
+}
+
+impl Gate {
+    /// Repeating the current access, or moving between focused and
+    /// unfocused, changes nothing.
+    fn set(&mut self, access: ClipboardAccess, sequence: i64) {
+        let before = std::mem::replace(&mut self.access, access);
+        match (before == ClipboardAccess::Off, access == ClipboardAccess::Off) {
+            // Forget the selection. What is there when access starts again
+            // becomes the baseline.
+            (false, true) => {
+                self.seen = None;
+                self.epoch += 1;
+            }
+            (true, false) => {
+                self.seen = (sequence != 0).then_some(sequence);
+                self.epoch += 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.access != ClipboardAccess::Off
+    }
+
+    /// A different selection while active is news, unless there was no
+    /// baseline to compare with.
+    fn observe(&mut self, sequence: i64) {
+        if sequence == 0 || self.seen == Some(sequence) {
+            return;
+        }
+        if self.seen.is_some() {
+            self.count += 1;
+        }
+        self.seen = Some(sequence);
+    }
+
+    fn poll(&mut self, sequence: i64) -> i64 {
+        if self.active() {
+            self.observe(sequence);
+        }
+        self.count
+    }
+
+    /// This side put something on the clipboard.
+    fn wrote(&mut self, sequence: i64) -> i64 {
+        self.count += 1;
+        self.seen = (sequence != 0).then_some(sequence);
+        self.count
+    }
+}
+
+// Only the UI thread calls these. The lock is never held across clipboard
+// calls that can block on another application.
+static GATE: Mutex<Gate> = Mutex::new(Gate {
+    access: ClipboardAccess::Off,
+    count: 0,
+    seen: None,
+    epoch: 0,
+});
+
+pub fn set_access(access: ClipboardAccess) {
+    let sequence = sequence();
+    GATE.lock().set(access, sequence);
+}
+
+pub fn change_count() -> i64 {
+    let sequence = sequence();
+    GATE.lock().poll(sequence)
+}
+
+fn active() -> bool {
+    GATE.lock().active()
+}
+
+/// Accounts for this side's write, if access lasted until it was done.
+fn note_write(written: bool) -> bool {
+    if written {
+        let sequence = sequence();
+        GATE.lock().wrote(sequence);
+    }
+    written
+}
+
+pub fn sync_read_text() -> Option<String> {
+    active().then(read_text).flatten()
+}
+
+pub fn sync_write_text(text: &str) -> bool {
+    active() && note_write(write_text(text))
+}
+
+pub fn read_file_paths() -> Option<Vec<PathBuf>> {
+    active().then(read_files).flatten()
+}
+
+pub fn write_file_paths(paths: &[PathBuf]) -> bool {
+    active() && note_write(write_files(paths))
+}
+
+/// The stand-in file of the local test Host holds text only.
+pub fn image_supported() -> bool {
+    private().is_none()
+}
+
+/// Copies the image bytes; decoding happens in the returned closure.
+pub fn read_image() -> Option<PendingImage> {
+    if !image_supported() || !active() {
+        return None;
+    }
+    let raw = win32::read_win32_clipboard_image().ok()??;
+    Some(Box::new(move || clipboard_image_win32::decode_raw_image(raw)))
+}
+
+/// A verified PNG and the bitmap that goes next to it on the clipboard.
+pub struct PreparedImage {
+    image: EncodedImage,
+    dib: Vec<u8>,
+    epoch: u64,
+}
+
+impl std::fmt::Debug for PreparedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PreparedImage({:?}, {} DIB bytes)", self.image, self.dib.len())
+    }
+}
+
+/// Runs on a worker. The access epoch is taken first, so that a grant that
+/// ends during the conversion voids the result.
+pub fn prepare_image(image: EncodedImage) -> Result<PreparedImage, ImageError> {
+    let epoch = GATE.lock().epoch;
+    let dib = clipboard_image_win32::dibv5_for(&image)?;
+    Ok(PreparedImage { image, dib, epoch })
+}
+
+/// Writes only if no copy was made since `expected`. The sequence is checked
+/// again with the clipboard open, before it is emptied.
+pub fn write_image(image: PreparedImage, expected: i64) -> Option<i64> {
+    if !image_supported() {
+        return None;
+    }
+    let sequence = {
+        let mut gate = GATE.lock();
+        let sequence = u32::try_from(sequence()).ok().filter(|&s| s != 0)?;
+        if !gate.active() || gate.epoch != image.epoch || gate.poll(i64::from(sequence)) != expected
+        {
+            return None;
+        }
+        sequence
+    };
+    let written =
+        win32::write_win32_clipboard_image(image.image.png(), &image.dib, sequence, &active);
+    match written {
+        Ok(after) => Some(GATE.lock().wrote(i64::from(after))),
+        Err(error) => {
+            tracing::debug!("clipboard image not written: {error}");
+            None
+        }
+    }
+}
+
+use crate::bridge::{ClipboardAccess, PendingImage};
+use deskpane_host::clipboard_image::{EncodedImage, ImageError};
+use deskpane_host::desktop::windows::{self as win32, clipboard_image_win32};
+use parking_lot::Mutex;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ClipboardAccess::*;
+
+    #[test]
+    fn copies_count_only_while_access_lasts() {
+        let mut gate = Gate::default();
+        // Off: nothing moves, whatever happens to the clipboard.
+        assert_eq!(gate.poll(5), 0);
+        assert!(!gate.active());
+        // Activation takes the clipboard as it is, never as news.
+        gate.set(Active, 7);
+        assert_eq!(gate.poll(7), 0);
+        assert_eq!(gate.poll(8), 1);
+        assert_eq!(gate.poll(8), 1);
+        // A copy made while off is the next baseline.
+        gate.set(Off, 8);
+        assert!(!gate.active());
+        assert_eq!(gate.poll(9), 1);
+        gate.set(Active, 10);
+        assert_eq!(gate.poll(10), 1);
+    }
+
+    #[test]
+    fn unfocused_session_keeps_syncing() {
+        let mut gate = Gate::default();
+        gate.set(Active, 3);
+        gate.set(Paused, 3);
+        assert!(gate.active(), "remote copies still land while unfocused");
+        // A new copy in another program while unfocused is news at once.
+        assert_eq!(gate.poll(4), 1);
+        gate.set(Active, 4);
+        assert_eq!(gate.poll(4), 1, "regaining focus is not news");
+        // Starting unfocused is still a fresh baseline.
+        gate.set(Off, 4);
+        gate.set(Paused, 9);
+        assert_eq!(gate.poll(9), 1);
+        assert_eq!(gate.poll(10), 2);
+    }
+
+    #[test]
+    fn permission_withdrawn_and_regained_starts_over() {
+        let mut gate = Gate::default();
+        gate.set(Active, 1);
+        gate.set(Paused, 1);
+        gate.set(Off, 1);
+        // Copied while withdrawn: must not be sent later.
+        gate.set(Paused, 2);
+        gate.set(Active, 2);
+        assert_eq!(gate.poll(2), 0);
+        assert_eq!(gate.poll(3), 1);
+    }
+
+    #[test]
+    fn every_end_or_start_of_access_is_a_new_epoch() {
+        let mut gate = Gate::default();
+        gate.set(Active, 1);
+        let granted = gate.epoch;
+        gate.set(Paused, 1);
+        gate.set(Active, 1);
+        assert_eq!(gate.epoch, granted, "focus alone keeps the grant");
+        gate.set(Off, 1);
+        let withdrawn = gate.epoch;
+        assert_ne!(withdrawn, granted);
+        gate.set(Active, 1);
+        assert!(gate.epoch != granted && gate.epoch != withdrawn);
+        gate.set(Active, 1);
+        gate.set(Paused, 1);
+        assert_eq!(gate.epoch, withdrawn + 1);
+    }
+
+    #[test]
+    fn repeated_access_changes_are_harmless() {
+        let mut gate = Gate::default();
+        for _ in 0..3 {
+            gate.set(Off, 1);
+        }
+        gate.set(Active, 1);
+        gate.set(Active, 2);
+        assert_eq!(gate.poll(2), 1, "setting Active again does not rebase");
+        gate.set(Paused, 2);
+        gate.set(Paused, 3);
+        assert_eq!(gate.poll(3), 2);
+        gate.set(Off, 3);
+        gate.set(Off, 4);
+        assert_eq!(gate.poll(5), 2);
+    }
+
+    #[test]
+    fn no_evidence_never_counts_as_a_copy() {
+        let mut gate = Gate::default();
+        gate.set(Active, 0);
+        assert_eq!(gate.poll(0), 0);
+        assert_eq!(gate.poll(6), 0, "first reliable sequence is a baseline");
+        assert_eq!(gate.poll(7), 1);
+        gate.set(Off, 7);
+        gate.set(Active, 0);
+        assert_eq!(gate.poll(0), 1);
+        assert_eq!(gate.poll(8), 1, "baseline after an unreadable start");
+    }
+
+    #[test]
+    fn own_writes_move_the_count_once() {
+        let mut gate = Gate::default();
+        gate.set(Active, 1);
+        assert_eq!(gate.wrote(4), 1);
+        assert_eq!(gate.poll(4), 1, "own write is not reported again");
+        assert_eq!(gate.poll(5), 2);
+    }
+}
+
+/// Real clipboard calls, made only in a child test process that first moves
+/// into a non-interactive window station. Each station has its own clipboard,
+/// so the user's is never read or changed.
+#[cfg(test)]
+mod private_station_tests {
+    use super::*;
+    use deskpane_host::clipboard_image::ClipboardImage;
+    use std::ffi::c_void;
+    use ClipboardAccess::*;
+
+    const CHILD: &str = "DESKPANE_TEST_PRIVATE_WINDOW_STATION";
+    const WINSTA_ALL_ACCESS: u32 = 0x037F;
+    const DESKTOP_ACCESS: u32 = 0x0001 | 0x0002 | 0x0080;
+    const UOI_NAME: i32 = 2;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, sa: *const c_void) -> isize;
+        fn SetProcessWindowStation(station: isize) -> i32;
+        fn GetProcessWindowStation() -> isize;
+        fn CreateDesktopW(
+            name: *const u16,
+            device: *const u16,
+            mode: *const c_void,
+            flags: u32,
+            access: u32,
+            sa: *const c_void,
+        ) -> isize;
+        fn SetThreadDesktop(desktop: isize) -> i32;
+        fn GetUserObjectInformationW(
+            object: isize,
+            index: i32,
+            info: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+
+    fn station_name() -> String {
+        let mut buf = [0u16; 256];
+        let mut needed = 0;
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                GetProcessWindowStation(),
+                UOI_NAME,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 2) as u32,
+                &mut needed,
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    /// Panics before any clipboard call could reach the interactive WinSta0.
+    fn enter_private_station() {
+        let original = station_name();
+        unsafe {
+            // Windows names the station; named ones need more rights.
+            let station = CreateWindowStationW(std::ptr::null(), 0, WINSTA_ALL_ACCESS, std::ptr::null());
+            assert_ne!(station, 0, "{}", std::io::Error::last_os_error());
+            assert_ne!(SetProcessWindowStation(station), 0, "{}", std::io::Error::last_os_error());
+            let name: Vec<u16> = "Default".encode_utf16().chain([0]).collect();
+            let desktop = CreateDesktopW(
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                DESKTOP_ACCESS,
+                std::ptr::null(),
+            );
+            assert_ne!(desktop, 0, "{}", std::io::Error::last_os_error());
+            assert_ne!(SetThreadDesktop(desktop), 0, "{}", std::io::Error::last_os_error());
+        }
+        let name = station_name();
+        assert!(
+            name != original && name.starts_with("Service-0x") && !name.eq_ignore_ascii_case("WinSta0"),
+            "{original} -> {name}"
+        );
+        assert!(private().is_none());
+    }
+
+    fn empty() {
+        let _open = Open::new().unwrap();
+        unsafe { EmptyClipboard().unwrap() };
+    }
+
+    fn sample() -> (ClipboardImage, EncodedImage) {
+        let rgba = (0..29u32 * 7)
+            .flat_map(|i| [i as u8, (i * 3) as u8, 200, (i * 9) as u8])
+            .collect();
+        let image = ClipboardImage::new(29, 7, rgba).unwrap();
+        let encoded = EncodedImage::encode(&image).unwrap();
+        (image, encoded)
+    }
+
+    /// Converts on another thread, as the controller does.
+    fn prepare(encoded: &EncodedImage) -> PreparedImage {
+        let encoded = encoded.clone();
+        std::thread::spawn(move || prepare_image(encoded).unwrap()).join().unwrap()
+    }
+
+    #[test]
+    fn clipboard_gate_in_private_window_station() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bridge::windows::clipboard::private_station_tests::child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove(crate::platform::local_host::MOCK_VAR)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "started by clipboard_gate_in_private_window_station"]
+    fn child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        enter_private_station();
+        empty();
+        let (image, encoded) = sample();
+        let file = [PathBuf::from(r"C:\DeskPane\test.txt")];
+
+        // No session: sync is refused, local copy and paste still work.
+        set_access(Off);
+        assert!(image_supported());
+        assert!(!sync_write_text("sync"));
+        assert_eq!(read_text(), None);
+        assert!(write_text("local"));
+        assert_eq!(read_text().as_deref(), Some("local"));
+        assert_eq!(sync_read_text(), None);
+        assert!(!write_file_paths(&file));
+        assert_eq!(read_file_paths(), None);
+        assert!(read_image().is_none());
+        assert_eq!(write_image(prepare(&encoded), change_count()), None);
+        assert_eq!(read_text().as_deref(), Some("local"));
+
+        // What was copied before access is a baseline.
+        let start = change_count();
+        set_access(Active);
+        assert_eq!(change_count(), start);
+        assert_eq!(sync_read_text().as_deref(), Some("local"));
+
+        // Unfocused: a copy in another program syncs at once.
+        set_access(Paused);
+        assert!(write_text("elsewhere"));
+        assert_eq!(change_count(), start + 1);
+        assert_eq!(sync_read_text().as_deref(), Some("elsewhere"));
+
+        // A remote image arrives late, after a newer local copy: refused.
+        let late = prepare(&encoded);
+        let expected = change_count();
+        assert!(write_text("newer"));
+        assert_eq!(write_image(late, expected), None);
+        assert_eq!(read_text().as_deref(), Some("newer"));
+
+        // Still unfocused, with nothing newer: written and not echoed.
+        let expected = change_count();
+        let written = write_image(prepare(&encoded), expected).unwrap();
+        assert_eq!(written, expected + 1);
+        assert_eq!(change_count(), written);
+        assert_eq!(sync_read_text(), None);
+        let pending = read_image().expect("image on the clipboard");
+        let decoded = std::thread::spawn(pending).join().unwrap().unwrap();
+        assert_eq!(decoded, image);
+
+        // Prepared under one grant, written after it was withdrawn and given
+        // again with the same count: refused, and the clipboard is kept.
+        let stale = prepare(&encoded);
+        let expected = change_count();
+        set_access(Off);
+        set_access(Active);
+        assert_eq!(change_count(), expected);
+        assert!(write_text("after regrant"));
+        let expected = change_count();
+        assert_eq!(write_image(stale, expected), None);
+        assert_eq!(read_text().as_deref(), Some("after regrant"));
+        // A copy made while withdrawn is not news after the grant returns.
+        set_access(Off);
+        assert!(write_text("private"));
+        set_access(Active);
+        assert_eq!(change_count(), expected);
+
+        // Text and files win over an image.
+        assert!(read_image().is_none());
+        assert!(write_file_paths(&file));
+        let after_files = change_count();
+        assert_eq!(after_files, expected + 1, "own file write counted once");
+        assert!(read_image().is_none());
+        assert_eq!(read_file_paths().as_deref(), Some(&file[..]));
+
+        // Synced text from the Host is this side's own write.
+        assert!(sync_write_text("from host"));
+        assert_eq!(change_count(), after_files + 1);
+        assert_eq!(change_count(), after_files + 1);
+
+        empty();
     }
 }
