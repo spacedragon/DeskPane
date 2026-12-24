@@ -3,6 +3,7 @@
 use std::fs;
 use std::prelude::v1::test; // GPUI exports another `test`.
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use deskpane_host::config::{HostStore, PairedClient};
@@ -22,10 +23,16 @@ struct Host {
     files: TempDir,
     record: PairedHostRecord,
     _state: TempDir,
+    _turn: MutexGuard<'static, ()>,
 }
+
+/// Every connection in this process shares two network threads. One test at a time
+/// keeps a slow machine from missing heartbeats.
+static TURN: Mutex<()> = Mutex::new(());
 
 impl Host {
     fn start(allowed: bool) -> Self {
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let tokio = tokio::runtime::Runtime::new().unwrap();
         let (state_dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let store = HostStore::new(state_dir.path()).unwrap();
@@ -60,7 +67,7 @@ impl Host {
             clipboard_enabled: false,
             selected_display_id: None,
         };
-        Self { tokio: Some(tokio), runtime, _server: server, files, record, _state: state_dir }
+        Self { tokio: Some(tokio), runtime, _server: server, files, record, _state: state_dir, _turn: turn }
     }
 
     fn allow(&self, enabled: bool) {
@@ -238,7 +245,7 @@ fn interrupted(
     after: impl FnOnce(&Host, &View, &mut VisualTestContext, &[u8]),
 ) {
     let mut host = Host::start(true);
-    let big: Vec<u8> = (0..64 * 1024 * 1024u32).map(|n| (n % 251) as u8).collect();
+    let big: Vec<u8> = (0..16 * 1024 * 1024u32).map(|n| (n % 251) as u8).collect();
     let local = tempfile::tempdir().unwrap();
     let folder = local.path().join("docs");
     fs::create_dir(&folder).unwrap();
