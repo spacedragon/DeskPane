@@ -264,6 +264,7 @@ impl HostRuntime {
                     self.terminals.close_client(&old.client_id);
                     self.file_transfers.close_client(&old.client_id);
                     self.file_clipboard_offers.clear_client(&old.client_id);
+                    self.image_transfers.clear_client(&old.client_id);
                     let _ = self
                         .control_tx
                         .send(HostControlCommand::RevokeClient(old.client_id.clone()));
@@ -288,6 +289,7 @@ impl HostRuntime {
                     if new.clipboard_enabled != old.clipboard_enabled {
                         if !new.clipboard_enabled {
                             self.file_clipboard_offers.clear_client(&old.client_id);
+                            self.image_transfers.clear_client(&old.client_id);
                         }
                         let _ = self
                             .control_tx
@@ -312,6 +314,7 @@ impl HostRuntime {
                 self.terminals.close_all();
                 self.file_transfers.close_all();
                 self.file_clipboard_offers.clear_all();
+                self.image_transfers.clear();
                 // Keep the switch of a managed Host in step.
                 if let Some(gate) = &self.service_gate {
                     gate.send_if_modified(std::mem::take);
@@ -325,6 +328,7 @@ impl HostRuntime {
             let _ = self.control_tx.send(HostControlCommand::ClipboardPolicyChanged);
             if next.clipboard_blocked {
                 self.file_clipboard_offers.clear_all();
+                self.image_transfers.clear();
             }
             if let Some(clipboard) = &self.service_clipboard {
                 clipboard.allow(!next.clipboard_blocked);

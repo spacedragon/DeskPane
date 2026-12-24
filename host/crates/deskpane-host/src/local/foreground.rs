@@ -7,14 +7,14 @@
 use deskpane_i18n as tr;
 use super::*;
 use crate::{
-    config::HostStore, desktop::DesktopBackend, pairing::PendingPairingApproval,
-    server::start_tls_server, service_clipboard::ServiceClipboard, session::HostRuntime,
+    clipboard_image::EncodedImage, config::HostStore, desktop::DesktopBackend, image_writer::ImageWriter, pairing::PendingPairingApproval,
+    server::start_tls_server, service_clipboard::{ImageWrite, ServiceClipboard}, session::HostRuntime,
 };
 use std::{
     io,
     net::SocketAddr,
     path::PathBuf,
-    sync::{mpsc as std_mpsc, Arc},
+    sync::{mpsc as std_mpsc, Arc, Mutex},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -136,7 +136,7 @@ async fn run(
     let _ = ready.send(Ok(server.local_addr));
     tokio::select! {
         _ = host.approvals(approvals) => (),
-        () = relay_clipboard(&host.runtime, desktop.as_ref()) => (),
+        () = relay_clipboard(&host.runtime, &desktop) => (),
         () = publish_route(&host, server.local_addr) => (),
         () = async {
             while let Some((request, reply)) = inbox.recv().await {
@@ -149,15 +149,67 @@ async fn run(
     host.wait_until_released().await;
 }
 
+type ImageReply = Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>;
+
+fn reply(to: &mut Option<ImageReply>, applied: bool) {
+    if let Some(result) = to.take().and_then(|to| to.lock().unwrap().take()) {
+        let _ = result.send(applied);
+    }
+}
+
 /// The service needs a helper process for this. Here both sides are local.
-async fn relay_clipboard(runtime: &HostRuntime, desktop: &dyn DesktopBackend) {
+async fn relay_clipboard(runtime: &HostRuntime, desktop: &Arc<dyn DesktopBackend>) {
     let relay = runtime.service_clipboard.as_ref().expect("set at start");
     let mut changes = desktop.subscribe_clipboard_changes();
+    let mut images = desktop.subscribe_clipboard_image_changes();
+    let mut reading: Option<(u64, tokio::task::JoinHandle<Option<EncodedImage>>)> = None;
+    let read = || {
+        let desktop = desktop.clone();
+        tokio::task::spawn_blocking(move || {
+            let image = desktop.read_clipboard_image().ok()??;
+            EncodedImage::encode(&image).ok()
+        })
+    };
+    let mut writer = ImageWriter::default();
+    let mut writing = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
+            biased;
+            copied = async {
+                match &mut images {
+                    Some(images) => images.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Err(tokio::sync::broadcast::error::RecvError::Closed) = copied {
+                    images = None;
+                    continue;
+                }
+                let generation = relay.image_generation();
+                reading = (generation != 0).then(|| (generation, read()));
+            }
+            (generation, image) = async {
+                match &mut reading {
+                    Some((generation, read)) => (*generation, read.await.ok().flatten()),
+                    None => std::future::pending().await,
+                }
+            } => {
+                reading = None;
+                if let Some(image) = image {
+                    relay.publish_image(generation, image);
+                }
+            }
+            result = writer.finished() => reply(&mut writing, result.is_ok()),
             change = changes.recv() => match change {
-                Ok(text) => relay.publish(relay.generation(), text),
+                Ok(text) => {
+                    relay.publish(relay.generation(), text);
+                    // The image being read may be older or newer than this
+                    // text. Only the clipboard itself knows.
+                    if let Some((_, reading)) = &mut reading {
+                        *reading = read();
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     // This backend cannot watch the clipboard. Writes still work.
                     changes = changes.resubscribe();
@@ -167,9 +219,28 @@ async fn relay_clipboard(runtime: &HostRuntime, desktop: &dyn DesktopBackend) {
             },
             _ = tick.tick() => (),
         }
+        // Writing text withdraws a waiting image, so if both wait here, the
+        // image is the newer one.
         if let Some(write) = relay.take_write() {
+            if let Some(done) = writer.give_way().await {
+                reply(&mut writing, done.is_ok());
+            }
             let applied = desktop.set_clipboard_text(&write.text).is_ok();
             let _ = write.result.send(applied);
+        }
+        if let Some(ImageWrite { image, result }) = relay.take_image_write() {
+            if let Some(done) = writer.give_way().await {
+                reply(&mut writing, done.is_ok());
+            }
+            let result = Arc::new(Mutex::new(Some(result)));
+            writing = Some(result.clone());
+            let desktop = desktop.clone();
+            writer.start(move |current| {
+                let wanted = || {
+                    result.lock().unwrap().as_ref().is_some_and(|r| !r.is_closed()) && current()
+                };
+                desktop.set_clipboard_image(&image, &wanted)
+            });
         }
     }
 }
@@ -186,5 +257,59 @@ async fn publish_route(host: &LocalHost, listen: SocketAddr) {
             });
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{clipboard_image::ClipboardImage, desktop::mock::MockDesktopBackend, service_clipboard::LocalCopy};
+
+    #[tokio::test]
+    async fn the_relay_reads_and_writes_images_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let state = store.load_state().unwrap();
+        let mock = Arc::new(MockDesktopBackend::default());
+        let desktop: Arc<dyn DesktopBackend> = mock.clone();
+        let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+        runtime.service_clipboard = Some(ServiceClipboard::new(true, || true));
+        let relay = runtime.service_clipboard.as_ref().unwrap();
+        relay.requested(true);
+        let mut copies = relay.subscribe();
+        let picture = |shade| ClipboardImage::new(1, 1, vec![shade, 0, 0, 255]).unwrap();
+        let test = async {
+            // Let the relay subscribe first.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mock.simulate_local_clipboard_image_copy(picture(1));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(copies.try_recv().is_err(), "nobody asked for images");
+
+            relay.want_images(true);
+            mock.simulate_local_clipboard_image_copy(picture(2));
+            let (generation, copy) = copies.recv().await.unwrap();
+            assert_eq!(generation, relay.image_generation());
+            let LocalCopy::Image(image) = copy else { panic!("{copy:?}") };
+            assert!(image.decode().unwrap() == picture(2));
+
+            // Text right after an image: whatever arrives last is on the
+            // clipboard, so the image does not follow the text.
+            mock.simulate_local_clipboard_image_copy(picture(3));
+            mock.simulate_local_clipboard_copy("newer");
+            let mut last = None;
+            while let Ok(copy) = tokio::time::timeout(Duration::from_millis(200), copies.recv()).await {
+                last = Some(copy.unwrap().1);
+            }
+            assert_eq!(last, Some(LocalCopy::Text("newer".into())));
+
+            relay.write_image(image.clone()).await.unwrap();
+            assert!(mock.clipboard_image().unwrap() == picture(2));
+            mock.clipboard_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(relay.write_image(image).await.is_err());
+        };
+        tokio::select! {
+            () = relay_clipboard(&runtime, &desktop) => unreachable!(),
+            done = tokio::time::timeout(Duration::from_secs(5), test) => done.unwrap(),
+        }
     }
 }

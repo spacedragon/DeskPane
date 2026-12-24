@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::audio_stream::{default_audio_stream_provider, ActiveAudioStream, AudioStreamProvider};
 use crate::clipboard::ClipboardCoordinator;
+use crate::service_clipboard::LocalCopy;
 use crate::config::{now_unix_secs, HostState, HostStore, PairedClient};
 use crate::desktop::DesktopBackend;
 use crate::input_state::InputStateTracker;
@@ -318,6 +319,7 @@ pub struct HostRuntime {
     pub(crate) service_file_user: bool,
     pub file_transfers: crate::file_transfer::FileTransferRegistry,
     pub file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore,
+    pub image_transfers: crate::image_transfer::ImageTransfers,
     pub video_pressure: crate::file_transfer::VideoQueuePressure,
     /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
     pub file_transfer_root: Option<std::path::PathBuf>,
@@ -374,6 +376,7 @@ impl HostRuntime {
             service_file_user: false,
             file_transfers: crate::file_transfer::FileTransferRegistry::new(),
             file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
+            image_transfers: Default::default(),
             video_pressure: crate::file_transfer::VideoQueuePressure::new(),
             file_transfer_root: None,
         }
@@ -601,9 +604,22 @@ impl HostRuntime {
     }
 
     pub(crate) async fn file_clipboard_generation(&self, hello: &deskpane_protocol::Hello) -> u64 {
+        self.clipboard_generation(hello, |c| c.clipboard_enabled && c.file_transfer_enabled).await
+    }
+
+    /// Images need no permission beyond the clipboard itself.
+    pub(crate) async fn image_clipboard_generation(&self, hello: &deskpane_protocol::Hello) -> u64 {
+        self.clipboard_generation(hello, |c| c.clipboard_enabled).await
+    }
+
+    async fn clipboard_generation(
+        &self,
+        hello: &deskpane_protocol::Hello,
+        allowed: impl FnOnce(&PairedClient) -> bool,
+    ) -> u64 {
         let mut state = self.state.lock().await;
         if !state.control_enabled || state.clipboard_blocked
-            || !paired(&mut state, hello).is_some_and(|c| c.clipboard_enabled && c.file_transfer_enabled)
+            || !paired(&mut state, hello).is_some_and(|c| allowed(c))
         {
             return 0;
         }
@@ -1191,13 +1207,11 @@ async fn handle_control_session<S>(
         return;
     }
 
-    // Never offered yet, and it must not fall through to the desktop.
-    if let Some(deskpane_protocol::SessionRequest::ClipboardImage { .. }) = hello.session {
-        let _ = write_message(stream, &WireMessage::v1(MessageBody::Error(ErrorMessage {
-            code: ErrorCode::Unsupported,
-            message: "clipboard images are not available".into(),
-            fatal: true,
-        }))).await;
+    // One image of the desktop session that this client already has.
+    if let Some(deskpane_protocol::SessionRequest::ClipboardImage { update_id, direction }) =
+        hello.session.clone()
+    {
+        crate::image_transfer::serve(stream, &runtime, hello, update_id, direction).await;
         return;
     }
 
@@ -1285,8 +1299,10 @@ async fn handle_control_session<S>(
             }
             if let Some(bridge) = &self.runtime.service_clipboard {
                 bridge.requested(false);
+                bridge.want_images(false);
             }
             self.runtime.file_clipboard_offers.clear_all();
+            self.runtime.image_transfers.clear();
             if let Some(claim) = self.gamepad {
                 self.runtime.gamepad.lock().unwrap().release(claim);
             }
@@ -1447,6 +1463,9 @@ async fn handle_control_session<S>(
         && !hello.capabilities.control_state && !hello.capabilities.desktop_input
         && clipboard_enabled && file_transfer_enabled && host_control_enabled
         && runtime.file_clipboard_allowed(&hello).await;
+    let image_state = hello.capabilities.clipboard_image && hello.capabilities.control_state
+        && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
+        && supports_clipboard && supports_desktop_input && desktop.clipboard_image_supported();
     let frosted_preview = hello.capabilities.frosted_preview && independent && supports_hevc_recovery;
     let negotiated_caps = Capabilities {
         gamepad: slot_guard.gamepad.is_some(),
@@ -1475,7 +1494,7 @@ async fn handle_control_session<S>(
         file_transfer: false,
         file_clipboard: file_state || legacy_files,
         file_clipboard_state: file_state,
-        clipboard_image: false,
+        clipboard_image: image_state,
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),
@@ -1510,6 +1529,9 @@ async fn handle_control_session<S>(
     clipboard.reset_for_new_session();
     let mut file_clipboard = crate::file_transfer::FileClipboardCoordinator::default();
     let client_supports_file_clipboard = hello.capabilities.file_clipboard || file_state;
+    let mut images = crate::session_images::SessionImages::new(
+        runtime.clone(), desktop.clone(), hello.clone(), host_id.clone(),
+    );
     let mut file_revision = 0u64;
     let mut file_generation = 0;
     let mut confirmed_revision = Some(0);
@@ -1634,6 +1656,15 @@ async fn handle_control_session<S>(
 
     loop {
         let queued_generation = file_generation;
+        let check_images = check_files && image_state;
+        if check_images {
+            let allowed = host_control_enabled && clipboard_enabled && control_confirmed
+                && client_control_active && !control_paused_for_display_change;
+            if let Some(state) = images.refresh(allowed, file_revision).await {
+                outbound.push(WireMessage::v1(state));
+            }
+            check_files = file_state || legacy_active;
+        }
         if check_files && (file_state || legacy_active) {
             check_files = false;
             let generation = if host_control_enabled && clipboard_enabled && file_transfer_enabled
@@ -1774,7 +1805,7 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::ControlState(state) => {
                                 check_files = true;
-                                if file_state { file_revision += 1; }
+                                if file_state || image_state { file_revision += 1; }
                                 if !state.active && matches!(state.reason.as_str(), "signal_lost" | "awaiting_picture") {
                                     if let Some(video) = &slot_guard.active_video {
                                         video.pause_preview();
@@ -1872,7 +1903,7 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::ClipboardToggle(toggle) if supports_clipboard => {
                                 check_files = true;
-                                if file_state { file_revision += 1; }
+                                if file_state || image_state { file_revision += 1; }
                                 let saved = runtime
                                     .set_clipboard_enabled(&hello.client_id, &hello.auth_token, toggle.enabled)
                                     .await;
@@ -1888,6 +1919,9 @@ async fn handle_control_session<S>(
                             MessageBody::ClipboardUpdate(update) => {
                                 let (mut ack, should_write) = clipboard.handle_remote_update(&update, clipboard_enabled);
                                 if should_write {
+                                    for body in images.give_way(&mut clipboard).await {
+                                        outbound.push(WireMessage::v1(body));
+                                    }
                                     let result = match bridge {
                                         Some(bridge) => bridge.write(&update.text).await,
                                         None => desktop.set_clipboard_text(&update.text),
@@ -1909,6 +1943,12 @@ async fn handle_control_session<S>(
                                 outbound.push(WireMessage::v1(MessageBody::FileClipboardAck(ack)));
                             }
                             MessageBody::FileClipboardAck(_) => {}
+                            MessageBody::ClipboardImageOffer(offer) if image_state => {
+                                for body in images.offer(offer, &mut clipboard).await {
+                                    outbound.push(WireMessage::v1(body));
+                                }
+                            }
+                            MessageBody::ClipboardImageAck(ack) if image_state => images.acknowledged(&ack),
                             MessageBody::SetAppScene(request) if preferences.is_some() => {
                                 let display = slot_guard.active_video.as_ref().and_then(|video| displays.iter().find(|d| d.id == video.display_id));
                                 let sample = scene_read.as_ref().map(|read| read()).unwrap_or_default();
@@ -2310,16 +2350,31 @@ async fn handle_control_session<S>(
             }
             local_clip = async {
                 if let (Some(rx), Some(bridge)) = (&mut managed_rx, bridge) {
-                    let (generation, text) = rx.recv().await.ok()?;
-                    (generation == bridge.generation()).then_some(text)
+                    let (generation, copy) = rx.recv().await.ok()?;
+                    (generation == bridge.generation()).then_some(copy)
                 } else {
-                    clipboard_rx.recv().await.ok()
+                    clipboard_rx.recv().await.ok().map(LocalCopy::Text)
                 }
             } => {
-                if let Some(text) = local_clip {
+                if let Some(LocalCopy::Image(image)) = local_clip {
+                    let read = crate::session_images::Event::Read(Some(image));
+                    for body in images.handle(read, &mut clipboard).await {
+                        outbound.push(WireMessage::v1(body));
+                    }
+                } else if let Some(LocalCopy::Text(text)) = local_clip {
+                    if clipboard.is_news(&text) {
+                        for body in images.local_text(&mut clipboard).await {
+                            outbound.push(WireMessage::v1(body));
+                        }
+                    }
                     if let Some(update) = clipboard.handle_local_change(&host_id, text, clipboard_enabled) {
                         outbound.push(WireMessage::v1(MessageBody::ClipboardUpdate(update)));
                     }
+                }
+            }
+            event = images.next(), if image_state => {
+                for body in images.handle(event, &mut clipboard).await {
+                    outbound.push(WireMessage::v1(body));
                 }
             }
             local_file_clip = async {
@@ -2336,6 +2391,9 @@ async fn handle_control_session<S>(
             } => {
                 if let Some(paths) = local_file_clip {
                     check_files = true;
+                    for body in images.give_way(&mut clipboard).await {
+                        outbound.push(WireMessage::v1(body));
+                    }
                     let authorized = file_generation != 0
                         && runtime.file_clipboard_generation(&hello).await == file_generation;
                     if let Some(update) = file_clipboard.handle_local_change(&host_id, paths, authorized) {
@@ -2397,9 +2455,15 @@ async fn handle_control_session<S>(
                             ).await;
                             break;
                         }
-                        HostControlCommand::ClipboardPolicyChanged => confirmed_revision = None,
+                        HostControlCommand::ClipboardPolicyChanged => {
+                            confirmed_revision = None;
+                            images.doubt();
+                        }
                         HostControlCommand::SetClipboardEnabled { client_id, enabled: requested } if client_id == hello.client_id => {
-                            if !requested { confirmed_revision = None; }
+                            if !requested {
+                                confirmed_revision = None;
+                                images.doubt();
+                            }
                             // The message may be older than a toggle of this session.
                             let enabled = paired(&mut *runtime.state.lock().await, &hello)
                                 .is_some_and(|c| c.clipboard_enabled);

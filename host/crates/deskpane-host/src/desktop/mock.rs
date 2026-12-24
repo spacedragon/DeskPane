@@ -1,3 +1,4 @@
+use crate::clipboard_image::{ClipboardImage, EncodedImage};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -32,6 +33,10 @@ pub struct MockDesktopBackend {
     clipboard_tx: broadcast::Sender<String>,
     clipboard_files: Mutex<Option<Vec<PathBuf>>>,
     clipboard_files_tx: broadcast::Sender<Vec<PathBuf>>,
+    clipboard_image: Mutex<Option<ClipboardImage>>,
+    clipboard_image_tx: broadcast::Sender<()>,
+    /// Fails image writes, as when another program holds the clipboard.
+    pub clipboard_busy: std::sync::atomic::AtomicBool,
     wakes: std::sync::atomic::AtomicUsize,
 }
 
@@ -67,6 +72,9 @@ impl Default for MockDesktopBackend {
             clipboard_tx,
             clipboard_files: Mutex::new(None),
             clipboard_files_tx,
+            clipboard_image: Mutex::new(None),
+            clipboard_image_tx: broadcast::channel(4).0,
+            clipboard_busy: Default::default(),
             wakes: Default::default(),
         }
     }
@@ -99,6 +107,7 @@ impl MockDesktopBackend {
     /// Simulates a user on the Windows desktop copying new text (`WM_CLIPBOARDUPDATE`).
     pub fn simulate_local_clipboard_copy(&self, text: impl Into<String>) {
         let text = text.into();
+        *self.clipboard_image.lock().unwrap() = None;
         *self.clipboard_text.lock().unwrap() = Some(text.clone());
         let _ = self.clipboard_tx.send(text);
     }
@@ -107,6 +116,17 @@ impl MockDesktopBackend {
     pub fn simulate_local_clipboard_files_copy(&self, paths: Vec<PathBuf>) {
         *self.clipboard_files.lock().unwrap() = Some(paths.clone());
         let _ = self.clipboard_files_tx.send(paths);
+    }
+
+    /// Simulates a user on the Host copying an image, for example a screenshot.
+    pub fn simulate_local_clipboard_image_copy(&self, image: ClipboardImage) {
+        *self.clipboard_text.lock().unwrap() = None;
+        *self.clipboard_image.lock().unwrap() = Some(image);
+        let _ = self.clipboard_image_tx.send(());
+    }
+
+    pub fn clipboard_image(&self) -> Option<ClipboardImage> {
+        self.clipboard_image.lock().unwrap().clone()
     }
 }
 
@@ -158,6 +178,7 @@ impl DesktopBackend for MockDesktopBackend {
 
     fn set_clipboard_text(&self, text: &str) -> Result<(), String> {
         let owned = text.to_string();
+        *self.clipboard_image.lock().unwrap() = None;
         *self.clipboard_text.lock().unwrap() = Some(owned.clone());
         // Simulate Windows firing WM_CLIPBOARDUPDATE after SetClipboardData.
         let _ = self.clipboard_tx.send(owned);
@@ -180,6 +201,35 @@ impl DesktopBackend for MockDesktopBackend {
         let owned = paths.to_vec();
         *self.clipboard_files.lock().unwrap() = Some(owned.clone());
         let _ = self.clipboard_files_tx.send(owned);
+        Ok(())
+    }
+
+    fn clipboard_image_supported(&self) -> bool {
+        true
+    }
+
+    fn subscribe_clipboard_image_changes(&self) -> Option<broadcast::Receiver<()>> {
+        Some(self.clipboard_image_tx.subscribe())
+    }
+
+    fn read_clipboard_image(&self) -> Result<Option<ClipboardImage>, String> {
+        Ok(self.clipboard_image())
+    }
+
+    fn set_clipboard_image(
+        &self,
+        image: &EncodedImage,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), String> {
+        let image = image.decode().map_err(|e| e.to_string())?;
+        if self.clipboard_busy.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("clipboard is busy".into());
+        }
+        if !current() {
+            return Err("superseded".into());
+        }
+        *self.clipboard_text.lock().unwrap() = None;
+        *self.clipboard_image.lock().unwrap() = Some(image);
         Ok(())
     }
 

@@ -108,6 +108,23 @@ impl ClipboardCoordinator {
         })
     }
 
+    /// Shared by text and images, so that the client can order them.
+    pub(crate) fn next_seq(&mut self) -> u64 {
+        self.host_seq += 1;
+        self.host_seq
+    }
+
+    /// False for the echo of a remote update and for repeated notifications.
+    pub(crate) fn is_news(&self, text: &str) -> bool {
+        self.pending_echo_suppression.as_deref() != Some(text)
+            && self.last_broadcast_text.as_deref() != Some(text)
+    }
+
+    /// Something else replaced the last text, so copying it again counts.
+    pub(crate) fn forget_last(&mut self) {
+        self.last_broadcast_text = None;
+    }
+
     /// Resets session-local duplicate tracking on reconnect so newly copied text in a fresh
     /// session is always forwarded.
     pub fn reset_for_new_session(&mut self) {
