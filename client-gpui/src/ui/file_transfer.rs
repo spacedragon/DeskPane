@@ -528,7 +528,13 @@ impl FileTransferWorkspaceView {
 
     fn send_dropped(&mut self, dir: String, cx: &mut Context<Self>) {
         if self.status == ConnectionStatus::Connected && !dir.is_empty() {
-            let paths = std::mem::take(&mut self.dropped);
+            // One upload cannot hold two items of the same name. A later one stays
+            // pending, so that sending it next raises the usual conflict question.
+            let mut names = std::collections::HashSet::new();
+            let (paths, later) = std::mem::take(&mut self.dropped).into_iter().partition(|p| {
+                names.insert(p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            });
+            self.dropped = later;
             self.start_upload_to(paths, dir, cx);
         }
     }

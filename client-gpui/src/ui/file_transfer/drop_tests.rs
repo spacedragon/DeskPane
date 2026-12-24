@@ -373,3 +373,50 @@ fn a_send_that_the_connection_never_read_ends_and_can_be_resumed() {
     wait(&view, cx, "upload", |v| completed(v) == 1);
     assert_eq!(host.names(), ["a.txt", "b.txt"]);
 }
+
+#[test]
+fn equal_names_from_two_folders_are_sent_one_after_the_other() {
+    let host = Host::start(true);
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let files = [dirs[0].path().join("a.txt"), dirs[1].path().join("A.txt")];
+    fs::write(&files[0], "first").unwrap();
+    fs::write(&files[1], "second").unwrap();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&host, &mut app);
+    wait(&view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
+    view.update(cx, |v, cx| {
+        v.offer_dropped(files.to_vec(), cx);
+        v.send_dropped(v.current_remote_dir.clone(), cx);
+        assert_eq!(v.dropped, files[1..]);
+    });
+    wait(&view, cx, "upload", |v| completed(v) == 1);
+    assert_eq!(host.names(), ["a.txt"]);
+    assert_eq!(fs::read_to_string(host.files.path().join("a.txt")).unwrap(), "first");
+    view.read_with(cx, |v, _| assert_eq!(v.dropped, files[1..]));
+}
+
+#[test]
+fn a_disconnect_ends_an_upload_that_was_accepted_but_not_reported() {
+    let host = Host::start(true);
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("a.txt");
+    fs::write(&source, "mine").unwrap();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&host, &mut app);
+    wait(&view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
+    view.update(cx, |v, cx| {
+        v.offer_dropped(vec![source], cx);
+        v.send_dropped(v.current_remote_dir.clone(), cx);
+        assert_eq!(v.transfers[0].status, TransferStatus::Running);
+        v.on_event(FileTransferEvent {
+            generation: 1,
+            event: FileTransferClientEvent::Disconnected {
+                reason: "lost".into(),
+                code: None,
+                retryable: true,
+            },
+        });
+        assert!(matches!(v.transfers[0].status, TransferStatus::Failed(_)));
+        assert!(v.transfers[0].resumable);
+    });
+}
