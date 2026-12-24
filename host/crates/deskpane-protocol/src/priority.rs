@@ -129,6 +129,16 @@ impl PrioritizedOutboundQueue {
         });
     }
 
+    /// Sends copied text that is waiting before any input queued from now on,
+    /// so that a paste finds it.
+    pub fn keep_text_before_input(&mut self) {
+        let (text, rest) = std::mem::take(&mut self.clipboard)
+            .into_iter()
+            .partition(|m| matches!(m.body, MessageBody::ClipboardUpdate(_)));
+        self.clipboard = rest;
+        self.input.extend::<VecDeque<_>>(text);
+    }
+
     pub fn dropped_count(&self) -> u64 {
         self.dropped_count
     }
@@ -141,8 +151,9 @@ impl PrioritizedOutboundQueue {
         // ReleaseAllInput invalidates any unsent queued input events so a stale KeyDown
         // can never be transmitted after ReleaseAllInput.
         if matches!(msg.body, MessageBody::ReleaseAllInput(_)) {
-            self.dropped_count += self.input.len() as u64;
-            self.input.clear();
+            let before = self.input.len();
+            self.input.retain(|m| matches!(m.body, MessageBody::ClipboardUpdate(_)));
+            self.dropped_count += (before - self.input.len()) as u64;
         }
 
         // Coalesce consecutive mouse move events at the tail of the input queue.

@@ -273,6 +273,7 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
     // Local change produces ClipboardUpdate.
     let msg = clip
         .poll_local_change(11, || Some("hello world".into()))
+        .unwrap()
         .unwrap();
     assert!(matches!(msg.body, MessageBody::ClipboardUpdate(_)));
 

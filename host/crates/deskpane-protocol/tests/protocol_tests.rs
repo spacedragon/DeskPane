@@ -116,6 +116,43 @@ fn multi_monitor_coordinate_mapping_handles_negative_and_secondary_origins() {
 }
 
 #[test]
+fn copied_text_goes_before_the_paste_and_survives_releasing_input() {
+    let text = |id: &str| {
+        WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: id.into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "hello".into(),
+        }))
+    };
+    let click = |seq| {
+        WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+            seq,
+            InputEvent::MouseButton { button: MouseButton::Left, pressed: true },
+        )))
+    };
+    let mut q = PrioritizedOutboundQueue::new(8);
+    for msg in [click(1), text("a"), text("b")] {
+        q.push(msg);
+    }
+    q.keep_text_before_input();
+    q.push(click(2));
+    q.push(text("c"));
+    let expected = [click(1), text("a"), text("b"), click(2), text("c")];
+    assert_eq!(std::iter::from_fn(|| q.pop()).collect::<Vec<_>>(), expected);
+
+    q.push(text("a"));
+    q.keep_text_before_input();
+    q.push(click(1));
+    let release = WireMessage::v1(MessageBody::ReleaseAllInput(deskpane_protocol::ReleaseAllInput {
+        reason: "blur".into(),
+    }));
+    q.push(release.clone());
+    assert_eq!(std::iter::from_fn(|| q.pop()).collect::<Vec<_>>(), [release, text("a")]);
+    assert_eq!(q.dropped_count(), 1);
+}
+
+#[test]
 fn prioritized_queue_prioritizes_control_and_input_and_coalesces_mouse_moves() {
     let mut q = PrioritizedOutboundQueue::new(8);
 

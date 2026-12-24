@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use deskpane_protocol::{
     ClipboardAck, ClipboardToggle, ClipboardUpdate, MAX_CLIPBOARD_TEXT_BYTES, MessageBody,
-    WireMessage,
+    WireMessage, framing::encode_frame,
 };
 use uuid::Uuid;
 
@@ -51,6 +51,10 @@ impl ClipboardLease {
     }
 }
 
+/// The copied text does not fit in one message, so it was not sent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TextTooLarge;
+
 /// Bidirectional plain-text clipboard sync state machine (matches Swift `ClipboardSyncManager`).
 #[derive(Debug)]
 pub struct ClipboardSyncController {
@@ -63,6 +67,8 @@ pub struct ClipboardSyncController {
     last_observed_change_count: i64,
     suppressed_change_count: Option<i64>,
     pending_ack_update_id: Option<String>,
+    /// The latest local text was refused, so the Host still has an older one.
+    refused: bool,
 }
 
 impl ClipboardSyncController {
@@ -76,6 +82,7 @@ impl ClipboardSyncController {
             last_observed_change_count: initial_change_count,
             suppressed_change_count: None,
             pending_ack_update_id: None,
+            refused: false,
         }
     }
 
@@ -91,6 +98,7 @@ impl ClipboardSyncController {
         self.last_observed_change_count = current_change_count;
         self.suppressed_change_count = None;
         self.pending_ack_update_id = None;
+        self.refused = false;
         if !connected {
             self.last_confirmed_host_seq = 0;
         }
@@ -104,6 +112,7 @@ impl ClipboardSyncController {
 
     pub fn set_enabled(&mut self, enabled: bool, current_change_count: i64) -> Option<WireMessage> {
         self.enabled = enabled;
+        self.refused = false;
         self.last_observed_change_count = current_change_count;
         if !enabled {
             self.pending_ack_update_id = None;
@@ -117,11 +126,18 @@ impl ClipboardSyncController {
         }
     }
 
+    /// Pasting now would insert older text than the user copied. Only a newer
+    /// text ends this: one that was sent, or one that came from the Host.
+    /// Confirmations and copied files say nothing about the text there.
+    pub fn paste_blocked(&self) -> bool {
+        self.refused
+    }
+
     pub fn poll_local_change(
         &mut self,
         current_change_count: i64,
         read_text: impl FnOnce() -> Option<String>,
-    ) -> Option<WireMessage> {
+    ) -> Option<Result<WireMessage, TextTooLarge>> {
         if current_change_count == self.last_observed_change_count {
             return None;
         }
@@ -137,18 +153,23 @@ impl ClipboardSyncController {
         }
 
         let text = read_text()?;
-        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-            return None;
-        }
-
+        let update_id = Uuid::new_v4().to_string();
         let update = ClipboardUpdate {
-            update_id: Uuid::new_v4().to_string(),
+            update_id: update_id.clone(),
             source_device_id: self.local_device_id.clone(),
             host_seq: None,
             text,
         };
-        self.pending_ack_update_id = Some(update.update_id.clone());
-        Some(WireMessage::v1(MessageBody::ClipboardUpdate(update)))
+        let message = WireMessage::v1(MessageBody::ClipboardUpdate(update));
+        // Escaping can make the message much longer than the text. A frame
+        // that is too long would end the session, so encode it to find out.
+        // An earlier update may still be waiting for its confirmation.
+        self.refused = encode_frame(&message).is_err();
+        if self.refused {
+            return Some(Err(TextTooLarge));
+        }
+        self.pending_ack_update_id = Some(update_id);
+        Some(Ok(message))
     }
 
     /// `write_text` returns the new change count, or nothing if it failed. A
@@ -188,14 +209,17 @@ impl ClipboardSyncController {
                 reason: Some("stale_sequence".to_string()),
             }
         } else {
-            let Some(new_count) = write_text(&update.text) else {
-                return None;
-            };
+            let new_count = write_text(&update.text)?;
             if seq > 0 {
                 self.last_confirmed_host_seq = seq;
             }
             self.suppressed_change_count = Some(new_count);
             self.last_observed_change_count = new_count;
+            // An update of ours that is still on its way may replace this
+            // text on the Host again.
+            if self.pending_ack_update_id.is_none() {
+                self.refused = false;
+            }
             self.last_synced_at = Some(Instant::now());
             ClipboardAck {
                 update_id: update.update_id.clone(),
@@ -276,7 +300,7 @@ mod tests {
         clip.set_session_connected(true, true, 0);
         for applied in [false, true] {
             let sent = clip.poll_local_change(i64::from(applied) + 1, || Some("text".into()));
-            let Some(MessageBody::ClipboardUpdate(sent)) = sent.map(|m| m.body) else { panic!() };
+            let Some(Ok(MessageBody::ClipboardUpdate(sent))) = sent.map(|r| r.map(|m| m.body)) else { panic!() };
             assert!(clip.last_synced_at.is_none());
             clip.handle_host_ack(&ClipboardAck {
                 update_id: sent.update_id,
@@ -286,5 +310,47 @@ mod tests {
             });
             assert_eq!(clip.last_synced_at.is_some(), applied);
         }
+    }
+
+    #[test]
+    fn pasting_stays_blocked_until_the_host_has_newer_text() {
+        let huge = || Some("x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1));
+        let from_host = |seq| ClipboardUpdate {
+            update_id: format!("host-{seq}"),
+            source_device_id: "host".into(),
+            host_seq: Some(seq),
+            text: "remote".into(),
+        };
+        let mut clip = ClipboardSyncController::new("client".into(), 0);
+        clip.set_session_connected(true, true, 0);
+        let Some(Ok(old)) = clip.poll_local_change(1, || Some("old".into())) else { panic!() };
+        let MessageBody::ClipboardUpdate(old) = old.body else { panic!() };
+        assert_eq!(clip.poll_local_change(2, huge), Some(Err(TextTooLarge)));
+        // Pasting again looks again and finds nothing new. Files have no text.
+        assert!(clip.poll_local_change(2, || panic!("unchanged")).is_none());
+        assert!(clip.poll_local_change(3, || None).is_none());
+        assert!(clip.paste_blocked());
+        // The Host sent this before "old" replaced it there.
+        assert!(clip.handle_remote_update(&from_host(1), |_| Some(4)).is_some());
+        assert!(clip.paste_blocked());
+        clip.handle_host_ack(&ClipboardAck {
+            update_id: old.update_id,
+            host_seq: 2,
+            applied: true,
+            reason: None,
+        });
+        assert!(clip.paste_blocked(), "a late confirmation is about older text");
+        // A write that failed here leaves the refused copy in place.
+        assert!(clip.handle_remote_update(&from_host(3), |_| None).is_none());
+        assert!(clip.paste_blocked());
+        assert!(clip.handle_remote_update(&from_host(3), |_| Some(5)).is_some());
+        assert!(!clip.paste_blocked(), "text copied on the Host can be pasted there");
+
+        assert_eq!(clip.poll_local_change(6, huge), Some(Err(TextTooLarge)));
+        assert!(matches!(clip.poll_local_change(7, || Some("short".into())), Some(Ok(_))));
+        assert!(!clip.paste_blocked());
+        assert_eq!(clip.poll_local_change(8, huge), Some(Err(TextTooLarge)));
+        clip.set_enabled(false, 8);
+        assert!(!clip.paste_blocked(), "without sync the remote clipboard stands alone");
     }
 }

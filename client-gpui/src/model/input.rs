@@ -324,6 +324,8 @@ pub struct InputSessionController {
     #[cfg(target_os = "linux")]
     linux_keys: std::collections::HashMap<u32, KeyCode>,
     held_keys: HashSet<KeyCode>,
+    /// This press was not sent, so its release must not be either.
+    withheld_key: Option<KeyCode>,
     held_buttons: HashSet<MouseButton>,
     command_held_locally: bool,
     control_held_locally: bool,
@@ -500,6 +502,12 @@ impl InputSessionController {
         if is_repeat && !self.held_keys.contains(&key) {
             return (Vec::new(), false);
         }
+        if self.withheld_key == Some(key) {
+            self.withheld_key = None;
+            if !pressed {
+                return (Vec::new(), false);
+            }
+        }
         if !self.forward_meta && matches!(key, KeyCode::MetaLeft | KeyCode::MetaRight) {
             self.command_held_locally = pressed;
             let mut out = Vec::new();
@@ -516,8 +524,14 @@ impl InputSessionController {
 
         let is_paste = pressed
             && !is_repeat
-            && key == KeyCode::KeyV
-            && (self.command_held_locally || self.control_held_locally);
+            && match key {
+                KeyCode::KeyV => self.command_held_locally || self.control_held_locally,
+                KeyCode::Insert => {
+                    self.held_keys.contains(&KeyCode::ShiftLeft)
+                        || self.held_keys.contains(&KeyCode::ShiftRight)
+                }
+                _ => false,
+            };
 
         if self.command_held_locally && is_command_to_control_shortcut_key(key) {
             let mut out = Vec::new();
@@ -530,6 +544,19 @@ impl InputSessionController {
         }
 
         (vec![self.emit_key(key, pressed, is_repeat)], is_paste)
+    }
+
+    /// Takes the key that would paste out of what `handle_key` just returned.
+    /// Modifiers stay, so the rest of the keyboard works as before.
+    pub fn withhold_paste(&mut self, msgs: &mut Vec<WireMessage>) {
+        if let Some(MessageBody::InputEvent(InputEventMessage {
+            event: InputEvent::Key { key, pressed: true, .. },
+            ..
+        })) = msgs.pop().map(|msg| msg.body)
+        {
+            self.held_keys.remove(&key);
+            self.withheld_key = Some(key);
+        }
     }
 
     pub fn handle_mouse_move_abs(&mut self, nx: f64, ny: f64) -> Option<WireMessage> {
@@ -664,6 +691,7 @@ impl InputSessionController {
             self.linux_keys.clear();
         }
         self.held_keys.clear();
+        self.withheld_key = None;
         self.command_held_locally = false;
         self.control_held_locally = false;
         self.synthetic_control_for_command = false;
@@ -728,6 +756,42 @@ mod display_pause_tests {
         assert!(input.display_paused);
         input.set_user_control_enabled(true);
         assert!(input.is_forwarding_active());
+    }
+
+    #[test]
+    fn a_withheld_paste_sends_neither_press_nor_release() {
+        let keys = |msgs: &[WireMessage]| -> Vec<(KeyCode, bool)> {
+            msgs.iter()
+                .filter_map(|m| match &m.body {
+                    MessageBody::InputEvent(InputEventMessage {
+                        event: InputEvent::Key { key, pressed, .. }, ..
+                    }) => Some((*key, *pressed)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (forward_meta, modifier, sent, paste) in [
+            (false, KeyCode::MetaLeft, KeyCode::ControlLeft, KeyCode::KeyV),
+            (true, KeyCode::ControlLeft, KeyCode::ControlLeft, KeyCode::KeyV),
+            (true, KeyCode::ShiftRight, KeyCode::ShiftRight, KeyCode::Insert),
+        ] {
+            let mut input = InputSessionController { forward_meta, ..active() };
+            let mut before = keys(&input.handle_key(modifier, true, false).0);
+            for _ in 0..2 {
+                let (mut msgs, is_paste) = input.handle_key(paste, true, false);
+                assert!(is_paste);
+                input.withhold_paste(&mut msgs);
+                before.extend(keys(&msgs));
+                assert!(input.handle_key(paste, true, true).0.is_empty());
+                assert!(input.handle_key(paste, false, false).0.is_empty());
+            }
+            assert_eq!(before, [(sent, true)]);
+            // Other keys and a later paste work as always.
+            assert_eq!(keys(&input.handle_key(KeyCode::KeyA, true, false).0), [(KeyCode::KeyA, true)]);
+            assert_eq!(keys(&input.handle_key(paste, true, false).0), [(paste, true)]);
+            assert_eq!(keys(&input.handle_key(paste, false, false).0), [(paste, false)]);
+            assert_eq!(keys(&input.handle_key(modifier, false, false).0), [(sent, false)]);
+        }
     }
 
     #[test]

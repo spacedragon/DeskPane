@@ -26,7 +26,7 @@ use crate::sync::{
     VideoPacingQueue,
 };
 use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
-use crate::model::clipboard::{ClipboardLease, ClipboardSyncController};
+use crate::model::clipboard::{ClipboardLease, ClipboardSyncController, TextTooLarge};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
     ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
@@ -1416,11 +1416,7 @@ impl AppController {
                     };
                 }
             }
-            if let Some(msg) = self
-                .clipboard_controller
-                .poll_local_change(count, NativeBridge::clipboard_read_string)
-            {
-                self.host_client.send(msg);
+            if self.send_local_text() {
                 self.clipboard_state = ClipboardSyncState::On {
                     last_synced_at: self.clipboard_controller.last_synced_at,
                 };
@@ -1553,20 +1549,20 @@ impl AppController {
                 }
                 {
                     let code = raw.key;
-                    let (msgs, is_paste) =
+                    let (mut msgs, is_paste) =
                         self.input_controller
                             .handle_key(code, raw.pressed, raw.is_repeat);
                     if is_paste && self.clipboard_lease.permitted() {
                         // Sync latest Mac pasteboard immediately before forwarding Ctrl+V!
-                        let count = NativeBridge::clipboard_change_count();
-                        if let Some(clip_msg) = self
-                            .clipboard_controller
-                            .poll_local_change(count, NativeBridge::clipboard_read_string)
-                        {
-                            self.host_client.send(clip_msg);
+                        self.send_local_text();
+                        if self.clipboard_controller.paste_blocked() {
+                            self.input_controller.withhold_paste(&mut msgs);
+                            self.push_session_toast(NoticeLevel::Warning, tr::paste_text_too_large());
                         }
+                        self.host_client.send_paste(msgs);
+                    } else {
+                        self.host_client.send_batch(msgs);
                     }
-                    self.host_client.send_batch(msgs);
                 }
             }
             BridgeEvent::NetworkNeedIdr(ev) => {
@@ -3608,6 +3604,22 @@ impl AppController {
             if !granted_before {
                 self.clipboard_controller.rebaseline(NativeBridge::clipboard_change_count());
             }
+        }
+    }
+
+    /// Sends text the user copied since the last look, if there is any.
+    fn send_local_text(&mut self) -> bool {
+        let count = NativeBridge::clipboard_change_count();
+        match self.clipboard_controller.poll_local_change(count, NativeBridge::clipboard_read_string) {
+            Some(Ok(msg)) => {
+                self.host_client.send(msg);
+                true
+            }
+            Some(Err(TextTooLarge)) => {
+                self.push_session_toast(NoticeLevel::Warning, tr::copied_text_too_large());
+                false
+            }
+            None => false,
         }
     }
 

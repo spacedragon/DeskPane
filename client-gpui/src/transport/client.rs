@@ -705,6 +705,15 @@ impl HostSessionClient {
         }
     }
 
+    /// Sends the keys of a paste after any copied text that is still queued,
+    /// which input would otherwise overtake.
+    pub fn send_paste(&self, msgs: Vec<WireMessage>) {
+        if let Some(handle) = self.active.lock().as_ref() {
+            handle.outbound.lock().queue.keep_text_before_input();
+        }
+        self.send_batch(msgs);
+    }
+
     pub fn send_batch(&self, msgs: Vec<WireMessage>) {
         if msgs.is_empty() {
             return;
@@ -1017,6 +1026,9 @@ async fn only_explicit_desktop_waits_for_consent_heartbeats() {
 
 #[cfg(test)]
 mod file_clipboard;
+
+#[cfg(test)]
+mod clipboard_limit;
 
 #[cfg(test)]
 mod shutdown;

@@ -2104,6 +2104,14 @@ message!(copy_failed,
     "Could not copy to this computer's clipboard",
     "无法复制到本机剪贴板",
     "無法複製到本機剪貼簿");
+message!(copied_text_too_large,
+    "The text you copied is too large to sync. The remote clipboard was not changed.",
+    "复制的文字过大，无法同步。远端剪贴板未更改。",
+    "複製的文字過大，無法同步。遠端剪貼簿未變更。");
+message!(paste_text_too_large,
+    "Not pasted: the text you copied is too large to sync. Copy less text, or use Paste in the remote app's menu for what is on the remote clipboard.",
+    "未粘贴：复制的文字过大，无法同步。请减少复制的内容；如需粘贴远端剪贴板中的内容，请使用远端应用菜单中的“粘贴”。",
+    "未貼上：複製的文字過大，無法同步。請減少複製的內容；如需貼上遠端剪貼簿中的內容，請使用遠端應用程式選單中的「貼上」。");
 message!(select_first,
     "Drag to select text first",
     "请先拖动鼠标选择要复制的内容",
