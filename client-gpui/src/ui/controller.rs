@@ -20,7 +20,7 @@ use gpui_kit::*;
 
 use super::stream::{Request, VideoAction};
 use crate::bridge::{
-    AudioSnapshot, BridgeEvent, ClipboardAccess, ClipboardText, IncomingFrame, NativeBridge, PixelBuffer, SharedBridgeState, VideoDeviceInfo,
+    AudioSnapshot, BridgeEvent, ClipboardText, IncomingFrame, NativeBridge, PixelBuffer, SharedBridgeState, VideoDeviceInfo,
     VideoSignalSnapshot, format_fourcc,
 };
 use crate::sync::{
@@ -43,7 +43,7 @@ use crate::model::store::{
     ClientPrefsData, ClientPrefsStore, ClientStoreData, NetworkAudioQuality, PairedHostRecord,
     PairingStore, SessionHistoryEntry, SessionHistoryStore,
 };
-use crate::transport::{HostClientEvent, HostSessionClient, PairOutcome};
+use crate::transport::{HostClientEvent, HostSessionClient, PairOutcome, TextGrant};
 
 #[derive(Debug, Clone)]
 pub struct AppNotice {
@@ -212,6 +212,8 @@ pub struct AppController {
     pub file_clipboard_controller: crate::model::file_clipboard::FileClipboardController,
     pub clipboard_state: ClipboardSyncState,
     clipboard_lease: ClipboardLease,
+    /// Held while `clipboard_lease` permits access.
+    text_grant: Option<TextGrant>,
     local_clipboard: Box<dyn LocalClipboard>,
     pub cursor_state: CursorPresentationState,
 
@@ -408,6 +410,7 @@ impl AppController {
             clipboard_controller,
             clipboard_state: initial_clipboard_state,
             clipboard_lease: ClipboardLease::default(),
+            text_grant: None,
             local_clipboard: Box::new(DesktopClipboard),
             cursor_state: CursorPresentationState::default(),
             main_window: None,
@@ -3623,16 +3626,30 @@ impl AppController {
             && self.clipboard_controller.enabled
             && self.host_control_enabled
             && self.input_controller.has_control();
+        // The Host may have ended control before the news of it got here. That
+        // counts even if control is back by now.
+        if !permitted || !self.text_grant.as_ref().is_some_and(TextGrant::is_live) {
+            self.text_grant = None;
+            self.set_clipboard_access(false);
+            if permitted {
+                self.text_grant = self.host_client.grant_clipboard_text();
+            }
+        }
+        self.set_clipboard_access(self.text_grant.is_some());
+    }
+
+    fn set_clipboard_access(&mut self, permitted: bool) {
         let granted_before = self.clipboard_lease.permitted();
-        if let Some(access) = self.clipboard_lease.update(permitted, self.input_controller.window_focused) {
-            NativeBridge::clipboard_set_access(access);
-            if access == ClipboardAccess::Off && self.host_client.withdraw_clipboard_text() {
+        let focused = self.input_controller.window_focused;
+        let Some(access) = self.clipboard_lease.update(permitted, focused) else { return };
+        NativeBridge::clipboard_set_access(access);
+        if !permitted {
+            if self.host_client.withdraw_clipboard_text() {
                 self.clipboard_controller.withdrawn();
             }
+        } else if !granted_before {
             // A copy made while access was withdrawn is never news.
-            if !granted_before {
-                self.clipboard_controller.rebaseline(self.local_clipboard.change_count());
-            }
+            self.clipboard_controller.rebaseline(self.local_clipboard.change_count());
         }
     }
 
@@ -3652,8 +3669,12 @@ impl AppController {
     fn send_text(&mut self, news: Option<Result<WireMessage, TextTooLarge>>) -> bool {
         match news {
             Some(Ok(msg)) => {
-                self.host_client.send(msg);
-                true
+                let grant = self.text_grant.as_ref();
+                let sent = grant.is_some_and(|grant| self.host_client.send_clipboard_text(grant, msg));
+                if !sent {
+                    self.clipboard_controller.withdrawn();
+                }
+                sent
             }
             Some(Err(TextTooLarge)) => {
                 self.push_session_toast(NoticeLevel::Warning, tr::copied_text_too_large());

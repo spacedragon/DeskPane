@@ -1,9 +1,9 @@
 //! JSON escapes can double the size of text that is itself within its limit.
 //! Such a copy must never reach the wire, where it would end the session.
-use super::shutdown::{Pipe, connect};
+use super::shutdown::{Pipe, connect, text_grant};
 use super::*;
 use crate::bridge::ClipboardText;
-use crate::model::{clipboard::ClipboardSyncController, paste::{Paste, Undelivered}};
+use crate::model::{clipboard::{ClipboardSyncController, TextTooLarge}, paste::{Paste, Undelivered}};
 use deskpane_protocol::{
     ClipboardAck, InputEvent, InputEventMessage, KeyCode, MAX_CLIPBOARD_TEXT_BYTES, MAX_FRAME_BYTES,
 };
@@ -42,7 +42,8 @@ async fn a_frame_over_the_limit_ends_the_session() {
     let (tx, peers) = async_channel::unbounded();
     let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
     let _peer = within(connect(&client, &peers, "host", true)).await;
-    client.send(WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+    let grant = within(text_grant(&client)).await;
+    client.send_clipboard_text(&grant, WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
         update_id: uuid::Uuid::nil().to_string(),
         source_device_id: "client".into(),
         host_seq: None,
@@ -61,11 +62,15 @@ async fn an_oversize_copy_is_refused_and_the_session_goes_on() {
     let mut peer = within(connect(&client, &peers, "host", true)).await;
     let mut clip = ClipboardSyncController::new("client".into(), 0);
     clip.set_session_connected(true, true, 0);
+    let grant = within(text_grant(&client)).await;
+    let send = |copy: Option<Result<WireMessage, TextTooLarge>>| {
+        assert!(client.send_clipboard_text(&grant, copy.unwrap().unwrap()));
+    };
     let mut received = async || within(read_message(&mut peer)).await.unwrap().unwrap().body;
 
     // Exactly at the limit still goes out.
     let largest = text_for(MAX_FRAME_BYTES);
-    client.send(clip.poll_local_change(1, || ClipboardText::Text(largest.clone())).unwrap().unwrap());
+    send(clip.poll_local_change(1, || ClipboardText::Text(largest.clone())));
     let MessageBody::ClipboardUpdate(first) = received().await else { panic!() };
     assert_eq!(first.text, largest);
 
@@ -86,7 +91,7 @@ async fn an_oversize_copy_is_refused_and_the_session_goes_on() {
     assert!(clip.last_synced_at.is_some() && clip.last_confirmed_host_seq == 1);
     assert_eq!(clip.paste.paste(0), refused);
 
-    client.send(clip.poll_local_change(3, || ClipboardText::Text("next".into())).unwrap().unwrap());
+    send(clip.poll_local_change(3, || ClipboardText::Text("next".into())));
     let MessageBody::ClipboardUpdate(next) = received().await else { panic!() };
     assert_eq!(next.text, "next");
     assert_eq!(clip.paste.paste(0), Paste::Wait);

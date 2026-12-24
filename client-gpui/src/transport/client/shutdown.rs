@@ -82,6 +82,16 @@ pub(crate) async fn connect(
     peer
 }
 
+/// The grant for copied text, once the client has read the Welcome.
+pub(crate) async fn text_grant(client: &HostSessionClient) -> TextGrant {
+    loop {
+        if let Some(grant) = client.grant_clipboard_text() {
+            return grant;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 fn remove() -> WireMessage {
     WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest {
         mode: None,
@@ -91,11 +101,11 @@ fn remove() -> WireMessage {
 }
 
 async fn block_write(client: &HostSessionClient, old: &mut DuplexStream) -> Vec<u8> {
-    let msg = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+    let msg = WireMessage::v1(MessageBody::ClipboardAck(ClipboardAck {
         update_id: "flight".into(),
-        source_device_id: "client".into(),
-        host_seq: None,
-        text: "x".repeat(4096),
+        host_seq: 0,
+        applied: false,
+        reason: Some("x".repeat(4096)),
     }));
     let frame = encode_frame(&msg).unwrap();
     client.send(msg);
@@ -200,12 +210,12 @@ async fn outbound_file_offers_require_the_current_connections_confirmation() {
                 total_bytes: 6,
             },
         ));
-        // An ordinary text message fences the same FIFO as the file offer.
-        let marker = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+        // An ordinary confirmation fences the same FIFO as the file offer.
+        let marker = WireMessage::v1(MessageBody::ClipboardAck(ClipboardAck {
             update_id: "marker".into(),
-            source_device_id: "client".into(),
-            host_seq: None,
-            text: "fixture".into(),
+            host_seq: 0,
+            applied: true,
+            reason: None,
         }));
         let assert_silent =
             async |peer: &mut DuplexStream, grant: &tokio::sync::watch::Receiver<()>| {

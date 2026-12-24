@@ -156,13 +156,68 @@ struct DesktopOutbound {
     controlling: bool,
     clipboard_disabled: bool,
     grant: Option<tokio::sync::watch::Sender<()>>,
+    /// Copied text leaves only under this grant. It ends here as soon as the
+    /// Host ends control, while the UI may not have heard about that yet.
+    text_grant: Option<tokio::sync::watch::Sender<()>>,
     /// Copied text was discarded, and the UI does not know yet.
     text_withdrawn: bool,
+    host_control: bool,
+    /// The displays of the Host changed, and control was not confirmed since.
+    displays_changed: bool,
 }
 
 impl DesktopOutbound {
-    fn withdraw_text(&mut self) {
+    fn end_text(&mut self) {
+        self.text_grant = None;
         self.text_withdrawn |= self.queue.discard_clipboard_text();
+    }
+
+    /// Nothing may be granted before the Host allows control.
+    fn host_control(&mut self, state: &WireControlState) {
+        if state.active {
+            self.host_control = true;
+            self.displays_changed = false;
+            return;
+        }
+        if state.reason == "display_changed" {
+            self.displays_changed = true;
+        } else {
+            self.host_control = false;
+        }
+        self.invalidate();
+        self.end_text();
+    }
+
+    fn grant_text(&mut self) -> Option<TextGrant> {
+        self.end_text();
+        if !self.host_control || self.displays_changed || self.clipboard_disabled {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::watch::channel(());
+        self.text_grant = Some(tx);
+        Some(TextGrant(rx))
+    }
+
+    /// False if `grant` has ended. The text is then dropped.
+    fn push_text(&mut self, grant: &TextGrant, msg: WireMessage) -> bool {
+        let current = self.text_grant.as_ref().is_some_and(|tx| grant.0.same_channel(&tx.subscribe()));
+        current && self.queue.push(msg)
+    }
+
+    fn pop(&mut self) -> Option<WireMessage> {
+        loop {
+            let msg = self.queue.pop()?;
+            if self.text_grant.is_some() || !matches!(msg.body, MessageBody::ClipboardUpdate(_)) {
+                return Some(msg);
+            }
+            self.text_withdrawn = true;
+        }
+    }
+
+    fn close(&mut self) {
+        self.host_control = false;
+        self.invalidate();
+        self.end_text();
     }
 
     fn invalidate(&mut self) {
@@ -172,9 +227,21 @@ impl DesktopOutbound {
 
     fn push(&mut self, msg: WireMessage) {
         match &msg.body {
-            MessageBody::ControlState(state) => self.controlling = state.active,
-            MessageBody::ClipboardToggle(toggle) => self.clipboard_disabled = !toggle.enabled,
-            MessageBody::FileClipboardUpdate(_) | MessageBody::FileClipboardAck(_) => return,
+            MessageBody::ControlState(state) => {
+                self.controlling = state.active;
+                // This confirms control for the new displays, as on the Host.
+                self.displays_changed &= !state.active;
+            }
+            MessageBody::ClipboardToggle(toggle) => {
+                self.clipboard_disabled = !toggle.enabled;
+                if self.clipboard_disabled {
+                    self.end_text();
+                }
+            }
+            // These need their grant.
+            MessageBody::ClipboardUpdate(_)
+            | MessageBody::FileClipboardUpdate(_)
+            | MessageBody::FileClipboardAck(_) => return,
             _ => {
                 self.queue.push(msg);
                 return;
@@ -198,6 +265,16 @@ impl DesktopOutbound {
     }
 }
 
+/// The right to send copied text. Never valid again once it ended.
+#[derive(Debug, Clone)]
+pub struct TextGrant(tokio::sync::watch::Receiver<()>);
+
+impl TextGrant {
+    pub fn is_live(&self) -> bool {
+        self.0.has_changed().is_ok()
+    }
+}
+
 struct ActiveSessionHandle {
     input_times: Arc<Mutex<InputTimes>>,
     outbound: Arc<Mutex<DesktopOutbound>>,
@@ -209,7 +286,7 @@ struct RevokeOnDrop(Arc<Mutex<DesktopOutbound>>);
 
 impl Drop for RevokeOnDrop {
     fn drop(&mut self) {
-        self.0.lock().invalidate();
+        self.0.lock().close();
     }
 }
 
@@ -472,6 +549,7 @@ impl HostSessionClient {
                 && welcome.capabilities.clipboard_text
                 && welcome.capabilities.keyboard
                 && welcome.capabilities.mouse_absolute;
+            outbound.lock().host_control = welcome.control_enabled;
             emit(HostClientEvent::Connected {
                 session_id,
                 routes: routes.map(Box::new),
@@ -542,7 +620,7 @@ impl HostSessionClient {
                 loop {
                     let next_msg = {
                         let mut out = outbound.lock();
-                        if is_current() { out.queue.pop() } else { None }
+                        if is_current() { out.pop() } else { None }
                     };
                     match next_msg {
                         Some(msg) => {
@@ -620,11 +698,7 @@ impl HostSessionClient {
                                         emit(HostClientEvent::DisplayStateChanged(ds)).await;
                                     }
                                     MessageBody::ControlState(cs) => {
-                                        if !cs.active {
-                                            let mut out = outbound.lock();
-                                            out.invalidate();
-                                            out.withdraw_text();
-                                        }
+                                        outbound.lock().host_control(&cs);
                                         emit(HostClientEvent::ControlStateChanged(cs)).await;
                                     }
                                     MessageBody::VirtualDisplayStatus(status) => {
@@ -730,12 +804,29 @@ impl HostSessionClient {
         }
     }
 
-    /// Takes back copied text that has not left yet. Returns whether there was
-    /// any since the last call, also if the Host ended control meanwhile.
+    /// Allows copied text to leave, until the Host ends control or
+    /// `withdraw_clipboard_text`. Ends any earlier grant. None while the Host
+    /// allows no control. The caller answers for control on this side.
+    pub fn grant_clipboard_text(&self) -> Option<TextGrant> {
+        self.active.lock().as_ref()?.outbound.lock().grant_text()
+    }
+
+    /// The only way for copied text to leave. False if it will not.
+    pub fn send_clipboard_text(&self, grant: &TextGrant, msg: WireMessage) -> bool {
+        self.active.lock().as_ref().is_some_and(|handle| {
+            let sent = handle.outbound.lock().push_text(grant, msg);
+            handle.outbound_notify.notify_one();
+            sent
+        })
+    }
+
+    /// Ends the grant and takes back text that has not left yet. Returns
+    /// whether there was any since the last call, also if the Host ended
+    /// control meanwhile.
     pub(crate) fn withdraw_clipboard_text(&self) -> bool {
         self.active.lock().as_ref().is_some_and(|handle| {
             let mut out = handle.outbound.lock();
-            out.withdraw_text();
+            out.end_text();
             std::mem::take(&mut out.text_withdrawn)
         })
     }
@@ -758,7 +849,7 @@ impl HostSessionClient {
         if let Some(handle) = self.active.lock().take() {
             let mut out = handle.outbound.lock();
             self.active_session_id.store(0, Ordering::SeqCst);
-            out.invalidate();
+            out.close();
             let _ = handle.cancel_tx.send(final_msg);
         }
     }
@@ -1038,6 +1129,9 @@ mod file_clipboard;
 
 #[cfg(test)]
 mod clipboard_limit;
+
+#[cfg(test)]
+mod text_grant;
 
 #[cfg(test)]
 pub(crate) mod shutdown;

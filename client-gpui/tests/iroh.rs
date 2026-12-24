@@ -162,14 +162,16 @@ async fn ticket_pair_save_reconnect_and_control() {
             ClipboardToggle { enabled: true },
         )));
         let text = "test ".repeat(12000);
-        client.send(WireMessage::v1(MessageBody::ClipboardUpdate(
-            ClipboardUpdate {
+        let grant = client.grant_clipboard_text().unwrap();
+        assert!(client.send_clipboard_text(
+            &grant,
+            WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
                 update_id: seq.to_string(),
                 source_device_id: "Mac".into(),
                 host_seq: None,
                 text: text.clone(),
-            },
-        )));
+            })),
+        ));
         loop {
             match receive().await {
                 HostClientEvent::ClipboardAck(ack) => {
