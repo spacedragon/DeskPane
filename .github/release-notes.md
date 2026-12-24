@@ -26,6 +26,17 @@ Switching to view-only mode, disabling clipboard sync or turning off the Host's 
 
 **Compatibility.** If an older Host cannot confirm permission, the updated client keeps file clipboard sharing off. Text sync works independently of file access. The Windows service clipboard relay supports text only. Linux does not support file clipboard sync. If either device lacks these clipboard features, use **File transfer** where supported.
 
+## Blurred desktop previews
+
+The device page no longer mirrors the clear network picture or shows a saved picture from the last session. While a desktop is open, an updated Windows Host can send a small preview that it blurs before sending. The session window still shows the normal picture.
+
+- **What stays visible.** Ordinary text and icons are averaged away. The rough layout, large shapes and colors can still be recognized.
+- **When it is missing.** There is no preview outside a session, from Linux Hosts or from Hosts that have not been updated. The Host also withholds it when its permission or desktop checks fail. It can disappear while the desktop is still.
+- **Old pictures.** The updated client keeps previews in memory only and deletes the clear pictures saved by earlier versions at startup. A locked file can remain on disk while DeskPane retries, but the updated client does not read it. Update every client, because older ones can keep their saved pictures and still show the clear picture on the device page.
+- **Turn it off.** Use **Settings → Privacy → Show blurred desktop previews**. Turning it off hides the preview immediately. Turning it on takes effect with the next connection.
+
+Local capture cards are not blurred. Their picture stays on the client computer.
+
 ## Windows video and Office mode
 
 - Fixed NVIDIA NVENC initialization and frame submission on Windows. With automatic encoder selection, DeskPane can fall back to Media Foundation if NVENC fails. Open **Connection details** during a stream to see the encoder, input pixel format and any reported fallback reason.
@@ -34,6 +45,7 @@ Switching to view-only mode, disabling clipboard sync or turning off the Host's 
 ## Known limitations
 
 - A 60 fps target does not guarantee 60 displayed frames every second. Sudden scene changes can still cause a brief pause. Actual performance depends on both devices and the network.
+- Withholding previews around Windows lock, sign-in and administrator prompts is covered by automated tests with simulated states. It has not been verified on a physical computer.
 - Automatic detection may select Game for a film or presentation. Choose Media or Office manually if needed.
 
 ## Installation
