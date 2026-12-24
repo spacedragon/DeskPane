@@ -72,7 +72,7 @@ async fn an_oversize_copy_is_refused_and_the_session_goes_on() {
     // One byte more is refused while the first is still unconfirmed.
     assert!(clip.poll_local_change(2, || ClipboardText::Text(text_for(MAX_FRAME_BYTES + 1))).unwrap().is_err());
     let refused = Paste::Refuse(Undelivered::TooLarge);
-    assert_eq!(clip.paste.paste(), refused);
+    assert_eq!(clip.paste.paste(0), refused);
     client.send(key(1));
     assert!(matches!(received().await, MessageBody::InputEvent(e) if e.seq == 1));
 
@@ -84,12 +84,12 @@ async fn an_oversize_copy_is_refused_and_the_session_goes_on() {
         reason: None,
     });
     assert!(clip.last_synced_at.is_some() && clip.last_confirmed_host_seq == 1);
-    assert_eq!(clip.paste.paste(), refused);
+    assert_eq!(clip.paste.paste(0), refused);
 
     client.send(clip.poll_local_change(3, || ClipboardText::Text("next".into())).unwrap().unwrap());
     let MessageBody::ClipboardUpdate(next) = received().await else { panic!() };
     assert_eq!(next.text, "next");
-    assert_eq!(clip.paste.paste(), Paste::Wait);
+    assert_eq!(clip.paste.paste(0), Paste::Wait);
     let ack = ClipboardAck { update_id: next.update_id, host_seq: 2, applied: true, reason: None };
     clip.handle_host_ack(&ack);
     assert_eq!(clip.paste.outcome(), Some(Paste::Now));

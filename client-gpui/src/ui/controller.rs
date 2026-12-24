@@ -18,7 +18,7 @@ use gpui_kit::*;
 
 use super::stream::{Request, VideoAction};
 use crate::bridge::{
-    AudioSnapshot, BridgeEvent, IncomingFrame, NativeBridge, PixelBuffer, SharedBridgeState, VideoDeviceInfo,
+    AudioSnapshot, BridgeEvent, ClipboardText, IncomingFrame, NativeBridge, PixelBuffer, SharedBridgeState, VideoDeviceInfo,
     VideoSignalSnapshot, format_fourcc,
 };
 use crate::sync::{
@@ -26,7 +26,7 @@ use crate::sync::{
     VideoPacingQueue,
 };
 use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
-use crate::model::clipboard::{ClipboardLease, ClipboardSyncController, TextTooLarge};
+use crate::model::clipboard::{ClipboardLease, ClipboardSyncController, LocalClipboard, TextTooLarge};
 use crate::model::paste::{self, Paste, Settled, Undelivered};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
@@ -258,6 +258,20 @@ pub struct AppController {
     _host_task: Task<()>,
     gamepad_task: Option<Task<()>>,
     _tick_task: Task<()>,
+}
+
+struct DesktopClipboard;
+
+impl LocalClipboard for DesktopClipboard {
+    fn pending(&mut self) -> Option<i64> {
+        NativeBridge::clipboard_pending()
+    }
+    fn change_count(&mut self) -> i64 {
+        NativeBridge::clipboard_change_count()
+    }
+    fn read_text(&mut self) -> ClipboardText {
+        NativeBridge::clipboard_read_text()
+    }
 }
 
 impl AppController {
@@ -1557,7 +1571,7 @@ impl AppController {
                     if is_paste && self.clipboard_lease.permitted() {
                         // Sync latest Mac pasteboard immediately before forwarding Ctrl+V!
                         self.send_local_text();
-                        let paste = self.clipboard_controller.paste.paste();
+                        let paste = self.clipboard_controller.paste.paste(self.clipboard_lease.generation());
                         if paste != Paste::Now {
                             self.input_controller.withhold_paste(&mut msgs, paste == Paste::Wait);
                         }
@@ -3613,11 +3627,12 @@ impl AppController {
 
     /// Sends text the user copied since the last look, if there is any.
     fn send_local_text(&mut self) -> bool {
-        // In this order, so that a copy completed in between is not missed.
-        let pending = NativeBridge::clipboard_pending();
-        let count = NativeBridge::clipboard_change_count();
-        self.clipboard_controller.note_pending(pending, count);
-        match self.clipboard_controller.poll_local_change(count, NativeBridge::clipboard_read_text) {
+        let news = self.clipboard_controller.poll(&mut DesktopClipboard);
+        self.send_text(news)
+    }
+
+    fn send_text(&mut self, news: Option<Result<WireMessage, TextTooLarge>>) -> bool {
+        match news {
             Some(Ok(msg)) => {
                 self.host_client.send(msg);
                 true
@@ -3635,12 +3650,16 @@ impl AppController {
         if self.input_controller.take_overtaken_paste() {
             self.push_session_toast(NoticeLevel::Warning, tr::paste_overtaken());
         }
-        match paste::settle(
+        self.sync_clipboard_access();
+        let (news, settled) = paste::settle(
             &mut self.input_controller,
-            &self.clipboard_controller.paste,
-            self.clipboard_lease.permitted(),
+            &mut self.clipboard_controller,
+            &mut DesktopClipboard,
+            &self.clipboard_lease,
             Instant::now(),
-        ) {
+        );
+        self.send_text(news);
+        match settled {
             Some(Settled::Send(msgs)) => self.host_client.send_batch(msgs),
             Some(Settled::Wait(waited)) if waited > Duration::from_millis(400) => {
                 self.push_session_toast(NoticeLevel::Info, tr::paste_waiting());
