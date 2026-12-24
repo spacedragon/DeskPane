@@ -649,9 +649,15 @@ impl NativeBridge {
         unsafe { dp_mac_clipboard_change_count() }
     }
 
-    pub fn clipboard_read_string() -> Option<String> {
-        let raw = unsafe { dp_mac_clipboard_read_string() };
-        take_owned_cstring(raw)
+    /// Every copy raises the change count at once, so none is ever pending.
+    pub fn clipboard_pending() -> Option<i64> {
+        None
+    }
+
+    /// The pasteboard has no busy state. A program that promised text and does
+    /// not deliver it leaves nothing to share.
+    pub fn clipboard_read_text() -> super::ClipboardText {
+        super::ClipboardText::from_read(Self::local_clipboard_read_string())
     }
 
     pub fn clipboard_write_string(text: &str) -> bool {
@@ -662,7 +668,7 @@ impl NativeBridge {
     /// For something the user does on this computer, such as copying from a
     /// terminal. Works without a session. Desktop sync must never use it.
     pub fn local_clipboard_read_string() -> Option<String> {
-        Self::clipboard_read_string()
+        take_owned_cstring(unsafe { dp_mac_clipboard_read_string() })
     }
 
     /// See `local_clipboard_read_string`. False if the copy failed.

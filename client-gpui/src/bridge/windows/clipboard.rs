@@ -65,11 +65,20 @@ fn sequence() -> i64 {
     i64::from(unsafe { GetClipboardSequenceNumber() })
 }
 
-pub fn read_text() -> Option<String> {
+/// `None` if another program holds the clipboard, `Some(None)` without text.
+fn read() -> Option<Option<String>> {
     if let Some(path) = private() {
-        return std::fs::read_to_string(path).ok();
+        return Some(std::fs::read_to_string(path).ok());
     }
     let _open = Open::new()?;
+    Some(read_open())
+}
+
+pub fn read_text() -> Option<String> {
+    read().flatten()
+}
+
+fn read_open() -> Option<String> {
     unsafe {
         // Explorer can publish a text representation alongside the file list.
         if GetClipboardData(CF_HDROP_ID).is_ok() {
@@ -329,8 +338,11 @@ fn note_write(written: bool) -> bool {
     written
 }
 
-pub fn sync_read_text() -> Option<String> {
-    active().then(read_text).flatten()
+pub fn sync_read_text() -> ClipboardText {
+    if !active() {
+        return ClipboardText::None;
+    }
+    read().map_or(ClipboardText::Busy, ClipboardText::from_read)
 }
 
 pub fn sync_write_text(text: &str) -> bool {
@@ -406,7 +418,7 @@ pub fn write_image(image: PreparedImage, expected: i64) -> Option<i64> {
     }
 }
 
-use crate::bridge::{ClipboardAccess, PendingImage};
+use crate::bridge::{ClipboardAccess, ClipboardText, PendingImage};
 use deskpane_host::clipboard_image::{EncodedImage, ImageError};
 use deskpane_host::desktop::windows::{self as win32, clipboard_image_win32};
 use parking_lot::Mutex;
@@ -667,7 +679,7 @@ mod private_station_tests {
         assert_eq!(read_text(), None);
         assert!(write_text("local"));
         assert_eq!(read_text().as_deref(), Some("local"));
-        assert_eq!(sync_read_text(), None);
+        assert_eq!(sync_read_text(), ClipboardText::None);
         assert!(!write_file_paths(&file));
         assert_eq!(read_file_paths(), None);
         assert!(read_image().is_none());
@@ -678,13 +690,13 @@ mod private_station_tests {
         let start = change_count();
         set_access(Active);
         assert_eq!(change_count(), start);
-        assert_eq!(sync_read_text().as_deref(), Some("local"));
+        assert_eq!(sync_read_text(), ClipboardText::Text("local".into()));
 
         // Unfocused: a copy in another program syncs at once.
         set_access(Paused);
         assert!(write_text("elsewhere"));
         assert_eq!(change_count(), start + 1);
-        assert_eq!(sync_read_text().as_deref(), Some("elsewhere"));
+        assert_eq!(sync_read_text(), ClipboardText::Text("elsewhere".into()));
 
         // A remote image arrives late, after a newer local copy: refused.
         let late = prepare(&encoded);
@@ -698,7 +710,7 @@ mod private_station_tests {
         let written = write_image(prepare(&encoded), expected).unwrap();
         assert_eq!(written, expected + 1);
         assert_eq!(change_count(), written);
-        assert_eq!(sync_read_text(), None);
+        assert_eq!(sync_read_text(), ClipboardText::None);
         let pending = read_image().expect("image on the clipboard");
         let decoded = std::thread::spawn(pending).join().unwrap().unwrap();
         assert_eq!(decoded, image);
@@ -727,6 +739,14 @@ mod private_station_tests {
         assert_eq!(after_files, expected + 1, "own file write counted once");
         assert!(read_image().is_none());
         assert_eq!(read_file_paths().as_deref(), Some(&file[..]));
+
+        // Too much text is not the same as no text.
+        let huge = "\u{4e2d}".repeat(deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES / 3 + 1);
+        assert!(write_text(&huge));
+        assert_eq!(change_count(), after_files + 1);
+        assert_eq!(sync_read_text(), ClipboardText::TooLarge);
+        assert_eq!(read_text().as_deref(), Some(&huge[..]), "local paste has no limit");
+        let after_files = change_count();
 
         // Synced text from the Host is this side's own write.
         assert!(sync_write_text("from host"));

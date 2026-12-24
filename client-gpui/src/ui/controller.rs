@@ -27,6 +27,7 @@ use crate::sync::{
 };
 use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
 use crate::model::clipboard::{ClipboardLease, ClipboardSyncController, TextTooLarge};
+use crate::model::paste::{self, Paste, Settled, Undelivered};
 use crate::model::input::InputSessionController;
 use crate::model::state::{
     ClipboardSyncState, ControlState, CursorMode, CursorPresentationState, FullscreenChromeState,
@@ -1422,6 +1423,7 @@ impl AppController {
                 };
             }
         }
+        self.settle_paste();
 
         // 2. Refresh live audio peak dBFS telemetry every 400ms (2 ticks).
         if ticks % 2 == 0 {
@@ -1555,14 +1557,15 @@ impl AppController {
                     if is_paste && self.clipboard_lease.permitted() {
                         // Sync latest Mac pasteboard immediately before forwarding Ctrl+V!
                         self.send_local_text();
-                        if self.clipboard_controller.paste_blocked() {
-                            self.input_controller.withhold_paste(&mut msgs);
-                            self.push_session_toast(NoticeLevel::Warning, tr::paste_text_too_large());
+                        let paste = self.clipboard_controller.paste.paste();
+                        if paste != Paste::Now {
+                            self.input_controller.withhold_paste(&mut msgs, paste == Paste::Wait);
                         }
-                        self.host_client.send_paste(msgs);
-                    } else {
-                        self.host_client.send_batch(msgs);
+                        if let Paste::Refuse(reason) = paste {
+                            self.explain_refused_paste(reason);
+                        }
                     }
+                    self.host_client.send_batch(msgs);
                 }
             }
             BridgeEvent::NetworkNeedIdr(ev) => {
@@ -1923,6 +1926,7 @@ impl AppController {
             }
             HostClientEvent::ClipboardAck(ack) => {
                 self.clipboard_controller.handle_host_ack(&ack);
+                self.settle_paste();
                 if self.clipboard_state.is_on() {
                     self.clipboard_state = ClipboardSyncState::On {
                         last_synced_at: self.clipboard_controller.last_synced_at,
@@ -3609,8 +3613,11 @@ impl AppController {
 
     /// Sends text the user copied since the last look, if there is any.
     fn send_local_text(&mut self) -> bool {
+        // In this order, so that a copy completed in between is not missed.
+        let pending = NativeBridge::clipboard_pending();
         let count = NativeBridge::clipboard_change_count();
-        match self.clipboard_controller.poll_local_change(count, NativeBridge::clipboard_read_string) {
+        self.clipboard_controller.note_pending(pending, count);
+        match self.clipboard_controller.poll_local_change(count, NativeBridge::clipboard_read_text) {
             Some(Ok(msg)) => {
                 self.host_client.send(msg);
                 true
@@ -3621,6 +3628,34 @@ impl AppController {
             }
             None => false,
         }
+    }
+
+    /// Sends or gives up a paste that waits for the Host's clipboard.
+    fn settle_paste(&mut self) {
+        if self.input_controller.take_overtaken_paste() {
+            self.push_session_toast(NoticeLevel::Warning, tr::paste_overtaken());
+        }
+        match paste::settle(
+            &mut self.input_controller,
+            &self.clipboard_controller.paste,
+            self.clipboard_lease.permitted(),
+            Instant::now(),
+        ) {
+            Some(Settled::Send(msgs)) => self.host_client.send_batch(msgs),
+            Some(Settled::Wait(waited)) if waited > Duration::from_millis(400) => {
+                self.push_session_toast(NoticeLevel::Info, tr::paste_waiting());
+            }
+            Some(Settled::Refuse(reason)) => self.explain_refused_paste(reason),
+            Some(Settled::Wait(_)) | None => {}
+        }
+    }
+
+    fn explain_refused_paste(&mut self, reason: Undelivered) {
+        let message = match reason {
+            Undelivered::TooLarge => tr::paste_text_too_large(),
+            Undelivered::Failed => tr::paste_not_delivered(),
+        };
+        self.push_session_toast(NoticeLevel::Warning, message);
     }
 
     pub fn sync_native_control_hooks(&mut self) {

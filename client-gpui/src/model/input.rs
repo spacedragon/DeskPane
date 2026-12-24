@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use deskpane_protocol::{
     ControlState as WireControlState, InputEvent, InputEventMessage, KeyCode, MessageBody,
@@ -301,6 +301,19 @@ pub fn is_command_to_control_shortcut_key(key: KeyCode) -> bool {
     )
 }
 
+/// A paste that is sent once the Host has what it should insert.
+#[derive(Debug)]
+struct WaitingPaste {
+    key: KeyCode,
+    modifiers: Vec<KeyCode>,
+    since: Instant,
+}
+
+fn is_modifier(key: KeyCode) -> bool {
+    use KeyCode::*;
+    matches!(key, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | MetaLeft | MetaRight)
+}
+
 /// Client-side input gatekeeper guaranteeing zero stuck keys and clean macOS->Windows
 /// shortcut translation (`⌘C`/`⌘V` -> `Ctrl+C`/`Ctrl+V`).
 #[derive(Debug, Default)]
@@ -326,6 +339,9 @@ pub struct InputSessionController {
     held_keys: HashSet<KeyCode>,
     /// This press was not sent, so its release must not be either.
     withheld_key: Option<KeyCode>,
+    waiting_paste: Option<WaitingPaste>,
+    /// Another key or click came first, so the user has moved on.
+    paste_overtaken: bool,
     held_buttons: HashSet<MouseButton>,
     command_held_locally: bool,
     control_held_locally: bool,
@@ -372,7 +388,7 @@ impl InputSessionController {
     #[cfg(target_os = "linux")]
     pub(crate) fn linux_transition(&mut self, key: KeyCode, down: bool, repeat: bool) -> (bool, ChordOutcome) {
         // X11 can coalesce the synthetic release and omit the repeat flag.
-        if down && (repeat || self.key_held(key)) {
+        if down && (repeat || self.key_held(key) || self.withheld_key == Some(key)) {
             (true, ChordOutcome::None)
         } else {
             (false, self.linux_chord.on_key(key, down))
@@ -502,6 +518,9 @@ impl InputSessionController {
         if is_repeat && !self.held_keys.contains(&key) {
             return (Vec::new(), false);
         }
+        if pressed && !is_repeat && !is_modifier(key) {
+            self.overtake_paste();
+        }
         if self.withheld_key == Some(key) {
             self.withheld_key = None;
             if !pressed {
@@ -547,8 +566,9 @@ impl InputSessionController {
     }
 
     /// Takes the key that would paste out of what `handle_key` just returned.
-    /// Modifiers stay, so the rest of the keyboard works as before.
-    pub fn withhold_paste(&mut self, msgs: &mut Vec<WireMessage>) {
+    /// Modifiers stay, so the rest of the keyboard works as before. If `wait`,
+    /// `release_paste` can still send it. Losing focus or control forgets it.
+    pub fn withhold_paste(&mut self, msgs: &mut Vec<WireMessage>, wait: bool) {
         if let Some(MessageBody::InputEvent(InputEventMessage {
             event: InputEvent::Key { key, pressed: true, .. },
             ..
@@ -556,7 +576,50 @@ impl InputSessionController {
         {
             self.held_keys.remove(&key);
             self.withheld_key = Some(key);
+            self.paste_overtaken = false;
+            self.waiting_paste = wait.then(|| WaitingPaste {
+                key,
+                modifiers: self.held_keys.iter().copied().filter(|k| is_modifier(*k)).collect(),
+                since: Instant::now(),
+            });
         }
+    }
+
+    pub fn paste_waiting_since(&self) -> Option<Instant> {
+        self.waiting_paste.as_ref().map(|paste| paste.since)
+    }
+
+    pub fn forget_paste(&mut self) {
+        self.waiting_paste = None;
+    }
+
+    fn overtake_paste(&mut self) {
+        self.paste_overtaken |= self.waiting_paste.take().is_some();
+    }
+
+    /// Whether a paste was given up since the last call, because the user
+    /// went on with something else.
+    pub fn take_overtaken_paste(&mut self) -> bool {
+        std::mem::take(&mut self.paste_overtaken)
+    }
+
+    /// The waiting paste as one complete shortcut, whatever the user has let
+    /// go of by now. Nothing if other modifiers would change its meaning.
+    pub fn release_paste(&mut self) -> Vec<WireMessage> {
+        let Some(paste) = self.waiting_paste.take() else {
+            return Vec::new();
+        };
+        let changed = self.held_keys.iter().any(|k| is_modifier(*k) && !paste.modifiers.contains(k));
+        if changed || !self.is_forwarding_active() {
+            return Vec::new();
+        }
+        let added: Vec<_> =
+            paste.modifiers.into_iter().filter(|k| !self.held_keys.contains(k)).collect();
+        let mut out: Vec<_> = added.iter().map(|k| self.emit_key(*k, true, false)).collect();
+        out.push(self.emit_key(paste.key, true, false));
+        out.push(self.emit_key(paste.key, false, false));
+        out.extend(added.iter().rev().map(|k| self.emit_key(*k, false, false)));
+        out
     }
 
     pub fn handle_mouse_move_abs(&mut self, nx: f64, ny: f64) -> Option<WireMessage> {
@@ -583,6 +646,9 @@ impl InputSessionController {
         // Never forward an unmatched release or its implicit pointer move.
         if !self.is_forwarding_active() || (!pressed && !self.held_buttons.contains(&button)) {
             return Vec::new();
+        }
+        if pressed {
+            self.overtake_paste();
         }
         let mut out = Vec::new();
         if let Some((nx, ny)) = pos {
@@ -692,6 +758,7 @@ impl InputSessionController {
         }
         self.held_keys.clear();
         self.withheld_key = None;
+        self.waiting_paste = None;
         self.command_held_locally = false;
         self.control_held_locally = false;
         self.synthetic_control_for_command = false;
@@ -758,18 +825,82 @@ mod display_pause_tests {
         assert!(input.is_forwarding_active());
     }
 
+    fn keys(msgs: &[WireMessage]) -> Vec<(KeyCode, bool)> {
+        msgs.iter()
+            .filter_map(|m| match &m.body {
+                MessageBody::InputEvent(InputEventMessage {
+                    event: InputEvent::Key { key, pressed, .. }, ..
+                }) => Some((*key, *pressed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Presses Cmd+V, which waits.
+    fn waiting() -> InputSessionController {
+        let mut input = active();
+        input.handle_key(KeyCode::MetaLeft, true, false);
+        let (mut msgs, _) = input.handle_key(KeyCode::KeyV, true, false);
+        input.withhold_paste(&mut msgs, true);
+        input
+    }
+
+    #[test]
+    fn a_waiting_paste_is_sent_once_and_whole() {
+        use KeyCode::*;
+        // Still holding the keys.
+        let mut input = waiting();
+        assert!(input.handle_key(KeyV, true, true).0.is_empty());
+        assert_eq!(keys(&input.release_paste()), [(KeyV, true), (KeyV, false)]);
+        assert!(input.release_paste().is_empty());
+        assert!(input.handle_key(KeyV, true, true).0.is_empty(), "repeats do not paste again");
+        assert!(input.handle_key(KeyV, false, false).0.is_empty());
+        assert_eq!(keys(&input.handle_key(MetaLeft, false, false).0), [(ControlLeft, false)]);
+
+        // Let go in the meantime.
+        let mut input = waiting();
+        input.handle_key(KeyV, false, false);
+        input.handle_key(MetaLeft, false, false);
+        input.handle_mouse_move_abs(0.5, 0.5);
+        assert_eq!(
+            keys(&input.release_paste()),
+            [(ControlLeft, true), (KeyV, true), (KeyV, false), (ControlLeft, false)]
+        );
+        assert!(input.held_keys.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_paste_never_lands_after_the_user_moved_on() {
+        use KeyCode::*;
+        for (cancel, told) in [
+            ((|i| drop(i.handle_key(Enter, true, false))) as fn(&mut InputSessionController), true),
+            (|i| drop(i.handle_mouse_button(MouseButton::Left, true, None)), true),
+            (|i| drop(i.set_window_focused(false)), false),
+            (|i| drop(i.set_user_control_enabled(false)), false),
+            (|i| drop(i.pause_for_displays()), false),
+            (|i| drop(i.handle_key(ShiftLeft, true, false)), false),
+        ] {
+            let mut input = waiting();
+            cancel(&mut input);
+            input.set_window_focused(true);
+            input.set_user_control_enabled(true);
+            assert!(input.release_paste().is_empty());
+            assert_eq!(input.take_overtaken_paste(), told);
+            assert!(!input.take_overtaken_paste());
+        }
+        // Pasting again keeps one paste waiting.
+        let mut input = waiting();
+        input.handle_key(KeyV, false, false);
+        let (mut msgs, is_paste) = input.handle_key(KeyV, true, false);
+        assert!(is_paste);
+        input.withhold_paste(&mut msgs, true);
+        assert!(!input.take_overtaken_paste());
+        assert_eq!(input.release_paste().len(), 2);
+        assert!(input.release_paste().is_empty());
+    }
+
     #[test]
     fn a_withheld_paste_sends_neither_press_nor_release() {
-        let keys = |msgs: &[WireMessage]| -> Vec<(KeyCode, bool)> {
-            msgs.iter()
-                .filter_map(|m| match &m.body {
-                    MessageBody::InputEvent(InputEventMessage {
-                        event: InputEvent::Key { key, pressed, .. }, ..
-                    }) => Some((*key, *pressed)),
-                    _ => None,
-                })
-                .collect()
-        };
         for (forward_meta, modifier, sent, paste) in [
             (false, KeyCode::MetaLeft, KeyCode::ControlLeft, KeyCode::KeyV),
             (true, KeyCode::ControlLeft, KeyCode::ControlLeft, KeyCode::KeyV),
@@ -780,7 +911,7 @@ mod display_pause_tests {
             for _ in 0..2 {
                 let (mut msgs, is_paste) = input.handle_key(paste, true, false);
                 assert!(is_paste);
-                input.withhold_paste(&mut msgs);
+                input.withhold_paste(&mut msgs, false);
                 before.extend(keys(&msgs));
                 assert!(input.handle_key(paste, true, true).0.is_empty());
                 assert!(input.handle_key(paste, false, false).0.is_empty());

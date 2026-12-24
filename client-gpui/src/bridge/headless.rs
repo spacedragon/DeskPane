@@ -159,8 +159,13 @@ impl NativeBridge {
     pub fn clipboard_change_count() -> i64 {
         0
     }
-    pub fn clipboard_read_string() -> Option<String> {
+    /// The change count that a copy will have once it can be read, if there is
+    /// one that `clipboard_change_count` does not cover yet.
+    pub fn clipboard_pending() -> Option<i64> {
         None
+    }
+    pub fn clipboard_read_text() -> super::ClipboardText {
+        super::ClipboardText::None
     }
     pub fn clipboard_write_string(_text: &str) -> bool {
         false

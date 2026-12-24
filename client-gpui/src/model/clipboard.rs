@@ -6,7 +6,12 @@ use deskpane_protocol::{
 };
 use uuid::Uuid;
 
-use crate::bridge::ClipboardAccess;
+use super::paste::{PasteGate, Undelivered};
+use crate::bridge::{ClipboardAccess, ClipboardText};
+
+/// A clipboard that stays unreadable for so many looks in a row, five seconds
+/// of polling, is given up until the next copy.
+const MAX_LOOKS: u32 = 25;
 
 /// Tracks the session's right to use the local clipboard.
 ///
@@ -51,7 +56,7 @@ impl ClipboardLease {
     }
 }
 
-/// The copied text does not fit in one message, so it was not sent.
+/// The copied text was not sent, because it does not fit in one message.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TextTooLarge;
 
@@ -67,8 +72,9 @@ pub struct ClipboardSyncController {
     last_observed_change_count: i64,
     suppressed_change_count: Option<i64>,
     pending_ack_update_id: Option<String>,
-    /// The latest local text was refused, so the Host still has an older one.
-    refused: bool,
+    pub paste: PasteGate,
+    /// The copy that cannot be read yet, and how often we looked.
+    busy: Option<(i64, u32)>,
 }
 
 impl ClipboardSyncController {
@@ -82,7 +88,8 @@ impl ClipboardSyncController {
             last_observed_change_count: initial_change_count,
             suppressed_change_count: None,
             pending_ack_update_id: None,
-            refused: false,
+            paste: PasteGate::default(),
+            busy: None,
         }
     }
 
@@ -98,7 +105,7 @@ impl ClipboardSyncController {
         self.last_observed_change_count = current_change_count;
         self.suppressed_change_count = None;
         self.pending_ack_update_id = None;
-        self.refused = false;
+        self.paste.settle();
         if !connected {
             self.last_confirmed_host_seq = 0;
         }
@@ -106,13 +113,16 @@ impl ClipboardSyncController {
 
     /// Whatever is on the clipboard now is old news.
     pub fn rebaseline(&mut self, current_change_count: i64) {
+        if self.paste.is_unread() {
+            self.paste.refused(Undelivered::Failed);
+        }
         self.last_observed_change_count = current_change_count;
         self.suppressed_change_count = None;
     }
 
     pub fn set_enabled(&mut self, enabled: bool, current_change_count: i64) -> Option<WireMessage> {
         self.enabled = enabled;
-        self.refused = false;
+        self.paste.settle();
         self.last_observed_change_count = current_change_count;
         if !enabled {
             self.pending_ack_update_id = None;
@@ -126,21 +136,45 @@ impl ClipboardSyncController {
         }
     }
 
-    /// Pasting now would insert older text than the user copied. Only a newer
-    /// text ends this: one that was sent, or one that came from the Host.
-    /// Confirmations and copied files say nothing about the text there.
-    pub fn paste_blocked(&self) -> bool {
-        self.refused
+    /// Call with `clipboard_pending` before every `poll_local_change`. The
+    /// change count alone would hide a copy that is still being read.
+    pub fn note_pending(&mut self, pending: Option<i64>, current_change_count: i64) {
+        if !self.connected || !self.enabled {
+            return;
+        }
+        match pending {
+            Some(count) if count != self.last_observed_change_count => {
+                if self.keep_looking(count) {
+                    self.paste.unread(count);
+                } else if self.paste.is_unread() {
+                    self.paste.refused(Undelivered::Failed);
+                }
+            }
+            // The platform gave up on it.
+            None if current_change_count == self.last_observed_change_count
+                && self.paste.is_unread() =>
+            {
+                self.paste.refused(Undelivered::Failed);
+            }
+            _ => {}
+        }
+    }
+
+    fn keep_looking(&mut self, count: i64) -> bool {
+        let looks = self.busy.filter(|(busy, _)| *busy == count).map_or(0, |(_, looks)| looks);
+        self.busy = Some((count, looks.saturating_add(1)));
+        looks < MAX_LOOKS
     }
 
     pub fn poll_local_change(
         &mut self,
         current_change_count: i64,
-        read_text: impl FnOnce() -> Option<String>,
+        read_text: impl FnOnce() -> ClipboardText,
     ) -> Option<Result<WireMessage, TextTooLarge>> {
         if current_change_count == self.last_observed_change_count {
             return None;
         }
+        let before = self.last_observed_change_count;
         self.last_observed_change_count = current_change_count;
 
         if self.suppressed_change_count == Some(current_change_count) {
@@ -152,7 +186,29 @@ impl ClipboardSyncController {
             return None;
         }
 
-        let text = read_text()?;
+        let text = match read_text() {
+            ClipboardText::Busy if self.keep_looking(current_change_count) => {
+                self.last_observed_change_count = before;
+                self.paste.unread(current_change_count);
+                return None;
+            }
+            other => other,
+        };
+        let text = match text {
+            ClipboardText::Text(text) => text,
+            ClipboardText::TooLarge => {
+                self.paste.refused(Undelivered::TooLarge);
+                return Some(Err(TextTooLarge));
+            }
+            ClipboardText::Busy => {
+                self.paste.refused(Undelivered::Failed);
+                return None;
+            }
+            ClipboardText::None => {
+                self.paste.nothing_to_send();
+                return None;
+            }
+        };
         let update_id = Uuid::new_v4().to_string();
         let update = ClipboardUpdate {
             update_id: update_id.clone(),
@@ -164,10 +220,11 @@ impl ClipboardSyncController {
         // Escaping can make the message much longer than the text. A frame
         // that is too long would end the session, so encode it to find out.
         // An earlier update may still be waiting for its confirmation.
-        self.refused = encode_frame(&message).is_err();
-        if self.refused {
+        if encode_frame(&message).is_err() {
+            self.paste.refused(Undelivered::TooLarge);
             return Some(Err(TextTooLarge));
         }
+        self.paste.sending(current_change_count, update_id.clone());
         self.pending_ack_update_id = Some(update_id);
         Some(Ok(message))
     }
@@ -218,7 +275,7 @@ impl ClipboardSyncController {
             // An update of ours that is still on its way may replace this
             // text on the Host again.
             if self.pending_ack_update_id.is_none() {
-                self.refused = false;
+                self.paste.settle();
             }
             self.last_synced_at = Some(Instant::now());
             ClipboardAck {
@@ -237,6 +294,11 @@ impl ClipboardSyncController {
     }
 
     pub fn handle_host_ack(&mut self, ack: &ClipboardAck) {
+        if ack.reason.as_deref() == Some("clipboard_sync_disabled") {
+            // Without sync the remote clipboard stands alone.
+            self.paste.settle();
+        }
+        self.paste.answered(&ack.update_id, ack.applied);
         if ack.host_seq > self.last_confirmed_host_seq {
             self.last_confirmed_host_seq = ack.host_seq;
         }
@@ -252,6 +314,7 @@ impl ClipboardSyncController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::paste::Paste;
     use ClipboardAccess::*;
 
     #[test]
@@ -287,11 +350,11 @@ mod tests {
         enter(&mut clip, true, true, 0);
         enter(&mut clip, true, false, 1);
         enter(&mut clip, true, true, 1);
-        assert!(clip.poll_local_change(1, || Some("from another window".into())).is_some());
+        assert!(clip.poll_local_change(1, || ClipboardText::Text("from another window".into())).is_some());
         enter(&mut clip, false, true, 1);
         enter(&mut clip, true, true, 2);
         assert!(clip.poll_local_change(2, || panic!("read a private copy")).is_none());
-        assert!(clip.poll_local_change(3, || Some("new".into())).is_some());
+        assert!(clip.poll_local_change(3, || ClipboardText::Text("new".into())).is_some());
     }
 
     #[test]
@@ -299,7 +362,7 @@ mod tests {
         let mut clip = ClipboardSyncController::new("client".into(), 0);
         clip.set_session_connected(true, true, 0);
         for applied in [false, true] {
-            let sent = clip.poll_local_change(i64::from(applied) + 1, || Some("text".into()));
+            let sent = clip.poll_local_change(i64::from(applied) + 1, || ClipboardText::Text("text".into()));
             let Some(Ok(MessageBody::ClipboardUpdate(sent))) = sent.map(|r| r.map(|m| m.body)) else { panic!() };
             assert!(clip.last_synced_at.is_none());
             clip.handle_host_ack(&ClipboardAck {
@@ -312,45 +375,187 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pasting_stays_blocked_until_the_host_has_newer_text() {
-        let huge = || Some("x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1));
-        let from_host = |seq| ClipboardUpdate {
+    fn remote(seq: u64) -> ClipboardUpdate {
+        ClipboardUpdate {
             update_id: format!("host-{seq}"),
             source_device_id: "host".into(),
             host_seq: Some(seq),
             text: "remote".into(),
-        };
+        }
+    }
+
+    fn connected() -> ClipboardSyncController {
         let mut clip = ClipboardSyncController::new("client".into(), 0);
         clip.set_session_connected(true, true, 0);
-        let Some(Ok(old)) = clip.poll_local_change(1, || Some("old".into())) else { panic!() };
-        let MessageBody::ClipboardUpdate(old) = old.body else { panic!() };
-        assert_eq!(clip.poll_local_change(2, huge), Some(Err(TextTooLarge)));
-        // Pasting again looks again and finds nothing new. Files have no text.
-        assert!(clip.poll_local_change(2, || panic!("unchanged")).is_none());
-        assert!(clip.poll_local_change(3, || None).is_none());
-        assert!(clip.paste_blocked());
-        // The Host sent this before "old" replaced it there.
-        assert!(clip.handle_remote_update(&from_host(1), |_| Some(4)).is_some());
-        assert!(clip.paste_blocked());
-        clip.handle_host_ack(&ClipboardAck {
-            update_id: old.update_id,
-            host_seq: 2,
-            applied: true,
-            reason: None,
-        });
-        assert!(clip.paste_blocked(), "a late confirmation is about older text");
-        // A write that failed here leaves the refused copy in place.
-        assert!(clip.handle_remote_update(&from_host(3), |_| None).is_none());
-        assert!(clip.paste_blocked());
-        assert!(clip.handle_remote_update(&from_host(3), |_| Some(5)).is_some());
-        assert!(!clip.paste_blocked(), "text copied on the Host can be pasted there");
+        clip
+    }
 
-        assert_eq!(clip.poll_local_change(6, huge), Some(Err(TextTooLarge)));
-        assert!(matches!(clip.poll_local_change(7, || Some("short".into())), Some(Ok(_))));
-        assert!(!clip.paste_blocked());
-        assert_eq!(clip.poll_local_change(8, huge), Some(Err(TextTooLarge)));
-        clip.set_enabled(false, 8);
-        assert!(!clip.paste_blocked(), "without sync the remote clipboard stands alone");
+    /// Copies text and returns the id under which it was sent.
+    fn copy(clip: &mut ClipboardSyncController, count: i64) -> String {
+        match clip.poll_local_change(count, || ClipboardText::Text("local".into())) {
+            Some(Ok(WireMessage { body: MessageBody::ClipboardUpdate(sent), .. })) => sent.update_id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn answer(clip: &mut ClipboardSyncController, update_id: String, applied: bool) {
+        clip.handle_host_ack(&ClipboardAck { update_id, host_seq: 1, applied, reason: None });
+    }
+
+    #[test]
+    fn a_paste_waits_for_the_confirmation_of_its_own_copy() {
+        let mut clip = connected();
+        assert_eq!(clip.paste.paste(), Paste::Now, "nothing was copied here");
+        let old = copy(&mut clip, 1);
+        let new = copy(&mut clip, 2);
+        assert_eq!(clip.paste.paste(), Paste::Wait);
+        answer(&mut clip, old, true);
+        assert_eq!(clip.paste.paste(), Paste::Wait, "the answer is about an older copy");
+        answer(&mut clip, new, true);
+        assert_eq!(clip.paste.outcome(), Some(Paste::Now));
+
+        // A copy made while the paste waits must not be pasted instead.
+        let first = copy(&mut clip, 3);
+        assert_eq!(clip.paste.paste(), Paste::Wait);
+        let second = copy(&mut clip, 4);
+        for id in [first, second] {
+            answer(&mut clip, id, true);
+            assert_eq!(clip.paste.outcome(), None);
+        }
+        assert_eq!(clip.paste.paste(), Paste::Now);
+    }
+
+    #[test]
+    fn a_copy_that_was_not_delivered_keeps_older_text_from_being_pasted() {
+        let oversize = [
+            // Refused by the platform, by length, and once it is encoded.
+            ClipboardText::TooLarge,
+            ClipboardText::Text("x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1)),
+            ClipboardText::Text("\u{1}".repeat(MAX_CLIPBOARD_TEXT_BYTES / 2)),
+        ];
+        let refused = Paste::Refuse(Undelivered::TooLarge);
+        for text in oversize {
+            let mut clip = connected();
+            let old = copy(&mut clip, 1);
+            assert_eq!(clip.poll_local_change(2, || text.clone()), Some(Err(TextTooLarge)));
+            assert_eq!(clip.paste.paste(), refused);
+            // Neither pasting again, nor files, nor a late answer help.
+            assert!(clip.poll_local_change(2, || panic!("unchanged")).is_none());
+            assert!(clip.poll_local_change(3, || ClipboardText::None).is_none());
+            assert_eq!(clip.paste.paste(), refused);
+            // The Host sent this before the older copy replaced it there.
+            assert!(clip.handle_remote_update(&remote(1), |_| Some(4)).is_some());
+            assert_eq!(clip.paste.paste(), refused);
+            answer(&mut clip, old, true);
+            assert_eq!(clip.paste.paste(), refused);
+            // A failed write leaves the refused copy here.
+            assert!(clip.handle_remote_update(&remote(3), |_| None).is_none());
+            assert_eq!(clip.paste.paste(), refused);
+            assert!(clip.handle_remote_update(&remote(3), |_| Some(5)).is_some());
+            assert_eq!(clip.paste.outcome(), None, "a refused paste does not come back");
+            assert_eq!(clip.paste.paste(), Paste::Now, "copied and pasted on the Host");
+
+            assert_eq!(clip.poll_local_change(6, || text.clone()), Some(Err(TextTooLarge)));
+            let short = copy(&mut clip, 7);
+            assert_eq!(clip.paste.paste(), Paste::Wait);
+            answer(&mut clip, short, false);
+            assert_eq!(clip.paste.outcome(), Some(Paste::Refuse(Undelivered::Failed)));
+            clip.set_enabled(false, 7);
+            assert_eq!(clip.paste.paste(), Paste::Now, "the remote clipboard stands alone");
+        }
+    }
+
+    #[test]
+    fn a_busy_clipboard_is_read_again_and_given_up_in_the_end() {
+        let mut clip = connected();
+        assert!(clip.poll_local_change(1, || ClipboardText::Busy).is_none());
+        assert_eq!(clip.paste.paste(), Paste::Wait);
+        let id = copy(&mut clip, 1);
+        assert_eq!(clip.paste.outcome(), Some(Paste::Wait), "still the same copy");
+        answer(&mut clip, id, true);
+        assert_eq!(clip.paste.outcome(), Some(Paste::Now));
+
+        assert!(clip.poll_local_change(2, || ClipboardText::Busy).is_none());
+        assert_eq!(clip.paste.paste(), Paste::Wait);
+        copy(&mut clip, 3);
+        assert_eq!(clip.paste.outcome(), None, "another copy");
+
+        for _ in 0..=MAX_LOOKS {
+            assert!(clip.poll_local_change(4, || ClipboardText::Busy).is_none());
+        }
+        assert_eq!(clip.paste.paste(), Paste::Refuse(Undelivered::Failed));
+        assert!(clip.poll_local_change(4, || panic!("given up")).is_none());
+        copy(&mut clip, 5);
+    }
+
+    #[test]
+    fn an_unchanged_count_does_not_hide_a_copy_that_is_still_being_read() {
+        let start = || {
+            let mut clip = connected();
+            let id = copy(&mut clip, 1);
+            answer(&mut clip, id, true);
+            // Nothing new: pasting works as always.
+            clip.note_pending(None, 1);
+            assert!(clip.poll_local_change(1, || panic!("unchanged")).is_none());
+            assert_eq!(clip.paste.paste(), Paste::Now);
+            // A new selection, of which the platform only knows that it exists.
+            clip.note_pending(Some(2), 1);
+            assert!(clip.poll_local_change(1, || panic!("unchanged")).is_none());
+            assert_eq!(clip.paste.paste(), Paste::Wait);
+            clip
+        };
+        // It arrives, and then on the Host.
+        let mut clip = start();
+        clip.note_pending(None, 2);
+        let id = copy(&mut clip, 2);
+        assert_eq!(clip.paste.outcome(), Some(Paste::Wait));
+        answer(&mut clip, id, true);
+        assert_eq!(clip.paste.outcome(), Some(Paste::Now));
+        // The Host refuses it, or it is too large.
+        let mut clip = start();
+        let id = copy(&mut clip, 2);
+        answer(&mut clip, id, false);
+        assert_eq!(clip.paste.outcome(), Some(Paste::Refuse(Undelivered::Failed)));
+        let mut clip = start();
+        assert!(clip.poll_local_change(2, || ClipboardText::TooLarge).is_some());
+        assert_eq!(clip.paste.outcome(), Some(Paste::Refuse(Undelivered::TooLarge)));
+        // Yet another copy takes its place.
+        let mut clip = start();
+        clip.note_pending(Some(3), 1);
+        assert_eq!(clip.paste.outcome(), None);
+        let id = copy(&mut clip, 3);
+        answer(&mut clip, id, true);
+        assert_eq!(clip.paste.outcome(), None);
+        // Nothing comes of it, or it takes too long.
+        let mut clip = start();
+        clip.note_pending(None, 1);
+        assert_eq!(clip.paste.outcome(), Some(Paste::Refuse(Undelivered::Failed)));
+        let mut clip = start();
+        for _ in 0..MAX_LOOKS + 5 {
+            clip.note_pending(Some(2), 1);
+        }
+        assert_eq!(clip.paste.paste(), Paste::Refuse(Undelivered::Failed));
+        // It can still be sent when it arrives late, but the old paste is over.
+        let id = copy(&mut clip, 2);
+        assert_eq!(clip.paste.outcome(), None);
+        answer(&mut clip, id, true);
+        assert_eq!(clip.paste.paste(), Paste::Now);
+        // Permission is withdrawn and given again.
+        let mut clip = start();
+        clip.rebaseline(1);
+        assert_eq!(clip.paste.paste(), Paste::Refuse(Undelivered::Failed));
+    }
+
+    #[test]
+    fn a_host_without_sync_keeps_its_own_clipboard_usable() {
+        let mut clip = connected();
+        let id = copy(&mut clip, 1);
+        clip.handle_host_ack(&ClipboardAck {
+            update_id: id,
+            host_seq: 0,
+            applied: false,
+            reason: Some("clipboard_sync_disabled".into()),
+        });
+        assert_eq!(clip.paste.paste(), Paste::Now);
     }
 }

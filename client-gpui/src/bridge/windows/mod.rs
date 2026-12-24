@@ -255,8 +255,13 @@ impl NativeBridge {
         clipboard::change_count()
     }
 
+    /// Every copy raises the change count at once, so none is ever pending.
+    pub fn clipboard_pending() -> Option<i64> {
+        None
+    }
+
     /// For desktop sync. Nothing while access is `Off`.
-    pub fn clipboard_read_string() -> Option<String> {
+    pub fn clipboard_read_text() -> super::ClipboardText {
         clipboard::sync_read_text()
     }
 
