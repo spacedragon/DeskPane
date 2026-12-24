@@ -170,10 +170,7 @@ impl Backend for Wayland {
         if let Some(guard) = self.queue.prepare_read() {
             match guard.read() {
                 Err(wayland_client::backend::WaylandError::Io(e))
-                    if e.kind() == ErrorKind::WouldBlock =>
-                {
-                    ()
-                }
+                    if e.kind() == ErrorKind::WouldBlock => {}
                 result => {
                     result?;
                 }
