@@ -102,15 +102,18 @@ fn fixture(id: &str) -> (tempfile::TempDir, HostRuntime) {
 #[tokio::test]
 async fn reject_unpaired_tls_and_paused_requests_before_launching_portal() {
     let (_dir, mut rt) = fixture("tls");
-    assert!(rt.share_linux_desktop("tls", true, true).await.is_err());
     assert!(rt
-        .share_linux_desktop("iroh:unknown", true, true)
+        .share_linux_desktop("tls", true, true, false)
+        .await
+        .is_err());
+    assert!(rt
+        .share_linux_desktop("iroh:unknown", true, true, false)
         .await
         .is_err());
     let (_dir, mut rt) = fixture("iroh:paused");
     rt.set_control_enabled(false).await.unwrap();
     assert!(rt
-        .share_linux_desktop("iroh:paused", false, false)
+        .share_linux_desktop("iroh:paused", false, false, false)
         .await
         .is_err());
     assert!(rt.linux_share.is_none());
@@ -131,15 +134,13 @@ async fn stale_and_ungranted_media_cannot_reach_new_audio_stream() {
         routes.deliver(b'L', 0, locked.to_vec(), (320, 200), 3);
         assert_eq!(routes.ordinary, Some(ordinary));
     }
-    assert!(
-        matches!(rx.try_recv(),Ok(AudioPipelineEvent::Frame(frame)) if frame.payload == [2])
-    );
+    assert!(matches!(rx.try_recv(),Ok(AudioPipelineEvent::Frame(frame)) if frame.payload == [2]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Python GI, GStreamer test sources, FFmpeg libx264 and Opus"]
 async fn synthetic_portal_media_over_local_quic() {
-    tokio::time::timeout(Duration::from_secs(20), media_roundtrip())
+    tokio::time::timeout(Duration::from_secs(20), media_roundtrip(false))
         .await
         .unwrap();
 }
@@ -277,7 +278,19 @@ async fn on_demand_roundtrip() {
     host.close().await;
 }
 
-async fn media_roundtrip() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "only through scripts/test-linux-clipboard.sh"]
+async fn isolated_portal_clipboard() {
+    assert_eq!(
+        std::env::var("DESKPANE_ISOLATED_CLIPBOARD").as_deref(),
+        Ok("1")
+    );
+    tokio::time::timeout(Duration::from_secs(20), media_roundtrip(true))
+        .await
+        .unwrap();
+}
+
+async fn media_roundtrip(clipboard: bool) {
     let endpoint = || {
         Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
@@ -299,9 +312,20 @@ async fn media_roundtrip() {
         .env("XDG_RUNTIME_DIR", dir.path())
         .env("PATH", "/usr/bin")
         .args(["synthetic", "audio"]);
-    let share = Arc::new(Portal::start(cmd, &id, true, true).await.unwrap());
+    let mut portal = Portal::start(cmd, &id, true, true).await.unwrap();
+    // The synthetic helper never injects input. Simulate the two local
+    // permissions in Rust to exercise the real session and native clipboard.
+    assert!(!portal.clone().with_clipboard(true).clipboard_supported());
+    if clipboard {
+        portal.input = true;
+        assert!(!portal.clipboard_supported());
+        portal.routes.lock().unwrap().ordinary = Some(true);
+        rt.state.get_mut().paired_clients[0].clipboard_enabled = true;
+        rt.store.save_state(rt.state.get_mut()).unwrap();
+    }
+    let share = Arc::new(portal.with_clipboard(clipboard));
     assert!(!share.allows("iroh:someone-else"));
-    assert!(!share.desktop_control_supported());
+    assert_eq!(share.desktop_control_supported(), clipboard);
     assert!(share.inject_key(KeyCode::KeyA, true, false).is_err());
     rt.install_share(share.clone());
     let rt = Arc::new(rt);
@@ -346,9 +370,11 @@ async fn media_roundtrip() {
         panic!("missing welcome")
     };
     assert!(w.capabilities.video_stream && w.capabilities.audio_stream);
-    assert!(
-        !w.capabilities.keyboard && !w.capabilities.mouse_absolute && !w.capabilities.desktop_input
-    );
+    assert_eq!(w.capabilities.keyboard, clipboard);
+    assert_eq!(w.capabilities.mouse_absolute, clipboard);
+    assert_eq!(w.capabilities.desktop_input, clipboard);
+    assert_eq!(w.capabilities.clipboard_text, clipboard);
+    assert!(!w.capabilities.file_clipboard);
     assert!(!w.capabilities.hevc_recovery && !w.capabilities.video_policy);
     assert_eq!(w.displays.len(), 1);
     let start = StartStream {
@@ -390,6 +416,89 @@ async fn media_roundtrip() {
         .any(|p| p[..4] == [0, 0, 0, 1] && p[4] & 31 == 5));
     let status = rt.status().await;
     assert!(status.portal_video_active && status.portal_audio_active);
+    if clipboard {
+        use deskpane_protocol::{ClipboardUpdate, ControlState};
+        let peer = clipboard::Clipboard::open().unwrap();
+        let mut observed = peer.subscribe();
+        let control = |active| {
+            WireMessage::v1(MessageBody::ControlState(ControlState {
+                active,
+                reason: "test".into(),
+            }))
+        };
+        let send = |text: &str| {
+            WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+                update_id: uuid::Uuid::new_v4().to_string(),
+                source_device_id: id.clone(),
+                host_seq: None,
+                text: text.into(),
+            }))
+        };
+        async fn ack(rx: &mut (impl AsyncRead + Unpin), expected: bool) {
+            loop {
+                match read_message(rx).await.unwrap().unwrap().body {
+                    MessageBody::ClipboardAck(a) => {
+                        assert_eq!(a.applied, expected);
+                        break;
+                    }
+                    MessageBody::ClipboardUpdate(_) => panic!("unexpected copy or echo"),
+                    _ => (),
+                }
+            }
+        }
+        assert!(peer.write("private baseline"));
+        write_message(&mut tx, &send("view only")).await.unwrap();
+        ack(&mut rx, false).await;
+        write_message(&mut tx, &control(true)).await.unwrap();
+        write_message(&mut tx, &send("Remote 🦀")).await.unwrap();
+        ack(&mut rx, true).await;
+        assert_eq!(observed.recv().await.unwrap(), "Remote 🦀");
+        assert!(peer.write("Local 😀"));
+        loop {
+            if let MessageBody::ClipboardUpdate(update) =
+                read_message(&mut rx).await.unwrap().unwrap().body
+            {
+                assert_eq!(update.text, "Local 😀");
+                break;
+            }
+        }
+        write_message(&mut tx, &control(false)).await.unwrap();
+        write_message(&mut tx, &send("after release"))
+            .await
+            .unwrap();
+        ack(&mut rx, false).await;
+        assert!(peer.write("private while watching"));
+        write_message(&mut tx, &control(true)).await.unwrap();
+        write_message(&mut tx, &send("takeover")).await.unwrap();
+        ack(&mut rx, true).await;
+        assert_eq!(observed.recv().await.unwrap(), "takeover");
+        share
+            .routes
+            .lock()
+            .unwrap()
+            .deliver(b'L', 0, b"1".to_vec(), (320, 200), 0);
+        write_message(&mut tx, &send("locked")).await.unwrap();
+        ack(&mut rx, false).await;
+        assert!(peer.write("private while locked"));
+        share
+            .routes
+            .lock()
+            .unwrap()
+            .deliver(b'L', 0, b"0".to_vec(), (320, 200), 0);
+        write_message(&mut tx, &control(true)).await.unwrap();
+        write_message(&mut tx, &send("unlocked")).await.unwrap();
+        ack(&mut rx, true).await;
+        assert_eq!(observed.recv().await.unwrap(), "unlocked");
+        rt.set_clipboard_enabled(&id, "fixture-token", false)
+            .await
+            .unwrap();
+        write_message(&mut tx, &send("after withdrawal"))
+            .await
+            .unwrap();
+        ack(&mut rx, false).await;
+        assert!(observed.try_recv().is_err());
+        assert!(share.get_clipboard_text().is_err());
+    }
     rt.revoke_client(&id).await.unwrap();
     assert!(!share.live());
     let status = rt.status().await;

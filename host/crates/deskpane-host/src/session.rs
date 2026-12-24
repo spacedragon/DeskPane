@@ -1383,6 +1383,11 @@ async fn handle_control_session<S>(
     let supports_clipboard = desktop.clipboard_supported()
         && (runtime.service_gate.is_none()
             || (hello.capabilities.clipboard_text && bridge.is_some()));
+    #[cfg(target_os = "linux")]
+    let supports_clipboard = supports_clipboard && (linux_share.is_none()
+        || (hello.capabilities.clipboard_text && hello.capabilities.keyboard
+            && hello.capabilities.mouse_absolute && hello.capabilities.desktop_input
+            && hello.capabilities.video_visibility));
     let supports_video_stream = iroh_conn.is_some() && video_provider.is_some();
     let supports_audio_stream = iroh_conn.is_some() && audio_provider.is_some();
     let supports_hevc_recovery = hello.capabilities.hevc_recovery;
@@ -1430,6 +1435,8 @@ async fn handle_control_session<S>(
     let file_state = hello.capabilities.file_clipboard_state && hello.capabilities.clipboard_text
         && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
         && supports_clipboard && supports_desktop_input && file_transfer_enabled;
+    #[cfg(target_os = "linux")]
+    let file_state = file_state && linux_share.is_none();
     // Legacy clients interpret capability alone as permission. Only advertise
     // to them if access is already effective, and withdraw on first loss.
     let legacy_files = hello.capabilities.file_clipboard && supports_clipboard
@@ -1621,6 +1628,28 @@ async fn handle_control_session<S>(
     tokio::pin!(next);
 
     loop {
+        // A portal grant is scoped to one unlocked, controlled video stream.
+        // Replacing the receiver discards any copies queued under the old grant.
+        #[cfg(target_os = "linux")]
+        let linux_clipboard_continues = if let Some(share) = linux_share.as_ref().filter(|_| supports_clipboard) {
+            let controlling = clipboard_enabled && host_control_enabled && network_selected
+                && client_control_active && control_confirmed && !control_paused_for_display_change
+                && control_rx.is_empty();
+            let allowed = if controlling {
+                let mut st = runtime.state.lock().await;
+                st.control_enabled && !st.clipboard_blocked
+                    && paired(&mut st, &hello).is_some_and(|c| c.clipboard_enabled)
+            } else {
+                false
+            };
+            let continues = share.update_clipboard(allowed, &mut clipboard_rx);
+            if !continues {
+                clipboard.reset_for_new_session();
+            }
+            continues
+        } else {
+            true
+        };
         let queued_generation = file_generation;
         if check_files && (file_state || legacy_active) {
             check_files = false;
@@ -1662,6 +1691,13 @@ async fn handle_control_session<S>(
         }
         // Drain prioritized outbound messages first.
         while let Some(mut msg) = outbound.pop() {
+            #[cfg(target_os = "linux")]
+            if matches!(msg.body, MessageBody::ClipboardUpdate(_))
+                && linux_share.as_ref().is_some_and(|share| !linux_clipboard_continues
+                    || !control_rx.is_empty() || !share.clipboard_current(&clipboard_rx))
+            {
+                continue;
+            }
             // Metadata collection may have spanned a relay or policy change.
             if matches!(msg.body, MessageBody::FileClipboardUpdate(_))
                 && (file_generation == 0 || file_generation != queued_generation
@@ -1697,6 +1733,12 @@ async fn handle_control_session<S>(
                 match incoming {
                     Ok(Some(msg)) => {
                         last_activity = Instant::now();
+                        #[cfg(target_os = "linux")]
+                        if matches!(msg.body, MessageBody::ClipboardUpdate(_)) && !control_rx.is_empty() {
+                            if let Some(share) = &linux_share {
+                                share.update_clipboard(false, &mut clipboard_rx);
+                            }
+                        }
                         match msg.body {
                             MessageBody::Ping(ping) => {
                                 outbound.push(WireMessage::v1(MessageBody::Pong(Pong {

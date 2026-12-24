@@ -16,6 +16,12 @@ OpenH264 built from source is not covered by Cisco's patent licence, which appli
 
 The focused session forwards GPUI key events, absolute pointer motion, scrolling and mouse buttons while control is active. Press and release Ctrl+Alt alone to return to viewing. Desktop shortcuts reserved by the compositor cannot be intercepted. Modifiers use the left-hand protocol codes and shifted punctuation assumes a US layout. The Linux backend pairs presses, repeats and releases by XKB keycode so overlapping keys retain their original mappings across layout changes. There is no global keyboard grab or relative pointer lock.
 
+## Clipboard
+
+The Linux text backend uses XFixes on X11 and `ext-data-control-v1` or `wlr-data-control-v1` on Wayland. Only the regular clipboard is shared. Selecting text for middle-click paste does not trigger sync. A Wayland session needs one seat and permission to use data control. Without it the backend stays off, even when Xwayland is also running. It never requests focus or injects keys to obtain access.
+
+An authorized session starts with the next copy. While the window is unfocused, the backend tracks selection changes without requesting their contents. On return it can fetch the most recent new text. Disabling sync or losing control discards that selection. Text is limited to 64 KiB of UTF-8 and cannot contain NUL. File lists and images are unsupported. Rapid copies can supersede unfinished reads. Without a local clipboard manager, text owned by DeskPane may disappear when the session ends.
+
 ## Audio
 
 Opus and PCM play through the system default output. PulseAudio or PipeWire with PulseAudio compatibility provides libpulse.so.0 at runtime. Without it, the rest of the application still starts. Select the output in desktop settings.
