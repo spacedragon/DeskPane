@@ -15,6 +15,7 @@ pub mod iroh_server;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod local;
+mod logging;
 pub mod pairing;
 pub mod preview {
     use deskpane_protocol::FrostedPreview;

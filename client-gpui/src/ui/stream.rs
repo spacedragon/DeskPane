@@ -746,7 +746,7 @@ impl Stream {
             let mut row = json!({
                 "elapsed_ms":self.start.elapsed().as_millis() as u64,"window_ms":(seconds*1000.) as u64,
                 "epoch":self.health.map(|h|h.0.epoch),"host_last_seq":self.health.and_then(|h|h.0.latest),
-                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC"|"INTEL-QSV")),
+                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC"|"AMF"|"INTEL-QSV")),
                 "send_peak_100ms_mbps":host.map(|h|h.peak_100ms_bytes as f64*0.00008),
                 "send_mbps":send,"path":rx.path,"ping_rtt_ms":rtt,
                 "rx_mbps":rx.bitrate_mbps,"rx_fps":rx.rx_fps,"gap_total":rx.sequence_gaps,

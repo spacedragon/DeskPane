@@ -4,6 +4,7 @@ use super::{Duration, Instant, Rate, WINDOW};
 
 const LIFETIME: Duration = Duration::from_secs(4);
 const INTERVAL: Duration = Duration::from_millis(45);
+pub(super) const MIN_BYTES: u64 = 32 * 1024;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TRAINS: u32 = 32;
 
@@ -11,7 +12,7 @@ const MAX_TRAINS: u32 = 32;
 // for QUIC, UDP and IP headers. Reserve at least this much on small paths.
 pub(crate) const PCM_BPS: u32 = 1_760_000;
 
-fn video_share(bps: u32) -> u32 {
+pub(super) fn video_share(bps: u32) -> u32 {
     // Allow for audio and transport, then reserve another 5% for repairs.
     bps.saturating_sub((bps / 20).max(PCM_BPS))
         .saturating_sub(bps / 20)
@@ -24,6 +25,14 @@ pub(super) struct Probe {
     bytes: u64,
     sent: u32,
     pub(super) sample: Sample,
+    recovery: Option<(Instant, u32)>,
+    last_recovery: Option<Instant>,
+}
+
+impl Probe {
+    pub(super) fn cancel_return(&mut self) {
+        self.recovery = None;
+    }
 }
 
 #[derive(Default)]
@@ -40,6 +49,10 @@ pub(super) struct Sample {
 }
 
 impl Sample {
+    pub(super) fn clean(&self, base_ms: u64) -> bool {
+        self.max_rtt <= base_ms + 20 && self.max_age <= base_ms + 24
+    }
+
     fn estimate(&self) -> u32 {
         (self.train_bytes * 8000 / self.transfer_ms.max(1)).min(u64::from(u32::MAX)) as u32
     }
@@ -65,8 +78,39 @@ impl Rate {
         {
             fresh.probe = std::mem::take(&mut self.probe);
             fresh.probe.sample = Sample::default();
+            fresh.probe.cancel_return();
         }
         *self = fresh;
+    }
+
+    // One cluster after a large drop, with WebRTC's probe fraction and
+    // cooldown. Only the pace of four ordinary real deltas can change.
+    pub(super) fn schedule_return(&mut self, now: Instant) {
+        let (Some(before), Some(cut)) = (self.before, self.last_cut) else {
+            return;
+        };
+        let age = now.duration_since(cut);
+        let timeout = Duration::from_secs(5);
+        if age >= self.return_after
+            && age < timeout
+            && self.effective() < before / 100 * 66
+            && self
+                .probe
+                .last_recovery
+                .is_none_or(|at| now.duration_since(at) > timeout)
+        {
+            self.probe.recovery = Some((now, 4));
+            self.probe.last_recovery = Some(now);
+        }
+    }
+
+    pub(super) fn return_speed(&self) -> u32 {
+        let s = &self.probe.sample;
+        if s.trains >= 4 && s.presented && s.clean(self.base_ms) && s.jitter() <= 12 {
+            s.estimate()
+        } else {
+            0
+        }
     }
 
     pub fn probe_pace(
@@ -76,21 +120,31 @@ impl Rate {
         normal: u32,
         rtt_ms: u64,
     ) -> Option<u32> {
+        let recovery = self
+            .probe
+            .recovery
+            .filter(|&(at, left)| left > 0 && now.duration_since(at) < WINDOW);
+        let cap = match (recovery, self.before) {
+            (Some(_), Some(before)) => before / 100 * 85,
+            _ => u32::MAX,
+        };
         let pace = normal
             .saturating_add(normal / 2)
+            .min(cap)
             .min(self.limit)
             .min(self.ceiling.saturating_mul(3));
         let p = &mut self.probe;
         let start = *p.start.get_or_insert(now);
-        if now.duration_since(start) >= LIFETIME
+        let startup = now.duration_since(start) < LIFETIME
+            && p.sent < MAX_TRAINS
+            && p.bytes + bytes <= MAX_BYTES
+            && self.knee.is_none();
+        if (recovery.is_none() && !startup)
             || p.last
                 .is_some_and(|last| now.duration_since(last) < INTERVAL)
-            || p.sent >= MAX_TRAINS
-            || !(32_768..=393_216).contains(&bytes)
-            || p.bytes + bytes > MAX_BYTES
+            || !(MIN_BYTES..=393_216).contains(&bytes)
             || pace <= normal
             || bytes <= u64::from((pace / 3200).min(65_536))
-            || self.knee.is_some()
             || self.slow.is_some()
             || self.lossy
             || self.delayed != 0
@@ -98,8 +152,12 @@ impl Rate {
         {
             return None;
         }
-        p.sent += 1;
-        p.bytes += bytes;
+        if let Some((at, left)) = recovery {
+            p.recovery = Some((at, left - 1));
+        } else {
+            p.sent += 1;
+            p.bytes += bytes;
+        }
         p.last = Some(now);
         Some(pace)
     }
@@ -310,6 +368,36 @@ mod tests {
         assert_eq!(run(true, true, false, true), 50_625_000);
         assert_eq!(run(true, false, true, true), START_BPS);
         assert_eq!(run(true, false, false, false), START_BPS);
+    }
+
+    #[test]
+    fn a_return_probe_is_one_bounded_cluster_of_presented_video() {
+        let mut r = lan();
+        r.target = 160_000_000;
+        let cut = r.since + LIFETIME;
+        r.probe.start = Some(r.since);
+        r.settle(cut, 50_000_000);
+        let now = cut + super::super::RETURN;
+        r.schedule_return(now);
+        let ordinary = 96_000_000;
+        let bytes = 120_000;
+        assert_eq!(r.probe_pace(now, MIN_BYTES - 1, ordinary, 3), None);
+        for i in 0..4 {
+            let at = now + INTERVAL * i;
+            assert_eq!(r.probe_pace(at, bytes, ordinary, 3), Some(136_000_000));
+            assert_eq!(r.return_speed(), 0);
+            r.train_ack(i as u16, bytes as usize, 10);
+        }
+        assert_eq!(r.return_speed(), 0);
+        r.presented(3);
+        assert_eq!(r.return_speed(), 120_000_000);
+        assert_eq!(r.probe_pace(now + INTERVAL * 4, bytes, ordinary, 3), None);
+        assert_eq!(r.target, 40_000_000);
+        r.schedule_return(now + WINDOW);
+        assert_eq!(r.probe_pace(now + WINDOW, bytes, ordinary, 3), None);
+        r.new_path(3, 0, 0);
+        assert_eq!(r.before, None);
+        assert!(r.probe.recovery.is_none());
     }
 
     #[test]

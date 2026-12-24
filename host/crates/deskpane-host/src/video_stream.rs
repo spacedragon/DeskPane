@@ -1,11 +1,15 @@
+#[cfg(test)]
+mod desktop_tests;
+#[cfg(test)]
+mod link_tests;
+#[cfg(test)]
+mod logging_tests;
 mod rate;
 #[cfg(all(test, target_os = "linux"))]
 mod software_chain_tests;
-#[cfg(test)]
-mod link_tests;
 use deskpane_media_win::{
     encode::Recovery,
-    pipeline::{key_limit, RecoveryControl, MAX_FPS, MIN_FPS},
+    pipeline::{key_limit, monotonic_us, RecoveryControl, MAX_FPS, MIN_FPS},
     EncodedVideoFrame,
 };
 
@@ -24,7 +28,7 @@ use deskpane_protocol::{
     messages::{RecoveryCause, RecoveryTrigger, TraceStage, VideoTrace},
     HostWindow, VideoHealth, VideoPolicy, VideoPresented,
 };
-use std::sync::{atomic::AtomicU32, Mutex};
+use std::sync::{atomic::AtomicU32, Mutex, MutexGuard};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Weak,
@@ -187,6 +191,12 @@ fn single_delta_window(normal: u64, bytes: u64, single: u64) -> u64 {
     if bytes <= single { normal.max(bytes) } else { normal }
 }
 
+/// A new scene, or a frame encoded before the rate fell, may be larger than the
+/// whole window. It may go alone if it fits into the deadline for large frames.
+fn lone_delta_window(cap: u64, bytes: u64, pace: u32) -> u64 {
+    single_delta_window(cap, bytes, u64::from(pace) * DELTA_SEND_MS / 8000)
+}
+
 fn delta_deadline(period: Duration) -> Duration {
     (slack(period) * 4).clamp(Duration::from_millis(50), Duration::from_millis(140))
 }
@@ -307,9 +317,13 @@ struct Gate {
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
     preview_presented: bool,
+    preview_generation: u64,
     scene_frames: crate::scene::Frames,
     capture_alive: Instant,
     desktop_id: Option<u64>,
+    // One identity per binding. Only desktop probes take this lock, always
+    // outside the gate, so a successful check cannot overtake a revocation.
+    desktop_probe: Arc<Mutex<()>>,
     input_epoch: Option<u32>,
     ordinary: Option<bool>,
     confirmed: bool,
@@ -367,9 +381,11 @@ impl Gate {
             sent: Default::default(),
             presented: None,
             preview_presented: false,
+            preview_generation: 0,
             scene_frames: Default::default(),
             capture_alive: Instant::now(),
             desktop_id: None,
+            desktop_probe: Arc::default(),
             input_epoch: None,
             ordinary: None,
             confirmed: false,
@@ -583,7 +599,9 @@ impl Gate {
             r.local_game_cut = false;
         }
         let previous = self.rate.effective();
-        if cause == "queue" {
+        // A full producer queue drops a local frame. It does not confirm
+        // the estimate made while waiting for a network receipt.
+        if matches!(cause, "queue" | "full") {
             self.rate.queued(Instant::now());
         } else {
             self.rate.pressure(Instant::now());
@@ -966,6 +984,7 @@ impl Gate {
     // readbacks. Do not disturb the video encoder or its feedback history.
     fn pause_preview(&mut self) {
         self.preview_presented = false;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
         if let Some(control) = &self.recovery {
             control.preview.clear();
         }
@@ -1003,6 +1022,7 @@ impl Gate {
             }
             self.failures = 0;
             self.desktop_id = desktop;
+            self.desktop_probe = Arc::default();
             self.input_epoch = desktop.map(|_| new_epoch());
             self.ordinary = None;
             self.confirmed = false;
@@ -1024,15 +1044,6 @@ impl Gate {
     fn reported_ordinary(&self) -> Option<bool> {
         // Never let a legacy client extract a clear picture.
         self.ordinary.filter(|ordinary| !ordinary)
-    }
-
-    fn refresh_desktop(&mut self) {
-        #[cfg(windows)]
-        if let Some(id) = self.desktop_id {
-            if deskpane_media_win::capture::dxgi::current_desktop_id() != Ok(id) {
-                self.bind(None);
-            }
-        }
     }
 
     fn accepts_input(&self, epoch: Option<u32>, independent: bool) -> bool {
@@ -1121,6 +1132,118 @@ impl Gate {
     }
 }
 
+fn lock_gate<'a>(gate: &'a Mutex<Gate>, site: &'static str) -> MutexGuard<'a, Gate> {
+    let begin = tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+    let g = gate.lock().unwrap();
+    if let Some(begin_us) = begin {
+        let end_us = monotonic_us();
+        if end_us - begin_us >= 1_000 {
+            tracing::trace!(target: "video_timing", site, begin_us, end_us, epoch = g.epoch,
+                seq = g.seq, "gate_wait");
+        }
+    }
+    g
+}
+
+// Freeze the write interval before tracing or waiting for the gate. The file
+// pacer needs queue delay, even when admission expired without a QUIC write.
+fn finish_send(
+    gate: &Mutex<Gate>,
+    epoch: u32,
+    seq: u16,
+    queue_us: u64,
+    is_key: bool,
+    attempted: bool,
+    start: Instant,
+) -> (Instant, u64, MutexGuard<'_, Gate>) {
+    let end = Instant::now();
+    let send_us = end.duration_since(start).as_micros() as u64;
+    tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+        attempted, send_us, "send_return");
+    let mut g = lock_gate(gate, "send_return");
+    if let Some(pressure) = &g.video_pressure {
+        pressure.record_video_sample(queue_us, g.tracker.in_flight_bytes(), is_key);
+    }
+    g.active_send_cancel = None;
+    g.set_paced_media(false);
+    (end, send_us, g)
+}
+
+#[cfg(windows)]
+const DESKTOP_MATCHES: Option<fn(u64) -> bool> =
+    Some(|id| deskpane_media_win::capture::dxgi::current_desktop_id() == Ok(id));
+#[cfg(not(windows))]
+const DESKTOP_MATCHES: Option<fn(u64) -> bool> = None;
+
+// A desktop query may block indefinitely. Never apply its result to a
+// replacement binding, even if the same desktop has since been rebound.
+fn refresh_desktop<'a>(
+    gate: &'a Mutex<Gate>,
+    g: MutexGuard<'a, Gate>,
+    site: &'static str,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> (MutexGuard<'a, Gate>, bool) {
+    let (Some(id), Some(query)) = (g.desktop_id, query) else {
+        return (g, true);
+    };
+    let probe = g.desktop_probe.clone();
+    drop(g);
+    let waiting =
+        tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+    let _serial = probe.lock().unwrap();
+    let begin = waiting.map(|_| monotonic_us());
+    let matches = query(id);
+    if let (Some(wait_start_us), Some(begin_us)) = (waiting, begin) {
+        tracing::trace!(target: "video_timing", site, wait_start_us, begin_us, end_us = monotonic_us(),
+            matches, "desktop_query");
+    }
+    let mut g = lock_gate(gate, site);
+    if !Arc::ptr_eq(&g.desktop_probe, &probe) {
+        return (g, false);
+    }
+    if !matches {
+        g.bind(None);
+    }
+    (g, matches)
+}
+
+fn checked_input(
+    gate: &Mutex<Gate>,
+    epoch: Option<u32>,
+    independent: bool,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> Option<MutexGuard<'_, Gate>> {
+    let g = lock_gate(gate, "input");
+    let eligible = g.accepts_input(epoch, independent);
+    let (g, current) = refresh_desktop(gate, g, "input", query);
+    (eligible && current && g.accepts_input(epoch, independent)).then_some(g)
+}
+
+// A protected image or permission loss can fence a preview without
+// changing the input token. Keep that fence across both desktop probes.
+fn preview_generation(
+    gate: &Mutex<Gate>,
+    health: &VideoHealth,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> Option<u64> {
+    let g = lock_gate(gate, "preview");
+    let generation = g.preview_generation;
+    let (g, current) = refresh_desktop(gate, g, "preview", query);
+    (current
+        && generation == g.preview_generation
+        && g.preview_presented
+        && g.permits(Some(health.epoch))
+        && g.input_epoch.is_some()
+        && g.input_epoch == health.input_epoch
+        && g.repair.is_none_or(|r| r.plan == Recovery::Anchor)
+        && !g.awaiting_key
+        && g.ordinary == Some(true)
+        && health.ordinary.is_none()
+        && health.latest.is_some()
+        && !health.repair)
+        .then_some(generation)
+}
+
 /// The exact input token that a gamepad snapshot was accepted with.
 #[derive(Clone)]
 pub(crate) struct Permit {
@@ -1131,20 +1254,17 @@ pub(crate) struct Permit {
 
 impl Permit {
     pub(crate) fn valid(&self) -> bool {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        g.accepts_input(self.epoch, self.independent)
+        checked_input(&self.gate, self.epoch, self.independent, DESKTOP_MATCHES).is_some()
     }
 
     /// Closes the link as soon as the token ends. Returns whether it is valid.
     pub(crate) fn bind(&self, link: &Arc<crate::gamepad::Link>) -> bool {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        let valid = g.accepts_input(self.epoch, self.independent);
-        if valid {
-            g.gamepad = Arc::downgrade(link);
-        }
-        valid
+        let Some(mut g) = checked_input(&self.gate, self.epoch, self.independent, DESKTOP_MATCHES)
+        else {
+            return false;
+        };
+        g.gamepad = Arc::downgrade(link);
+        true
     }
 
     #[cfg(test)]
@@ -1224,7 +1344,12 @@ impl VideoSink {
         if self.frames.is_closed() {
             return false;
         }
-        let mut g = self.gate.lock().unwrap();
+        let site = match &event {
+            StreamPipelineEvent::Capture { .. } => "capture",
+            StreamPipelineEvent::Frame(_) => "frame",
+            _ => "pipeline",
+        };
+        let mut g = lock_gate(&self.gate, site);
         let boundary = matches!(event, StreamPipelineEvent::SecureDesktopProtected { .. });
         let update = match event {
             StreamPipelineEvent::Started {
@@ -1251,8 +1376,11 @@ impl VideoSink {
                     g.software = true;
                     g.chain = true;
                 }
-                g.compact_hevc = tier == deskpane_media_win::EncoderTier::MediaFoundationHw
-                    && codec == deskpane_protocol::VideoCodec::Hevc;
+                g.compact_hevc = matches!(
+                    tier,
+                    deskpane_media_win::EncoderTier::MediaFoundationHw
+                        | deskpane_media_win::EncoderTier::Amf
+                ) && codec == deskpane_protocol::VideoCodec::Hevc;
                 // Preserve observed pressure through encoder resets.
                 g.rate.set_format(format.bitrate_bps, format.max_bitrate_bps(tier));
                 g.tier = Some(tier);
@@ -1351,6 +1479,7 @@ impl VideoSink {
                     (u64::from(changed) * 1000).checked_div(u64::from(total))
                         .map(|n| n.min(1000) as u16)
                 });
+                g.rate.set_asked(target_bps);
                 let w = &mut g.stats;
                 w.pointer_updates += u32::from(acquire.pointer_only && !idle);
                 w.hold_skips += u32::from(acquire.hold_skip);
@@ -1488,6 +1617,8 @@ impl VideoSink {
                     g.repair = Some(r);
                 }
                 let is_idr = frame.is_idr;
+                tracing::trace!(target: "video_timing", epoch = g.epoch, seq = g.seq,
+                    capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(), "enqueue");
                 let queued = Queued {
                     _release: release,
                     ticket: g.ticket,
@@ -1535,7 +1666,6 @@ impl VideoSink {
                 } else {
                     g.invalidate();
                 }
-                g.refresh_desktop();
                 g.format = None;
                 let mut update = status(
                     stream_id,
@@ -1543,6 +1673,7 @@ impl VideoSink {
                     Some(reason),
                 );
                 update.encoder_diagnostics = g.last_diagnostics.clone();
+                drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
                 update
             }
             StreamPipelineEvent::Error { stream_id, message } => {
@@ -1654,9 +1785,13 @@ impl ActiveVideoStream {
         let sender_task = tokio::spawn(async move {
             let mut stats = UniMediaSendStats::default();
             let mut key_written: Option<Instant> = None;
+            // End of the time that this task spent on purpose: it paces large
+            // frames, and yields to a stalled one. Frames that queue up
+            // meanwhile say nothing about the path.
+            let mut busy: Option<Instant> = None;
             let delivered = |event| {
                 let route = selected_route(&conn);
-                let mut g = shared.lock().unwrap();
+                let mut g = lock_gate(&shared, "delivery");
                 if let Some(route) = route {
                     g.select_route(route);
                     if g.rate.packets(Instant::now(), route.sent, route.lost) {
@@ -1684,18 +1819,20 @@ impl ActiveVideoStream {
                 else {
                     break;
                 };
+                tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+                    "dequeue");
                 let is_key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
                 let route = selected_route(&conn);
                 let rtt = route.map_or(Duration::from_millis(20), |r| r.rtt);
                 if let Some(route) = route {
-                    shared.lock().unwrap().select_route(route);
+                    lock_gate(&shared, "route").select_route(route);
                 }
                 let bytes = (frame.annex_b.len() + deskpane_protocol::MEDIA_HEADER_LEN) as u64;
                 let waiting = Instant::now();
                 let mut yielded = false;
                 while !is_key && waiting.elapsed() < YIELD {
                     {
-                        let mut g = shared.lock().unwrap();
+                        let mut g = lock_gate(&shared, "yield");
                         let period = frame_period(g.stats.target_fps);
                         if g.epoch != epoch
                             || g.ticket != ticket
@@ -1718,14 +1855,32 @@ impl ActiveVideoStream {
                         delivered(event);
                     }
                 }
-                let at = if yielded { Instant::now() } else { at };
-                let (target_bps, software, chain, base_ms, media, at, period, pace_limit, (single, measured)) = {
-                    let mut g = shared.lock().unwrap();
+                let queued_us = at.elapsed().as_micros() as u64;
+                let at = if yielded {
+                    Instant::now()
+                } else {
+                    busy.map_or(at, |b| at.max(b))
+                };
+                if yielded {
+                    busy = Some(at);
+                }
+                let (
+                    target_bps,
+                    software,
+                    chain,
+                    base_ms,
+                    media,
+                    at,
+                    period,
+                    fps,
+                    pace_limit,
+                    (single, measured),
+                ) = {
+                    let mut g = lock_gate(&shared, "prepare");
                     if yielded {
                         g.set_paced_media(false);
                     }
                     let period = frame_period(g.stats.target_fps);
-                    let queued_us = at.elapsed().as_micros() as u64;
                     if queued_us > g.stats.queue_max_us {
                         g.stats.queue_max_us = queued_us;
                         g.stats.queue_peak_seq = seq;
@@ -1765,6 +1920,7 @@ impl ActiveVideoStream {
                         !g.policy.game,
                         at,
                         period,
+                        g.stats.target_fps,
                         if is_key { u32::MAX } else { g.rate.pace_limit(Instant::now()) },
                         if recovery && !is_key { g.game_window(Instant::now(), rtt) } else { (0, 0) },
                     )
@@ -1790,11 +1946,7 @@ impl ActiveVideoStream {
                 if recovery && !is_key {
                     byte_cap = delta_window(byte_cap, bytes, software, pace);
                     byte_cap = single_delta_window(byte_cap, bytes, single);
-                    // Encoded before the rate fell. It may go alone if it
-                    // fits into the deadline for large frames.
-                    if yielded && bytes * 8000 / u64::from(pace) <= DELTA_SEND_MS {
-                        byte_cap = byte_cap.max(bytes);
-                    }
+                    byte_cap = lone_delta_window(byte_cap, bytes, pace);
                 }
                 let fits = || {
                     tracker_task.in_flight_bytes().saturating_add(bytes) <= byte_cap
@@ -1810,7 +1962,7 @@ impl ActiveVideoStream {
                         .saturating_sub(at.elapsed())
                         .min(Duration::from_millis(4));
                     tracker_task.wait_for_capacity(remain).await;
-                    let g = shared.lock().unwrap();
+                    let g = lock_gate(&shared, "capacity");
                     if g.epoch != epoch || g.ticket != ticket {
                         break;
                     }
@@ -1845,15 +1997,18 @@ impl ActiveVideoStream {
                 };
                 let min_pace = (bytes * 8000 / send_ms) as u32;
                 let pace = pace.max(min_pace.min(DELTA_PACE_CAP as u32));
-                let (budget, paced_media) = if is_key {
+                let (budget, mut paced_media) = if is_key {
                     (budget, false)
                 } else {
                     delta_send_budget(budget, period, bytes, pace, recovery && media)
                 };
+                // The next pictures would overflow the queue behind this one.
+                paced_media |=
+                    !is_key && recovery && bytes > burst_queue_bytes(fps, pace, Duration::ZERO);
 
                 let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
                 let (probe, sample) = {
-                    let mut g = shared.lock().unwrap();
+                    let mut g = lock_gate(&shared, "admission");
                     if g.epoch != epoch || g.ticket != ticket {
                         g.stats.skipped += 1;
                         continue;
@@ -1884,9 +2039,12 @@ impl ActiveVideoStream {
                 let chunk_bytes = (pace as usize / 3200).clamp(4096, 64 * 1024);
 
                 let start = Instant::now();
+                let alone = tracker_task.in_flight_frames() == 0;
                 let outcome = if !fits() || at.elapsed() >= budget {
                     None
                 } else {
+                    tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+                        queued_us, queue_us, yielded, pace, "send_admission");
                     Some(
                         send_media_uni_frame_tracked(
                             &conn,
@@ -1904,13 +2062,15 @@ impl ActiveVideoStream {
                     )
                 };
 
-                let mut g = shared.lock().unwrap();
-                if let Some(pressure) = &g.video_pressure {
-                    pressure.record_video_sample(queue_us, g.tracker.in_flight_bytes(), is_key);
-                }
-                g.active_send_cancel = None;
-                g.set_paced_media(false);
-                let send_us = start.elapsed().as_micros() as u64;
+                let (end, send_us, mut g) = finish_send(
+                    &shared,
+                    epoch,
+                    seq,
+                    queue_us,
+                    is_key,
+                    outcome.is_some(),
+                    start,
+                );
                 if send_us > g.stats.send_max_us {
                     g.stats.send_max_us = send_us;
                     g.stats.send_peak_seq = seq;
@@ -1977,7 +2137,11 @@ impl ActiveVideoStream {
                             // ACK age starts at enqueue. Discount only deliberate
                             // inter-chunk pacing, never opening, queueing or stalls.
                             let paced = frame.annex_b.len().saturating_sub(chunk_bytes);
-                            let planned = paced as u64 * 8000 / u64::from(pace);
+                            let pacing =
+                                Duration::from_micros(paced as u64 * 8_000_000 / u64::from(pace));
+                            // Never credit a failed write or time beyond the actual send.
+                            busy = Some((start + pacing).min(end));
+                            let planned = pacing.as_millis() as u64;
                             if g.planned_ms.len() == 128 {
                                 g.planned_ms.pop_front();
                             }
@@ -2017,7 +2181,11 @@ impl ActiveVideoStream {
                             continue;
                         }
                         g.trigger(cause, seq, frame.annex_b.len(), 0);
-                        g.congestion("send");
+                        // A frame that never left says nothing about the path,
+                        // unless it waited for earlier ones to arrive.
+                        if seen || !alone {
+                            g.congestion("send");
+                        }
                         if g.cut(seq, seen) {
                             continue;
                         }
@@ -2081,6 +2249,7 @@ impl ActiveVideoStream {
             .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
         {
             g.last_request = Some(Instant::now());
+            drop(g);
             self.producer.request_idr();
         }
     }
@@ -2175,11 +2344,8 @@ impl ActiveVideoStream {
         epoch: Option<u32>,
         independent: bool,
     ) -> Result<crate::desktop::windows::InputScope, String> {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
-        if !g.accepts_input(epoch, independent) {
-            return Err("expired video".into());
-        }
+        let g = checked_input(&self.gate, epoch, independent, DESKTOP_MATCHES)
+            .ok_or("expired video")?;
         Ok(crate::desktop::windows::InputScope::new(g.desktop_id))
     }
 
@@ -2201,17 +2367,15 @@ impl ActiveVideoStream {
     /// a field to an earlier generation, or while video is held for repair.
     pub(crate) fn attach_preview(&self, health: &mut VideoHealth, allowed: bool) {
         let Some(control) = self.preview_control() else {return};
-        let current = || {
-            let mut gate = self.gate.lock().unwrap();
-            gate.refresh_desktop();
-            gate.preview_presented && gate.permits(Some(health.epoch))
-                && gate.input_epoch.is_some() && gate.input_epoch == health.input_epoch
-                && gate.repair.is_none_or(|r| r.plan == Recovery::Anchor) && !gate.awaiting_key
-                && gate.ordinary == Some(true) && health.ordinary.is_none()
-                && health.latest.is_some() && !health.repair
+        let generation = if allowed {
+            preview_generation(&self.gate, health, DESKTOP_MATCHES)
+        } else {
+            None
         };
-        if let Some(field) = control.preview.report(allowed && current()) {
-            if current() {
+        if let Some(field) = control.preview.report(generation.is_some()) {
+            if generation.is_some()
+                && preview_generation(&self.gate, health, DESKTOP_MATCHES) == generation
+            {
                 health.preview = Some(field);
             } else {
                 control.preview.clear();
@@ -2224,8 +2388,8 @@ impl ActiveVideoStream {
     }
 
     pub fn health(&self, independent: bool) -> VideoHealth {
-        let mut g = self.gate.lock().unwrap();
-        g.refresh_desktop();
+        let g = lock_gate(&self.gate, "health");
+        let (mut g, current) = refresh_desktop(&self.gate, g, "health", DESKTOP_MATCHES);
         g.maintain();
         let retry = g.retry_at.is_none()
             && g.repair.is_none()
@@ -2235,8 +2399,12 @@ impl ActiveVideoStream {
             && g.capture_alive.elapsed() < LEASE;
         let health = VideoHealth {
             repair: g.repair.is_some_and(|r| r.plan == Recovery::Normal),
-            input_epoch: if independent { g.input_epoch } else { None },
-            ordinary: g.reported_ordinary(),
+            input_epoch: if independent && current {
+                g.input_epoch
+            } else {
+                None
+            },
+            ordinary: if current { g.reported_ordinary() } else { None },
             preview: None,
             epoch: g.epoch,
             latest: g.sent.back().copied(),
@@ -2302,6 +2470,17 @@ mod tests {
         assert_eq!(g.rate.effective(), 8_000_000);
         assert_eq!(g.rate.base_ms, 90);
         assert_eq!(g.stats.target_fps, 60);
+    }
+
+    #[test]
+    fn a_local_queue_overflow_during_a_stall_is_not_proof_of_a_slow_path() {
+        let mut g = Gate::new(60);
+        g.rate.set_format(START_BPS, 160_000_000);
+        g.rate.target = 100_000_000;
+        g.rate
+            .stalled(Instant::now(), 140_000, Duration::from_millis(70));
+        g.congestion("full");
+        assert_eq!(g.rate.effective(), 60_000_000);
     }
 
     #[test]
@@ -2710,6 +2889,8 @@ mod tests {
             (EncoderTier::Nvenc, VideoCodec::Hevc, false),
             (EncoderTier::MediaFoundationSw, VideoCodec::Hevc, false),
             (EncoderTier::MediaFoundationHw, VideoCodec::H264, false),
+            (EncoderTier::Amf, VideoCodec::H264, false),
+            (EncoderTier::Amf, VideoCodec::Hevc, true),
             (EncoderTier::MediaFoundationHw, VideoCodec::Hevc, true),
         ] {
             assert!(sink.push(StreamPipelineEvent::EncoderDiagnostics {
@@ -3078,6 +3259,26 @@ mod tests {
         assert_eq!(delta_window(floor, frame, false, 12_800_000), floor);
         assert_eq!(delta_window(floor, 315_001, true, 12_800_000), floor);
         assert_eq!(delta_window(floor, 90_000, true, 12_800_000), floor);
+    }
+
+    #[test]
+    fn a_new_scene_may_go_alone_even_if_it_exceeds_the_window() {
+        let frame = Duration::from_micros(16_666);
+        let scene = 354_000;
+        let window = |target| flight_limits(target, Duration::from_millis(1), frame, false).0;
+        assert!(window(45_000_000) < scene);
+        assert_eq!(
+            lone_delta_window(window(45_000_000), scene, 108_000_000),
+            scene
+        );
+        // The window for ordinary frames stays, and so does the deadline.
+        assert_eq!(lone_delta_window(1_000_000, scene, 108_000_000), 1_000_000);
+        assert_eq!(
+            lone_delta_window(window(12_000_000), scene, 19_200_000),
+            window(12_000_000)
+        );
+        assert_eq!(lone_delta_window(0, 315_000, 24_000_000), 315_000);
+        assert_eq!(lone_delta_window(0, 315_001, 24_000_000), 0);
     }
 
     #[test]
