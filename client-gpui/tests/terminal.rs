@@ -60,6 +60,7 @@ impl Fixture {
                 gamepad_enabled: false,
                 gamepad_revision: 0,
                 terminal_enabled,
+                file_transfer_enabled: false,
                 paired_at_unix: 1,
             })
             .into();

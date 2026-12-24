@@ -202,6 +202,22 @@ When a local size check cuts a delta on a healthy game path with no outstanding 
 
 Optional `video_health.window.delta_spike` records the largest game delta above the smaller of the current flight window and 1 MiB, or a preflight rejection. `count` counts such deltas and `cuts` counts preflight rejections. The sample includes epoch, sequence, payload bytes, previous payload and capture gap, LTR marking, current and previous encoder settings, target rate, RTT, conservative receipt rate and in-flight bytes. Window and single-frame allowances include the header. `changed_permille` is the latest available foreground dirty-area fraction at the poll, not guaranteed to correspond to asynchronous encoder output. A pass through preflight does not guarantee delivery. Correlate with `recovery_trigger` and presentation by epoch and sequence.
 
+#### Office High-Clarity 4:4:4 Chroma Mode
+
+`office_chroma_444` is an optional capability (absent means false). Each peer advertises it only after probing real 4:4:4 support on the local machine:
+
+- Client (`hello.capabilities.office_chroma_444`): true only when the local decoder and renderer have been probed and verified to decode HEVC Main 4:4:4 (`chroma_format_idc = 3`) and present full-chroma surfaces without per-frame CPU copies (e.g. macOS VideoToolbox `444f` IOSurface + Metal).
+- Host (`welcome.capabilities.office_chroma_444`): true only when the client advertised it and the Host has probed and verified real hardware HEVC 4:4:4 encoding and GPU 4:4:4 conversion (currently Windows NVENC `NV_ENC_CAPS_SUPPORT_YUV444_ENCODE`, `NV_ENC_HEVC_PROFILE_FREXT_GUID`, `NV_ENC_BUFFER_FORMAT_AYUV`, and D3D11 `DXGI_FORMAT_AYUV` UAV).
+
+Policy and status extensions (all optional and omitted when off/absent for full backward compatibility):
+
+- `VideoPolicy.office_chroma_444`: optional bool (default false). Sent by the client only when both peers negotiated `office_chroma_444`. Default off per device.
+- `VideoStreamStatus.chroma`: optional `"yuv420"` or `"yuv444"`, reporting the actual effective chroma of the running stream. Absent from older Hosts.
+- `VideoStreamStatus.encoder_diagnostics` is optional. It reports the selected backend, preference, encoder input `pixel_format` (`nv12` or `ayuv`), fallback and recovery retry flags, last failure and at most 16 attempts. Each attempt includes the backend, codec, stage, reason, optional numeric code and a localizable diagnostic ID. Driver text and paths stay on the Host. Older clients ignore this object.
+- `VideoStreamStatus.chroma_reason`: optional `deskpane:chroma_*` diagnostic ID when 4:4:4 was requested but the stream is running in 4:2:0 (for example `deskpane:chroma_game_mode`, `deskpane:chroma_encoder_unsupported`, `deskpane:chroma_converter_unsupported`, `deskpane:chroma_init_failed`).
+
+Game mode (`policy.game = true`), unsupported adapters/encoders, and older peers always stay in 4:2:0. Clients also cross-check the actual decoded pixel buffer format (`444f` vs `420f`) so the UI never mislabels a 4:2:0 stream as 4:4:4.
+
 ### 8. Host Scenes
 
 `host_scene` is an optional capability that also requires `video_policy`.
@@ -240,3 +256,25 @@ Game evidence takes precedence over browser and playback hints. Full-screen film
   - `alone`: true when there is no other display, so nothing to replace or mirror, optional (absent means false). With `off` or `unavailable`, the Host has made sure that it has no display at all, and the client may add the virtual one. The Host sends this at most once per visit, and only to a visitor with confirmed control. While it is absent, nothing is known.
 
 `refresh_hz` is the display's refresh rate, not the stream frame rate.
+
+### 10. File Transfer, File Clipboard & Traffic Priority Isolation
+
+Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabilities` (absent means `false`). Existing peers omit these fields and remain fully compatible.
+
+- **Independent File Transfer Session**: Uses its own authenticated connection (`hello.session = { "kind": "file_transfer", "root_hint": optional string }`) and never occupies the desktop control slot or requires video/audio streams.
+  - `welcome.file_transfer`: `{ "session_id", "default_dir", "max_chunk_bytes", "max_concurrent_transfers", "supports_resume", "platform_separator" }`. Older Hosts omit `welcome.file_transfer` or respond with `session_busy`; clients treat both as unsupported and disconnect cleanly.
+  - **Permissions**: Paired devices default to `file_transfer_enabled = false`. The Host checks the device token, per-device file transfer permission, and remote control switch on open and whenever policy changes. Revocation immediately aborts active sessions and clears file clipboard offers.
+  - **Directory browsing**: `file_transfer_list_dir` / `file_transfer_dir_listing`, `file_transfer_mkdir` / `file_transfer_mkdir_result`.
+  - **Bidirectional transfer**: `file_transfer_start` (`direction`: `upload` | `download`, `conflict_policy`: `ask` [default] | `keep_both` | `skip` | `overwrite`, optional `resume_token`), `file_transfer_manifest`, `file_transfer_accept` (`action`: `write` | `resume` | `rename` | `skip` | `conflict_pending`, optional `resume_offset` + `resume_prefix_sha256`), `file_transfer_conflict_resolve`, `file_transfer_chunk` (bounded to `<= 48 KiB` raw bytes, with `chunk_sha256` and `file_sha256` on `eof`), `file_transfer_ack`, `file_transfer_cancel`, `file_transfer_complete`.
+  - **Safety**: Relative paths use forward slashes, preserve full UTF-8 (including CJK/Chinese paths), and reject `..`, `.`, drive prefixes, control chars, and Windows reserved names. Symbolic links are never followed or overwritten. Destinations are never overwritten automatically unless explicitly resolved with `overwrite`.
+- **Authorized File Clipboard**:
+  - Updated desktop clients request `file_clipboard_state` instead of the legacy `file_clipboard` bit. Only a Host returning both capabilities can confirm sharing. Old Hosts ignore the request. Clients without a confirmation keep file clipboard off. Independent file sessions still use the existing capabilities.
+  - The Host sends `file_clipboard_state` with `{ revision, enabled }` after each control or clipboard toggle and when effective permission changes. Revision counts client `control_state` and `clipboard_toggle` frames on this desktop stream. A client invalidates its grant on either local request and accepts only the current revision while controlling. A dropped request prevents confirmation until reconnect. Each grant starts a new clipboard baseline, including after a relay generation change.
+  - A remote withdrawal takes effect at the sender when processed. Frames already in transit can arrive later. The Host independently checks incoming offers and fetches.
+  - `file_clipboard_update` / `file_clipboard_ack` carry item metadata (`update_id`, `item_id`, name, `is_dir`, `size_bytes`) without exposing raw Host paths. Plain-text `clipboard_update` continues unchanged.
+  - Only exchanged when both `clipboard_enabled` and `file_transfer_enabled` (plus `control_enabled` and ordinary desktop state) hold.
+  - `file_clipboard_fetch` pulls offered clipboard items over an authorized `file_transfer` session.
+- **Traffic Priority & Dynamic Pacing**:
+  - QUIC stream priority order: `CONTROL_STREAM_PRIORITY (10) > VIDEO_KEYFRAME_STREAM_PRIORITY (5) > VIDEO_STREAM_PRIORITY (0) > FILE_STREAM_PRIORITY (-10)`.
+  - Outbound control queue priority order: `Control` (including `file_transfer_cancel`) > `Input` > `Clipboard` > `FileTransfer`.
+  - Bulk file transfer chunks stay strictly bounded (`8..=48 KiB`) and dynamically reduce chunk size and send rate (with AIMD recovery) whenever active video queueing delay rises or a keyframe (IDR) is in flight. Cancelling a transfer or dropping a file-transfer connection does not affect desktop control, video, audio, terminals, or other transfers.

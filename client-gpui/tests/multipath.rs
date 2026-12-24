@@ -200,6 +200,7 @@ async fn stale_ticket_recovers_through_discovery_and_refreshes_after_authenticat
         gamepad_enabled: false,
         gamepad_revision: 0,
         terminal_enabled: false,
+        file_transfer_enabled: false,
         clipboard_enabled: false,
         paired_at_unix: 0,
     });

@@ -86,12 +86,18 @@ impl Rate {
     // One cluster after a large drop, with WebRTC's probe fraction and
     // cooldown. Only the pace of four ordinary real deltas can change.
     pub(super) fn schedule_return(&mut self, now: Instant) {
-        let (Some(before), Some(cut)) = (self.before, self.last_cut) else { return };
+        let (Some(before), Some(cut)) = (self.before, self.last_cut) else {
+            return;
+        };
         let age = now.duration_since(cut);
         let timeout = Duration::from_secs(5);
-        if age >= self.return_after && age < timeout
+        if age >= self.return_after
+            && age < timeout
             && self.effective() < before / 100 * 66
-            && self.probe.last_recovery.is_none_or(|at| now.duration_since(at) > timeout)
+            && self
+                .probe
+                .last_recovery
+                .is_none_or(|at| now.duration_since(at) > timeout)
         {
             self.probe.recovery = Some((now, 4));
             self.probe.last_recovery = Some(now);
@@ -114,9 +120,10 @@ impl Rate {
         normal: u32,
         rtt_ms: u64,
     ) -> Option<u32> {
-        let recovery = self.probe.recovery.filter(|&(at, left)| {
-            left > 0 && now.duration_since(at) < WINDOW
-        });
+        let recovery = self
+            .probe
+            .recovery
+            .filter(|&(at, left)| left > 0 && now.duration_since(at) < WINDOW);
         let cap = match (recovery, self.before) {
             (Some(_), Some(before)) => before / 100 * 85,
             _ => u32::MAX,
@@ -129,7 +136,9 @@ impl Rate {
         let p = &mut self.probe;
         let start = *p.start.get_or_insert(now);
         let startup = now.duration_since(start) < LIFETIME
-            && p.sent < MAX_TRAINS && p.bytes + bytes <= MAX_BYTES && self.knee.is_none();
+            && p.sent < MAX_TRAINS
+            && p.bytes + bytes <= MAX_BYTES
+            && self.knee.is_none();
         if (recovery.is_none() && !startup)
             || p.last
                 .is_some_and(|last| now.duration_since(last) < INTERVAL)

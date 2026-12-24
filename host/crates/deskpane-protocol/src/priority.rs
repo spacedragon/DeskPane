@@ -7,6 +7,7 @@ pub enum MessagePriority {
     Control,
     Input,
     Clipboard,
+    FileTransfer,
 }
 
 impl MessagePriority {
@@ -45,12 +46,28 @@ impl MessagePriority {
             | MessageBody::TerminalExit(_)
             | MessageBody::VirtualDisplay(_)
             | MessageBody::VirtualDisplayStatus(_)
+            | MessageBody::FileTransferCancel(_)
             | MessageBody::Error(_) => Self::Control,
             MessageBody::InputEvent(_) | MessageBody::Gamepad(_) => Self::Input,
             MessageBody::VideoTrace(_)
             | MessageBody::ClipboardToggle(_)
             | MessageBody::ClipboardUpdate(_)
-            | MessageBody::ClipboardAck(_) => Self::Clipboard,
+            | MessageBody::ClipboardAck(_)
+            | MessageBody::FileClipboardState { .. }
+            | MessageBody::FileClipboardUpdate(_)
+            | MessageBody::FileClipboardAck(_)
+            | MessageBody::FileClipboardFetch(_) => Self::Clipboard,
+            MessageBody::FileTransferListDir(_)
+            | MessageBody::FileTransferDirListing(_)
+            | MessageBody::FileTransferMkdir(_)
+            | MessageBody::FileTransferMkdirResult(_)
+            | MessageBody::FileTransferStart(_)
+            | MessageBody::FileTransferManifest(_)
+            | MessageBody::FileTransferAccept(_)
+            | MessageBody::FileTransferConflictResolve(_)
+            | MessageBody::FileTransferChunk(_)
+            | MessageBody::FileTransferAck(_)
+            | MessageBody::FileTransferComplete(_) => Self::FileTransfer,
         }
     }
 }
@@ -63,6 +80,7 @@ pub struct PrioritizedOutboundQueue {
     control: VecDeque<WireMessage>,
     input: VecDeque<WireMessage>,
     clipboard: VecDeque<WireMessage>,
+    file_transfer: VecDeque<WireMessage>,
     dropped_count: u64,
 }
 
@@ -79,16 +97,33 @@ impl PrioritizedOutboundQueue {
             control: VecDeque::new(),
             input: VecDeque::new(),
             clipboard: VecDeque::new(),
+            file_transfer: VecDeque::new(),
             dropped_count: 0,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.control.len() + self.input.len() + self.clipboard.len()
+        self.control.len() + self.input.len() + self.clipboard.len() + self.file_transfer.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Retire unsent desktop offers and acknowledgements with their grant.
+    pub fn discard_file_clipboard(&mut self) {
+        self.clipboard.retain(|m| !matches!(m.body,
+            MessageBody::FileClipboardUpdate(_) | MessageBody::FileClipboardAck(_)));
+    }
+
+    /// Discard only this download's unsent data. The completion and
+    /// concurrent transfers on the same connection must still be delivered.
+    pub fn discard_download(&mut self, transfer_id: &str) {
+        self.file_transfer.retain(|msg| match &msg.body {
+            MessageBody::FileTransferManifest(m) => m.transfer_id != transfer_id,
+            MessageBody::FileTransferChunk(c) => c.transfer_id != transfer_id,
+            _ => true,
+        });
     }
 
     pub fn dropped_count(&self) -> u64 {
@@ -126,7 +161,10 @@ impl PrioritizedOutboundQueue {
         if self.len() >= self.max_total {
             match priority {
                 MessagePriority::Control => {
-                    if self.clipboard.pop_front().is_some() || self.input.pop_front().is_some() {
+                    if self.file_transfer.pop_front().is_some()
+                        || self.clipboard.pop_front().is_some()
+                        || self.input.pop_front().is_some()
+                    {
                         self.dropped_count += 1;
                     } else {
                         self.dropped_count += 1;
@@ -134,7 +172,9 @@ impl PrioritizedOutboundQueue {
                     }
                 }
                 MessagePriority::Input => {
-                    if self.clipboard.pop_front().is_some() {
+                    if self.file_transfer.pop_front().is_some()
+                        || self.clipboard.pop_front().is_some()
+                    {
                         self.dropped_count += 1;
                     } else {
                         self.dropped_count += 1;
@@ -142,13 +182,18 @@ impl PrioritizedOutboundQueue {
                     }
                 }
                 MessagePriority::Clipboard => {
-                    // Replace stale queued clipboard update if possible.
-                    if self.clipboard.pop_front().is_some() {
+                    if self.file_transfer.pop_front().is_some()
+                        || self.clipboard.pop_front().is_some()
+                    {
                         self.dropped_count += 1;
                     } else {
                         self.dropped_count += 1;
                         return false;
                     }
+                }
+                MessagePriority::FileTransfer => {
+                    self.dropped_count += 1;
+                    return false;
                 }
             }
         }
@@ -157,6 +202,7 @@ impl PrioritizedOutboundQueue {
             MessagePriority::Control => self.control.push_back(msg),
             MessagePriority::Input => self.input.push_back(msg),
             MessagePriority::Clipboard => self.clipboard.push_back(msg),
+            MessagePriority::FileTransfer => self.file_transfer.push_back(msg),
         }
         true
     }
@@ -166,5 +212,6 @@ impl PrioritizedOutboundQueue {
             .pop_front()
             .or_else(|| self.input.pop_front())
             .or_else(|| self.clipboard.pop_front())
+            .or_else(|| self.file_transfer.pop_front())
     }
 }

@@ -142,3 +142,64 @@ fn input_must_still_be_valid_after_the_query() {
     assert_eq!(g.desktop_id, None);
     assert!(!g.accepts_input(token, true));
 }
+
+#[test]
+fn a_protected_capture_during_a_preview_probe_fences_the_old_field() {
+    let mut g = confirmed_gate();
+    g.ordinary = Some(true);
+    let health = VideoHealth {
+        epoch: g.epoch,
+        input_epoch: g.input_epoch,
+        latest: Some(1),
+        repair: false,
+        ordinary: g.reported_ordinary(),
+        preview: None,
+        window: None,
+    };
+    assert_eq!(health.ordinary, None);
+    let gate = Arc::new(Mutex::new(g));
+    let first = preview_generation(&gate, &health, Some(|_| true)).unwrap();
+    let (frames, _rx) = mpsc::channel(2);
+    let (status, _control) = mpsc::unbounded_channel();
+    let sink = VideoSink {
+        frames,
+        status,
+        gate: gate.clone(),
+        token: 1,
+        release: None,
+    };
+    let poll = |protected| {
+        sink.push(StreamPipelineEvent::Capture {
+            acquire: deskpane_media_win::pipeline::AcquireSample {
+                protected,
+                ordinary: Some(!protected),
+                ..Default::default()
+            },
+            polled_at: Instant::now(),
+            desktop_id: 7,
+            idle: false,
+            reused: false,
+            wait_us: 0,
+            convert_us: 0,
+            encode_us: 0,
+            target_bps: 1,
+            rate: (false, None),
+        })
+    };
+    let query = |_| {
+        assert!(gate.try_lock().is_ok());
+        assert!(poll(true));
+        assert_eq!(gate.lock().unwrap().reported_ordinary(), Some(false));
+        assert!(poll(false));
+        gate.lock().unwrap().ack(VideoPresented {
+            epoch: health.epoch,
+            seq: 1,
+        });
+        true
+    };
+    assert_eq!(preview_generation(&gate, &health, Some(query)), None);
+    let next = preview_generation(&gate, &health, Some(|_| true)).unwrap();
+    assert_ne!(next, first);
+    assert_eq!(preview_generation(&gate, &health, Some(|_| false)), None);
+    assert_eq!(gate.lock().unwrap().desktop_id, None);
+}

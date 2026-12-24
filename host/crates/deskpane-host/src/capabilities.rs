@@ -18,6 +18,7 @@ pub struct HostCapabilities {
     pub video_stream: bool,
     pub audio_stream: bool,
     pub independent_terminal: bool,
+    pub file_transfer: bool,
     pub terminal_shell: String,
     pub terminal_authorization: &'static str,
     pub transports: Vec<&'static str>,
@@ -39,6 +40,7 @@ impl HostCapabilities {
             independent_terminal: unsafe { libc::geteuid() != 0 },
             #[cfg(not(unix))]
             independent_terminal: cfg!(windows) && !crate::elevation::current_elevation_status().is_elevated(),
+            file_transfer: true,
             terminal_shell: if cfg!(target_os = "linux") {
                 "$SHELL, falling back to /bin/sh; root is refused".into()
             } else if cfg!(windows) {
@@ -69,6 +71,7 @@ pub struct HostStatus {
     pub portal_audio_active: bool,
     pub attached_terminals: usize,
     pub detached_terminals: usize,
+    pub active_file_transfers: usize,
 }
 
 impl crate::session::HostRuntime {
@@ -101,6 +104,7 @@ impl crate::session::HostRuntime {
             && self.service_gate.as_ref().is_none_or(|gate| *gate.borrow());
         let control_client_id = self.active_session_client_id.lock().await.clone();
         let (attached_terminals, detached_terminals) = self.terminals.live_counts();
+        let active_file_transfers = self.file_transfers.active_count();
         HostStatus {
             capabilities,
             control_enabled,
@@ -111,6 +115,7 @@ impl crate::session::HostRuntime {
             portal_audio_active,
             attached_terminals,
             detached_terminals,
+            active_file_transfers,
         }
     }
 }

@@ -114,7 +114,11 @@ impl Link {
                     }
                 }
                 if now.duration_since(last_sample) >= Duration::from_millis(1) {
-                    shared.queue.lock().unwrap().push((now, free.saturating_duration_since(now)));
+                    shared
+                        .queue
+                        .lock()
+                        .unwrap()
+                        .push((now, free.saturating_duration_since(now)));
                     last_sample = now;
                 }
                 random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -128,7 +132,8 @@ impl Link {
                 }
                 let bps = shared.bps.load(Ordering::Relaxed);
                 let start = shared.held.lock().unwrap().map_or(now, |t| t.max(now));
-                free = free.max(start) + Duration::from_nanos((n as u64 + 28) * 8_000_000_000 / bps);
+                free =
+                    free.max(start) + Duration::from_nanos((n as u64 + 28) * 8_000_000_000 / bps);
                 let _ = tx.send((free + delay, buf[..n].to_vec()));
             }
         });
@@ -186,9 +191,14 @@ impl VideoStreamProvider for Encoder {
         let (content, source) = (self.content, self.source);
         let (sparse, scenes) = (self.sparse, self.scenes);
         let client_pauses = self.client_pauses;
-        let tier = if sparse { EncoderTier::Amf } else { EncoderTier::MediaFoundationHw };
+        let tier = if sparse {
+            EncoderTier::Amf
+        } else {
+            EncoderTier::MediaFoundationHw
+        };
         std::thread::spawn(move || {
-            let clamp_target = |target: u32, fps| target.clamp(2_000_000, rates(&format(fps), tier).1);
+            let clamp_target =
+                |target: u32, fps| target.clamp(2_000_000, rates(&format(fps), tier).1);
             let ctrl = config.recovery.unwrap();
             let start = Instant::now();
             // Windows checks that the pictures belong to the current desktop.
@@ -213,7 +223,9 @@ impl VideoStreamProvider for Encoder {
             });
             let mut budget = EncodeBudget::new(start, fps, clamp_target(u32::MAX, fps));
             let initial = quality::initial_target(
-                ctrl.target_bps.load(Ordering::Acquire), tier, ctrl.media.load(Ordering::Acquire),
+                ctrl.target_bps.load(Ordering::Acquire),
+                tier,
+                ctrl.media.load(Ordering::Acquire),
             );
             let mut quality = Quality::new(initial, start);
             let mut since_key = u64::MAX;
@@ -291,7 +303,8 @@ impl VideoStreamProvider for Encoder {
                 random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let jitter = 85 + (random >> 33) % 31;
                 let ltr = matches!(plan, Recovery::Ltr(_));
-                let is_idr = (explicit && !ltr) || (natural && demand > 1_000_000) || since_key == u64::MAX;
+                let is_idr =
+                    (explicit && !ltr) || (natural && demand > 1_000_000) || since_key == u64::MAX;
                 // Observed hardware keys at 45 Mbps reach about 1.1 MB, and
                 // compact repairs at QP 40 about 150 KB.
                 let bytes = if ltr {
@@ -308,7 +321,9 @@ impl VideoStreamProvider for Encoder {
                         45
                     } else if sparse && !client_pauses && start.elapsed().as_secs() >= 10 {
                         75
-                    } else { 100 };
+                    } else {
+                        100
+                    };
                     let rate = (u64::from(bps) * fill / 100).min(demand);
                     (rate / 8 / u64::from(fps) * jitter / 100).max(500)
                 };
@@ -413,19 +428,226 @@ const CASE: Case = Case {
     competing: false,
 };
 
-async fn run(case: &Case) -> Seen {
-    let endpoint = |addr: &str| {
-        Endpoint::builder(presets::Minimal)
-            .transport_config(media_transport_config())
-            .alpns(vec![ALPN_V2.to_vec()])
-            .relay_mode(RelayMode::Disabled)
-            .clear_ip_transports()
-            .bind_addr(addr.parse::<SocketAddr>().unwrap())
-            .unwrap()
-            .bind()
+#[test]
+fn send_time_excludes_gate_contention_after_the_return_trace() {
+    let gate = Arc::new(Mutex::new(Gate::new(60)));
+    let held = gate.lock().unwrap();
+    let shared = gate.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sender = std::thread::spawn(move || {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || {
+                let _ = tx.send(Instant::now());
+                std::io::sink()
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let start = Instant::now();
+            let (end, us, _guard) = finish_send(&shared, 1, 2, 900, false, true, start);
+            (start, end, us)
+        })
+    });
+    let traced = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let released = Instant::now();
+    drop(held);
+    let (start, end, us) = sender.join().unwrap();
+    assert!(end <= traced && traced < released);
+    assert_eq!(us, (end - start).as_micros() as u64);
+}
+
+#[test]
+fn amf_mft_round_trip_preserves_the_live_path_and_frame_rate_targets() {
+    use EncoderTier::{Amf, MediaFoundationHw};
+    let ctrl = Arc::new(RecoveryControl::default());
+    let mut g = Gate::new(120);
+    g.recovery = Some(ctrl.clone());
+    g.set_policy(VideoPolicy {
+        max_fps: Some(120),
+        ..Default::default()
+    });
+    let (frames, _rx) = mpsc::channel(2);
+    let (status, _control) = mpsc::unbounded_channel();
+    let sink = VideoSink {
+        frames,
+        status,
+        gate: Arc::new(Mutex::new(g)),
+        token: 1,
+        release: None,
     };
-    let host = endpoint("127.0.0.1:0").await.unwrap();
-    let client = endpoint("[::1]:0").await.unwrap();
+    for (i, tier) in [Amf, MediaFoundationHw, Amf].into_iter().enumerate() {
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 1,
+            codec: VideoCodec::Hevc,
+            tier,
+            width: 1920,
+            height: 1080,
+            fps: 120,
+        }));
+        if i == 0 {
+            let mut g = sink.gate.lock().unwrap();
+            g.rate.target = 30_000_000;
+            g.publish_rate();
+        }
+        assert_eq!(ctrl.target_bps.load(Ordering::Acquire), 30_000_000);
+        assert_eq!(ctrl.target_fps.load(Ordering::Acquire), 120);
+        assert!(sink.push(StreamPipelineEvent::MediaRestart {
+            stream_id: 1,
+            reason: "test".into(),
+        }));
+    }
+}
+
+async fn loopback_endpoint(addr: &str) -> Endpoint {
+    Endpoint::builder(presets::Minimal)
+        .transport_config(media_transport_config())
+        .alpns(vec![ALPN_V2.to_vec()])
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr(addr.parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn send_return_samples_pressure_before_clearing_each_write() {
+    use crate::file_transfer::VideoQueuePressure;
+    use std::future::Future;
+    use std::task::{Context, Wake, Waker};
+
+    // Dropping the sender wakes a pending receiver synchronously. Observe the
+    // published sample at that boundary, before we can inspect the final gate.
+    struct OnClear(VideoQueuePressure, AtomicU64);
+    impl Wake for OnClear {
+        fn wake(self: Arc<Self>) {
+            self.1
+                .store(self.0.snapshot().queue_delay_us, Ordering::SeqCst);
+        }
+    }
+
+    let host = loopback_endpoint("127.0.0.1:0").await;
+    let client = loopback_endpoint("127.0.0.1:0").await;
+    let addr = deskpane_iroh::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+    let (rx, tx) = tokio::join!(client.connect(addr, ALPN_V2), async {
+        host.accept().await.unwrap().await.unwrap()
+    });
+    let _peer = rx.unwrap();
+    let gate = Mutex::new(Gate::new(60));
+    let pressure = VideoQueuePressure::new();
+    gate.lock().unwrap().video_pressure = Some(pressure.clone());
+
+    for (seq, stage) in [
+        TraceStage::Complete,
+        TraceStage::Superseded,
+        TraceStage::WriteTimeout,
+        TraceStage::Expired,
+        TraceStage::OpenFailed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = seq as u16;
+        let key = seq.is_multiple_of(2);
+        let delay = 25_000 + u64::from(seq);
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let epoch = {
+            let mut g = gate.lock().unwrap();
+            g.active_send_cancel = Some(cancel);
+            g.set_paced_media(true);
+            if stage == TraceStage::Superseded {
+                g.cancel_write();
+            }
+            g.epoch
+        };
+        if stage == TraceStage::OpenFailed {
+            tx.close(0u32.into(), b"test");
+        }
+        let mut stats = UniMediaSendStats::default();
+        let payload = [0; 4096];
+        let header = MediaDatagramHeader::video_uni_frame(
+            0,
+            seq,
+            1000,
+            VideoCodec::Hevc,
+            payload.len(),
+            key,
+            true,
+        );
+        let start = Instant::now();
+        let outcome = if stage == TraceStage::Expired {
+            None
+        } else {
+            let config = if stage == TraceStage::WriteTimeout {
+                // The second chunk would be due more than eight seconds later.
+                PacedUniSendConfig {
+                    frame_timeout: Duration::from_millis(100),
+                    pacing_bps: Some(1_000),
+                    chunk_bytes: 1024,
+                }
+            } else {
+                PacedUniSendConfig {
+                    frame_timeout: Duration::from_secs(3),
+                    ..Default::default()
+                }
+            };
+            let result = send_media_uni_frame_tracked(
+                &tx,
+                &header,
+                &payload,
+                config,
+                Some(&mut cancelled),
+                &mut stats,
+            )
+            .await;
+            assert_eq!(stats.last.stage, stage, "{result:?}");
+            Some(result)
+        };
+
+        assert!(matches!(
+            (stage, &outcome),
+            (
+                TraceStage::Complete,
+                Some(Ok(TrackedUniSendOutcome::Sent { .. }))
+            ) | (
+                TraceStage::Superseded,
+                Some(Ok(TrackedUniSendOutcome::Cancelled))
+            ) | (
+                TraceStage::WriteTimeout,
+                Some(Ok(TrackedUniSendOutcome::DroppedTimeout))
+            ) | (TraceStage::Expired, None)
+                | (TraceStage::OpenFailed, Some(Err(_)))
+        ));
+
+        let observed = Arc::new(OnClear(pressure.clone(), AtomicU64::new(0)));
+        if stage != TraceStage::Superseded {
+            let waker = Waker::from(observed.clone());
+            assert!(std::pin::Pin::new(&mut cancelled)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending());
+        }
+        let (end, send_us, g) =
+            finish_send(&gate, epoch, seq, delay, key, outcome.is_some(), start);
+        assert_eq!(send_us, (end - start).as_micros() as u64);
+        assert!(gate.try_lock().is_err());
+        assert!(g.active_send_cancel.is_none());
+        assert!(!g.paced_media);
+        let sample = pressure.snapshot();
+        assert!(sample.video_active);
+        assert_eq!(sample.queue_delay_us, delay);
+        assert_eq!(sample.in_flight_bytes, g.tracker.in_flight_bytes());
+        assert_eq!(sample.keyframe_in_flight, key);
+        if stage != TraceStage::Superseded {
+            assert_eq!(observed.1.load(Ordering::SeqCst), delay);
+        }
+    }
+}
+
+async fn run(case: &Case) -> Seen {
+    let host = loopback_endpoint("127.0.0.1:0").await;
+    let client = loopback_endpoint("[::1]:0").await;
     let (link, proxy) = Link::start(
         host.bound_sockets()[0],
         case.mbps,
@@ -486,7 +708,10 @@ async fn run(case: &Case) -> Seen {
             if audio_tx.send_datagram(packet.into()).is_err() {
                 break;
             }
-            sent.lock().unwrap().audio_sent.push(Duration::from_micros(at));
+            sent.lock()
+                .unwrap()
+                .audio_sent
+                .push(Duration::from_micros(at));
         }
     });
     let (audio_rx, audio_seen) = (rx.clone(), seen.clone());
@@ -494,7 +719,11 @@ async fn run(case: &Case) -> Seen {
         while let Ok(p) = audio_rx.read_datagram().await {
             let now = start.elapsed();
             let at = Duration::from_micros(u64::from_le_bytes(p[..8].try_into().unwrap()));
-            audio_seen.lock().unwrap().audio.push((at, now.saturating_sub(at)));
+            audio_seen
+                .lock()
+                .unwrap()
+                .audio
+                .push((at, now.saturating_sub(at)));
         }
     });
 
@@ -610,16 +839,25 @@ async fn run(case: &Case) -> Seen {
     // Suspending the client also stops QUIC ACKs. Queue packets until the
     // client runs again, then request repair, in that order. The large buffer
     // here models a paused reader, without injecting a second loss event.
-    let (live, pending, script, samples) = (video.clone(), link.held.clone(), case.pauses, seen.clone());
+    let (live, pending, script, samples) =
+        (video.clone(), link.held.clone(), case.pauses, seen.clone());
     let client_pauses = tokio::spawn(async move {
         for &(at, duration, request, ltr) in script {
             tokio::time::sleep_until((start + Duration::from_millis(at)).into()).await;
             let mark = samples.lock().unwrap().decoded_mark;
             *pending.lock().unwrap() = Some(Instant::now() + Duration::from_millis(duration));
-            tokio::time::sleep_until((start + Duration::from_millis(request.max(at + duration))).into()).await;
+            tokio::time::sleep_until(
+                (start + Duration::from_millis(request.max(at + duration))).into(),
+            )
+            .await;
             let epoch = live.gate.lock().unwrap().epoch;
             let decoded_ltr = mark.filter(|m| ltr && m.0 == epoch).map(|m| m.1);
-            live.resync(&RequestIdr { epoch: Some(epoch), decoded_ltr, stream_id: 0, reason: String::new() });
+            live.resync(&RequestIdr {
+                epoch: Some(epoch),
+                decoded_ltr,
+                stream_id: 0,
+                reason: String::new(),
+            });
         }
     });
     let mut steps = case.steps.iter().peekable();
@@ -630,6 +868,7 @@ async fn run(case: &Case) -> Seen {
                 game: case.game,
                 max_mbps: case.limit,
                 max_fps: Some(fps),
+                ..Default::default()
             });
         }
         sleep(Duration::from_millis(50)).await;
@@ -652,10 +891,20 @@ async fn run(case: &Case) -> Seen {
         let mut stats = seen.lock().unwrap();
         stats.encoded += g.stats.encoded;
         stats.expired += g.stats.expired + g.stats.timeouts;
-        stats.queue = link.queue.lock().unwrap().iter()
-            .filter_map(|&(at, wait)| Some((at.checked_duration_since(start)?, wait))).collect();
-        stats.overflows = link.overflows.lock().unwrap().iter()
-            .filter_map(|at| at.checked_duration_since(start)).collect();
+        stats.queue = link
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&(at, wait)| Some((at.checked_duration_since(start)?, wait)))
+            .collect();
+        stats.overflows = link
+            .overflows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|at| at.checked_duration_since(start))
+            .collect();
     }
     video.stop();
     pauses.abort();
@@ -667,8 +916,10 @@ async fn run(case: &Case) -> Seen {
     link.stop.store(true, Ordering::Relaxed);
     // Whole-connection counters include the last second and in-flight data.
     let (sender, receiver) = (tx.stats(), rx.stats());
-    println!("quic_datagrams_tx={} quic_datagrams_rx={} quic_packets_lost={}",
-        sender.frame_tx.datagram, receiver.frame_rx.datagram, sender.lost_packets);
+    println!(
+        "quic_datagrams_tx={} quic_datagrams_rx={} quic_packets_lost={}",
+        sender.frame_tx.datagram, receiver.frame_rx.datagram, sender.lost_packets
+    );
     tx.close(0u32.into(), b"done");
     let out = std::mem::take(&mut *seen.lock().unwrap());
     out
@@ -699,9 +950,16 @@ fn summary(seen: &Seen, from: u64, to: u64) -> Summary {
     // Use the same send-time window for both counts. Delayed packets can
     // cross the boundary in either direction, especially during a stall.
     let sent = seen.audio_sent.iter().filter(|t| within(t)).count();
-    assert!(sent > 0 && !frames.is_empty(), "missing audio or video in {from:?}..{to:?}");
-    let mut audio: Vec<_> =
-        seen.audio.iter().filter(|a| within(&a.0)).map(|a| a.1.as_millis()).collect();
+    assert!(
+        sent > 0 && !frames.is_empty(),
+        "missing audio or video in {from:?}..{to:?}"
+    );
+    let mut audio: Vec<_> = seen
+        .audio
+        .iter()
+        .filter(|a| within(&a.0))
+        .map(|a| a.1.as_millis())
+        .collect();
     audio.sort_unstable();
     let at = |v: &[u128], q: usize| v.get(v.len() * q / 100).copied().unwrap_or(0);
     let mut steps: Vec<_> =
@@ -733,64 +991,336 @@ async fn link_matrix() {
     const DESKTOP: Content = |t| if t.as_secs() % 20 < 14 { 100_000 } else { u64::MAX };
     const CAPPED: Content = |_| 10_000_000;
     // Without filler data a game at 4K60 uses only what its picture needs.
-    const AMF: Content = |t| if t.as_secs() < 10 { 80_000_000 } else { 45_000_000 };
+    const AMF: Content = |t| {
+        if t.as_secs() < 10 {
+            80_000_000
+        } else {
+            45_000_000
+        }
+    };
     // B05 and B09: preserve intervals between ACK gaps and actual repair
     // requests. Move the first pause to 12 s to shorten the warm-up.
     const PIC1: &[(u64, u64, u64, bool)] = &[
-        (12_000, 262, 12_390, true), (13_985, 364, 14_410, true),
-        (15_992, 468, 16_477, false), (17_990, 361, 18_371, true),
+        (12_000, 262, 12_390, true),
+        (13_985, 364, 14_410, true),
+        (15_992, 468, 16_477, false),
+        (17_990, 361, 18_371, true),
         (20_000, 460, 20_483, false),
     ];
     const PIC2: &[(u64, u64, u64, bool)] = &[
-        (12_000, 256, 12_286, false), (14_005, 358, 14_379, false),
-        (16_017, 472, 16_486, true), (18_004, 361, 18_379, false),
+        (12_000, 256, 12_286, false),
+        (14_005, 358, 14_379, false),
+        (16_017, 472, 16_486, true),
+        (18_004, 361, 18_379, false),
         (20_003, 453, 20_485, false),
     ];
     let cases = [
-        Case { name: "12 game", mbps: 12, ..CASE },
-        Case { name: "12 media", mbps: 12, game: false, ..CASE },
-        Case { name: "50 game", mbps: 50, ..CASE },
-        Case { name: "50 media", mbps: 50, game: false, ..CASE },
-        Case { name: "50 game 40ms", mbps: 50, rtt: 40, ..CASE },
-        Case { name: "200 game", mbps: 200, ..CASE },
-        Case { name: "200 media", mbps: 200, game: false, ..CASE },
-        Case { name: "200 game 40ms", mbps: 200, rtt: 40, ..CASE },
-        Case { name: "1000 game", ..CASE },
-        Case { name: "1000 media", game: false, ..CASE },
-        Case { name: "1000 limit 80", limit: Some(80), ..CASE },
-        Case { name: "1000 idle/busy", content: DESKTOP, seconds: 40, ..CASE },
-        Case { name: "1000 demand 10", content: CAPPED, ..CASE },
-        Case { name: "200>30>200", mbps: 200, steps: &[(12, 30), (22, 200)], seconds: 40, ..CASE },
-        Case { name: "200 loss 0.5%", mbps: 200, loss: 5000, ..CASE },
-        Case { name: "1000 fps 144>60", source: 144., seconds: 20, ..CASE },
-        Case { name: "1000 fps 144>120", source: 144., fps: 120, seconds: 20, ..CASE },
-        Case { name: "1000 fps 60>120", fps: 120, seconds: 20, ..CASE },
-        Case { name: "1000 fps 144>60>120", source: 144., refps: Some((10, 120)), seconds: 20, ..CASE },
-        Case { name: "12 fps 144>120 game", mbps: 12, source: 144., fps: 120, ..CASE },
-        Case { name: "12 fps 144>120 media", mbps: 12, source: 144., fps: 120, game: false, ..CASE },
-        Case { name: "50 small buffer", mbps: 50, buffer: 20, ..CASE },
-        Case { name: "1000 amf", content: AMF, sparse: true, scenes: Some(354_000), ..CASE },
-        Case { name: "1000 amf stall 35", content: AMF, sparse: true, scenes: Some(354_000), stalls: &[(15_000, 35)], seconds: 40, ..CASE },
-        Case { name: "1000 amf stall 90", content: AMF, sparse: true, scenes: Some(354_000), stalls: &[(15_000, 90)], seconds: 40, ..CASE },
-        Case { name: "1000 amf stall 120", content: AMF, sparse: true, scenes: Some(354_000), stalls: &[(15_000, 120)], seconds: 40, ..CASE },
-        Case { name: "1000 stall 90", stalls: &[(15_000, 90)], seconds: 40, ..CASE },
-        Case { name: "1000 amf jitter", content: AMF, sparse: true, scenes: Some(354_000), stalls: &[(15_000, 35), (15_400, 35), (15_800, 35), (16_200, 35)], seconds: 40, ..CASE },
+        Case {
+            name: "12 game",
+            mbps: 12,
+            ..CASE
+        },
+        Case {
+            name: "12 media",
+            mbps: 12,
+            game: false,
+            ..CASE
+        },
+        Case {
+            name: "50 game",
+            mbps: 50,
+            ..CASE
+        },
+        Case {
+            name: "50 media",
+            mbps: 50,
+            game: false,
+            ..CASE
+        },
+        Case {
+            name: "50 game 40ms",
+            mbps: 50,
+            rtt: 40,
+            ..CASE
+        },
+        Case {
+            name: "200 game",
+            mbps: 200,
+            ..CASE
+        },
+        Case {
+            name: "200 media",
+            mbps: 200,
+            game: false,
+            ..CASE
+        },
+        Case {
+            name: "200 game 40ms",
+            mbps: 200,
+            rtt: 40,
+            ..CASE
+        },
+        Case {
+            name: "1000 game",
+            ..CASE
+        },
+        Case {
+            name: "1000 media",
+            game: false,
+            ..CASE
+        },
+        Case {
+            name: "1000 limit 80",
+            limit: Some(80),
+            ..CASE
+        },
+        Case {
+            name: "1000 idle/busy",
+            content: DESKTOP,
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "1000 demand 10",
+            content: CAPPED,
+            ..CASE
+        },
+        Case {
+            name: "200>30>200",
+            mbps: 200,
+            steps: &[(12, 30), (22, 200)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "200 loss 0.5%",
+            mbps: 200,
+            loss: 5000,
+            ..CASE
+        },
+        Case {
+            name: "1000 fps 144>60",
+            source: 144.,
+            seconds: 20,
+            ..CASE
+        },
+        Case {
+            name: "1000 fps 144>120",
+            source: 144.,
+            fps: 120,
+            seconds: 20,
+            ..CASE
+        },
+        Case {
+            name: "1000 fps 60>120",
+            fps: 120,
+            seconds: 20,
+            ..CASE
+        },
+        Case {
+            name: "1000 fps 144>60>120",
+            source: 144.,
+            refps: Some((10, 120)),
+            seconds: 20,
+            ..CASE
+        },
+        Case {
+            name: "12 fps 144>120 game",
+            mbps: 12,
+            source: 144.,
+            fps: 120,
+            ..CASE
+        },
+        Case {
+            name: "12 fps 144>120 media",
+            mbps: 12,
+            source: 144.,
+            fps: 120,
+            game: false,
+            ..CASE
+        },
+        Case {
+            name: "50 small buffer",
+            mbps: 50,
+            buffer: 20,
+            ..CASE
+        },
+        Case {
+            name: "1000 amf",
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            ..CASE
+        },
+        Case {
+            name: "1000 amf stall 35",
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            stalls: &[(15_000, 35)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "1000 amf stall 90",
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            stalls: &[(15_000, 90)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "1000 amf stall 120",
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            stalls: &[(15_000, 120)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "1000 stall 90",
+            stalls: &[(15_000, 90)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "1000 amf jitter",
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            stalls: &[(15_000, 35), (15_400, 35), (15_800, 35), (16_200, 35)],
+            seconds: 40,
+            ..CASE
+        },
         // Falls seen on real streams. Two of them came with forced repairs.
-        Case { name: "amf fall", rtt: 1, content: AMF, sparse: true, scenes: Some(354_000), stalls: &[(15_010, 75)], seconds: 40, ..CASE },
-        Case { name: "amf fall repairs 70", rtt: 1, content: AMF, sparse: true, scenes: Some(354_000), stalls: &[(15_010, 70), (22_000, 70)], repairs: &[15_000, 22_000], seconds: 40, ..CASE },
-        Case { name: "amf fall repairs 110", rtt: 1, content: AMF, sparse: true, scenes: Some(354_000), stalls: &[(15_010, 110), (22_000, 110)], repairs: &[15_000, 22_000], seconds: 40, ..CASE },
-        Case { name: "amf limit 80", limit: Some(80), content: AMF, sparse: true, scenes: Some(354_000), stalls: &[(15_000, 90)], seconds: 40, ..CASE },
-        Case { name: "amf 1000>30>1000", content: AMF, sparse: true, scenes: Some(354_000), steps: &[(12, 30), (22, 1000)], seconds: 40, ..CASE },
-        Case { name: "amf pic1", rtt: 1, sparse: true, buffer: 600, pauses: PIC1, ..CASE },
-        Case { name: "amf pic2", rtt: 1, sparse: true, buffer: 600, pauses: PIC2, ..CASE },
-        Case { name: "mft pic2", rtt: 1, buffer: 600, pauses: PIC2, ..CASE },
-        Case { name: "amf stall 45", rtt: 1, sparse: true, stalls: &[(12_000, 45)], ..CASE },
-        Case { name: "amf stall 250", rtt: 1, sparse: true, buffer: 600, stalls: &[(12_000, 250)], ..CASE },
-        Case { name: "amf stall 450", rtt: 1, sparse: true, buffer: 600, stalls: &[(12_000, 450)], ..CASE },
-        Case { name: "amf 200>12>200", mbps: 200, sparse: true, steps: &[(12, 12), (22, 200)], seconds: 40, ..CASE },
-        Case { name: "wifi jitter loss", mbps: 200, rtt: 12, loss: 5000, stalls: &[(12_000, 35), (12_400, 35), (12_800, 35), (13_200, 35)], ..CASE },
-        Case { name: "shared 200", mbps: 200, competing: true, seconds: 40, ..CASE },
-        Case { name: "amf demand 10", sparse: true, content: CAPPED, ..CASE },
+        Case {
+            name: "amf fall",
+            rtt: 1,
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            stalls: &[(15_010, 75)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "amf fall repairs 70",
+            rtt: 1,
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            stalls: &[(15_010, 70), (22_000, 70)],
+            repairs: &[15_000, 22_000],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "amf fall repairs 110",
+            rtt: 1,
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            stalls: &[(15_010, 110), (22_000, 110)],
+            repairs: &[15_000, 22_000],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "amf limit 80",
+            limit: Some(80),
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            stalls: &[(15_000, 90)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "amf 1000>30>1000",
+            content: AMF,
+            sparse: true,
+            scenes: Some(354_000),
+            steps: &[(12, 30), (22, 1000)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "amf pic1",
+            rtt: 1,
+            sparse: true,
+            buffer: 600,
+            pauses: PIC1,
+            ..CASE
+        },
+        Case {
+            name: "amf pic2",
+            rtt: 1,
+            sparse: true,
+            buffer: 600,
+            pauses: PIC2,
+            ..CASE
+        },
+        Case {
+            name: "mft pic2",
+            rtt: 1,
+            buffer: 600,
+            pauses: PIC2,
+            ..CASE
+        },
+        Case {
+            name: "amf stall 45",
+            rtt: 1,
+            sparse: true,
+            stalls: &[(12_000, 45)],
+            ..CASE
+        },
+        Case {
+            name: "amf stall 250",
+            rtt: 1,
+            sparse: true,
+            buffer: 600,
+            stalls: &[(12_000, 250)],
+            ..CASE
+        },
+        Case {
+            name: "amf stall 450",
+            rtt: 1,
+            sparse: true,
+            buffer: 600,
+            stalls: &[(12_000, 450)],
+            ..CASE
+        },
+        Case {
+            name: "amf 200>12>200",
+            mbps: 200,
+            sparse: true,
+            steps: &[(12, 12), (22, 200)],
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "wifi jitter loss",
+            mbps: 200,
+            rtt: 12,
+            loss: 5000,
+            stalls: &[(12_000, 35), (12_400, 35), (12_800, 35), (13_200, 35)],
+            ..CASE
+        },
+        Case {
+            name: "shared 200",
+            mbps: 200,
+            competing: true,
+            seconds: 40,
+            ..CASE
+        },
+        Case {
+            name: "amf demand 10",
+            sparse: true,
+            content: CAPPED,
+            ..CASE
+        },
     ];
     let only = std::env::var("LINK_CASE").unwrap_or_default();
     println!("| case | window s | target | delivered Mbps | fps | delay p50/p99 ms | interval p5/p95 ms | longest gap ms | repairs | audio lost % | audio delay p99/max ms |");
@@ -799,21 +1329,34 @@ async fn link_matrix() {
         Some(exact) => name == exact,
         None => name.contains(&only),
     };
-    assert!(cases.iter().any(|c| matches(c.name)), "unknown link case {only:?}");
+    assert!(
+        cases.iter().any(|c| matches(c.name)),
+        "unknown link case {only:?}"
+    );
     for case in cases.iter().filter(|c| matches(c.name)) {
         let seen = run(case).await;
         if !case.pauses.is_empty() {
-            println!("decoded repairs: {} LTR, {} keys including startup", seen.ltr, seen.keys);
+            println!(
+                "decoded repairs: {} LTR, {} keys including startup",
+                seen.ltr, seen.keys
+            );
         }
-        let mut queue: Vec<_> = seen.queue.iter().map(|(_, wait)| wait.as_micros()).collect();
+        let mut queue: Vec<_> = seen
+            .queue
+            .iter()
+            .map(|(_, wait)| wait.as_micros())
+            .collect();
         queue.sort_unstable();
         let p95 = queue[queue.len() * 95 / 100];
         let lost = seen.encoded.saturating_sub(seen.frames.len() as u32);
         let end = Duration::from_secs(case.seconds - 1);
         let sent = seen.audio_sent.iter().filter(|&&at| at < end).count();
         let received = seen.audio.iter().filter(|(at, _)| *at < end).count();
-        println!("totals p95_us={p95} missing={lost} expired={} audio_lost={} audio_sent={sent}",
-            seen.expired, sent - received);
+        println!(
+            "totals p95_us={p95} missing={lost} expired={} audio_lost={} audio_sent={sent}",
+            seen.expired,
+            sent - received
+        );
         // QUIC datagrams are encrypted at the proxy. Correlate times, without
         // assuming that each dropped UDP packet contained audio.
         let mut arrivals = std::collections::HashMap::new();
@@ -837,13 +1380,23 @@ async fn link_matrix() {
         // This is an association, not a counterfactual estimate.
         for pair in seen.rates.windows(2) {
             let (at, rate) = pair[1];
-            if rate <= pair[0].1 { continue; }
+            if rate <= pair[0].1 {
+                continue;
+            }
             let peak = |start: Duration| {
-                seen.queue.iter().filter(|(t, _)| (start..start + rate::WINDOW).contains(t))
-                    .map(|(_, delay)| delay.as_micros()).max().unwrap_or(0)
+                seen.queue
+                    .iter()
+                    .filter(|(t, _)| (start..start + rate::WINDOW).contains(t))
+                    .map(|(_, delay)| delay.as_micros())
+                    .max()
+                    .unwrap_or(0)
             };
-            println!("rise ms={} before_us={} after_us={}", at.as_millis(),
-                peak(at.saturating_sub(rate::WINDOW)), peak(at));
+            println!(
+                "rise ms={} before_us={} after_us={}",
+                at.as_millis(),
+                peak(at.saturating_sub(rate::WINDOW)),
+                peak(at)
+            );
         }
         let half = case.seconds / 2;
         let mut windows = vec![(1, half), (half, case.seconds - 1)];

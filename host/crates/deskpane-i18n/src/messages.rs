@@ -715,6 +715,147 @@ message!(video_mode_unsupported,
     "The Host does not support this video mode",
     "主机不支持当前视频流模式",
     "主機不支援目前的視訊串流模式");
+message!(office_chroma_444,
+    "Office High-Clarity (4:4:4)",
+    "办公高清模式（4:4:4）",
+    "辦公高畫質模式（4:4:4）");
+message!(office_chroma_444_hint,
+    "Sharp text and UI colors in Office mode via HEVC 4:4:4. Games and unsupported devices stay 4:2:0.",
+    "在办公模式下使用 HEVC 4:4:4 呈现更锐利的文字与色彩；游戏和不支持的设备保持 4:2:0。",
+    "在辦公模式下使用 HEVC 4:4:4 呈現更銳利的文字與色彩；遊戲與不支援的裝置維持 4:2:0。");
+message!(chroma_next_connection,
+    "Applies in Office mode on next connection (4:2:0 in games)",
+    "下次连接在办公模式生效（游戏保持 4:2:0）",
+    "下次連線於辦公模式生效（遊戲維持 4:2:0）");
+message!(chroma_off_status,
+    "Off · 4:2:0",
+    "关闭 · 4:2:0",
+    "關閉 · 4:2:0");
+message!(chroma_active_444,
+    "Active · HEVC 4:4:4",
+    "已生效 · HEVC 4:4:4",
+    "已生效 · HEVC 4:4:4");
+message!(chroma_active_420,
+    "Active · 4:2:0",
+    "当前 · 4:2:0",
+    "目前 · 4:2:0");
+message!(chroma_fallback_status(reason: Display),
+    "4:2:0 · {reason}",
+    "4:2:0 · {reason}",
+    "4:2:0 · {reason}");
+message!(chroma_waiting_stream,
+    "Enabled · waiting for network stream",
+    "已开启 · 等待网络视频流",
+    "已開啟 · 正在等待網路視訊串流");
+message!(chroma_reason_game_mode,
+    "Game mode uses 4:2:0 for frame rate",
+    "游戏模式使用 4:2:0 以保持帧率",
+    "遊戲模式使用 4:2:0 以維持影格率");
+message!(chroma_reason_encoder_unsupported,
+    "Host encoder does not support HEVC 4:4:4",
+    "远端编码器不支持 HEVC 4:4:4",
+    "遠端編碼器不支援 HEVC 4:4:4");
+message!(chroma_reason_converter_unsupported,
+    "Host GPU cannot convert 4:4:4 frames",
+    "远端显卡不支持 4:4:4 转换",
+    "遠端顯示卡不支援 4:4:4 轉換");
+message!(chroma_reason_init_failed,
+    "Host 4:4:4 encoder failed to start",
+    "远端 4:4:4 编码器启动失败",
+    "遠端 4:4:4 編碼器啟動失敗");
+message!(chroma_reason_client_unsupported,
+    "This device cannot hardware-decode HEVC 4:4:4",
+    "当前设备不支持 HEVC 4:4:4 硬件解码",
+    "目前裝置不支援 HEVC 4:4:4 硬體解碼");
+message!(chroma_reason_host_unsupported,
+    "Host does not support HEVC 4:4:4 (older version or GPU)",
+    "远端不支持 HEVC 4:4:4（旧版本或显卡不支持）",
+    "遠端不支援 HEVC 4:4:4（舊版本或顯示卡不支援）");
+message!(chroma_reason_decode_fallback,
+    "Decoder fell back to 4:2:0",
+    "解码器已回退到 4:2:0",
+    "解碼器已退回至 4:2:0");
+message!(chroma_reason_fallback_generic,
+    "Running in 4:2:0",
+    "当前以 4:2:0 运行",
+    "目前以 4:2:0 運作");
+message!(encoder_wrong_vendor,
+    "The selected encoder does not match this graphics adapter",
+    "所选编码器与当前显卡不匹配",
+    "所選編碼器與目前顯示卡不相符");
+message!(encoder_disabled_by_preference,
+    "This encoder was skipped by manual encoder settings",
+    "手动编码器设置已跳过此编码器",
+    "手動編碼器設定已略過此編碼器");
+message!(encoder_in_cooldown,
+    "This encoder is temporarily paused after a recent failure",
+    "此编码器因近期故障已暂时冷却",
+    "此編碼器因近期故障已暫時冷卻");
+message!(encoder_not_implemented,
+    "This native encoder backend is not implemented yet",
+    "此原生编码器后端尚未实现",
+    "此原生編碼器後端尚未實作");
+message!(encoder_runtime_missing,
+    "The graphics encoder runtime could not be loaded",
+    "无法加载显卡编码器运行时",
+    "無法載入顯示卡編碼器執行環境");
+message!(encoder_api_unsupported,
+    "The graphics driver encoder API version is too old",
+    "显卡驱动的编码器 API 版本过旧",
+    "顯示卡驅動程式的編碼器 API 版本過舊");
+message!(encoder_codec_unsupported,
+    "This encoder does not support the requested video codec",
+    "此编码器不支持所请求的视频编码格式",
+    "此編碼器不支援所請求的視訊編碼格式");
+message!(encoder_format_unsupported,
+    "This encoder does not support the requested pixel format",
+    "此编码器不支持所请求的像素格式",
+    "此編碼器不支援所請求的像素格式");
+message!(encoder_resolution_unsupported,
+    "This encoder does not support the requested resolution",
+    "此编码器不支持所请求的分辨率",
+    "此編碼器不支援所請求的解析度");
+message!(encoder_fps_unsupported,
+    "This encoder does not support the requested frame rate",
+    "此编码器不支持所请求的帧率",
+    "此編碼器不支援所請求的影格率");
+message!(encoder_session_limit,
+    "The hardware encoder session limit was reached",
+    "已达到硬件编码器会话数量上限",
+    "已達到硬體編碼器工作階段數量上限");
+message!(encoder_param_invalid,
+    "The encoder rejected an invalid parameter",
+    "编码器拒绝了无效参数",
+    "編碼器拒絕了無效參數");
+message!(encoder_param_unsupported,
+    "The encoder does not support a required setting",
+    "编码器不支持所需的参数设置",
+    "編碼器不支援所需的參數設定");
+message!(encoder_device_lost,
+    "The graphics device was reset or removed while encoding",
+    "编码期间显卡设备被重置或移除",
+    "編碼期間顯示卡裝置被重設或移除");
+message!(encoder_timeout,
+    "The encoder timed out waiting for output",
+    "编码器等待输出超时",
+    "編碼器等待輸出逾時");
+message!(encoder_output_mismatch,
+    "The encoder returned an unexpected frame",
+    "编码器返回了不匹配的帧",
+    "編碼器傳回了不相符的影格");
+message!(encoder_qp_restore_failed,
+    "The encoder failed to restore quality settings and was restarted",
+    "编码器未能恢复画质设置，已触发重启",
+    "編碼器未能恢復畫質設定，已觸發重新啟動");
+message!(encoder_config_invalid,
+    "The encoder configuration or manual override is invalid",
+    "编码器配置或手动覆盖选项无效",
+    "編碼器設定或手動覆寫選項無效");
+message!(encoder_backend_failed,
+    "The encoder backend reported a failure",
+    "编码器后端报告故障",
+    "編碼器後端回報故障");
+
 message!(video_encoder_fault,
     "The network video encoder failed",
     "网络视频编码器异常",
@@ -1352,13 +1493,13 @@ message!(last_session_image(time: Display),
     "上次画面 · {time}",
     "上次畫面 · {time}");
 message!(keep_last_picture,
-    "Keep the last picture of each device",
-    "保留每台设备的上次画面",
-    "保留每台裝置的上次畫面");
+    "Show blurred desktop previews",
+    "显示模糊处理的桌面预览",
+    "顯示模糊處理的桌面預覽");
 message!(keep_last_picture_hint,
-    "Shown on the device page when you are not connected. Stored only on this computer. Turning this off deletes the saved pictures.",
-    "未连接时显示在设备主页，只保存在本机。关闭后会删除已保存的画面。",
-    "未連線時顯示在裝置主頁，只儲存在這台電腦。關閉後會刪除已儲存的畫面。");
+    "The Host blurs the preview before sending it. Turning this off hides it immediately. Turn it on for the next connection.",
+    "主机会在发送前模糊处理预览。关闭后立即隐藏，开启后下次连接时生效。",
+    "主機會在傳送前模糊處理預覽。關閉後立即隱藏，開啟後下次連線時生效。");
 message!(preferences_save_failed,
     "Couldn’t save the setting",
     "无法保存设置",
@@ -3465,3 +3606,203 @@ message!(vd_install_failed,
     "The installation failed.",
     "安装失败。",
     "安裝失敗。");
+message!(file_transfer_hint,
+    "Send and receive files without opening the desktop",
+    "无需进入桌面即可双向收发文件与文件夹",
+    "無須開啟桌面即可雙向收發檔案與資料夾");
+message!(file_transfer_window_title(host: Display),
+    "File transfer · {host}",
+    "文件传输 · {host}",
+    "檔案傳輸 · {host}");
+message!(pair_before_file_transfer,
+    "Pair a device before transferring files.",
+    "请先配对设备后再使用文件传输。",
+    "請先配對裝置後再使用檔案傳輸。");
+message!(can_transfer_files,
+    "File transfer allowed",
+    "已允许文件传输",
+    "已允許檔案傳輸");
+message!(allow_file_transfer,
+    "Allow files",
+    "允许传文件",
+    "允許傳檔案");
+message!(deny_file_transfer,
+    "Deny files",
+    "关闭传文件",
+    "停用傳檔案");
+message!(allow_file_transfer_question(name: Display, id: Display),
+    "Allow “{name}” ({id}) to transfer files with this computer?",
+    "允许「{name}」（{id}）与本机双向传输文件？",
+    "允許「{name}」（{id}）與本機雙向傳輸檔案？");
+message!(allow_file_transfer_detail,
+    "This device will be able to browse folders, upload and download files, and sync copied files when clipboard sync is on. Existing files are never overwritten automatically.",
+    "此设备将可以浏览目录、双向收发文件与文件夹，并在开启剪贴板同步时同步复制的文件。目标目录的同名文件绝不会自动覆盖。",
+    "此裝置將可以瀏覽資料夾、雙向收發檔案與資料夾，並在開啟剪貼簿同步時同步複製的檔案。目標資料夾的同名檔案絕不會自動覆寫。");
+message!(ft_connecting,
+    "Connecting to Host…",
+    "正在连接主机…",
+    "正在連線至主機…");
+message!(ft_connected,
+    "Connected",
+    "已连接",
+    "已連線");
+message!(ft_disconnected,
+    "Disconnected",
+    "已断开",
+    "已中斷");
+message!(ft_permission_denied,
+    "File transfer permission is not granted on this Host yet. Allow this device under Remote access on the Host.",
+    "此设备尚未获得文件传输权限。请在主机的「本机被控」中为此设备开启文件传输权限。",
+    "此裝置尚未獲得檔案傳輸權限。請在主機的「本機受控」中為此裝置開啟檔案傳輸權限。");
+message!(ft_host_unsupported,
+    "This Host version does not support file transfer. Update DeskPane on the Host, then reconnect.",
+    "此主机版本不支持文件传输。请更新主机上的 DeskPane，然后重新连接。",
+    "此主機版本不支援檔案傳輸。請更新主機上的 DeskPane，然後重新連線。");
+message!(ft_protocol_error,
+    "The file transfer handshake failed because a message was invalid.",
+    "文件传输握手失败，收到的消息无效。",
+    "檔案傳輸交握失敗，收到的訊息無效。");
+message!(ft_reconnect,
+    "Reconnect",
+    "重新连接",
+    "重新連線");
+message!(ft_refresh,
+    "Refresh",
+    "刷新",
+    "重新整理");
+message!(ft_parent_dir,
+    "Up",
+    "上级目录",
+    "上層資料夾");
+message!(ft_new_folder,
+    "New folder",
+    "新建文件夹",
+    "新增資料夾");
+message!(ft_send_files,
+    "Send files…",
+    "发送文件…",
+    "傳送檔案…");
+message!(ft_send_folder,
+    "Send folder…",
+    "发送文件夹…",
+    "傳送資料夾…");
+message!(ft_download_selected,
+    "Download",
+    "下载",
+    "下載");
+message!(ft_local_save_dir(path: Display),
+    "Download to: {path}",
+    "下载保存到：{path}",
+    "下載儲存至：{path}");
+message!(ft_choose_local_dir,
+    "Change folder…",
+    "更改目录…",
+    "變更資料夾…");
+message!(ft_conflict_policy,
+    "Name conflict",
+    "同名冲突",
+    "同名衝突");
+message!(ft_policy_ask,
+    "Ask",
+    "每次询问",
+    "每次詢問");
+message!(ft_policy_keep_both,
+    "Keep both",
+    "保留两者",
+    "保留兩者");
+message!(ft_policy_skip,
+    "Skip",
+    "跳过",
+    "跳過");
+message!(ft_policy_overwrite,
+    "Overwrite",
+    "覆盖",
+    "覆寫");
+message!(ft_conflict_prompt(path: Display),
+    "Destination already has “{path}”. Choose how to proceed:",
+    "目标位置已存在同名文件「{path}」，请选择处理方式：",
+    "目標位置已存在同名檔案「{path}」，請選擇處理方式：");
+message!(ft_apply_to_all,
+    "Apply to all",
+    "应用到全部",
+    "套用至全部");
+message!(ft_remote_files,
+    "Remote files",
+    "远端文件",
+    "遠端檔案");
+message!(ft_transfers,
+    "Transfers",
+    "传输队列",
+    "傳輸佇列");
+message!(ft_empty_dir,
+    "This folder is empty.",
+    "此目录为空。",
+    "此資料夾為空。");
+message!(ft_no_transfers,
+    "No transfers yet. Send files or folders, or pick a remote item to download.",
+    "暂无传输任务。可发送本地文件/文件夹，或选择远端项目下载。",
+    "尚無傳輸任務。可傳送本機檔案/資料夾，或選擇遠端項目下載。");
+message!(ft_direction_upload,
+    "Upload",
+    "上传",
+    "上傳");
+message!(ft_direction_download,
+    "Download",
+    "下载",
+    "下載");
+message!(ft_status_verifying,
+    "SHA-256 verified",
+    "SHA-256 校验通过",
+    "SHA-256 驗證通過");
+message!(ft_status_resuming,
+    "Resuming…",
+    "断点续传中…",
+    "斷點續傳中…");
+message!(ft_status_cancelled,
+    "Cancelled",
+    "已取消",
+    "已取消");
+message!(ft_status_failed(reason: Display),
+    "Failed · {reason}",
+    "失败 · {reason}",
+    "失敗 · {reason}");
+message!(ft_resume_transfer,
+    "Resume",
+    "继续传输",
+    "繼續傳輸");
+message!(ft_symlink_badge,
+    "Link (skipped)",
+    "链接（已跳过）",
+    "連結（已略過）");
+message!(ft_clipboard_banner(count: Display),
+    "Remote copied {count} file(s) · Paste to save locally",
+    "远端复制了 {count} 个文件 · 点击粘贴到本地剪贴板",
+    "遠端複製了 {count} 個檔案 · 點擊貼上至本機剪貼簿");
+message!(ft_clipboard_paste_now,
+    "Fetch to clipboard",
+    "拉取到剪贴板",
+    "擷取至剪貼簿");
+message!(ft_clipboard_send_local(count: Display),
+    "Send {count} copied file(s) to Host",
+    "发送剪贴板中的 {count} 个文件到主机",
+    "傳送剪貼簿中的 {count} 個檔案至主機");
+message!(ft_clipboard_failed,
+    "Could not put the received files on the clipboard.",
+    "无法将接收的文件放入剪贴板。",
+    "無法將接收的檔案放入剪貼簿。");
+message!(ft_clipboard_ready,
+    "Remote files fetched and ready to paste locally.",
+    "远端文件已拉取并写入本地剪贴板，可直接粘贴。",
+    "遠端檔案已擷取並寫入本機剪貼簿，可直接貼上。");
+message!(ft_picker_select_files,
+    "Select files to send",
+    "选择要发送的文件",
+    "選擇要傳送的檔案");
+message!(ft_picker_select_folder,
+    "Select folder to send",
+    "选择要发送的文件夹",
+    "選擇要傳送的資料夾");
+message!(ft_picker_select_dest,
+    "Select download destination folder",
+    "选择下载保存目录",
+    "選擇下載儲存資料夾");

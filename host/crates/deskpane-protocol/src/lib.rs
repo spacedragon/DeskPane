@@ -1,8 +1,11 @@
+pub mod file_transfer;
 pub mod framing;
 pub mod input;
 pub mod media;
 pub mod messages;
 pub mod priority;
+mod preview;
+pub use preview::FrostedPreview;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 131_072; // 128 KiB
@@ -17,6 +20,18 @@ pub const TERMINAL_RETENTION_MS: u64 = 30_000;
 pub const TERMINAL_MAX_COLS: u16 = 500;
 pub const TERMINAL_MAX_ROWS: u16 = 200;
 
+pub use file_transfer::{
+    decode_file_chunk_bytes, encode_file_chunk_bytes, validate_relative_transfer_path,
+    validate_sha256_hex, ConflictDecision, ConflictPolicy, ConflictResolution, FileClipboardAck,
+    FileClipboardFetch, FileClipboardItem, FileClipboardUpdate, FileEntryInfo, FileTransferAccept,
+    FileTransferAck, FileTransferCancel, FileTransferChunk, FileTransferComplete,
+    FileTransferConflictResolve, FileTransferDirListing, FileTransferDirection,
+    FileTransferEntryPlan, FileTransferListDirRequest, FileTransferManifest,
+    FileTransferManifestEntry, FileTransferMkdirRequest, FileTransferMkdirResult,
+    FileTransferStart, FileTransferWelcome, FILE_CLIPBOARD_MAX_ITEMS,
+    FILE_TRANSFER_MAX_CHUNK_BYTES, FILE_TRANSFER_MAX_CONCURRENT, FILE_TRANSFER_MAX_ENTRIES,
+    FILE_TRANSFER_MAX_PATH_BYTES,
+};
 pub use framing::{decode_frame, encode_frame, read_message, write_message, FrameError};
 pub use input::{map_normalized_to_virtual_desktop, DisplayInfo, KeyCode, MouseButton, VirtualPoint};
 pub use media::{
@@ -33,7 +48,8 @@ pub use messages::{
     PairResponse, Ping, Pong, ReleaseAllInput, RequestIdr, SelectDisplay, SessionRequest,
     StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, TerminalClose,
     TerminalExit, TerminalInput, TerminalOutput, TerminalResize, TerminalResume, TerminalWelcome,
-    VideoCodec, VideoStreamState, VideoStreamStatus, Welcome, WireMessage, ActualDisplayMode,
+    VideoChroma, VideoCodec, VideoEncoderAttempt, VideoEncoderDiagnostics, VideoStreamState, VideoStreamStatus,
+    Welcome, WireMessage, ActualDisplayMode,
     DisplayMode, VirtualDisplayLayout, VirtualDisplayRequest, VirtualDisplayState, VirtualDisplayStatus, AUDIO_CHANNELS,
     AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_DURATION_MS, AUDIO_FRAME_SAMPLES_PER_CHANNEL,
     AUDIO_SAMPLE_RATE_HZ,

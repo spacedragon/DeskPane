@@ -4,15 +4,22 @@
 `amfrt64.dll`, the runtime that the graphics driver installs. DeskPane links and
 ships no AMD library and does not use FFmpeg.
 
-The encoder order is NVENC, then AMF, then Media Foundation (MFT). For each
-codec that the client prefers, AMF is tried first and MFT next, so HEVC through
-MFT still wins over H.264 through AMF. AMF is skipped when:
+In automatic mode on AMD, each requested codec tries AMF then hardware
+Media Foundation (MFT). HEVC through hardware MFT precedes H.264 through AMF
+when HEVC is preferred. Software MFT comes last. The selector skips AMF in these cases.
 
 - the adapter is not from AMD (PCI vendor `0x1002`),
-- `DESKPANE_FORCE_MFT=1` is set in the environment of the host, for A/B tests,
+- `DESKPANE_FORCE_MFT=1` is set without an explicit encoder preference,
 - the runtime is missing or a required property is rejected, or
 - a running AMF session failed in the last 10 minutes. The pipeline rebuilds the
   encoder after every error and would otherwise repeat the same failure.
+
+An explicit `DESKPANE_ENCODER=amf` allows another requested codec on AMF
+but excludes MFT, including during cooldown. AMF accepts NV12 only. An Office
+4:4:4 request must negotiate 4:2:0 before AMF can open. AYUV and NV12 have
+separate failure histories. A lost rate session is reported at the reconfigure
+stage. Any replacement uses the active path and frame rate targets, including
+when the encoder runs at 60 programmed fps for 120 delivered fps.
 
 ## What was adopted from Sunshine
 
@@ -54,7 +61,7 @@ optional, because older hardware lacks some of them.
 - **Bitrate.** Raise the peak first on increases and lower the target first on
   decreases. On failure, use the live target to order the rollback and check
   all three properties against the last verified settings. If the rollback
-  fails, retire the session and start the existing MFT fallback immediately.
+  fails, retire the session and restart selection immediately under the active policy.
   A restored session can accept another rate while reopening is deferred.
   If its rate still exceeds the request at the next picture, fall back before
   submitting that picture.
@@ -111,6 +118,10 @@ with that picture instead of the previous one.
 `Budget::stream_event` keeps its oversize preflight as the safety net.
 
 ## Prior Windows measurements
+
+These measurements predate the integration of encoder selection, Office
+4:4:4 recovery, preview protections and transfer pacing. The integrated
+host still needs AMD and NVIDIA hardware checks.
 
 Radeon RX 7900 GRE, AMF runtime 1.5.3.0, HEVC 4K60, 600 pictures of the synthetic
 clip with four cuts. The machine ran no host, stream or other build. MFT is the

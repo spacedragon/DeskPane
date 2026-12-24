@@ -7,6 +7,7 @@ pub mod gamepad;
 pub mod desktop;
 pub mod display_driver;
 pub mod elevation;
+pub mod file_transfer;
 pub mod input_state;
 pub mod iroh_server;
 #[cfg(target_os = "linux")]
@@ -14,6 +15,13 @@ pub mod linux;
 pub mod local;
 mod logging;
 pub mod pairing;
+pub mod preview {
+    use deskpane_protocol::FrostedPreview;
+
+    pub fn frost_bgra(width: u32, height: u32, stride: usize, pixels: &[u8]) -> Option<FrostedPreview> {
+        FrostedPreview::from_bgra(width, height, stride, pixels)
+    }
+}
 pub mod role;
 mod policy;
 #[cfg(test)]

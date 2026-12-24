@@ -114,7 +114,10 @@ fn sequence(nal: &[u8]) -> Option<Sequence> {
         short_term_sets.push(short_term_set(&mut b, index)?);
     }
     // Long-term references present, but none of them fixed in the SPS.
-    (count <= 64 && b.flag()? && b.ue()? == 0).then_some(Sequence { poc_bits, short_term_sets })
+    (count <= 64 && b.flag()? && b.ue()? == 0).then_some(Sequence {
+        poc_bits,
+        short_term_sets,
+    })
 }
 
 /// Returns the POC bits of the only slice in `au`, a P slice of a reference
@@ -132,7 +135,9 @@ pub(super) fn poc(ps: &CachedParameterSets, au: &[u8], mark: Option<u32>) -> Opt
     let extra_bits = pps.bits(3)?;
 
     let units = split_annex_b_nalus(au);
-    let mut slices = units.into_iter().filter(|n| n.first().is_some_and(|b| b & 0x40 == 0));
+    let mut slices = units
+        .into_iter()
+        .filter(|n| n.first().is_some_and(|b| b & 0x40 == 0));
     let slice = slices.next()?;
     if slices.next().is_some() || slice[0] >> 1 != TRAIL_R {
         return None;
@@ -220,7 +225,14 @@ mod tests {
         let mut sps = Writer::default();
         sps.bits(0, 7).bits(1, 1);
         sps.bits(0x2160_0000, 32).bits(0, 32).bits(153, 32);
-        sps.ue(0).ue(1).ue(3840).ue(2160).bits(0, 1).ue(0).ue(0).ue(4);
+        sps.ue(0)
+            .ue(1)
+            .ue(3840)
+            .ue(2160)
+            .bits(0, 1)
+            .ue(0)
+            .ue(0)
+            .ue(4);
         sps.bits(1, 1).ue(2).ue(0).ue(0);
         sps.ue(0).ue(3).ue(0).ue(3).ue(1).ue(1);
         sps.bits(0, 1).bits(0, 2).bits(0, 1);
@@ -250,7 +262,9 @@ mod tests {
         }
         w.ue(s.marks.len() as u32);
         for (poc, used, wraps) in &s.marks {
-            w.bits(*poc, 8).bits(u32::from(*used), 1).bits(u32::from(wraps.is_some()), 1);
+            w.bits(*poc, 8)
+                .bits(u32::from(*used), 1)
+                .bits(u32::from(wraps.is_some()), 1);
             if let Some(wraps) = wraps {
                 w.ue(*wraps);
             }
@@ -276,7 +290,11 @@ mod tests {
     fn accepts_other_levels_and_poc_lengths() {
         let ps = wide_sets();
         let check = |s: Slice, mark| poc(&ps, &slice(&s), mark);
-        let ltr = |poc, mark| Slice { poc, short_term: 0, marks: vec![mark] };
+        let ltr = |poc, mark| Slice {
+            poc,
+            short_term: 0,
+            marks: vec![mark],
+        };
         assert_eq!(check(ltr(200, (190, true, None)), Some(190)), Some(200));
         assert_eq!(check(ltr(200, (190, true, Some(0))), Some(190)), Some(200));
         assert_eq!(check(ltr(3, (250, true, Some(1))), Some(250)), Some(3));
@@ -287,25 +305,56 @@ mod tests {
         assert_eq!(check(ltr(190, (190, true, None)), Some(190)), None);
         // Another reference besides the confirmed one.
         let marks = vec![(190, true, None)];
-        assert_eq!(check(Slice { poc: 200, short_term: 1, marks }, Some(190)), None);
+        assert_eq!(
+            check(
+                Slice {
+                    poc: 200,
+                    short_term: 1,
+                    marks
+                },
+                Some(190)
+            ),
+            None
+        );
         let marks = vec![(190, true, None), (180, true, None)];
-        assert_eq!(check(Slice { poc: 200, short_term: 0, marks }, Some(190)), None);
+        assert_eq!(
+            check(
+                Slice {
+                    poc: 200,
+                    short_term: 0,
+                    marks
+                },
+                Some(190)
+            ),
+            None
+        );
         // An ordinary picture only reports its POC.
-        let plain = Slice { poc: 42, short_term: 1, marks: vec![] };
+        let plain = Slice {
+            poc: 42,
+            short_term: 1,
+            marks: vec![],
+        };
         assert_eq!(check(plain, None), Some(42));
     }
 
     #[test]
     fn truncated_or_missing_syntax_is_rejected() {
         let ps = wide_sets();
-        let au = slice(&Slice { poc: 200, short_term: 0, marks: vec![(190, true, None)] });
+        let au = slice(&Slice {
+            poc: 200,
+            short_term: 0,
+            marks: vec![(190, true, None)],
+        });
         for len in 0..9 {
             assert_eq!(poc(&ps, &au[..len], Some(190)), None, "{len}");
         }
         assert_eq!(poc(&CachedParameterSets::default(), &au, None), None);
         let sps = ps.sps.as_ref().unwrap();
         for len in 0..sps.len() - 1 {
-            let cut = CachedParameterSets { sps: Some(sps[..len].to_vec()), ..ps.clone() };
+            let cut = CachedParameterSets {
+                sps: Some(sps[..len].to_vec()),
+                ..ps.clone()
+            };
             let _ = poc(&cut, &au, Some(190));
         }
     }

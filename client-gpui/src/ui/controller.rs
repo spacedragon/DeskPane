@@ -2,7 +2,6 @@ use deskpane_i18n as tr;
 mod device;
 mod gamepad;
 mod preview;
-pub(super) use preview::HomePicture;
 use super::preferences::Surface;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use async_channel::Receiver;
 use deskpane_protocol::{
     AUDIO_CHANNELS, AUDIO_FRAME_DURATION_MS, AUDIO_SAMPLE_RATE_HZ, AppScene, AudioCodec,
     AudioStreamState, BROADCAST_STREAM_ID, CaptureTarget, DisplayInfo, MessageBody, RequestIdr,
-    Scene, SelectDisplay, StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, VideoCodec,
+    Scene, SelectDisplay, StartAudioStream, StartStream, StopAudioStream, StopStream, StreamCursorMode, VideoChroma, VideoCodec,
     VideoPolicy, VideoStreamState, WireMessage,
 };
 use gpui_kit::*;
@@ -63,6 +62,7 @@ pub enum NoticeLevel {
 #[derive(Clone, Copy, Default)]
 pub(super) struct DesktopAccess {
     pub available: bool,
+    pub frosted_preview: bool,
     pub input: bool,
     pub clipboard: bool,
 }
@@ -75,6 +75,7 @@ impl DesktopAccess {
         }
         Self {
             available: true,
+            frosted_preview: caps.frosted_preview,
             input: caps.keyboard && caps.mouse_absolute,
             clipboard: caps.clipboard_text,
         }
@@ -134,6 +135,8 @@ pub struct AppController {
     pub app_scene: Option<AppScene>,
     /// The Host can add a dedicated display for this visit.
     pub host_virtual_display: bool,
+    /// Both peers probed and negotiated Office 4:4:4 HEVC support for this session.
+    pub host_office_chroma_444: bool,
     /// Last report about that display.
     pub virtual_display: Option<deskpane_protocol::VirtualDisplayStatus>,
     /// The display ID this client last followed, which Windows can change.
@@ -159,7 +162,8 @@ pub struct AppController {
     pub video_devices: Vec<VideoDeviceInfo>,
     pub video_signal: VideoSignal,
     pub current_frame: Option<ActiveVideoFrame>,
-    pictures: preview::LastPictures,
+    preview: preview::Preview,
+    picture_cleanup: crate::model::last_picture::Cleanup,
     pub received_frames: u64,
     pub presented_frames: u64,
     pub dropped_frames: u64,
@@ -173,6 +177,10 @@ pub struct AppController {
     pub host_supports_audio_stream: bool,
     pub network_video_codec: Option<VideoCodec>,
     pub network_video_encoder: Option<String>,
+    pub network_video_chroma: Option<VideoChroma>,
+    pub network_video_chroma_reason: Option<String>,
+    pub chroma_runtime_fallback: bool,
+    pub network_video_encoder_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     pub network_video_bitrate_mbps: f64,
     pub network_video_status_note: Option<String>,
     pub(super) stream: super::stream::Stream,
@@ -198,6 +206,7 @@ pub struct AppController {
     pub last_connect_error: Option<(String, String)>,
     pub input_controller: InputSessionController,
     pub clipboard_controller: ClipboardSyncController,
+    pub file_clipboard_controller: crate::model::file_clipboard::FileClipboardController,
     pub clipboard_state: ClipboardSyncState,
     pub cursor_state: CursorPresentationState,
 
@@ -206,6 +215,8 @@ pub struct AppController {
     pub session_window: Option<AnyWindowHandle>,
     pub(super) awaiting_desktop: bool,
     pub terminal_windows: HashMap<String, AnyWindowHandle>,
+    pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
+    pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
     pub session_started_at: Option<Instant>,
     pub session_mode_was_control: bool,
@@ -299,7 +310,6 @@ impl AppController {
         let host_task = Self::spawn_host_events(host_event_rx, cx);
         let tick_task = Self::spawn_periodic_tick(auto_exit_secs, cx);
 
-        let pictures = preview::LastPictures::open(&store_data.hosts);
         let mut controller = Self {
             bridge,
             shared_video,
@@ -317,6 +327,7 @@ impl AppController {
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
+            host_office_chroma_444: false,
             virtual_display: None,
             followed_virtual_id: None,
             pending_follow_virtual_id: None,
@@ -333,7 +344,8 @@ impl AppController {
             video_devices,
             video_signal: VideoSignal::NoDevice,
             current_frame: None,
-            pictures,
+            preview: preview::Preview::default(),
+            picture_cleanup: crate::model::last_picture::Cleanup::start(crate::platform::profile_dir()),
             received_frames: 0,
             presented_frames: 0,
             dropped_frames: 0,
@@ -345,6 +357,10 @@ impl AppController {
             host_supports_audio_stream: false,
             network_video_codec: None,
             network_video_encoder: None,
+            network_video_chroma: None,
+            network_video_chroma_reason: None,
+            chroma_runtime_fallback: false,
+            network_video_encoder_diagnostics: None,
             network_video_bitrate_mbps: 0.0,
             network_video_status_note: None,
             stream: Default::default(),
@@ -365,6 +381,10 @@ impl AppController {
             selected_display_id,
             last_connect_error: None,
             input_controller: InputSessionController::native(),
+            file_clipboard_controller: crate::model::file_clipboard::FileClipboardController::new(
+                clipboard_controller.local_device_id.clone(),
+                NativeBridge::clipboard_change_count(),
+            ),
             clipboard_controller,
             clipboard_state: initial_clipboard_state,
             cursor_state: CursorPresentationState::default(),
@@ -372,6 +392,8 @@ impl AppController {
             session_window: None,
             awaiting_desktop: false,
             terminal_windows: HashMap::new(),
+            file_transfer_windows: HashMap::new(),
+            video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
             session_started_at: None,
             session_mode_was_control: false,
@@ -402,7 +424,6 @@ impl AppController {
             _tick_task: tick_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
-        controller.load_last_picture();
         controller
     }
 
@@ -450,6 +471,7 @@ impl AppController {
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         ctrl.handle_host_event(ev, cx);
+                        ctrl.prune_preview(cx);
                         cx.notify();
                     })
                     .is_ok();
@@ -474,7 +496,10 @@ impl AppController {
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         ctrl.on_periodic_tick(ticks);
-                        ctrl.pictures.release(cx);
+                        ctrl.prune_preview(cx);
+                        if ticks.is_multiple_of(50) {
+                            ctrl.picture_cleanup.retry();
+                        }
                         if should_exit {
                             ctrl.shutdown();
                             cx.quit();
@@ -490,7 +515,8 @@ impl AppController {
     }
 
     pub fn shutdown(&mut self) {
-        self.keep_last_picture();
+        self.preview.clear();
+        self.picture_cleanup.retry();
         self.record_active_session_history();
         self.finish_desktop_session("app_quit");
         self.session_window = None;
@@ -679,14 +705,76 @@ impl AppController {
         self.media_host_id.as_deref()
     }
 
+    pub fn office_chroma_444_pref(&self, host_id: &str) -> bool {
+        self.prefs
+            .host_profiles
+            .get(host_id)
+            .is_some_and(|p| p.office_chroma_444)
+    }
+
+    pub fn set_office_chroma_444(
+        &mut self,
+        host_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(profile) = self.prefs.host_profiles.get_mut(host_id) {
+            profile.office_chroma_444 = enabled;
+        } else {
+            return;
+        }
+        if !enabled && self.session_host_id() == Some(host_id) {
+            self.chroma_runtime_fallback = false;
+        }
+        self.save_preferences();
+        if self.session_host_id() == Some(host_id) {
+            self.send_video_policy();
+        }
+        cx.notify();
+    }
+
+    pub fn chroma_display_state(&self, host_id: &str) -> crate::model::chroma::ChromaDisplayState {
+        let connected = self.is_host_connected_for(host_id);
+        let active_session_host = connected && self.session_host_id() == Some(host_id);
+        crate::model::chroma::ChromaDisplayState {
+            requested: self.office_chroma_444_pref(host_id),
+            client_supported: NativeBridge::supports_hevc_444_decode(),
+            host_supported: connected && self.host_office_chroma_444,
+            connected,
+            network_video_active: active_session_host && self.network_video_active(),
+            is_game_mode: active_session_host
+                && self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
+            runtime_decode_fallback: active_session_host && self.chroma_runtime_fallback,
+            host_reported_chroma: if active_session_host {
+                self.network_video_chroma
+            } else {
+                None
+            },
+            host_reported_reason: if active_session_host {
+                self.network_video_chroma_reason.clone()
+            } else {
+                None
+            },
+            decoded_pixel_format: if active_session_host {
+                self.current_frame.as_ref().map(|f| f.pixel_format)
+            } else {
+                None
+            },
+        }
+    }
+
     pub fn video_policy(&self) -> VideoPolicy {
         let max_mbps = self.session_host_id()
             .and_then(|id| self.prefs.video_limits_mbps.get(id).copied());
-        self.host_limits.policy(
+        let mut policy = self.host_limits.policy(
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             max_mbps,
             self.decoder_limit.current(self.target_fps()),
-        )
+        );
+        policy.office_chroma_444 = self
+            .session_host_id()
+            .is_some_and(|id| self.chroma_display_state(id).policy_requests_444());
+        policy
     }
 
     pub fn frame_rate(&self) -> FrameRate {
@@ -1149,6 +1237,7 @@ impl AppController {
 
     fn reset_video(&mut self, keep_epoch: Option<u32>, desktop: Option<u32>) {
         let hold = self.stream.same_desktop(self.input_controller.video_epoch, desktop);
+        self.preview.clear();
         self.stream.invalidate();
         self.bridge.discard_video(keep_epoch);
         if let Some(ep) = keep_epoch {
@@ -1190,7 +1279,6 @@ impl AppController {
         }
         match self.stream.visibility.change(visible, active) {
             Some(VideoAction::Stop) => {
-                self.keep_last_picture();
                 self.stream.note_suspension();
                 self.pause_video(None);
                 self.stream.clear_source();
@@ -1307,8 +1395,23 @@ impl AppController {
             }
         }
         // 1. Poll local clipboard every 200ms while connected & enabled.
+        // Plain-text sync stays intact; when authorized and file URLs are on the
+        // pasteboard, also publish file clipboard metadata without dumping files eagerly.
         if self.clipboard_controller.connected && self.clipboard_controller.enabled {
             let count = NativeBridge::clipboard_change_count();
+            if self.file_clipboard_controller.is_authorized() {
+                if let Some(msg) = self
+                    .file_clipboard_controller
+                    .poll_local_files(count, NativeBridge::clipboard_read_file_paths)
+                {
+                    if let Some(grant) = self.file_clipboard_controller.grant() {
+                        self.host_client.send_file_clipboard(grant, msg);
+                    }
+                    self.clipboard_state = ClipboardSyncState::On {
+                        last_synced_at: self.file_clipboard_controller.last_synced_at,
+                    };
+                }
+            }
             if let Some(msg) = self
                 .clipboard_controller
                 .poll_local_change(count, NativeBridge::clipboard_read_string)
@@ -1464,6 +1567,11 @@ impl AppController {
             }
             BridgeEvent::NetworkNeedIdr(ev) => {
                 if ev.stream_id == 0 {
+                    if ev.reason == "vt_444_unsupported" && !self.chroma_runtime_fallback {
+                        tracing::warn!("macOS VideoToolbox rejected 4:4:4 session; reverting to 4:2:0");
+                        self.chroma_runtime_fallback = true;
+                        self.send_video_policy();
+                    }
                     self.recover_video(Request::Decoder);
                 }
             }
@@ -1531,11 +1639,13 @@ impl AppController {
                 self.push_notice(NoticeLevel::Info, tr::connecting_to_host(&address));
             }
             HostClientEvent::Connected {
+                session_id,
                 host_id,
                 transport,
                 welcome,
                 routes,
             } => {
+                if !self.host_client.is_current_session(session_id) { return; }
                 if self.is_session_open() && self.session_host_id() != Some(&host_id) { return; }
                 if self.lifecycle.on_host_connected(&host_id, transport).is_some() {
                     self.host_client.disconnect();
@@ -1567,6 +1677,11 @@ impl AppController {
                 self.app_scene = None;
                 self.host_video_policy = welcome.capabilities.video_policy;
                 self.host_virtual_display = welcome.capabilities.virtual_display;
+                self.host_office_chroma_444 = welcome.capabilities.office_chroma_444;
+                self.chroma_runtime_fallback = false;
+                self.network_video_chroma = None;
+                self.network_video_chroma_reason = None;
+                self.network_video_encoder_diagnostics = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
                 self.pending_follow_virtual_id = None;
@@ -1622,6 +1737,7 @@ impl AppController {
                 };
                 self.clipboard_controller
                     .set_session_connected(supported, saved_clip, change_count);
+                self.file_clipboard_controller.reset();
                 if supported && saved_clip != welcome.clipboard_enabled {
                     if let Some(msg) = self.clipboard_controller.set_enabled(saved_clip, change_count) {
                         self.host_client.send(msg);
@@ -1756,6 +1872,7 @@ impl AppController {
                 self.maybe_auto_apply_virtual_display();
             }
             HostClientEvent::ControlStateChanged(cs) => {
+                self.preview.clear();
                 if !self.desktop_access.input || !self.host_link().is_connected() {
                     return;
                 }
@@ -1767,6 +1884,9 @@ impl AppController {
                     self.input_controller.pause_for_displays()
                 } else {
                     self.host_control_enabled = self.desktop_access.input_enabled(cs.active);
+                    if !cs.active {
+                        self.file_clipboard_controller.reset();
+                    }
                     self.input_controller
                         .set_host_state(self.lifecycle.host_link.is_connected(), self.host_control_enabled)
                 };
@@ -1808,12 +1928,49 @@ impl AppController {
                     };
                 }
             }
+            HostClientEvent::FileClipboardState(id, grant) => {
+                if !self.host_client.is_current_session(id) { return; }
+                self.file_clipboard_controller.reset();
+                if let Some(grant) = grant
+                    && grant.has_changed().is_ok()
+                    && self.desktop_access.clipboard && self.clipboard_controller.enabled
+                    && self.host_control_enabled && self.input_controller.user_control_enabled
+                {
+                    self.file_clipboard_controller.confirm(grant, NativeBridge::clipboard_change_count());
+                }
+            }
+            HostClientEvent::FileClipboardUpdate(id, update) => {
+                if !self.host_client.is_current_session(id) { return; }
+                if !self.desktop_access.clipboard || !self.file_clipboard_controller.is_authorized() {
+                    return;
+                }
+                if let Some(ack_msg) = self.file_clipboard_controller.handle_remote_update(&update) {
+                    if let Some(grant) = self.file_clipboard_controller.grant() {
+                        self.host_client.send_file_clipboard(grant, ack_msg);
+                    }
+                    self.clipboard_state = ClipboardSyncState::On {
+                        last_synced_at: self.file_clipboard_controller.last_synced_at,
+                    };
+                }
+            }
+            HostClientEvent::FileClipboardAck(id, ack) => {
+                if !self.host_client.is_current_session(id) { return; }
+                self.file_clipboard_controller.handle_host_ack(&ack);
+            }
             HostClientEvent::VideoTrace(host,rows) => self.stream.trace(host,rows),
             HostClientEvent::VideoGap(epoch) => self.recover_video(Request::Gap(epoch)),
             HostClientEvent::VideoRequestWritten { started, written, connect_to_welcome_ms } => {
                 self.stream.request_written(started, written, connect_to_welcome_ms);
             }
-            HostClientEvent::VideoHealth(h, at, input) => {
+            HostClientEvent::VideoHealth(h, at, input, session) => {
+                if !self.host_client.is_current_session(session) { return; }
+                let mut h = *h;
+                let preview = h.preview.take();
+                self.preview.clear();
+                if let Some(win) = h.window {
+                    self.video_pressure
+                        .record_video_sample(win.queue_max_us, win.peak_bytes as u64, win.idrs > 0);
+                }
                 if self.network_video_active()
                     && !self.stream.legacy
                     && !self.stream.visibility.suspended()
@@ -1828,6 +1985,11 @@ impl AppController {
                         self.reset_video(Some(h.epoch), h.input_epoch);
                     }
                     self.stream.update(h, at, input);
+                    if let Some(field) = preview
+                        && self.preview_permitted(session)
+                    {
+                        self.preview.show(field, session);
+                    }
                     // The bounded control queue can evict messages. Reconcile the
                     // peer echo on stats windows, including after a reconnect.
                     if h.window.is_some_and(|w| w.policy != Some(self.video_policy())) {
@@ -1859,12 +2021,22 @@ impl AppController {
                         let desktop = self.stream.health.and_then(|(h, _)| h.input_epoch);
                         self.reset_video(None, desktop);
                         self.stream.clear_source();
+                        self.network_video_chroma = None;
+                        self.network_video_chroma_reason = None;
+                        self.network_video_encoder_diagnostics = None;
                     }
                     if let Some(codec) = status.codec {
                         self.network_video_codec = Some(codec);
                     }
                     if let Some(enc) = status.encoder_name {
                         self.network_video_encoder = Some(enc);
+                    }
+                    if status.state == VideoStreamState::Running {
+                        self.network_video_chroma = status.chroma;
+                        self.network_video_chroma_reason = status.chroma_reason;
+                        self.network_video_encoder_diagnostics = status.encoder_diagnostics.clone();
+                    } else if let Some(diag) = status.encoder_diagnostics.clone() {
+                        self.network_video_encoder_diagnostics = Some(diag);
                     }
                     match status.state {
                         VideoStreamState::Starting => {
@@ -1893,9 +2065,13 @@ impl AppController {
                             // toast outlives the outage and used to obscure recovered video.
                             self.av_sync.lock().set_protected_desktop(true);
                             self.video_pacer.clear();
-                            let category = self.stream
-                                .unavailable(status.reason.as_deref().unwrap_or_default());
-                            self.network_video_status_note = Some(category.message().to_owned());
+                            let reason = status.reason.as_deref().unwrap_or_default();
+                            let category = self.stream.unavailable(reason);
+                            self.network_video_status_note = Some(if reason.starts_with("deskpane:encoder_") {
+                                tr::peer_message(reason).to_owned()
+                            } else {
+                                category.message().to_owned()
+                            });
                         }
                         VideoStreamState::Unsupported => {
                             let reason = status
@@ -1909,6 +2085,13 @@ impl AppController {
                             let reason = status
                                 .reason
                                 .map(|s| tr::peer_message(&s).to_owned())
+                                .or_else(|| {
+                                    status
+                                        .encoder_diagnostics
+                                        .as_ref()
+                                        .and_then(|d| d.last_failure.as_ref())
+                                        .map(|f| tr::peer_message(&f.diagnostic_id).to_owned())
+                                })
                                 .unwrap_or_else(|| tr::video_encoder_fault().to_string());
                             self.network_video_status_note = Some(reason.clone());
                             self.push_session_toast(NoticeLevel::Error, reason);
@@ -1990,9 +2173,7 @@ impl AppController {
                 }
             }
             HostClientEvent::HostError { message, fatal } => {
-                if fatal {
-                    self.keep_last_picture();
-                }
+                self.preview.clear();
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
                 if fatal && self.lifecycle.session_open {
@@ -2008,9 +2189,8 @@ impl AppController {
                 }
             }
             HostClientEvent::Disconnected { reason } => {
+                self.preview.clear();
                 self.gamepad_task = None;
-                // Leaving on purpose has already kept it.
-                self.keep_last_picture();
                 self.app_scene = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
@@ -2039,11 +2219,16 @@ impl AppController {
                     self.pause_video(None);
                     self.network_video_codec = None;
                     self.network_video_encoder = None;
+                    self.network_video_chroma = None;
+                    self.network_video_chroma_reason = None;
+                    self.network_video_encoder_diagnostics = None;
                     self.network_video_bitrate_mbps = 0.0;
                     self.network_video_status_note = None;
                     self.bridge.close_network_video(0);
                     self.current_frame = None;
                 }
+                self.host_office_chroma_444 = false;
+                self.chroma_runtime_fallback = false;
                 if self.video_router.preference == VideoSourcePreference::NetworkIroh {
                     self.current_frame = None;
                     self.video_signal = Self::armed_network_video_signal();
@@ -2160,7 +2345,6 @@ impl AppController {
             Ok(updated) => {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
-                self.forget_last_picture(&record.host_id);
                 self.close_terminal_window(&record.host_id, cx);
                 if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
                     self.save_preferences();
@@ -2204,7 +2388,6 @@ impl AppController {
         self.selected_host_id = Some(host_id);
         self.sync_selected_host_standby_prefs();
         self.reconcile_standby_preview_for_selected_host();
-        self.load_last_picture();
     }
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
@@ -2214,11 +2397,13 @@ impl AppController {
         self.last_connect_error = None;
         self.lifecycle.active_host_id = Some(record.host_id.clone());
         self.lifecycle.host_link = HostLink::Connecting;
+        self.file_clipboard_controller.reset();
         self.host_client.connect_desktop(
             record,
             self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
             explicit,
+            self.keeps_last_picture(),
         );
     }
 
@@ -2257,6 +2442,8 @@ impl AppController {
         self.host_control_enabled = false;
         let _ = self.input_controller.set_host_state(false, false);
         self.clipboard_controller.set_session_connected(false, false, 0);
+        self.file_clipboard_controller.reset();
+        self.video_pressure.set_video_inactive();
     }
 
     pub fn disconnect_host(&mut self) {
@@ -2325,9 +2512,6 @@ impl AppController {
             HostLink::Connecting | HostLink::Disconnected => {}
         }
 
-        if reason != "unpair" {
-            self.keep_last_picture();
-        }
         self.record_active_session_history();
         let cmd = self.finish_desktop_session(reason);
         self.host_supports_video_stream = false;
@@ -2503,6 +2687,258 @@ impl AppController {
         }
     }
 
+    fn close_file_transfer_window(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        if let Some(handle) = self.file_transfer_windows.remove(host_id) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    pub fn open_file_transfer_window(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
+        let host_id = host_id.or_else(|| self.selected_host_id.clone());
+        let Some(host) = host_id
+            .as_deref()
+            .and_then(|id| self.store_data.hosts.iter().find(|host| host.host_id == id))
+            .cloned()
+        else {
+            self.push_notice(
+                NoticeLevel::Info,
+                tr::pair_before_file_transfer().to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        if let Some(handle) = self.file_transfer_windows.get(&host.host_id).copied() {
+            let alive = handle
+                .update(cx, |_, window, _| super::chrome::activate(window))
+                .is_ok();
+            if alive {
+                return;
+            }
+            self.file_transfer_windows.remove(&host.host_id);
+        }
+
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        let video_pressure = self.video_pressure.clone();
+        let controller = cx.entity().clone();
+        let map_host_id = host.host_id.clone();
+        let bounds = Bounds::centered(None, size(px(1080.0), px(680.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(760.0), px(480.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(tr::file_transfer_window_title(&host.host_name).into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            show: !super::chrome::hidden(),
+            focus: !super::chrome::hidden(),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let handle = window.window_handle();
+            let ctrl_for_view = controller.clone();
+            controller.update(cx, |ctrl, _| {
+                ctrl.file_transfer_windows
+                    .insert(map_host_id.clone(), handle);
+            });
+            cx.new(|cx| {
+                crate::ui::file_transfer::FileTransferWorkspaceView::new(
+                    host,
+                    client_id,
+                    client_name,
+                    transport,
+                    video_pressure,
+                    ctrl_for_view,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Pulls the current authorized remote file clipboard offer into a local staging folder
+    /// over a dedicated file transfer connection and places the local files onto the OS clipboard.
+    pub fn fetch_remote_clipboard_files(&mut self, cx: &mut Context<Self>) {
+        let Some(grant) = self.file_clipboard_controller.grant().cloned() else { return; };
+        let Some(offer) = self.file_clipboard_controller.remote_offer.clone() else {
+            return;
+        };
+        let Some(host) = self.session_host().cloned() else {
+            return;
+        };
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        let video_pressure = self.video_pressure.clone();
+        let root = deskpane_host::file_transfer::path_safety::default_transfer_dir();
+        let Ok(dest_dir) = deskpane_host::file_transfer::path_safety::ensure_safe_dir_entry(
+            &root, "DeskPane Clipboard",
+        ) else {
+            self.push_session_toast(NoticeLevel::Warning, tr::ft_clipboard_failed().to_string());
+            return;
+        };
+        let Ok(dest_dir) = deskpane_host::file_transfer::path_safety::ensure_safe_dir_entry(
+            &dest_dir, &uuid::Uuid::new_v4().to_string(),
+        ) else {
+            self.push_session_toast(NoticeLevel::Warning, tr::ft_clipboard_failed().to_string());
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let (conn, rx) = crate::transport::FileTransferConnection::new(
+                host,
+                client_id,
+                client_name,
+                transport,
+                video_pressure,
+            );
+            conn.connect_clipboard(grant.clone());
+            let transfer_id = uuid::Uuid::new_v4().to_string();
+            let mut started = false;
+            while let Ok(ev) = rx.recv().await {
+                match ev.event {
+                    crate::transport::FileTransferClientEvent::Ready(_) if !started => {
+                        started = true;
+                        conn.send(crate::transport::FileTransferCommand::FetchClipboard {
+                            transfer_id: transfer_id.clone(),
+                            update_id: offer.update_id.clone(),
+                            local_dest_dir: dest_dir.clone(),
+                            conflict_policy: deskpane_protocol::ConflictPolicy::KeepBoth,
+                        });
+                    }
+                    crate::transport::FileTransferClientEvent::TransferCompleted {
+                        transfer_id: id,
+                        success,
+                        saved_paths,
+                        error_message,
+                        ..
+                    } if id == transfer_id => {
+                        let _ = this.update(cx, |ctrl, cx| {
+                            let clip = &ctrl.file_clipboard_controller;
+                            if grant.has_changed().is_err() || !clip.is_authorized() || clip.remote_offer.as_ref().is_none_or(|current|
+                                current.update_id != offer.update_id || current.source_device_id != offer.source_device_id)
+                            {
+                                return;
+                            }
+                            if success && !saved_paths.is_empty() {
+                                if NativeBridge::clipboard_write_file_paths(&saved_paths) {
+                                    let count = NativeBridge::clipboard_change_count();
+                                    ctrl.file_clipboard_controller.note_written_local_files(count);
+                                } else {
+                                    ctrl.push_session_toast(NoticeLevel::Warning, tr::ft_clipboard_failed().to_string());
+                                    cx.notify();
+                                    return;
+                                }
+                                ctrl.file_clipboard_controller.remote_offer = None;
+                                ctrl.push_session_toast(
+                                    NoticeLevel::Success,
+                                    tr::ft_clipboard_ready().to_string(),
+                                );
+                            } else if let Some(err) = error_message {
+                                ctrl.push_session_toast(NoticeLevel::Warning, err);
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    crate::transport::FileTransferClientEvent::Disconnected { reason, .. } => {
+                        let _ = this.update(cx, |ctrl, cx| {
+                            ctrl.push_session_toast(NoticeLevel::Warning, reason);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            conn.close();
+        })
+        .detach();
+    }
+
+    /// Uploads local files currently copied on the client clipboard to the Host's default
+    /// transfer directory over a dedicated file transfer connection without auto-overwriting.
+    pub fn send_local_clipboard_files(&mut self, cx: &mut Context<Self>) {
+        let Some(grant) = self.file_clipboard_controller.grant().cloned() else { return; };
+        let offer_id = self.file_clipboard_controller.local_offer_id.clone();
+        let sources = self.file_clipboard_controller.local_offer_paths.clone();
+        if sources.is_empty() {
+            return;
+        }
+        let Some(host) = self.session_host().cloned() else {
+            return;
+        };
+        let client_id = self.store_data.client_id.clone();
+        let client_name = self.store_data.client_name.clone();
+        let transport = self.host_client.transport();
+        let video_pressure = self.video_pressure.clone();
+
+        cx.spawn(async move |this, cx| {
+            let (conn, rx) = crate::transport::FileTransferConnection::new(
+                host,
+                client_id,
+                client_name,
+                transport,
+                video_pressure,
+            );
+            conn.connect_clipboard(grant.clone());
+            let transfer_id = uuid::Uuid::new_v4().to_string();
+            let mut started = false;
+            while let Ok(ev) = rx.recv().await {
+                match ev.event {
+                    crate::transport::FileTransferClientEvent::Ready(welcome) if !started => {
+                        started = true;
+                        conn.send(crate::transport::FileTransferCommand::Upload {
+                            transfer_id: transfer_id.clone(),
+                            local_sources: sources.clone(),
+                            remote_dest_dir: welcome.default_dir,
+                            conflict_policy: deskpane_protocol::ConflictPolicy::KeepBoth,
+                            resume_token: Some(transfer_id.clone()),
+                        });
+                    }
+                    crate::transport::FileTransferClientEvent::TransferCompleted {
+                        transfer_id: id,
+                        success,
+                        error_message,
+                        ..
+                    } if id == transfer_id => {
+                        let _ = this.update(cx, |ctrl, cx| {
+                            if grant.has_changed().is_err() || ctrl.file_clipboard_controller.local_offer_id != offer_id {
+                                return;
+                            }
+                            if success {
+                                ctrl.file_clipboard_controller.local_offer_paths.clear();
+                                ctrl.file_clipboard_controller.local_offer_id = None;
+                                ctrl.push_session_toast(
+                                    NoticeLevel::Success,
+                                    tr::ft_status_verifying().to_string(),
+                                );
+                            } else if let Some(err) = error_message {
+                                ctrl.push_session_toast(NoticeLevel::Warning, err);
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    crate::transport::FileTransferClientEvent::Disconnected { reason, .. } => {
+                        let _ = this.update(cx, |ctrl, cx| {
+                            ctrl.push_session_toast(NoticeLevel::Warning, reason);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            conn.close();
+        })
+        .detach();
+    }
+
     pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
         if self.media_host_id.as_deref() == Some(host_id) && self.is_session_open() {
             let handle = self.session_window;
@@ -2521,14 +2957,13 @@ impl AppController {
         }
         if let Ok(updated) = self.pairing_store.remove_host(host_id) {
             self.store_data = updated;
-            self.forget_last_picture(host_id);
             self.close_terminal_window(host_id, cx);
+            self.close_file_transfer_window(host_id, cx);
             if self.selected_host_id.as_deref() == Some(host_id) {
                 self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
             }
             self.sync_selected_host_standby_prefs();
             self.reconcile_standby_preview_for_selected_host();
-            self.load_last_picture();
             self.prefs.video_limits_mbps.remove(host_id);
             self.prefs.frame_rates.remove(host_id);
             self.prefs.virtual_display_layouts.remove(host_id);
@@ -2622,6 +3057,9 @@ impl AppController {
             self.av_sync.lock().set_video_active(false);
             self.network_video_codec = None;
             self.network_video_encoder = None;
+            self.network_video_chroma = None;
+            self.network_video_chroma_reason = None;
+            self.network_video_encoder_diagnostics = None;
             self.network_video_bitrate_mbps = 0.0;
             self.network_video_status_note = None;
             if self.lifecycle.host_link.is_connected() {
@@ -2652,6 +3090,9 @@ impl AppController {
         self.render_fps_start = Instant::now();
         self.network_video_bitrate_mbps = 0.0;
         self.network_video_codec = Some(VideoCodec::Hevc);
+        self.network_video_chroma = None;
+        self.network_video_chroma_reason = None;
+        self.network_video_encoder_diagnostics = None;
         self.network_video_status_note = None;
         self.video_router.network_video_active = true;
         self.pause_video(None);
@@ -3016,6 +3457,7 @@ impl AppController {
             if let Some(msg) = self.clipboard_controller.set_enabled(enabled, change_count) {
                 self.host_client.send(msg);
             }
+            self.file_clipboard_controller.reset();
             self.clipboard_state = if enabled {
                 ClipboardSyncState::On { last_synced_at: self.clipboard_controller.last_synced_at }
             } else {

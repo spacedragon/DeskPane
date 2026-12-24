@@ -72,7 +72,11 @@ pub(crate) fn compare(prev: &[Tile], curr: &[Tile]) -> Change {
     };
     let count = ((GRID_W - 2 * REACH) * (GRID_H - 2 * REACH)) as f32;
 
-    let mut best = Change { residual: f32::MAX, activity, changed: 1.0 };
+    let mut best = Change {
+        residual: f32::MAX,
+        activity,
+        changed: 1.0,
+    };
     for dy in 0..=2 * REACH {
         for dx in 0..=2 * REACH {
             // `at + shift - origin` never leaves the grid for inner tiles.
@@ -327,15 +331,21 @@ void cs_main(uint3 tile : SV_DispatchThreadID) {
                     let desc = D3D11_TEXTURE2D_DESC {
                         MipLevels: 1,
                         ArraySize: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Usage: D3D11_USAGE_DEFAULT,
                         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                         CPUAccessFlags: 0,
                         MiscFlags: 0,
                         ..desc
                     };
-                    unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut self.copy)) }
-                        .map_err(|e| format!("CreateTexture2D: {e}"))?;
+                    unsafe {
+                        self.device
+                            .CreateTexture2D(&desc, None, Some(&mut self.copy))
+                    }
+                    .map_err(|e| format!("CreateTexture2D: {e}"))?;
                 }
                 let copy = self.copy.clone().ok_or("null texture copy")?;
                 unsafe { self.context.CopyResource(&copy, nv12) };
@@ -350,7 +360,10 @@ void cs_main(uint3 tile : SV_DispatchThreadID) {
                 Format: DXGI_FORMAT_R8_UNORM,
                 ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
                 },
             };
             let mut view = None;
@@ -384,8 +397,10 @@ void cs_main(uint3 tile : SV_DispatchThreadID) {
         };
         result.map_err(|e| {
             let text = errors.map(|b: ID3DBlob| unsafe {
-                let text =
-                    std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+                let text = std::slice::from_raw_parts(
+                    b.GetBufferPointer().cast::<u8>(),
+                    b.GetBufferSize(),
+                );
                 String::from_utf8_lossy(text).into_owned()
             });
             format!("D3DCompile: {e} {}", text.unwrap_or_default())
@@ -440,7 +455,11 @@ mod tests {
             for scale in [1.0, 0.3, 0.15] {
                 let prev = scene(seed * 10, (0.0, 0.0), scale, 8.0);
                 let curr = scene(seed * 10 + 5, (0.0, 0.0), scale, 8.0);
-                assert!(cut(&prev, &curr), "{seed} {scale} {:?}", compare(&prev, &curr));
+                assert!(
+                    cut(&prev, &curr),
+                    "{seed} {scale} {:?}",
+                    compare(&prev, &curr)
+                );
             }
             // Loading screen to game.
             let black = vec![Tile::default(); TILES];
@@ -457,7 +476,11 @@ mod tests {
             // Up to two and a half tiles per picture: 9000 pixels per second at 4K60.
             for pan in [(0.1, 0.0), (0.5, 0.5), (1.5, 0.3), (-2.5, 0.0), (0.4, -2.0)] {
                 let next = scene(seed, pan, 1.0, 0.0);
-                assert!(!cut(&still, &next), "{seed} {pan:?} {:?}", compare(&still, &next));
+                assert!(
+                    !cut(&still, &next),
+                    "{seed} {pan:?} {:?}",
+                    compare(&still, &next)
+                );
             }
             assert!(!cut(&still, &scene(seed, (0.0, 0.0), 1.0, 70.0)), "flash");
             assert!(!cut(&still, &scene(seed, (0.0, 0.0), 0.8, 0.0)), "fade");
@@ -467,12 +490,19 @@ mod tests {
                 window[y * GRID_W..][..GRID_W * 2 / 5]
                     .copy_from_slice(&other[y * GRID_W..][..GRID_W * 2 / 5]);
             }
-            assert!(!cut(&still, &window), "{seed} {:?}", compare(&still, &window));
+            assert!(
+                !cut(&still, &window),
+                "{seed} {:?}",
+                compare(&still, &window)
+            );
         }
         // Film grain on a flat picture.
         let grain = |seed| -> Vec<Tile> {
             (0..TILES)
-                .map(|at| Tile { mean: 60.0 + hash(at as i64, 0, seed) / 128.0, detail: 12.0 })
+                .map(|at| Tile {
+                    mean: 60.0 + hash(at as i64, 0, seed) / 128.0,
+                    detail: 12.0,
+                })
                 .collect()
         };
         assert!(!cut(&grain(1), &grain(2)));
@@ -480,7 +510,15 @@ mod tests {
 
     #[test]
     fn replaced_texture_with_equal_brightness_is_a_cut() {
-        let flat = |detail| vec![Tile { mean: 128.0, detail }; TILES];
+        let flat = |detail| {
+            vec![
+                Tile {
+                    mean: 128.0,
+                    detail
+                };
+                TILES
+            ]
+        };
         assert!(cut(&flat(2.0), &flat(20.0)));
         assert!(!cut(&flat(18.0), &flat(20.0)));
     }
@@ -490,7 +528,10 @@ mod tests {
         let view = |seed| scene(seed, (0.0, 0.0), 1.0, 0.0);
         let mut d = Detector::default();
         let mut limit = |seed, reference| d.observe(&view(seed), reference).1;
-        assert!(!limit(0, Reference::Previous), "first picture has no reference");
+        assert!(
+            !limit(0, Reference::Previous),
+            "first picture has no reference"
+        );
         assert!(!limit(0, Reference::Previous));
         assert!(limit(50, Reference::Previous));
         assert!(!limit(50, Reference::Previous), "only the cut itself");
@@ -514,9 +555,15 @@ mod tests {
         // Every picture of this noise is unrelated to the one before.
         let noise = |seed: u64| scene(seed * 10, (0.0, 0.0), 0.2, 60.0);
         let mut d = Detector::default();
-        let limited = (0..60u64).filter(|&n| d.observe(&noise(n), Reference::Previous).1).count();
+        let limited = (0..60u64)
+            .filter(|&n| d.observe(&noise(n), Reference::Previous).1)
+            .count();
         assert_eq!(limited, 1);
-        assert!(d.observe(&scene(5, (0.0, 0.0), 1.0, 0.0), Reference::Previous).1, "real cut");
+        assert!(
+            d.observe(&scene(5, (0.0, 0.0), 1.0, 0.0), Reference::Previous)
+                .1,
+            "real cut"
+        );
     }
 
     #[test]
@@ -527,7 +574,10 @@ mod tests {
         d.mark();
         assert!(d.observe(&view(50), Reference::Previous).1);
         assert!(!d.observe(&view(50), Reference::Previous).1);
-        assert!(d.observe(&view(50), Reference::LongTerm).1, "the cut was lost");
+        assert!(
+            d.observe(&view(50), Reference::LongTerm).1,
+            "the cut was lost"
+        );
         d.mark();
         assert!(!d.observe(&view(50), Reference::LongTerm).1);
     }
@@ -535,6 +585,12 @@ mod tests {
     #[test]
     fn unpacks_fixed_point_tiles() {
         let tile = Tile::unpack(0x0340_8080);
-        assert_eq!(tile, Tile { mean: 128.5, detail: 3.25 });
+        assert_eq!(
+            tile,
+            Tile {
+                mean: 128.5,
+                detail: 3.25
+            }
+        );
     }
 }

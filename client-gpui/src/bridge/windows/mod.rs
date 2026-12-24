@@ -44,10 +44,8 @@ pub struct NativeBridge {
 }
 
 impl NativeBridge {
-    pub(crate) fn still(frame: &PixelBuffer) -> Option<image::RgbImage> {
-        video::still(frame)
-            .inspect_err(|error| tracing::warn!(%error, "could not copy the last picture"))
-            .ok()?
+    pub fn supports_hevc_444_decode() -> bool {
+        false
     }
 
     pub fn new() -> (
@@ -257,6 +255,14 @@ impl NativeBridge {
 
     pub fn clipboard_write_string(text: &str) {
         clipboard::write(text);
+    }
+
+    pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
+        clipboard::read_file_paths()
+    }
+
+    pub fn clipboard_write_file_paths(paths: &[std::path::PathBuf]) -> bool {
+        clipboard::write_file_paths(paths)
     }
 }
 

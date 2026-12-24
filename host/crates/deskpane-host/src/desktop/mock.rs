@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
@@ -29,12 +30,15 @@ pub struct MockDesktopBackend {
     inputs: Mutex<Vec<RecordedInput>>,
     clipboard_text: Mutex<Option<String>>,
     clipboard_tx: broadcast::Sender<String>,
+    clipboard_files: Mutex<Option<Vec<PathBuf>>>,
+    clipboard_files_tx: broadcast::Sender<Vec<PathBuf>>,
     wakes: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for MockDesktopBackend {
     fn default() -> Self {
         let (clipboard_tx, _) = broadcast::channel(64);
+        let (clipboard_files_tx, _) = broadcast::channel(64);
         Self {
             displays: Mutex::new(vec![
                 DisplayInfo {
@@ -61,6 +65,8 @@ impl Default for MockDesktopBackend {
             inputs: Mutex::new(Vec::new()),
             clipboard_text: Mutex::new(None),
             clipboard_tx,
+            clipboard_files: Mutex::new(None),
+            clipboard_files_tx,
             wakes: Default::default(),
         }
     }
@@ -95,6 +101,12 @@ impl MockDesktopBackend {
         let text = text.into();
         *self.clipboard_text.lock().unwrap() = Some(text.clone());
         let _ = self.clipboard_tx.send(text);
+    }
+
+    /// Simulates a user on the Host copying local files onto the clipboard (`CF_HDROP`).
+    pub fn simulate_local_clipboard_files_copy(&self, paths: Vec<PathBuf>) {
+        *self.clipboard_files.lock().unwrap() = Some(paths.clone());
+        let _ = self.clipboard_files_tx.send(paths);
     }
 }
 
@@ -158,5 +170,20 @@ impl DesktopBackend for MockDesktopBackend {
 
     fn subscribe_clipboard_changes(&self) -> broadcast::Receiver<String> {
         self.clipboard_tx.subscribe()
+    }
+
+    fn get_clipboard_files(&self) -> Result<Option<Vec<PathBuf>>, String> {
+        Ok(self.clipboard_files.lock().unwrap().clone())
+    }
+
+    fn set_clipboard_files(&self, paths: &[PathBuf]) -> Result<(), String> {
+        let owned = paths.to_vec();
+        *self.clipboard_files.lock().unwrap() = Some(owned.clone());
+        let _ = self.clipboard_files_tx.send(owned);
+        Ok(())
+    }
+
+    fn subscribe_clipboard_file_changes(&self) -> Option<broadcast::Receiver<Vec<PathBuf>>> {
+        Some(self.clipboard_files_tx.subscribe())
     }
 }

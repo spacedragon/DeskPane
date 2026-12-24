@@ -1,6 +1,9 @@
 //! Unicode text clipboard for the interactive user.
 
 use std::{
+    ffi::OsString,
+    mem::size_of,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     time::{Duration, UNIX_EPOCH},
 };
@@ -60,6 +63,10 @@ pub fn read() -> Option<String> {
     }
     let _open = Open::new()?;
     unsafe {
+        // Explorer can publish a text representation alongside the file list.
+        if GetClipboardData(CF_HDROP_ID).is_ok() {
+            return None;
+        }
         let memory = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0.into()).ok()?.0);
         let units = GlobalSize(memory) / 2;
         let start = GlobalLock(memory).cast::<u16>();
@@ -101,5 +108,116 @@ pub fn write(text: &str) {
             }
         }
         let _ = GlobalFree(Some(memory));
+    }
+}
+
+const CF_HDROP_ID: u32 = 15;
+
+#[repr(C)]
+struct DropFilesHeader {
+    p_files: u32,
+    pt_x: i32,
+    pt_y: i32,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+pub fn read_file_paths() -> Option<Vec<PathBuf>> {
+    if private().is_some() {
+        return None;
+    }
+    let _open = Open::new()?;
+    unsafe {
+        let memory = HGLOBAL(GetClipboardData(CF_HDROP_ID).ok()?.0);
+        let total = GlobalSize(memory);
+        if total < size_of::<DropFilesHeader>() {
+            return None;
+        }
+        let ptr = GlobalLock(memory).cast::<u8>();
+        if ptr.is_null() {
+            return None;
+        }
+        let paths = (|| {
+            let hdr = std::ptr::read_unaligned(ptr.cast::<DropFilesHeader>());
+            let offset = hdr.p_files as usize;
+            if offset < size_of::<DropFilesHeader>() || offset >= total || hdr.f_wide == 0 {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr.add(offset), total - offset);
+            let words: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let mut out = Vec::new();
+            let mut cursor = 0usize;
+            while cursor < words.len() {
+                let Some(rel_end) = words[cursor..].iter().position(|&c| c == 0) else {
+                    break;
+                };
+                if rel_end == 0 {
+                    break;
+                }
+                out.push(PathBuf::from(OsString::from_wide(
+                    &words[cursor..cursor + rel_end],
+                )));
+                cursor += rel_end + 1;
+                if out.len() >= deskpane_protocol::FILE_CLIPBOARD_MAX_ITEMS {
+                    break;
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        })();
+        let _ = GlobalUnlock(memory);
+        paths
+    }
+}
+
+pub fn write_file_paths(paths: &[PathBuf]) -> bool {
+    if private().is_some() || paths.is_empty() {
+        return false;
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        wide.extend(path.as_os_str().encode_wide());
+        wide.push(0);
+    }
+    wide.push(0);
+    let header = DropFilesHeader {
+        p_files: size_of::<DropFilesHeader>() as u32,
+        pt_x: 0,
+        pt_y: 0,
+        f_nc: 0,
+        f_wide: 1,
+    };
+    let total_bytes = size_of::<DropFilesHeader>() + wide.len() * 2;
+    let Some(_open) = Open::new() else {
+        return false;
+    };
+    unsafe {
+        if EmptyClipboard().is_err() {
+            return false;
+        }
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, total_bytes) else {
+            return false;
+        };
+        let dst = GlobalLock(memory).cast::<u8>();
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(
+                std::ptr::from_ref(&header).cast::<u8>(),
+                dst,
+                size_of::<DropFilesHeader>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                wide.as_ptr().cast::<u8>(),
+                dst.add(size_of::<DropFilesHeader>()),
+                wide.len() * 2,
+            );
+            let _ = GlobalUnlock(memory);
+            if SetClipboardData(CF_HDROP_ID, Some(HANDLE(memory.0))).is_ok() {
+                return true;
+            }
+        }
+        let _ = GlobalFree(Some(memory));
+        false
     }
 }

@@ -26,14 +26,11 @@ pub(super) use session::AmfEncoder;
 
 const AMD_VENDOR_ID: u32 = 0x1002;
 
-/// Set to `1` to encode through Media Foundation on AMD graphics, too.
-const FORCE_MFT_ENV: &str = "DESKPANE_FORCE_MFT";
-
 /// Quantizer floor of a picture that cannot be predicted. At 4K it bounds the
 /// picture to about 0.3 MB, where rate control alone lets through 2 to 7 MB.
 const LIMITED_QP: i64 = 40;
 
-/// After a failure in a running session, stay on Media Foundation this long.
+/// After a runtime failure, keep AMF out of selection for this long.
 /// The pipeline rebuilds the encoder after every error and would otherwise
 /// repeat the failure forever.
 const RETRY_AFTER: Duration = Duration::from_secs(600);
@@ -43,15 +40,25 @@ struct Failure(Option<Instant>);
 
 impl Failure {
     fn blocks(&self, now: Instant) -> bool {
-        self.0.is_some_and(|at| now.saturating_duration_since(at) < RETRY_AFTER)
+        self.0
+            .is_some_and(|at| now.saturating_duration_since(at) < RETRY_AFTER)
     }
 }
 
 /// Whether to try AMF for a graphics adapter at all.
-fn wanted(vendor_id: u32, force_mft: Option<&str>, failure: &Failure, now: Instant) -> bool {
-    let force_mft = force_mft.unwrap_or_default().trim().to_ascii_lowercase();
-    let forced = matches!(force_mft.as_str(), "1" | "true" | "yes" | "on");
-    vendor_id == AMD_VENDOR_ID && !forced && !failure.blocks(now)
+fn wanted(vendor_id: u32, failure: &Failure, now: Instant) -> bool {
+    vendor_id == AMD_VENDOR_ID && !failure.blocks(now)
+}
+
+pub(super) fn cooldown_error() -> super::policy::EncoderAttemptError {
+    use super::policy::{EncoderAttemptError, FailureReason, FailureStage};
+    EncoderAttemptError::new(
+        EncodeError::Unavailable("AMF session cooling down".into()),
+        FailureStage::Cooldown,
+        FailureReason::InCooldown,
+        None,
+        "AMF temporarily disabled after a session failure",
+    )
 }
 
 /// Value of an AMF property.
@@ -154,6 +161,9 @@ struct Plan {
 
 impl Plan {
     fn new(config: &EncoderConfig, usage: Usage) -> Result<Self, EncodeError> {
+        if config.chroma != deskpane_protocol::VideoChroma::Yuv420 {
+            return Err(EncodeError::InvalidConfig("AMF requires NV12 input".into()));
+        }
         match config.codec {
             VideoCodec::Hevc => Ok(Self::hevc(config, usage)),
             VideoCodec::H264 => Ok(Self::h264(config, usage)),
@@ -169,7 +179,10 @@ impl Plan {
         Self {
             before: vec![
                 ("HevcUsage", Int64(usage as i64)),
-                ("HevcFrameSize", Size(config.width as i32, config.height as i32)),
+                (
+                    "HevcFrameSize",
+                    Size(config.width as i32, config.height as i32),
+                ),
                 ("HevcFrameRate", Rate(config.fps.max(1), 1)),
                 ("HevcProfile", Int64(1)), // Main
                 ("HevcTier", Int64(1)),    // High
@@ -180,7 +193,10 @@ impl Plan {
                 ("HevcRateControlPreAnalysisEnable", Bool(false)),
                 ("HevcEnablePreAnalysis", Bool(false)),
                 ("HevcEnableVBAQ", Bool(true)),
-                ("HevcVBVBufferSize", Int64(config.single_frame_vbv_bits().into())),
+                (
+                    "HevcVBVBufferSize",
+                    Int64(config.single_frame_vbv_bits().into()),
+                ),
                 ("HevcTargetBitrate", bitrate),
                 ("HevcPeakBitrate", bitrate),
                 ("HevcEnforceHRD", Bool(true)),
@@ -229,7 +245,10 @@ impl Plan {
                 ("RateControlPreanalysisEnable", Int64(0)),
                 ("EnablePreAnalysis", Bool(false)),
                 ("EnableVBAQ", Bool(true)),
-                ("VBVBufferSize", Int64(config.single_frame_vbv_bits().into())),
+                (
+                    "VBVBufferSize",
+                    Int64(config.single_frame_vbv_bits().into()),
+                ),
                 ("TargetBitrate", bitrate),
                 ("PeakBitrate", bitrate),
                 ("MaxConsecutiveBPictures", Int64(0)),
@@ -291,7 +310,10 @@ fn hevc_level(config: &EncoderConfig) -> i64 {
 
 fn h264_level(config: &EncoderConfig) -> i64 {
     let blocks = u64::from(config.width.div_ceil(16)) * u64::from(config.height.div_ceil(16));
-    match (blocks, blocks * u64::from(config.delivered_fps.max(config.fps))) {
+    match (
+        blocks,
+        blocks * u64::from(config.delivered_fps.max(config.fps)),
+    ) {
         (..=8_192, ..=245_760) => 40,
         (..=8_704, ..=522_240) => 42,
         (_, ..=983_040) => 51,
@@ -352,7 +374,9 @@ fn with_qp_floor<T>(
         // Even a failed setter can mutate the driver. Do not submit a
         // picture under an unknown floor.
         if properties.get(name) != Some(previous) {
-            properties.set_verified(name, previous).map_err(EncodeError::Backend)?;
+            properties
+                .set_verified(name, previous)
+                .map_err(EncodeError::Backend)?;
         }
         return encode(false);
     }
@@ -378,18 +402,29 @@ struct LiveRate {
 }
 
 impl LiveRate {
-    fn open(p: &impl Properties, names: &Names, config: &EncoderConfig) -> Result<Self, EncodeError> {
-        let vbv_bits = p.get(names.vbv).and_then(|v| u32::try_from(v).ok())
+    fn open(
+        p: &impl Properties,
+        names: &Names,
+        config: &EncoderConfig,
+    ) -> Result<Self, EncodeError> {
+        let vbv_bits = p
+            .get(names.vbv)
+            .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v != 0)
             .ok_or_else(|| EncodeError::Unavailable(format!("cannot read {}", names.vbv)))?;
         verify_rate(p, names, config.bitrate_bps, vbv_bits).map_err(EncodeError::Unavailable)?;
-        Ok(Self { vbv_bits, state: RateState::Ready })
+        Ok(Self {
+            vbv_bits,
+            state: RateState::Ready,
+        })
     }
 
     fn before_encode(&self) -> Result<(), EncodeError> {
         match self.state {
             RateState::Ready => Ok(()),
-            RateState::AboveRequest => Err(EncodeError::SessionLost("AMF rejected a downshift".into())),
+            RateState::AboveRequest => {
+                Err(EncodeError::SessionLost("AMF rejected a downshift".into()))
+            }
             RateState::Retired => Err(EncodeError::SessionLost("AMF rate state is unknown".into())),
         }
     }
@@ -409,9 +444,15 @@ impl LiveRate {
         // VideoEncoderHEVC.h lists VBV under static properties. Only AVC
         // permits resizing a running component's buffer (VideoEncoderVCE.h).
         let dynamic_vbv = config.codec == VideoCodec::H264;
-        let vbv = if dynamic_vbv { new.single_frame_vbv_bits() } else { self.vbv_bits };
+        let vbv = if dynamic_vbv {
+            new.single_frame_vbv_bits()
+        } else {
+            self.vbv_bits
+        };
         let apply = |bps: u32, buffer: u32| {
-            let current = p.get(names.target).ok_or_else(|| format!("cannot read {}", names.target))?;
+            let current = p
+                .get(names.target)
+                .ok_or_else(|| format!("cannot read {}", names.target))?;
             let order = if i64::from(bps) >= current {
                 [names.peak, names.target]
             } else {
@@ -479,15 +520,32 @@ mod tests {
 
     fn assert_planned(properties: &[Property], expected: &[Property]) {
         for expected in expected {
-            let planned: Vec<_> = properties.iter().filter(|(n, _)| *n == expected.0).collect();
+            let planned: Vec<_> = properties
+                .iter()
+                .filter(|(n, _)| *n == expected.0)
+                .collect();
             assert_eq!(planned, [expected]);
         }
     }
 
     #[test]
+    fn amf_rejects_ayuv_before_opening_a_session() {
+        let mut cfg = config(VideoCodec::Hevc, false);
+        cfg.chroma = deskpane_protocol::VideoChroma::Yuv444;
+        assert!(matches!(
+            Plan::new(&cfg, Usage::UltraLowLatency),
+            Err(EncodeError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
     fn hevc_follows_the_low_latency_parameters() {
         let plan = Plan::new(&config(VideoCodec::Hevc, true), Usage::UltraLowLatency).unwrap();
-        assert_eq!(plan.before[0], ("HevcUsage", Int64(1)), "the usage resets all others");
+        assert_eq!(
+            plan.before[0],
+            ("HevcUsage", Int64(1)),
+            "the usage resets all others"
+        );
         assert_planned(
             &plan.before,
             &[
@@ -515,7 +573,10 @@ mod tests {
                 ("HevcOutColorProfile", Int64(3)),
             ],
         );
-        assert_planned(&plan.after, &[("HevcRateControlSkipFrameEnable", Bool(false))]);
+        assert_planned(
+            &plan.after,
+            &[("HevcRateControlSkipFrameEnable", Bool(false))],
+        );
 
         let plain = Plan::new(&config(VideoCodec::Hevc, false), Usage::UltraLowLatency).unwrap();
         assert_planned(
@@ -568,7 +629,12 @@ mod tests {
             for name in names(codec).unwrap().required {
                 assert!(plan.before.iter().any(|(n, _)| n == name), "{name}");
             }
-            let mut all: Vec<_> = plan.before.iter().chain(&plan.after).map(|(n, _)| *n).collect();
+            let mut all: Vec<_> = plan
+                .before
+                .iter()
+                .chain(&plan.after)
+                .map(|(n, _)| *n)
+                .collect();
             let count = all.len();
             all.sort_unstable();
             all.dedup();
@@ -602,21 +668,28 @@ mod tests {
     fn media_foundation_stays_for_other_vendors_failures_and_the_override() {
         let start = Instant::now();
         let ok = Failure(None);
-        assert!(wanted(AMD_VENDOR_ID, None, &ok, start));
+        assert!(wanted(AMD_VENDOR_ID, &ok, start));
+        use super::super::policy::EncoderPreference;
         for unset in ["", "0", "false", "off"] {
-            assert!(wanted(AMD_VENDOR_ID, Some(unset), &ok, start), "{unset:?}");
+            assert_eq!(
+                EncoderPreference::parse(None, Some(unset)).unwrap(),
+                EncoderPreference::Auto
+            );
         }
         for set in ["1", "true", "YES", " on "] {
-            assert!(!wanted(AMD_VENDOR_ID, Some(set), &ok, start), "{set:?}");
+            assert_eq!(
+                EncoderPreference::parse(None, Some(set)).unwrap(),
+                EncoderPreference::ForceMft
+            );
         }
         for vendor in [0, 0x10de, 0x8086] {
-            assert!(!wanted(vendor, None, &ok, start));
+            assert!(!wanted(vendor, &ok, start));
         }
         // A failed session does not come back with the next rebuild.
         let failed = Failure(Some(start));
-        assert!(!wanted(AMD_VENDOR_ID, None, &failed, start));
-        assert!(!wanted(AMD_VENDOR_ID, None, &failed, start + RETRY_AFTER / 2));
-        assert!(wanted(AMD_VENDOR_ID, None, &failed, start + RETRY_AFTER));
+        assert!(!wanted(AMD_VENDOR_ID, &failed, start));
+        assert!(!wanted(AMD_VENDOR_ID, &failed, start + RETRY_AFTER / 2));
+        assert!(wanted(AMD_VENDOR_ID, &failed, start + RETRY_AFTER));
     }
 
     /// A component that rejects selected writes or silently ignores a value.
@@ -632,7 +705,10 @@ mod tests {
     impl Fake {
         fn new(name: &str, value: i64) -> Self {
             let values = RefCell::new(HashMap::from([(name.to_string(), value)]));
-            Self { values, ..Default::default() }
+            Self {
+                values,
+                ..Default::default()
+            }
         }
     }
 
@@ -645,9 +721,15 @@ mod tests {
             self.writes.borrow_mut().push((name.into(), value));
             for n in [&HEVC, &H264] {
                 if name == n.target {
-                    assert!(value <= self.get(n.peak).unwrap(), "target exceeds live peak");
+                    assert!(
+                        value <= self.get(n.peak).unwrap(),
+                        "target exceeds live peak"
+                    );
                 } else if name == n.peak {
-                    assert!(value >= self.get(n.target).unwrap(), "peak below live target");
+                    assert!(
+                        value >= self.get(n.target).unwrap(),
+                        "peak below live target"
+                    );
                 }
             }
             if self.reject.contains(&self.writes.borrow().len()) {
@@ -688,20 +770,34 @@ mod tests {
 
     #[test]
     fn floor_that_stays_fails_the_session() {
-        let fake = Fake { ignored: Some(18), ..Fake::new("MinQP", 18) };
+        let fake = Fake {
+            ignored: Some(18),
+            ..Fake::new("MinQP", 18)
+        };
         assert!(with_qp_floor(&fake, "MinQP", |_| Ok(())).is_err());
     }
 
     #[test]
     fn rejected_floor_write_can_still_require_restoration() {
-        let fake = Fake { fail_after_write: Some(1), ..Fake::new("MinQP", 18) };
+        let fake = Fake {
+            fail_after_write: Some(1),
+            ..Fake::new("MinQP", 18)
+        };
         assert!(!with_qp_floor(&fake, "MinQP", |limited| {
             assert_eq!(fake.get("MinQP"), Some(18));
             Ok(limited)
-        }).unwrap());
+        })
+        .unwrap());
         assert_eq!(fake.get("MinQP"), Some(18));
-        let stuck = Fake { reject: vec![2], fail_after_write: Some(1), ..Fake::new("MinQP", 18) };
-        assert!(with_qp_floor::<()>(&stuck, "MinQP", |_| panic!("submitted with unknown floor")).is_err());
+        let stuck = Fake {
+            reject: vec![2],
+            fail_after_write: Some(1),
+            ..Fake::new("MinQP", 18)
+        };
+        assert!(
+            with_qp_floor::<()>(&stuck, "MinQP", |_| panic!("submitted with unknown floor"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -710,7 +806,10 @@ mod tests {
             let limited = with_qp_floor(fake, "MinQP", Ok).unwrap();
             assert!(!limited);
         };
-        unlimited(&Fake { ignored: Some(LIMITED_QP), ..Fake::new("MinQP", 18) });
+        unlimited(&Fake {
+            ignored: Some(LIMITED_QP),
+            ..Fake::new("MinQP", 18)
+        });
         for fake in [Fake::default(), Fake::new("MinQP", 42)] {
             unlimited(&fake);
             assert!(fake.writes.borrow().is_empty());
@@ -723,7 +822,9 @@ mod tests {
         cfg.bitrate_bps = from;
         let fake = Fake::new(n.vbv, cfg.single_frame_vbv_bits().into());
         for name in [n.peak, n.target] {
-            fake.values.borrow_mut().insert(name.to_string(), from.into());
+            fake.values
+                .borrow_mut()
+                .insert(name.to_string(), from.into());
         }
         let rate = LiveRate::open(&fake, n, &cfg).unwrap();
         (fake, cfg, rate)
@@ -734,12 +835,19 @@ mod tests {
     #[test]
     fn a_partial_rate_change_restores_the_previous_properties() {
         for (from, to) in DIRECTIONS {
-            for (codec, reject) in [(VideoCodec::Hevc, 2), (VideoCodec::H264, 2), (VideoCodec::H264, 3)] {
+            for (codec, reject) in [
+                (VideoCodec::Hevc, 2),
+                (VideoCodec::H264, 2),
+                (VideoCodec::H264, 3),
+            ] {
                 let n = names(codec).unwrap();
                 let (mut fake, mut cfg, mut rate) = rate_fixture(codec, from);
                 fake.reject.push(reject);
                 let previous = fake.values.borrow().clone();
-                assert!(matches!(rate.change_rate(&fake, n, &mut cfg, to), Err(EncodeError::Backend(_))));
+                assert!(matches!(
+                    rate.change_rate(&fake, n, &mut cfg, to),
+                    Err(EncodeError::Backend(_))
+                ));
                 assert_eq!(*fake.values.borrow(), previous);
                 assert_eq!(cfg.bitrate_bps, from);
                 assert_eq!(rate.vbv_bits, cfg.single_frame_vbv_bits());
@@ -752,8 +860,15 @@ mod tests {
                 rate.change_rate(&fake, n, &mut cfg, middle).unwrap();
                 assert!(rate.before_encode().is_ok());
                 assert_eq!(cfg.bitrate_bps, middle);
-                assert_eq!(fake.writes.borrow()[0].0, if from < to { n.peak } else { n.target });
-                let vbv = if codec == VideoCodec::Hevc { from / 60 } else { middle / 60 };
+                assert_eq!(
+                    fake.writes.borrow()[0].0,
+                    if from < to { n.peak } else { n.target }
+                );
+                let vbv = if codec == VideoCodec::Hevc {
+                    from / 60
+                } else {
+                    middle / 60
+                };
                 assert_eq!(rate.vbv_bits, vbv);
                 verify_rate(&fake, n, middle, vbv).unwrap();
             }
@@ -765,10 +880,15 @@ mod tests {
         for (from, to) in DIRECTIONS {
             let (mut fake, mut cfg, mut rate) = rate_fixture(VideoCodec::H264, from);
             let previous = cfg.single_frame_vbv_bits() + 123;
-            fake.values.borrow_mut().insert(H264.vbv.into(), previous.into());
+            fake.values
+                .borrow_mut()
+                .insert(H264.vbv.into(), previous.into());
             rate.vbv_bits = previous;
             fake.fail_after_write = Some(3);
-            assert!(matches!(rate.change_rate(&fake, &H264, &mut cfg, to), Err(EncodeError::Backend(_))));
+            assert!(matches!(
+                rate.change_rate(&fake, &H264, &mut cfg, to),
+                Err(EncodeError::Backend(_))
+            ));
             verify_rate(&fake, &H264, from, previous).unwrap();
             assert_eq!(rate.vbv_bits, previous);
         }
@@ -787,7 +907,10 @@ mod tests {
                     } else {
                         fake.reject.push(reject + 1);
                     }
-                    assert!(matches!(rate.change_rate(&fake, n, &mut cfg, to), Err(EncodeError::SessionLost(_))));
+                    assert!(matches!(
+                        rate.change_rate(&fake, n, &mut cfg, to),
+                        Err(EncodeError::SessionLost(_))
+                    ));
                     assert!(rate.before_encode().is_err());
                     fake.reject.clear();
                     fake.ignored = None;
@@ -809,7 +932,11 @@ mod tests {
             assert!(rate.change_rate(&fake, &HEVC, &mut cfg, to).is_err());
             fake.ignored = None;
             rate.change_rate(&fake, &HEVC, &mut cfg, to).unwrap();
-            assert!(fake.writes.borrow().iter().all(|(name, _)| name != HEVC.vbv));
+            assert!(fake
+                .writes
+                .borrow()
+                .iter()
+                .all(|(name, _)| name != HEVC.vbv));
             verify_rate(&fake, &HEVC, to, from / 60).unwrap();
         }
     }

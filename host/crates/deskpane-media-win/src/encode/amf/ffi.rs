@@ -148,8 +148,7 @@ struct AMFFactory {
 
 #[repr(C)]
 struct AMFFactoryVtbl {
-    create_context:
-        unsafe extern "system" fn(*mut AMFFactory, *mut *mut AMFContext) -> i32,
+    create_context: unsafe extern "system" fn(*mut AMFFactory, *mut *mut AMFContext) -> i32,
     create_component: unsafe extern "system" fn(
         *mut AMFFactory,
         *mut AMFContext,
@@ -176,8 +175,7 @@ struct AMFContextVtbl {
     _query_interface:
         unsafe extern "system" fn(*mut AMFContext, *const AmfGuid, *mut *mut c_void) -> i32,
     // AMFPropertyStorage (10)
-    _set_property:
-        unsafe extern "system" fn(*mut AMFContext, *const u16, AmfVariantStruct) -> i32,
+    _set_property: unsafe extern "system" fn(*mut AMFContext, *const u16, AmfVariantStruct) -> i32,
     _get_property:
         unsafe extern "system" fn(*mut AMFContext, *const u16, *mut AmfVariantStruct) -> i32,
     _has_property: unsafe extern "system" fn(*mut AMFContext, *const u16) -> u8,
@@ -236,14 +234,8 @@ struct AMFContextVtbl {
     // Allocation (3)
     _alloc_buffer:
         unsafe extern "system" fn(*mut AMFContext, i32, usize, *mut *mut AMFBuffer) -> i32,
-    _alloc_surface: unsafe extern "system" fn(
-        *mut AMFContext,
-        i32,
-        i32,
-        i32,
-        i32,
-        *mut *mut AMFSurface,
-    ) -> i32,
+    _alloc_surface:
+        unsafe extern "system" fn(*mut AMFContext, i32, i32, i32, i32, *mut *mut AMFSurface) -> i32,
     _alloc_audio_buffer: unsafe extern "system" fn(
         *mut AMFContext,
         i32,
@@ -299,8 +291,7 @@ struct AMFComponentVtbl {
     _query_interface:
         unsafe extern "system" fn(*mut AMFComponent, *const AmfGuid, *mut *mut c_void) -> i32,
     // AMFPropertyStorage (10)
-    set_property:
-        unsafe extern "system" fn(*mut AMFComponent, *const u16, AmfVariantStruct) -> i32,
+    set_property: unsafe extern "system" fn(*mut AMFComponent, *const u16, AmfVariantStruct) -> i32,
     get_property:
         unsafe extern "system" fn(*mut AMFComponent, *const u16, *mut AmfVariantStruct) -> i32,
     _has_property: unsafe extern "system" fn(*mut AMFComponent, *const u16) -> u8,
@@ -353,10 +344,8 @@ struct AMFDataVtbl {
     query_interface:
         unsafe extern "system" fn(*mut AMFData, *const AmfGuid, *mut *mut c_void) -> i32,
     // AMFPropertyStorage (10)
-    set_property:
-        unsafe extern "system" fn(*mut AMFData, *const u16, AmfVariantStruct) -> i32,
-    get_property:
-        unsafe extern "system" fn(*mut AMFData, *const u16, *mut AmfVariantStruct) -> i32,
+    set_property: unsafe extern "system" fn(*mut AMFData, *const u16, AmfVariantStruct) -> i32,
+    get_property: unsafe extern "system" fn(*mut AMFData, *const u16, *mut AmfVariantStruct) -> i32,
     _has_property: unsafe extern "system" fn(*mut AMFData, *const u16) -> u8,
     _get_property_count: unsafe extern "system" fn(*mut AMFData) -> usize,
     _get_property_at: unsafe extern "system" fn(
@@ -436,8 +425,9 @@ impl Runtime {
             return Ok(runtime);
         }
         // Never search the program or working directory for a driver file.
-        let module = unsafe { LoadLibraryExW(w!("amfrt64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-            .map_err(|e| EncodeError::Unavailable(format!("amfrt64.dll: {e}")))?;
+        let module =
+            unsafe { LoadLibraryExW(w!("amfrt64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map_err(|e| EncodeError::Unavailable(format!("amfrt64.dll: {e}")))?;
         match unsafe { Self::init(module) } {
             Ok(runtime) => Ok(*loaded.insert(runtime)),
             Err(e) => {
@@ -450,7 +440,8 @@ impl Runtime {
     unsafe fn init(module: HMODULE) -> Result<Self, String> {
         let query = GetProcAddress(module, s!("AMFQueryVersion")).ok_or("no AMFQueryVersion")?;
         let init = GetProcAddress(module, s!("AMFInit")).ok_or("no AMFInit")?;
-        let query = std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryVersion>(query);
+        let query =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryVersion>(query);
         let init = std::mem::transmute::<unsafe extern "system" fn() -> isize, Init>(init);
         let mut version = 0;
         check("AMFQueryVersion", query(&mut version))?;
@@ -470,12 +461,18 @@ impl Runtime {
     /// `device` is an `ID3D11Device` that outlives the context.
     pub(super) unsafe fn context(self, device: *mut c_void) -> Result<Context, String> {
         let mut context = ptr::null_mut();
-        check("CreateContext", ((*(*self.factory).vtbl).create_context)(self.factory, &mut context))?;
+        check(
+            "CreateContext",
+            ((*(*self.factory).vtbl).create_context)(self.factory, &mut context),
+        )?;
         if context.is_null() {
             return Err("CreateContext returned nothing".into());
         }
         let context = Context(context);
-        check("InitDX11", ((*(*context.0).vtbl).init_dx11)(context.0, device, AMF_DX11_0))?;
+        check(
+            "InitDX11",
+            ((*(*context.0).vtbl).init_dx11)(context.0, device, AMF_DX11_0),
+        )?;
         Ok(context)
     }
 
@@ -544,13 +541,19 @@ pub(super) struct Component(*mut AMFComponent);
 impl Component {
     pub(super) unsafe fn init(&self, width: u32, height: u32) -> Result<(), String> {
         let init = (*(*self.0).vtbl).init;
-        check("Init", init(self.0, AMF_SURFACE_NV12, width as i32, height as i32))
+        check(
+            "Init",
+            init(self.0, AMF_SURFACE_NV12, width as i32, height as i32),
+        )
     }
 
     pub(super) unsafe fn set(&self, name: &str, value: Value) -> Result<(), String> {
         let wide = wide(name);
         let set = (*(*self.0).vtbl).set_property;
-        check(name, set(self.0, wide.as_ptr(), AmfVariantStruct::from(value)))
+        check(
+            name,
+            set(self.0, wide.as_ptr(), AmfVariantStruct::from(value)),
+        )
     }
 
     pub(super) unsafe fn get(&self, name: &str) -> Option<i64> {
@@ -608,7 +611,10 @@ impl Data {
     pub(super) unsafe fn set(&self, name: &str, value: Value) -> Result<(), String> {
         let wide = wide(name);
         let set = (*(*self.0).vtbl).set_property;
-        check(name, set(self.0, wide.as_ptr(), AmfVariantStruct::from(value)))
+        check(
+            name,
+            set(self.0, wide.as_ptr(), AmfVariantStruct::from(value)),
+        )
     }
 
     pub(super) unsafe fn get(&self, name: &str) -> Option<i64> {
@@ -629,7 +635,10 @@ impl Data {
     pub(super) unsafe fn bytes(&self) -> Result<Vec<u8>, String> {
         let mut buffer = ptr::null_mut();
         let query = (*(*self.0).vtbl).query_interface;
-        check("QueryInterface(AMFBuffer)", query(self.0, &IID_AMF_BUFFER, &mut buffer))?;
+        check(
+            "QueryInterface(AMFBuffer)",
+            query(self.0, &IID_AMF_BUFFER, &mut buffer),
+        )?;
         if buffer.is_null() {
             return Err("QueryInterface(AMFBuffer) returned nothing".into());
         }

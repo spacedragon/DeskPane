@@ -283,7 +283,8 @@ fn media_datagram_header_roundtrip_and_stream_id_layout() {
 fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() {
     use deskpane_protocol::{
         AudioCaptureMode, CaptureTarget, InputTarget, RequestIdr, StartStream, StopStream,
-        StreamCursorMode, VideoCodec, VideoStreamState, VideoStreamStatus,
+        StreamCursorMode, VideoCodec, VideoEncoderAttempt, VideoEncoderDiagnostics,
+        VideoStreamState, VideoStreamStatus,
     };
 
     // 1. StartStream Display & Window targets.
@@ -340,6 +341,9 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
             height: Some(2160),
             fps: Some(60),
             reason: Some("uac_desktop_protected".into()),
+            chroma: None,
+            chroma_reason: None,
+            encoder_diagnostics: None,
         })),
         WireMessage::v1(MessageBody::AudioCaptureMode(
             AudioCaptureMode::SelectedWindows {
@@ -351,7 +355,62 @@ fn streaming_and_single_window_protocol_reservations_roundtrip_and_backcompat() 
         assert_eq!(decode_frame(&encoded).unwrap(), msg);
     }
 
-    // 3. InputEventMessage window target roundtrip while keeping v1 display JSON untouched.
+    // 3. VideoStreamStatus optional encoder_diagnostics backward compatibility.
+    let legacy_json = r#"{"version":1,"type":"video_stream_status","payload":{"stream_id":0,"state":"running","codec":"hevc","encoder_name":"NVENC"}}"#;
+    let legacy_msg: WireMessage = serde_json::from_str(legacy_json).unwrap();
+    let WireMessage {
+        body: MessageBody::VideoStreamStatus(legacy_status),
+        ..
+    } = legacy_msg
+    else {
+        panic!("expected VideoStreamStatus");
+    };
+    assert!(legacy_status.encoder_diagnostics.is_none());
+    let reencoded = serde_json::to_string(&WireMessage::v1(MessageBody::VideoStreamStatus(
+        legacy_status,
+    )))
+    .unwrap();
+    assert!(!reencoded.contains("encoder_diagnostics"));
+
+    let diag_msg = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        stream_id: 0,
+        state: VideoStreamState::Running,
+        codec: Some(VideoCodec::Hevc),
+        encoder_name: Some("MFT-HW".into()),
+        width: Some(2560),
+        height: Some(1440),
+        fps: Some(60),
+        reason: None,
+        chroma: Some(deskpane_protocol::VideoChroma::Yuv420),
+        chroma_reason: None,
+        encoder_diagnostics: Some(VideoEncoderDiagnostics {
+            backend: Some("MFT-HW".into()),
+            preference: "auto".into(),
+            pixel_format: "nv12".into(),
+            fallback_used: true,
+            recovery_retry_used: true,
+            last_failure: Some(VideoEncoderAttempt {
+                backend: "NVENC".into(),
+                codec: Some(VideoCodec::Hevc),
+                stage: "encode".into(),
+                reason: "timeout".into(),
+                code: None,
+                diagnostic_id: "deskpane:encoder_timeout".into(),
+            }),
+            attempts: vec![VideoEncoderAttempt {
+                backend: "NVENC".into(),
+                codec: Some(VideoCodec::Hevc),
+                stage: "cooldown".into(),
+                reason: "in_cooldown".into(),
+                code: Some(60),
+                diagnostic_id: "deskpane:encoder_in_cooldown".into(),
+            }],
+        }),
+    }));
+    let diag_encoded = encode_frame(&diag_msg).unwrap();
+    assert_eq!(decode_frame(&diag_encoded).unwrap(), diag_msg);
+
+    // 4. InputEventMessage window target roundtrip while keeping v1 display JSON untouched.
     let win_input = WireMessage::v1(MessageBody::InputEvent(InputEventMessage {
         video_epoch: None,
         seq: 55,
@@ -723,6 +782,157 @@ fn gamepad_snapshots_roundtrip_and_release_discards_queued_state() {
 }
 
 #[test]
+fn office_chroma_444_fields_are_optional_and_backward_compatible() {
+    use deskpane_protocol::{
+        Capabilities, VideoChroma, VideoCodec, VideoPolicy, VideoStreamState, VideoStreamStatus,
+    };
+
+    // Default capabilities and policy omit office_chroma_444 on the wire.
+    let legacy_caps = serde_json::to_string(&Capabilities::default()).unwrap();
+    assert!(!legacy_caps.contains("office_chroma_444"));
+    assert!(!serde_json::from_str::<Capabilities>(&legacy_caps)
+        .unwrap()
+        .office_chroma_444);
+
+    let legacy_policy = serde_json::to_string(&VideoPolicy::default()).unwrap();
+    assert!(!legacy_policy.contains("office_chroma_444"));
+    assert!(!serde_json::from_str::<VideoPolicy>(&legacy_policy)
+        .unwrap()
+        .office_chroma_444);
+
+    // Explicit 4:4:4 negotiation and status round-trip cleanly.
+    let caps = Capabilities {
+        office_chroma_444: true,
+        ..Capabilities::default()
+    };
+    let caps_json = serde_json::to_string(&caps).unwrap();
+    assert!(caps_json.contains("\"office_chroma_444\":true"));
+    assert_eq!(serde_json::from_str::<Capabilities>(&caps_json).unwrap(), caps);
+
+    let policy = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy {
+        game: false,
+        max_mbps: Some(50),
+        max_fps: Some(60),
+        office_chroma_444: true,
+    }));
+    assert_eq!(decode_frame(&encode_frame(&policy).unwrap()).unwrap(), policy);
+
+    let status_444 = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        stream_id: 0,
+        state: VideoStreamState::Running,
+        codec: Some(VideoCodec::Hevc),
+        encoder_name: Some("NVENC".into()),
+        width: Some(2560),
+        height: Some(1440),
+        fps: Some(60),
+        reason: None,
+        encoder_diagnostics: None,
+        chroma: Some(VideoChroma::Yuv444),
+        chroma_reason: None,
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&status_444).unwrap()).unwrap(),
+        status_444
+    );
+
+    let status_fallback = WireMessage::v1(MessageBody::VideoStreamStatus(VideoStreamStatus {
+        stream_id: 0,
+        state: VideoStreamState::Running,
+        codec: Some(VideoCodec::Hevc),
+        encoder_name: Some("NVENC".into()),
+        width: Some(2560),
+        height: Some(1440),
+        fps: Some(60),
+        reason: None,
+        encoder_diagnostics: None,
+        chroma: Some(VideoChroma::Yuv420),
+        chroma_reason: Some("deskpane:chroma_game_mode".into()),
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&status_fallback).unwrap()).unwrap(),
+        status_fallback
+    );
+
+    // Legacy VideoStreamStatus without chroma fields still deserializes cleanly.
+    let legacy_status = r#"{"version":1,"type":"video_stream_status","payload":{"stream_id":0,"state":"running","codec":"hevc"}}"#;
+    let parsed: WireMessage = serde_json::from_str(legacy_status).unwrap();
+    match parsed.body {
+        MessageBody::VideoStreamStatus(st) => {
+            assert_eq!(st.chroma, None);
+            assert_eq!(st.chroma_reason, None);
+        }
+        other => panic!("unexpected body: {other:?}"),
+    }
+    assert_eq!(VideoChroma::Yuv420.label(), "4:2:0");
+    assert_eq!(VideoChroma::Yuv444.label(), "4:4:4");
+}
+
+#[test]
+fn reserved_encoder_diagnostics_and_future_fields_stay_compatible() {
+    use deskpane_protocol::{Capabilities, VideoChroma, VideoCodec, VideoPolicy, VideoStreamState};
+
+    // Encoder diagnostics
+    // must coexist cleanly with chroma and chroma_reason without breaking deserialization.
+    let status_with_diag = r#"{
+        "version": 1,
+        "type": "video_stream_status",
+        "payload": {
+            "stream_id": 0,
+            "state": "running",
+            "codec": "hevc",
+            "encoder_name": "NVENC",
+            "width": 2560,
+            "height": 1440,
+            "fps": 60,
+            "chroma": "yuv444",
+            "encoder_diagnostics": {
+                "backend": "NVENC",
+                "preference": "auto",
+                "pixel_format": "ayuv",
+                "supported_formats": ["nv12", "ayuv"],
+                "fallback_count": 0
+            }
+        }
+    }"#;
+    let parsed: WireMessage = serde_json::from_str(status_with_diag).unwrap();
+    match parsed.body {
+        MessageBody::VideoStreamStatus(st) => {
+            assert_eq!(st.state, VideoStreamState::Running);
+            assert_eq!(st.codec, Some(VideoCodec::Hevc));
+            assert_eq!(st.chroma, Some(VideoChroma::Yuv444));
+            assert_eq!(st.encoder_diagnostics.unwrap().pixel_format, "ayuv");
+            assert_eq!(st.chroma_reason, None);
+        }
+        other => panic!("unexpected body: {other:?}"),
+    }
+
+    // Future capability and policy fields (e.g. encoder_diagnostics, pixel_format) must be ignored cleanly.
+    let future_caps = r#"{
+        "keyboard": true,
+        "mouse_absolute": true,
+        "mouse_relative": false,
+        "clipboard_text": true,
+        "office_chroma_444": true,
+        "encoder_diagnostics": true,
+        "supported_formats": ["nv12", "ayuv"]
+    }"#;
+    let caps: Capabilities = serde_json::from_str(future_caps).unwrap();
+    assert!(caps.office_chroma_444);
+
+    let future_policy = r#"{
+        "game": false,
+        "max_mbps": 80,
+        "max_fps": 60,
+        "office_chroma_444": true,
+        "pixel_format": "ayuv"
+    }"#;
+    let policy: VideoPolicy = serde_json::from_str(future_policy).unwrap();
+    assert!(policy.office_chroma_444);
+    assert!(!policy.game);
+    assert_eq!(policy.max_mbps, Some(80));
+}
+
+#[test]
 fn recovery_trigger_is_optional_and_tolerates_new_causes() {
     use deskpane_protocol::messages::{HostWindow, RecoveryCause, RecoveryTrigger};
     let old = serde_json::to_value(HostWindow::default()).unwrap();
@@ -750,4 +960,235 @@ fn recovery_trigger_is_optional_and_tolerates_new_causes() {
     json["recovery_trigger"]["cause"] = "future".into();
     let future: HostWindow = serde_json::from_value(json).unwrap();
     assert_eq!(future.recovery_trigger.unwrap().cause, RecoveryCause::Other);
+}
+
+#[test]
+fn file_transfer_and_file_clipboard_protocol_roundtrip_limits_and_backcompat() {
+    use deskpane_protocol::{
+        encode_file_chunk_bytes, validate_relative_transfer_path, Capabilities, ConflictDecision,
+        ConflictPolicy, ConflictResolution, FileClipboardAck, FileClipboardFetch,
+        FileClipboardItem, FileClipboardUpdate, FileTransferAccept, FileTransferAck,
+        FileTransferCancel, FileTransferChunk, FileTransferComplete, FileTransferConflictResolve,
+        FileTransferDirection, FileTransferEntryPlan, FileTransferListDirRequest,
+        FileTransferManifest, FileTransferManifestEntry, FileTransferMkdirRequest,
+        FileTransferStart, Hello, MessagePriority, SessionRequest, FILE_TRANSFER_MAX_CHUNK_BYTES,
+    };
+
+    // Legacy Capabilities JSON omits new optional flags and decodes cleanly to false.
+    let legacy_caps = serde_json::to_string(&Capabilities::default()).unwrap();
+    assert!(!legacy_caps.contains("file_transfer"));
+    assert!(!legacy_caps.contains("file_clipboard"));
+    let parsed_caps: Capabilities = serde_json::from_str(&legacy_caps).unwrap();
+    assert!(!parsed_caps.file_transfer && !parsed_caps.file_clipboard);
+
+    // Path validation accepts UTF-8 Chinese paths and rejects traversal / reserved Windows names.
+    assert!(validate_relative_transfer_path("测试目录/中文报告 (最终版).pdf").is_ok());
+    for bad in [
+        "",
+        "../secret.txt",
+        "a/../../b",
+        "/abs/path",
+        r"win\backslash.txt",
+        "C:/Windows/win.ini",
+        "dir/CON.txt",
+        "dir/NUL",
+        "dir/trailing.",
+        "dir/trailing ",
+    ] {
+        assert!(validate_relative_transfer_path(bad).is_err(), "{bad:?}");
+    }
+
+    let valid_sha = "a".repeat(64);
+    let max_chunk = WireMessage::v1(MessageBody::FileTransferChunk(FileTransferChunk {
+        transfer_id: "tx-1".into(),
+        entry_id: 1,
+        offset: 0,
+        data_b64: encode_file_chunk_bytes(&vec![0x5Au8; FILE_TRANSFER_MAX_CHUNK_BYTES]),
+        chunk_sha256: valid_sha.clone(),
+        eof: true,
+        file_sha256: Some(valid_sha.clone()),
+    }));
+    assert_eq!(
+        decode_frame(&encode_frame(&max_chunk).unwrap()).unwrap(),
+        max_chunk
+    );
+
+    // Over-sized chunk (> 48 KiB) is rejected by validation before encoding.
+    let oversized_chunk = WireMessage::v1(MessageBody::FileTransferChunk(FileTransferChunk {
+        transfer_id: "tx-1".into(),
+        entry_id: 1,
+        offset: 0,
+        data_b64: encode_file_chunk_bytes(&vec![0x5Au8; FILE_TRANSFER_MAX_CHUNK_BYTES + 1]),
+        chunk_sha256: valid_sha.clone(),
+        eof: false,
+        file_sha256: None,
+    }));
+    assert!(oversized_chunk.validate().is_err());
+
+    // Roundtrip all core file transfer & file clipboard messages.
+    let messages = vec![
+        WireMessage::v1(MessageBody::Hello(Hello {
+            client_id: "mac-1".into(),
+            client_name: "Mac".into(),
+            auth_token: "tok".into(),
+            capabilities: Capabilities {
+                file_transfer: true,
+                file_clipboard: true,
+                ..Default::default()
+            },
+            session: Some(SessionRequest::FileTransfer {
+                root_hint: Some("/downloads".into()),
+            }),
+        })),
+        WireMessage::v1(MessageBody::FileTransferListDir(
+            FileTransferListDirRequest {
+                request_id: "r1".into(),
+                path: Some("测试目录".into()),
+            },
+        )),
+        WireMessage::v1(MessageBody::FileTransferMkdir(FileTransferMkdirRequest {
+            request_id: "r2".into(),
+            parent_dir: "/tmp".into(),
+            name: "新建文件夹".into(),
+        })),
+        WireMessage::v1(MessageBody::FileTransferStart(FileTransferStart {
+            transfer_id: "tx-1".into(),
+            direction: FileTransferDirection::Upload,
+            source_path: String::new(),
+            dest_dir: "/tmp".into(),
+            conflict_policy: ConflictPolicy::Ask,
+            resume_token: Some("res-1".into()),
+            entries: vec![FileTransferManifestEntry {
+                entry_id: 1,
+                relative_path: "测试目录/文档.txt".into(),
+                is_dir: false,
+                size_bytes: 123,
+                modified_unix_ms: Some(1_700_000_000_000),
+                sha256: Some(valid_sha.clone()),
+            }],
+        })),
+        WireMessage::v1(MessageBody::FileTransferManifest(FileTransferManifest {
+            transfer_id: "tx-2".into(),
+            entries: vec![FileTransferManifestEntry {
+                entry_id: 1,
+                relative_path: "数据.bin".into(),
+                is_dir: false,
+                size_bytes: 4096,
+                modified_unix_ms: None,
+                sha256: None,
+            }],
+            total_bytes: 4096,
+        })),
+        WireMessage::v1(MessageBody::FileTransferAccept(FileTransferAccept {
+            transfer_id: "tx-1".into(),
+            accepted: true,
+            resolved_entries: vec![FileTransferEntryPlan {
+                entry_id: 1,
+                action: ConflictResolution::Resume,
+                resolved_relative_path: "测试目录/文档.txt".into(),
+                resume_offset: 1024,
+                resume_prefix_sha256: Some(valid_sha.clone()),
+            }],
+            error_code: None,
+            error_message: None,
+        })),
+        WireMessage::v1(MessageBody::FileTransferConflictResolve(
+            FileTransferConflictResolve {
+                transfer_id: "tx-1".into(),
+                entry_id: 1,
+                decision: ConflictDecision::KeepBoth,
+                apply_to_all: false,
+            },
+        )),
+        WireMessage::v1(MessageBody::FileTransferAck(FileTransferAck {
+            transfer_id: "tx-1".into(),
+            entry_id: 1,
+            acked_offset: 123,
+            completed: true,
+            verified_sha256: Some(valid_sha.clone()),
+            error_code: None,
+            error_message: None,
+        })),
+        WireMessage::v1(MessageBody::FileTransferCancel(FileTransferCancel {
+            transfer_id: "tx-1".into(),
+            reason: "user_cancelled".into(),
+        })),
+        WireMessage::v1(MessageBody::FileTransferComplete(FileTransferComplete {
+            transfer_id: "tx-1".into(),
+            success: true,
+            transferred_files: 1,
+            skipped_files: 0,
+            total_bytes: 123,
+            error_message: None,
+        })),
+        WireMessage::v1(MessageBody::FileClipboardUpdate(FileClipboardUpdate {
+            update_id: "u-1".into(),
+            source_device_id: "mac-1".into(),
+            host_seq: Some(1),
+            items: vec![FileClipboardItem {
+                item_id: 1,
+                name: "演示文稿.pptx".into(),
+                is_dir: false,
+                size_bytes: 8192,
+            }],
+            total_bytes: 8192,
+        })),
+        WireMessage::v1(MessageBody::FileClipboardAck(FileClipboardAck {
+            update_id: "u-1".into(),
+            host_seq: 1,
+            applied: true,
+            reason: None,
+        })),
+        WireMessage::v1(MessageBody::FileClipboardFetch(FileClipboardFetch {
+            update_id: "u-1".into(),
+            transfer_id: "tx-clip".into(),
+            dest_dir: "/tmp".into(),
+            conflict_policy: ConflictPolicy::KeepBoth,
+        })),
+    ];
+    for msg in messages {
+        let wire = encode_frame(&msg).unwrap();
+        assert_eq!(decode_frame(&wire).unwrap(), msg);
+    }
+
+    // Priority hierarchy: Control (including Cancel) > Input > Clipboard > FileTransfer.
+    let cancel_msg = WireMessage::v1(MessageBody::FileTransferCancel(FileTransferCancel {
+        transfer_id: "tx-1".into(),
+        reason: "stop".into(),
+    }));
+    assert_eq!(
+        MessagePriority::for_message(&cancel_msg),
+        MessagePriority::Control
+    );
+    assert_eq!(
+        MessagePriority::for_message(&max_chunk),
+        MessagePriority::FileTransfer
+    );
+
+    let mut q = PrioritizedOutboundQueue::new(16);
+    q.push(max_chunk.clone());
+    q.push(WireMessage::v1(MessageBody::ClipboardUpdate(
+        ClipboardUpdate {
+            update_id: "c1".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "hi".into(),
+        },
+    )));
+    q.push(WireMessage::v1(MessageBody::InputEvent(
+        InputEventMessage::display(
+            1,
+            InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            },
+        ),
+    )));
+    q.push(cancel_msg.clone());
+
+    assert!(matches!(q.pop().unwrap().body, MessageBody::FileTransferCancel(_)));
+    assert!(matches!(q.pop().unwrap().body, MessageBody::InputEvent(_)));
+    assert!(matches!(q.pop().unwrap().body, MessageBody::ClipboardUpdate(_)));
+    assert!(matches!(q.pop().unwrap().body, MessageBody::FileTransferChunk(_)));
 }

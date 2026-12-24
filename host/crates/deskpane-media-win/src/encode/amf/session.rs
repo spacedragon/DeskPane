@@ -6,12 +6,11 @@ use std::time::{Duration, Instant};
 use deskpane_protocol::VideoCodec;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
 use super::ffi::{check, Component, Context, Data, Runtime, AMF_INPUT_FULL, AMF_OK};
 use super::{
-    names, wanted, with_qp_floor, Failure, LiveRate, Names, Plan, Properties, Property, RateState, Usage,
-    Value, AMD_VENDOR_ID, FORCE_MFT_ENV, PICTURE_TYPE_IDR,
+    names, wanted, with_qp_floor, Failure, LiveRate, Names, Plan, Properties, Property, RateState,
+    Usage, Value, PICTURE_TYPE_IDR,
 };
 use crate::encode::scene_cut::{Detector, LumaGrid, Reference};
 use crate::encode::{
@@ -28,18 +27,10 @@ const TIMESTAMP: &str = "DeskPaneTimestamp";
 const STALLED: Duration = Duration::from_millis(350);
 const POLL: Duration = Duration::from_micros(250);
 
-pub(in crate::encode) fn wanted_for(device: &ID3D11Device) -> bool {
-    let vendor = device
-        .cast::<IDXGIDevice>()
-        .and_then(|d| unsafe { d.GetAdapter()?.GetDesc() })
-        .map_or(0, |desc| desc.VendorId);
-    let force = std::env::var(FORCE_MFT_ENV).ok();
+pub(in crate::encode) fn wanted_for(vendor: u32) -> bool {
+    // The candidate policy already resolved the environment overrides.
     let failure = FAILURE.lock().unwrap_or_else(|e| e.into_inner());
-    let wanted = wanted(vendor, force.as_deref(), &failure, Instant::now());
-    if vendor == AMD_VENDOR_ID && !wanted {
-        tracing::info!(?force, ?failure, "AMF skipped, using Media Foundation");
-    }
-    wanted
+    wanted(vendor, &failure, Instant::now())
 }
 
 impl Properties for Component {
@@ -82,17 +73,55 @@ unsafe impl Send for AmfEncoder {}
 
 impl AmfEncoder {
     pub fn new(device: &ID3D11Device, config: EncoderConfig) -> Result<Self, EncodeError> {
-        let names = names(config.codec)?;
-        let runtime = Runtime::get()?;
-        let context = unsafe { runtime.context(device.as_raw()) }.map_err(EncodeError::Unavailable)?;
+        Self::new_with_diagnostics(device, config)
+            .map(|(encoder, _)| encoder)
+            .map_err(|err| err.error)
+    }
+
+    pub(in crate::encode) fn new_with_diagnostics(
+        device: &ID3D11Device,
+        config: EncoderConfig,
+    ) -> Result<(Self, bool), crate::encode::policy::EncoderAttemptError> {
+        use crate::encode::policy::{
+            classify_init_error, EncoderAttemptError, FailureReason, FailureStage,
+        };
+
+        let codec = config.codec;
+        let classify = |error| classify_init_error(EncoderTier::Amf, codec, error);
+        let session_error = |stage, message: String| {
+            EncoderAttemptError::new(
+                EncodeError::Unavailable(message.clone()),
+                stage,
+                FailureReason::BackendError,
+                None,
+                message,
+            )
+        };
+        let names = names(codec).map_err(classify)?;
+        let runtime = Runtime::get().map_err(|error| {
+            let mut attempt = classify(error);
+            attempt.stage = FailureStage::RuntimeLoad;
+            if attempt
+                .detail
+                .as_deref()
+                .is_some_and(|s| s.contains("amfrt64.dll"))
+            {
+                attempt.reason = FailureReason::RuntimeMissing;
+            }
+            attempt
+        })?;
+        let context = unsafe { runtime.context(device.as_raw()) }
+            .map_err(|msg| session_error(FailureStage::SessionOpen, msg))?;
         // Some drivers reject ultra low latency for H.264.
         let usages: &[Usage] = match config.codec {
             VideoCodec::H264 => &[Usage::UltraLowLatency, Usage::LowLatency],
             _ => &[Usage::UltraLowLatency],
         };
         let mut opened = Err(String::new());
-        for &usage in usages {
-            let plan = Plan::new(&config, usage)?;
+        let mut retry_used = false;
+        for (index, &usage) in usages.iter().enumerate() {
+            let plan = Plan::new(&config, usage).map_err(classify)?;
+            retry_used = index > 0;
             opened = unsafe { runtime.component(&context, names.component) }
                 .and_then(|component| open(component, &config, names, &plan));
             match &opened {
@@ -100,14 +129,18 @@ impl AmfEncoder {
                 Err(error) => tracing::debug!(?usage, %error, "AMF session rejected"),
             }
         }
-        let component = opened.map_err(EncodeError::Unavailable)?;
+        let component = opened.map_err(|msg| session_error(FailureStage::Initialize, msg))?;
 
         let get = |name| unsafe { component.get(name) };
         let hevc = config.codec == VideoCodec::Hevc;
         let ltr = config.recovery && hevc && get("HevcMaxOfLTRFrames") == Some(1);
-        let mode = if hevc { "HevcRateControlMethod" } else { "RateControlMethod" };
+        let mode = if hevc {
+            "HevcRateControlMethod"
+        } else {
+            "RateControlMethod"
+        };
         let rate_control = get(mode).and_then(|v| u32::try_from(v).ok());
-        let rate = LiveRate::open(&component, names, &config)?;
+        let rate = LiveRate::open(&component, names, &config).map_err(classify)?;
         let mut parameter_sets = CachedParameterSets::default();
         if let Some(bytes) = unsafe { component.bytes(names.parameter_sets) } {
             parameter_sets.update_from_annex_b(config.codec, &bytes);
@@ -125,10 +158,11 @@ impl AmfEncoder {
             ?rate_control,
             vbv_bits = rate.vbv_bits,
             ltr,
+            retry_used,
             scene_cuts = grid.is_some(),
             "configured AMF video encoder"
         );
-        Ok(Self {
+        let encoder = Self {
             component,
             context,
             _device: device.clone(),
@@ -143,12 +177,13 @@ impl AmfEncoder {
             plan: Recovery::Normal,
             slot: None,
             since_mark: 0,
-        })
+        };
+        Ok((encoder, retry_used))
     }
 
     fn retire(&mut self, error: &EncodeError) {
         self.rate.state = RateState::Retired;
-        tracing::warn!(%error, "AMF session failed, continuing with Media Foundation");
+        tracing::warn!(%error, "AMF session failed, entering cooldown");
         let mut failure = FAILURE.lock().unwrap_or_else(|e| e.into_inner());
         *failure = Failure(Some(Instant::now()));
     }
@@ -183,7 +218,11 @@ impl AmfEncoder {
                 self.ltr = false;
                 // A lost picture still needs its repair.
                 key = plan != Recovery::Mark;
-                plan = if key { Recovery::Compact } else { Recovery::Normal };
+                plan = if key {
+                    Recovery::Compact
+                } else {
+                    Recovery::Normal
+                };
             }
         }
         if plan == Recovery::Mark {
@@ -217,7 +256,11 @@ impl AmfEncoder {
             None => (self.submit(&surface)?, false),
         };
         // An unlimited key is not a compact one.
-        let plan = if compact && !limited { Recovery::Normal } else { plan };
+        let plan = if compact && !limited {
+            Recovery::Normal
+        } else {
+            plan
+        };
         self.finish(output, timestamp, plan)
     }
 
@@ -227,7 +270,9 @@ impl AmfEncoder {
     }
 
     fn new_scene(&mut self, texture: &ID3D11Texture2D, reference: Reference) -> bool {
-        let Some(grid) = &mut self.grid else { return false };
+        let Some(grid) = &mut self.grid else {
+            return false;
+        };
         match grid.sample(texture) {
             Ok(tiles) => {
                 let (change, limit) = self.detector.observe(tiles, reference);
@@ -268,7 +313,9 @@ impl AmfEncoder {
             }
         }
         loop {
-            if let Some(output) = unsafe { self.component.output() }.map_err(EncodeError::Backend)? {
+            if let Some(output) =
+                unsafe { self.component.output() }.map_err(EncodeError::Backend)?
+            {
                 return Ok(output);
             }
             if Instant::now() >= deadline {
@@ -291,10 +338,13 @@ impl AmfEncoder {
             let error = format!("AMF returned picture {timestamp} for {submitted}");
             return Err(EncodeError::Backend(error));
         }
-        self.parameter_sets.update_from_annex_b(self.config.codec, &annex_b);
+        self.parameter_sets
+            .update_from_annex_b(self.config.codec, &annex_b);
         let is_idr = annex_b_contains_idr(self.config.codec, &annex_b);
         if is_idr {
-            annex_b = self.parameter_sets.ensure_idr_inline(self.config.codec, annex_b);
+            annex_b = self
+                .parameter_sets
+                .ensure_idr_inline(self.config.codec, annex_b);
             self.slot = None;
             self.since_mark = 0;
         }
@@ -382,7 +432,9 @@ impl HardwareVideoEncoder for AmfEncoder {
         capture_ts_us: u64,
         force_idr: bool,
     ) -> Result<Vec<EncodedVideoFrame>, EncodeError> {
-        let result = self.rate.before_encode()
+        let result = self
+            .rate
+            .before_encode()
             .and_then(|()| self.encode(nv12_texture, capture_ts_us, force_idr));
         match result {
             Ok(frame) => Ok(vec![frame]),
@@ -394,7 +446,12 @@ impl HardwareVideoEncoder for AmfEncoder {
     }
 
     fn reconfigure_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), EncodeError> {
-        if let Err(error) = self.rate.change_rate(&self.component, self.names, &mut self.config, new_bitrate_bps) {
+        if let Err(error) = self.rate.change_rate(
+            &self.component,
+            self.names,
+            &mut self.config,
+            new_bitrate_bps,
+        ) {
             if matches!(error, EncodeError::SessionLost(_)) {
                 self.retire(&error);
             } else {
@@ -402,7 +459,11 @@ impl HardwareVideoEncoder for AmfEncoder {
             }
             return Err(error);
         }
-        tracing::info!(target_bps = self.config.bitrate_bps, vbv_bits = self.rate.vbv_bits, "AMF bitrate changed");
+        tracing::info!(
+            target_bps = self.config.bitrate_bps,
+            vbv_bits = self.rate.vbv_bits,
+            "AMF bitrate changed"
+        );
         Ok(())
     }
 }

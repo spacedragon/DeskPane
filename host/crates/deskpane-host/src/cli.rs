@@ -115,6 +115,12 @@ enum Commands {
         access: DeviceAccess,
         client_id: String,
     },
+    /// Allow or deny bidirectional file transfer and file clipboard for a paired device.
+    Files {
+        #[arg(value_enum)]
+        access: DeviceAccess,
+        client_id: String,
+    },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +134,16 @@ async fn set_terminal_access(runtime: &HostRuntime, access: DeviceAccess, client
     match runtime.set_terminal_enabled(client_id, allow).await {
         Ok(true) if allow => format!("Terminal allowed for {client_id}. It runs as the signed-in standard user."),
         Ok(true) => format!("Terminal denied for {client_id}. Its open terminals were closed."),
+        Ok(false) => format!("Client {client_id} not found"),
+        Err(e) => format!("Error: {e}"),
+    }
+}
+
+async fn set_file_transfer_access(runtime: &HostRuntime, access: DeviceAccess, client_id: &str) -> String {
+    let allow = access == DeviceAccess::Allow;
+    match runtime.set_file_transfer_enabled(client_id, allow).await {
+        Ok(true) if allow => format!("File transfer allowed for {client_id}."),
+        Ok(true) => format!("File transfer denied for {client_id}. Its active file transfers were closed."),
         Ok(false) => format!("Client {client_id} not found"),
         Err(e) => format!("Error: {e}"),
     }
@@ -230,6 +246,17 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
             let desktop = create_default_backend(cli.mock_desktop);
             let runtime = HostRuntime::new(store, state, desktop, false, None);
             println!("{}", set_terminal_access(&runtime, access, &client_id).await);
+        }
+        Commands::Files { access, client_id } => {
+            let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
+            let store = HostStore::new(state_dir)?;
+            let state = store.load_state()?;
+            let desktop = create_default_backend(cli.mock_desktop);
+            let runtime = HostRuntime::new(store, state, desktop, false, None);
+            println!(
+                "{}",
+                set_file_transfer_access(&runtime, access, &client_id).await
+            );
         }
         Commands::Serve {
             #[cfg(target_os = "linux")]
@@ -478,7 +505,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | terminal allow|deny <id> | quit");
+                println!("Commands: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | terminal allow|deny <id> | files allow|deny <id> | quit");
             }
 
             let mut pending_approval: Option<PendingPairingApproval> = None;
@@ -599,8 +626,16 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                         };
                                         println!("{}", set_terminal_access(&runtime, access, parts[2]).await);
                                     }
+                                    "files" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
+                                        let access = if parts[1] == "allow" {
+                                            DeviceAccess::Allow
+                                        } else {
+                                            DeviceAccess::Deny
+                                        };
+                                        println!("{}", set_file_transfer_access(&runtime, access, parts[2]).await);
+                                    }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | terminal allow|deny <id> | quit");
+                                        println!("Unknown command. Use: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | terminal allow|deny <id> | files allow|deny <id> | quit");
                                     }
                                 }
                             }
@@ -615,6 +650,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
             }
 
             runtime.terminals.close_all();
+            runtime.file_transfers.close_all();
             if let Some(iroh) = iroh {
                 iroh.shutdown().await;
             }

@@ -178,18 +178,22 @@ impl Rate {
         self.probe.cancel_return();
         // A missing receipt already stops production and limits pacing.
         // An expiry after the same wait is not independent evidence.
-        let slow = self.slow.take().filter(|&(_, at)| now.duration_since(at) < WINDOW * 2);
+        let slow = self
+            .slow
+            .take()
+            .filter(|&(_, at)| now.duration_since(at) < WINDOW * 2);
         let measured = slow.filter(|_| self.received_slow);
         if let Some((path, _)) = measured.filter(|_| !queue) {
             return self.settle(now, path);
         }
         let current = self.effective();
-        let silent = self.last_ack.is_some_and(|t| {
-            now.duration_since(t) > Duration::from_millis(self.base_ms + 48)
-        });
+        let silent = self
+            .last_ack
+            .is_some_and(|t| now.duration_since(t) > Duration::from_millis(self.base_ms + 48));
         // A late ACK or a yield also slows the next write. A full local
         // queue during that write can be a consequence of our own brake.
-        let braked = self.last_ack.is_some() && slow.is_some_and(|(_, at)| now.duration_since(at) < WINDOW);
+        let braked =
+            self.last_ack.is_some() && slow.is_some_and(|(_, at)| now.duration_since(at) < WINDOW);
         if !self.lossy && self.delayed <= 1 {
             if let Some(at) = self.interrupted {
                 if now.duration_since(at) < WINDOW {
@@ -209,8 +213,10 @@ impl Rate {
         let mut knee = current;
         // Underfilled windows may contain intentional silence. Use
         // throughput only under sustained demand or repeated queue delay.
-        if self.samples >= 4 && now.duration_since(self.since) >= WINDOW / 2
-            && (self.delayed >= 3 || u64::from(observed) * 3 >= u64::from(self.asked.min(current)) * 2)
+        if self.samples >= 4
+            && now.duration_since(self.since) >= WINDOW / 2
+            && (self.delayed >= 3
+                || u64::from(observed) * 3 >= u64::from(self.asked.min(current)) * 2)
         {
             knee = knee.min(observed);
             next = if queue && observed >= current / 4 * 3 {
@@ -287,15 +293,29 @@ impl Rate {
     /// the target are a new bottleneck of known speed. Time behind earlier
     /// frames does not count, so a single stall shows up only once: the
     /// receipts of all frames it delayed arrive together.
-    fn collapse(&mut self, now: Instant, bytes: usize, age_ms: u64, paced_ms: u64, since_last: u64, rtt_ms: u64) -> bool {
-        let transfer = (age_ms + paced_ms).saturating_sub(self.base_ms).min(since_last).max(1);
+    fn collapse(
+        &mut self,
+        now: Instant,
+        bytes: usize,
+        age_ms: u64,
+        paced_ms: u64,
+        since_last: u64,
+        rtt_ms: u64,
+    ) -> bool {
+        let transfer = (age_ms + paced_ms)
+            .saturating_sub(self.base_ms)
+            .min(since_last)
+            .max(1);
         let measured = (bytes as u64 * 8000 / transfer).min(u64::from(u32::MAX)) as u32;
         let current = self.effective();
         // Reject scheduling noise on tiny pictures and time deliberately
         // spent pacing. Use the same size and excess-delay gates as the
         // packet train and queue detectors.
-        if current <= LARGE || (bytes as u64) < probe::MIN_BYTES
-            || age_ms <= self.base_ms + 24 || transfer < 40 || measured >= current / 2
+        if current <= LARGE
+            || (bytes as u64) < probe::MIN_BYTES
+            || age_ms <= self.base_ms + 24
+            || transfer < 40
+            || measured >= current / 2
         {
             self.slow = None;
             return false;
@@ -303,15 +323,21 @@ impl Rate {
         // Once a large frame has exceeded even the large-delta budget,
         // a prior pacing brake plus elevated QUIC RTT corroborates the
         // queue. The speed still comes only from the completed transfer.
-        if age_ms > self.base_ms + super::DELTA_SEND_MS && rtt_ms > self.base_ms + 20
-            && self.slow.is_some_and(|(_, at)| now.duration_since(at) < WINDOW)
+        if age_ms > self.base_ms + super::DELTA_SEND_MS
+            && rtt_ms > self.base_ms + 20
+            && self
+                .slow
+                .is_some_and(|(_, at)| now.duration_since(at) < WINDOW)
         {
             self.settle(now, measured);
             return true;
         }
         // The wait for this receipt is not a second slow frame.
         let received = std::mem::replace(&mut self.received_slow, true);
-        let Some((old, _)) = self.slow.filter(|s| received && now.duration_since(s.1) < WINDOW) else {
+        let Some((old, _)) = self
+            .slow
+            .filter(|s| received && now.duration_since(s.1) < WINDOW)
+        else {
             self.slow = Some((measured, now));
             return false;
         };
@@ -389,8 +415,9 @@ impl Rate {
         self.bytes += bytes as u64;
         self.samples += 1;
         self.rebase(now, bytes, age_ms, rtt_ms);
-        let since_last = self.last_ack.replace(now)
-            .map_or(u64::from(u32::MAX), |t| now.duration_since(t).as_millis() as u64);
+        let since_last = self.last_ack.replace(now).map_or(u64::from(u32::MAX), |t| {
+            now.duration_since(t).as_millis() as u64
+        });
         if self.collapse(now, bytes, age_ms, paced_ms, since_last, rtt_ms) {
             return;
         }
@@ -404,7 +431,8 @@ impl Rate {
         // A stall releases the receipts of all frames behind it together. They
         // follow each other faster than a full path lets them, so only the
         // first one counts.
-        let released = bytes as u64 * 8000 > (u64::from(self.effective()) * 2).saturating_mul(since_last);
+        let released =
+            bytes as u64 * 8000 > (u64::from(self.effective()) * 2).saturating_mul(since_last);
         if !released
             && ((rtt_ms > self.base_ms + 20 && age_ms > self.base_ms + 24)
                 || age_ms > self.base_ms + 48)
@@ -461,10 +489,7 @@ impl Rate {
                 self.knee = None;
             }
         }
-        if self.lossy
-            || self.target >= self.limit
-            || now.duration_since(self.last_rise) < WINDOW
-        {
+        if self.lossy || self.target >= self.limit || now.duration_since(self.last_rise) < WINDOW {
             return;
         }
         // The path carried this rate just before. Frames that cross it faster
@@ -477,7 +502,9 @@ impl Rate {
             let next = if self.bytes >= probe::MIN_BYTES {
                 let measured = speed.max(self.return_speed()) / 10 * 10;
                 probe::video_share(measured)
-                    .min(before).min(self.ceiling).min(self.limit)
+                    .min(before)
+                    .min(self.ceiling)
+                    .min(self.limit)
             } else {
                 0
             };
@@ -485,8 +512,11 @@ impl Rate {
             // pictures at the reduced pace may only prove an intermediate
             // step. Keep the knee until actual delivery disproves it.
             let partial = next >= self.target + self.target / 8;
-            if (faster || partial) && next > self.target
-                && self.last_cut.is_none_or(|t| now.duration_since(t) >= self.return_after)
+            if (faster || partial)
+                && next > self.target
+                && self
+                    .last_cut
+                    .is_none_or(|t| now.duration_since(t) >= self.return_after)
             {
                 if faster {
                     self.knee = None;
@@ -576,7 +606,8 @@ mod tests {
             for _ in 0..(secs * 60.) as u32 {
                 let bits = f64::from(r.effective()).min(demand) / 60.;
                 let rtt = Duration::from_micros((self.rtt * 1e3) as u64);
-                let factor = crate::video_stream::pacing_factor(false, r.effective(), rtt, r.base_ms);
+                let factor =
+                    crate::video_stream::pacing_factor(false, r.effective(), rtt, r.base_ms);
                 let pace = f64::from(r.effective()) * factor as f64 / 100.;
                 let sending = bits / pace;
                 // The sender skips input while its flight window is full.
@@ -745,12 +776,28 @@ mod tests {
         // 30 Mbps of pictures, each delivered at about 83 Mbps. Neither
         // goodput nor delivery speed reaches the old rate yet.
         for n in 1..=40 {
-            r.ack(now + Duration::from_micros(n * 16_667), 62_500, (2, 4), 1, false);
+            r.ack(
+                now + Duration::from_micros(n * 16_667),
+                62_500,
+                (2, 4),
+                1,
+                false,
+            );
         }
-        assert!((74_000_000..=75_000_000).contains(&r.target), "{}", r.target);
+        assert!(
+            (74_000_000..=75_000_000).contains(&r.target),
+            "{}",
+            r.target
+        );
         assert_eq!(r.knee.unwrap().bps, 100_000_000);
         for n in 41..=80 {
-            r.ack(now + Duration::from_micros(n * 16_667), 62_500, (1, 3), 1, false);
+            r.ack(
+                now + Duration::from_micros(n * 16_667),
+                62_500,
+                (1, 3),
+                1,
+                false,
+            );
         }
         assert_eq!(r.target, 100_000_000);
     }
@@ -778,7 +825,10 @@ mod tests {
             worst = worst.max(path.queue);
             highest = highest.max(r.target);
         }
-        assert!(cuts <= 8 && worst < 0.09 && highest < 32_000_000, "{cuts} {worst} {highest}");
+        assert!(
+            cuts <= 8 && worst < 0.09 && highest < 32_000_000,
+            "{cuts} {worst} {highest}"
+        );
     }
 
     #[test]
@@ -792,7 +842,10 @@ mod tests {
             r.cut(now, true);
             waits.push(r.return_after);
         }
-        assert!(waits.windows(2).all(|w| w[1] == (w[0] * 2).min(HOLD)), "{waits:?}");
+        assert!(
+            waits.windows(2).all(|w| w[1] == (w[0] * 2).min(HOLD)),
+            "{waits:?}"
+        );
         assert_eq!(waits[5], HOLD);
         // A return that held was right.
         r.returned = Some(now);
@@ -840,13 +893,17 @@ mod tests {
         // expiration, repair write, first delta ACK, next interruption.
         // A compact key starts a new epoch, LTR keeps the current one.
         let pic1 = [
-            (250, 531, 612, 1985, false), (185, 490, 562, 2007, false),
-            (178, 588, 652, 1998, true), (180, 431, 504, 2010, false),
+            (250, 531, 612, 1985, false),
+            (185, 490, 562, 2007, false),
+            (178, 588, 652, 1998, true),
+            (180, 431, 504, 2010, false),
             (168, 598, 780, 5780, true),
         ];
         let pic2 = [
-            (256, 353, 412, 2005, true), (108, 472, 543, 2012, true),
-            (164, 512, 589, 1987, false), (110, 612, 831, 1999, true),
+            (256, 353, 412, 2005, true),
+            (108, 472, 543, 2012, true),
+            (164, 512, 589, 1987, false),
+            (110, 612, 831, 1999, true),
             (196, 665, 844, 5844, true),
         ];
         for (events, bytes, waited) in [(pic1, 321_962, 143), (pic2, 279_267, 141)] {

@@ -713,6 +713,60 @@ impl SessionWindowView {
                 )
             })
             .child(div().flex_1())
+            // File transfer quick button (opens independent file transfer window)
+            .when_some(
+                ctrl.file_clipboard_controller.remote_offer.as_ref()
+                    .filter(|_| ctrl.file_clipboard_controller.is_authorized())
+                    .map(|o| o.items.len()),
+                |bar, count| {
+                    bar.child(
+                        Button::new("sess-btn-clip-files")
+                            .label(tr::ft_clipboard_paste_now())
+                            .icon(Icon::new(LucideIcon::ArrowUpDown).size(px(14.0)))
+                            .small()
+                            .tooltip(tr::ft_clipboard_banner(count))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.fetch_remote_clipboard_files(cx);
+                                });
+                            })),
+                    )
+                },
+            )
+            .when_some(
+                (ctrl.file_clipboard_controller.is_authorized()
+                    && !ctrl.file_clipboard_controller.local_offer_paths.is_empty())
+                    .then_some(ctrl.file_clipboard_controller.local_offer_paths.len()),
+                |bar, count| {
+                    bar.child(
+                        Button::new("sess-btn-clip-send-files")
+                            .label(tr::ft_clipboard_send_local(count))
+                            .icon(Icon::new(LucideIcon::ArrowUpDown).size(px(14.0)))
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.send_local_clipboard_files(cx);
+                                });
+                            })),
+                    )
+                },
+            )
+            .when_some(host.map(|h| h.host_id.clone()), |bar, host_id| {
+                bar.child(
+                    Button::new("sess-btn-file-transfer")
+                        .accessibility_label(tr::file_transfer())
+                        .icon(Icon::new(LucideIcon::ArrowUpDown).size(px(14.0)))
+                        .ghost()
+                        .small()
+                        .tooltip(tr::file_transfer_hint())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let id = host_id.clone();
+                            this.controller.update(cx, |ctrl, cx| {
+                                ctrl.open_file_transfer_window(Some(id), cx);
+                            });
+                        })),
+                )
+            })
             // Fullscreen quick button (⌃⌘F)
             .child(
                 Button::new("sess-btn-fullscreen")
@@ -756,11 +810,21 @@ impl SessionWindowView {
         let (label, color, _) = link_summary(c);
         let host = c.session_host();
         let network = c.is_network_video_selected();
+        let chroma_state = host.map(|h| c.chroma_display_state(&h.host_id));
+        let effective_chroma = chroma_state.as_ref().and_then(|s| s.effective_chroma());
+        let chroma_fallback = chroma_state
+            .as_ref()
+            .filter(|s| s.requested && s.is_fallback_warning())
+            .and_then(|s| s.fallback_reason())
+            .map(tr::chroma_fallback_status);
         let source = if network {
-            c.network_video_codec.map_or_else(
-                || tr::network_video().into(),
-                |codec| tr::network_video_from(codec.label()),
-            )
+            match (c.network_video_codec, effective_chroma) {
+                (Some(codec), Some(chroma)) => {
+                    tr::network_video_from(format!("{} · {}", codec.label(), chroma.label()))
+                }
+                (Some(codec), None) => tr::network_video_from(codec.label()),
+                (None, _) => tr::network_video().into(),
+            }
         } else {
             c.active_video_device()
                 .map_or_else(|| tr::no_signal().into(), |d| d.display_name().to_owned())
@@ -770,6 +834,23 @@ impl SessionWindowView {
             |f| format!("{source} · {} × {}", f.width, f.height),
         );
         let active = network && c.network_video_active() && c.host_link().is_connected();
+        let encoder = c.network_video_encoder_diagnostics.as_ref().filter(|_| active)
+            .and_then(|diag| {
+                let backend = diag.backend.as_deref()?;
+                let format = match diag.pixel_format.as_str() {
+                    "nv12" => "NV12",
+                    "ayuv" => "AYUV",
+                    _ => return None,
+                };
+                if !matches!(backend, "MFT-HW" | "MFT-SW" | "NVENC" | "AMF" | "INTEL-QSV") {
+                    return None;
+                }
+                let label = format!("{backend} · {format}");
+                Some(match diag.last_failure.as_ref().filter(|_| diag.fallback_used) {
+                    Some(failure) => format!("{label} · {}", tr::peer_message(&failure.diagnostic_id)),
+                    None => label,
+                })
+            });
         let rate = if active {
             c.stream.received_mbps().map_or_else(String::new, tr::video_receive_rate)
         } else if !network && c.current_frame.is_some() && c.capture_fps > 0. {
@@ -884,6 +965,8 @@ impl SessionWindowView {
                     .child(div().text_color(rgb(color)).child(label)),
             )
             .child(row(tr::video(), video, rate))
+            .when_some(encoder, |d, line| d.child(detail(line)))
+            .when_some(chroma_fallback, |d, line| d.child(detail(line)))
             .when_some(rates, |d, line| d.child(detail(line)))
             .child(row(tr::audio(), c.session_audio_summary(), audio_delay))
             .child(row(tr::host(), link, rtt))
@@ -1647,7 +1730,22 @@ impl SessionWindowView {
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xA1A1AA))
                                 .child(fps_hint),
-                        ),
+                        )
+                        .when_some(ctrl.session_host(), |col, host| {
+                            col.child(
+                                div()
+                                    .pt(px(8.0))
+                                    .mt(px(4.0))
+                                    .border_t_1()
+                                    .border_color(tokens::hud_border())
+                                    .child(preferences::office_chroma_444_row(
+                                        &self.controller,
+                                        host,
+                                        Surface::Session,
+                                        cx,
+                                    )),
+                            )
+                        }),
                 )
             })
             // 5. Input Switches (spec §8)

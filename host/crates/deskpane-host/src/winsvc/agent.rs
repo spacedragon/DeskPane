@@ -61,6 +61,7 @@ pub fn run(id: u32) -> Result<()> {
     ));
     rt.scene_source = Some(audio::scene);
     rt.service_clipboard = Some(relay);
+    rt.service_file_user = true;
     rt.service_gate = Some(gate.clone());
     let state_dir = root()?.join("state");
     // Earlier versions marked the adapter only by its friendly name, which

@@ -466,6 +466,7 @@ mod tests {
                 gamepad_enabled: false,
                 gamepad_revision: 0,
                 terminal_enabled: false,
+                file_transfer_enabled: false,
             });
         }
         store.save_state(&state).unwrap();
@@ -763,6 +764,7 @@ mod tests {
                 gamepad_enabled: false,
                 gamepad_revision: 0,
                 terminal_enabled: false,
+                file_transfer_enabled: false,
             });
         }
         rt.store.save_state(&state).unwrap();

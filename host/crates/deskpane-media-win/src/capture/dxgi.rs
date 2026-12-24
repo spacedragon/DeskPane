@@ -451,7 +451,8 @@ impl DxgiCaptureBackend {
 
     pub fn still_current(&self) -> bool {
         use crate::pipeline::monotonic_us;
-        let begin = tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+        let begin =
+            tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
         let matches = current_desktop_id().is_ok_and(|id| id == self.desktop.id);
         if let Some(begin_us) = begin {
             tracing::trace!(target: "video_timing", site = "dxgi", stream_id = self.stream_id,

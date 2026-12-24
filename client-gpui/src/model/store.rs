@@ -251,6 +251,8 @@ pub struct DevicePreferences {
     pub original_scale: bool,
     pub brightness_percent: u8,
     pub show_stats: bool,
+    /// Prefer HEVC 4:4:4 full-chroma streaming during Office scenes (default off).
+    pub office_chroma_444: bool,
 }
 
 impl Default for DevicePreferences {
@@ -269,6 +271,7 @@ impl Default for DevicePreferences {
             original_scale: false,
             brightness_percent: 100,
             show_stats: false,
+            office_chroma_444: false,
         }
     }
 }
@@ -377,6 +380,29 @@ fn audio_quality_is_per_host_and_old_files_still_load() {
 }
 
 #[test]
+fn office_chroma_444_is_per_device_defaults_off_and_loads_legacy_prefs() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    // Legacy prefs file without officeChroma444 field.
+    std::fs::write(
+        &file,
+        r#"{"hostProfiles":{"host-a":{"showStats":true},"host-b":{}}}"#,
+    )
+    .unwrap();
+    let store = ClientPrefsStore::new(file);
+    let mut prefs = store.load();
+    assert!(!prefs.profile(Some("host-a")).office_chroma_444);
+    assert!(!prefs.profile(Some("host-b")).office_chroma_444);
+
+    // Enable only on host-a; host-b remains default off across restart.
+    prefs.profile_mut(Some("host-a")).office_chroma_444 = true;
+    store.save(&prefs).unwrap();
+    let reloaded = store.load();
+    assert!(reloaded.profile(Some("host-a")).office_chroma_444);
+    assert!(!reloaded.profile(Some("host-b")).office_chroma_444);
+}
+
+#[test]
 fn virtual_display_prefs_migrate_legacy_layouts_without_overwriting_new_entries() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("prefs.json");
@@ -466,7 +492,7 @@ pub struct ClientPrefsData {
     /// Empty follows the system. Other values are BCP 47 tags.
     #[serde(default)]
     pub language: String,
-    /// Do not keep the last picture of each Host.
+    /// Also honor the previous opt-out for in-memory frosted previews.
     #[serde(default)]
     pub skip_last_picture: bool,
     /// Only look for new releases when asked.

@@ -1,12 +1,12 @@
-mod rate;
-#[cfg(all(test, target_os = "linux"))]
-mod software_chain_tests;
+#[cfg(test)]
+mod desktop_tests;
 #[cfg(test)]
 mod link_tests;
 #[cfg(test)]
 mod logging_tests;
-#[cfg(test)]
-mod desktop_tests;
+mod rate;
+#[cfg(all(test, target_os = "linux"))]
+mod software_chain_tests;
 use deskpane_media_win::{
     encode::Recovery,
     pipeline::{key_limit, monotonic_us, RecoveryControl, MAX_FPS, MIN_FPS},
@@ -41,7 +41,8 @@ use deskpane_iroh::{
 };
 use deskpane_media_win::{ColorMatrix, StreamPipelineConfig, StreamPipelineEvent};
 use deskpane_protocol::{
-    CaptureTarget, MediaDatagramHeader, StartStream, VideoStreamState, VideoStreamStatus,
+    CaptureTarget, MediaDatagramHeader, StartStream, VideoChroma, VideoStreamState,
+    VideoStreamStatus,
 };
 use tokio::sync::mpsc;
 
@@ -315,6 +316,8 @@ struct Gate {
     ticket: u32,
     sent: std::collections::VecDeque<u16>,
     presented: Option<(u16, Instant)>,
+    preview_presented: bool,
+    preview_generation: u64,
     scene_frames: crate::scene::Frames,
     capture_alive: Instant,
     desktop_id: Option<u64>,
@@ -328,6 +331,10 @@ struct Gate {
     gamepad: Weak<crate::gamepad::Link>,
     format: Option<VideoStreamStatus>,
     tier: Option<deskpane_media_win::EncoderTier>,
+    chroma: VideoChroma,
+    chroma_reason: Option<String>,
+    status_notify: Option<(u32, StatusSender)>,
+    last_diagnostics: Option<deskpane_protocol::VideoEncoderDiagnostics>,
     last_request: Option<Instant>,
     stats: HostWindow,
     stream_start: Instant,
@@ -335,6 +342,7 @@ struct Gate {
     burst: std::collections::VecDeque<(Instant, u32)>,
     burst_bytes: u64,
     start: Instant,
+    video_pressure: Option<crate::file_transfer::VideoQueuePressure>,
 }
 
 impl Gate {
@@ -372,6 +380,8 @@ impl Gate {
             ticket: 0,
             sent: Default::default(),
             presented: None,
+            preview_presented: false,
+            preview_generation: 0,
             scene_frames: Default::default(),
             capture_alive: Instant::now(),
             desktop_id: None,
@@ -382,6 +392,10 @@ impl Gate {
             gamepad: Weak::new(),
             format: None,
             tier: None,
+            chroma: VideoChroma::Yuv420,
+            chroma_reason: None,
+            status_notify: None,
+            last_diagnostics: None,
             last_request: None,
             start: Instant::now(),
             stream_start: Instant::now(),
@@ -392,6 +406,7 @@ impl Gate {
                 target_fps: fps,
                 ..Default::default()
             },
+            video_pressure: None,
         }
     }
 
@@ -408,10 +423,36 @@ impl Gate {
         }
     }
 
+    fn effective_chroma_reason(&self) -> Option<String> {
+        if self.chroma == VideoChroma::Yuv444 || !self.policy.office_chroma_444 {
+            None
+        } else if self.policy.game {
+            Some("deskpane:chroma_game_mode".into())
+        } else {
+            self.chroma_reason.clone()
+        }
+    }
+
+    fn sync_format_chroma(&mut self, emit: bool) {
+        let chroma = self.chroma;
+        let reason = self.effective_chroma_reason();
+        if let Some(format) = &mut self.format {
+            let changed = format.chroma != Some(chroma) || format.chroma_reason != reason;
+            format.chroma = Some(chroma);
+            format.chroma_reason = reason;
+            if emit && changed {
+                if let Some((token, tx)) = &self.status_notify {
+                    let _ = tx.send((*token, format.clone()));
+                }
+            }
+        }
+    }
+
     fn set_policy(&mut self, policy: VideoPolicy) {
         if policy.valid() && policy != self.policy {
             self.policy = policy;
             self.refresh_limit();
+            self.sync_format_chroma(true);
         }
     }
 
@@ -493,6 +534,10 @@ impl Gate {
     fn publish_rate(&self) {
         if let Some(ctrl) = &self.recovery {
             ctrl.media.store(!self.policy.game, Ordering::Release);
+            ctrl.want_chroma_444.store(
+                self.policy.office_chroma_444 && !self.policy.game,
+                Ordering::Release,
+            );
             ctrl.target_bps.store(self.rate.effective(), Ordering::Release);
             ctrl.target_fps.store(self.policy.max_fps.map_or(0, u32::from), Ordering::Release);
             let period = frame_period(self.stats.target_fps);
@@ -547,6 +592,9 @@ impl Gate {
     }
 
     fn congestion(&mut self, cause: &str) {
+        if let Some(pressure) = &self.video_pressure {
+            pressure.record_video_congestion();
+        }
         if let Some(r) = &mut self.repair {
             r.local_game_cut = false;
         }
@@ -932,7 +980,18 @@ impl Gate {
         }
     }
 
+    // Losing the picture or the Host's permission cancels in-flight
+    // readbacks. Do not disturb the video encoder or its feedback history.
+    fn pause_preview(&mut self) {
+        self.preview_presented = false;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        if let Some(control) = &self.recovery {
+            control.preview.clear();
+        }
+    }
+
     fn invalidate(&mut self) {
+        self.pause_preview();
         self.resume();
         self.key = None;
         self.written = None;
@@ -982,6 +1041,11 @@ impl Gate {
         }
     }
 
+    fn reported_ordinary(&self) -> Option<bool> {
+        // Never let a legacy client extract a clear picture.
+        self.ordinary.filter(|ordinary| !ordinary)
+    }
+
     fn accepts_input(&self, epoch: Option<u32>, independent: bool) -> bool {
         if independent {
             self.confirmed && epoch.is_some() && epoch == self.input_epoch
@@ -1009,6 +1073,7 @@ impl Gate {
         self.confirmed = self.desktop_id.is_some();
         self.rate.presented(ack.seq);
         self.presented = Some((ack.seq, Instant::now()));
+        self.preview_presented = true;
         self.key_arrived(ack.seq);
     }
 
@@ -1080,6 +1145,30 @@ fn lock_gate<'a>(gate: &'a Mutex<Gate>, site: &'static str) -> MutexGuard<'a, Ga
     g
 }
 
+// Freeze the write interval before tracing or waiting for the gate. The file
+// pacer needs queue delay, even when admission expired without a QUIC write.
+fn finish_send(
+    gate: &Mutex<Gate>,
+    epoch: u32,
+    seq: u16,
+    queue_us: u64,
+    is_key: bool,
+    attempted: bool,
+    start: Instant,
+) -> (Instant, u64, MutexGuard<'_, Gate>) {
+    let end = Instant::now();
+    let send_us = end.duration_since(start).as_micros() as u64;
+    tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
+        attempted, send_us, "send_return");
+    let mut g = lock_gate(gate, "send_return");
+    if let Some(pressure) = &g.video_pressure {
+        pressure.record_video_sample(queue_us, g.tracker.in_flight_bytes(), is_key);
+    }
+    g.active_send_cancel = None;
+    g.set_paced_media(false);
+    (end, send_us, g)
+}
+
 #[cfg(windows)]
 const DESKTOP_MATCHES: Option<fn(u64) -> bool> =
     Some(|id| deskpane_media_win::capture::dxgi::current_desktop_id() == Ok(id));
@@ -1099,7 +1188,8 @@ fn refresh_desktop<'a>(
     };
     let probe = g.desktop_probe.clone();
     drop(g);
-    let waiting = tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
+    let waiting =
+        tracing::enabled!(target: "video_timing", tracing::Level::TRACE).then(monotonic_us);
     let _serial = probe.lock().unwrap();
     let begin = waiting.map(|_| monotonic_us());
     let matches = query(id);
@@ -1129,6 +1219,31 @@ fn checked_input(
     (eligible && current && g.accepts_input(epoch, independent)).then_some(g)
 }
 
+// A protected image or permission loss can fence a preview without
+// changing the input token. Keep that fence across both desktop probes.
+fn preview_generation(
+    gate: &Mutex<Gate>,
+    health: &VideoHealth,
+    query: Option<impl FnOnce(u64) -> bool>,
+) -> Option<u64> {
+    let g = lock_gate(gate, "preview");
+    let generation = g.preview_generation;
+    let (g, current) = refresh_desktop(gate, g, "preview", query);
+    (current
+        && generation == g.preview_generation
+        && g.preview_presented
+        && g.permits(Some(health.epoch))
+        && g.input_epoch.is_some()
+        && g.input_epoch == health.input_epoch
+        && g.repair.is_none_or(|r| r.plan == Recovery::Anchor)
+        && !g.awaiting_key
+        && g.ordinary == Some(true)
+        && health.ordinary.is_none()
+        && health.latest.is_some()
+        && !health.repair)
+        .then_some(generation)
+}
+
 /// The exact input token that a gamepad snapshot was accepted with.
 #[derive(Clone)]
 pub(crate) struct Permit {
@@ -1144,7 +1259,8 @@ impl Permit {
 
     /// Closes the link as soon as the token ends. Returns whether it is valid.
     pub(crate) fn bind(&self, link: &Arc<crate::gamepad::Link>) -> bool {
-        let Some(mut g) = checked_input(&self.gate, self.epoch, self.independent, DESKTOP_MATCHES) else {
+        let Some(mut g) = checked_input(&self.gate, self.epoch, self.independent, DESKTOP_MATCHES)
+        else {
             return false;
         };
         g.gamepad = Arc::downgrade(link);
@@ -1208,6 +1324,9 @@ fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> Vi
         width: None,
         height: None,
         fps: None,
+        chroma: None,
+        chroma_reason: None,
+        encoder_diagnostics: None,
     }
 }
 
@@ -1267,6 +1386,8 @@ impl VideoSink {
                 g.tier = Some(tier);
                 g.stats.target_fps = fps;
                 g.publish_rate();
+                let chroma = g.chroma;
+                let chroma_reason = g.effective_chroma_reason();
                 g.format = Some(VideoStreamStatus {
                     stream_id,
                     state: VideoStreamState::Running,
@@ -1276,7 +1397,34 @@ impl VideoSink {
                     height: Some(height),
                     fps: Some(fps),
                     reason: None,
+                    encoder_diagnostics: g.last_diagnostics.clone(),
+                    chroma: Some(chroma),
+                    chroma_reason,
                 });
+                return true;
+            }
+            StreamPipelineEvent::Chroma {
+                stream_id: _,
+                chroma,
+                reason,
+            } => {
+                let switched = g.format.is_some() && g.chroma != chroma;
+                g.chroma = chroma;
+                g.chroma_reason = reason;
+                if switched {
+                    g.invalidate();
+                }
+                g.sync_format_chroma(!switched);
+                return true;
+            }
+            StreamPipelineEvent::EncoderDiagnostics {
+                stream_id: _,
+                diagnostics,
+            } => {
+                if let Some(fmt) = g.format.as_mut() {
+                    fmt.encoder_diagnostics = Some(diagnostics.clone());
+                }
+                g.last_diagnostics = Some(diagnostics);
                 return true;
             }
             StreamPipelineEvent::Capture {
@@ -1313,7 +1461,13 @@ impl VideoSink {
                 }
                 g.bind(Some(desktop_id));
                 g.follow_fps(acquire.fps);
+                // Do not authorize previews on older clients. Windows can show
+                // the lock cover on Default. Linux reports screensaver state
+                // separately from video. Neither proves this frame is safe.
                 g.ordinary = acquire.ordinary;
+                if acquire.ordinary != Some(true) || acquire.protected {
+                    g.pause_preview();
+                }
                 g.publish_rate();
                 g.capture_alive = Instant::now();
                 // Scenes are told by all updates, not only by the sampled ones.
@@ -1438,6 +1592,7 @@ impl VideoSink {
                         g.epoch = new_epoch();
                         g.tracker.cancel_all();
                         g.presented = None;
+                        g.pause_preview();
                         g.sent.clear();
                         g.planned_ms.clear();
                         g.rate.reset(Instant::now());
@@ -1512,18 +1667,22 @@ impl VideoSink {
                     g.invalidate();
                 }
                 g.format = None;
-                drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
-                status(
+                let mut update = status(
                     stream_id,
                     VideoStreamState::SecureDesktopProtected,
                     Some(reason),
-                )
+                );
+                update.encoder_diagnostics = g.last_diagnostics.clone();
+                drop(refresh_desktop(&self.gate, g, "restart", DESKTOP_MATCHES));
+                update
             }
             StreamPipelineEvent::Error { stream_id, message } => {
                 g.invalidate();
                 g.format = None;
                 tracing::warn!(stream_id, "video stream failed: {message}");
-                status(stream_id, VideoStreamState::Error, None)
+                let mut update = status(stream_id, VideoStreamState::Error, None);
+                update.encoder_diagnostics = g.last_diagnostics.clone();
+                update
             }
             StreamPipelineEvent::Stopped { stream_id } => {
                 if g.desktop_id.is_some() {
@@ -1584,6 +1743,7 @@ impl ActiveVideoStream {
         let color_matrix = ColorMatrix::for_client_capabilities(gpui_bt601_surface);
         let stream_id = req.stream_id;
         let control = recovery.then(|| Arc::new(RecoveryControl::default()));
+        let initial_policy = req.policy.unwrap_or_default();
         let pipeline_cfg = StreamPipelineConfig {
             recovery: control.clone(),
             stream_id,
@@ -1594,21 +1754,23 @@ impl ActiveVideoStream {
             max_fps,
             cursor_mode: req.cursor_mode,
             color_matrix,
+            chroma_444: initial_policy.office_chroma_444 && !initial_policy.game,
         };
 
         let (frames, mut rx) = mpsc::channel(queue_slots(MAX_FPS));
         let gate = Arc::new(Mutex::new(Gate::new(max_fps)));
+        let token = gate.lock().unwrap().epoch;
         let tracker = {
             let mut g = gate.lock().unwrap();
             g.recovery = control;
+            g.status_notify = Some((token, status_tx.clone()));
             if let Some(rtt) = selected_path_rtt(&conn) {
                 g.rate = rate::Rate::new(START_BPS, rtt.as_millis() as u64);
             }
-            g.set_policy(req.policy.unwrap_or_default());
+            g.set_policy(initial_policy);
             g.publish_rate();
             g.tracker.clone()
         };
-        let token = gate.lock().unwrap().epoch;
         let sink = VideoSink {
             frames,
             gate: gate.clone(),
@@ -1694,11 +1856,26 @@ impl ActiveVideoStream {
                     }
                 }
                 let queued_us = at.elapsed().as_micros() as u64;
-                let at = if yielded { Instant::now() } else { busy.map_or(at, |b| at.max(b)) };
+                let at = if yielded {
+                    Instant::now()
+                } else {
+                    busy.map_or(at, |b| at.max(b))
+                };
                 if yielded {
                     busy = Some(at);
                 }
-                let (target_bps, software, chain, base_ms, media, at, period, fps, pace_limit, (single, measured)) = {
+                let (
+                    target_bps,
+                    software,
+                    chain,
+                    base_ms,
+                    media,
+                    at,
+                    period,
+                    fps,
+                    pace_limit,
+                    (single, measured),
+                ) = {
                     let mut g = lock_gate(&shared, "prepare");
                     if yielded {
                         g.set_paced_media(false);
@@ -1826,7 +2003,8 @@ impl ActiveVideoStream {
                     delta_send_budget(budget, period, bytes, pace, recovery && media)
                 };
                 // The next pictures would overflow the queue behind this one.
-                paced_media |= !is_key && recovery && bytes > burst_queue_bytes(fps, pace, Duration::ZERO);
+                paced_media |=
+                    !is_key && recovery && bytes > burst_queue_bytes(fps, pace, Duration::ZERO);
 
                 let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
                 let (probe, sample) = {
@@ -1884,13 +2062,15 @@ impl ActiveVideoStream {
                     )
                 };
 
-                let end = Instant::now();
-                tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
-                    attempted = outcome.is_some(), "send_return");
-                let mut g = lock_gate(&shared, "send_return");
-                g.active_send_cancel = None;
-                g.set_paced_media(false);
-                let send_us = start.elapsed().as_micros() as u64;
+                let (end, send_us, mut g) = finish_send(
+                    &shared,
+                    epoch,
+                    seq,
+                    queue_us,
+                    is_key,
+                    outcome.is_some(),
+                    start,
+                );
                 if send_us > g.stats.send_max_us {
                     g.stats.send_max_us = send_us;
                     g.stats.send_peak_seq = seq;
@@ -1957,7 +2137,8 @@ impl ActiveVideoStream {
                             // ACK age starts at enqueue. Discount only deliberate
                             // inter-chunk pacing, never opening, queueing or stalls.
                             let paced = frame.annex_b.len().saturating_sub(chunk_bytes);
-                            let pacing = Duration::from_micros(paced as u64 * 8_000_000 / u64::from(pace));
+                            let pacing =
+                                Duration::from_micros(paced as u64 * 8_000_000 / u64::from(pace));
                             // Never credit a failed write or time beyond the actual send.
                             busy = Some((start + pacing).min(end));
                             let planned = pacing.as_millis() as u64;
@@ -2174,6 +2355,34 @@ impl ActiveVideoStream {
         g.stats.inject_max_us = g.stats.inject_max_us.max(elapsed.as_micros() as u64);
     }
 
+    pub(crate) fn preview_control(&self) -> Option<Arc<RecoveryControl>> {
+        self.gate.lock().unwrap().recovery.clone()
+    }
+
+    pub(crate) fn pause_preview(&self) {
+        self.gate.lock().unwrap().pause_preview();
+    }
+
+    /// Check again when the message leaves the priority queue. Never attach
+    /// a field to an earlier generation, or while video is held for repair.
+    pub(crate) fn attach_preview(&self, health: &mut VideoHealth, allowed: bool) {
+        let Some(control) = self.preview_control() else {return};
+        let generation = if allowed {
+            preview_generation(&self.gate, health, DESKTOP_MATCHES)
+        } else {
+            None
+        };
+        if let Some(field) = control.preview.report(generation.is_some()) {
+            if generation.is_some()
+                && preview_generation(&self.gate, health, DESKTOP_MATCHES) == generation
+            {
+                health.preview = Some(field);
+            } else {
+                control.preview.clear();
+            }
+        }
+    }
+
     pub fn take_trace(&self) -> Option<Vec<VideoTrace>> {
         self.gate.lock().unwrap().trace.take()
     }
@@ -2190,8 +2399,13 @@ impl ActiveVideoStream {
             && g.capture_alive.elapsed() < LEASE;
         let health = VideoHealth {
             repair: g.repair.is_some_and(|r| r.plan == Recovery::Normal),
-            input_epoch: if independent && current { g.input_epoch } else { None },
-            ordinary: if current { g.ordinary } else { None },
+            input_epoch: if independent && current {
+                g.input_epoch
+            } else {
+                None
+            },
+            ordinary: if current { g.reported_ordinary() } else { None },
+            preview: None,
             epoch: g.epoch,
             latest: g.sent.back().copied(),
             window: g.window(),
@@ -2203,9 +2417,16 @@ impl ActiveVideoStream {
         health
     }
 
+    pub fn set_video_pressure(&self, pressure: crate::file_transfer::VideoQueuePressure) {
+        self.gate.lock().unwrap().video_pressure = Some(pressure);
+    }
+
     pub fn stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             if let Ok(mut g) = self.gate.lock() {
+                if let Some(pressure) = &g.video_pressure {
+                    pressure.set_video_inactive();
+                }
                 if g.desktop_id.is_some() {
                     g.bind(None);
                 } else {
@@ -2256,7 +2477,8 @@ mod tests {
         let mut g = Gate::new(60);
         g.rate.set_format(START_BPS, 160_000_000);
         g.rate.target = 100_000_000;
-        g.rate.stalled(Instant::now(), 140_000, Duration::from_millis(70));
+        g.rate
+            .stalled(Instant::now(), 140_000, Duration::from_millis(70));
         g.congestion("full");
         assert_eq!(g.rate.effective(), 60_000_000);
     }
@@ -2671,6 +2893,18 @@ mod tests {
             (EncoderTier::Amf, VideoCodec::Hevc, true),
             (EncoderTier::MediaFoundationHw, VideoCodec::Hevc, true),
         ] {
+            assert!(sink.push(StreamPipelineEvent::EncoderDiagnostics {
+                stream_id: 0,
+                diagnostics: deskpane_protocol::VideoEncoderDiagnostics {
+                    backend: Some(tier.name().into()),
+                    preference: "auto".into(),
+                    pixel_format: "nv12".into(),
+                    fallback_used: false,
+                    recovery_retry_used: false,
+                    last_failure: None,
+                    attempts: vec![],
+                },
+            }));
             assert!(sink.push(StreamPipelineEvent::Started {
                 stream_id: 0,
                 codec,
@@ -2679,6 +2913,15 @@ mod tests {
                 height: 2160,
                 fps: 60,
             }));
+            assert_eq!(
+                gate.lock()
+                    .unwrap()
+                    .format
+                    .as_ref()
+                    .and_then(|f| f.encoder_diagnostics.as_ref())
+                    .and_then(|d| d.backend.as_deref()),
+                Some(tier.name())
+            );
             assert_eq!(ctrl.game_delta_limit.load(Ordering::Acquire) != 0, enabled);
         }
         for (game, mbps, max) in [(false, 12, 0), (true, 45, 1_048_560), (true, 12, 284_984)] {
@@ -3024,10 +3267,16 @@ mod tests {
         let scene = 354_000;
         let window = |target| flight_limits(target, Duration::from_millis(1), frame, false).0;
         assert!(window(45_000_000) < scene);
-        assert_eq!(lone_delta_window(window(45_000_000), scene, 108_000_000), scene);
+        assert_eq!(
+            lone_delta_window(window(45_000_000), scene, 108_000_000),
+            scene
+        );
         // The window for ordinary frames stays, and so does the deadline.
         assert_eq!(lone_delta_window(1_000_000, scene, 108_000_000), 1_000_000);
-        assert_eq!(lone_delta_window(window(12_000_000), scene, 19_200_000), window(12_000_000));
+        assert_eq!(
+            lone_delta_window(window(12_000_000), scene, 19_200_000),
+            window(12_000_000)
+        );
         assert_eq!(lone_delta_window(0, 315_000, 24_000_000), 315_000);
         assert_eq!(lone_delta_window(0, 315_001, 24_000_000), 0);
     }
@@ -3174,6 +3423,7 @@ mod tests {
             game: false,
             max_mbps: None,
             max_fps: Some(requested),
+            ..Default::default()
         });
         assert!(ctrl.media.load(Ordering::Acquire));
         cadence.set_game(!ctrl.media.load(Ordering::Acquire));
@@ -3295,7 +3545,38 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_desktop_is_only_reported_for_the_bound_desktop() {
+    fn pausing_a_preview_fences_readback_without_resetting_live_video() {
+        let mut gate = Gate::new(60);
+        let control = Arc::new(RecoveryControl::default());
+        gate.recovery = Some(control.clone());
+        gate.bind(Some(1));
+        gate.sent.push_back(7);
+        let ack = VideoPresented { epoch: gate.epoch, seq: 7 };
+        gate.ack(ack);
+        assert!(gate.preview_presented);
+        let preview = &control.preview;
+        preview.enable(Arc::new(|| true));
+        let sample = |shade| crate::preview::frost_bgra(128, 80, 512, &vec![shade; 512 * 80]);
+        assert!(preview.report(true).is_none());
+        preview.sample(preview.begin().unwrap(), || {
+            gate.pause_preview();
+            assert!(!gate.preview_presented);
+            assert!(gate.permits(Some(ack.epoch)));
+            assert!(preview.begin().is_none());
+            gate.ack(VideoPresented { seq: 8, ..ack });
+            assert!(!gate.preview_presented);
+            gate.ack(ack);
+            assert!(gate.preview_presented);
+            assert!(preview.report(true).is_none());
+            sample(51)
+        });
+        assert!(preview.report(true).is_none());
+        preview.sample(preview.begin().unwrap(), || sample(102));
+        assert_eq!(preview.report(true), sample(102));
+    }
+
+    #[test]
+    fn desktop_identity_never_authorizes_a_preview() {
         use deskpane_media_win::pipeline::AcquireSample;
         let gate = Arc::new(Mutex::new(Gate::new(60)));
         let (frames, _rx) = mpsc::channel(2);
@@ -3323,13 +3604,13 @@ mod tests {
                 target_bps: 1,
                 rate: (false, None),
             });
-            gate.lock().unwrap().ordinary
+            gate.lock().unwrap().reported_ordinary()
         };
         assert_eq!(gate.lock().unwrap().ordinary, None);
-        assert_eq!(poll(1, Some(true)), Some(true));
+        assert_eq!(poll(1, Some(true)), None);
         assert_eq!(poll(1, Some(false)), Some(false)); // Masked content.
         assert_eq!(poll(2, Some(false)), Some(false)); // Lock screen.
-        assert_eq!(poll(1, Some(true)), Some(true));
+        assert_eq!(poll(1, Some(true)), None);
         gate.lock().unwrap().bind(None);
         assert_eq!(gate.lock().unwrap().ordinary, None);
         assert_eq!(poll(1, None), None); // Unknown is never a promise.
@@ -3527,5 +3808,114 @@ mod tests {
         assert!(g.permits(Some(g.epoch)));
         g.capture_alive -= LEASE;
         assert!(!g.permits(Some(g.epoch)));
+    }
+
+    #[test]
+    fn office_chroma_444_follows_scene_and_reports_fallback_reasons() {
+        let (frames, _rx) = mpsc::channel(4);
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+        let ctrl = Arc::new(RecoveryControl::default());
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        {
+            let mut g = gate.lock().unwrap();
+            g.recovery = Some(ctrl.clone());
+            g.status_notify = Some((1, status_tx.clone()));
+            // Office mode with 4:4:4 requested sets want_chroma_444 = true.
+            g.set_policy(VideoPolicy {
+                game: false,
+                office_chroma_444: true,
+                ..Default::default()
+            });
+            assert!(ctrl.want_chroma_444.load(Ordering::Acquire));
+        }
+        let sink = VideoSink {
+            frames,
+            gate: gate.clone(),
+            status: status_tx,
+            token: 1,
+            release: None,
+        };
+        let diagnostics = |format: &str| StreamPipelineEvent::EncoderDiagnostics {
+            stream_id: 0,
+            diagnostics: deskpane_protocol::VideoEncoderDiagnostics {
+                backend: Some("NVENC".into()),
+                preference: "auto".into(),
+                pixel_format: format.into(),
+                fallback_used: false,
+                recovery_retry_used: false,
+                last_failure: None,
+                attempts: vec![],
+            },
+        };
+        assert!(sink.push(diagnostics("ayuv")));
+        // Pipeline reports active 4:4:4 then Started.
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv444,
+            reason: None,
+        }));
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+        }));
+        let epoch_444 = {
+            let g = gate.lock().unwrap();
+            let fmt = g.format.as_ref().unwrap();
+            assert_eq!(fmt.encoder_diagnostics.as_ref().unwrap().pixel_format, "ayuv");
+            assert_eq!(fmt.chroma, Some(VideoChroma::Yuv444));
+            assert_eq!(fmt.chroma_reason, None);
+            g.epoch
+        };
+
+        // Entering Game mode immediately clears want_chroma_444 and, once pipeline
+        // switches to 4:2:0, invalidates the old epoch and reports deskpane:chroma_game_mode.
+        {
+            let mut g = gate.lock().unwrap();
+            let mut game_policy = g.policy;
+            game_policy.game = true;
+            g.set_policy(game_policy);
+            assert!(!ctrl.want_chroma_444.load(Ordering::Acquire));
+        }
+        assert!(sink.push(diagnostics("nv12")));
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv420,
+            reason: None,
+        }));
+        {
+            let g = gate.lock().unwrap();
+            assert_ne!(g.epoch, epoch_444);
+            let fmt = g.format.as_ref().unwrap();
+            assert_eq!(fmt.chroma, Some(VideoChroma::Yuv420));
+            assert_eq!(fmt.chroma_reason.as_deref(), Some("deskpane:chroma_game_mode"));
+        }
+
+        // Returning to Office when the encoder fails 4:4:4 reports the pipeline fallback reason.
+        {
+            let mut g = gate.lock().unwrap();
+            let mut office_policy = g.policy;
+            office_policy.game = false;
+            g.set_policy(office_policy);
+            assert!(ctrl.want_chroma_444.load(Ordering::Acquire));
+        }
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv420,
+            reason: Some("deskpane:chroma_encoder_unsupported".into()),
+        }));
+        let last_status = std::iter::from_fn(|| status_rx.try_recv().ok())
+            .last()
+            .unwrap()
+            .1;
+        assert_eq!(last_status.encoder_diagnostics.as_ref().unwrap().pixel_format, "nv12");
+        assert_eq!(last_status.chroma, Some(VideoChroma::Yuv420));
+        assert_eq!(
+            last_status.chroma_reason.as_deref(),
+            Some("deskpane:chroma_encoder_unsupported")
+        );
     }
 }

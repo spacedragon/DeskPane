@@ -90,6 +90,7 @@ fn fixture(id: &str) -> (tempfile::TempDir, HostRuntime) {
         gamepad_enabled: false,
         gamepad_revision: 0,
         terminal_enabled: false,
+        file_transfer_enabled: false,
     });
     store.save_state(&state).unwrap();
     (

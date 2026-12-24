@@ -36,6 +36,9 @@ pub enum HostControlCommand {
     RefreshDisplays,
     /// Saved terminal permissions changed. Open terminals check them again.
     TerminalAccessChanged,
+    /// Saved file transfer permissions changed. Active file transfers and file clipboard recheck.
+    FileTransferAccessChanged { client_id: String, enabled: bool },
+    ClipboardPolicyChanged,
 }
 
 /// Public connection hints only. Never publish authentication tokens here.
@@ -116,6 +119,7 @@ mod control_notice_tests {
                 gamepad_enabled: false,
                 gamepad_revision: 0,
                 terminal_enabled: false,
+                file_transfer_enabled: false,
                 paired_at_unix: 1,
             });
             store.save_state(&state).unwrap();
@@ -170,6 +174,35 @@ mod control_notice_tests {
             let visit = slot.as_ref().unwrap();
             (visit.controlled_since.is_some(), visit.acquisition)
         }
+    }
+
+    #[tokio::test]
+    async fn preview_requires_both_saved_and_in_memory_permission() {
+        let visit = Visit::start(Capabilities::default()).await;
+        let host = &visit.runtime;
+        let hello = Hello {
+            client_id: "visitor".into(),
+            client_name: "Visitor".into(),
+            auth_token: "token".into(),
+            capabilities: Capabilities::default(),
+            session: None,
+        };
+        assert!(host.preview_pairing(&hello));
+        host.set_control_enabled(false).await.unwrap();
+        assert!(!host.preview_pairing(&hello));
+        host.set_control_enabled(true).await.unwrap();
+        assert!(host.preview_pairing(&hello));
+        let saved = host.store.read_state().unwrap();
+        let mut other = saved.clone();
+        other.paired_clients[0].auth_token = "repaired".into();
+        host.store.save_state(&other).unwrap();
+        assert!(!host.preview_pairing(&hello));
+        host.store.save_state(&saved).unwrap();
+        assert!(host.revoke_client("visitor").await.unwrap());
+        assert!(!host.preview_pairing(&hello));
+        // A failed withdrawal write may leave old credentials on disk.
+        host.store.save_state(&saved).unwrap();
+        assert!(!host.preview_pairing(&hello));
     }
 
     fn reporting() -> [Capabilities; 2] {
@@ -265,6 +298,8 @@ pub struct HostRuntime {
     pub service_clipboard: Option<crate::service_clipboard::ServiceClipboard>,
     pub addresses: tokio::sync::watch::Sender<HostAddresses>,
     pub video_stream_provider: Option<Arc<dyn VideoStreamProvider>>,
+    /// Test override for probed Host HEVC 4:4:4 support (`None` runs the real local probe).
+    pub office_chroma_444_override: Option<bool>,
     pub scene_source: Option<fn() -> Result<crate::scene::Source, String>>,
     pub audio_stream_provider: Option<Arc<dyn AudioStreamProvider>>,
     /// Service only: the dedicated display of the visitor with control.
@@ -279,6 +314,13 @@ pub struct HostRuntime {
     #[cfg(target_os = "linux")]
     pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,
+    #[cfg(windows)]
+    pub(crate) service_file_user: bool,
+    pub file_transfers: crate::file_transfer::FileTransferRegistry,
+    pub file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore,
+    pub video_pressure: crate::file_transfer::VideoQueuePressure,
+    /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
+    pub file_transfer_root: Option<std::path::PathBuf>,
 }
 
 impl HostRuntime {
@@ -310,6 +352,7 @@ impl HostRuntime {
             service_clipboard: None,
             addresses: tokio::sync::watch::channel(HostAddresses::default()).0,
             video_stream_provider: default_video_stream_provider(),
+            office_chroma_444_override: None,
             #[cfg(windows)]
             scene_source: Some(crate::scene::source),
             #[cfg(not(windows))]
@@ -327,7 +370,21 @@ impl HostRuntime {
             terminals: crate::terminal::TerminalRegistry::new(Duration::from_millis(
                 deskpane_protocol::TERMINAL_RETENTION_MS,
             )),
+            #[cfg(windows)]
+            service_file_user: false,
+            file_transfers: crate::file_transfer::FileTransferRegistry::new(),
+            file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
+            video_pressure: crate::file_transfer::VideoQueuePressure::new(),
+            file_transfer_root: None,
         }
+    }
+
+    pub fn supports_office_chroma_444(&self) -> bool {
+        if let Some(override_val) = self.office_chroma_444_override {
+            return override_val;
+        }
+        static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBED.get_or_init(deskpane_media_win::probe_hevc_444_support)
     }
 
     pub async fn start_pairing_window(&self, code: Option<String>, ttl: Duration) -> String {
@@ -383,6 +440,27 @@ impl HostRuntime {
         self.withdraw(&mut st, withdrawal).map(|()| true)
     }
 
+    /// File transfer permission is granted per paired device on the Host, and is
+    /// separate from pairing. Returns whether the device is paired.
+    pub async fn set_file_transfer_enabled(
+        &self,
+        client_id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let mut st = self.state.lock().await;
+        let refreshed = self.refresh_state(&mut st);
+        let Some(device) = Credential::of(&st, client_id) else {
+            return refreshed.map(|()| false);
+        };
+        let withdrawal = Withdrawal::FileTransfer(device.clone());
+        if enabled {
+            return self.grant(&mut st, withdrawal, |latest| {
+                device.find(latest).map(|c| c.file_transfer_enabled = true)
+            });
+        }
+        self.withdraw(&mut st, withdrawal).map(|()| true)
+    }
+
     pub async fn set_gamepad_enabled(
         &self,
         client_id: &str,
@@ -426,6 +504,26 @@ impl HostRuntime {
         self.withdraw(&mut st, withdrawal).map(|()| true)
     }
 
+    /// Check both the saved pairing and any unsaved withdrawal. Never
+    /// create a missing state file or wait for the policy lock on the capture thread.
+    fn preview_allowed(&self, hello: &deskpane_protocol::Hello) -> bool {
+        #[cfg(windows)]
+        if !deskpane_media_win::preview::unlocked() {
+            return false;
+        }
+        if self.panel_closed.as_ref().is_some_and(|closed| *closed.borrow()) {
+            return false;
+        }
+        self.preview_pairing(hello)
+    }
+
+    fn preview_pairing(&self, hello: &deskpane_protocol::Hello) -> bool {
+        let Ok(mut saved) = self.store.read_state() else { return false };
+        let Ok(mut state) = self.state.try_lock() else {return false};
+        state.control_enabled && saved.control_enabled
+            && paired(&mut state, hello).is_some() && paired(&mut saved, hello).is_some()
+    }
+
     /// Checked when a terminal opens or resumes and again whenever pairing,
     /// permission or the remote control switch changes.
     pub(crate) async fn authorize_terminal(
@@ -460,6 +558,56 @@ impl HostRuntime {
             ));
         }
         Ok(())
+    }
+
+    /// Checked when a file transfer session opens and whenever pairing,
+    /// file transfer permission, or the remote control switch changes.
+    pub(crate) async fn authorize_file_transfer(
+        &self,
+        hello: &deskpane_protocol::Hello,
+    ) -> Result<(), crate::file_transfer::Rejection> {
+        let st = self.state.lock().await;
+        if self.panel_closed.as_ref().is_some_and(|closed| *closed.borrow()) {
+            return Err((ErrorCode::ControlDisabled, "Host panel closed".into()));
+        }
+        let client = st
+            .paired_clients
+            .iter()
+            .find(|c| c.client_id == hello.client_id)
+            .filter(|c| constant_time_eq(c.auth_token.as_bytes(), hello.auth_token.as_bytes()))
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Unauthorized,
+                    session_diagnostic("deskpane:invalid_token", hello.capabilities.diagnostic_ids).into(),
+                )
+            })?;
+        if !st.control_enabled {
+            return Err((
+                ErrorCode::ControlDisabled,
+                "remote control is paused on this Host".into(),
+            ));
+        }
+        if !client.file_transfer_enabled {
+            return Err((
+                ErrorCode::FileTransferPermissionDenied,
+                "file transfer permission has not been granted to this device on the Host".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn file_clipboard_allowed(&self, hello: &deskpane_protocol::Hello) -> bool {
+        self.file_clipboard_generation(hello).await != 0
+    }
+
+    pub(crate) async fn file_clipboard_generation(&self, hello: &deskpane_protocol::Hello) -> u64 {
+        let mut state = self.state.lock().await;
+        if !state.control_enabled || state.clipboard_blocked
+            || !paired(&mut state, hello).is_some_and(|c| c.clipboard_enabled && c.file_transfer_enabled)
+        {
+            return 0;
+        }
+        self.service_clipboard.as_ref().map_or(1, |b| b.generation())
     }
 
     pub async fn set_control_enabled(&self, enabled: bool) -> Result<(), String> {
@@ -635,16 +783,19 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
             handle_pairing(&mut stream, runtime, req).await;
         }
         MessageBody::Hello(hello) => {
-            let terminal = matches!(
+            let independent_session = matches!(
                 hello.session,
-                Some(deskpane_protocol::SessionRequest::Terminal { .. })
+                Some(
+                    deskpane_protocol::SessionRequest::Terminal { .. }
+                        | deskpane_protocol::SessionRequest::FileTransfer { .. }
+                )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
             // Drop the whole session future, even during a blocked write. The
             // slot guard releases held input and stops both media streams.
             tokio::select! {
                 biased;
-                _ = stop.changed(), if !terminal => (),
+                _ = stop.changed(), if !independent_session => (),
                 _ = handle_control_session(&mut stream, runtime, hello, iroh_conn, route_ticket, disconnect) => (),
             }
         }
@@ -899,6 +1050,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             gamepad_enabled: false,
             gamepad_revision: 0,
             terminal_enabled: false,
+            file_transfer_enabled: false,
             paired_at_unix: now_unix_secs(),
         };
         // Replacing a credential ends the sessions that used the old one.
@@ -963,19 +1115,21 @@ async fn handle_control_session<S>(
     let verified = {
         let mut st = runtime.state.lock().await;
         let refreshed = runtime.refresh_state(&mut st);
-        let clipboard_enabled = paired(&mut st, &hello).map(|c| c.clipboard_enabled);
-        match (refreshed, clipboard_enabled) {
+        let client_flags =
+            paired(&mut st, &hello).map(|c| (c.clipboard_enabled, c.file_transfer_enabled));
+        match (refreshed, client_flags) {
             (Err(e), _) => {
                 tracing::warn!("cannot read the saved pairings: {e}");
                 Err("deskpane:pairing_verification_failed")
             }
             (Ok(()), None) => Err("deskpane:invalid_token"),
-            (Ok(()), Some(clipboard_enabled)) => Ok((
+            (Ok(()), Some((clipboard_enabled, file_transfer_enabled))) => Ok((
                 runtime.control_tx.subscribe(),
                 st.host_id.clone(),
                 st.host_name.clone(),
                 st.control_enabled,
                 clipboard_enabled,
+                file_transfer_enabled,
                 st.selected_display_id.clone(),
             )),
         }
@@ -986,6 +1140,7 @@ async fn handle_control_session<S>(
         host_name,
         mut host_control_enabled,
         mut clipboard_enabled,
+        mut file_transfer_enabled,
         preferred_display_id,
     ) = match verified {
         Ok(verified) => verified,
@@ -1013,6 +1168,22 @@ async fn handle_control_session<S>(
             runtime,
             hello,
             crate::terminal::TerminalOpen { cols, rows, resume },
+            control_rx,
+        )
+        .await;
+        return;
+    }
+
+    // Independent file transfer sessions never take the desktop control slot or
+    // initialize displays, capture, audio, input injection, or desktop clipboard.
+    if let Some(deskpane_protocol::SessionRequest::FileTransfer { root_hint }) =
+        hello.session.clone()
+    {
+        crate::file_transfer::handle_file_transfer_session(
+            stream,
+            runtime,
+            hello,
+            root_hint,
             control_rx,
         )
         .await;
@@ -1104,6 +1275,7 @@ async fn handle_control_session<S>(
             if let Some(bridge) = &self.runtime.service_clipboard {
                 bridge.requested(false);
             }
+            self.runtime.file_clipboard_offers.clear_all();
             if let Some(claim) = self.gamepad {
                 self.runtime.gamepad.lock().unwrap().release(claim);
             }
@@ -1219,6 +1391,9 @@ async fn handle_control_session<S>(
     let visibility = hello.capabilities.video_visibility && supports_video_stream;
     let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
     let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    let office_chroma_444 = hello.capabilities.office_chroma_444
+        && video_policy
+        && runtime.supports_office_chroma_444();
     let pcm =
         hello.capabilities.pcm_s16le && hello.capabilities.audio_stream && supports_audio_stream;
     let host_scene =
@@ -1248,6 +1423,20 @@ async fn handle_control_session<S>(
             _ => None,
         }
     };
+    clipboard_enabled &= supports_clipboard;
+    if let Some(bridge) = bridge {
+        bridge.requested(clipboard_enabled);
+    }
+    let file_state = hello.capabilities.file_clipboard_state && hello.capabilities.clipboard_text
+        && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
+        && supports_clipboard && supports_desktop_input && file_transfer_enabled;
+    // Legacy clients interpret capability alone as permission. Only advertise
+    // to them if access is already effective, and withdraw on first loss.
+    let legacy_files = hello.capabilities.file_clipboard && supports_clipboard
+        && !hello.capabilities.control_state && !hello.capabilities.desktop_input
+        && clipboard_enabled && file_transfer_enabled && host_control_enabled
+        && runtime.file_clipboard_allowed(&hello).await;
+    let frosted_preview = hello.capabilities.frosted_preview && independent && supports_hevc_recovery;
     let negotiated_caps = Capabilities {
         gamepad: slot_guard.gamepad.is_some(),
         app_scene: preferences.is_some(),
@@ -1263,19 +1452,19 @@ async fn handle_control_session<S>(
         video_stream: hello.capabilities.video_stream && supports_video_stream,
         audio_stream: hello.capabilities.audio_stream && supports_audio_stream,
         video_visibility: visibility,
+        frosted_preview,
         hevc_recovery: supports_hevc_recovery && independent,
         desktop_input: independent,
         gpui_bt601_surface: hello.capabilities.gpui_bt601_surface && supports_video_stream,
         terminal: false,
         diagnostic_ids,
         control_state: false,
+        office_chroma_444,
         virtual_display: virtual_display.is_some(),
+        file_transfer: false,
+        file_clipboard: file_state || legacy_files,
+        file_clipboard_state: file_state,
     };
-
-    clipboard_enabled &= supports_clipboard;
-    if let Some(bridge) = bridge {
-        bridge.requested(clipboard_enabled);
-    }
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),
         host_id: host_id.clone(),
@@ -1291,6 +1480,7 @@ async fn handle_control_session<S>(
             .and_then(|id| displays.iter().find(|d| d.id == id).cloned()),
         displays: displays.clone(),
         terminal: None,
+        file_transfer: None,
     }));
 
     if write_message(stream, &welcome).await.is_err() {
@@ -1306,6 +1496,13 @@ async fn handle_control_session<S>(
 
     let mut clipboard = ClipboardCoordinator::default();
     clipboard.reset_for_new_session();
+    let mut file_clipboard = crate::file_transfer::FileClipboardCoordinator::default();
+    let client_supports_file_clipboard = hello.capabilities.file_clipboard || file_state;
+    let mut file_revision = 0u64;
+    let mut file_generation = 0;
+    let mut confirmed_revision = Some(0);
+    let mut check_files = true;
+    let mut legacy_active = legacy_files && !file_state;
     let mut outbound = PrioritizedOutboundQueue::default();
     let (video_status_tx, mut video_status_rx) = mpsc::unbounded_channel();
     let mut pcm_address = None;
@@ -1368,6 +1565,7 @@ async fn handle_control_session<S>(
     let mut last_activity = Instant::now();
 
     let mut clipboard_rx = desktop.subscribe_clipboard_changes();
+    let mut clipboard_files_rx: Option<broadcast::Receiver<Vec<std::path::PathBuf>>> = None;
     let mut managed_rx = bridge.map(|b| b.subscribe());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut display_poll = tokio::time::interval(Duration::from_secs(2));
@@ -1423,8 +1621,63 @@ async fn handle_control_session<S>(
     tokio::pin!(next);
 
     loop {
+        let queued_generation = file_generation;
+        if check_files && (file_state || legacy_active) {
+            check_files = false;
+            let generation = if host_control_enabled && clipboard_enabled && file_transfer_enabled
+                && control_confirmed && client_control_active && !control_paused_for_display_change
+            {
+                runtime.file_clipboard_generation(&hello).await
+            } else {
+                0
+            };
+            if generation != file_generation || Some(file_revision) != confirmed_revision {
+                file_clipboard.clear();
+                runtime.file_clipboard_offers.clear_client(&hello.client_id);
+                clipboard_files_rx = if generation != 0 {
+                    desktop.subscribe_clipboard_file_changes()
+                } else {
+                    None
+                };
+                if file_state {
+                    outbound.push(WireMessage::v1(MessageBody::FileClipboardState {
+                        revision: file_revision,
+                        enabled: generation != 0,
+                    }));
+                } else if file_generation != 0 {
+                    legacy_active = false;
+                    clipboard_files_rx = None;
+                    outbound.push(WireMessage::v1(MessageBody::FileClipboardAck(
+                        deskpane_protocol::FileClipboardAck {
+                            update_id: String::new(),
+                            host_seq: file_clipboard.current_seq(),
+                            applied: false,
+                            reason: Some("file_transfer_revoked".into()),
+                        },
+                    )));
+                }
+                confirmed_revision = Some(file_revision);
+                file_generation = generation;
+            }
+        }
         // Drain prioritized outbound messages first.
-        while let Some(msg) = outbound.pop() {
+        while let Some(mut msg) = outbound.pop() {
+            // Metadata collection may have spanned a relay or policy change.
+            if matches!(msg.body, MessageBody::FileClipboardUpdate(_))
+                && (file_generation == 0 || file_generation != queued_generation
+                    || runtime.file_clipboard_generation(&hello).await != file_generation)
+            {
+                runtime.file_clipboard_offers.clear_client(&hello.client_id);
+                continue;
+            }
+            if let (MessageBody::VideoHealth(health), Some(video)) = (&mut msg.body, &slot_guard.active_video) {
+                if frosted_preview {
+                    // View only still authorizes watching the session. Input
+                    // ownership cannot grant or renew a picture by itself.
+                    video.attach_preview(health, host_control_enabled && network_selected
+                        && !control_paused_for_display_change && control_rx.is_empty());
+                }
+            }
             if let Err(e) = write_message(&mut writer, &msg).await {
                 tracing::info!("session write failed: {e}");
                 slot_guard.release_input();
@@ -1508,6 +1761,13 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ControlState(state) => {
+                                check_files = true;
+                                if file_state { file_revision += 1; }
+                                if !state.active && matches!(state.reason.as_str(), "signal_lost" | "awaiting_picture") {
+                                    if let Some(video) = &slot_guard.active_video {
+                                        video.pause_preview();
+                                    }
+                                }
                                 // A picture that stops takes no control away,
                                 // and gives a watching visitor none.
                                 // One who took control before there is a
@@ -1599,6 +1859,8 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ClipboardToggle(toggle) if supports_clipboard => {
+                                check_files = true;
+                                if file_state { file_revision += 1; }
                                 let saved = runtime
                                     .set_clipboard_enabled(&hello.client_id, &hello.auth_token, toggle.enabled)
                                     .await;
@@ -1626,6 +1888,15 @@ async fn handle_control_session<S>(
                                 outbound.push(WireMessage::v1(MessageBody::ClipboardAck(ack)));
                             }
                             MessageBody::ClipboardAck(_) => {}
+                            MessageBody::FileClipboardUpdate(update) if client_supports_file_clipboard => {
+                                check_files = true;
+                                let authorized = (file_state || legacy_active)
+                                    && file_generation != 0
+                                    && runtime.file_clipboard_generation(&hello).await == file_generation;
+                                let ack = file_clipboard.handle_remote_update(&update, authorized);
+                                outbound.push(WireMessage::v1(MessageBody::FileClipboardAck(ack)));
+                            }
+                            MessageBody::FileClipboardAck(_) => {}
                             MessageBody::SetAppScene(request) if preferences.is_some() => {
                                 let display = slot_guard.active_video.as_ref().and_then(|video| displays.iter().find(|d| d.id == video.display_id));
                                 let sample = scene_read.as_ref().map(|read| read()).unwrap_or_default();
@@ -1652,6 +1923,9 @@ async fn handle_control_session<S>(
                                 if host_scene {
                                     policy.game = detector.current == deskpane_protocol::Scene::Game;
                                 }
+                                if !office_chroma_444 {
+                                    policy.office_chroma_444 = false;
+                                }
                                 if video_policy && policy.valid() {
                                     if let Some(video) = slot_guard.active_video.as_ref() {
                                         video.set_policy(policy);
@@ -1660,6 +1934,11 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::StartStream(mut req) => {
                                 if !video_policy { req.policy = None; }
+                                if !office_chroma_444 {
+                                    if let Some(policy) = req.policy.as_mut() {
+                                        policy.office_chroma_444 = false;
+                                    }
+                                }
                                 if matches!(req.target, CaptureTarget::Window { .. }) {
                                     outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(
                                         VideoStreamStatus {
@@ -1673,6 +1952,9 @@ async fn handle_control_session<S>(
                                             reason: Some(
                                                 diagnostic("deskpane:single_window_unsupported"),
                                             ),
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                     outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -1702,6 +1984,9 @@ async fn handle_control_session<S>(
                                             height: None,
                                             fps: None,
                                             reason: None,
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                     match ActiveVideoStream::start(
@@ -1725,6 +2010,17 @@ async fn handle_control_session<S>(
                                                 reported = None;
                                             }
                                             active.set_pcm(slot_guard.active_audio.as_ref().is_some_and(|a| a.pcm));
+                                            active.set_video_pressure(runtime.video_pressure.clone());
+                                            if frosted_preview {
+                                                if let Some(control) = active.preview_control() {
+                                                    let runtime = Arc::downgrade(&runtime);
+                                                    let hello = hello.clone();
+                                                    control.preview.enable(Arc::new(move || {
+                                                        let Some(runtime) = runtime.upgrade() else {return false};
+                                                        runtime.preview_allowed(&hello)
+                                                    }));
+                                                }
+                                            }
                                             slot_guard.active_video = Some(active);
                                         }
                                         Err(reason) => {
@@ -1742,6 +2038,9 @@ async fn handle_control_session<S>(
                                                     height: None,
                                                     fps: None,
                                                     reason: None,
+                                                    chroma: None,
+                                                    chroma_reason: None,
+                                                    encoder_diagnostics: None,
                                                 }),
                                             ));
                                         }
@@ -1764,6 +2063,9 @@ async fn handle_control_session<S>(
                                             height: None,
                                             fps: None,
                                             reason: Some(diagnostic(reason)),
+                                            chroma: None,
+                                            chroma_reason: None,
+                                            encoder_diagnostics: None,
                                         },
                                     )));
                                 }
@@ -1795,6 +2097,9 @@ async fn handle_control_session<S>(
                                         height: None,
                                         fps: None,
                                         reason: Some("stopped_by_client".into()),
+                                        chroma: None,
+                                        chroma_reason: None,
+                                        encoder_diagnostics: None,
                                     },
                                 )));
                             }
@@ -1969,15 +2274,20 @@ async fn handle_control_session<S>(
                     }
                 }
             }
-            Some((token, status)) = video_status_rx.recv() => {
+            Some((token, mut status)) = video_status_rx.recv() => {
                 let Some(video) = &slot_guard.active_video else {continue};
                 if video.token != token {continue;}
+                if let Some(reason) = status.chroma_reason.take() {
+                    status.chroma_reason = Some(
+                        deskpane_i18n::session_diagnostic(&reason, diagnostic_ids).to_owned(),
+                    );
+                }
                 let health = video.health(independent);
                 if (independent && health.input_epoch.is_none()) || (!independent && status.state != VideoStreamState::Running) {
                     slot_guard.release_input();
                 }
                 if visibility {
-                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(health)));
+                    outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health))));
                 }
                 outbound.push(WireMessage::v1(MessageBody::VideoStreamStatus(status)));
             }
@@ -2000,12 +2310,47 @@ async fn handle_control_session<S>(
                     }
                 }
             }
+            local_file_clip = async {
+                match clipboard_files_rx.as_mut() {
+                    Some(rx) => loop {
+                        match rx.recv().await {
+                            Ok(paths) => break Some(paths),
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break None,
+                        }
+                    },
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(paths) = local_file_clip {
+                    check_files = true;
+                    let authorized = file_generation != 0
+                        && runtime.file_clipboard_generation(&hello).await == file_generation;
+                    if let Some(update) = file_clipboard.handle_local_change(&host_id, paths, authorized) {
+                        if let Some(resolved) = file_clipboard.resolve_local_offer(&update.update_id, authorized) {
+                            runtime.file_clipboard_offers.set_offer(
+                                &hello.client_id,
+                                update.update_id.clone(),
+                                file_generation,
+                                resolved,
+                            );
+                        }
+                        outbound.push(WireMessage::v1(MessageBody::FileClipboardUpdate(update)));
+                    }
+                } else {
+                    clipboard_files_rx = None;
+                }
+            }
             cmd = control_rx.recv() => {
                 // If commands were lost we cannot rule out revocation.
                 if let Ok(cmd) = cmd {
+                    check_files = true;
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
                             host_control_enabled = enabled;
+                            if let Some(video) = &slot_guard.active_video {
+                                video.pause_preview();
+                            }
                             publish_control(enabled && client_control_active && control_confirmed && !control_paused_for_display_change);
                             publish_display_control(enabled && display_control);
                             if !enabled {
@@ -2027,6 +2372,9 @@ async fn handle_control_session<S>(
                             })));
                         }
                         HostControlCommand::RevokeClient(revoked_id) if revoked_id == hello.client_id => {
+                            if let Some(video) = &slot_guard.active_video {
+                                video.pause_preview();
+                            }
                             let _ = write_message(
                                 &mut writer,
                                 &WireMessage::v1(MessageBody::Error(ErrorMessage {
@@ -2037,14 +2385,26 @@ async fn handle_control_session<S>(
                             ).await;
                             break;
                         }
-                        HostControlCommand::SetClipboardEnabled { client_id, .. } if client_id == hello.client_id => {
+                        HostControlCommand::ClipboardPolicyChanged => confirmed_revision = None,
+                        HostControlCommand::SetClipboardEnabled { client_id, enabled: requested } if client_id == hello.client_id => {
+                            if !requested { confirmed_revision = None; }
                             // The message may be older than a toggle of this session.
                             let enabled = paired(&mut *runtime.state.lock().await, &hello)
                                 .is_some_and(|c| c.clipboard_enabled);
+                            let changed = clipboard_enabled != (enabled && supports_clipboard);
                             clipboard_enabled = enabled && supports_clipboard;
-                            if let Some(bridge) = bridge {
+                            if !clipboard_enabled {
+                                file_clipboard.clear();
+                                runtime.file_clipboard_offers.clear_client(&hello.client_id);
+                            }
+                            if let Some(bridge) = bridge.filter(|_| changed) {
                                 bridge.requested(clipboard_enabled);
                             }
+                        }
+                        // Honor a withdrawal even if a new grant raced ahead of this command.
+                        HostControlCommand::FileTransferAccessChanged { client_id, enabled: false }
+                            if client_id == hello.client_id => {
+                            file_transfer_enabled = false;
                         }
                         HostControlCommand::RefreshDisplays => {
                             if let Ok(latest) = desktop.list_displays() {
@@ -2142,6 +2502,7 @@ async fn handle_control_session<S>(
                         selected_display_id = resolve_selected_display_id(&displays, preferred.as_deref());
                         layout_revision += 1;
                         control_paused_for_display_change = true;
+                        check_files = true;
                         pause_input_for_display_change();
                         slot_guard.retire_input();
                         outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
@@ -2197,6 +2558,7 @@ async fn handle_control_session<S>(
                 }
             }
             _ = tick.tick() => {
+                check_files = true;
                 #[cfg(target_os = "linux")]
                 if linux_share.as_ref().is_some_and(|share| !share.live()) {
                     break;
@@ -2207,7 +2569,7 @@ async fn handle_control_session<S>(
                     let health = video.health(independent);
                     let token = if independent { slot_guard.input_epoch.or(health.input_epoch) } else { Some(health.epoch) };
                     expired = !video.permits(token, independent);
-                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(health))); }
+                    if visibility { outbound.push(WireMessage::v1(MessageBody::VideoHealth(Box::new(health)))); }
                     if independent && supports_hevc_recovery {
                         if let Some(trace)=video.take_trace() {outbound.push(WireMessage::v1(MessageBody::VideoTrace(trace)));}
                     }

@@ -104,6 +104,7 @@ async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconne
         gamepad_enabled: false,
         gamepad_revision: 0,
         terminal_enabled: true,
+        file_transfer_enabled: false,
         paired_at_unix: 1,
     });
     let desktop = Arc::new(MockDesktopBackend::default());
@@ -518,6 +519,7 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
             gamepad_enabled: false,
             gamepad_revision: 0,
             terminal_enabled: false,
+            file_transfer_enabled: false,
             paired_at_unix: 1,
         });
     }
@@ -691,6 +693,7 @@ mod processes {
                 gamepad_enabled: false,
                 gamepad_revision: 0,
                 terminal_enabled: true,
+                file_transfer_enabled: false,
                 paired_at_unix: 1,
             })
             .collect();

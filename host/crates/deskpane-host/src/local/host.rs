@@ -216,6 +216,16 @@ impl LocalHost {
                     return Err(denied());
                 }
             }
+            Request::AllowFileTransfer { ref id } | Request::DenyFileTransfer { ref id } => {
+                let allow = matches!(req, Request::AllowFileTransfer { .. });
+                if !rt
+                    .set_file_transfer_enabled(id, allow)
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    return Err(denied());
+                }
+            }
             Request::Revoke { ref id } => {
                 if !rt.revoke_client(id).await.map_err(io::Error::other)? {
                     return Err(denied());
@@ -257,6 +267,7 @@ impl LocalHost {
                     name: label(&c.client_name),
                     gamepad: c.gamepad_enabled,
                     terminal: c.terminal_enabled,
+                    file_transfer: c.file_transfer_enabled,
                 })
                 .collect();
             (label(&st.host_name), controller, devices)
@@ -295,6 +306,7 @@ impl LocalHost {
                 .as_ref()
                 .map(|p| (p.id.clone(), label(&p.request.client_name))),
             terminals: rt.terminals.running_count(),
+            file_transfers: rt.file_transfers.active_count(),
             devices,
         })
     }

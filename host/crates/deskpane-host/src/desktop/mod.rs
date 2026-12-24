@@ -4,6 +4,8 @@ pub mod unsupported;
 #[cfg(windows)]
 pub mod windows;
 
+use std::path::PathBuf;
+
 use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 
@@ -34,6 +36,21 @@ pub trait DesktopBackend: Send + Sync {
     fn set_clipboard_text(&self, text: &str) -> Result<(), String>;
     fn get_clipboard_text(&self) -> Result<Option<String>, String>;
     fn subscribe_clipboard_changes(&self) -> broadcast::Receiver<String>;
+
+    /// Reads file paths currently on the OS clipboard (`CF_HDROP` on Windows), if supported.
+    fn get_clipboard_files(&self) -> Result<Option<Vec<PathBuf>>, String> {
+        Ok(None)
+    }
+
+    /// Writes local file paths onto the OS clipboard (`CF_HDROP` on Windows), if supported.
+    fn set_clipboard_files(&self, _paths: &[PathBuf]) -> Result<(), String> {
+        Err("file clipboard unsupported on this desktop backend".into())
+    }
+
+    /// Subscribes to local OS file clipboard copy events, if supported.
+    fn subscribe_clipboard_file_changes(&self) -> Option<broadcast::Receiver<Vec<PathBuf>>> {
+        None
+    }
 }
 
 pub fn create_default_backend(use_mock: bool) -> std::sync::Arc<dyn DesktopBackend> {

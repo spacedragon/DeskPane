@@ -185,6 +185,18 @@ pub struct Quality {
 }
 
 impl Quality {
+    /// Rate observations and accepted requests belong to one encoder session.
+    #[cfg(any(windows, test))]
+    pub(super) fn for_session(
+        config: &crate::EncoderConfig,
+        fps: u32,
+        native: u32,
+        now: Instant,
+    ) -> Self {
+        let programmed = super::programmed_bps(config.bitrate_bps, fps, config.fps);
+        Self::new(programmed, now).with_native(native)
+    }
+
     pub fn new(cold: u32, now: Instant) -> Self {
         Self {
             cold,
@@ -493,6 +505,50 @@ impl Quality {
 mod tests {
     use super::*;
     use EncoderTier::{Amf, MediaFoundationHw, MediaFoundationSw, Nvenc};
+
+    #[test]
+    fn chroma_replacements_reapply_constant_office_budget_before_the_first_sample() {
+        use deskpane_protocol::{VideoChroma, VideoCodec};
+        let now = Instant::now();
+        let (native, path, ceiling) = (20_000_000, 30_000_000, 40_000_000);
+        for chroma in [VideoChroma::Yuv420, VideoChroma::Yuv444, VideoChroma::Yuv420] {
+            let mut config = crate::EncoderConfig::for_display_with_chroma(
+                VideoCodec::Hevc, 1920, 1080, 60, crate::ColorMatrix::Bt601FullRange, chroma,
+            );
+            config.bitrate_bps = native;
+            let mut quality = Quality::for_session(&config, 60, native, now);
+            let desired = quality.target(path, ceiling, EncoderTier::Nvenc, true, now);
+            assert!(quality.request(desired, now));
+            assert_eq!(super::super::programmed_bps(desired, config.fps, 60), path);
+            quality.accepted(true);
+            assert!(!quality.request(desired, now));
+        }
+    }
+
+    #[test]
+    fn amf_and_mft_replacements_restore_the_live_budget_above_sixty_fps() {
+        let now = Instant::now();
+        let (native, path, ceiling) = (20_000_000, 30_000_000, 40_000_000);
+        let mut config = crate::EncoderConfig::for_display(
+            deskpane_protocol::VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            crate::ColorMatrix::Bt601FullRange,
+        );
+        config.bitrate_bps = native / 2;
+        for tier in [Amf, MediaFoundationHw, Amf] {
+            let mut quality = Quality::for_session(&config, 120, native, now);
+            let desired = quality.target(path, ceiling, tier, true, now);
+            assert!(quality.request(desired, now));
+            assert_eq!(
+                super::super::programmed_bps(desired, config.fps, 120),
+                path / 2
+            );
+            quality.accepted(true);
+            assert!(!quality.request(desired, now));
+        }
+    }
 
     #[test]
     fn game_reserves_room_only_on_hardware_and_coalesces_rises() {

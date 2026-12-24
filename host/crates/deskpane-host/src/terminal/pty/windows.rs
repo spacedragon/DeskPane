@@ -323,6 +323,39 @@ fn ordinary_console_user() -> Result<ShellUser, String> {
     Ok(user)
 }
 
+/// Service transfers use the same filtered console token as terminals.
+/// Restore the thread identity before yielding to the async executor.
+pub(crate) struct FileUser(ShellUser);
+
+impl FileUser {
+    pub(crate) fn console() -> Result<Self, String> {
+        ordinary_console_user().map(Self)
+    }
+
+    pub(crate) fn home(&self) -> Option<PathBuf> {
+        Environment::new(&self.0.token).ok()?.get("USERPROFILE").map(PathBuf::from)
+    }
+
+    pub(crate) async fn run(&self, work: impl std::future::Future<Output = ()>) {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if unsafe { RevertToSelf() } == 0 {
+                    std::process::abort();
+                }
+            }
+        }
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| {
+            if unsafe { ImpersonateLoggedOnUser(self.0.token.0) } == 0 {
+                return std::task::Poll::Ready(());
+            }
+            let _restore = Restore;
+            work.as_mut().poll(cx)
+        }).await
+    }
+}
+
 /// The user's own environment, without variables private to the Host process.
 struct Environment(*mut c_void);
 

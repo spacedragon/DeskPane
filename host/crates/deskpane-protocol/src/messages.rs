@@ -1,6 +1,14 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::file_transfer::{
+    validate_chunk, validate_file_clipboard_update, validate_manifest_entries,
+    validate_relative_transfer_path, FileClipboardAck, FileClipboardFetch, FileClipboardUpdate,
+    FileTransferAccept, FileTransferAck, FileTransferCancel, FileTransferChunk,
+    FileTransferComplete, FileTransferConflictResolve, FileTransferDirListing,
+    FileTransferListDirRequest, FileTransferManifest, FileTransferMkdirRequest,
+    FileTransferMkdirResult, FileTransferStart, FileTransferWelcome,
+};
 use crate::input::{DisplayInfo, KeyCode, MouseButton};
 use crate::{
     MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_VERSION, TERMINAL_MAX_COLS, TERMINAL_MAX_INPUT_BYTES,
@@ -83,6 +91,29 @@ impl WireMessage {
             MessageBody::VirtualDisplay(VirtualDisplayRequest { mode: Some(mode), .. }) => {
                 mode.validate()?;
             }
+            MessageBody::FileTransferMkdir(req) => {
+                validate_relative_transfer_path(&req.name)?;
+            }
+            MessageBody::FileTransferStart(start) => {
+                validate_manifest_entries(&start.entries)?;
+            }
+            MessageBody::FileTransferManifest(manifest) => {
+                validate_manifest_entries(&manifest.entries)?;
+            }
+            MessageBody::FileTransferAccept(accept) => {
+                for plan in &accept.resolved_entries {
+                    validate_relative_transfer_path(&plan.resolved_relative_path)?;
+                    if let Some(hash) = &plan.resume_prefix_sha256 {
+                        crate::file_transfer::validate_sha256_hex(hash)?;
+                    }
+                }
+            }
+            MessageBody::FileTransferChunk(chunk) => {
+                validate_chunk(chunk)?;
+            }
+            MessageBody::FileClipboardUpdate(update) => {
+                validate_file_clipboard_update(update)?;
+            }
             _ => {}
         }
 
@@ -113,7 +144,7 @@ pub enum MessageBody {
     StopStream(StopStream),
     RequestIdr(RequestIdr),
     VideoStreamStatus(VideoStreamStatus),
-    VideoHealth(VideoHealth),
+    VideoHealth(Box<VideoHealth>),
     VideoPresented(VideoPresented),
     VideoTrace(Vec<VideoTrace>),
     PcmAvailable(bool),
@@ -132,6 +163,24 @@ pub enum MessageBody {
     TerminalExit(TerminalExit),
     VirtualDisplay(VirtualDisplayRequest),
     VirtualDisplayStatus(VirtualDisplayStatus),
+    FileTransferListDir(FileTransferListDirRequest),
+    FileTransferDirListing(FileTransferDirListing),
+    FileTransferMkdir(FileTransferMkdirRequest),
+    FileTransferMkdirResult(FileTransferMkdirResult),
+    FileTransferStart(FileTransferStart),
+    FileTransferManifest(FileTransferManifest),
+    FileTransferAccept(FileTransferAccept),
+    FileTransferConflictResolve(FileTransferConflictResolve),
+    FileTransferChunk(FileTransferChunk),
+    FileTransferAck(FileTransferAck),
+    FileTransferCancel(FileTransferCancel),
+    FileTransferComplete(FileTransferComplete),
+    /// Effective desktop permission after this many ControlState and
+    /// ClipboardToggle frames on this stream. Only sent when negotiated.
+    FileClipboardState { revision: u64, enabled: bool },
+    FileClipboardUpdate(FileClipboardUpdate),
+    FileClipboardAck(FileClipboardAck),
+    FileClipboardFetch(FileClipboardFetch),
     Error(ErrorMessage),
 }
 
@@ -202,6 +251,8 @@ pub struct Capabilities {
     pub gpui_bt601_surface: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_visibility: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub frosted_preview: bool,
     /// Use a desktop-scoped input token across video codec resets.
     #[serde(default, skip_serializing_if = "is_false")]
     pub desktop_input: bool,
@@ -225,9 +276,21 @@ pub struct Capabilities {
     /// The client reports its mode after `welcome`, also when it only watches.
     #[serde(default, skip_serializing_if = "is_false")]
     pub control_state: bool,
+    /// Both peers have probed and verified real Office 4:4:4 HEVC support.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub office_chroma_444: bool,
     /// The Host can add a dedicated extended display for this visit.
     #[serde(default, skip_serializing_if = "is_false")]
     pub virtual_display: bool,
+    /// Optional independent bidirectional file and directory transfer support.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_transfer: bool,
+    /// Optional authorized file clipboard copy/paste metadata sync support.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_clipboard: bool,
+    /// Desktop file offers require explicit, live Host confirmation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_clipboard_state: bool,
 }
 
 impl Default for Capabilities {
@@ -245,6 +308,7 @@ impl Default for Capabilities {
             app_scene: false,
             gpui_bt601_surface: false,
             video_visibility: false,
+            frosted_preview: false,
             desktop_input: false,
             hevc_recovery: false,
             video_policy: false,
@@ -253,7 +317,11 @@ impl Default for Capabilities {
             terminal: false,
             diagnostic_ids: false,
             control_state: false,
+            office_chroma_444: false,
             virtual_display: false,
+            file_transfer: false,
+            file_clipboard: false,
+            file_clipboard_state: false,
         }
     }
 }
@@ -295,13 +363,17 @@ pub enum SessionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<TerminalResume>,
     },
+    FileTransfer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_hint: Option<String>,
+    },
 }
 
 impl SessionRequest {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
-            Self::Desktop => None,
+            Self::Desktop | Self::FileTransfer { .. } => None,
         }
     }
 }
@@ -330,6 +402,8 @@ pub struct Welcome {
     pub displays: Vec<DisplayInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalWelcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_transfer: Option<FileTransferWelcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,6 +578,24 @@ impl VideoCodec {
     }
 }
 
+/// Chroma subsampling format of the encoded video stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoChroma {
+    #[default]
+    Yuv420,
+    Yuv444,
+}
+
+impl VideoChroma {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Yuv420 => "4:2:0",
+            Self::Yuv444 => "4:4:4",
+        }
+    }
+}
+
 /// Capture target reservation for unified Display (M1) and per-Window (M4) streaming.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -537,11 +629,20 @@ pub struct VideoPolicy {
     /// `Capabilities::video_max_fps`. Other Hosts keep `StartStream::max_fps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fps: Option<u16>,
+    /// Request 4:4:4 chroma during non-game Office scenes. Sent only when both
+    /// peers negotiated `Capabilities::office_chroma_444`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub office_chroma_444: bool,
 }
 
 impl Default for VideoPolicy {
     fn default() -> Self {
-        Self { game: true, max_mbps: None, max_fps: None }
+        Self {
+            game: true,
+            max_mbps: None,
+            max_fps: None,
+            office_chroma_444: false,
+        }
     }
 }
 
@@ -619,6 +720,39 @@ pub enum VideoStreamState {
     Error,
 }
 
+/// Sanitized, wire-safe record of one encoder probe, skip, init failure, or
+/// runtime failure. Raw driver strings and local paths are never sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoEncoderAttempt {
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<VideoCodec>,
+    pub stage: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i64>,
+    pub diagnostic_id: String,
+}
+
+/// Optional encoder selection, fallback, and failure diagnostics carried on
+/// `VideoStreamStatus`. Older peers omit or ignore this field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoEncoderDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    pub preference: String,
+    /// Input pixel/chroma format (`nv12` or `ayuv`).
+    pub pixel_format: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recovery_retry_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<VideoEncoderAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<VideoEncoderAttempt>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoStreamStatus {
     #[serde(default)]
@@ -636,6 +770,14 @@ pub struct VideoStreamStatus {
     pub fps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Actual effective chroma format of the running stream. Absent from older Hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<VideoChroma>,
+    /// Stable diagnostic ID (`deskpane:chroma_*`) explaining why 4:4:4 is inactive or fell back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_diagnostics: Option<VideoEncoderDiagnostics>,
 }
 
 /// Default audio streaming parameters (M2 low-latency LAN profile: 48 kHz Stereo 5 ms Opus).
@@ -815,6 +957,13 @@ pub enum ErrorCode {
     TerminalSessionNotFound,
     TerminalSessionExpired,
     TerminalClosed,
+    FileTransferUnavailable,
+    FileTransferPermissionDenied,
+    FileTransferPathDenied,
+    FileTransferConflict,
+    FileTransferIntegrityMismatch,
+    FileTransferCancelled,
+    FileTransferNotFound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1266,6 +1415,9 @@ pub struct VideoHealth {
     /// Host cannot tell. Clients keep a picture only when it is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinary: Option<bool>,
+    /// Only the Host may derive this color field. Never authorize local extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::preview::optional")]
+    pub preview: Option<crate::FrostedPreview>,
     pub epoch: u32,
     pub latest: Option<u16>,
     pub window: Option<HostWindow>,

@@ -160,6 +160,9 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
             Request::Resume {} => Route::Elevate("--resume".into()),
             Request::AllowGamepad { id } => Route::Elevate(format!("--allow-gamepad={id}")),
             Request::AllowTerminal { id } => Route::Elevate(format!("--allow-terminal={id}")),
+            Request::AllowFileTransfer { id } => {
+                Route::Elevate(format!("--allow-file-transfer={id}"))
+            }
             _ => Route::Refuse,
         },
         _ => Route::Refuse,

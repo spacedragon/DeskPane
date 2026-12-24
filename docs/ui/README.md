@@ -225,15 +225,22 @@ Source: [Main.dc.html](mockups/Main.dc.html). Sidebar 248 on the left, content o
 
 **Header** (height 56): status tag, device name, “…” menu (copy address or connection code, unpair…). On the right the notification button, and “return to session” (返回会话) while there is a session.
 
-**Preview card**: the video area is at most 336 high and covered by a `rgba(9,11,16,0.55)` mask. In the middle “enter desktop →” (进入桌面 →), below it one line about the video source, for example “network video · 3840 × 2160 · 60 Hz” (网络视频 · 3840 × 2160 · 60 Hz). The card never starts a connection by itself. It shows the first of these that applies, with a tag at the top left:
+**Preview card**: the video area is at most 336 high and covered by a `rgba(9,11,16,0.55)` mask. In the middle “enter desktop →” (进入桌面 →), below it one line about the video source, for example “network video · 3840 × 2160 · 60 Hz” (网络视频 · 3840 × 2160 · 60 Hz). The card never starts a connection by itself and has no picture tag. It shows the first of these that applies:
 
-| Picture | Tag |
+| Situation | Picture |
 | --- | --- |
-| Live picture of the open session, or of a local capture card | “Live” (实时画面) for network video, none for a capture card |
-| Last picture of this Host's previous session, under the same mask | “Last session · today 10:41” (上次画面 · 今天 10:41) |
-| None. Background `#203453` and one line that says why | Not opened yet (还没有打开过), nothing saved (没有保存的画面) or saving is off |
+| A local capture card is the video source of this device | Its live picture under the mask, read on this computer and not blurred |
+| The network desktop of this device is open and a valid preview has arrived | Blurred colors of that desktop, under the same mask |
+| The network desktop is open without a valid preview | Dark video background, no explanation |
+| Network video is not running | Background `#203453` and “Open the desktop to start video” (进入桌面后开始显示画面) |
 
-The last picture comes from a private file per device. The Host must confirm an ordinary desktop before one is saved (`VideoHealth.ordinary`). Settings › Privacy turns it off.
+**Blurred preview**: the session window shows the desktop at normal quality. The device page never mirrors that picture. The Host reduces a new desktop image to 16 × 10 averaged cells, blurs them and only then sends this small color field (`VideoHealth.preview`) within the open session. Ordinary text and icons are averaged away, but the rough layout, large shapes and colors remain visible. View only is enough to receive it. Only Windows Hosts that support this feature produce one. Older Hosts and Linux Hosts leave the card without a preview.
+
+The Host sends a preview only while remote access is on, the pairing is valid, the client confirms that it is displaying the video, and Windows reports an unlocked ordinary desktop without protected content. If a check fails or cannot be completed, nothing is sent. A sample lasts at most 3 seconds, so a still desktop can lose its preview until a new image is captured. The client hides the preview when a report arrives without one, after about a second without reports, and when the video pauses or the session ends.
+
+Previews stay in memory and are never written to disk or shown after the session. Earlier versions saved a clear picture per device in `last_pictures`. The client no longer reads these files. It deletes them at startup and, if that fails, tries again every 10 seconds and on quitting. A file that stays locked can therefore remain on disk, but this version never shows it.
+
+Settings › Privacy › “Show blurred desktop previews” (显示模糊处理的桌面预览) is on by default. Turning it off hides the preview immediately. Turning it on takes effect with the next connection. It does not affect the session window or local capture cards.
 
 **Main action row**: height 64, four equal parts, icon and text centered, separated by vertical lines 24 high. From left to right:
 
