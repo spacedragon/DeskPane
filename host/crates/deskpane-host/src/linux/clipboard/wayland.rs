@@ -65,6 +65,10 @@ struct Wayland {
 }
 
 pub(super) fn open(listen: bool) -> Result<Box<dyn Backend>> {
+    Ok(Box::new(connect(listen)?))
+}
+
+fn connect(listen: bool) -> Result<Wayland> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let q = queue.handle();
@@ -89,7 +93,7 @@ pub(super) fn open(listen: bool) -> Result<Box<dyn Backend>> {
         return Err("seat unavailable".into());
     }
     state.listening = listen;
-    Ok(Box::new(Wayland { queue, state, set }))
+    Ok(Wayland { queue, state, set })
 }
 
 impl State {
@@ -299,4 +303,43 @@ mod wlr {
         zwlr_data_control_source_v1::{self as source, ZwlrDataControlSourceV1 as Source},
     };
     data_control!();
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "only through scripts/test-linux-clipboard.sh"]
+fn isolated_delayed_offer() {
+    use super::Clipboard;
+    use std::time::Duration;
+    assert_eq!(
+        std::env::var("DESKPANE_ISOLATED_CLIPBOARD").as_deref(),
+        Ok("1")
+    );
+    let mut owner = connect(true).unwrap();
+    let old = Clipboard::open().unwrap();
+    let mut previous = old.subscribe();
+    owner.write("before loss".into()).unwrap();
+    // Accept the native transfer request, hold its FD without sending
+    // any bytes, then retire the grant and start a fresh subscription.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while owner.state.outgoing.is_empty() {
+        assert!(Instant::now() < deadline);
+        owner.queue.roundtrip(&mut owner.state).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(old);
+    let fresh = Clipboard::open().unwrap();
+    let mut changes = fresh.subscribe();
+    owner.poll(false).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(previous.try_recv().is_err());
+    assert!(changes.try_recv().is_err());
+    assert_eq!(fresh.read(), None);
+    owner.write("after grant".into()).unwrap();
+    while changes.is_empty() {
+        assert!(Instant::now() < deadline);
+        owner.poll(false).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(changes.try_recv().unwrap(), "after grant");
 }

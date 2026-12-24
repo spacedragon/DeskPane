@@ -38,6 +38,7 @@ for _ in {1..100}; do
 done
 [[ -S "$HOME/wayland-clip" ]]
 "$1" --ignored isolated_native_text
+"$1" --ignored isolated_delayed_offer
 "$1" --ignored isolated_portal_clipboard
 export XAUTHORITY="$HOME/Xauthority"
 touch "$XAUTHORITY"

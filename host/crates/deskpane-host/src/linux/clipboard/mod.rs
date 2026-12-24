@@ -199,9 +199,16 @@ impl Clipboard {
     }
 
     pub fn write(&self, text: &str) -> bool {
+        self.queue_write(text).is_some_and(|finish| finish())
+    }
+
+    // Never hold the portal routes lock while waiting for a desktop reply.
+    // An intervening lock notification can then invalidate the queued write.
+    pub(super) fn queue_write(&self, text: &str) -> Option<impl FnOnce() -> bool + 'static> {
         if self.paused || !self.live() || !valid(text) {
-            return false;
+            return None;
         }
+        let live = self.live.clone();
         let (done, rx) = mpsc::channel();
         self.requests
             .try_send(Request::Write(Write {
@@ -209,8 +216,8 @@ impl Clipboard {
                 deadline: Instant::now() + TIMEOUT,
                 done,
             }))
-            .is_ok()
-            && rx.recv_timeout(TIMEOUT).is_ok()
+            .ok()?;
+        Some(move || rx.recv_timeout(TIMEOUT).is_ok() && live.load(Ordering::Acquire))
     }
 }
 

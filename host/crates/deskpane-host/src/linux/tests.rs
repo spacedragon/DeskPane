@@ -453,15 +453,50 @@ async fn media_roundtrip(clipboard: bool) {
         write_message(&mut tx, &send("Remote 🦀")).await.unwrap();
         ack(&mut rx, true).await;
         assert_eq!(observed.recv().await.unwrap(), "Remote 🦀");
-        assert!(peer.write("Local 😀"));
-        loop {
-            if let MessageBody::ClipboardUpdate(update) =
-                read_message(&mut rx).await.unwrap().unwrap().body
-            {
-                assert_eq!(update.text, "Local 😀");
-                break;
+        async fn copy(rx: &mut (impl AsyncRead + Unpin), text: &str) -> ClipboardUpdate {
+            loop {
+                if let MessageBody::ClipboardUpdate(update) =
+                    read_message(rx).await.unwrap().unwrap().body
+                {
+                    assert_eq!(update.text, text);
+                    return update;
+                }
             }
         }
+        assert!(peer.write("Local 😀"));
+        let mut template = copy(&mut rx, "Local 😀").await;
+        // Build a selection of exactly MAX_FRAME_BYTES including the JSON
+        // envelope. The next selection has a single extra encoded byte.
+        template.text.clear();
+        let envelope = WireMessage::v1(MessageBody::ClipboardUpdate(template));
+        let room =
+            deskpane_protocol::MAX_FRAME_BYTES - serde_json::to_vec(&envelope).unwrap().len();
+        let exact = "\n".repeat(room / 2) + &"x".repeat(room % 2);
+        assert!(peer.write(&exact));
+        let update = copy(&mut rx, &exact).await;
+        assert_eq!(
+            serde_json::to_vec(&WireMessage::v1(MessageBody::ClipboardUpdate(update)))
+                .unwrap()
+                .len(),
+            deskpane_protocol::MAX_FRAME_BYTES
+        );
+        let oversized = exact + "x";
+        assert!(peer.write(&oversized));
+        // Wait for the native read before confirming the control stream
+        // survives. A channel subscription avoids races with the next copy.
+        let mut changes = share.subscribe_clipboard_changes();
+        if share.get_clipboard_text().unwrap().as_deref() != Some(&oversized) {
+            assert_eq!(changes.recv().await.unwrap(), oversized);
+        }
+        write_message(&mut tx, &send("still controlling"))
+            .await
+            .unwrap();
+        ack(&mut rx, true).await;
+        assert_eq!(observed.recv().await.unwrap(), "still controlling");
+        // A different owner really copied the same text. The native source
+        // marker already filtered the Host's own write.
+        assert!(peer.write("still controlling"));
+        copy(&mut rx, "still controlling").await;
         write_message(&mut tx, &control(false)).await.unwrap();
         write_message(&mut tx, &send("after release"))
             .await
@@ -489,6 +524,27 @@ async fn media_roundtrip(clipboard: bool) {
         write_message(&mut tx, &send("unlocked")).await.unwrap();
         ack(&mut rx, true).await;
         assert_eq!(observed.recv().await.unwrap(), "unlocked");
+        share
+            .routes
+            .lock()
+            .unwrap()
+            .deliver(b'L', 0, b"?".to_vec(), (320, 200), 0);
+        assert_eq!(share.routes.lock().unwrap().ordinary, None);
+        assert!(share.get_clipboard_text().is_err());
+        write_message(&mut tx, &send("lost authority"))
+            .await
+            .unwrap();
+        ack(&mut rx, false).await;
+        assert!(peer.write("private with no authority"));
+        share
+            .routes
+            .lock()
+            .unwrap()
+            .deliver(b'L', 0, b"0".to_vec(), (320, 200), 0);
+        write_message(&mut tx, &control(true)).await.unwrap();
+        write_message(&mut tx, &send("confirmed")).await.unwrap();
+        ack(&mut rx, true).await;
+        assert_eq!(observed.recv().await.unwrap(), "confirmed");
         rt.set_clipboard_enabled(&id, "fixture-token", false)
             .await
             .unwrap();

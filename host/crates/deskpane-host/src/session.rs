@@ -1642,11 +1642,11 @@ async fn handle_control_session<S>(
             } else {
                 false
             };
-            let continues = share.update_clipboard(allowed, &mut clipboard_rx);
-            if !continues {
-                clipboard.reset_for_new_session();
-            }
-            continues
+            // Linux reports ownership changes and excludes our own source.
+            // Preserve the sequence, but never equate a new owner's identical
+            // text with a duplicate notification or our previous write.
+            clipboard.reset_for_new_session();
+            share.update_clipboard(allowed, &mut clipboard_rx)
         } else {
             true
         };
@@ -1715,6 +1715,14 @@ async fn handle_control_session<S>(
                 }
             }
             if let Err(e) = write_message(&mut writer, &msg).await {
+                // write_message checks the full JSON frame before writing any
+                // bytes. Escaping can exceed the limit even for 64 KiB of text.
+                #[cfg(target_os = "linux")]
+                if linux_share.is_some() && matches!(msg.body, MessageBody::ClipboardUpdate(_))
+                    && matches!(e, deskpane_protocol::FrameError::PayloadTooLarge { .. })
+                {
+                    continue;
+                }
                 tracing::info!("session write failed: {e}");
                 slot_guard.release_input();
                 return;

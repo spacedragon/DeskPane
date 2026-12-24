@@ -441,7 +441,11 @@ impl Routes {
         // Replaced producers can still have packets buffered in the pipe.
         match kind {
             b'L' => {
-                self.ordinary = Some(bytes == b"0");
+                self.ordinary = match bytes.as_slice() {
+                    b"0" => Some(true),
+                    b"1" => Some(false),
+                    _ => None,
+                };
                 if self.ordinary != Some(true) {
                     self.clipboard = None;
                 }
@@ -655,15 +659,15 @@ impl DesktopBackend for Portal {
         self.input(json!(["wheel", dx as f64 / 12., -(dy as f64) / 12.]))
     }
     fn set_clipboard_text(&self, text: &str) -> Result<(), String> {
-        if self.live()
-            && self
-                .routes
-                .lock()
-                .unwrap()
-                .clipboard
-                .as_ref()
-                .is_some_and(|c| c.write(text))
-        {
+        let pending = self
+            .routes
+            .lock()
+            .unwrap()
+            .clipboard
+            .as_ref()
+            .filter(|_| self.live())
+            .and_then(|c| c.queue_write(text));
+        if pending.is_some_and(|finish| finish()) {
             Ok(())
         } else {
             Err("Linux clipboard unavailable".into())
