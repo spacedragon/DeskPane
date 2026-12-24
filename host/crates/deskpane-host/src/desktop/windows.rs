@@ -569,7 +569,7 @@ unsafe extern "system" fn enum_monitor_proc(
     1
 }
 
-fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
+pub(crate) fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
     let mut wide: Vec<u16> = OsString::from(text).encode_wide().collect();
     wide.push(0);
     let byte_len = wide.len() * size_of::<u16>();
@@ -603,7 +603,7 @@ fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
     }
 }
 
-fn get_win32_clipboard_text() -> Result<Option<String>, String> {
+pub(crate) fn get_win32_clipboard_text() -> Result<Option<String>, String> {
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
             return Err("OpenClipboard failed".to_string());
@@ -1898,7 +1898,7 @@ mod clipboard_image_win32_tests {
 /// moves into a window station of its own. Each window station has its own
 /// clipboard, so the user's clipboard is never read or changed.
 #[cfg(test)]
-mod clipboard_image_private_station_tests {
+pub(crate) mod clipboard_image_private_station_tests {
     use super::clipboard_image_win32::*;
     use super::*;
     use windows_sys::Win32::System::StationsAndDesktops::{
@@ -1907,7 +1907,7 @@ mod clipboard_image_private_station_tests {
         DESKTOP_WRITEOBJECTS, UOI_NAME,
     };
 
-    const CHILD: &str = "DESKPANE_TEST_PRIVATE_WINDOW_STATION";
+    pub(crate) const CHILD: &str = "DESKPANE_TEST_PRIVATE_WINDOW_STATION";
     const WINSTA_ALL_ACCESS: u32 = 0x037F;
 
     fn wide(text: &str) -> Vec<u16> {
@@ -1932,10 +1932,11 @@ mod clipboard_image_private_station_tests {
     }
 
     /// Moves this process into a new window station, or panics before any
-    /// clipboard call can reach the user's.
-    fn enter_private_station() {
+    /// clipboard call can reach the user's. Returns the desktop that every
+    /// other thread must also be set to.
+    pub(crate) fn enter_private_station() -> usize {
         let original = station_name();
-        unsafe {
+        let desktop = unsafe {
             // Windows names the station, as for a browser sandbox. Named
             // stations need rights an ordinary user does not have.
             let station = CreateWindowStationW(null(), 0, WINSTA_ALL_ACCESS, null());
@@ -1956,7 +1957,8 @@ mod clipboard_image_private_station_tests {
             );
             assert!(!desktop.is_null(), "{}", std::io::Error::last_os_error());
             assert_ne!(SetThreadDesktop(desktop), 0, "{}", std::io::Error::last_os_error());
-        }
+            desktop as usize
+        };
         // A non-interactive station named after the logon session, never
         // the interactive WinSta0 whose clipboard the user works with.
         let name = station_name();
@@ -1964,6 +1966,7 @@ mod clipboard_image_private_station_tests {
             name != original && name.starts_with("Service-0x") && !name.eq_ignore_ascii_case("WinSta0"),
             "{original} -> {name}"
         );
+        desktop
     }
 
     fn structural_png(width: u32, height: u32) -> Vec<u8> {
@@ -2062,17 +2065,12 @@ mod clipboard_image_private_station_tests {
         assert!(desktop.set_clipboard_image(&encoded, &|| true).is_err());
     }
 
-    #[test]
-    fn image_clipboard_in_private_window_station() {
+    /// Runs the ignored test `exact` in a child process, which enters its own
+    /// window station before touching any clipboard.
+    pub(crate) fn run_in_child(exact: &str) {
         let exe = std::env::current_exe().unwrap();
         let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "desktop::windows::clipboard_image_private_station_tests::child",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+            .args([exact, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -2083,6 +2081,11 @@ mod clipboard_image_private_station_tests {
         );
         assert!(output.status.success(), "{text}");
         assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    fn image_clipboard_in_private_window_station() {
+        run_in_child("desktop::windows::clipboard_image_private_station_tests::child");
     }
 
     #[test]
