@@ -1968,6 +1968,10 @@ message!(unpair_device(name: Display, status: Display),
     "Unpair {name} ({status})…",
     "取消配对 {name}（{status}）…",
     "取消配對 {name}（{status}）…");
+message!(unpair_changed,
+    "This pairing has changed. Cancel and select the device again before unpairing.",
+    "此配对已更改。请先取消，再重新选择设备并确认要移除的新配对。",
+    "此配對已變更。請先取消，再重新選取裝置並確認要移除的新配對。");
 message!(unpair_failed,
     "Couldn’t update the local pairing file. Check that it’s writable and hasn’t changed, then try again.",
     "无法更新本地配对文件。请检查文件是否可写、内容是否已更改，然后重试。",

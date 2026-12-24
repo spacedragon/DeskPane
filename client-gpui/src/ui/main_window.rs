@@ -873,16 +873,9 @@ impl MainWindowView {
                             .text_color(rgb(tokens::FG))
                             .min_w_0().truncate().child(host_title),
                     )
-                    .when_some(selected_host.as_ref().map(|h| h.host_id.clone()), |row, host_id| row.child(
-                        Button::new("btn-device-more").accessibility_label(tr::device_actions())
-                            .icon(Icon::new(LucideIcon::Ellipsis).size(px(16.0)))
-                            .ghost()
-                            .small()
-                            .tooltip(tr::device_actions())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_popover(OpenPopover::DeviceMore(host_id.clone()), cx);
-                            }))),
-                    )
+                    .when_some(selected_host.as_ref(), |row, host| {
+                        row.child(unpair::device_more(&host.host_id, cx, Self::toggle_popover))
+                    })
                     .child(div().flex_1())
                     .when(session_open, |row| row.child(
                         Button::new("btn-open-session-window")
@@ -2142,62 +2135,20 @@ impl MainWindowView {
             OpenPopover::None => None,
             OpenPopover::DeviceMore(id) => {
                 let host = ctrl.selected_host().filter(|h| &h.host_id == id)?;
-                let ticket = host.address.strip_prefix(deskpane_iroh::PREFIX);
-                let addr_full = ticket
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| host.route_label());
-                let copy_label = if ticket.is_some() {
-                    tr::copy_ticket()
-                } else {
-                    tr::copy_address()
-                };
-                let host_id = host.host_id.clone();
-                Some(
-                    div()
-                        .absolute()
-                        .occlude()
-                        .left(px(412.0))
-                        .top(px(52.0))
-                        .w(px(190.0))
-                        .p(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(tokens::BG))
-                        .border_1()
-                        .border_color(rgb(tokens::BORDER))
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            Button::new("pop-copy-addr")
-                                .label(copy_label)
-                                .ghost()
-                                .small()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    NativeBridge::clipboard_write_string(&addr_full);
-                                    this.popover = OpenPopover::None;
-                                    this.controller.update(cx, |c, cx| {
-                                        c.push_notice(
-                                            NoticeLevel::Info,
-                                            tr::copy_success(copy_label),
-                                        );
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("pop-unpair")
-                                .label(tr::unpair())
-                                .ghost()
-                                .small()
-                                .danger()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_unpair(host_id.clone(), cx);
-                                })),
-                        )
-                        .into_any_element(),
-                )
+                Some(unpair::device_menu(
+                    host,
+                    cx,
+                    |this, address, label, cx| {
+                        NativeBridge::clipboard_write_string(address);
+                        this.popover = OpenPopover::None;
+                        this.controller.update(cx, |c, cx| {
+                            c.push_notice(NoticeLevel::Info, tr::copy_success(label));
+                            cx.notify();
+                        });
+                        cx.notify();
+                    },
+                    Self::request_unpair,
+                ).into_any_element())
             }
             OpenPopover::Notifications => {
                 let notices = ctrl.notices.clone();
@@ -2499,9 +2450,10 @@ impl MainWindowView {
                 view.unpair = None;
                 cx.notify();
             },
-            |view, host_id, cx| {
-                UnpairDialog::finish(&mut view.unpair, host_id, || {
-                    view.controller.update(cx, |ctrl, cx| ctrl.remove_host(host_id, cx))
+            |view, target, cx| {
+                let current = target.matches(&view.controller.read(cx).store_data.hosts);
+                UnpairDialog::finish(&mut view.unpair, target, current, || {
+                    view.controller.update(cx, |ctrl, cx| ctrl.remove_host(&target.host_id, cx))
                 });
                 cx.notify();
             },

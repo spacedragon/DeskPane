@@ -74,8 +74,70 @@ pub(super) fn device_row<V: 'static>(
                 .tooltip(action)
                 .icon(Icon::new(LucideIcon::Unlink).size(px(14.)))
                 .ghost()
-                .xsmall()
+                .with_size(px(28.))
                 .on_click(cx.listener(move |view, _, _, cx| unpair(view, unpair_id.clone(), cx))),
+        )
+}
+
+pub(super) fn device_more<V: 'static>(
+    host_id: &str,
+    cx: &Context<V>,
+    toggle: fn(&mut V, OpenPopover, &mut Context<V>),
+) -> Button {
+    let id = host_id.to_owned();
+    Button::new("btn-device-more")
+        .accessibility_label(tr::device_actions())
+        .icon(Icon::new(LucideIcon::Ellipsis).size(px(16.)))
+        .ghost()
+        .with_size(px(28.))
+        .tooltip(tr::device_actions())
+        .on_click(
+            cx.listener(move |view, _, _, cx| {
+                toggle(view, OpenPopover::DeviceMore(id.clone()), cx)
+            }),
+        )
+}
+
+pub(super) fn device_menu<V: 'static>(
+    host: &PairedHostRecord,
+    cx: &Context<V>,
+    copy: fn(&mut V, &str, &'static str, &mut Context<V>),
+    unpair: fn(&mut V, String, &mut Context<V>),
+) -> Div {
+    let (address, label) = match host.address.strip_prefix(deskpane_iroh::PREFIX) {
+        Some(ticket) => (ticket.to_owned(), tr::copy_ticket()),
+        None => (host.route_label(), tr::copy_address()),
+    };
+    let id = host.host_id.clone();
+    div()
+        .absolute()
+        .occlude()
+        .left(px(412.))
+        .top(px(52.))
+        .w(px(190.))
+        .p(px(6.))
+        .rounded(px(8.))
+        .bg(rgb(tokens::BG))
+        .border_1()
+        .border_color(rgb(tokens::BORDER))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            Button::new("pop-copy-addr")
+                .label(label)
+                .ghost()
+                .small()
+                .on_click(cx.listener(move |view, _, _, cx| copy(view, &address, label, cx))),
+        )
+        .child(
+            Button::new("pop-unpair")
+                .label(tr::unpair())
+                .ghost()
+                .small()
+                .danger()
+                .on_click(cx.listener(move |view, _, _, cx| unpair(view, id.clone(), cx))),
         )
 }
 
@@ -92,38 +154,73 @@ fn status_badge(status: HostStatus) -> Div {
         .child(status.label())
 }
 
+// A new grant can reuse the same Host ID. Keep only a comparison value
+// for the lifetime of this dialog, never a token in view state or logs.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct UnpairTarget {
+    pub(super) host_id: String,
+    fingerprint: String,
+    grant: String,
+}
+
+impl UnpairTarget {
+    fn new(host: &PairedHostRecord) -> Self {
+        Self {
+            host_id: host.host_id.clone(),
+            fingerprint: host.cert_fingerprint.clone(),
+            grant: crate::model::store::sha256_hex(host.auth_token.as_bytes()),
+        }
+    }
+
+    pub(super) fn matches(&self, hosts: &[PairedHostRecord]) -> bool {
+        hosts
+            .iter()
+            .find(|h| h.host_id == self.host_id)
+            .is_some_and(|host| Self::new(host) == *self)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnpairError {
+    Changed,
+    Save,
+}
+
 pub(super) struct UnpairDialog {
-    host_id: String,
+    target: UnpairTarget,
     label: String,
-    failed: bool,
+    error: Option<UnpairError>,
 }
 
 impl UnpairDialog {
     pub(super) fn new(host_id: String, hosts: &[PairedHostRecord]) -> Option<Self> {
         let host = hosts.iter().find(|h| h.host_id == host_id)?;
         Some(Self {
-            host_id,
+            target: UnpairTarget::new(host),
             label: device_label(host, hosts),
-            failed: false,
+            error: None,
         })
     }
 
     pub(super) fn finish(
         dialog: &mut Option<Self>,
-        host_id: &str,
+        target: &UnpairTarget,
+        current: bool,
         remove: impl FnOnce() -> std::io::Result<()>,
     ) {
-        if let Some(target) = dialog.as_mut().filter(|target| target.host_id == host_id) {
-            if remove().is_ok() {
+        if let Some(open) = dialog.as_mut().filter(|open| &open.target == target) {
+            if open.error == Some(UnpairError::Changed) || !current {
+                open.error = Some(UnpairError::Changed);
+            } else if remove().is_ok() {
                 *dialog = None;
             } else {
-                target.failed = true;
+                open.error = Some(UnpairError::Save);
             }
         }
     }
 
     pub(super) fn host_id(&self) -> &str {
-        &self.host_id
+        &self.target.host_id
     }
 
     pub(super) fn render<V: 'static>(
@@ -131,9 +228,9 @@ impl UnpairDialog {
         status: HostStatus,
         cx: &Context<V>,
         dismiss: fn(&mut V, &mut Context<V>),
-        confirm: fn(&mut V, &str, &mut Context<V>),
+        confirm: fn(&mut V, &UnpairTarget, &mut Context<V>),
     ) -> Div {
-        let host_id = self.host_id.clone();
+        let target = self.target.clone();
         let title = tr::confirm_unpair(&self.label);
         div()
             .absolute()
@@ -173,15 +270,19 @@ impl UnpairDialog {
                             .text_color(rgb(tokens::MUTED_FG))
                             .child(tr::unpair_warning()),
                     )
-                    .when(self.failed, |modal| {
+                    .when_some(self.error, |modal, error| {
+                        let message = match error {
+                            UnpairError::Changed => tr::unpair_changed(),
+                            UnpairError::Save => tr::unpair_failed(),
+                        };
                         modal.child(
                             div()
                                 .id("unpair-error")
                                 .role(Role::Alert)
-                                .aria_label(tr::unpair_failed())
+                                .aria_label(message)
                                 .text_size(px(13.))
                                 .text_color(rgb(tokens::DANGER_FG))
-                                .child(tr::unpair_failed()),
+                                .child(message),
                         )
                     })
                     .child(
@@ -201,9 +302,10 @@ impl UnpairDialog {
                                 Button::new("btn-confirm-unpair")
                                     .label(tr::do_unpair())
                                     .danger()
+                                    .disabled(self.error == Some(UnpairError::Changed))
                                     .small()
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        confirm(view, &host_id, cx)
+                                        confirm(view, &target, cx)
                                     })),
                             ),
                     ),
@@ -213,7 +315,7 @@ impl UnpairDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostStatus, UnpairDialog, device_label, device_row};
+    use super::{HostStatus, OpenPopover, UnpairDialog, UnpairTarget, device_label, device_row};
     use crate::model::store::{ClientStoreData, PairedHostRecord, PairingStore};
     use deskpane_i18n as tr;
     use gpui_kit::{
@@ -246,8 +348,17 @@ mod tests {
         store: PairingStore,
         data: ClientStoreData,
         selected: String,
+        menu: OpenPopover,
         dialog: Option<UnpairDialog>,
         status: HostStatus,
+    }
+
+    impl Probe {
+        fn request(&mut self, id: String, cx: &mut Context<Self>) {
+            self.menu = OpenPopover::None;
+            self.dialog = UnpairDialog::new(id, &self.data.hosts);
+            cx.notify();
+        }
     }
 
     impl Render for Probe {
@@ -276,13 +387,33 @@ mod tests {
                                     p.selected = id;
                                     cx.notify();
                                 },
-                                |p, id, cx| {
-                                    p.dialog = UnpairDialog::new(id, &p.data.hosts);
-                                    cx.notify();
-                                },
+                                Self::request,
                             )
                         })),
                 )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(412.))
+                        .top(px(12.))
+                        .child(super::device_more(&self.selected, cx, |p, menu, cx| {
+                            p.menu = menu;
+                            cx.notify();
+                        })),
+                )
+                .children(match &self.menu {
+                    OpenPopover::DeviceMore(id) => {
+                        hosts.iter().find(|h| &h.host_id == id).map(|host| {
+                            super::device_menu(
+                                host,
+                                cx,
+                                |_, _, _, _| panic!("unexpected copy"),
+                                Self::request,
+                            )
+                        })
+                    }
+                    _ => None,
+                })
                 .children(self.dialog.as_ref().map(|dialog| {
                     dialog.render(
                         self.status,
@@ -291,9 +422,10 @@ mod tests {
                             p.dialog = None;
                             cx.notify();
                         },
-                        |p, id, cx| {
-                            UnpairDialog::finish(&mut p.dialog, id, || {
-                                p.data = p.store.remove_host(id, &p.data)?;
+                        |p, target, cx| {
+                            let current = target.matches(&p.data.hosts);
+                            UnpairDialog::finish(&mut p.dialog, target, current, || {
+                                p.data = p.store.remove_host(&target.host_id, &p.data)?;
                                 Ok(())
                             });
                             cx.notify();
@@ -308,7 +440,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client_hosts.json");
         let store = PairingStore::new(path.clone());
-        store.save(&twins()).unwrap();
+        fs::write(&path, serde_json::to_vec(&twins()).unwrap()).unwrap();
         let saved = fs::read(&path).unwrap();
         let mut app = TestAppContext::single();
         app.update(gpui_kit::init);
@@ -316,6 +448,7 @@ mod tests {
             store,
             data: twins(),
             selected: "live".into(),
+            menu: OpenPopover::None,
             dialog: None,
             status: HostStatus::Unknown,
         });
@@ -328,6 +461,16 @@ mod tests {
             ("#2 · Twin", HostStatus::Online),
         ] {
             assert!(tree.contains(&tr::unpair_device(label, status.label())));
+        }
+        // The four corners span 26 x 26 pixels inside the 28 px button.
+        for (x, y) in [(193., 5.), (219., 5.), (193., 31.), (219., 31.)] {
+            cx.simulate_click(point(px(x), px(y)), Modifiers::none());
+            view.update(cx, |p, cx| {
+                assert_eq!(p.dialog.take().unwrap().host_id(), "idle");
+                assert_eq!(p.selected, "live");
+                cx.notify();
+            });
+            cx.run_until_parked();
         }
         let unlink = point(px(208.), px(18.));
         cx.simulate_click(unlink, Modifiers::none());
@@ -360,7 +503,8 @@ mod tests {
         cx.simulate_click(unlink, Modifiers::none());
         view.update(cx, |p, cx| {
             p.selected = "live".into();
-            UnpairDialog::finish(&mut p.dialog, "live", || panic!("wrong target"));
+            let other = UnpairTarget::new(&p.data.hosts[1]);
+            UnpairDialog::finish(&mut p.dialog, &other, true, || panic!("wrong target"));
             cx.notify();
         });
         fs::write(&path, b"{").unwrap();
@@ -375,7 +519,7 @@ mod tests {
             view.read_with(cx, |p, _| {
                 assert_eq!(p.selected, "live");
                 if failed {
-                    assert!(p.dialog.as_ref().unwrap().failed);
+                    assert!(p.dialog.as_ref().unwrap().error.is_some());
                     assert_eq!(p.data, twins());
                 } else {
                     assert!(p.dialog.is_none());
@@ -390,5 +534,58 @@ mod tests {
             }
         }
         assert_eq!(PairingStore::new(path).load().hosts, twins().hosts[1..]);
+    }
+
+    #[test]
+    fn unpair_from_device_menu_requires_new_confirmation_after_repairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client_hosts.json");
+        fs::write(&path, serde_json::to_vec(&twins()).unwrap()).unwrap();
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (view, cx) = app.add_window_view(|_, _| Probe {
+            store: PairingStore::new(path.clone()),
+            data: twins(),
+            selected: "idle".into(),
+            menu: OpenPopover::None,
+            dialog: None,
+            status: HostStatus::Unknown,
+        });
+        cx.simulate_resize(size(px(900.), px(640.)));
+        for replace in [true, false] {
+            cx.run_until_parked();
+            cx.simulate_click(point(px(425.), px(25.)), Modifiers::none());
+            cx.run_until_parked();
+            cx.simulate_click(point(px(480.), px(96.)), Modifiers::none());
+            view.update(cx, |p, cx| {
+                assert_eq!(p.dialog.as_ref().unwrap().host_id(), "idle");
+                if replace {
+                    let mut next = p.data.hosts[0].clone();
+                    next.auth_token = "new".into();
+                    p.data = p.store.upsert_host(next, &p.data).unwrap();
+                    cx.notify();
+                }
+            });
+            cx.run_until_parked();
+            let actions = cx.debug_bounds("unpair-actions").unwrap();
+            cx.simulate_click(
+                point(actions.right() - px(20.), actions.center().y),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            if replace {
+                view.read_with(cx, |p, _| {
+                    assert!(p.dialog.as_ref().unwrap().error == Some(super::UnpairError::Changed));
+                    assert!(p.store.load().hosts[0].auth_token == "new");
+                });
+                let actions = cx.debug_bounds("unpair-actions").unwrap();
+                cx.simulate_click(
+                    point(actions.right() - px(90.), actions.center().y),
+                    Modifiers::none(),
+                );
+                view.read_with(cx, |p, _| assert!(p.dialog.is_none()));
+            }
+        }
+        assert!(PairingStore::new(path).load().hosts == twins().hosts[1..]);
     }
 }

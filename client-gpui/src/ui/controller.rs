@@ -146,6 +146,18 @@ fn desktop_after_unpair(
     }
 }
 
+fn close_host_windows<const N: usize>(
+    host_id: &str,
+    windows: [&mut HashMap<String, AnyWindowHandle>; N],
+    cx: &mut App,
+) {
+    for group in windows {
+        if let Some(handle) = group.remove(host_id) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+}
+
 pub fn sync_component_locale() {
     gpui_kit::component::set_locale(match tr::current() {
         tr::Language::English => "en",
@@ -2388,11 +2400,11 @@ impl AppController {
             selected_display_id: existing.and_then(|h| h.selected_display_id.clone()),
         };
 
-        match self.pairing_store.upsert_host(record.clone()) {
+        match self.pairing_store.upsert_host(record.clone(), &self.store_data) {
             Ok(updated) => {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
-                self.close_terminal_window(&record.host_id, cx);
+                close_host_windows(&record.host_id, [&mut self.terminal_windows], cx);
                 if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
                     self.save_preferences();
                 }
@@ -2728,18 +2740,6 @@ impl AppController {
         );
     }
 
-    fn close_terminal_window(&mut self, host_id: &str, cx: &mut Context<Self>) {
-        if let Some(handle) = self.terminal_windows.remove(host_id) {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
-    }
-
-    fn close_file_transfer_window(&mut self, host_id: &str, cx: &mut Context<Self>) {
-        if let Some(handle) = self.file_transfer_windows.remove(host_id) {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
-    }
-
     pub fn open_file_transfer_window(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
         let host_id = host_id.or_else(|| self.selected_host_id.clone());
         let Some(host) = host_id
@@ -3011,8 +3011,11 @@ impl AppController {
             DesktopAfterUnpair::Keep => {}
         }
         self.store_data = updated;
-        self.close_terminal_window(host_id, cx);
-        self.close_file_transfer_window(host_id, cx);
+        close_host_windows(
+            host_id,
+            [&mut self.terminal_windows, &mut self.file_transfer_windows],
+            cx,
+        );
         self.cached_displays_by_host.remove(host_id);
         if self
             .last_connect_error
@@ -3890,6 +3893,31 @@ mod tests {
         }
         assert_eq!(desktop_after_unpair("idle", true, false, Some("idle")), RefreshStandby);
         assert_eq!(desktop_after_unpair("idle", false, false, Some("live")), Keep);
+    }
+
+    #[test]
+    fn unpair_leaves_the_other_desktop_terminal_and_transfer_windows_open() {
+        use gpui_kit::{AnyWindowHandle, Empty, TestAppContext};
+        use std::collections::HashMap;
+
+        // Headless GPUI windows use real handles without starting any transport.
+        let mut app = TestAppContext::single();
+        let mut open = || -> AnyWindowHandle { app.add_window(|_, _| Empty).into() };
+        let desktop = open();
+        let terminal = open();
+        let transfer = open();
+        let mut terminals = HashMap::from([("live".into(), terminal), ("idle".into(), open())]);
+        let mut transfers = HashMap::from([("live".into(), transfer), ("idle".into(), open())]);
+        assert_eq!(desktop_after_unpair("idle", true, true, Some("live")), Keep);
+        app.update(|cx| super::close_host_windows("idle", [&mut terminals, &mut transfers], cx));
+        app.run_until_parked();
+        assert_eq!(terminals, HashMap::from([("live".into(), terminal)]));
+        assert_eq!(transfers, HashMap::from([("live".into(), transfer)]));
+        let remaining = app.windows();
+        assert_eq!(remaining.len(), 3);
+        for handle in [desktop, terminal, transfer] {
+            assert!(remaining.contains(&handle));
+        }
     }
 
     #[test]

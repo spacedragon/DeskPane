@@ -233,7 +233,7 @@ async fn stale_ticket_recovers_through_discovery_and_refreshes_after_authenticat
     stale.set_port(1);
     let mut peer = record(EndpointAddr::new(live.0).with_ip_addr(stale));
     let pairs = PairingStore::new(path.join("pairs.json"));
-    pairs.upsert_host(peer.clone()).unwrap();
+    pairs.upsert_host(peer.clone(), &pairs.load()).unwrap();
     let (client, events) = HostSessionClient::new(Arc::new(IrohTransport::new(key)));
     client.connect(peer.clone(), "legacy".into(), "Test".into());
     assert!(matches!(

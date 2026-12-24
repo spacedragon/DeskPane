@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct PairedHostRecord: Codable, Equatable, Identifiable, Sendable {
@@ -60,37 +61,93 @@ public final class PairingStore {
         return home.appendingPathComponent(".deskpane/client_hosts.json")
     }
 
-    public func load() -> ClientStoreData {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode(ClientStoreData.self, from: data) else {
-            let fresh = ClientStoreData()
-            try? save(fresh)
-            return fresh
-        }
-        return decoded
+    private enum StoreError: Error {
+        case changed, busy
     }
 
-    public func save(_ storeData: ClientStoreData) throws {
+    // The shared Rust client uses the same permanent sidecar. Locking the
+    // JSON itself would stop protecting it after the first atomic rename.
+    private func withLock<T>(_ body: () throws -> T) throws -> T {
         let dir = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let lockURL = fileURL.appendingPathExtension("lock")
+        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw StoreError.busy }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    private func read() throws -> ClientStoreData {
+        try JSONDecoder().decode(ClientStoreData.self, from: Data(contentsOf: fileURL))
+    }
+
+    public func load() -> ClientStoreData {
+        do {
+            return try read()
+        } catch CocoaError.fileReadNoSuchFile {
+            return (try? withLock {
+                do {
+                    return try read()
+                } catch CocoaError.fileReadNoSuchFile {
+                    let fresh = ClientStoreData()
+                    try save(fresh)
+                    return fresh
+                }
+            }) ?? ClientStoreData()
+        } catch {
+            // Do not overwrite an unreadable or malformed file with a new profile.
+            return ClientStoreData()
+        }
+    }
+
+    private func save(_ storeData: ClientStoreData) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(storeData)
         try data.write(to: fileURL, options: .atomic)
     }
 
-    public func upsertHost(_ record: PairedHostRecord) throws -> ClientStoreData {
-        var data = load()
-        data.hosts.removeAll { $0.hostId == record.hostId }
-        data.hosts.append(record)
-        try save(data)
-        return data
+    private func edit(
+        hostId: String,
+        expected: ClientStoreData,
+        change: (inout [PairedHostRecord], Int?) throws -> Void
+    ) throws -> ClientStoreData {
+        try withLock {
+            var data = try read()
+            guard data == expected else { throw StoreError.changed }
+            let indices = data.hosts.indices.filter { data.hosts[$0].hostId == hostId }
+            guard indices.count <= 1 else { throw StoreError.changed }
+            try change(&data.hosts, indices.first)
+            try save(data)
+            return data
+        }
     }
 
-    public func removeHost(hostId: String) throws -> ClientStoreData {
-        var data = load()
-        data.hosts.removeAll { $0.hostId == hostId }
-        try save(data)
-        return data
+    public func upsertHost(_ record: PairedHostRecord, expected: ClientStoreData) throws -> ClientStoreData {
+        try edit(hostId: record.hostId, expected: expected) { hosts, index in
+            if let index {
+                hosts[index] = record
+            } else {
+                hosts.append(record)
+            }
+        }
+    }
+
+    public func updateSettings(_ record: PairedHostRecord, expected: ClientStoreData) throws -> ClientStoreData {
+        try edit(hostId: record.hostId, expected: expected) { hosts, index in
+            guard let index, hosts[index].authToken == record.authToken,
+                  hosts[index].certFingerprint == record.certFingerprint else { throw StoreError.changed }
+            hosts[index].clipboardEnabled = record.clipboardEnabled
+            hosts[index].selectedDisplayId = record.selectedDisplayId
+        }
+    }
+
+    public func removeHost(hostId: String, expected: ClientStoreData) throws -> ClientStoreData {
+        try edit(hostId: hostId, expected: expected) { hosts, index in
+            guard let index else { throw StoreError.changed }
+            hosts.remove(at: index)
+        }
     }
 }

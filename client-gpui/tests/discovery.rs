@@ -348,7 +348,7 @@ fn watch_reconnect_and_revoke(
             let host = Host::start(dir, next);
             let routes = visitor.connect(&record).expect("a refreshed route");
             let pairs = PairingStore::new(dir.join("pairs.json"));
-            pairs.upsert_host(record.clone()).unwrap();
+            pairs.upsert_host(record.clone(), &pairs.load()).unwrap();
             assert!(routes.apply(&pairs, &mut record).unwrap());
             assert!(has_port(&address(&record.address), next));
             find(found, &id, next);

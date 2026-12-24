@@ -85,7 +85,7 @@ async fn ticket_pair_save_reconnect_and_control() {
             auth_token: outcome.auth_token.unwrap(),
             clipboard_enabled: true,
             selected_display_id: None,
-        })
+        }, &pair_store.load())
         .unwrap();
     let record = pair_store.load().hosts.remove(0);
     assert_eq!(
@@ -737,7 +737,7 @@ async fn live_vm_4k_stream_probe() {
     };
     if save_home.is_some() {
         let store = PairingStore::new(key_dir.join("client_hosts.json"));
-        store.upsert_host(paired_record.clone()).unwrap();
+        store.upsert_host(paired_record.clone(), &store.load()).unwrap();
         eprintln!("[probe] saved paired host to {}", store.path().display());
     }
 

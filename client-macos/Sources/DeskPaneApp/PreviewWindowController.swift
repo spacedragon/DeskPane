@@ -684,7 +684,9 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         if var rec = activeHostRecord {
             rec.selectedDisplayId = disp.id
             activeHostRecord = rec
-            _ = try? pairingStore.upsertHost(rec)
+            if let updated = try? pairingStore.updateSettings(rec, expected: storeData) {
+                storeData = updated
+            }
         }
     }
 
@@ -709,6 +711,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         guard let window else { return }
         PairingSheetController.present(on: window) { [weak self] form in
             guard let self, let form else { return }
+            let expected = self.storeData
             self.hostStatusLabel.stringValue = "Host: Pairing with \(form.address):\(form.port)..."
             HostConnection.pair(
                 host: form.address,
@@ -737,7 +740,13 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
                             certFingerprint: form.fingerprint,
                             authToken: token
                         )
-                        _ = try? self.pairingStore.upsertHost(record)
+                        do {
+                            self.storeData = try self.pairingStore.upsertHost(record, expected: expected)
+                        } catch {
+                            self.hostStatusLabel.stringValue = "Host: Could not save pairing. Check the device list and try again."
+                            self.refreshPairedHostsPopup()
+                            return
+                        }
                         self.refreshPairedHostsPopup()
                         self.activeHostRecord = record
                         self.hostConnection.connect(
@@ -772,7 +781,9 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         if var rec = activeHostRecord {
             rec.clipboardEnabled = enabled
             activeHostRecord = rec
-            _ = try? pairingStore.upsertHost(rec)
+            if let updated = try? pairingStore.updateSettings(rec, expected: storeData) {
+                storeData = updated
+            }
         }
     }
 

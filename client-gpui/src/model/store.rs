@@ -100,11 +100,27 @@ impl Default for ClientStoreData {
 
 pub struct PairingStore {
     file_path: PathBuf,
+    #[cfg(test)]
+    before_replace: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+// Never unlink this sidecar. Replacing the JSON changes its inode and would
+// allow a second process to lock a different file during the same transaction.
+pub(crate) struct PairingLock(fs::File);
+
+impl Drop for PairingLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl PairingStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path }
+        Self {
+            file_path,
+            #[cfg(test)]
+            before_replace: None,
+        }
     }
 
     pub fn default_path() -> PathBuf {
@@ -117,6 +133,21 @@ impl PairingStore {
 
     pub fn path(&self) -> &Path {
         &self.file_path
+    }
+
+    pub(crate) fn lock(&self) -> std::io::Result<PairingLock> {
+        if let Some(parent) = self.file_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut options = fs::File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(self.file_path.with_added_extension("lock"))?;
+        // These mutations run on the UI thread. Report contention instead of
+        // freezing the app if another writer stalls.
+        file.try_lock()?;
+        Ok(PairingLock(file))
     }
 
     fn parse(bytes: &[u8]) -> std::io::Result<ClientStoreData> {
@@ -133,24 +164,23 @@ impl PairingStore {
 
     fn load_or_create(&self) -> std::io::Result<ClientStoreData> {
         match fs::read(&self.file_path) {
+            Ok(bytes) => return Self::parse(&bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let _lock = self.lock()?;
+        match fs::read(&self.file_path) {
             Ok(bytes) => Self::parse(&bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let fresh = ClientStoreData::default();
-                self.save(&fresh)?;
+                self.write_json(&serde_json::to_vec_pretty(&fresh)?, None)?;
                 Ok(fresh)
             }
             Err(err) => Err(err),
         }
     }
 
-    pub fn save(&self, data: &ClientStoreData) -> std::io::Result<()> {
-        self.write_json(&serde_json::to_vec_pretty(data)?, None)
-    }
-
     fn write_json(&self, json: &[u8], original: Option<&[u8]>) -> std::io::Result<()> {
-        if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         use std::io::Write;
         let parent = self.file_path.parent().unwrap_or(Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -161,20 +191,29 @@ impl PairingStore {
         {
             return Err(std::io::Error::other("Pairings changed during save"));
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.before_replace {
+            hook();
+        }
         file.persist(&self.file_path).map_err(|e| e.error)?;
         Ok(())
     }
 
-    pub fn upsert_host(&self, mut record: PairedHostRecord) -> std::io::Result<ClientStoreData> {
+    pub fn upsert_host(
+        &self,
+        mut record: PairedHostRecord,
+        current: &ClientStoreData,
+    ) -> std::io::Result<ClientStoreData> {
         record.cert_fingerprint = normalize_fingerprint(&record.cert_fingerprint);
-        let mut data = self.load_or_create()?;
-        if let Some(existing) = data.hosts.iter_mut().find(|h| h.host_id == record.host_id) {
-            *existing = record;
-        } else {
-            data.hosts.push(record);
-        }
-        self.save(&data)?;
-        Ok(data)
+        let replacement = serde_json::to_value(&record)?;
+        self.edit_hosts(&record.host_id, current, |hosts, index| {
+            if let Some(index) = index {
+                hosts[index] = replacement;
+            } else {
+                hosts.push(replacement);
+            }
+            Ok(())
+        })
     }
 
     pub fn remove_host(
@@ -182,8 +221,21 @@ impl PairingStore {
         host_id: &str,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
-        self.edit_existing(host_id, current, |hosts, index| {
-            hosts.remove(index);
+        self.edit_hosts(host_id, current, |hosts, index| {
+            hosts.remove(index.ok_or_else(missing_pairing)?);
+            Ok(())
+        })
+    }
+
+    pub fn rename_host(
+        &self,
+        host_id: &str,
+        new_name: &str,
+        current: &ClientStoreData,
+    ) -> std::io::Result<ClientStoreData> {
+        self.edit_hosts(host_id, current, |hosts, index| {
+            hosts[index.ok_or_else(missing_pairing)?]["hostName"] = new_name.trim().into();
+            Ok(())
         })
     }
 
@@ -193,22 +245,28 @@ impl PairingStore {
         host: &PairedHostRecord,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
-        self.edit_existing(&host.host_id, current, |hosts, index| {
+        self.edit_hosts(&host.host_id, current, |hosts, index| {
+            let index = index.ok_or_else(missing_pairing)?;
+            let saved = &current.hosts[index];
+            if host.auth_token != saved.auth_token || host.cert_fingerprint != saved.cert_fingerprint
+            {
+                return Err(missing_pairing());
+            }
             hosts[index]["clipboardEnabled"] = host.clipboard_enabled.into();
             if let Some(display) = &host.selected_display_id {
                 hosts[index]["selectedDisplayId"] = display.clone().into();
             }
+            Ok(())
         })
     }
 
-    /// Never turn a failed read into an empty store or overwrite a replacement
-    /// pairing saved by a different instance.
-    fn edit_existing(
+    fn edit_hosts(
         &self,
         host_id: &str,
         current: &ClientStoreData,
-        edit: impl FnOnce(&mut Vec<serde_json::Value>, usize),
+        edit: impl FnOnce(&mut Vec<serde_json::Value>, Option<usize>) -> std::io::Result<()>,
     ) -> std::io::Result<ClientStoreData> {
+        let _lock = self.lock()?;
         if !self.file_path.symlink_metadata()?.is_file() {
             return Err(std::io::Error::other("Expected a pairing file"));
         }
@@ -221,32 +279,128 @@ impl PairingStore {
             .iter()
             .enumerate()
             .filter(|(_, h)| h.host_id == host_id);
-        let Some((index, _)) = matches.next() else {
-            return Err(std::io::Error::other("Pairing no longer present"));
-        };
+        let index = matches.next().map(|(index, _)| index);
         if matches.next().is_some() {
             return Err(std::io::Error::other("Ambiguous pairing ID"));
         }
 
         // Keep unknown fields written by other clients on the remaining devices.
         let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if json.get("hosts").is_none() {
+            json["hosts"] = serde_json::Value::Array(Vec::new());
+        }
         let hosts = json["hosts"]
             .as_array_mut()
             .ok_or_else(|| std::io::Error::other("Invalid host list"))?;
-        edit(hosts, index);
+        edit(hosts, index)?;
         let next = serde_json::to_vec_pretty(&json)?;
         let data = Self::parse(&next)?;
         self.write_json(&next, Some(&bytes))?;
         Ok(data)
     }
+}
 
-    pub fn rename_host(&self, host_id: &str, new_name: &str) -> std::io::Result<ClientStoreData> {
-        let mut data = self.load_or_create()?;
-        if let Some(host) = data.hosts.iter_mut().find(|h| h.host_id == host_id) {
-            host.host_name = new_name.trim().to_string();
+fn missing_pairing() -> std::io::Error {
+    std::io::Error::other("Pairing no longer present")
+}
+
+#[cfg(test)]
+mod pairing_races {
+    use super::*;
+    use std::process::Command;
+
+    const CHILD: &str = "DESKPANE_PAIRING_RACE_CHILD";
+
+    fn write(
+        store: &PairingStore,
+        current: &ClientStoreData,
+        operation: &str,
+    ) -> std::io::Result<ClientStoreData> {
+        match operation {
+            "replace" => {
+                let mut replacement = current.hosts[0].clone();
+                replacement.auth_token = "new".into();
+                store.upsert_host(replacement, current)
+            }
+            "rename" => store.rename_host("b", "Renamed", current),
+            "settings" => store.update_host_settings(&current.hosts[1], current),
+            "add" => {
+                let mut extra = current.hosts[1].clone();
+                extra.host_id = "c".into();
+                store.upsert_host(extra, current)
+            }
+            "a" | "b" => store.remove_host(operation, current),
+            _ => unreachable!(),
         }
-        self.save(&data)?;
-        Ok(data)
+    }
+
+    #[test]
+    fn unpair_serializes_competing_processes() {
+        // Run the second writer exactly between validation and replacement.
+        // It sees the old file, but must fail to acquire the first writer's lock.
+        if let Ok(operation) = std::env::var(CHILD) {
+            let store = PairingStore::new(PathBuf::from("race.json"));
+            let snapshot = store.load();
+            assert_eq!(snapshot.hosts.len(), 2);
+            let result = write(&store, &snapshot, &operation);
+            assert!(matches!(result, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+            assert!(store.load() == snapshot);
+            println!("writer blocked");
+            return;
+        }
+
+        for (first, second) in [
+            ("a", "b"),
+            ("a", "replace"),
+            ("replace", "a"),
+            ("a", "rename"),
+            ("a", "settings"),
+            ("a", "add"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("race.json");
+            let mut store = PairingStore::new(path.clone());
+            let mut snapshot = store.load();
+            for id in ["a", "b"] {
+                let host = PairedHostRecord {
+                    host_id: id.into(),
+                    host_name: "Twin".into(),
+                    address: "192.0.2.1".into(),
+                    port: 1,
+                    cert_fingerprint: String::new(),
+                    auth_token: "original".into(),
+                    clipboard_enabled: false,
+                    selected_display_id: None,
+                };
+                snapshot = store.upsert_host(host, &snapshot).unwrap();
+            }
+            let cwd = dir.path().to_owned();
+            store.before_replace = Some(Box::new(move || {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "model::store::pairing_races::unpair_serializes_competing_processes",
+                        "--nocapture",
+                    ])
+                    .current_dir(&cwd)
+                    .env(CHILD, second)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "expected lock contention for {second}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("writer blocked"));
+            }));
+            let committed = write(&store, &snapshot, first).unwrap();
+            let mut expected = snapshot.clone();
+            if first == "a" {
+                expected.hosts.remove(0);
+            } else {
+                expected.hosts[0].auth_token = "new".into();
+            }
+            assert!(committed == expected);
+            let reopened = PairingStore::new(path);
+            assert!(write(&reopened, &snapshot, second).is_err());
+            assert!(reopened.load() == expected);
+        }
     }
 }
 
@@ -301,7 +455,7 @@ fn unpair_rejects_missing_replaced_and_ambiguous_pairings() {
         clipboard_enabled: false,
         selected_display_id: None,
     };
-    let original = store.upsert_host(host.clone()).unwrap();
+    let original = store.upsert_host(host.clone(), &store.load()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -321,11 +475,11 @@ fn unpair_rejects_missing_replaced_and_ambiguous_pairings() {
     assert!(!store.path().exists());
     let mut changed = original.clone();
     changed.hosts[0].auth_token = "replacement".into();
-    store.save(&changed).unwrap();
+    fs::write(store.path(), serde_json::to_vec(&changed).unwrap()).unwrap();
     assert!(store.remove_host("test", &original).is_err());
     assert_eq!(store.load(), changed);
     changed.hosts.push(host);
-    store.save(&changed).unwrap();
+    fs::write(store.path(), serde_json::to_vec(&changed).unwrap()).unwrap();
     assert!(store.remove_host("test", &changed).is_err());
     assert_eq!(store.load(), changed);
 }
