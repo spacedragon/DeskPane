@@ -35,7 +35,7 @@ Not verified yet in various Windows policy environments: code signing, administr
 
 ## Remote gamepad preview
 
-1. On the Windows PC running the game, double-click `install-gamepad-driver.cmd` in the extracted archive if ViGEmBus is missing. Keep the adjacent PowerShell script with it. The helper downloads ViGEmBus 1.22.0 from its GitHub release, checks SHA-256 and the Windows signature, then launches the installer. Review the administrator prompt and complete setup. ViGEmBus is a retired third-party driver. DeskPane does not bundle or uninstall it.
+1. On the Windows PC running the game, open **Remote access** in DeskPane. Under **Virtual gamepad driver**, click **Install gamepad driver** if ViGEmBus is missing. If the driver is already installed, this section shows its status instead. The extracted archive also includes `install-gamepad-driver.cmd` as a fallback. Keep the adjacent PowerShell script with it. The helper downloads ViGEmBus 1.22.0 from its GitHub release, checks SHA-256 and the Windows signature, then launches the installer. Review the administrator prompt and complete setup. ViGEmBus is a retired third-party driver. DeskPane does not bundle or uninstall it.
 2. Pair the current macOS or Windows shared client. In the Host panel choose **Allow gamepad** beside its name, confirm on the Host, then reconnect. This permission starts off for every device. Use **Disable gamepad** to revoke it.
 3. Connect one standard controller to the client and focus a live desktop in control mode. Check the virtual Xbox 360 controller in `joy.cpl`. Move each stick and trigger and press buttons. Switch to view-only or unplug the controller and check that the virtual device disappears.
 
