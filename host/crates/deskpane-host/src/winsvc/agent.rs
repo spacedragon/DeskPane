@@ -102,6 +102,7 @@ pub fn run(id: u32) -> Result<()> {
                 res = ipc::serve(id, Channel::Operator, &host) => res,
                 res = ipc::serve(id, Channel::Admin, &host) => res,
                 res = ipc::serve(id, Channel::Clipboard, &host) => res,
+                res = ipc::serve(id, Channel::ClipboardImage, &host) => res,
                 res = host.approvals(rx) => res,
                 () = confirm_ready(id) => unreachable!(),
                 () = wait_for_stop(id, &stop, server.local_addr.port(), &host) => Ok(()),

@@ -564,6 +564,21 @@ mod private_station_tests {
             sa: *const c_void,
         ) -> isize;
         fn SetThreadDesktop(desktop: isize) -> i32;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *const c_void,
+        ) -> isize;
+        fn DestroyWindow(window: isize) -> i32;
         fn GetUserObjectInformationW(
             object: isize,
             index: i32,
@@ -591,9 +606,9 @@ mod private_station_tests {
     }
 
     /// Panics before any clipboard call could reach the interactive WinSta0.
-    fn enter_private_station() {
+    fn enter_private_station() -> isize {
         let original = station_name();
-        unsafe {
+        let desktop = unsafe {
             // Windows names the station; named ones need more rights.
             let station = CreateWindowStationW(std::ptr::null(), 0, WINSTA_ALL_ACCESS, std::ptr::null());
             assert_ne!(station, 0, "{}", std::io::Error::last_os_error());
@@ -609,13 +624,58 @@ mod private_station_tests {
             );
             assert_ne!(desktop, 0, "{}", std::io::Error::last_os_error());
             assert_ne!(SetThreadDesktop(desktop), 0, "{}", std::io::Error::last_os_error());
-        }
+            desktop
+        };
         let name = station_name();
         assert!(
             name != original && name.starts_with("Service-0x") && !name.eq_ignore_ascii_case("WinSta0"),
             "{original} -> {name}"
         );
         assert!(private().is_none());
+        desktop
+    }
+
+    /// Another program that keeps the clipboard open until dropped. It opens
+    /// with its own window: opens without one share a single lock.
+    struct Holder(Option<std::sync::mpsc::Sender<()>>, Option<std::thread::JoinHandle<()>>);
+    impl Holder {
+        fn new(desktop: isize) -> Self {
+            let (opened_tx, opened) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || unsafe {
+                assert_ne!(SetThreadDesktop(desktop), 0, "{}", std::io::Error::last_os_error());
+                const HWND_MESSAGE: isize = -3;
+                let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+                let window = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+                assert_ne!(window, 0, "{}", std::io::Error::last_os_error());
+                OpenClipboard(Some(windows::Win32::Foundation::HWND(window as _))).unwrap();
+                opened_tx.send(()).unwrap();
+                let _ = released.recv();
+                CloseClipboard().unwrap();
+                DestroyWindow(window);
+            });
+            opened.recv().unwrap();
+            Self(Some(release), Some(thread))
+        }
+    }
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            drop(self.0.take());
+            self.1.take().unwrap().join().unwrap();
+        }
     }
 
     fn empty() {
@@ -667,7 +727,7 @@ mod private_station_tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        enter_private_station();
+        let desktop = enter_private_station();
         empty();
         let (image, encoded) = sample();
         let file = [PathBuf::from(r"C:\DeskPane\test.txt")];
@@ -753,6 +813,241 @@ mod private_station_tests {
         assert_eq!(change_count(), after_files + 1);
         assert_eq!(change_count(), after_files + 1);
 
+        escaped_text_at_the_frame_limit();
+        busy_clipboard(desktop);
+        paste_waits_for_the_newest_copy();
         empty();
+    }
+
+    /// Text within its own limit whose finished message is exactly `size`
+    /// bytes once JSON escapes every control character.
+    fn escaped_text(size: usize) -> String {
+        use deskpane_protocol::{ClipboardUpdate, MessageBody, WireMessage};
+        let envelope = serde_json::to_vec(&WireMessage::v1(MessageBody::ClipboardUpdate(
+            ClipboardUpdate {
+                update_id: uuid::Uuid::nil().to_string(),
+                source_device_id: "client".into(),
+                host_seq: None,
+                text: String::new(),
+            },
+        )))
+        .unwrap();
+        let left = size - envelope.len();
+        let text = "\u{1}".repeat(left / 6) + &"x".repeat(left % 6);
+        assert!(text.len() < deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES);
+        text
+    }
+
+    /// A controller connected at the current clipboard, with sync on.
+    fn connected() -> crate::model::clipboard::ClipboardSyncController {
+        let mut clip = crate::model::clipboard::ClipboardSyncController::new("client".into(), 0);
+        set_access(Active);
+        clip.set_session_connected(true, true, change_count());
+        clip
+    }
+
+    /// The clipboard of the private station, read like the desktop's.
+    struct Station;
+    impl crate::model::clipboard::LocalClipboard for Station {
+        fn pending(&mut self) -> Option<i64> {
+            None
+        }
+        fn change_count(&mut self) -> i64 {
+            change_count()
+        }
+        fn read_text(&mut self) -> ClipboardText {
+            sync_read_text()
+        }
+    }
+
+    /// One look, the way the controller looks on a tick or a paste.
+    fn poll(
+        clip: &mut crate::model::clipboard::ClipboardSyncController,
+    ) -> Option<Result<deskpane_protocol::WireMessage, crate::model::clipboard::TextTooLarge>> {
+        clip.poll(&mut Station)
+    }
+
+    fn sent(
+        message: Option<Result<deskpane_protocol::WireMessage, crate::model::clipboard::TextTooLarge>>,
+    ) -> deskpane_protocol::ClipboardUpdate {
+        match message {
+            Some(Ok(deskpane_protocol::WireMessage {
+                body: deskpane_protocol::MessageBody::ClipboardUpdate(update),
+                ..
+            })) => update,
+            other => panic!("expected an update, got {other:?}"),
+        }
+    }
+
+    fn ack(update_id: &str, host_seq: u64, applied: bool) -> deskpane_protocol::ClipboardAck {
+        deskpane_protocol::ClipboardAck {
+            update_id: update_id.into(),
+            host_seq,
+            applied,
+            reason: None,
+        }
+    }
+
+    /// Copies from a real Win32 clipboard, through the gate, into desktop
+    /// sync. Only the limit itself: what fits and what is one byte over.
+    fn escaped_text_at_the_frame_limit() {
+        use crate::model::{clipboard::TextTooLarge, paste::{Paste, Undelivered}};
+        use deskpane_protocol::{MAX_FRAME_BYTES, framing::encode_frame};
+        let mut clip = connected();
+
+        // Exactly at the limit once escaped: goes out whole.
+        let largest = escaped_text(MAX_FRAME_BYTES);
+        assert!(write_text(&largest));
+        let Some(Ok(message)) = poll(&mut clip) else { panic!("largest text not sent") };
+        assert_eq!(serde_json::to_vec(&message).unwrap().len(), MAX_FRAME_BYTES);
+        assert!(encode_frame(&message).unwrap().len() > MAX_FRAME_BYTES);
+        let first = sent(Some(Ok(message)));
+        assert_eq!(first.text, largest);
+        assert_eq!(clip.paste.paste(1), Paste::Wait, "not confirmed yet");
+
+        // One byte more: only this copy is refused, and the local clipboard
+        // keeps it.
+        let over = escaped_text(MAX_FRAME_BYTES + 1);
+        assert!(write_text(&over));
+        assert_eq!(poll(&mut clip), Some(Err(TextTooLarge)));
+        assert_eq!(clip.paste.paste(1), Paste::Refuse(Undelivered::TooLarge));
+        assert_eq!(read_text().as_deref(), Some(over.as_str()));
+        // Pasting again finds nothing new, and nothing older is sent.
+        assert!(poll(&mut clip).is_none());
+        assert!(poll(&mut clip).is_none());
+        assert_eq!(clip.paste.paste(1), Paste::Refuse(Undelivered::TooLarge));
+        // The late confirmation is about the earlier text.
+        clip.handle_host_ack(&ack(&first.update_id, 1, true));
+        assert_eq!(clip.paste.paste(1), Paste::Refuse(Undelivered::TooLarge));
+        assert_eq!(clip.last_confirmed_host_seq, 1);
+        // Losing focus changes nothing about it.
+        set_access(Paused);
+        assert!(poll(&mut clip).is_none());
+        assert_eq!(clip.paste.paste(1), Paste::Refuse(Undelivered::TooLarge));
+        set_access(Active);
+
+        // The next copy that fits goes out; a paste waits for its answer.
+        assert!(write_text("next"));
+        let next = sent(poll(&mut clip));
+        assert_eq!(next.text, "next");
+        assert_ne!(next.update_id, first.update_id);
+        assert_eq!(clip.paste.paste(1), Paste::Wait);
+        clip.handle_host_ack(&ack(&next.update_id, 2, true));
+        assert_eq!(clip.paste.paste(1), Paste::Now);
+    }
+
+    /// Another program holds the clipboard: reading is retried at the same
+    /// copy, writing fails without moving anything, and a paste never goes
+    /// ahead with what the Host had before.
+    fn busy_clipboard(desktop: isize) {
+        use crate::model::paste::{Paste, Undelivered};
+        use deskpane_protocol::ClipboardUpdate;
+        let mut clip = connected();
+
+        // A copy, then the other program keeps the clipboard open.
+        assert!(write_text("copied while busy"));
+        let count = change_count();
+        let holder = Holder::new(desktop);
+        assert_eq!(sync_read_text(), ClipboardText::Busy);
+        assert_eq!(read_text(), None);
+        assert!(poll(&mut clip).is_none());
+        assert!(poll(&mut clip).is_none());
+        assert_eq!(clip.paste.paste(1), Paste::Wait, "unread copy holds the paste");
+
+        // Writing fails and leaves both the count and the controller alone.
+        assert!(!sync_write_text("lost"));
+        assert!(!write_text("lost"));
+        assert_eq!(change_count(), count);
+        let remote = ClipboardUpdate {
+            update_id: "remote-1".into(),
+            source_device_id: "host".into(),
+            host_seq: Some(7),
+            text: "from host".into(),
+        };
+        let answer = clip.handle_remote_update(&remote, |text| {
+            sync_write_text(text).then(change_count)
+        });
+        assert!(answer.is_none(), "a failed write is never confirmed");
+        assert_eq!(clip.last_confirmed_host_seq, 0);
+        assert_eq!(clip.paste.paste(1), Paste::Wait);
+
+        // Released: the same copy is read and sent, not skipped.
+        drop(holder);
+        assert_eq!(change_count(), count);
+        let update = sent(poll(&mut clip));
+        assert_eq!(update.text, "copied while busy");
+        assert_eq!(clip.paste.paste(1), Paste::Wait);
+        clip.handle_host_ack(&ack(&update.update_id, 8, false));
+        assert_eq!(clip.paste.paste(1), Paste::Refuse(Undelivered::Failed), "Host did not take it");
+
+        // Busy for good: given up after a while, and the paste is refused.
+        assert!(write_text("never readable"));
+        let holder = Holder::new(desktop);
+        let mut looks = 0;
+        while clip.paste.is_unread() || looks == 0 {
+            assert!(poll(&mut clip).is_none());
+            looks += 1;
+            assert!(looks < 100, "never gave up");
+        }
+        assert_eq!(clip.paste.paste(1), Paste::Refuse(Undelivered::Failed));
+        drop(holder);
+        assert!(poll(&mut clip).is_none(), "the abandoned copy is not sent later");
+
+        // The next copy is news again.
+        assert!(write_text("after busy"));
+        assert_eq!(sent(poll(&mut clip)).text, "after busy");
+    }
+
+    /// A paste waits until the Host confirms the newest copy. A confirmation
+    /// of the copy before must not let it through.
+    fn paste_waits_for_the_newest_copy() {
+        use crate::model::{
+            clipboard::ClipboardLease,
+            input::InputSessionController,
+            paste::{Paste, Settled, Undelivered, settle},
+        };
+        use deskpane_protocol::KeyCode;
+        let mut clip = connected();
+
+        assert!(write_text("A"));
+        let a = sent(poll(&mut clip));
+        assert_eq!(clip.paste.paste(1), Paste::Wait);
+
+        // B is polled before A's answer: A's answer releases nothing.
+        assert!(write_text("B"));
+        let b = sent(poll(&mut clip));
+        clip.handle_host_ack(&ack(&a.update_id, 1, true));
+        assert_eq!(clip.paste.outcome(), None, "the paste was for A, not B");
+        assert_eq!(clip.paste.paste(1), Paste::Wait);
+        clip.handle_host_ack(&ack(&b.update_id, 2, true));
+        assert_eq!(clip.paste.paste(1), Paste::Now);
+
+        // The user pastes while C is on its way, then copies D, and C's answer
+        // arrives before the next poll. Looking first finds D and drops the
+        // paste, which was not for D.
+        assert!(write_text("C"));
+        let c = sent(poll(&mut clip));
+        let mut lease = ClipboardLease::default();
+        lease.update(true, true);
+        let mut input = InputSessionController::default();
+        input.set_video_signal_active(true);
+        input.set_user_control_enabled(true);
+        input.set_window_focused(true);
+        input.set_host_state(true, true);
+        input.handle_key(KeyCode::ControlLeft, true, false);
+        let (mut keys, is_paste) = input.handle_key(KeyCode::KeyV, true, false);
+        assert!(is_paste);
+        assert_eq!(clip.paste.paste(lease.generation()), Paste::Wait);
+        input.withhold_paste(&mut keys, true);
+        assert!(write_text("D"));
+        clip.handle_host_ack(&ack(&c.update_id, 3, true));
+        let (news, settled) =
+            settle(&mut input, &mut clip, &mut Station, &lease, std::time::Instant::now());
+        assert_eq!(settled, Some(Settled::Refuse(Undelivered::Failed)));
+        let d = sent(news);
+        assert_eq!(d.text, "D");
+        assert_eq!(clip.paste.paste(1), Paste::Wait);
+        clip.handle_host_ack(&ack(&d.update_id, 4, true));
+        assert_eq!(clip.paste.paste(1), Paste::Now);
     }
 }
