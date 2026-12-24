@@ -226,18 +226,11 @@ impl DesktopOutbound {
     }
 
     fn push(&mut self, msg: WireMessage) {
-        match &msg.body {
-            MessageBody::ControlState(state) => {
-                self.controlling = state.active;
-                // This confirms control for the new displays, as on the Host.
-                self.displays_changed &= !state.active;
-            }
-            MessageBody::ClipboardToggle(toggle) => {
-                self.clipboard_disabled = !toggle.enabled;
-                if self.clipboard_disabled {
-                    self.end_text();
-                }
-            }
+        // What ends access counts at once. What starts it counts only if the
+        // Host will hear of it.
+        let (control, sync) = match &msg.body {
+            MessageBody::ControlState(state) => (Some(state.active), None),
+            MessageBody::ClipboardToggle(toggle) => (None, Some(toggle.enabled)),
             // These need their grant.
             MessageBody::ClipboardUpdate(_)
             | MessageBody::FileClipboardUpdate(_)
@@ -246,12 +239,24 @@ impl DesktopOutbound {
                 self.queue.push(msg);
                 return;
             }
+        };
+        if sync == Some(false) {
+            self.clipboard_disabled = true;
+            self.end_text();
         }
         // Count even a dropped request. The Host cannot confirm a revision
         // it never received, so queue saturation can only disable sharing.
         self.revision += 1;
         self.invalidate();
-        self.queue.push(msg);
+        let queued = self.queue.push(msg);
+        if let Some(active) = control {
+            self.controlling = active;
+            // This confirms control for the new displays, as on the Host.
+            self.displays_changed &= !(active && queued);
+        }
+        if sync == Some(true) && queued {
+            self.clipboard_disabled = false;
+        }
     }
 
     fn confirm(&mut self, revision: u64, enabled: bool) -> Option<tokio::sync::watch::Receiver<()>> {

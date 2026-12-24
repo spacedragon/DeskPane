@@ -541,8 +541,13 @@ fn a_copy_right_after_access_returned_is_news(app: &mut TestAppContext) {
         session.tick();
         assert_eq!(session.pasted(), 0);
         assert_eq!(session.texts(), ["A", "new"]);
+        session.confirm(0);
+        assert_eq!(session.pasted(), 0, "not the answer it waits for");
         session.confirm(1);
         assert_eq!(session.pasted(), 1);
+        session.confirm(1);
+        session.tick();
+        assert_eq!(session.pasted(), 0);
     }
 }
 

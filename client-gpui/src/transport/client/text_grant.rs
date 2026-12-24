@@ -132,6 +132,47 @@ async fn queued_text_does_not_outlive_its_grant() {
     .unwrap();
 }
 
+/// Turning sync off ends the grant for good. Turning it on again counts only
+/// if the Host will hear of it.
+#[test]
+fn sync_has_to_be_turned_on_on_the_wire() {
+    let toggle = |enabled| {
+        WireMessage::v1(MessageBody::ClipboardToggle(deskpane_protocol::ClipboardToggle { enabled }))
+    };
+    let mut out = DesktopOutbound { host_control: true, ..Default::default() };
+    let old = out.grant_text().unwrap();
+    assert!(out.push_text(&old, text("queued")));
+    out.push(toggle(false));
+    assert_eq!(out.pop(), Some(toggle(false)), "without the text");
+    assert!(out.grant_text().is_none());
+
+    let filler = || WireMessage::v1(MessageBody::Ping(Ping { seq: 1, sent_at_ms: 0 }));
+    while out.queue.len() < deskpane_protocol::MAX_OUTBOUND_QUEUE_LEN {
+        out.push(filler());
+    }
+    out.push(toggle(true));
+    assert!(out.grant_text().is_none(), "the message was dropped");
+    while let Some(message) = out.pop() {
+        assert_eq!(message, filler());
+    }
+
+    // The same for control of new displays.
+    out.push(toggle(true));
+    out.host_control(&WireControlState { active: false, reason: "display_changed".into() });
+    while out.queue.len() < deskpane_protocol::MAX_OUTBOUND_QUEUE_LEN {
+        out.push(filler());
+    }
+    out.push(control(true, "ready"));
+    let new = out.grant_text();
+    let heard = std::iter::from_fn(|| out.pop()).any(|m| m == control(true, "ready"));
+    assert_eq!(new.is_some(), heard);
+    out.push(control(true, "ready"));
+    out.push(toggle(true));
+    let new = out.grant_text().unwrap();
+    assert!(!out.push_text(&old, text("old")));
+    assert!(out.push_text(&new, text("new")));
+}
+
 /// Even text that somehow stayed in the queue does not get past its end.
 #[test]
 fn taking_from_the_queue_checks_the_grant() {
