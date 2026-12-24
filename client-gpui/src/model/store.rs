@@ -279,8 +279,8 @@ impl Default for DevicePreferences {
 impl DevicePreferences {
     pub fn choose_source(&mut self, device: Option<(&str, &str, bool)>) {
         self.source = match device {
-            Some((id, name, is_card)) => {
-                if is_card {
+            Some((id, name, remember_input)) => {
+                if remember_input {
                     self.capture_id = Some(id.into());
                     self.capture_name = Some(name.into());
                 }
@@ -435,6 +435,22 @@ fn virtual_display_prefs_migrate_legacy_layouts_without_overwriting_new_entries(
     assert_eq!(prefs.virtual_display_pref("missing"), VirtualDisplayPreference::default());
 }
 
+#[test]
+fn retired_auto_replace_never_disables_a_monitor_by_default() {
+    use deskpane_protocol::VirtualDisplayLayout::{Mirror, ReplaceOnly};
+    let mut prefs: ClientPrefsData = serde_json::from_str(r#"{
+        "virtualDisplayLayouts": {"old":"replace", "off":"replace_only"},
+        "virtualDisplays": {"saved":{"layout":"replace","enabled":true}}
+    }"#).unwrap();
+    assert!(prefs.migrate_virtual_displays());
+    assert!(!prefs.migrate_virtual_displays());
+    for id in ["old", "saved", "new"] {
+        assert_eq!(prefs.virtual_display_pref(id).layout, Mirror);
+    }
+    assert!(prefs.virtual_display_pref("saved").enabled);
+    assert_eq!(prefs.virtual_display_pref("off").layout, ReplaceOnly);
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CaptureInput {
@@ -479,7 +495,7 @@ impl Default for VirtualDisplayPreference {
         Self {
             enabled: false,
             mode: deskpane_protocol::DisplayMode::new(1920, 1080, 60),
-            layout: deskpane_protocol::VirtualDisplayLayout::Replace,
+            layout: deskpane_protocol::VirtualDisplayLayout::Mirror,
         }
     }
 }
@@ -596,6 +612,16 @@ impl ClientPrefsData {
     /// without overwriting newer explicit preferences.
     pub fn migrate_virtual_displays(&mut self) -> bool {
         let mut changed = false;
+        use deskpane_protocol::VirtualDisplayLayout::{Mirror, Replace};
+        // Do not turn off a physical display without an explicit choice.
+        for layout in self.virtual_display_layouts.values_mut()
+            .chain(self.virtual_displays.values_mut().map(|pref| &mut pref.layout))
+        {
+            if *layout == Replace {
+                *layout = Mirror;
+                changed = true;
+            }
+        }
         for (host_id, &layout) in &self.virtual_display_layouts {
             if !self.virtual_displays.contains_key(host_id) {
                 self.virtual_displays.insert(

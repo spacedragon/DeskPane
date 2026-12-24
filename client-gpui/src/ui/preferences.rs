@@ -4,6 +4,7 @@ use gpui_kit::component::{
     Disableable as _,
     Sizable as _,
     button::{Button, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenuItem},
     slider::{SliderEvent, SliderState},
     switch::Switch,
 };
@@ -11,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{controller::AppController, theme::tokens};
+use crate::bridge::VideoDeviceInfo;
 use crate::model::{store::PairedHostRecord, virtual_display};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -288,17 +290,15 @@ pub fn virtual_display_panel(
     let shown = virtual_display::removable(status);
     let unavailable = connected && (!host_supported || virtual_display::is_unavailable(status));
     let pref = ctrl.virtual_display_pref(&host.host_id);
-    let chosen_choice = virtual_display::Choice::from_mode(&pref.mode).unwrap_or_default();
-    let shown_layout = virtual_display::shown_layout(status, pref.layout);
-    let switch_checked = if connected {
-        pref.enabled || matches!(status.map(|s| s.state), Some(State::Active | State::Starting))
-    } else {
-        pref.enabled
-    };
+    // Keep the switch and its controls available while the Host still
+    // has a display to remove, including a pending cleanup.
+    let switch_checked = !unavailable && (pref.enabled || shown);
     let can_edit_offline = surface == Surface::Settings && !connected;
     let can_apply = virtual_display::can_activate(connected, host_supported, status, can_manage);
 
-    let status_text = if !connected {
+    let status_text = if !connected && pref.enabled {
+        tr::vd_on_connect().to_owned()
+    } else if !connected {
         tr::vd_off().to_owned()
     } else if !host_supported {
         tr::vd_unavailable().to_owned()
@@ -313,14 +313,73 @@ pub fn virtual_display_panel(
         tokens::SECONDARY_FG
     };
     let label_color = if dark { 0xA1A1AA } else { tokens::MUTED_FG };
+    let toggle_ctrl = controller.clone();
+    let toggle_host_id = host_id.clone();
+
+    let panel = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(if dark { 12. } else { 13. }))
+                                .text_color(rgb(if dark { 0xF4F4F5 } else { tokens::FG }))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(tr::vd_enable()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(status_color))
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    virtual_display_switch(
+                        surface,
+                        connected,
+                        host_supported,
+                        status,
+                        can_manage,
+                        switch_checked,
+                    )
+                    .on_change(move |checked, _, cx| {
+                        toggle_ctrl.update(cx, |ctrl, cx| {
+                            ctrl.set_virtual_display_enabled(&toggle_host_id, *checked);
+                            cx.notify();
+                        });
+                    }),
+                ),
+        );
+    if !switch_checked {
+        return panel;
+    }
+
     let note = if connected && host_supported {
         virtual_display::note(status)
     } else {
         None
     };
 
+    let chosen_choice = virtual_display::Choice::from_mode(&pref.mode).unwrap_or_default();
+    let shown_layout = virtual_display::shown_layout(status, pref.layout);
+    let layout_hint = match shown_layout {
+        Layout::Replace | Layout::ReplaceOnly => tr::vd_replace_only_hint(),
+        Layout::Mirror => tr::vd_mirror_hint(),
+        Layout::Extend => tr::vd_extend_hint(),
+    };
     let layout_choices = [
-        (Layout::Replace, tr::vd_layout_replace()),
         (Layout::ReplaceOnly, tr::vd_layout_replace_only()),
         (Layout::Mirror, tr::vd_layout_mirror()),
         (Layout::Extend, tr::vd_layout_extend()),
@@ -412,55 +471,7 @@ pub fn virtual_display_panel(
     let apply_ctrl = controller.clone();
     let remove_ctrl = controller.clone();
     let remove_host_id = host_id.clone();
-    let toggle_ctrl = controller.clone();
-    let toggle_host_id = host_id.clone();
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(if dark { 12. } else { 13. }))
-                                .text_color(rgb(if dark { 0xF4F4F5 } else { tokens::FG }))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(tr::vd_enable()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(status_color))
-                                .child(status_text),
-                        ),
-                )
-                .child(
-                    virtual_display_switch(
-                        surface,
-                        connected,
-                        host_supported,
-                        status,
-                        can_manage,
-                        switch_checked,
-                    )
-                    .on_change(move |checked, _, cx| {
-                        toggle_ctrl.update(cx, |ctrl, cx| {
-                            ctrl.set_virtual_display_enabled(&toggle_host_id, *checked);
-                            cx.notify();
-                        });
-                    }),
-                ),
-        )
+    panel
         .children(note.map(|n| {
             div()
                 .text_size(px(11.))
@@ -472,8 +483,9 @@ pub fn virtual_display_panel(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().text_size(px(11.)).text_color(rgb(label_color)).child(tr::virtual_display()))
-                .child(layout_choices),
+                .child(div().text_size(px(11.)).text_color(rgb(label_color)).child(tr::vd_layout()))
+                .child(layout_choices)
+                .child(div().text_size(px(11.)).text_color(rgb(label_color)).child(layout_hint)),
         )
         .child(
             div()
@@ -533,6 +545,53 @@ pub fn virtual_display_panel(
         )
 }
 
+fn input_choices(devices: &[VideoDeviceInfo]) -> Vec<(String, String)> {
+    let inputs = devices.iter().filter(|d| !d.is_test_pattern);
+    inputs.clone().map(|dev| {
+        let mut label = dev.name.clone();
+        if inputs.clone().filter(|d| d.name == dev.name).nth(1).is_some() {
+            let suffix = dev.id.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+            label.push_str(" · ");
+            label.push_str(&dev.id[suffix..]);
+        }
+        (dev.id.clone(), label)
+    }).collect()
+}
+
+fn external_input_menu(
+    inputs: Vec<(String, String)>,
+    selected: Option<&str>,
+    surface: Surface,
+    select: impl Fn(&str, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let selected = inputs.iter().position(|(id, _)| Some(id.as_str()) == selected);
+    let label = match selected {
+        Some(i) => tr::external_input_name(&inputs[i].1),
+        None => tr::external_input().to_owned(),
+    };
+    let dark = surface == Surface::Session;
+    Button::new("external-input")
+        .accessibility_label(label.clone())
+        .tooltip(if inputs.is_empty() { tr::no_external_input().to_owned() } else { label.clone() })
+        .disabled(inputs.is_empty())
+        .aria_selected(selected.is_some())
+        .with_size(px(31.))
+        .when(selected.is_some() && !dark, |b| b.primary().outline())
+        .when(dark && selected.is_none(), |b| b.bg(rgb(0x303034)).text_color(rgb(0xE4E4E7)))
+        .dropdown_caret(true)
+        .child(div().max_w(px(if dark { 206. } else { 288. })).truncate().child(label))
+        .dropdown_menu(move |menu, _, _| {
+            let menu = menu.min_w(px(180.)).max_h(px(288.)).scrollable(true);
+            inputs.iter().enumerate().fold(menu, |menu, (i, (id, name))| {
+                let select = select.clone();
+                let id = id.clone();
+                menu.item(PopupMenuItem::new(name.clone())
+                    .checked(selected == Some(i))
+                    .on_click(move |_, _, cx| select(&id, cx)))
+            })
+        })
+}
+
 pub fn video_sources(controller: &Entity<AppController>, surface: Surface, cx: &App) -> Div {
     let ctrl = controller.read(cx);
     let router = match surface {
@@ -541,68 +600,43 @@ pub fn video_sources(controller: &Entity<AppController>, surface: Surface, cx: &
     };
     let availability = ctrl.video_availability(surface);
     let network = router.is_network_selected(&availability);
+    let active = router.active_video_device_id.as_deref().filter(|_| !network);
+    let target = ctrl.profile_id(surface).map(str::to_owned);
+    let choose = {
+        let controller = controller.clone();
+        move |device: Option<&str>, cx: &mut App| {
+            controller.update(cx, |ctrl, cx| {
+                // The user may have switched hosts while the menu was open.
+                if ctrl.profile_id(surface) == target.as_deref() {
+                    ctrl.choose_source(surface, device);
+                    cx.notify();
+                }
+            })
+        }
+    };
     div()
         .flex()
         .flex_wrap()
+        .items_center()
         .gap(px(6.))
         .when(availability.is_selectable(), |row| {
-            let controller = controller.clone();
+            let choose = choose.clone();
             row.child(
-                choice("network-video", tr::network_video().into(), network, surface).on_click(
-                    move |_, _, cx| {
-                        controller.update(cx, |ctrl, cx| {
-                            ctrl.choose_source(surface, None);
-                            cx.notify();
-                        })
-                    },
-                ),
+                choice("network-video", tr::network_video().into(), network, surface)
+                    .on_click(move |_, _, cx| choose(None, cx)),
             )
         })
-        .children(ctrl.video_devices.iter().map(|dev| {
-            let label = if dev.is_test_pattern {
-                tr::test_pattern().to_string()
-            } else if dev.is_external {
-                tr::card_name(&dev.name)
-            } else {
-                dev.name.clone()
-            };
-            let label = if ctrl
-                .video_devices
-                .iter()
-                .filter(|d| d.name == dev.name)
-                .count()
-                > 1
-            {
-                let suffix = dev
-                    .id
-                    .chars()
-                    .rev()
-                    .take(8)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<String>();
-                format!("{label} · {suffix}")
-            } else {
-                label
-            };
-            let selected =
-                !network && router.active_video_device_id.as_deref() == Some(dev.id.as_str());
-            let controller = controller.clone();
-            let id = dev.id.clone();
-            choice(
-                SharedString::from(format!("video-{id}")),
-                label,
-                selected,
-                surface,
-            )
-            .on_click(move |_, _, cx| {
-                controller.update(cx, |ctrl, cx| {
-                    ctrl.choose_source(surface, Some(&id));
-                    cx.notify();
-                })
-            })
+        .child(external_input_menu(input_choices(&ctrl.video_devices), active, surface, {
+            let choose = choose.clone();
+            move |id, cx| choose(Some(id), cx)
         }))
+        .when_some(ctrl.video_devices.iter().find(|d| d.is_test_pattern), |row, test| {
+            let id = test.id.clone();
+            row.child(
+                choice("test-pattern", tr::test_pattern().into(), active == Some(&id), surface)
+                    .on_click(move |_, _, cx| choose(Some(&id), cx)),
+            )
+        })
 }
 
 /// Each window owns its own thumb and drag state. Mirror the controller's
@@ -648,7 +682,61 @@ pub fn bind_volume<V: 'static>(
 mod tests {
     use super::{Surface, clipboard_switch, office_chroma_444_switch, virtual_display_switch};
     use deskpane_protocol::{VirtualDisplayState, VirtualDisplayStatus};
-    use gpui_kit::{Context, IntoElement, Modifiers, Render, TestAppContext, Window, point, px};
+    use gpui_kit::{Context, IntoElement, Modifiers, ParentElement as _, Render, TestAppContext, Window, point, px};
+
+    #[test]
+    fn external_inputs_group_cameras_and_cards_but_not_patterns() {
+        use crate::bridge::VideoDeviceInfo;
+        let devices = [
+            VideoDeviceInfo { id: "usb-a".into(), name: "HDMI".into(), is_external: true, ..Default::default() },
+            VideoDeviceInfo { id: "usb-b".into(), name: "HDMI".into(), is_external: true, ..Default::default() },
+            VideoDeviceInfo { id: "cam".into(), name: "Camera".into(), ..Default::default() },
+            VideoDeviceInfo { id: "test".into(), is_test_pattern: true, ..Default::default() },
+        ];
+        assert_eq!(super::input_choices(&devices), [
+            ("usb-a".into(), "HDMI · usb-a".into()),
+            ("usb-b".into(), "HDMI · usb-b".into()),
+            ("cam".into(), "Camera".into()),
+        ]);
+        assert!(super::input_choices(&devices[3..]).is_empty());
+    }
+
+    struct InputProbe(Surface, Option<String>);
+
+    impl Render for InputProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = cx.entity().downgrade();
+            gpui_kit::div().child(super::external_input_menu(
+                vec![("usb".into(), "HDMI".into()), ("cam".into(), "Camera".into())],
+                self.1.as_deref(),
+                self.0,
+                move |id, cx| {
+                    view.update(cx, |probe, cx| {
+                        probe.1 = Some(id.to_owned());
+                        cx.notify();
+                    }).unwrap();
+                },
+            ))
+        }
+    }
+
+    #[test]
+    fn external_input_menu_selects_by_id_on_both_surfaces() {
+        for surface in [Surface::Settings, Surface::Session] {
+            let mut app = TestAppContext::single();
+            app.update(gpui_kit::init);
+            let (view, cx) = app.add_window_view(|_, _| InputProbe(surface, None));
+            cx.simulate_resize(gpui_kit::size(px(340.), px(270.)));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.simulate_mouse_move(point(px(22.), px(80.)), None, Modifiers::none());
+            cx.simulate_click(point(px(22.), px(80.)), Modifiers::none());
+            cx.run_until_parked();
+            view.read_with(cx, |probe, _| assert_eq!(probe.1.as_deref(), Some("cam")));
+        }
+    }
 
     struct VdSwitchProbe {
         surface: Surface,
