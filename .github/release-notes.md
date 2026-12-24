@@ -44,8 +44,11 @@ Local capture cards are not blurred. Their picture stays on the client computer.
 
 ## Known limitations
 
-- A 60 fps target does not guarantee 60 displayed frames every second. Sudden scene changes can still cause a brief pause. Actual performance depends on both devices and the network.
-- Withholding previews around Windows lock, sign-in and administrator prompts is covered by automated tests with simulated states. It has not been verified on a physical computer.
+- On Windows PCs with AMD graphics, a sudden scene change under heavy load can pause the picture for several seconds. A 60 fps target does not guarantee 60 displayed frames every second.
+- We have not verified dynamic bitrate changes on the GamePC test system or completed the two 10-minute 4K60 streaming tests on that system, one over Ethernet and one over Wi-Fi.
+- We have not tested upgrading an installed Windows service and rolling it back on a physical PC.
+- We tested preview suppression with simulated Windows lock, sign-in and administrator prompts. We have not verified on a physical PC that previews disappear and no picture is saved when the screen locks or protected content is masked and unmasked.
+- We tested the Steam Deck interface on a virtual display. We have not verified it on the device’s physical desktop.
 - Automatic detection may select Game for a film or presentation. Choose Media or Office manually if needed.
 
 ## Installation
