@@ -29,6 +29,22 @@ DeskPane supports bidirectional file and directory transfers between the macOS/c
   - Plain-text clipboard synchronization (`ClipboardUpdate`) remains intact and unaffected.
   - Raw Host file paths are never broadcast in clipboard updates; files are pulled on demand via authorized `FileClipboardFetch` over a dedicated file transfer connection.
 
+## Drag and Drop
+
+Files and folders can be dragged from Finder to a Host. Dragging copies: sources are only read. Every drop uses the per-device permission, conflict handling, verification and cancellation described above.
+
+| Drop on | Result |
+| --- | --- |
+| **Remote desktop picture** | The file transfer window opens and asks for a remote folder. Nothing is sent, not even a file name, until you click **Save here**. |
+| **Folder row in the remote file list** | The files go into that folder. |
+| **Elsewhere in the remote file list** | The files go to the open folder. |
+| **Elsewhere in the file transfer window** | The window asks for a remote folder, as above. |
+
+- The Host does not report which folder or window lies under the pointer, so DeskPane never guesses a target from the drop position on the picture. A file drag is not forwarded as remote mouse input.
+- Without permission or a connection, dropped files stay in the window as a pending choice. After access is granted, reconnect and confirm the folder.
+- Dragging remote files to this computer is not available. Use **Download**. Single application windows do not exist in DeskPane yet, so they cannot accept drops.
+- Windows and Linux clients share this window code. Dropping on them has not been tested on a real desktop.
+
 ## Traffic Priority Isolation
 
 1. **QUIC Stream Priority**: `CONTROL_STREAM_PRIORITY (10)` > `VIDEO_KEYFRAME_STREAM_PRIORITY (5)` > `VIDEO_STREAM_PRIORITY (0)` > `FILE_STREAM_PRIORITY (-10)`.

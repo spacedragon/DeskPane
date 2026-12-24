@@ -83,6 +83,46 @@ fn hud_layer<V: 'static>(
 }
 mod corner;
 
+const FILE_DROP_GROUP: &str = "session-canvas";
+
+/// Accepts files from this computer without forwarding the drag as remote input.
+fn accept_files<V: 'static>(
+    canvas: Stateful<Div>,
+    cx: &Context<V>,
+    accept: fn(&mut V, Vec<std::path::PathBuf>, &mut Context<V>),
+) -> Stateful<Div> {
+    canvas.on_drop(cx.listener(move |view, files: &ExternalPaths, _, cx| {
+        accept(view, files.paths().to_vec(), cx);
+    }))
+}
+
+/// Explains the drop while files are over the picture.
+fn file_drop_hint(content: impl IntoElement) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .border_2()
+        .border_color(rgb(tokens::PRIMARY))
+        .bg(rgba(0x00000080))
+        .flex()
+        .items_center()
+        .justify_center()
+        .invisible()
+        // GPUI tests the drag only for elements with a hitbox. A group adds one.
+        .group("file-drop-hint")
+        .group_drag_over::<ExternalPaths>(FILE_DROP_GROUP, |s| s.visible())
+        .child(
+            div()
+                .px(px(18.0))
+                .py(px(10.0))
+                .rounded(px(18.0))
+                .bg(tokens::hud_bg())
+                .text_color(rgb(0xF4F4F5))
+                .text_size(px(14.0))
+                .child(content),
+        )
+}
+
 pub struct SessionWindowView {
     controller: Entity<AppController>,
     focus_handle: FocusHandle,
@@ -334,6 +374,10 @@ impl SessionWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // GPUI reports a file drag as a pressed mouse. It is not remote input.
+        if cx.has_active_drag() {
+            return;
+        }
         let titlebar_vis = self
             .controller
             .read(cx)
@@ -2019,6 +2063,11 @@ impl Render for SessionWindowView {
             .session_host()
             .map(|h| h.host_name.clone())
             .unwrap_or_else(|| "Host".to_string());
+        let drop_hint = if ctrl.session_host().is_some() {
+            tr::ft_drop_hint(&host_name)
+        } else {
+            tr::ft_drop_no_host().to_owned()
+        };
         let frame_pb = ctrl
             .current_frame
             .as_ref()
@@ -2140,6 +2189,7 @@ impl Render for SessionWindowView {
             // Main Video Canvas Surface
             .child(
                 div()
+                    .group(FILE_DROP_GROUP)
                     .relative()
                     .flex_1()
                     .w_full()
@@ -2236,8 +2286,16 @@ impl Render for SessionWindowView {
                                     Self::handle_canvas_mouse_down, Self::handle_canvas_mouse_up);
                                 canvas
                             })
-                            .on_scroll(cx.listener(Self::handle_canvas_scroll)),
+                            .on_scroll(cx.listener(Self::handle_canvas_scroll))
+                            .map(|canvas| {
+                                accept_files(canvas, cx, |this, paths, cx| {
+                                    this.controller.update(cx, |ctrl, cx| {
+                                        ctrl.drop_files_on_desktop(paths, cx);
+                                    });
+                                })
+                            }),
                     )
+                    .child(file_drop_hint(drop_hint))
                     .when(holding, |canvas| {
                         canvas.child(
                             div()

@@ -9,6 +9,11 @@ publish = false
 name = "deskpane-gpui"
 path = "src/main.rs"
 
+# Runs its own AppKit event loop on the main thread.
+[[test]]
+name = "macos_finder_drag"
+harness = false
+
 [dependencies]
 deskpane-i18n = { path = "../host/crates/deskpane-i18n" }
 tempfile = "3"

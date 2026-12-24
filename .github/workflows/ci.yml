@@ -275,6 +275,15 @@ jobs:
           --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
           ${{ matrix.skip }}
 
+      # Moves the real pointer from Finder to the transfer window. The runner's
+      # desktop is disposable. Never set this variable on a computer in use.
+      - name: Drag a file from Finder
+        if: runner.os == 'macOS'
+        working-directory: client-gpui
+        env:
+          DESKPANE_ISOLATED_DESKTOP: "1"
+        run: cargo test --locked --test macos_finder_drag
+
       # Mesa's software Vulkan driver draws the window on a virtual X server.
       - name: Check that the window appears unless a headless variable is set
         if: runner.os == 'Linux'

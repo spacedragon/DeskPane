@@ -324,3 +324,62 @@ fn the_refresh_rate_follows_the_display_of_the_window() {
     }
     assert_eq!(*seen.borrow(), [60, 144, 60, 120]);
 }
+
+#[test]
+fn files_over_the_picture_show_the_hint_and_never_become_remote_input() {
+    use gpui_kit::{ExternalPaths, FileDropEvent};
+
+    #[derive(Default)]
+    struct Probe {
+        dropped: Vec<std::path::PathBuf>,
+        forwarded: usize,
+        hint: LayoutProbe,
+    }
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let canvas = div()
+                .id("session-input")
+                .absolute()
+                .inset_0()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|p, _, _, _| p.forwarded += 1),
+                );
+            div()
+                .group(super::FILE_DROP_GROUP)
+                .relative()
+                .size_full()
+                .child(super::accept_files(canvas, cx, |p, paths, _| p.dropped = paths))
+                .child(super::file_drop_hint(self.hint.marker()))
+        }
+    }
+
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let (view, cx) = app.add_window_view(|_, _| Probe::default());
+    let shown = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.read_with(cx, |p, _| p.hint.0.get().is_some())
+    };
+    let position = point(px(200.), px(200.));
+    let file = std::path::PathBuf::from("/synthetic/a.txt");
+    let entered = || FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths([file.clone()].into_iter().collect()),
+    };
+    assert!(!shown(cx));
+    cx.simulate_event(entered());
+    assert!(shown(cx));
+    cx.simulate_event(FileDropEvent::Exited);
+    assert!(!shown(cx));
+    view.read_with(cx, |p, _| assert!(p.dropped.is_empty()));
+
+    cx.simulate_event(entered());
+    cx.simulate_event(FileDropEvent::Submit { position });
+    cx.simulate_event(FileDropEvent::Exited);
+    assert!(!shown(cx));
+    view.read_with(cx, |p, _| {
+        assert_eq!(p.dropped, [file.clone()]);
+        assert_eq!(p.forwarded, 0);
+    });
+}

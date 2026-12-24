@@ -144,6 +144,8 @@ After an interruption and reconnect, only missing or damaged blocks are sent aga
 
 ### Bidirectional Drag and Drop
 
+**Available so far.** Local files can be dropped on the remote desktop, which asks for a remote folder first, or on the remote file list. See [Drag and Drop](file-transfer.md#drag-and-drop). Still open: finding the folder or window under the pointer on the Host, dragging remote files to this computer, and single windows.
+
 **Dependencies and suggested scope.** Reuses the sessions, authorization, progress and conflict handling of file transfer. Connect the system drag and drop interfaces of Finder and the remote desktop first, and determine the target from display, scaling and drop point. Copying is the default and keeps the source files.
 Drag and drop for single windows later depends on the window ownership and input targeting of P3. If the target does not accept files or cannot be confirmed, cancel the drop and explain why.
 
