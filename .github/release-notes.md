@@ -10,12 +10,12 @@ Update both devices to get every change in this release.
 
 Copy on one computer and paste on the other, in both directions. Turn on **Clipboard sync** for the Host and take control. The Host must allow clipboard sync too.
 
-**The installed Windows service syncs text only.** To copy images to or from a Windows Host, run DeskPane there as an app without the service.
+**The installed Windows service now syncs images too.** Update the service on the Host and keep its tray icon running. A user must be signed in and the screen unlocked. A service from rc.5 or earlier still syncs text only.
 
 | Host | Text | Images |
 | --- | --- | --- |
 | Windows, DeskPane running as an app without the service | Yes | Yes |
-| Windows, installed service | Yes | No |
+| Windows, installed service | Yes | Yes |
 | Linux with KDE Wayland, started with `--share-input --share-clipboard` | Experimental | Experimental, PNG only |
 
 Mac and Windows clients support text and images. Linux clients support text and PNG images, which is experimental. Copied files are handled separately, as before.
@@ -68,7 +68,7 @@ On desktops that support it, such as KDE Plasma, DeskPane now shows a tray icon 
 
 ## Known limitations
 
-- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Tests on a single Windows computer passed, but did not cover the final change to the sync switch. On Linux we tested only with virtual desktops and simulated permissions.
+- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Images in service mode passed tests with a separate tray process on a private clipboard, but not yet with the installed service, a real lock screen or a switch between users. Tests on a single Windows computer passed, but did not cover the final change to the sync switch. On Linux we tested only with virtual desktops and simulated permissions.
 - **Older copies can be sent.** Some apps supply copied text only when they exit. If that happens after you turn sync back on, text copied while it was off can reach the other computer.
 - **Updating.** We have not yet tried the in-app update from rc.4 to rc.5, or upgrading an installed Windows service and rolling it back on a physical PC.
 - **AMD Hosts.** We tested one graphics card. A 120-second 4K60 stream averaged 59.6 fps, with no gap longer than 69 ms. We have not found the cause of two earlier pauses of about 0.5 and 1.7 seconds, so pauses can still occur.

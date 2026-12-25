@@ -26,7 +26,9 @@ Graphical control, view only and the [terminal](terminal.md) are authorized sepa
 
 ## Image clipboard
 
-A macOS or Windows client can sync still images both ways with a **Windows Host running in the foreground**. The installed Windows service does not negotiate image sync, even when a user is signed in and the tray is running. The tray can relay plain text if both sides allow clipboard sync. Stopping the service does not automatically start a foreground Host.
+A macOS or Windows client can sync still images both ways with a Windows Host, whether it runs in the foreground or as the installed service. **Both ends need a version with this support.** For a Host installed as a service, that is a version later than v0.2.3-rc.5. An older service syncs text only.
+
+In service mode a user must be signed in at the physical console, and the tray must be running. The tray reads and writes the clipboard as that user. Nothing syncs while the screen is locked, a UAC prompt is on the secure desktop or nobody is signed in. If the tray has quit, an image from the client fails after about 15 seconds.
 
 Allow clipboard sync on the Host and enable **Clipboard sync** for the paired device on the client. The same switch covers images even if the hint mentions only text. Control the ordinary, unlocked desktop. Both ends must support images and confirm the current clipboard permissions. File transfer permission is separate. Older versions without image support can still sync text if permitted. Pasting after copying an unsupported image may insert whatever is already on the destination clipboard.
 
@@ -48,7 +50,7 @@ A newer copy of text or an image can replace a pending image only if DeskPane ca
 
 When you disconnect, lose control or turn sync off, DeskPane cancels queued copies. Data already handed off for delivery can still arrive. On macOS, a simultaneous local copy can be overwritten.
 
-The foreground Windows Host may skip a copy if it loses desktop access or cannot tell which clipboard contents are current. Image sync may need fresh permission even if text works again. **Copy again after switching Hosts, reconnecting or restoring access.**
+A Windows Host may skip a copy if it loses desktop access or cannot tell which clipboard contents are current. What is copied on it while the screen is locked is not sent after unlocking. Image sync may need fresh permission even if text works again. **Copy again after switching Hosts, reconnecting or restoring access.**
 
 ## Audio Quality and Scenes
 
