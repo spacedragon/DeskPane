@@ -1,6 +1,7 @@
 use std::{fs, sync::Arc, time::Duration};
 
 use crate::model::{
+    clipboard::ClipboardLease, clipboard_owner::ClipboardOwner,
     file_clipboard::FileClipboardController, state::TransportKind, store::PairedHostRecord,
 };
 use crate::transport::{
@@ -59,6 +60,8 @@ impl HostTransport for Loopback {
 
 #[tokio::test]
 async fn file_clipboard_wire() {
+    #[cfg(target_os = "macos")]
+    crate::bridge::NativeBridge::isolate_test_process();
     tokio::time::timeout(Duration::from_secs(10), exercise(false))
         .await
         .unwrap();
@@ -66,6 +69,7 @@ async fn file_clipboard_wire() {
 
 fn control(active: bool) -> WireMessage {
     WireMessage::v1(MessageBody::ControlState(deskpane_protocol::ControlState {
+        text_control_epoch: None,
         active,
         reason: "user_toggle".into(),
     }))
@@ -73,6 +77,8 @@ fn control(active: bool) -> WireMessage {
 
 #[tokio::test]
 async fn service_gate_disconnect_revokes_the_grant() {
+    #[cfg(target_os = "macos")]
+    crate::bridge::NativeBridge::isolate_test_process();
     tokio::time::timeout(Duration::from_secs(10), exercise(true))
         .await
         .unwrap();
@@ -125,7 +131,7 @@ async fn exercise(managed: bool) {
             .unwrap()
         {
             HostClientEvent::Connected { welcome, .. } => break welcome,
-            HostClientEvent::Disconnected { reason } => panic!("{reason}"),
+            HostClientEvent::Disconnected { reason, .. } => panic!("{reason}"),
             _ => {}
         }
     };
@@ -147,8 +153,8 @@ async fn exercise(managed: bool) {
                 HostClientEvent::FileClipboardState(_, grant) if grant.is_some() == allowed => {
                     return grant;
                 }
-                HostClientEvent::FileClipboardUpdate(_, _) => panic!("unexpected remote offer"),
-                HostClientEvent::Disconnected { reason } => panic!("{reason}"),
+                HostClientEvent::FileClipboardUpdate(..) => panic!("unexpected remote offer"),
+                HostClientEvent::Disconnected { reason, .. } => panic!("{reason}"),
                 _ => {}
             }
         }
@@ -251,13 +257,13 @@ async fn exercise(managed: bool) {
             HostClientEvent::Disconnected { .. }
         ) {}
         let mut grant = grant;
-        assert!(grant.changed().await.is_err());
+        assert!(grant.signal.changed().await.is_err());
         assert!(!clip.is_authorized());
         return;
     }
     desktop.simulate_local_clipboard_files_copy(vec![file.clone()]);
     loop {
-        if let HostClientEvent::FileClipboardUpdate(_, offer) = events.recv().await.unwrap() {
+        if let HostClientEvent::FileClipboardUpdate(_, _, offer) = events.recv().await.unwrap() {
             assert_eq!(offer.items[0].name, "synthetic.txt");
             assert!(clip.handle_remote_update(&offer).is_some());
             break;
@@ -272,7 +278,13 @@ async fn exercise(managed: bool) {
         client.transport(),
         Default::default(),
     );
-    pending.connect_clipboard(grant.clone());
+    let mut lease = ClipboardLease::default();
+    lease.update(true, true);
+    let mut owner = ClipboardOwner::new(Some(root.path().join("clipboard-owner")));
+    drop(owner.check(|| true, None, true));
+    let upload = clip.begin_upload(&lease, owner.claim().unwrap(), 2).unwrap();
+    assert_eq!(upload.sources, [file.clone()]);
+    pending.connect_clipboard(upload.basis);
     while !matches!(
         pending_events.recv().await.unwrap().event,
         crate::transport::FileTransferClientEvent::Ready(_)
@@ -368,6 +380,7 @@ async fn no_clipboard_capability_without_a_local_clipboard() {
         let Ok(MessageBody::Hello(hello)) = hello else { panic!("missing hello") };
         let caps = hello.capabilities;
         assert_eq!((caps.clipboard_text, caps.file_clipboard_state), (supported, supported));
+        assert_eq!(caps.clipboard_policy, supported.then_some(0));
         assert!(!caps.clipboard_image && caps.keyboard && caps.file_transfer);
     }
 }

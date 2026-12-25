@@ -12,6 +12,16 @@ mod cadence;
 pub mod quality;
 pub use budget::Budget as EncodeBudget;
 pub use cadence::{programmed_bps, rates, Cadence, Sampler, MAX_FPS, MIN_FPS};
+
+/// Shared process-relative clock for capture, transport and log diagnostics.
+pub fn monotonic_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+}
+
 /// Largest random-access unit at 45 Mbps. An encoder spends more on a key when
 /// its rate rises, and the faster path carries it in the same time.
 pub const KEY_LIMIT: usize = 1_200_000;
@@ -709,6 +719,8 @@ fn run_windows_display_pipeline<F>(
                     let ticket = config.recovery.as_ref()
                         .filter(|_| capture.ordinary() && !masked)
                         .and_then(|ctrl| ctrl.preview.begin());
+                    tracing::trace!(target: "video_timing", stream_id = config.stream_id,
+                        mono_us = monotonic_us(), "capture_start");
                     let mut fresh = capture.acquire_frame(timeout).map_err(|e| {
                         media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
                         e.to_string()
@@ -797,9 +809,19 @@ fn run_windows_display_pipeline<F>(
                         }
                         let desired = quality.target(target, ceiling, tier, media, now);
                         if quality.request(desired, now) {
-                            let accepted = encoder.reconfigure_bitrate(
-                                cadence::programmed_bps(desired, encoder.config().fps, fps)).is_ok();
-                            quality.accepted(accepted);
+                            let result = encoder.reconfigure_bitrate(cadence::programmed_bps(
+                                desired,
+                                encoder.config().fps,
+                                fps,
+                            ));
+                            // A lost session cannot wait for a quiet frame or the reopen timer.
+                            if let Err(error @ crate::encode::EncodeError::SessionLost(_)) = &result
+                            {
+                                runtime_failure =
+                                    Some(policy::classify_runtime_error(tier, codec, error));
+                                return Err(error.to_string());
+                            }
+                            quality.accepted(result.is_ok());
                         }
                         held = ctrl.hold.load(Ordering::Acquire);
                         pressure = ctrl.backpressure.load(Ordering::Acquire);
@@ -924,6 +946,11 @@ fn run_windows_display_pipeline<F>(
                         })?,
                     };
                     let encode_us = encode.elapsed().as_micros() as u64;
+                    if let Some(frame) = frames.first() {
+                        tracing::trace!(target: "video_timing", stream_id = config.stream_id,
+                            capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(),
+                            encode_us, "encode_return");
+                    }
                     if !frames.is_empty() && !healthy_recorded && opened_at.elapsed() >= Duration::from_secs(30) {
                         policy::record_backend_healthy(active_format, tier, codec);
                         consecutive_encoder_failures = 0;

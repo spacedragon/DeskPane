@@ -206,19 +206,50 @@ class Portal:
         return fd
 
     def watch_lock(self, report):
-        # Clients must not keep a picture of a locked screen. Without an
-        # answer nothing is reported, and they keep none at all.
+        # A lock service can restart independently of the portal. An answer
+        # belongs only to the unique owner that was asked, and only until
+        # that owner sends a more recent signal or loses the name.
         name = 'org.freedesktop.ScreenSaver'
-        try:
-            self.bus.signal_subscribe(
-                name, name, 'ActiveChanged', None, None, Gio.DBusSignalFlags.NONE,
-                lambda *args: report(args[5].unpack()[0]))
-            reply = self.bus.call_sync(
-                name, '/org/freedesktop/ScreenSaver', name, 'GetActive', None,
-                GLib.VariantType.new('(b)'), Gio.DBusCallFlags.NO_AUTO_START, 1000, None)
-            report(reply.unpack()[0])
-        except GLib.Error:
-            trace('lock', 'unknown')
+        subscription = None
+        generation = 0
+
+        def invalidate(*_):
+            nonlocal subscription, generation
+            generation += 1
+            report(None)
+            if subscription is not None:
+                self.bus.signal_unsubscribe(subscription)
+                subscription = None
+
+        def appeared(bus, _name, owner):
+            nonlocal subscription, generation
+            invalidate()
+            grant = generation
+            signalled = False
+
+            def changed(_bus, sender, _path, _interface, _signal, params):
+                nonlocal signalled
+                if generation == grant and sender == owner:
+                    signalled = True
+                    report(params.unpack()[0] if params.get_type_string() == '(b)' else None)
+
+            def queried(connection, result):
+                try:
+                    locked = connection.call_finish(result).unpack()[0]
+                except GLib.Error:
+                    trace('lock', 'unknown')
+                    return
+                if generation == grant and not signalled:
+                    report(locked)
+
+            subscription = bus.signal_subscribe(
+                owner, name, 'ActiveChanged', None, None, Gio.DBusSignalFlags.NONE, changed)
+            bus.call(owner, '/org/freedesktop/ScreenSaver', name, 'GetActive', None,
+                     GLib.VariantType.new('(b)'), Gio.DBusCallFlags.NO_AUTO_START,
+                     1000, None, queried)
+
+        Gio.bus_watch_name_on_connection(self.bus, name, Gio.BusNameWatcherFlags.NONE,
+                                         appeared, invalidate)
 
     def notify(self, operation, args):
         if not self.input:
@@ -496,7 +527,7 @@ class Media:
             trace('persistence', 'issued' if token else 'none')
         if self.portal:
             self.portal.watch_lock(
-                lambda locked: self.emit(b'L', 0, b'1' if locked else b'0'))
+                lambda locked: self.emit(b'L', 0, b'?' if locked is None else b'1' if locked else b'0'))
         trace('helper', 'ready')
         threading.Thread(target=read, daemon=True).start()
         try:

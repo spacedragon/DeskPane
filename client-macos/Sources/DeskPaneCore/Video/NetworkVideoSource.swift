@@ -53,6 +53,7 @@ public final class NetworkVideoSource: VideoSource {
     public let streamId: UInt16
     public private(set) var codec: NetworkVideoCodec
     public let sourceName: String
+    private let softwareOnly: Bool
 
     public var onFrame: ((VideoFrame) -> Void)? {
         get {
@@ -191,8 +192,13 @@ public final class NetworkVideoSource: VideoSource {
     public init(
         streamId: UInt16 = 0,
         codec: NetworkVideoCodec = .hevc,
-        sourceName: String = "Network video"
+        sourceName: String = "Network video",
+        softwareOnly: Bool = false
     ) {
+        #if DESKPANE_ISOLATED_TESTS
+        precondition(softwareOnly, "hardware decoding requested in an isolated test")
+        #endif
+        self.softwareOnly = softwareOnly
         self.streamId = streamId
         self.codec = codec
         self.sourceName = sourceName
@@ -765,9 +771,11 @@ public final class NetworkVideoSource: VideoSource {
         activeDestinationPixelFormat = nil
 
         var decoderSpec: [CFString: Any] = [
-            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:
+                (softwareOnly ? kCFBooleanFalse : kCFBooleanTrue) as Any
         ]
         if isHevc444 {
+            guard !softwareOnly else { return false }
             // Require hardware acceleration for HEVC 4:4:4 so unsupported Macs fall back
             // to 4:2:0 immediately instead of burning CPU in software decode.
             decoderSpec[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] =
@@ -781,6 +789,10 @@ public final class NetworkVideoSource: VideoSource {
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
         ]
 
+        #if DESKPANE_ISOLATED_TESTS
+        precondition(decoderSpec[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder] as? Bool == false)
+        precondition(decoderSpec[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] == nil)
+        #endif
         var newSession: VTDecompressionSession?
         let createStatus = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -800,6 +812,18 @@ public final class NetworkVideoSource: VideoSource {
             return false
         }
 
+        if softwareOnly {
+            var hardware: CFTypeRef?
+            // The SDK defines this optional property as false when unsupported.
+            let status = VTSessionCopyProperty(
+                validSession, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                allocator: kCFAllocatorDefault, valueOut: &hardware
+            )
+            guard status == kVTPropertyNotSupportedErr || (status == noErr && hardware as? Bool == false) else {
+                VTDecompressionSessionInvalidate(validSession)
+                return false
+            }
+        }
         VTSessionSetProperty(
             validSession,
             key: kVTDecompressionPropertyKey_RealTime,
@@ -977,6 +1001,9 @@ public final class NetworkVideoSource: VideoSource {
     /// Probes actual VideoToolbox hardware HEVC Main 4:4:4 (8-bit) decode into zero-copy
     /// `444f` IOSurface Metal buffers on this Mac.
     public static func probeHevc444HardwareDecodeSupport() -> Bool {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("unexpected hardware decoder probe")
+        #endif
         guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else {
             return false
         }

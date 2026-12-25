@@ -6,8 +6,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
@@ -27,10 +29,13 @@ use deskpane_protocol::{
     write_message,
 };
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::client::shared_runtime;
 use super::{HostTransport, TransportTarget};
+use crate::model::clipboard_owner::Attempt as ClaimAttempt;
+use crate::model::file_clipboard::Basis;
 use crate::model::state::TransportKind;
 use crate::model::store::PairedHostRecord;
 
@@ -38,6 +43,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_INFLIGHT_CHUNKS: usize = 4;
+const CLAIM_WAIT: Duration = Duration::from_millis(500);
 
 // Hosts through 0.2.3-rc.2 reject the session kind before they can send Welcome.
 // Match only their SessionRequest diagnostic. The column depends on the Hello.
@@ -188,11 +194,14 @@ impl FileTransferConnection {
         self.start(root_hint, None);
     }
 
-    pub(crate) fn connect_clipboard(&self, grant: tokio::sync::watch::Receiver<()>) {
-        self.start(None, Some(grant));
+    /// For copied files. Ends with `basis`, unlike a transfer whose files the
+    /// user picked.
+    pub(crate) fn connect_clipboard(&self, basis: Basis) {
+        self.start(None, Some(basis));
     }
 
-    fn start(&self, root_hint: Option<String>, mut grant: Option<tokio::sync::watch::Receiver<()>>) {
+    fn start(&self, root_hint: Option<String>, basis: Option<Basis>) {
+        let basis = basis.map(|basis| ClipboardTask { basis, stopped: watch::channel(false).0 });
         let generation = self.last_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -213,7 +222,7 @@ impl FileTransferConnection {
             video_pressure: self.video_pressure.clone(),
             event_tx: self.event_tx.clone(),
             root_hint,
-            clipboard_grant: grant.clone(),
+            basis: basis.clone(),
             ready: ready.clone(),
         };
         let events = self.event_tx.clone();
@@ -222,8 +231,14 @@ impl FileTransferConnection {
                 biased;
                 _ = cancel_rx => {}
                 () = async {
-                    match grant.as_mut() {
-                        Some(rx) => { let _ = rx.changed().await; }
+                    match basis {
+                        Some(mut task) => {
+                            let mut stopped = task.stopped.subscribe();
+                            tokio::select! {
+                                _ = task.basis.ended() => {}
+                                _ = stopped.wait_for(|ended| *ended) => {}
+                            }
+                        }
                         None => std::future::pending().await,
                     }
                 } => {
@@ -231,7 +246,7 @@ impl FileTransferConnection {
                     let _ = events.send(FileTransferEvent {
                         generation,
                         event: FileTransferClientEvent::Disconnected {
-                            reason: tr::ft_clipboard_failed().into(),
+                            reason: tr::ft_clipboard_ended().into(),
                             code: None,
                             retryable: false,
                         },
@@ -297,7 +312,7 @@ struct DownloadState {
 }
 
 struct Attempt {
-    clipboard_grant: Option<tokio::sync::watch::Receiver<()>>,
+    basis: Option<ClipboardTask>,
     generation: u64,
     record: PairedHostRecord,
     client_id: String,
@@ -307,6 +322,123 @@ struct Attempt {
     event_tx: Sender<FileTransferEvent>,
     root_hint: Option<String>,
     ready: Arc<AtomicBool>,
+}
+
+/// Scoped to one copied-file connection. The monitor and every transfer on
+/// this stream must agree to stop even if a failed check later recovers.
+#[derive(Clone)]
+struct ClipboardTask {
+    basis: Basis,
+    stopped: watch::Sender<bool>,
+}
+
+impl ClipboardTask {
+    /// A successful check protects exactly one nonblocking operation. Release
+    /// the claim on Pending too, and recheck when the writer wakes.
+    async fn checked<T>(&self, mut submit: impl FnMut(&mut Context<'_>) -> Poll<T>) -> T {
+        let mut busy = None;
+        loop {
+            let result = std::future::poll_fn(|cx| {
+                if *self.stopped.borrow() {
+                    return Poll::Pending;
+                }
+                match self.basis.try_submit(|| submit(cx)) {
+                    Ok(result) => {
+                        busy = None;
+                        result.map(Some)
+                    }
+                    Err(ClaimAttempt::Busy) if busy.get_or_insert_with(Instant::now).elapsed() < CLAIM_WAIT => {
+                        Poll::Ready(None)
+                    }
+                    _ => {
+                        // Wake start() to drop the entire attempt. A partial
+                        // frame must never be finished or followed by another.
+                        self.stopped.send_replace(true);
+                        Poll::Pending
+                    }
+                }
+            }).await;
+            if let Some(result) = result {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+async fn proceed(task: Option<&ClipboardTask>) {
+    if let Some(task) = task {
+        task.checked(|_| Poll::Ready(())).await;
+    }
+}
+
+/// Drive the actual check and monitor independently so the monitor cannot
+/// rescue a check that forgot to arrange its own wakeup.
+#[cfg(all(test, deskpane_isolated_tests))]
+pub(super) async fn check_busy_order(basis: &Basis, path: &std::path::Path) {
+    use std::{pin::pin, task::{Wake, Waker}};
+
+    struct Retry(Notify);
+    impl Wake for Retry {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let block = || {
+        let focus = std::fs::File::options().read(true).write(true).open(path).unwrap();
+        focus.try_lock().unwrap();
+        assert!(!basis.holds());
+        assert!(matches!(basis.try_hold(), ClaimAttempt::Busy));
+        focus
+    };
+    let mut monitor = basis.clone();
+    let mut ended = pin!(monitor.ended());
+    let mut idle = Context::from_waker(Waker::noop());
+    assert!(ended.as_mut().poll(&mut idle).is_pending());
+
+    let task = ClipboardTask { basis: basis.clone(), stopped: watch::channel(false).0 };
+    let retry = Arc::new(Retry(Notify::new()));
+    let waker = Waker::from(retry.clone());
+    let mut check = pin!(proceed(Some(&task)));
+    {
+        let _focus = block();
+        assert!(check.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    }
+    // No monitor poll between contention and a successful retry.
+    tokio::time::timeout(Duration::from_secs(1), retry.0.notified()).await.expect("no retry wake");
+    assert!(check.as_mut().poll(&mut idle).is_ready());
+    assert!(!*task.stopped.borrow());
+    assert!(ended.as_mut().poll(&mut idle).is_pending());
+
+    // A separate monitor's very first check collides with the focus lock.
+    let mut other = basis.clone();
+    let mut observing = pin!(other.ended());
+    {
+        let _focus = block();
+        assert!(observing.as_mut().poll(&mut idle).is_pending());
+    }
+    assert!(matches!(basis.try_hold(), ClaimAttempt::Held(_)));
+    assert!(observing.as_mut().poll(&mut idle).is_pending());
+}
+
+async fn send_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    msg: &WireMessage,
+    task: Option<&ClipboardTask>,
+) -> Result<(), deskpane_protocol::FrameError> {
+    let Some(task) = task else { return write_message(writer, msg).await };
+    let frame = deskpane_protocol::encode_frame(msg)?;
+    let mut bytes = frame.as_slice();
+    while !bytes.is_empty() {
+        let sent = task.checked(|cx| Pin::new(&mut *writer).poll_write(cx, bytes)).await?;
+        if sent == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+        }
+        bytes = &bytes[sent..];
+    }
+    writer.flush().await?;
+    Ok(())
 }
 
 impl Attempt {
@@ -396,7 +528,8 @@ impl Attempt {
             }),
         }));
 
-        if let Err(e) = tokio::time::timeout(HANDSHAKE_TIMEOUT, write_message(&mut writer, &hello))
+        let hello = send_frame(&mut writer, &hello, self.basis.as_ref());
+        if let Err(e) = tokio::time::timeout(HANDSHAKE_TIMEOUT, hello)
             .await
             .map_err(|_| "handshake timed out".to_string())
             .and_then(|r| r.map_err(|e| e.to_string()))
@@ -504,16 +637,13 @@ impl Attempt {
 
         let out_q = outbound.clone();
         let out_n = outbound_notify.clone();
-        let clipboard_grant = self.clipboard_grant.clone();
+        let basis = self.basis.as_ref();
         let writer_fut = async move {
             loop {
                 let next = out_q.lock().pop();
                 if let Some(msg) = next {
                     // A manifest can take time to collect after the user clicked Send.
-                    if clipboard_grant.as_ref().is_some_and(|rx| rx.has_changed().is_err()) {
-                        return;
-                    }
-                    if write_message(&mut writer, &msg).await.is_err() {
+                    if send_frame(&mut writer, &msg, basis).await.is_err() {
                         return;
                     }
                     continue;
@@ -585,6 +715,7 @@ impl Attempt {
                 }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break; };
+                    proceed(basis).await;
                     match cmd {
                         FileTransferCommand::ListDir { request_id, path } => {
                             enqueue(WireMessage::v1(MessageBody::FileTransferListDir(
@@ -690,6 +821,7 @@ impl Attempt {
                                 outbound_notify.clone(),
                                 self.video_pressure.clone(),
                                 self.event_tx.clone(),
+                                self.basis.clone(),
                             );
                             uploads.insert(transfer_id, UploadHandle {
                                 plan_tx, ack_tx, sender: Some(Box::pin(sender)),
@@ -893,6 +1025,7 @@ impl Attempt {
                         }
                     };
                     last_rx = Instant::now();
+                    proceed(basis).await;
                     match msg.body {
                         MessageBody::Pong(_) => {}
                         MessageBody::Ping(ping) => {
@@ -932,6 +1065,8 @@ impl Attempt {
                                 resume_token: dl.resume_token.clone(),
                             }).await;
 
+                            // A busy user interface can hold up that event.
+                            proceed(basis).await;
                             match TransferReceiver::prepare(
                                 manifest.transfer_id.clone(),
                                 &dl.local_dest_dir,
@@ -1215,6 +1350,7 @@ async fn run_paced_upload_sender(
     outbound_notify: Arc<Notify>,
     video_pressure: VideoQueuePressure,
     event_tx: Sender<FileTransferEvent>,
+    basis: Option<ClipboardTask>,
 ) -> Result<(), String> {
     let enqueue = |msg: WireMessage| {
         outbound.lock().push(msg);
@@ -1256,6 +1392,7 @@ async fn run_paced_upload_sender(
             continue;
         }
 
+        proceed(basis.as_ref()).await;
         let mut reader = StreamingEntryReader::open(
             path,
             plan.resume_offset,
@@ -1288,6 +1425,7 @@ async fn run_paced_upload_sender(
                 if !decision.yield_before_send.is_zero() {
                     tokio::time::sleep(decision.yield_before_send).await;
                 }
+                proceed(basis.as_ref()).await;
                 match reader.next_chunk(&transfer_id, entry_id, decision.chunk_bytes) {
                     Ok(Some((chunk, sent_len))) => {
                         sent_total = sent_total.saturating_add(sent_len as u64);

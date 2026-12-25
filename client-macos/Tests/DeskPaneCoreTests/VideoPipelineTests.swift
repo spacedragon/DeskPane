@@ -535,6 +535,9 @@ struct VideoPipelineTests {
         let sorted = CaptureVideoSource.sortDevices([testPattern, builtIn, external1080, external4K])
         #expect(sorted.map(\.id) == ["uvc-elgato4k", "uvc-lcc5046b", "builtin-facetime", TestPatternVideoSource.deviceId])
 
+        let appDevices = CaptureVideoSource.listDevices()
+        #expect(appDevices.contains { $0.isTestPattern } == CommandLine.arguments.contains("--test"))
+
         // Also verify live listDevices() invariants: external before built-in, test pattern last.
         let live = CaptureVideoSource.listDevices(includeTestPattern: true)
         #expect(live.last?.isTestPattern == true)

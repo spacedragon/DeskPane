@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use deskpane_protocol::WireMessage;
 
 use super::{
-    clipboard::{ClipboardLease, ClipboardSyncController, LocalClipboard, TextTooLarge},
+    clipboard::{ClipboardLease, ClipboardSyncController, LocalClipboard, News},
     input::InputSessionController,
 };
 
@@ -19,8 +19,13 @@ const LIMIT: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Undelivered {
     TooLarge,
+    ImageTooLarge,
     /// The Host could not take it, or it could not be read here.
     Failed,
+    /// Text stays off for this connection, and nothing else took the copy to
+    /// the Host. The user hears of it once per copy. Pasting again then takes
+    /// what the Host has.
+    TextStopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,100 +35,350 @@ pub enum Paste {
     Refuse(Undelivered),
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-enum Newest {
+/// Which copy is meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Which {
+    At(i64),
+    /// Made, if at all, while nobody counted.
+    Unknown,
+}
+
+/// How far the newest copy got.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
     /// The Host has it, or nothing was copied that it could have.
     #[default]
     Settled,
-    /// Something was copied that cannot be read yet.
-    Unread(i64),
-    Sending(String),
-    Undelivered(Undelivered),
+    /// It cannot be read yet.
+    Unread,
+    /// `in_flight` is the copy itself, or an earlier one if this one has
+    /// nothing to share.
+    Sending,
+    /// Files, of which the Host heard. See `offer` about its answer.
+    Offered,
+    Undelivered {
+        reason: Undelivered,
+        /// This was no text, so that text stopped does not explain it.
+        firm: bool,
+    },
 }
 
-#[derive(Debug, Default)]
+/// An update that the Host has not answered yet.
+#[derive(Debug)]
+struct InFlight {
+    id: String,
+    image: bool,
+}
+
+/// Files that the Host was told about.
+#[derive(Debug)]
+struct Offer {
+    id: String,
+    taken: bool,
+}
+
+/// All that is known about the newest copy and whether the Host has it. What
+/// a paste does follows from this alone, see `outcome`.
+///
+/// A copy that is not delivered stays so while permissions, connections and
+/// Hosts come and go. Only a newer copy of the user ends it, or the Host: it
+/// confirms this one, or copies something newer itself.
+#[derive(Debug)]
 pub struct PasteGate {
-    newest: Newest,
+    which: Which,
+    delivery: Delivery,
+    /// The user heard on this connection that text stopped, and that this
+    /// very copy stays here.
+    told: bool,
+    offer: Option<Offer>,
+    in_flight: Option<InFlight>,
+    /// Text stays off for this connection.
+    text_stopped: bool,
+    /// Sync is off, so that the clipboards stand alone.
+    apart: bool,
     /// A paste waits for exactly this copy, never for a later one, and only
     /// under the lease generation in which it was pressed.
     waiting: Option<u64>,
 }
 
+impl Default for PasteGate {
+    fn default() -> Self {
+        Self {
+            which: Which::Unknown,
+            delivery: Delivery::Settled,
+            told: false,
+            offer: None,
+            in_flight: None,
+            text_stopped: false,
+            apart: false,
+            waiting: None,
+        }
+    }
+}
+
 impl PasteGate {
-    fn replace(&mut self, newest: Newest) {
-        self.newest = newest;
-        self.waiting = None;
+    /// Another copy, or another turn for this one. No paste waited for it,
+    /// unless it could not be read until now.
+    fn begin(&mut self, count: i64, delivery: Delivery) {
+        let which = Which::At(count);
+        let same = self.which == which;
+        self.waiting.take_if(|_| !(same && self.delivery == Delivery::Unread));
+        self.told &= same;
+        self.offer = None;
+        (self.which, self.delivery) = (which, delivery);
+    }
+
+    /// This copy will not arrive. The first reason is the one that counts.
+    fn undeliver(&mut self, reason: Undelivered, firm: bool) {
+        if !matches!(self.delivery, Delivery::Undelivered { .. }) {
+            self.delivery = Delivery::Undelivered { reason, firm };
+        }
     }
 
     pub fn is_unread(&self) -> bool {
-        matches!(self.newest, Newest::Unread(_))
+        self.delivery == Delivery::Unread
+    }
+
+    /// The Host heard of the files that were copied at `count`.
+    pub(super) fn is_offered(&self, count: i64) -> bool {
+        self.delivery == Delivery::Offered && self.which == Which::At(count)
+    }
+
+    pub(super) fn in_flight(&self) -> Option<&str> {
+        self.in_flight.as_ref().map(|update| update.id.as_str())
     }
 
     /// The copy at `count` cannot be read yet.
     pub fn unread(&mut self, count: i64) {
-        if self.newest != Newest::Unread(count) {
-            self.replace(Newest::Unread(count));
-        }
+        self.begin(count, Delivery::Unread);
     }
 
     /// The copy at `count` is on its way as `update_id`.
-    pub fn sending(&mut self, count: i64, update_id: String) {
-        let waiting = self.waiting.filter(|_| self.newest == Newest::Unread(count));
-        self.replace(Newest::Sending(update_id));
+    pub fn sending(&mut self, count: i64, update_id: String, image: bool) {
+        self.begin(count, Delivery::Sending);
+        self.in_flight = Some(InFlight { id: update_id, image });
+    }
+
+    /// Only sending() for the exact unread change count preserves the
+    /// original wait. A later copy clears it, even under the same lease.
+    pub(crate) fn waiting_update(&self, generation: u64) -> Option<&str> {
+        self.in_flight().filter(|_| self.delivery == Delivery::Sending && self.waiting == Some(generation))
+    }
+
+    /// The copy at `count` stays here, because text stopped. Only a paste
+    /// that waited for this very copy hears of it. The next one asks again.
+    pub fn stopped(&mut self, count: i64) {
+        self.begin(count, Delivery::Undelivered { reason: Undelivered::TextStopped, firm: false });
+    }
+
+    /// The Host hears of the files that were copied at `count` as `id`. This
+    /// matters only while text is locked, since the next look at the clipboard
+    /// settles such a copy otherwise.
+    pub fn offered(&mut self, count: i64, id: String) {
+        if !self.text_stopped {
+            return;
+        }
+        self.begin(count, Delivery::Offered);
+        self.offer = Some(Offer { id, taken: false });
+    }
+
+    /// The Host answered about files. Older Hosts withdraw all of them with an
+    /// answer that names none.
+    pub fn files_answered(&mut self, id: &str, taken: bool) {
+        let Some(offer) = self.offer.as_mut().filter(|offer| offer.id == id || (id.is_empty() && !taken)) else {
+            return;
+        };
+        if taken {
+            offer.taken = true;
+            self.delivery = Delivery::Offered;
+        } else {
+            self.offer = None;
+            self.undeliver(Undelivered::TextStopped, false);
+        }
+    }
+
+    /// The copy at `count` will not be sent. A waiting paste learns why, even
+    /// if it was for an earlier one.
+    pub fn refused(&mut self, count: i64, reason: Undelivered, firm: bool) {
+        let waiting = self.waiting;
+        self.begin(count, Delivery::Undelivered { reason, firm });
         self.waiting = waiting;
     }
 
-    /// The copy at `count` will not be sent. A waiting paste learns why.
-    pub fn refused(&mut self, reason: Undelivered) {
-        self.newest = Newest::Undelivered(reason);
+    /// The unread copy never became readable. Nobody knows what it was, or
+    /// whether there was one, so the next copy may get the same count.
+    pub fn given_up(&mut self) {
+        if self.is_unread() {
+            self.undeliver(Undelivered::Failed, false);
+            self.which = Which::Unknown;
+        }
     }
 
-    /// The newest copy has no text. A waiting paste was not for it. A new one
-    /// takes what the Host has, once `in_flight` has arrived there.
-    pub fn nothing_to_send(&mut self, in_flight: Option<String>) {
-        self.replace(in_flight.map_or(Newest::Settled, Newest::Sending));
+    /// The newest copy has nothing to share. A waiting paste was not for it. A
+    /// new one takes what the Host has, once an earlier copy has arrived there.
+    pub fn nothing_to_send(&mut self, count: i64) {
+        let earlier = self.in_flight.is_some();
+        self.begin(count, if earlier { Delivery::Sending } else { Delivery::Settled });
+        self.waiting = None;
     }
 
-    fn is_sending(&self, update_id: &str) -> bool {
-        matches!(&self.newest, Newest::Sending(id) if id == update_id)
+    /// Takes the update that the Host answered, or that never gets there.
+    fn landed(&mut self, update_id: &str) -> Option<InFlight> {
+        self.in_flight.take_if(|update| update.id == update_id)
+    }
+
+    /// `update_id` will not arrive. Only the newest copy matters.
+    pub fn failed(&mut self, update_id: &str, reason: Undelivered) {
+        if let Some(update) = self.landed(update_id) && self.delivery == Delivery::Sending {
+            self.undeliver(reason, update.image);
+        }
+    }
+
+    /// Nobody knows any more what the Host has.
+    pub fn withdrawn(&mut self) {
+        let image = self.in_flight.take().is_some_and(|update| update.image);
+        self.offer = None;
+        self.undeliver(Undelivered::Failed, image && self.delivery == Delivery::Sending);
     }
 
     /// The Host refused `update_id` because sync is off there. Its clipboard
     /// then stands alone, unless the user has copied something since.
     pub fn sync_disabled(&mut self, update_id: &str) {
-        if self.is_sending(update_id) {
+        if self.landed(update_id).is_some() && self.delivery == Delivery::Sending {
+            self.settle();
+        }
+    }
+
+    /// The Host copied something newer before it heard of `update_id`. A new
+    /// paste is for that. One that waits was not, and the next look refuses it.
+    pub fn superseded(&mut self, update_id: &str) {
+        if self.landed(update_id).is_some() && self.delivery == Delivery::Sending {
             self.settle();
         }
     }
 
     /// The Host answered. Only the answer about the newest copy matters.
-    pub fn answered(&mut self, update_id: &str, applied: bool) {
-        if self.is_sending(update_id) {
-            self.newest = if applied {
-                Newest::Settled
-            } else {
-                Newest::Undelivered(Undelivered::Failed)
-            };
+    /// Returns whether it was about the last update.
+    pub fn answered(&mut self, update_id: &str, applied: bool) -> bool {
+        if !applied {
+            let known = self.in_flight() == Some(update_id);
+            self.failed(update_id, Undelivered::Failed);
+            return known;
         }
+        let known = self.landed(update_id).is_some();
+        if known && self.delivery == Delivery::Sending {
+            self.delivery = Delivery::Settled;
+        }
+        known
     }
 
     /// The Host has something newer, or its clipboard is none of our business.
     pub fn settle(&mut self) {
-        self.replace(Newest::Settled);
+        self.delivery = Delivery::Settled;
+        (self.told, self.offer, self.waiting) = (false, None, None);
+    }
+
+    /// Access ended. What was not done by then never will be. Only an update
+    /// can still be `on_its_way`, since it leaves under a grant of its own.
+    pub(super) fn interrupted(&mut self, on_its_way: bool) {
+        match self.delivery {
+            Delivery::Unread => self.undeliver(Undelivered::Failed, false),
+            Delivery::Sending if !on_its_way => {
+                self.undeliver(Undelivered::Failed, self.in_flight.as_ref().is_some_and(|update| update.image));
+            }
+            // An answer can still make up for this.
+            Delivery::Offered if self.offer.as_ref().is_some_and(|offer| !offer.taken) => {
+                self.undeliver(Undelivered::Failed, false);
+            }
+            _ => {}
+        }
+    }
+
+    /// The user may have copied something without us, at `count` if anyone
+    /// counted. Unless that is `certain`, a reason from before still stands.
+    pub(super) fn missed(&mut self, count: Option<i64>, certain: bool) {
+        self.interrupted(false);
+        if certain || !matches!(self.delivery, Delivery::Undelivered { .. }) {
+            self.delivery = Delivery::Undelivered { reason: Undelivered::Failed, firm: false };
+        }
+        self.which = count.map_or(Which::Unknown, Which::At);
+        (self.told, self.offer) = (false, None);
+    }
+
+    /// Like `missed`, before a paste while nobody counts. Asks again only
+    /// after `may_have_copied`. A Host that takes nothing but text gets no
+    /// image either, so one that failed earlier must not hold up every paste.
+    pub(super) fn missed_uncounted(&mut self, only_text: bool) {
+        if self.which != Which::Unknown || !matches!(self.delivery, Delivery::Undelivered { .. }) {
+            self.missed(None, false);
+        }
+        if let Delivery::Undelivered { firm, .. } = &mut self.delivery {
+            *firm &= !only_text;
+        }
+    }
+
+    /// The user was elsewhere. If nobody counts, that could be another copy.
+    pub(super) fn may_have_copied(&mut self) {
+        self.told &= self.which != Which::Unknown;
+    }
+
+    /// Text stays off until the next connection.
+    pub(super) fn text_stopped(&mut self) {
+        self.text_stopped = true;
+    }
+
+    /// Whether the clipboards stand alone. Ends every wait.
+    pub(super) fn set_apart(&mut self, apart: bool) {
+        self.apart = apart;
+        self.waiting = None;
+        if apart {
+            self.in_flight = None;
+        }
+    }
+
+    /// A connection starts or ends. Only the newest copy itself stays known.
+    pub(super) fn reconnected(&mut self) {
+        self.interrupted(false);
+        (self.told, self.text_stopped, self.in_flight, self.waiting) = (false, false, None, None);
+        self.offer.take_if(|offer| !offer.taken);
     }
 
     /// The user pasted.
     pub fn paste(&mut self, generation: u64) -> Paste {
         self.waiting = Some(generation);
-        self.outcome().unwrap_or(Paste::Wait)
+        let paste = self.outcome().unwrap_or(Paste::Wait);
+        self.tell(paste);
+        paste
+    }
+
+    /// The user hears now why nothing was pasted. That text stopped is said
+    /// once for each copy.
+    fn tell(&mut self, paste: Paste) {
+        if paste == Paste::Refuse(Undelivered::TextStopped) {
+            (self.told, self.waiting) = (true, None);
+        }
     }
 
     /// What became of the waiting paste. `None` if it was for an older copy.
     pub fn outcome(&self) -> Option<Paste> {
-        self.waiting.map(|_| match self.newest {
-            Newest::Settled => Paste::Now,
-            Newest::Unread(_) | Newest::Sending(_) => Paste::Wait,
-            Newest::Undelivered(reason) => Paste::Refuse(reason),
+        self.waiting?;
+        let refused = match self.delivery {
+            _ if self.apart => return Some(Paste::Now),
+            Delivery::Settled => return Some(Paste::Now),
+            Delivery::Unread | Delivery::Sending => return Some(Paste::Wait),
+            Delivery::Offered => None,
+            Delivery::Undelivered { firm: false, .. } if self.text_stopped => {
+                (!self.told).then_some(Undelivered::TextStopped)
+            }
+            // The connection that this was about is gone.
+            Delivery::Undelivered { reason: Undelivered::TextStopped, .. } => Some(Undelivered::Failed),
+            Delivery::Undelivered { reason, .. } => Some(reason),
+        };
+        Some(match refused {
+            Some(reason) => Paste::Refuse(reason),
+            // What the Host has, once an earlier copy has arrived there.
+            None if self.in_flight.is_some() => Paste::Wait,
+            None => Paste::Now,
         })
     }
 }
@@ -146,7 +401,7 @@ pub fn settle(
     local: &mut dyn LocalClipboard,
     lease: &ClipboardLease,
     now: Instant,
-) -> (Option<Result<WireMessage, TextTooLarge>>, Option<Settled>) {
+) -> (Option<News>, Option<Settled>) {
     let Some(since) = input.paste_waiting_since() else {
         return (None, None);
     };
@@ -159,6 +414,9 @@ pub fn settle(
         Some(Paste::Wait) => Settled::Wait(waited),
         refused => {
             input.forget_paste();
+            if let Some(refused) = refused {
+                clip.paste.tell(refused);
+            }
             Settled::Refuse(match refused {
                 Some(Paste::Refuse(reason)) => reason,
                 _ => Undelivered::Failed,
@@ -204,6 +462,8 @@ mod tests {
 
     impl Session {
         fn new() -> Self {
+            #[cfg(target_os = "macos")]
+            crate::bridge::NativeBridge::isolate_test_process();
             let mut session = Self {
                 input: InputSessionController::default(),
                 clip: ClipboardSyncController::new("client".into(), 0),
@@ -231,9 +491,13 @@ mod tests {
             self.local.text = ClipboardText::Text(text.into());
         }
 
-        fn note(&mut self, news: Option<Result<WireMessage, TextTooLarge>>) {
-            if let Some(Ok(WireMessage { body: MessageBody::ClipboardUpdate(update), .. })) = news {
-                self.sent.push(update.update_id);
+        fn note(&mut self, news: Option<News>) {
+            match news {
+                Some(News::Text(Ok(WireMessage { body: MessageBody::ClipboardUpdate(update), .. }))) => {
+                    self.sent.push(update.update_id);
+                }
+                Some(News::Image { update_id, .. }) => self.sent.push(update_id),
+                _ => {}
             }
         }
 

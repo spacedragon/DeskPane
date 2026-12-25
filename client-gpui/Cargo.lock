@@ -1893,8 +1893,12 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vigem-client",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
  "windows 0.58.0",
  "windows-sys 0.59.0",
+ "x11rb",
 ]
 
 [[package]]

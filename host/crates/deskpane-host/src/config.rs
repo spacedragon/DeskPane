@@ -44,6 +44,13 @@ pub struct PairedClient {
 pub struct HostState {
     #[serde(default)]
     pub clipboard_blocked: bool,
+    /// Count withdrawals even if another Host process sees only the reopen.
+    #[serde(default)]
+    pub clipboard_revision: u64,
+    /// Linux device withdrawals since pairing. Old state files start at zero.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub device_clipboard_revisions: std::collections::BTreeMap<String, u64>,
     pub host_id: String,
     pub host_name: String,
     pub selected_display_id: Option<String>,
@@ -58,6 +65,9 @@ impl Default for HostState {
             .unwrap_or_else(|_| "DeskPane-Host".to_string());
         Self {
             clipboard_blocked: false,
+            clipboard_revision: 0,
+            #[cfg(target_os = "linux")]
+            device_clipboard_revisions: Default::default(),
             host_id: Uuid::new_v4().to_string(),
             host_name,
             selected_display_id: None,
@@ -115,13 +125,24 @@ impl std::ops::Deref for FileLock {
 #[derive(Debug, Clone)]
 pub struct HostStore {
     dir: PathBuf,
+    #[cfg(test)]
+    fail_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HostStore {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self, ConfigError> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            #[cfg(test)]
+            fail_write: Default::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&self) {
+        self.fail_write.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn default_state_dir() -> PathBuf {
@@ -228,6 +249,10 @@ impl HostStore {
     }
 
     fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected state write failure").into());
+        }
         let json = serde_json::to_string_pretty(state)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp, json.as_bytes())?;

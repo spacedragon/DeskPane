@@ -1,5 +1,6 @@
 pub mod chroma;
 pub mod clipboard;
+pub mod clipboard_owner;
 pub mod display_driver;
 pub mod file_clipboard;
 pub mod frame_rate;

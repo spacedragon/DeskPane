@@ -195,8 +195,8 @@ impl NativeBridge {
     }
 
     /// Takes the raw bytes. Nothing if the clipboard also has text or files.
-    pub fn clipboard_read_image() -> Option<super::PendingImage> {
-        None
+    pub fn clipboard_read_image() -> Result<Option<super::PendingImage>, super::Unreadable> {
+        Ok(None)
     }
 
     /// Verifies and converts. Slow, so call it on a worker.

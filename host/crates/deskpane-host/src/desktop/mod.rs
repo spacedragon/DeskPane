@@ -1,4 +1,5 @@
 pub mod mock;
+pub mod text_samples;
 #[cfg(not(windows))]
 pub mod unsupported;
 #[cfg(windows)]
@@ -10,6 +11,7 @@ use deskpane_protocol::{DisplayInfo, KeyCode, MouseButton, VirtualPoint};
 use tokio::sync::broadcast;
 
 use crate::clipboard_image::{ClipboardImage, EncodedImage};
+use text_samples::TextSamples;
 
 /// Platform abstraction for Windows desktop operations (displays, input injection, clipboard).
 pub trait DesktopBackend: Send + Sync {
@@ -38,6 +40,15 @@ pub trait DesktopBackend: Send + Sync {
     fn set_clipboard_text(&self, text: &str) -> Result<(), String>;
     fn get_clipboard_text(&self) -> Result<Option<String>, String>;
     fn subscribe_clipboard_changes(&self) -> broadcast::Receiver<String>;
+
+    /// The same copies, each with the selection it was read from. A session
+    /// that reads the desktop directly then uses these instead, to tell a copy
+    /// made before a grant from one that is merely delivered after it.
+    ///
+    /// `None` if this backend cannot number its reads.
+    fn subscribe_text_samples(&self) -> Option<TextSamples> {
+        None
+    }
 
     /// Reads file paths currently on the OS clipboard (`CF_HDROP` on Windows), if supported.
     fn get_clipboard_files(&self) -> Result<Option<Vec<PathBuf>>, String> {

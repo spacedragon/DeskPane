@@ -465,6 +465,7 @@ impl InputSessionController {
             }
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
+                    text_control_epoch: None,
                     active: enabled && self.video_signal_active,
                     // Control without a picture forwards no input, but lets
                     // the Host add a display to show one.
@@ -508,8 +509,11 @@ impl InputSessionController {
         if !active && self.host_connected {
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
+                    text_control_epoch: None,
                     active: false,
-                    reason: "signal_lost".to_string(),
+                    // A covered window is still controlling and waiting for
+                    // its picture. A failed picture ends clipboard access.
+                    reason: if self.has_control() { "awaiting_picture" } else { "signal_lost" }.into(),
                 },
             )));
             if was_active {
@@ -519,6 +523,7 @@ impl InputSessionController {
             self.display_paused = false;
             out.push(WireMessage::v1(MessageBody::ControlState(
                 WireControlState {
+                    text_control_epoch: None,
                     active: true,
                     reason: "ready".to_string(),
                 },

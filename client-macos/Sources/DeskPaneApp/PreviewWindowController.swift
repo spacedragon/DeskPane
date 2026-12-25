@@ -458,7 +458,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
 
     private func refreshVideoDevices() {
         let previousDevices = devices
-        let newDevices = CaptureVideoSource.listDevices(includeTestPattern: true)
+        let newDevices = CaptureVideoSource.listDevices()
         let decision = CaptureVideoSource.resolveHotPlugSelection(
             previousDevices: previousDevices,
             newDevices: newDevices,

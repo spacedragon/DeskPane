@@ -452,6 +452,7 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
     write_message(
         &mut sess,
         &WireMessage::v1(MessageBody::ControlState(ControlState {
+            text_control_epoch: None,
             active: true,
             reason: "ready".into(),
         })),

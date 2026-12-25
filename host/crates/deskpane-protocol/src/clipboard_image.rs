@@ -82,3 +82,26 @@ pub fn validate_clipboard_image_offer(offer: &ClipboardImageOffer) -> Result<(),
     }
     validate_sha256_hex(&offer.sha256)
 }
+
+#[test]
+fn image_offers_obey_inclusive_size_limits() {
+    let check = |width, height, size_bytes| {
+        validate_clipboard_image_offer(&ClipboardImageOffer {
+            update_id: "image-1".into(),
+            source_device_id: "client".into(),
+            host_seq: None,
+            width,
+            height,
+            size_bytes,
+            sha256: "ab".repeat(32),
+        })
+    };
+    check(7680, 4320, 33_554_432).unwrap();
+    assert!(check(7680, 4320, 33_554_433).is_err());
+    // The first attainable product above 33,177,600 with both sides in range.
+    assert!(check(2404, 13801, 33_554_432).is_err());
+    check(16384, 1, 1024).unwrap();
+    check(1, 16384, 1024).unwrap();
+    assert!(check(16385, 1, 1024).is_err());
+    assert!(check(1, 16385, 1024).is_err());
+}

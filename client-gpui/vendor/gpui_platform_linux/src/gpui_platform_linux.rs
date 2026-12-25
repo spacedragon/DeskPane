@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod linux;
 
-pub use linux::{current_platform, linux_platform};
+pub use linux::{copy_local_text, current_platform, linux_platform, local_clipboard_text};
 
 // DeskPane: keep hardware identity separate from composed text and key bindings.
 thread_local! {

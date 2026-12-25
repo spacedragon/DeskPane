@@ -1252,3 +1252,80 @@ fn clipboard_image_messages_are_small_optional_and_bounded() {
         serde_json::json!({ "kind": "clipboard_image", "update_id": "image-1", "direction": "upload" })
     );
 }
+
+#[test]
+fn a_queue_without_input_makes_room_as_before() {
+    use deskpane_protocol::FileTransferCancel;
+    // A Host sends no input and no device toggle through this queue.
+    let ping = |seq| WireMessage::v1(MessageBody::Ping(Ping { seq, sent_at_ms: 0 }));
+    let text = |id: &str| {
+        WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: id.into(),
+            source_device_id: "host".into(),
+            host_seq: Some(1),
+            text: "synthetic".into(),
+        }))
+    };
+    let file = |id: &str| {
+        WireMessage::v1(MessageBody::FileTransferAck(deskpane_protocol::FileTransferAck {
+            transfer_id: id.into(),
+            entry_id: 0,
+            acked_offset: 0,
+            completed: false,
+            verified_sha256: None,
+            error_code: None,
+            error_message: None,
+        }))
+    };
+    let mut q = PrioritizedOutboundQueue::new(4);
+    for msg in [file("f1"), text("t1"), text("t2"), ping(1)] {
+        assert!(q.push(msg));
+    }
+    assert!(!q.push(file("f2")), "a file never makes room for itself");
+    assert!(q.push(ping(2)), "files go first");
+    assert!(q.push(text("t3")), "then the oldest copy");
+    assert!(q.push(ping(3)));
+    assert!(q.push(ping(4)));
+    assert!(!q.push(text("t4")) && !q.push(ping(5)));
+    let cancel = WireMessage::v1(MessageBody::FileTransferCancel(FileTransferCancel {
+        transfer_id: "f1".into(),
+        reason: "stop".into(),
+    }));
+    assert!(!q.push(cancel));
+    assert_eq!(q.dropped_count(), 8);
+    for seq in 1..=4 {
+        assert_eq!(q.pop(), Some(ping(seq)));
+    }
+    assert_eq!(q.pop(), None);
+}
+
+#[test]
+fn text_control_epoch_is_optional_on_v1_frames() {
+    #[derive(Deserialize)]
+    struct OldControl {
+        active: bool,
+        reason: String,
+    }
+    #[derive(Deserialize)]
+    struct OldCapabilities {
+        clipboard_text: bool,
+    }
+    for epoch in [None, Some(0), Some(1), Some(u64::MAX)] {
+        let caps = deskpane_protocol::Capabilities { text_control_epoch: epoch, ..Default::default() };
+        let value = serde_json::to_value(&caps).unwrap();
+        assert_eq!(value.get("text_control_epoch").is_some(), epoch.is_some());
+        assert!(serde_json::from_value::<OldCapabilities>(value.clone()).unwrap().clipboard_text);
+        assert_eq!(serde_json::from_value::<deskpane_protocol::Capabilities>(value).unwrap(), caps);
+        let msg = WireMessage::v1(MessageBody::ControlState(deskpane_protocol::ControlState {
+            active: epoch != Some(0), reason: "fixture".into(), text_control_epoch: epoch,
+        }));
+        let frame = encode_frame(&msg).unwrap();
+        assert_eq!(decode_frame(&frame).unwrap(), msg);
+        let value: serde_json::Value = serde_json::from_slice(&frame[4..]).unwrap();
+        let payload = &value["payload"];
+        assert_eq!(payload.get("text_control_epoch").is_some(), epoch.is_some());
+        let old: OldControl = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(old.active, epoch != Some(0));
+        assert_eq!(old.reason, "fixture");
+    }
+}

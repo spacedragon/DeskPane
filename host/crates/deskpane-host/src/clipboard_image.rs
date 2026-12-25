@@ -262,6 +262,68 @@ mod tests {
     }
 
     #[test]
+    fn valid_pngs_obey_side_and_pixel_limits() {
+        // Packed grayscale keeps the largest input below 4 MiB.
+        let png = |width: u32, height: u32| {
+            let data = vec![0; (width.div_ceil(8) * height) as usize];
+            encode(width, height, png::ColorType::Grayscale, png::BitDepth::One, &data)
+        };
+        for (w, h) in [(16384, 1), (1, 16384), (7680, 4320)] {
+            let image = EncodedImage::from_png_bytes(png(w, h)).unwrap();
+            assert_eq!((image.width(), image.height()), (w, h));
+            if w == 1 || h == 1 {
+                image.decode().unwrap();
+            }
+        }
+        for (w, h) in [(16385, 1), (1, 16385), (2404, 13801)] {
+            let bytes = png(w, h);
+            assert_eq!(ClipboardImage::from_png(&bytes), Err(ImageError::TooLarge));
+            assert_eq!(EncodedImage::from_png_bytes(bytes), Err(ImageError::TooLarge));
+        }
+        let small = sample(|i| i as u8);
+        assert_eq!(EncodedImage::encode(&small).unwrap().decode().unwrap(), small);
+    }
+
+    #[test]
+    fn valid_pngs_obey_the_encoded_byte_limit() {
+        const LIMIT: usize = 32 * 1024 * 1024;
+        let pixel = [42];
+        let bare = encode(1, 1, png::ColorType::Grayscale, png::BitDepth::Eight, &pixel);
+        let expected = ClipboardImage::new(1, 1, vec![42, 42, 42, 255]).unwrap();
+        // Reuse one small payload for repeatable private ancillary chunks before IDAT.
+        // Each chunk adds 12 bytes for length, type and CRC, all written by png.
+        let padding = [0; 64 * 1024];
+        for size in [LIMIT, LIMIT + 1] {
+            let mut bytes = Vec::with_capacity(size);
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let mut remaining = size - bare.len();
+            while remaining > 0 {
+                let len = (remaining - 12).min(padding.len());
+                writer.write_chunk(png::chunk::ChunkType(*b"dpAd"), &padding[..len]).unwrap();
+                remaining -= len + 12;
+            }
+            writer.write_image_data(&pixel).unwrap();
+            writer.finish().unwrap();
+            assert_eq!(bytes.len(), size);
+
+            // Prove that both inputs decode to the same pixel before testing the wire limit.
+            assert_eq!(ClipboardImage::from_png(&bytes).unwrap(), expected);
+            let result = EncodedImage::from_png_bytes(bytes);
+            if size == LIMIT {
+                let accepted = result.unwrap();
+                assert_eq!(accepted.png().len(), LIMIT);
+                assert_eq!(accepted.decode().unwrap(), expected);
+            } else {
+                assert_eq!(result, Err(ImageError::TooLarge));
+            }
+        }
+        assert_eq!(EncodedImage::from_png_bytes(bare).unwrap().decode().unwrap(), expected);
+    }
+
+    #[test]
     fn oversized_images_are_refused_before_allocating() {
         assert_eq!(ClipboardImage::new(16_385, 1, vec![0; 16_385 * 4]), Err(ImageError::TooLarge));
         let mut bytes = encode(1, 1, png::ColorType::Rgb, png::BitDepth::Eight, &[1, 2, 3]);

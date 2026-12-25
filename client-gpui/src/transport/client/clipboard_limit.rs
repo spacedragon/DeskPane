@@ -39,6 +39,8 @@ async fn within<T>(work: impl Future<Output = T>) -> T {
 /// The hard limit stays. This is what the check before sending prevents.
 #[tokio::test]
 async fn a_frame_over_the_limit_ends_the_session() {
+    #[cfg(target_os = "macos")]
+    NativeBridge::isolate_test_process();
     let (tx, peers) = async_channel::unbounded();
     let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
     let _peer = within(connect(&client, &peers, "host", true)).await;
@@ -57,6 +59,8 @@ async fn a_frame_over_the_limit_ends_the_session() {
 
 #[tokio::test]
 async fn an_oversize_copy_is_refused_and_the_session_goes_on() {
+    #[cfg(target_os = "macos")]
+    NativeBridge::isolate_test_process();
     let (tx, peers) = async_channel::unbounded();
     let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
     let mut peer = within(connect(&client, &peers, "host", true)).await;

@@ -513,6 +513,9 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
 
     let state = HostState {
         clipboard_blocked: false,
+        clipboard_revision: 0,
+        #[cfg(target_os = "linux")]
+        device_clipboard_revisions: Default::default(),
         host_id: "host-test-1".into(),
         host_name: "TEST-ExampleHost".into(),
         control_enabled: true,
@@ -665,6 +668,9 @@ async fn end_to_end_session_lifecycle_binds_tls_host_link_to_desktop_session() {
 
     let state = HostState {
         clipboard_blocked: false,
+        clipboard_revision: 0,
+        #[cfg(target_os = "linux")]
+        device_clipboard_revisions: Default::default(),
         host_id: "host-auto-1".into(),
         host_name: "TEST-AUTO-HOST".into(),
         control_enabled: true,

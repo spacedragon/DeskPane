@@ -842,7 +842,7 @@ impl SessionWindowView {
                     "ayuv" => "AYUV",
                     _ => return None,
                 };
-                if !matches!(backend, "MFT-HW" | "MFT-SW" | "NVENC" | "INTEL-QSV") {
+                if !matches!(backend, "MFT-HW" | "MFT-SW" | "NVENC" | "AMF" | "INTEL-QSV") {
                     return None;
                 }
                 let label = format!("{backend} · {format}");

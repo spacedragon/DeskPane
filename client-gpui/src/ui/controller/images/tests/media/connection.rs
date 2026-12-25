@@ -1,0 +1,485 @@
+//! The window controller dials with the real client. This test stands between
+//! that client and a real Host session and passes on one frame at a time, so
+//! each check knows exactly what the Host has heard. No window or socket.
+use super::*;
+use crate::model::store::ClientStoreData;
+use crate::transport::client::shutdown::{Pipe, block_write};
+use crate::ui::controller::NoticeLevel;
+use deskpane_host::desktop::mock::RecordedInput;
+use deskpane_host::service_clipboard::ServiceClipboard;
+use deskpane_i18n as tr;
+use deskpane_protocol::{ErrorCode, ErrorMessage, KeyCode, MAX_OUTBOUND_QUEUE_LEN, MouseButton, ReleaseAllInput};
+use gpui_kit::Context as Cx;
+use std::sync::atomic::AtomicBool;
+
+fn wait<T>(what: impl Future<Output = T>) -> T {
+    shared_runtime()
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), what).await })
+        .expect("nothing happened")
+}
+
+struct Net {
+    peers: async_channel::Receiver<DuplexStream>,
+    events: async_channel::Receiver<HostClientEvent>,
+}
+
+/// `peer` is the network end of the client. `wire` belongs to the Host.
+struct Link {
+    peer: DuplexStream,
+    wire: Wire,
+}
+
+impl Net {
+    /// Joins the dialing client to `host`. The Host writes the Welcome itself.
+    /// Only its times change, so that no heartbeat gets in between.
+    fn accept(
+        &self, c: &mut AppController, cx: &mut Cx<AppController>, host: Host, timeout_ms: u32,
+    ) -> (Link, deskpane_protocol::Welcome) {
+        let mut peer = wait(self.peers.recv()).unwrap();
+        let hello = wait(read_message(&mut peer)).unwrap().unwrap().body;
+        assert!(matches!(&hello, MessageBody::Hello(h) if h.client_id == "client"));
+        let (end, server) = tokio::io::duplex(64 * 1024);
+        let session = Box::pin(tokio::task::unconstrained(handle_connection(server, host.runtime.clone())));
+        let mut wire =
+            Wire { host, peer: end, session, marker: 0, epoch: 1, local: Fake::default(), events: self.events.clone() };
+        let mut seen = wire.exchange([hello]);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let Some(MessageBody::Welcome(mut welcome)) = seen.pop() else { panic!() };
+        welcome.heartbeat_interval_ms = 60_000;
+        welcome.heartbeat_timeout_ms = timeout_ms;
+        wait(write_message(&mut peer, &WireMessage::v1(MessageBody::Welcome(welcome.clone())))).unwrap();
+        // The only heartbeat. The controller has not sent anything before it.
+        assert!(matches!(wait(read_message(&mut peer)).unwrap().unwrap().body, MessageBody::Ping(_)));
+        loop {
+            let event = wait(self.events.recv()).unwrap();
+            let connected = matches!(event, HostClientEvent::Connected { .. });
+            c.handle_host_event(event, cx);
+            if connected {
+                break;
+            }
+        }
+        assert!(c.host_link().is_connected());
+        (Link { peer, wire }, welcome)
+    }
+}
+
+impl Link {
+    /// The next frame from the client. The Host has not seen it yet.
+    fn next(&mut self) -> MessageBody {
+        wait(read_message(&mut self.peer)).unwrap().unwrap().body
+    }
+
+    /// Copies something new on the Host. Returns the texts that it sent.
+    fn copy_on_host(&mut self, text: &str) -> Vec<String> {
+        match &self.wire.host.runtime.service_clipboard {
+            Some(relay) => relay.publish(relay.generation(), text.into()),
+            None => self.wire.host.desktop.simulate_local_clipboard_copy(text),
+        }
+        self.wire.exchange([]).into_iter().filter_map(|frame| match frame {
+            MessageBody::ClipboardUpdate(update) => Some(update.text),
+            _ => None,
+        }).collect()
+    }
+
+    /// Passes on everything up to the frame that takes control.
+    fn take_control(&mut self) -> ControlState {
+        loop {
+            let frame = self.next();
+            self.wire.exchange([frame.clone()]);
+            if let MessageBody::ControlState(state) = frame && state.active {
+                return state;
+            }
+        }
+    }
+
+    fn saved_on_host(&self) -> bool {
+        self.wire.host.runtime.store.load_state().unwrap().paired_clients[0].clipboard_enabled
+    }
+
+    /// Passes on everything up to the frame that takes control, and copies on
+    /// the Host before the first and after each of them.
+    fn take_control_in_silence(&mut self, what: &str) -> Vec<MessageBody> {
+        let mut frames = Vec::new();
+        assert!(self.copy_on_host("at first").is_empty(), "{what}: sent before any control");
+        loop {
+            let frame = self.next();
+            let control = matches!(&frame, MessageBody::ControlState(s) if s.active);
+            frames.push(frame.clone());
+            self.wire.exchange([frame]);
+            let sent = self.copy_on_host("private");
+            assert!(sent.is_empty(), "{what}: the Host sent {sent:?} after {frames:?}");
+            if control {
+                return frames;
+            }
+        }
+    }
+}
+
+/// An open session window in control, with a live picture from a capture card
+/// and no connection yet.
+fn offline(run: impl FnOnce(&mut AppController, &mut Cx<AppController>, &Net)) {
+    NativeBridge::isolate_test_process();
+    assert!(deskpane_iroh::loopback_only() && !NativeBridge::clipboard_supported());
+    let _runtime = shared_runtime().enter();
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let controller = app.new(|cx| AppController::new(None, None, cx));
+    controller.update(&mut app, |c, cx| {
+        assert!(c.video_devices.is_empty() && c.current_frame.is_none());
+        let (tx, peers) = async_channel::unbounded();
+        let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("pairs")).unwrap();
+        c.prefs_store = ClientPrefsStore::new(dir.path().join("prefs"));
+        c.pairing_store = PairingStore::new(dir.path().join("pairs").join("hosts"));
+        c.pairing_store.save(&ClientStoreData {
+            client_id: "client".into(),
+            client_name: "client".into(),
+            hosts: vec![PairedHostRecord {
+                host_id: "host".into(), host_name: "host".into(), address: "memory".into(), port: 1,
+                cert_fingerprint: "test".into(), auth_token: "token".into(),
+                clipboard_enabled: true, selected_display_id: None,
+            }],
+        }).unwrap();
+        c.store_data = c.pairing_store.load();
+        c.prefs.initialize_profiles(&c.store_data.hosts, Default::default());
+        c.host_client = Arc::new(client);
+        c.local_clipboard = Box::new(Fake::default());
+        c.clipboard_owner = ClipboardOwner::new(Some(dir.path().join("owner")));
+        c.clipboard_controller = ClipboardSyncController::new("client".into(), 0);
+        c.selected_host_id = Some("host".into());
+        c.media_host_id = c.selected_host_id.clone();
+        c.lifecycle.session_open = true;
+        c.lifecycle.desired_control_state = Mode::Controlling;
+        c.set_session_window_focused(true);
+        c.input_controller.set_video_signal_active(true);
+        run(c, cx, &Net { peers, events });
+        c.host_client.disconnect();
+    });
+}
+
+fn off() -> MessageBody {
+    MessageBody::ClipboardToggle(ClipboardToggle { enabled: false })
+}
+
+#[test]
+fn reconnecting_repeats_a_local_close_before_control() {
+    // Whether the bridge reaches an ordinary desktop, for example not UAC.
+    static ORDINARY: AtomicBool = AtomicBool::new(true);
+    offline(|c, cx, net| {
+        // The Host never heard of this. Its saved preference stays on.
+        c.set_clipboard_sync("host", false);
+        assert!(!c.pairing_store.load().hosts[0].clipboard_enabled);
+        for automatic in [false, true] {
+            for (ordinary, blocked) in [(true, false), (true, true), (false, false)] {
+                let what = format!("automatic={automatic} ordinary={ordinary} blocked={blocked}");
+                let mut host = Host::new();
+                Arc::get_mut(&mut host.runtime).unwrap().service_clipboard =
+                    Some(ServiceClipboard::new(true, || ORDINARY.load(SeqCst)));
+                if blocked {
+                    wait(host.runtime.set_clipboard_allowed(false)).unwrap();
+                }
+                ORDINARY.store(ordinary, SeqCst);
+
+                c.lifecycle.host_link = HostLink::Error("lost".into());
+                if automatic {
+                    c.manual_disconnect = false;
+                    c.auto_reconnect = true;
+                    c.last_disconnect_at = Some(Instant::now() - Duration::from_secs(5));
+                    c.on_periodic_tick(1);
+                    c.auto_reconnect = false;
+                } else {
+                    c.retry_host_connection();
+                }
+                let (mut link, welcome) = net.accept(c, cx, host, 120_000);
+                // Only the switch of the whole Host shows in its policy.
+                let policy = welcome.capabilities.clipboard_policy.unwrap();
+                assert_eq!((welcome.clipboard_enabled, policy != 0), (ordinary && !blocked, !blocked), "{what}");
+                assert!(link.saved_on_host() && welcome.control_enabled);
+
+                // Everything but the preference of this device allows text by now.
+                ORDINARY.store(true, SeqCst);
+                if blocked {
+                    wait(link.wire.host.runtime.set_clipboard_allowed(true)).unwrap();
+                }
+                let frames = link.take_control_in_silence(&what);
+                assert_eq!(frames[0], off(), "{what}");
+                assert_eq!(frames.iter().filter(|f| matches!(f, MessageBody::ClipboardToggle(_))).count(), 1);
+                assert!(!link.saved_on_host() && !c.access.lease.permitted(), "{what}");
+
+                // Turning it on here is what brings text back. The open one
+                // needs no further policy exchange.
+                if !blocked {
+                    c.set_clipboard_sync("host", true);
+                    let on = link.next();
+                    assert_eq!(on, MessageBody::ClipboardToggle(ClipboardToggle { enabled: true }));
+                    link.wire.exchange([on]);
+                    assert!(link.saved_on_host() && c.access.lease.permitted(), "{what}");
+                    assert_eq!(link.copy_on_host("wanted"), ["wanted"], "{what}");
+                    c.set_clipboard_sync("host", false);
+                }
+                c.disconnect_host();
+            }
+        }
+    });
+}
+
+#[test]
+fn a_close_that_could_not_be_saved_survives_a_reconnect() {
+    use std::os::unix::fs::PermissionsExt;
+    offline(|c, cx, net| {
+        let folder = c.pairing_store.path().parent().unwrap().to_owned();
+        let writable = |yes| {
+            let mode = std::fs::Permissions::from_mode(if yes { 0o700 } else { 0o500 });
+            std::fs::set_permissions(&folder, mode).unwrap();
+        };
+        c.retry_host_connection();
+        let (link, _) = net.accept(c, cx, Host::new(), 120_000);
+        // The file can still be read but not replaced, and the link goes down
+        // before the Host hears anything.
+        writable(false);
+        assert!(c.pairing_store.save(&c.store_data).is_err());
+        drop(link);
+        c.set_clipboard_sync("host", false);
+        c.disconnect_host();
+        assert!(!c.store_data.hosts[0].clipboard_enabled, "forgot the close");
+        writable(true);
+
+        // Saving anything else reads the old file again.
+        let mut other = c.store_data.hosts[0].clone();
+        other.host_id = "other".into();
+        c.store_data = c.pairing_store.upsert_host(other).unwrap();
+        assert!(!c.store_data.hosts[0].clipboard_enabled, "the old file won");
+
+        c.retry_host_connection();
+        let (mut link, welcome) = net.accept(c, cx, Host::new(), 120_000);
+        assert!(welcome.clipboard_enabled && link.saved_on_host());
+        assert_eq!(link.take_control_in_silence("unsaved close")[0], off());
+        assert!(!link.saved_on_host());
+
+        // Only the unsaved close is remembered, not a later choice.
+        let saved = || PairingStore::new(folder.join("hosts")).load().hosts[0].clipboard_enabled;
+        assert!(!saved(), "the later save left it out");
+        c.set_clipboard_sync("host", true);
+        assert!(saved() && c.pairing_store.load().hosts[0].clipboard_enabled);
+    });
+}
+
+#[test]
+fn a_save_settles_only_the_closes_that_it_wrote() {
+    use std::os::unix::fs::PermissionsExt;
+    NativeBridge::isolate_test_process();
+    let dir = tempfile::tempdir().unwrap();
+    let store = PairingStore::new(dir.path().join("hosts"));
+    let host = |id: &str, clipboard_enabled| PairedHostRecord {
+        host_id: id.into(), host_name: id.into(), address: "memory".into(), port: 1,
+        cert_fingerprint: "test".into(), auth_token: "token".into(),
+        clipboard_enabled, selected_display_id: None,
+    };
+    let data = |hosts: Vec<_>| ClientStoreData { client_id: "client".into(), client_name: "client".into(), hosts };
+    let on = |store: &PairingStore| -> Vec<_> {
+        store.load().hosts.into_iter().map(|h| (h.host_id, h.clipboard_enabled)).collect()
+    };
+    let before = data(vec![host("a", true), host("b", true)]);
+    store.save(&before).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    for id in ["a", "b"] {
+        assert!(store.upsert_host(host(id, false)).is_err());
+    }
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(on(&store), [("a".into(), false), ("b".into(), false)]);
+
+    // This one knows nothing about the close of `a`.
+    store.save(&data(vec![host("a", true), host("b", false)])).unwrap();
+    assert_eq!(on(&store), [("a".into(), false), ("b".into(), false)]);
+    store.save(&data(vec![host("b", false)])).unwrap();
+    // The old file comes back. Only the close of `b` had reached the disk.
+    std::fs::write(store.path(), serde_json::to_string(&before).unwrap()).unwrap();
+    assert_eq!(on(&store), [("a".into(), false), ("b".into(), true)]);
+
+    // Turning it on again counts once that is saved.
+    store.upsert_host(host("a", true)).unwrap();
+    assert_eq!(on(&store), [("a".into(), true), ("b".into(), true)]);
+
+    // A removed device takes its unsaved close along, once it is really gone.
+    let lock = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    lock(0o500);
+    assert!(store.upsert_host(host("a", false)).is_err());
+    assert!(store.remove_host("a").is_err());
+    lock(0o700);
+    assert_eq!(on(&store), [("a".into(), false), ("b".into(), true)]);
+    assert_eq!(store.remove_host("a").unwrap().hosts.len(), 1);
+    store.save(&before).unwrap();
+    assert_eq!(on(&store), [("a".into(), true), ("b".into(), true)], "a new pairing starts afresh");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    /// A stalled writer and no place left for a release of all input.
+    Overload,
+    /// The Host said nothing for the negotiated time.
+    Timeout,
+    /// The Host reported a fatal error, which is an event of its own.
+    Fatal,
+}
+
+impl Failure {
+    /// Ends the current connection. Returns what it reported, up to the end.
+    /// The controller has not seen any of it.
+    fn strike(self, c: &AppController, link: &mut Link, net: &Net) -> Vec<HostClientEvent> {
+        match self {
+            Self::Overload => {
+                wait(block_write(&c.host_client, &mut link.peer));
+                let ping = WireMessage::v1(MessageBody::Ping(Ping { seq: 1, sent_at_ms: 0 }));
+                c.host_client.send_batch(vec![ping; MAX_OUTBOUND_QUEUE_LEN]);
+                c.host_client.send(WireMessage::v1(MessageBody::ReleaseAllInput(ReleaseAllInput {
+                    reason: "window_blur".into(),
+                })));
+            }
+            Self::Timeout => {}
+            Self::Fatal => {
+                let error = ErrorMessage {
+                    code: ErrorCode::Unauthorized, message: "synthetic".into(), fatal: true,
+                };
+                wait(write_message(&mut link.peer, &WireMessage::v1(MessageBody::Error(error)))).unwrap();
+            }
+        }
+        let mut events = Vec::new();
+        loop {
+            events.push(wait(net.events.recv()).unwrap());
+            if matches!(events.last(), Some(HostClientEvent::Disconnected { .. })) {
+                return events;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_failure_ends_only_the_connection_it_came_from() {
+    offline(|c, cx, net| {
+        for failure in [Failure::Overload, Failure::Timeout, Failure::Fatal] {
+            let timeout = if matches!(failure, Failure::Timeout) { 3_000 } else { 120_000 };
+            c.retry_host_connection();
+            let (mut old, _) = net.accept(c, cx, Host::new(), timeout);
+            while !matches!(old.next(), MessageBody::ControlState(s) if s.active) {}
+            let late = failure.strike(c, &mut old, net);
+
+            // The user leaves and opens the same device again before the
+            // controller gets to what the old connection reported.
+            c.disconnect_host();
+            c.retry_host_connection();
+            c.awaiting_desktop = true;
+            for event in late.clone() {
+                c.handle_host_event(event, cx);
+            }
+            assert!(c.awaiting_desktop && c.lifecycle.session_open, "{failure:?} closed the new session");
+            assert!(c.host_link().is_connecting(), "{failure:?}: {:?}", c.host_link());
+            assert!(c.last_connect_error.is_none());
+
+            // The new dial is alive if it gets through the handshake.
+            c.awaiting_desktop = false;
+            let (mut new, _) = net.accept(c, cx, Host::new(), timeout);
+            while !matches!(new.next(), MessageBody::ControlState(s) if s.active) {}
+            c.input_controller.handle_mouse_button(MouseButton::Left, true, None);
+            for event in late {
+                c.handle_host_event(event, cx);
+            }
+            assert!(c.host_link().is_connected(), "{failure:?}: {:?}", c.host_link());
+            assert!(c.input_controller.pointer_down() && c.input_controller.has_control());
+            assert!(c.access.lease.permitted(), "{failure:?} took the clipboard away");
+
+            // The same failure of the new connection counts, and nothing
+            // stays pressed for a later one.
+            for event in failure.strike(c, &mut new, net) {
+                c.handle_host_event(event, cx);
+            }
+            assert!(matches!(c.host_link(), HostLink::Error(_)), "{failure:?}: {:?}", c.host_link());
+            assert!(c.last_connect_error.is_some() && c.last_disconnect_at.is_some());
+            assert!(!c.input_controller.pointer_down() && !c.input_controller.has_control());
+            assert!(!c.access.lease.permitted());
+        }
+        a_refused_resume_needs_the_user(c, cx, net);
+    });
+}
+
+pub(super) fn a_retry_after_a_refused_resume_restores_control() {
+    offline(a_refused_resume_needs_the_user);
+}
+
+/// The Host allows control again, but the queue has no place for the answer.
+/// The window says so and stays disconnected until the user tries again.
+fn a_refused_resume_needs_the_user(c: &mut AppController, cx: &mut Cx<AppController>, net: &Net) {
+    c.retry_host_connection();
+    let (mut link, _) = net.accept(c, cx, Host::new(), 120_000);
+    link.take_control();
+    for allowed in [false, true] {
+        if allowed {
+            wait(block_write(&c.host_client, &mut link.peer));
+            let ping = WireMessage::v1(MessageBody::Ping(Ping { seq: 1, sent_at_ms: 0 }));
+            c.host_client.send_batch(vec![ping; MAX_OUTBOUND_QUEUE_LEN]);
+        }
+        wait(link.wire.host.runtime.set_control_enabled(allowed)).unwrap();
+        for frame in link.wire.exchange([]) {
+            wait(write_message(&mut link.peer, &WireMessage::v1(frame))).unwrap();
+        }
+        loop {
+            let event = wait(net.events.recv()).unwrap();
+            let heard = matches!(&event, HostClientEvent::ControlStateChanged(_, _, s) if s.active == allowed);
+            c.handle_host_event(event, cx);
+            if heard {
+                break;
+            }
+        }
+        assert_eq!(c.host_control_enabled, allowed);
+        if !allowed {
+            let released = link.next();
+            assert!(matches!(released, MessageBody::ReleaseAllInput(_)), "{released:?}");
+            link.wire.exchange([released]);
+        }
+    }
+    while c.host_link().is_connected() {
+        c.handle_host_event(wait(net.events.recv()).unwrap(), cx);
+    }
+
+    let reason = tr::send_failed("desktop control queue full");
+    assert_eq!(c.host_link(), &HostLink::Error(reason.clone()));
+    let toast = c.session_toast.clone().expect("disconnected without a word");
+    assert_eq!((toast.level, toast.message), (NoticeLevel::Error, tr::connect_failed_to("host", &reason)));
+    assert!(c.lifecycle.session_open && !c.input_controller.has_control());
+    c.on_periodic_tick(1);
+    assert!(net.peers.is_empty() && matches!(c.host_link(), HostLink::Error(_)), "dialed on its own");
+
+    // The button next to that message.
+    let local = Fake::default();
+    c.local_clipboard = Box::new(local.clone());
+    c.retry_host_connection();
+    let (mut link, welcome) = net.accept(c, cx, Host::new(), 120_000);
+    assert!(c.session_toast.is_none());
+    let round = welcome.capabilities.text_control_epoch;
+    assert!(round.is_some_and(|n| n != 0));
+    assert_eq!(link.take_control().text_control_epoch, round, "control without its round");
+    assert!(c.input_controller.has_control() && c.access.lease.permitted());
+    for pressed in [true, false] {
+        let (keys, _) = c.input_controller.handle_key(KeyCode::KeyA, pressed, false);
+        c.host_client.send_batch(keys);
+        let key = link.next();
+        link.wire.exchange([key]);
+    }
+    let typed = link.wire.host.desktop.recorded_inputs().into_iter()
+        .filter(|input| matches!(input, RecordedInput::Key { key: KeyCode::KeyA, .. })).count();
+    assert_eq!(typed, 2, "control did not come back");
+
+    // Text of both sides counts again.
+    local.copy(Some("from this side"), None);
+    c.on_periodic_tick(1);
+    let copy = loop {
+        match link.next() {
+            MessageBody::ClipboardUpdate(copy) => break copy,
+            other => drop(link.wire.exchange([other])),
+        }
+    };
+    assert_eq!(copy.text, "from this side");
+    let replies = link.wire.exchange([MessageBody::ClipboardUpdate(copy)]);
+    assert!(matches!(&replies[..], [MessageBody::ClipboardAck(ack)] if ack.applied), "{replies:?}");
+    assert_eq!(link.copy_on_host("from the Host"), ["from the Host"]);
+}

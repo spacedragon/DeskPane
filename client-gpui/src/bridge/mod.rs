@@ -40,6 +40,21 @@ use headless as native;
 
 pub use native::{NativeBridge, PixelBuffer, PreparedImage, SendablePixelBuffer, display};
 
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+impl NativeBridge {
+    // Choose before AppController reads preferences or reconciles standby
+    // preview. A test child runs the same library test executable.
+    pub fn new() -> (Self, Arc<SharedBridgeState>, Receiver<()>, Receiver<BridgeEvent>) {
+        Self::with_devices::<{ !cfg!(test) }>()
+    }
+
+    /// Integration tests link the ordinary library. Keep packet decoding and
+    /// frame callbacks, but never discover, watch or open local media devices.
+    pub fn decode_only() -> (Self, Arc<SharedBridgeState>, Receiver<()>, Receiver<BridgeEvent>) {
+        Self::with_devices::<false>()
+    }
+}
+
 /// What the session may do with the local clipboard right now.
 ///
 /// While `Off`, the shared controller does not touch the clipboard, and the
@@ -98,6 +113,11 @@ impl ClipboardText {
         }
     }
 }
+
+/// Something is on the clipboard that could be an image, but reading it failed.
+/// Not the same as no image: the user copied something that has to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unreadable;
 
 /// Bytes taken from the clipboard. Call it on a worker to get the pixels.
 pub type PendingImage = Box<

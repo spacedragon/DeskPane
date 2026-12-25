@@ -1,6 +1,6 @@
 //! Linux adapter: OpenH264 software decoding drawn as GPUI images and
 //! playback through PulseAudio or PipeWire. The session window handles
-//! keyboard and pointer events. Clipboard sync is unavailable.
+//! keyboard and pointer events. Clipboard sync supports plain text and PNG images.
 
 use deskpane_i18n as tr;
 mod audio;
@@ -17,6 +17,17 @@ use gpui_kit::RenderImage;
 use parking_lot::Mutex;
 
 use super::*;
+use deskpane_host::linux::clipboard::{Clipboard, TextRead};
+
+// The control window owns at most one active desktop grant. The controller
+// supplies the focus, session, control and clipboard preference decisions.
+enum SessionClipboard {
+    Off,
+    Unavailable,
+    Open(Clipboard),
+}
+
+static CLIPBOARD: Mutex<SessionClipboard> = Mutex::new(SessionClipboard::Off);
 
 /// One decoded picture in BGRA, ready for GPUI's image atlas.
 pub type PixelBuffer = Arc<RenderImage>;
@@ -47,7 +58,7 @@ impl NativeBridge {
         false
     }
 
-    pub fn new() -> (
+    pub(super) fn with_devices<const DEVICES: bool>() -> (
         Self,
         Arc<SharedBridgeState>,
         Receiver<()>,
@@ -58,7 +69,7 @@ impl NativeBridge {
             Self {
                 shared: shared.clone(),
                 video: Mutex::default(),
-                audio: audio::Player::default(),
+                audio: audio::Player::with_devices(DEVICES),
             },
             shared,
             frames,
@@ -92,7 +103,9 @@ impl NativeBridge {
         label: Option<&str>,
     ) -> Result<(), i32> {
         self.close_network_video(stream_id);
-        let label = label.filter(|l| !l.is_empty()).unwrap_or(tr::network_video());
+        let label = label
+            .filter(|l| !l.is_empty())
+            .unwrap_or(tr::network_video());
         let video = video::NetworkVideo::open(stream_id, codec, label.into(), &self.shared)
             .map_err(|_| -1)?;
         self.video.lock().insert(stream_id, video);
@@ -232,46 +245,87 @@ impl NativeBridge {
     pub fn set_cursor_hidden(&self, _hidden: bool) {}
     pub fn set_key_capture(&self, _active: bool, _system_shortcuts: bool) {}
     pub fn clipboard_change_count() -> i64 {
-        0
+        match &*CLIPBOARD.lock() {
+            SessionClipboard::Open(c) => c.count(),
+            _ => 0,
+        }
     }
     /// The change count that a copy will have once it can be read, if there is
     /// one that `clipboard_change_count` does not cover yet.
     pub fn clipboard_pending() -> Option<i64> {
-        None
+        match &*CLIPBOARD.lock() {
+            SessionClipboard::Open(c) => c.pending_count(),
+            SessionClipboard::Off => None,
+            SessionClipboard::Unavailable => Some(i64::MIN),
+        }
     }
     pub fn clipboard_read_text() -> super::ClipboardText {
-        super::ClipboardText::None
+        let Some(session) = CLIPBOARD.try_lock() else {
+            return ClipboardText::Busy;
+        };
+        let state = match &*session {
+            SessionClipboard::Off => return ClipboardText::None,
+            SessionClipboard::Unavailable => return ClipboardText::Busy,
+            SessionClipboard::Open(c) => c.read_text(),
+        };
+        match state {
+            TextRead::None => ClipboardText::None,
+            TextRead::Busy => ClipboardText::Busy,
+            TextRead::TooLarge => ClipboardText::TooLarge,
+            TextRead::Text(text) => ClipboardText::Text(text),
+        }
     }
-    pub fn clipboard_write_string(_text: &str) -> bool {
-        false
+    pub fn clipboard_write_string(text: &str) -> bool {
+        matches!(&*CLIPBOARD.lock(), SessionClipboard::Open(c) if c.write(text))
     }
 
     /// For something the user does on this computer, such as copying from a
     /// terminal. Works without a session. Desktop sync must never use it.
     pub fn local_clipboard_read_string() -> Option<String> {
-        None
+        gpui_linux::local_clipboard_text()
     }
 
     /// See `local_clipboard_read_string`. False if the copy failed.
-    pub fn local_clipboard_write_string(_text: &str) -> bool {
-        false
+    pub fn local_clipboard_write_string(text: &str) -> bool {
+        gpui_linux::copy_local_text(text)
     }
 
     /// Whether text on the clipboard can be read and written here.
     pub fn clipboard_supported() -> bool {
-        false
+        Clipboard::supported()
     }
 
-    pub fn clipboard_set_access(_access: super::ClipboardAccess) {}
+    pub fn clipboard_set_access(access: ClipboardAccess) {
+        let mut clipboard = CLIPBOARD.lock();
+        if access == ClipboardAccess::Off {
+            *clipboard = SessionClipboard::Off;
+            return;
+        }
+        let paused = access == ClipboardAccess::Paused;
+        if let SessionClipboard::Open(current) = &mut *clipboard {
+            current.set_paused(paused);
+        } else {
+            *clipboard = Clipboard::session(paused)
+                .map_or(SessionClipboard::Unavailable, SessionClipboard::Open);
+        }
+    }
 
     /// Independent of `clipboard_supported`, which covers text.
     pub fn clipboard_image_supported() -> bool {
-        false
+        Clipboard::supported()
     }
 
     /// Takes the raw bytes. Nothing if the clipboard also has text or files.
-    pub fn clipboard_read_image() -> Option<super::PendingImage> {
-        None
+    pub fn clipboard_read_image() -> Result<Option<super::PendingImage>, super::Unreadable> {
+        let session = CLIPBOARD.try_lock().ok_or(Unreadable)?;
+        match &*session {
+            SessionClipboard::Off => Ok(None),
+            SessionClipboard::Unavailable => Err(Unreadable),
+            SessionClipboard::Open(c) => Ok(c.png().map_err(|_| Unreadable)?.map(|bytes| {
+                Box::new(move || deskpane_host::clipboard_image::ClipboardImage::from_png(&bytes))
+                    as PendingImage
+            })),
+        }
     }
 
     /// Verifies and converts. Slow, so call it on a worker.
@@ -282,8 +336,11 @@ impl NativeBridge {
 
     /// Writes only while the change count is still `expected`, and returns
     /// the new one. Otherwise a newer copy stays on the clipboard.
-    pub fn clipboard_write_image(_image: PreparedImage, _expected: i64) -> Option<i64> {
-        None
+    pub fn clipboard_write_image(image: PreparedImage, expected: i64) -> Option<i64> {
+        match &*CLIPBOARD.try_lock()? {
+            SessionClipboard::Open(c) => c.write_png(&image, expected),
+            _ => None,
+        }
     }
 
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
@@ -303,6 +360,7 @@ impl NativeBridge {
 
 impl Drop for NativeBridge {
     fn drop(&mut self) {
+        *CLIPBOARD.lock() = SessionClipboard::Off;
         self.audio.stop();
     }
 }

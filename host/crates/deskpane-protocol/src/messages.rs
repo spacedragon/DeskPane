@@ -140,6 +140,9 @@ pub enum MessageBody {
     InputEvent(InputEventMessage),
     ReleaseAllInput(ReleaseAllInput),
     ClipboardToggle(ClipboardToggle),
+    /// Host-wide permission change. The client echoes the generation on this
+    /// stream before sending under the new permission. Only when negotiated.
+    ClipboardPolicy { generation: u64 },
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
     StartStream(StartStream),
@@ -242,6 +245,14 @@ pub struct Capabilities {
     pub mouse_absolute: bool,
     pub mouse_relative: bool,
     pub clipboard_text: bool,
+    /// Some(0) in Hello requests live Host policy. In Welcome zero denies
+    /// access and a positive generation allows it, independent of device sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_policy: Option<u64>,
+    /// Desktop Hello requests 0. Welcome returns the current control epoch
+    /// for text only (0 while paused). Absence means no negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_control_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_stream: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -310,6 +321,8 @@ impl Default for Capabilities {
             mouse_absolute: true,
             mouse_relative: false,
             clipboard_text: true,
+            clipboard_policy: None,
+            text_control_epoch: None,
             video_stream: false,
             audio_stream: false,
             pcm_s16le: false,
@@ -461,6 +474,10 @@ pub struct SelectDisplay {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlState {
+    /// Host permission, or the permission observed by the UI taking control.
+    /// This never changes the meaning of active or authorizes other formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_control_epoch: Option<u64>,
     pub active: bool,
     pub reason: String,
 }
