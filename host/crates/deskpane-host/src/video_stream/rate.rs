@@ -38,6 +38,7 @@ pub(super) struct Rate {
     pub target: u32,
     ceiling: u32,
     limit: u32,
+    rtt_start_cap: u32,
     pub base_ms: u64,
     since: Instant,
     bytes: u64,
@@ -75,15 +76,17 @@ pub(super) struct Rate {
 impl Rate {
     pub fn new(start: u32, rtt_ms: u64) -> Self {
         let now = Instant::now();
+        let rtt_start_cap = match rtt_ms {
+            80.. => 8_000_000,
+            40.. => 16_000_000,
+            _ => u32::MAX,
+        };
         Self {
             probe: Default::default(),
             ceiling: start,
             limit: u32::MAX,
-            target: start.min(match rtt_ms {
-                80.. => 8_000_000,
-                40.. => 16_000_000,
-                _ => start,
-            }),
+            rtt_start_cap,
+            target: start.min(rtt_start_cap),
             base_ms: rtt_ms.max(1),
             since: now,
             bytes: 0,
@@ -127,15 +130,37 @@ impl Rate {
         self.asked = bps.max(FLOOR);
     }
 
-    /// The picture format is known. The first stream starts no higher than
-    /// `start`. Later encoder resets keep what was learned about the path.
+    /// The picture format is known. The first stream starts at `start` (capped
+    /// by high-RTT safety and the codec ceiling). Later encoder resets keep
+    /// what was learned about the path.
     pub fn set_format(&mut self, start: u32, ceiling: u32) {
+        self.ceiling = ceiling;
         if !self.opened {
             self.opened = true;
-            self.target = self.target.min(start);
+            self.target = start.min(self.rtt_start_cap).min(ceiling).max(FLOOR);
+        } else {
+            self.target = self.target.min(ceiling);
         }
-        self.ceiling = ceiling;
-        self.target = self.target.min(ceiling);
+    }
+
+    /// Applies an Auto-mode starting bitrate reference without imposing a hard
+    /// ceiling. Congestion control remains free to ramp higher or lower.
+    pub fn set_start_hint(&mut self, start_bps: u32) {
+        self.set_start_hint_at(Instant::now(), start_bps);
+    }
+
+    fn set_start_hint_at(&mut self, now: Instant, start_bps: u32) {
+        let desired = start_bps
+            .min(self.rtt_start_cap)
+            .min(self.ceiling)
+            .max(FLOOR);
+        self.target = desired;
+        self.knee = None;
+        self.before = None;
+        self.slow = None;
+        self.last_cut = None;
+        self.last_rise = now;
+        self.reset(now);
     }
 
     #[cfg(test)]
@@ -1067,6 +1092,37 @@ mod tests {
         path.run(&mut r, 20., f64::MAX);
         assert_eq!(r.effective(), 95_000_000);
         assert!(r.target < 110_000_000);
+    }
+
+    #[test]
+    fn recommended_auto_start_scales_up_and_down_without_a_fixed_ceiling() {
+        // 4K60 recommended start (80 Mbps) starts at 80 Mbps on LAN (not capped at 45 Mbps),
+        // then rises freely to the 160 Mbps codec ceiling on a 1 Gbps path.
+        let mut r = Rate::new(45_000_000, 2);
+        r.set_format(80_000_000, 160_000_000);
+        assert_eq!(r.target, 80_000_000);
+        assert_eq!(r.effective(), 80_000_000);
+        let mut fast = Path::new(&r, 1000., 2.);
+        fast.run(&mut r, 10., f64::MAX);
+        assert_eq!(r.effective(), 160_000_000);
+
+        // User-adjusted Auto start hint (60 Mbps) moves the starting point without
+        // imposing a ceiling: still rises above 60 Mbps on a fast path and drops on a narrow path.
+        r.set_start_hint_at(fast.now, 60_000_000);
+        assert_eq!(r.effective(), 60_000_000);
+        let mut fast2 = Path::new(&r, 1000., 2.);
+        fast2.run(&mut r, 10., f64::MAX);
+        assert!(r.effective() > 100_000_000, "expected uncapped rise, got {}", r.effective());
+
+        r.set_start_hint_at(fast2.now, 80_000_000);
+        let mut narrow = Path::new(&r, 25., 4.);
+        narrow.run(&mut r, 15., f64::MAX);
+        assert!(r.effective() < 30_000_000, "expected congestion drop, got {}", r.effective());
+
+        // High-RTT WAN links still start conservatively even if recommended start is 80 Mbps.
+        let mut wan = Rate::new(45_000_000, 100);
+        wan.set_format(80_000_000, 160_000_000);
+        assert_eq!(wan.effective(), 8_000_000);
     }
 
     #[test]

@@ -2800,6 +2800,22 @@ message!(bitrate_hint(max: Display),
     "Per Host · 2–{max} Mbps · Adapts to bandwidth",
     "按主机保存 · 2–{max} Mbps · 随可用带宽自动调整",
     "依主機儲存 · 2–{max} Mbps · 隨可用頻寬自動調整");
+message!(bitrate_auto_value(mbps: Display),
+    "Auto · {mbps} Mbps",
+    "自动 · {mbps} Mbps",
+    "自動 · {mbps} Mbps");
+message!(bitrate_cap_value(mbps: Display),
+    "Cap · {mbps} Mbps",
+    "上限 · {mbps} Mbps",
+    "上限 · {mbps} Mbps");
+message!(bitrate_recommended_hint(rec: Display, max: Display),
+    "Recommended {rec} Mbps · Auto starts here and adapts to bandwidth (no fixed cap, 2–{max} Mbps)",
+    "推荐 {rec} Mbps · 自动模式以此为起点随网络升降（不设死上限，2–{max} Mbps）",
+    "建議 {rec} Mbps · 自動模式以此為起點隨網路升降（不設死上限，2–{max} Mbps）");
+message!(bitrate_manual_hint(rec: Display, max: Display),
+    "Recommended {rec} Mbps · Manual cap active · Per Host · 2–{max} Mbps",
+    "推荐 {rec} Mbps · 已启用手动上限 · 按主机保存 · 2–{max} Mbps",
+    "建議 {rec} Mbps · 已啟用手動上限 · 依主機儲存 · 2–{max} Mbps");
 message!(frame_rate,
     "Frame rate",
     "帧率",

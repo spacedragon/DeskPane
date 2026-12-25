@@ -1,3 +1,4 @@
+pub mod bitrate;
 pub mod file_transfer;
 pub mod framing;
 pub mod input;
@@ -20,6 +21,7 @@ pub const TERMINAL_RETENTION_MS: u64 = 30_000;
 pub const TERMINAL_MAX_COLS: u16 = 500;
 pub const TERMINAL_MAX_ROWS: u16 = 200;
 
+pub use bitrate::{recommended_bitrate_bps, recommended_bitrate_mbps, RecommendedBitrateInput};
 pub use file_transfer::{
     decode_file_chunk_bytes, encode_file_chunk_bytes, validate_relative_transfer_path,
     validate_sha256_hex, ConflictDecision, ConflictPolicy, ConflictResolution, FileClipboardAck,

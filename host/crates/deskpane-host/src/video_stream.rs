@@ -448,10 +448,50 @@ impl Gate {
         }
     }
 
+    fn recommended_start_bps(
+        &self,
+        codec: deskpane_protocol::VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> u32 {
+        self.policy.auto_start_bps().unwrap_or_else(|| {
+            deskpane_protocol::recommended_bitrate_bps(
+                deskpane_protocol::RecommendedBitrateInput::new(
+                    width,
+                    height,
+                    fps,
+                    codec,
+                    false,
+                    self.chroma,
+                ),
+            )
+        })
+    }
+
     fn set_policy(&mut self, policy: VideoPolicy) {
         if policy.valid() && policy != self.policy {
+            let prev_start = self.policy.auto_start_bps();
+            let prev_manual = self.policy.max_mbps;
             self.policy = policy;
             self.refresh_limit();
+            let next_start = self.policy.auto_start_bps();
+            if self.policy.max_mbps.is_none() && (next_start != prev_start || prev_manual.is_some())
+            {
+                let hint = next_start.or_else(|| {
+                    let f = self.format.as_ref()?;
+                    Some(self.recommended_start_bps(
+                        f.codec?,
+                        f.width?,
+                        f.height?,
+                        f.fps.unwrap_or(self.stats.target_fps),
+                    ))
+                });
+                if let Some(bps) = hint {
+                    self.rate.set_start_hint(bps);
+                    self.publish_rate();
+                }
+            }
             self.sync_format_chroma(true);
         }
     }
@@ -489,8 +529,10 @@ impl Gate {
         if let (Some(codec), Some(width), Some(height)) = (format.codec, format.width, format.height)
         {
             let matrix = ColorMatrix::for_client_capabilities(true);
-            let format = deskpane_media_win::EncoderConfig::for_display(codec, width, height, fps, matrix);
-            self.rate.set_format(format.bitrate_bps, format.max_bitrate_bps(tier));
+            let enc_format =
+                deskpane_media_win::EncoderConfig::for_display(codec, width, height, fps, matrix);
+            let start = self.recommended_start_bps(codec, width, height, fps);
+            self.rate.set_format(start, enc_format.max_bitrate_bps(tier));
         }
     }
 
@@ -1382,7 +1424,8 @@ impl VideoSink {
                         | deskpane_media_win::EncoderTier::Amf
                 ) && codec == deskpane_protocol::VideoCodec::Hevc;
                 // Preserve observed pressure through encoder resets.
-                g.rate.set_format(format.bitrate_bps, format.max_bitrate_bps(tier));
+                let start = g.recommended_start_bps(codec, width, height, fps);
+                g.rate.set_format(start, format.max_bitrate_bps(tier));
                 g.tier = Some(tier);
                 g.stats.target_fps = fps;
                 g.publish_rate();
@@ -3917,5 +3960,67 @@ mod tests {
             last_status.chroma_reason.as_deref(),
             Some("deskpane:chroma_encoder_unsupported")
         );
+    }
+
+    #[test]
+    fn auto_mode_uses_recommended_start_and_start_hint_without_imposing_a_cap() {
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        let (tx, _rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = mpsc::unbounded_channel();
+        let token = gate.lock().unwrap().epoch;
+        {
+            let mut g = gate.lock().unwrap();
+            g.rate = rate::Rate::new(START_BPS, 2);
+        }
+        let sink = VideoSink {
+            frames: tx,
+            gate: gate.clone(),
+            status: status_tx,
+            token,
+            release: None,
+        };
+        // 4K60 HEVC 4:2:0 starts at the formula recommendation (80 Mbps), not hardcoded 45 Mbps.
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        }));
+        {
+            let mut g = gate.lock().unwrap();
+            assert_eq!(g.rate.effective(), 80_000_000);
+            assert_eq!(g.rate.ceiling(), 160_000_000);
+
+            // Adjusting Auto start hint moves target immediately without imposing a cap.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                start_mbps: Some(100),
+                ..Default::default()
+            });
+            assert_eq!(g.rate.effective(), 100_000_000);
+            g.rate.target = 140_000_000;
+            assert_eq!(g.rate.effective(), 140_000_000);
+
+            // Switching to a manual cap still enforces that cap strictly.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: Some(30),
+                start_mbps: None,
+                ..Default::default()
+            });
+            assert_eq!(g.rate.effective(), 30 * 950_000);
+
+            // Returning to pure Auto restores the format's recommended starting point.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                start_mbps: None,
+                ..Default::default()
+            });
+            assert_eq!(g.rate.effective(), 80_000_000);
+        }
     }
 }

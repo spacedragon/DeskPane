@@ -43,11 +43,17 @@ pub struct HostLimits {
     pub max_mbps: u16,
     /// Present if the Host can change the rate of a running stream.
     pub max_fps: Option<u16>,
+    /// True if the Host accepts `VideoPolicy::start_mbps` as an Auto-mode start hint.
+    pub start_mbps: bool,
 }
 
 impl Default for HostLimits {
     fn default() -> Self {
-        Self { max_mbps: VideoPolicy::LEGACY_MAX, max_fps: None }
+        Self {
+            max_mbps: VideoPolicy::LEGACY_MAX,
+            max_fps: None,
+            start_mbps: false,
+        }
     }
 }
 
@@ -58,6 +64,7 @@ impl From<&Capabilities> for HostLimits {
                 .video_max_mbps
                 .map_or(VideoPolicy::LEGACY_MAX, |n| n.clamp(VideoPolicy::MIN, VideoPolicy::MAX)),
             max_fps: caps.video_max_fps,
+            start_mbps: caps.video_start_mbps,
         }
     }
 }
@@ -71,11 +78,30 @@ impl HostLimits {
     /// An older Host ends the session on a limit it does not know, and would
     /// never confirm a policy with a frame rate.
     pub fn policy(self, game: bool, max_mbps: Option<u16>, fps: u32) -> VideoPolicy {
+        self.policy_with_start(game, max_mbps, None, fps)
+    }
+
+    /// Builds a `VideoPolicy` including an optional Auto-mode starting bitrate hint
+    /// when `max_mbps` is `None` and the Host supports `video_start_mbps`.
+    pub fn policy_with_start(
+        self,
+        game: bool,
+        max_mbps: Option<u16>,
+        start_mbps: Option<u16>,
+        fps: u32,
+    ) -> VideoPolicy {
+        let clamped_max = max_mbps.map(|n| n.clamp(VideoPolicy::MIN, self.max_mbps));
+        let clamped_start = if clamped_max.is_none() && self.start_mbps {
+            start_mbps.map(|n| n.clamp(VideoPolicy::MIN, self.max_mbps))
+        } else {
+            None
+        };
         VideoPolicy {
             game,
-            max_mbps: max_mbps.map(|n| n.clamp(VideoPolicy::MIN, self.max_mbps)),
+            max_mbps: clamped_max,
             max_fps: self.max_fps.map(|_| self.start_fps(fps) as u16),
             office_chroma_444: false,
+            start_mbps: clamped_start,
         }
     }
 

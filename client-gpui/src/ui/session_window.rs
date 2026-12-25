@@ -135,6 +135,7 @@ pub struct SessionWindowView {
     focus_handle: FocusHandle,
     brightness_slider: Entity<SliderState>,
     audio_volume_slider: Entity<SliderState>,
+    bitrate_slider: Entity<SliderState>,
     canvas_size: SizeF,
     corner: corner::Corner,
     saved_hud: bool,
@@ -233,6 +234,8 @@ impl SessionWindowView {
 
         let (audio_volume_slider, ctrl_obs, vol_sub) =
             preferences::bind_volume(&controller, Surface::Session, window, cx);
+        let (bitrate_slider, bitrate_obs, bitrate_sub) =
+            super::bitrate::bind_bitrate_slider(&controller, window, cx);
 
         let bright_sub = cx.subscribe_in(
             &brightness_slider,
@@ -326,6 +329,7 @@ impl SessionWindowView {
             focus_handle,
             brightness_slider,
             audio_volume_slider,
+            bitrate_slider,
             canvas_size,
             corner: Default::default(),
             saved_hud,
@@ -334,6 +338,8 @@ impl SessionWindowView {
                 ctrl_obs,
                 bright_sub,
                 vol_sub,
+                bitrate_obs,
+                bitrate_sub,
                 act_sub,
                 visibility_sub,
                 bounds_sub,
@@ -1104,8 +1110,17 @@ impl SessionWindowView {
             .actual_audio
             .clone()
             .unwrap_or_else(|| tr::waiting_audio().into());
-        let limit = ctrl.video_policy().max_mbps;
-        let limit_label = limit.map_or_else(|| tr::auto().to_owned(), |v| format!("{v} Mbps"));
+        let bitrate_state = ctrl.bitrate_state();
+        let limit = bitrate_state.manual_limit_mbps;
+        let limit_label = match limit {
+            Some(v) => tr::bitrate_cap_value(v),
+            None => tr::bitrate_auto_value(bitrate_state.auto_start_mbps()),
+        };
+        let bitrate_range_hint = if bitrate_state.is_auto() {
+            tr::bitrate_recommended_hint(bitrate_state.recommended_mbps, bitrate_state.host_max_mbps)
+        } else {
+            tr::bitrate_manual_hint(bitrate_state.recommended_mbps, bitrate_state.host_max_mbps)
+        };
         let limit_hint = if network_active && !ctrl.host_video_policy {
             tr::limit_unsupported()
         } else if ctrl.video_policy().game {
@@ -1690,16 +1705,43 @@ impl SessionWindowView {
                                 .child(div().text_size(px(12.0)).child(limit_label)),
                         )
                         .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div().flex_1().child(
+                                        Slider::new(&self.bitrate_slider)
+                                            .accessibility_label(tr::bitrate()),
+                                    ),
+                                ),
+                        )
+                        .child(
                             div().flex().gap(px(4.0)).children(
-                                std::iter::once((tr::auto().to_owned(), None))
+                                std::iter::once((tr::auto().to_owned(), None, false))
                                 .chain(
-                                    host_limits.presets().into_iter().map(|n| (n.to_string(), Some(n))),
+                                    host_limits
+                                        .presets()
+                                        .into_iter()
+                                        .map(|n| (n.to_string(), Some(n), false)),
                                 )
                                 .chain([("−", false), ("+", true)].map(|(label, up)| {
-                                    (label.to_owned(), Some(step_mbps(limit.unwrap_or(45), up)))
+                                    (
+                                        label.to_owned(),
+                                        Some(step_mbps(bitrate_state.slider_mbps(), up)),
+                                        true,
+                                    )
                                 }))
                                 .enumerate()
-                                .map(|(index, (label, value))| {
+                                .map(|(index, (label, value, is_step))| {
+                                    let selected = !is_step
+                                        && match value {
+                                            None => {
+                                                bitrate_state.is_auto()
+                                                    && !bitrate_state.is_custom_auto_start()
+                                            }
+                                            Some(v) => limit == Some(v),
+                                        };
                                     div()
                                         .id(("video-limit", index))
                                         .role(Role::Button)
@@ -1716,15 +1758,17 @@ impl SessionWindowView {
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .bg(rgba(if limit == value && index <= host_limits.presets().len() {
-                                            0xFFFFFF40
-                                        } else {
-                                            0xFFFFFF14
-                                        }))
+                                        .bg(rgba(if selected { 0xFFFFFF40 } else { 0xFFFFFF14 }))
                                         .hover(|s| s.bg(rgba(0xFFFFFF33)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.controller.update(cx, |ctrl, cx| {
-                                                ctrl.set_video_limit(value, cx)
+                                                if is_step {
+                                                    if let Some(v) = value {
+                                                        ctrl.set_video_bitrate_slider(v, cx);
+                                                    }
+                                                } else {
+                                                    ctrl.set_video_limit(value, cx);
+                                                }
                                             });
                                         }))
                                         .child(label)
@@ -1735,7 +1779,7 @@ impl SessionWindowView {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xA1A1AA))
-                                .child(tr::bitrate_hint(host_limits.max_mbps)),
+                                .child(bitrate_range_hint),
                         )
                         .child(
                             div()

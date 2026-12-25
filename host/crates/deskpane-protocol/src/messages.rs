@@ -268,6 +268,10 @@ pub struct Capabilities {
     /// value, and accepts `VideoPolicy::max_fps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_max_fps: Option<u16>,
+    /// The Host accepts `VideoPolicy::start_mbps` as the automatic-mode starting
+    /// bitrate hint (never a fixed ceiling).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub video_start_mbps: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
     /// The client resolves stable diagnostic IDs in session errors and status reasons.
@@ -314,6 +318,7 @@ impl Default for Capabilities {
             video_policy: false,
             video_max_mbps: None,
             video_max_fps: None,
+            video_start_mbps: false,
             terminal: false,
             diagnostic_ids: false,
             control_state: false,
@@ -633,6 +638,11 @@ pub struct VideoPolicy {
     /// peers negotiated `Capabilities::office_chroma_444`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub office_chroma_444: bool,
+    /// Preferred starting bitrate in decimal Mbps for automatic mode (never a
+    /// hard cap). Sent only when `max_mbps` is `None` and the Host reports
+    /// `Capabilities::video_start_mbps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_mbps: Option<u16>,
 }
 
 impl Default for VideoPolicy {
@@ -642,6 +652,7 @@ impl Default for VideoPolicy {
             max_mbps: None,
             max_fps: None,
             office_chroma_444: false,
+            start_mbps: None,
         }
     }
 }
@@ -658,6 +669,16 @@ impl VideoPolicy {
     /// newer client cannot lose its session over it.
     pub fn valid(self) -> bool {
         self.max_mbps.is_none_or(|v| v >= Self::MIN)
+            && self.start_mbps.is_none_or(|v| v >= Self::MIN)
+    }
+
+    /// Preferred starting bitrate in bps for automatic mode. Never imposes a cap.
+    pub fn auto_start_bps(self) -> Option<u32> {
+        if self.max_mbps.is_some() {
+            return None;
+        }
+        self.start_mbps
+            .map(|mbps| u32::from(mbps.clamp(Self::MIN, Self::MAX)) * 1_000_000)
     }
 
     /// Manual caps leave 5% headroom for keyframe variation and control/audio.
