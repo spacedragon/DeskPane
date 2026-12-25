@@ -2,7 +2,7 @@
 
 `client-gpui`, the application shared by macOS and Windows, also builds and runs on Linux. It uses GPUI's own Linux platform (`gpui_platform_linux` 0.3.0) with Wayland or X11 and draws through wgpu, normally on Vulkan.
 
-The main window, device list, pairing, connection management, independent terminals, remote video and audio work. The local Host panel starts an optional foreground Host for pairing and independent terminals. It keeps a separate identity under the client profile in Host/. Closing DeskPane stops the Host. Desktop sharing still requires explicit consent via the Host command line. There is no Linux tray.
+The main window, device list, pairing, connection management, independent terminals, remote video and audio work. The local Host panel starts an optional foreground Host for pairing and independent terminals. It keeps a separate identity under the client profile in Host/. Desktop sharing still requires explicit consent via the Host command line. When a StatusNotifierWatcher with an active tray host is available (for example KDE Plasma), DeskPane shows a system tray icon with open, status, disconnect (while controlled) and quit actions; closing the main window hides it to the tray while the icon is available, and restores or keeps it reachable if the tray disappears. Without a tray service, closing the main window quits the app unless a visitor is connected.
 
 ## Video
 

@@ -1,8 +1,15 @@
 //! One running application per profile and its icon in the notification area.
-//! Only Windows has either here. macOS activates a running bundle by itself.
+//! Windows has both single-instance and a Win32 tray icon; Linux has a
+//! StatusNotifierItem D-Bus tray icon. macOS activates a running bundle by itself.
+
+#[cfg(target_os = "linux")]
+#[path = "tray_linux.rs"]
+mod linux;
 
 #[cfg(windows)]
 pub use deskpane_host::local::tray::{IconLook, Instance, Tray, TrayEvent, TrayState};
+#[cfg(target_os = "linux")]
+pub use linux::{IconLook, MenuLabels, Tray, TrayEvent, TrayState};
 
 #[cfg(windows)]
 pub fn start() -> std::io::Result<(Instance, async_channel::Receiver<TrayEvent>)> {
@@ -13,8 +20,21 @@ pub fn start() -> std::io::Result<(Instance, async_channel::Receiver<TrayEvent>)
     Ok((instance, rx))
 }
 
+#[cfg(target_os = "linux")]
+pub fn start() -> (Tray, async_channel::Receiver<TrayEvent>) {
+    let (tx, rx) = async_channel::unbounded();
+    let item_id = match std::env::var_os(super::PROFILE_VAR) {
+        Some(_) => format!("deskpane-{}", profile_name()),
+        None => "deskpane".into(),
+    };
+    let tray = Tray::start(item_id, TrayState::default(), move |event| {
+        let _ = tx.try_send(event);
+    });
+    (tray, rx)
+}
+
 /// An isolated profile runs next to the user's own application.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn profile_name() -> String {
     use sha2::{Digest, Sha256};
     let Some(dir) = std::env::var_os(super::PROFILE_VAR) else {
@@ -22,6 +42,94 @@ fn profile_name() -> String {
     };
     let hash = Sha256::digest(dir.as_encoded_bytes());
     hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Tracks whether the Linux main window is currently hidden to the tray and
+/// coordinates reopening it if the user clicks the tray or the tray disappears.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub struct MainWindowTrayState {
+    inner: std::rc::Rc<std::cell::RefCell<LinuxWindowState>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxWindowState {
+    hidden_to_tray: bool,
+    reopening: bool,
+    loss_generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl MainWindowTrayState {
+    pub fn is_hidden(&self) -> bool {
+        self.inner.borrow().hidden_to_tray
+    }
+
+    pub fn set_hidden(&self, hidden: bool) {
+        self.inner.borrow_mut().hidden_to_tray = hidden;
+    }
+
+    pub fn begin_reopen(&self) -> bool {
+        let mut state = self.inner.borrow_mut();
+        if state.reopening {
+            return false;
+        }
+        state.reopening = true;
+        true
+    }
+
+    pub fn finish_reopen(&self) {
+        let mut state = self.inner.borrow_mut();
+        state.reopening = false;
+        state.hidden_to_tray = false;
+    }
+
+    pub fn cancel_reopen(&self) {
+        self.inner.borrow_mut().reopening = false;
+    }
+
+    pub fn bump_loss_generation(&self) -> u64 {
+        let mut state = self.inner.borrow_mut();
+        state.loss_generation = state.loss_generation.wrapping_add(1);
+        state.loss_generation
+    }
+
+    pub fn loss_generation(&self) -> u64 {
+        self.inner.borrow().loss_generation
+    }
+}
+
+/// Only the main window participates. An outgoing session or terminal has
+/// its own lifetime and its own taskbar button.
+#[cfg(target_os = "linux")]
+pub fn bind_main_window(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    panel: gpui_kit::Entity<crate::ui::local_host::LocalHostPanel>,
+    tray: Option<std::rc::Rc<Tray>>,
+    window_state: MainWindowTrayState,
+) {
+    use crate::model::local_host::Incoming;
+
+    window.on_window_should_close(cx, move |window, cx| {
+        let host = panel.read(cx);
+        let visiting = host.incoming() >= Incoming::Viewing;
+        let can_restore = tray.as_ref().is_some_and(|t| t.shown());
+        if can_restore {
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+            window_state.set_hidden(true);
+            true
+        } else if visiting {
+            // Closing the last window would stop the in-process Host.
+            window.minimize_window();
+            false
+        } else {
+            cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
+            window_state.set_hidden(false);
+            true
+        }
+    });
 }
 
 /// Only the main window participates. An outgoing session or terminal has

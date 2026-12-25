@@ -1024,6 +1024,10 @@ message!(tip_terminals,
     "DeskPane · Remote terminal in use",
     "DeskPane · 远程终端使用中",
     "DeskPane · 遠端終端機使用中");
+message!(tip_idle,
+    "DeskPane · Idle",
+    "DeskPane · 空闲",
+    "DeskPane · 閒置");
 message!(tip_waiting,
     "DeskPane · Waiting for connections",
     "DeskPane · 等待连接",
