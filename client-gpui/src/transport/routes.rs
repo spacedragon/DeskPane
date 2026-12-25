@@ -97,6 +97,7 @@ impl RouteRefresh {
         if !matches(current) {
             return Ok(false);
         }
+        let _lock = store.lock()?;
         let path = store.path();
         let meta = path.symlink_metadata()?;
         if !meta.is_file() {
@@ -107,9 +108,13 @@ impl RouteRefresh {
         let Some(hosts) = json["hosts"].as_array_mut() else {
             return Ok(false);
         };
-        let Some(host) = hosts.iter_mut().find(|h| h["hostId"] == current.host_id) else {
+        let mut matching = hosts.iter_mut().filter(|h| h["hostId"] == current.host_id);
+        let Some(host) = matching.next() else {
             return Ok(false);
         };
+        if matching.next().is_some() {
+            return Ok(false);
+        }
         let mut saved: PairedHostRecord = serde_json::from_value(host.clone())?;
         saved.cert_fingerprint =
             crate::model::store::normalize_fingerprint(&saved.cert_fingerprint);
@@ -178,18 +183,29 @@ mod tests {
         let pairs = PairingStore::new(dir.path().join("pairs.json"));
         let mut changed = paired.clone();
         changed.auth_token = "different".into();
-        pairs.upsert_host(changed).unwrap();
+        pairs.upsert_host(changed, &pairs.load()).unwrap();
         assert!(!update.apply(&pairs, &mut paired).unwrap());
-        pairs.upsert_host(paired.clone()).unwrap();
+        pairs.upsert_host(paired.clone(), &pairs.load()).unwrap();
         let mut json: serde_json::Value =
             serde_json::from_slice(&fs::read(pairs.path()).unwrap()).unwrap();
         json["hosts"][0]["futureField"] = true.into();
         fs::write(pairs.path(), serde_json::to_vec(&json).unwrap()).unwrap();
+        let held = pairs.lock().unwrap();
+        assert!(matches!(
+            update.apply(&pairs, &mut paired),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(paired.address == update.original.address);
+        drop(held);
         assert!(update.apply(&pairs, &mut paired).unwrap());
         json["hosts"][0]["address"] = paired.address.into();
         assert!(
             serde_json::from_slice::<serde_json::Value>(&fs::read(pairs.path()).unwrap()).unwrap()
                 == json
         );
+        let mut delayed = update.original.clone();
+        pairs.remove_host(&delayed.host_id, &pairs.load()).unwrap();
+        assert!(!update.apply(&pairs, &mut delayed).unwrap());
+        assert!(pairs.load().hosts.is_empty());
     }
 }

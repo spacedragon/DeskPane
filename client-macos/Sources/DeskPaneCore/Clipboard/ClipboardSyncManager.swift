@@ -89,6 +89,17 @@ public final class ClipboardSyncManager {
         }
     }
 
+    /// Starts with the choice saved here and tells a Host that has another one.
+    @discardableResult
+    public func beginSession(saved: Bool?, host: Bool) -> Bool {
+        let desired = saved ?? host
+        setSessionConnected(true, initialClipboardEnabled: desired)
+        if desired != host {
+            setEnabled(desired, notifyHost: true)
+        }
+        return desired
+    }
+
     public func setEnabled(_ isEnabled: Bool, notifyHost: Bool = true) {
         enabled = isEnabled
         lastObservedChangeCount = adapter.changeCount

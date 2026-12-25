@@ -75,7 +75,7 @@ fn pairing_store_reads_swift_client_hosts_json_compatibly() {
         .upsert_host(PairedHostRecord {
             selected_display_id: Some("example-display-2".to_string()),
             ..host.clone()
-        })
+        }, &loaded)
         .unwrap();
     assert_eq!(
         updated.hosts[0].selected_display_id.as_deref(),

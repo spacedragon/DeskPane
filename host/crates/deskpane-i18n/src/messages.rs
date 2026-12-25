@@ -1856,6 +1856,14 @@ message!(clipboard_sync_not_enabled,
     "Clipboard sync is still off because the connection is busy. Try again in a moment.",
     "连接繁忙，剪贴板同步仍处于关闭状态。请稍后重试。",
     "連線忙碌，剪貼簿同步仍處於關閉狀態。請稍後再試。");
+message!(clipboard_off_unsaved,
+    "Clipboard sync is off, but the choice wasn’t saved. It may turn on again after you restart DeskPane.",
+    "剪贴板同步已关闭，但此设置未能保存。重新启动 DeskPane 后可能会再次开启。",
+    "剪貼簿同步已關閉，但此設定未能儲存。重新啟動 DeskPane 後可能會再次開啟。");
+message!(clipboard_on_unsaved,
+    "The clipboard setting wasn’t saved. Sync will be off the next time you connect.",
+    "剪贴板设置未能保存。下次连接时，剪贴板同步仍会关闭。",
+    "剪貼簿設定未能儲存。下次連線時，剪貼簿同步仍會關閉。");
 message!(no_clipboard,
     "Host does not support clipboard sync",
     "主机不支持剪贴板同步",
@@ -1997,9 +2005,21 @@ message!(confirm_unpair(host_name: Display),
     "取消配对 {host_name}？",
     "取消配對 {host_name}？");
 message!(unpair_warning,
-    "This removes the saved token and disconnects now. You will need to pair again to connect.",
-    "取消配对将删除本地保存的授权令牌并立即断开当前连接，下次连接前需要重新配对。",
-    "取消配對將刪除本機儲存的授權權杖並立即中斷目前連線，下次連線前需要重新配對。");
+    "This removes the pairing from this computer and closes any sessions with this device. You’ll need to pair again to reconnect.",
+    "将从本机移除此配对，并关闭与这台设备的所有会话。下次连接前需要重新配对。",
+    "將從本機移除此配對，並關閉與這台裝置的所有工作階段。下次連線前需要重新配對。");
+message!(unpair_device(name: Display, status: Display),
+    "Unpair {name} ({status})…",
+    "取消配对 {name}（{status}）…",
+    "取消配對 {name}（{status}）…");
+message!(unpair_changed,
+    "This pairing has changed. Cancel and select the device again before unpairing.",
+    "此配对已更改。请先取消，再重新选择设备并确认要移除的新配对。",
+    "此配對已變更。請先取消，再重新選取裝置並確認要移除的新配對。");
+message!(unpair_failed,
+    "Couldn’t update the local pairing file. It may be read-only, in use or just changed. Check the device, then try again.",
+    "无法更新本地配对文件。文件可能不可写、正在使用或刚被更改。请核对设备后重试。",
+    "無法更新本機配對檔案。檔案可能無法寫入、正在使用或剛被變更。請核對裝置後再試。");
 message!(do_unpair,
     "Unpair",
     "确认取消配对",

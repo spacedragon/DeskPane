@@ -13,7 +13,7 @@ mod remote_clipboard_tests;
 #[path = "controller/tests/handed_over_host_tests.rs"]
 mod handed_over_host_tests;
 use super::preferences::Surface;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -119,6 +119,61 @@ pub struct ActiveVideoFrame {
 
 pub struct LanguageChanged;
 impl EventEmitter<LanguageChanged> for AppController {}
+
+// The Host ID may only become known when approval arrives. An older
+// request cannot restore a pairing removed while it was waiting.
+struct PendingPair {
+    address: String,
+    port: u16,
+    removed: HashSet<String>,
+}
+
+impl PendingPair {
+    fn new(address: String, port: u16) -> Self {
+        Self {
+            address,
+            port,
+            removed: HashSet::new(),
+        }
+    }
+
+    fn target_for(self, host_id: &str) -> Option<(String, u16)> {
+        (!self.removed.contains(host_id)).then_some((self.address, self.port))
+    }
+}
+
+// Selection can change independently of an open desktop.
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopAfterUnpair {
+    Exit,
+    RefreshStandby,
+    Keep,
+}
+
+fn desktop_after_unpair(
+    removed: &str,
+    selected: bool,
+    session_open: bool,
+    media_host: Option<&str>,
+) -> DesktopAfterUnpair {
+    match (session_open, media_host) {
+        (true, Some(id)) if id == removed => DesktopAfterUnpair::Exit,
+        (false, _) if selected => DesktopAfterUnpair::RefreshStandby,
+        _ => DesktopAfterUnpair::Keep,
+    }
+}
+
+fn close_host_windows<const N: usize>(
+    host_id: &str,
+    windows: [&mut HashMap<String, AnyWindowHandle>; N],
+    cx: &mut App,
+) {
+    for group in windows {
+        if let Some(handle) = group.remove(host_id) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+}
 
 pub fn sync_component_locale() {
     gpui_kit::component::set_locale(match tr::current() {
@@ -259,7 +314,7 @@ pub struct AppController {
     pub pairing_in_progress: bool,
     pub pairing_status: Option<Result<String, String>>,
     pair_generation: u64,
-    pending_pair_target: Option<(String, u16)>,
+    pending_pair_target: Option<PendingPair>,
 
     // Notifications log
     pub notices: Vec<AppNotice>,
@@ -1956,6 +2011,9 @@ impl AppController {
                 {
                     tracing::warn!("Could not persist updated Host routes");
                 }
+                if let Err(err) = self.pairing_store.retry_unsaved_off() {
+                    tracing::warn!(?err, "the clipboard preference is still not saved");
+                }
                 self.last_connect_error = None;
                 self.desktop_access = DesktopAccess::negotiated(&welcome.capabilities, !welcome.displays.is_empty());
                 if !self.desktop_access.input {
@@ -2648,7 +2706,11 @@ impl AppController {
             self.pairing_status = Some(Err(tr::no_auth_token().to_string()));
             return;
         };
-        let Some((address, port)) = self.pending_pair_target.take() else {
+        let Some((address, port)) = self
+            .pending_pair_target
+            .take()
+            .and_then(|request| request.target_for(&outcome.host_id))
+        else {
             self.pairing_status = Some(Err(tr::pairing_request_stale().into()));
             return;
         };
@@ -2665,11 +2727,11 @@ impl AppController {
             selected_display_id: existing.and_then(|h| h.selected_display_id.clone()),
         };
 
-        match self.pairing_store.upsert_host(record.clone()) {
+        match self.pairing_store.upsert_host(record.clone(), &self.store_data) {
             Ok(updated) => {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
-                self.close_terminal_window(&record.host_id, cx);
+                close_host_windows(&record.host_id, [&mut self.terminal_windows], cx);
                 if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
                     self.save_preferences();
                 }
@@ -2683,6 +2745,7 @@ impl AppController {
                 );
             }
             Err(e) => {
+                self.reload_pairings();
                 self.pairing_status = Some(Err(tr::pairing_store_failed(&e)));
             }
         }
@@ -2998,7 +3061,7 @@ impl AppController {
         self.pair_generation = self.pair_generation.wrapping_add(1);
         self.pairing_in_progress = true;
         self.pairing_status = None;
-        self.pending_pair_target = Some((address.clone(), port));
+        self.pending_pair_target = Some(PendingPair::new(address.clone(), port));
         self.host_client.pair(
             address,
             port,
@@ -3008,19 +3071,6 @@ impl AppController {
             pairing_code,
             self.pair_generation,
         );
-    }
-
-    fn close_terminal_window(&mut self, host_id: &str, cx: &mut Context<Self>) {
-        if let Some(handle) = self.terminal_windows.remove(host_id) {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
-    }
-
-    fn close_file_transfer_window(&mut self, host_id: &str, cx: &mut Context<Self>) {
-        self.file_transfer_views.remove(host_id);
-        if let Some(handle) = self.file_transfer_windows.remove(host_id) {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
     }
 
     /// The Host cannot confirm which folder or window lies under the pointer, so files
@@ -3315,14 +3365,62 @@ impl AppController {
         .detach();
     }
 
-    pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
-        if self.media_host_id.as_deref() == Some(host_id) && self.is_session_open() {
-            let handle = self.session_window;
-            self.exit_desktop_session("unpair", cx);
-            if let Some(handle) = handle {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
+    /// Another client may have added, removed or replaced devices meanwhile.
+    fn adopt_pairings(&mut self, updated: ClientStoreData) {
+        self.store_data = updated;
+        if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
+            self.save_preferences();
         }
+        if self.selected_host_id.is_some() && self.selected_host().is_none() {
+            self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
+            self.sync_selected_host_standby_prefs();
+            self.reconcile_standby_preview_for_selected_host();
+        }
+    }
+
+    /// After a failed save, so that trying again does not start from the same
+    /// old list. Whoever asks for a confirmation has to compare the pairing.
+    fn reload_pairings(&mut self) {
+        match self.pairing_store.reload() {
+            Ok(saved) => self.adopt_pairings(saved),
+            Err(err) => tracing::warn!(?err, "failed to read the saved pairings again"),
+        }
+    }
+
+    pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
+        // Commit first. A failed write must leave even a live session untouched.
+        let updated = self
+            .pairing_store
+            .remove_host(host_id, &self.store_data)
+            .inspect_err(|_| self.reload_pairings())?;
+        if let Some(request) = &mut self.pending_pair_target {
+            request.removed.insert(host_id.to_owned());
+        }
+        let selected = self.selected_host_id.as_deref() == Some(host_id);
+        if selected {
+            self.selected_host_id = updated.hosts.first().map(|h| h.host_id.clone());
+        }
+        match desktop_after_unpair(host_id, selected, self.is_session_open(), self.session_host_id()) {
+            DesktopAfterUnpair::Exit => {
+                let handle = self.session_window;
+                self.exit_desktop_session("unpair", cx);
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+            DesktopAfterUnpair::RefreshStandby => {
+                self.sync_selected_host_standby_prefs();
+                self.reconcile_standby_preview_for_selected_host();
+            }
+            DesktopAfterUnpair::Keep => {}
+        }
+        self.store_data = updated;
+        close_host_windows(
+            host_id,
+            [&mut self.terminal_windows, &mut self.file_transfer_windows],
+            cx,
+        );
+        self.file_transfer_views.remove(host_id);
         self.cached_displays_by_host.remove(host_id);
         if self
             .last_connect_error
@@ -3331,24 +3429,11 @@ impl AppController {
         {
             self.last_connect_error = None;
         }
-        if let Ok(updated) = self.pairing_store.remove_host(host_id) {
-            self.store_data = updated;
-            self.close_terminal_window(host_id, cx);
-            self.close_file_transfer_window(host_id, cx);
-            if self.selected_host_id.as_deref() == Some(host_id) {
-                self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
-            }
-            self.sync_selected_host_standby_prefs();
-            self.reconcile_standby_preview_for_selected_host();
-            self.prefs.video_limits_mbps.remove(host_id);
-            self.prefs.video_start_mbps.remove(host_id);
-            self.prefs.frame_rates.remove(host_id);
-            self.prefs.virtual_display_layouts.remove(host_id);
-            self.prefs.virtual_displays.remove(host_id);
-            self.prefs.host_profiles.remove(host_id);
-            self.save_preferences();
-            self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
-        }
+        self.prefs.forget_host(host_id);
+        self.save_preferences();
+        self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
+        cx.notify();
+        Ok(())
     }
 
     pub fn audio_quality(&self) -> NetworkAudioQuality {
@@ -3800,7 +3885,7 @@ impl AppController {
     }
 
     pub fn select_remote_display(&mut self, host_id: &str, display_id: String) {
-        let Some(mut host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+        let Some(host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
             return;
         };
         if !self.displays_for(&host).iter().any(|d| d.id == display_id) {
@@ -3818,15 +3903,23 @@ impl AppController {
                 self.start_active_network_video_stream(start_audio);
             }
         }
-        host.selected_display_id = Some(display_id);
-        if let Ok(updated) = self.pairing_store.upsert_host(host) {
-            self.store_data = updated;
-            self.sync_selected_host_standby_prefs();
+        match self.pairing_store.set_display(&host, &display_id) {
+            Ok(updated) => {
+                self.adopt_pairings(updated);
+                self.sync_selected_host_standby_prefs();
+            }
+            Err(err) => tracing::warn!(?err, "failed to save the selected display"),
         }
     }
 
+    /// Off here, though the file may still say on.
+    pub fn clipboard_off_unsaved(&self, host_id: &str) -> bool {
+        self.pairing_store.has_unsaved_off(host_id)
+            && !(self.is_host_connected_for(host_id) && self.clipboard_state.is_on())
+    }
+
     pub fn set_clipboard_sync(&mut self, host_id: &str, mut enabled: bool) {
-        let Some(mut host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+        let Some(host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
             return;
         };
         if self.is_host_connected_for(host_id) {
@@ -3854,14 +3947,19 @@ impl AppController {
                 ClipboardSyncState::Off
             };
         }
-        host.clipboard_enabled = enabled;
-        match self.pairing_store.upsert_host(host) {
-            Ok(updated) => self.store_data = updated,
+        match self.pairing_store.set_clipboard(&host, enabled) {
+            Ok(updated) => self.adopt_pairings(updated),
             Err(err) => {
                 tracing::warn!(?err, "failed to save the clipboard preference");
                 // Turning it off counts for later connections all the same.
                 if let Some(host) = self.store_data.hosts.iter_mut().find(|h| h.host_id == host_id) {
                     host.clipboard_enabled &= enabled;
+                }
+                self.reload_pairings();
+                let message = if enabled { tr::clipboard_on_unsaved() } else { tr::clipboard_off_unsaved() };
+                self.push_notice(NoticeLevel::Warning, message.into());
+                if self.is_session_open() {
+                    self.push_session_toast(NoticeLevel::Warning, message);
                 }
             }
         }
@@ -4371,8 +4469,56 @@ pub fn transport_kind_for_host(host: &PairedHostRecord) -> TransportKind {
 
 #[cfg(test)]
 mod tests {
-    use super::should_auto_select_network_video;
+    use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
     use crate::model::state::VideoSourcePreference;
+
+    #[test]
+    fn unpair_does_not_follow_selection_to_another_session() {
+        for selected in [false, true] {
+            assert_eq!(desktop_after_unpair("idle", selected, true, Some("live")), Keep);
+            assert_eq!(desktop_after_unpair("live", selected, true, Some("live")), Exit);
+            assert_eq!(desktop_after_unpair("idle", selected, true, None), Keep);
+        }
+        assert_eq!(desktop_after_unpair("idle", true, false, Some("idle")), RefreshStandby);
+        assert_eq!(desktop_after_unpair("idle", false, false, Some("live")), Keep);
+    }
+
+    #[test]
+    fn unpair_leaves_the_other_desktop_terminal_and_transfer_windows_open() {
+        use gpui_kit::{AnyWindowHandle, Empty, TestAppContext};
+        use std::collections::HashMap;
+
+        // Headless GPUI windows use real handles without starting any transport.
+        let mut app = TestAppContext::single();
+        let mut open = || -> AnyWindowHandle { app.add_window(|_, _| Empty).into() };
+        let desktop = open();
+        let terminal = open();
+        let transfer = open();
+        let mut terminals = HashMap::from([("live".into(), terminal), ("idle".into(), open())]);
+        let mut transfers = HashMap::from([("live".into(), transfer), ("idle".into(), open())]);
+        assert_eq!(desktop_after_unpair("idle", true, true, Some("live")), Keep);
+        app.update(|cx| super::close_host_windows("idle", [&mut terminals, &mut transfers], cx));
+        app.run_until_parked();
+        assert_eq!(terminals, HashMap::from([("live".into(), terminal)]));
+        assert_eq!(transfers, HashMap::from([("live".into(), transfer)]));
+        let remaining = app.windows();
+        assert_eq!(remaining.len(), 3);
+        for handle in [desktop, terminal, transfer] {
+            assert!(remaining.contains(&handle));
+        }
+    }
+
+    #[test]
+    fn unpair_blocks_only_older_approval_for_that_host() {
+        let request = || PendingPair::new("192.0.2.1".into(), 1);
+        let mut stale = request();
+        stale.removed.insert("idle".into());
+        assert!(stale.target_for("idle").is_none());
+        let mut other = request();
+        other.removed.insert("idle".into());
+        assert!(other.target_for("live").is_some());
+        assert!(request().target_for("idle").is_some());
+    }
 
     #[test]
     fn desktop_access_respects_negotiation_even_when_control_resumes() {
