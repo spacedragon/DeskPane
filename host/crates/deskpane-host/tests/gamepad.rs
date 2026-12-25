@@ -28,9 +28,9 @@ use deskpane_media_win::{
 };
 use deskpane_protocol::{
     read_message, write_message, CaptureTarget, Capabilities, GamepadMessage, GamepadState, Hello,
-    InputEvent, InputEventMessage, KeyCode, MessageBody, SelectDisplay, StartStream,
-    StreamCursorMode, VideoCodec, VideoPresented, VirtualDisplayLayout, VirtualDisplayRequest,
-    WireMessage,
+    InputEvent, InputEventMessage, KeyCode, MessageBody, ReleaseAllInput, SelectDisplay,
+    StartStream, StreamCursorMode, VideoCodec, VideoPresented, VirtualDisplayLayout,
+    VirtualDisplayRequest, WireMessage,
 };
 use tokio::time::{sleep, timeout};
 
@@ -659,5 +659,64 @@ async fn a_new_grant_by_another_process_never_revives_a_withdrawn_claim() {
     let events: Vec<_> = visit.events.try_iter().collect();
     let end = events.iter().position(|e| *e == Event::Unplugged);
     assert_eq!(end, Some(events.len() - 1), "{events:?}");
+    visit.end().await;
+}
+
+#[tokio::test]
+async fn release_all_input_releases_keys_without_unplugging_the_gamepad() {
+    let mut visit = Visit::start().await;
+    let token = visit.token(None).await;
+    visit.hold(token, 1).await;
+    // Drain any prior snapshots before testing local overlay releases.
+    while visit.events.try_recv().is_ok() {}
+
+    for reason in ["control_center", "session_status", "fullscreen_transition"] {
+        visit
+            .send(MessageBody::ReleaseAllInput(ReleaseAllInput {
+                reason: reason.into(),
+            }))
+            .await;
+    }
+
+    // Held keyboard input is still released immediately.
+    timeout(SOON, async {
+        while !matches!(
+            visit.desktop.recorded_inputs().last(),
+            Some(RecordedInput::Key { pressed: false, .. })
+        ) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("held key was not released by ReleaseAllInput");
+
+    // Keep refreshing gamepad state past the 500 ms snapshot lifetime and confirm
+    // the same virtual device stays plugged in without an unplug/replug cycle.
+    let until = Instant::now() + Duration::from_millis(650);
+    let mut saw_update = false;
+    while Instant::now() < until {
+        visit.present().await;
+        visit.pad(token, 2).await;
+        while let Ok(event) = visit.events.try_recv() {
+            assert_ne!(event, Event::Unplugged, "ReleaseAllInput unplugged the gamepad");
+            assert_ne!(event, Event::Plugged, "gamepad was replugged unexpectedly");
+            if event == Event::Sent(2) {
+                saw_update = true;
+            }
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_update, "updated gamepad state did not reach the virtual device");
+
+    // An explicit None snapshot still unplugs the virtual device at once.
+    let unplugged = Instant::now();
+    visit
+        .send(MessageBody::Gamepad(GamepadMessage {
+            video_epoch: token,
+            state: None,
+        }))
+        .await;
+    visit.unplugged(2).await;
+    assert!(unplugged.elapsed() < AT_ONCE, "waited for expiry");
     visit.end().await;
 }
