@@ -269,6 +269,8 @@ mod control_notice_tests {
         }
     }
 
+    // Windows always has a desktop that accepts input.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_visitor_without_input_never_counts_as_controlling() {
         // Without a report, with a false one and with input that goes nowhere.
