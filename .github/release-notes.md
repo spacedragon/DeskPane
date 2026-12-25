@@ -1,54 +1,87 @@
 Update both devices to get every change in this release.
 
-## Install the gamepad driver from the app (Windows Host)
+## Before you update
 
-To use a remote gamepad, a Windows Host needs the third-party ViGEmBus driver. You can now install it from DeskPane.
+- **Performance stats.** If you had them on, they now appear as **Normal** at **Bottom Right**. Choose **Detailed** in the control center to see all values again.
+- **Clipboard sync now includes images.** The existing switch covers text and images. On a Linux Host, so does `--share-clipboard`.
+- **Closing the window on Linux.** Where the new tray icon is available, closing the main window keeps DeskPane running. Choose **Quit DeskPane** in the tray menu to end it.
 
-1. On the Windows PC running the game, open **Remote access** and find **Virtual gamepad driver**.
-2. If the driver is missing, choose **Install gamepad driver**. DeskPane downloads ViGEmBus 1.22.0 and checks the file and its signature before opening the installer.
-3. Approve the Windows prompt and finish setup. Restart Windows if DeskPane asks you to.
-4. Choose **Allow gamepad** for a trusted device, then reconnect. Installing the driver does not give any device access.
+## Copy text and images between computers
 
-## Share copied text with a Linux Host
+Copy on one computer and paste on the other, in both directions. Turn on **Clipboard sync** for the Host and take control. The Host must allow clipboard sync too.
 
-You can now copy and paste plain text in both directions between a Mac or Windows client and a Linux Host running KDE Wayland. This is experimental and off by default.
+**The installed Windows service syncs text only.** To copy images to or from a Windows Host, run DeskPane there as an app without the service.
 
-- **Turn it on.** Add `--share-input --share-clipboard` when you start desktop sharing on the Host. See `docs/linux-host.md` in the Linux package for the full command. On the client, turn on **Clipboard sync** for that Host and take control.
-- **Know what you share.** While sync is active, the controlling device receives text copied in any application on the Host desktop, which can include passwords. There is no separate clipboard prompt.
-- **When it works.** The client must have control, video must be running and the desktop must be unlocked. Sharing starts with the next copy, so text already on the clipboard is not sent.
-- **Limits.** Each copy can hold up to 64 KiB of UTF-8 text. The Host also skips text that exceeds 128 KiB once encoded for sending, which can happen with many escaped characters. Images, files and the middle-click selection are not shared. X11 Hosts, Gaming Mode and terminal-only sessions are not supported.
+| Host | Text | Images |
+| --- | --- | --- |
+| Windows, DeskPane running as an app without the service | Yes | Yes |
+| Windows, installed service | Yes | No |
+| Linux with KDE Wayland, started with `--share-input --share-clipboard` | Experimental | Experimental, PNG only |
 
-## Smoother video
+Mac and Windows clients support text and images. Linux clients support text and PNG images, which is experimental. Copied files are handled separately, as before.
 
-- **Games on a 60 Hz Mac.** In Game mode, the Mac client now drops fewer pictures that it has already decoded. In a test with an earlier build at 4K60, losses fell from 2.94 to 0.31 pictures per second.
-- **Windows Hosts with AMD graphics.** DeskPane now uses AMD's own encoder (AMF) automatically on supported hardware and falls back to Media Foundation if it is unavailable. It also limits the data bursts caused by sudden scene changes. Open **Connection details** during a stream to see the encoder in use.
-- **Short network interruptions.** Windows Hosts now look for more evidence of congestion before lowering the bitrate, so a brief interruption is less likely to reduce picture quality for long.
-- **Slow disks.** A slow log write on the Host no longer holds up capturing and sending video.
+- **Paste what you just copied.** The paste shortcut in the remote desktop now waits up to 20 seconds for the new content. If it does not arrive, DeskPane pastes nothing and tells you why.
+- **Fewer lost copies on Windows.** A copy could disappear while another program was reading the clipboard. DeskPane now tries again.
+- **Off means off.** After either side turns sync off, DeskPane drops waiting copies and sends no new ones. Content already on its way can still arrive. To share something you copied while sync was off, copy it again.
+- **Know what you share.** While sync is active, text and images copied in any application can reach the other computer, including passwords.
+- **Limits.** Text can hold up to 64 KiB. Images can have up to 33,177,600 pixels (such as 7680 × 4320), 16,384 pixels per side and 32 MiB as PNG. Rich text is not synced.
 
-## Simpler virtual display and video source settings
+## Drop files from Finder
 
-These controls look the same in **Device settings** and the control center of a session.
+On a Mac, you can now drag files and folders from Finder to a Host. The Host must grant file access with **Allow files**.
 
-- **Virtual display.** Mode, size and refresh rate appear only when **Enable virtual display** is on. Choose **Mirror**, **Extend** or **Turn off original display**.
-- **Check your saved mode.** Mirror is now the default and replaces the earlier **Replace main** setting. It can use a lower resolution or refresh rate. To use the virtual display as the main display instead, choose **Turn off original display**. The original display returns when you disconnect.
-- **External input.** Capture cards, built-in cameras and virtual cameras are now in one **External input** menu, separate from **Network video**.
-- **Test pattern.** The Mac app lists the 4K test pattern only when started with `--test`. Quit DeskPane, then run `/Applications/DeskPane.app/Contents/MacOS/DeskPaneGPUI --test`.
+- **On the remote desktop.** The file transfer window opens. Choose a remote folder and click **Save here**. Nothing is sent before that, because DeskPane cannot tell which remote folder is under the pointer.
+- **In the file transfer window.** Drop on a folder in the remote list to send files there, or elsewhere in the list to use the open folder.
+- **Interrupted transfers.** Transfers cut off by a reconnect no longer stay at "running" and can be resumed. Resuming a large upload is also less likely to break its connection.
+
+Dragging remote files to your computer is not available yet. Use **Download** instead.
+
+## Games
+
+- **Frame rate follows the game.** In Game mode, a Windows Host now sends frames as the game produces them, up to the **Frame rate** set on the client. DeskPane no longer lowers this limit to the refresh rate of the Host display. Office and Media modes work as before.
+- **The gamepad stays connected.** Opening the control center during a game no longer disconnects the virtual gamepad on the Host. It still disconnects when you leave the session window or switch to view only.
+
+## Choose the starting bitrate
+
+DeskPane now recommends a bitrate based on resolution, frame rate and video format, for example 20 Mbps for 1080p60 and 75 Mbps for 4K60 with HEVC. In automatic mode, the stream starts there and then adapts to your connection. Connections with high latency still start lower.
+
+- **Change the start.** In **Auto (no cap)**, move the bitrate slider in the control center. This sets only the starting point, so the bitrate can still rise or fall.
+- **Set a limit.** Choose **Manual cap** or one of the presets. Limits you saved earlier stay in place.
+
+The slider appears only if the Host has this update too.
+
+## Clearer performance stats
+
+- **Three levels.** **Minimal** shows frame rate and latency. **Normal** adds the mode and connection route. **Detailed** shows everything.
+- **Six positions.** Place the stats in any corner, or at the top or bottom center in a single row where space allows.
+- **Easier to see through.** A translucent background replaces the nearly black box. Changing numbers no longer move the layout.
+
+## Manage saved devices
+
+- **Remove a device that is offline.** Every saved device in the sidebar now has its own **Unpair** button. It also works when the device is offline or its status is unknown.
+- **What is removed.** Unpairing deletes the pairing and all settings for that device from this computer. It does not change the Host, where you can remove this computer separately.
+- **Safer removal.** Devices with the same name are numbered. If the change cannot be saved, DeskPane tells you and leaves your sessions open.
+
+## Linux tray icon
+
+On desktops that support it, such as KDE Plasma, DeskPane now shows a tray icon with its status. Use the menu to open DeskPane, disconnect a remote terminal or quit. If the tray disappears while the window is hidden, the window comes back. Without a tray, closing the main window still quits DeskPane.
 
 ## Known limitations
 
-- **Gamepad driver.** ViGEmBus is no longer maintained. We have not completed an installation on a PC that never had the driver, or tested with a physical controller.
-- **Pauses on AMD Hosts.** A 120-second FurMark run on an AMD Host with the merged changes showed no further pauses. We have not found the cause of two earlier pauses of about 0.5 and 1.7 seconds, so pauses can still occur.
+- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Tests on a single Windows computer passed, but did not cover the final change to the sync switch. On Linux we tested only with virtual desktops and simulated permissions.
+- **Older copies can be sent.** Some apps supply copied text only when they exit. If that happens after you turn sync back on, text copied while it was off can reach the other computer.
+- **Updating.** We have not yet tried the in-app update from rc.4 to rc.5, or upgrading an installed Windows service and rolling it back on a physical PC.
+- **AMD Hosts.** We tested one graphics card. A 120-second 4K60 stream averaged 59.6 fps, with no gap longer than 69 ms. We have not found the cause of two earlier pauses of about 0.5 and 1.7 seconds, so pauses can still occur.
 - **AMD decoding on Windows clients.** The picture may be visibly corrupted when a Windows client decodes video with AMD graphics. We saw this with AMD's own decoder and have not yet checked it on a Windows client.
-- **Encoder coverage.** We tested AMF on one AMD graphics card and driver. Since the video changes in this release, we have not retested NVIDIA or Media Foundation encoding or fully verified live bitrate changes on physical hardware.
-- **Mac game video.** We have not retested the merged change on a physical screen. Some pictures can still be lost during fast scene changes, and latency may rise slightly. A 60 fps target does not guarantee 60 displayed frames every second.
-- **Low bandwidth.** If the available bandwidth drops sharply, some audio may be lost and video can take several seconds to recover.
-- **Linux clipboard.** We tested with a virtual KDE desktop and simulated permissions, not with interactive approval on a real desktop. Without a clipboard manager, text received from the client may disappear from the Host when sharing ends.
-- **Virtual display.** We have not tested the new controls against a physical Windows display setup.
-- **Long streams.** We have not completed the planned 10-minute 4K60 streaming tests over Ethernet and Wi-Fi.
-- **Windows service.** We have not tested upgrading an installed service and rolling it back on a physical PC.
-- **Blurred previews.** We tested hiding previews with simulated Windows lock, sign-in and administrator prompts. We have not verified on a physical PC that previews disappear and no picture is saved when the screen locks or protected content is masked and unmasked.
-- **Steam Deck.** We tested the interface on a virtual display, not on the device’s physical desktop.
-- **Scene detection.** Automatic detection may select Game for a film or presentation. Choose Media or Office manually if needed.
+- **High frame rates.** On the same AMD Host at 1440p with a limit of 120 fps, a game ran at about 64 fps and DeskPane sent the same rate. We have not measured games running at 80 to 120 fps, and a fully loaded graphics card may not keep up.
+- **Bitrate.** On that Host, 4K60 started at 75 Mbps and reached 160 Mbps in about 5 seconds. 1440p at 120 fps started at 52 Mbps and took about 11 seconds. We have not measured picture quality at the recommended values.
+- **Unstable connections.** If the available bandwidth drops sharply, some audio may be lost and video can take several seconds to recover. In the 1440p test, one late delivery cut the bitrate from 160 to 31 Mbps, and it recovered in less than 3 seconds.
+- **Other video hardware.** Since the video changes in rc.4, we have not retested NVIDIA or Media Foundation encoding, or the change for 60 Hz Macs on a physical screen. The planned 10-minute 4K60 tests over Ethernet and Wi-Fi are also still open.
+- **Gamepad.** We have not retested the connection fix with a physical controller. ViGEmBus, the Windows driver, is no longer maintained, and we have not completed an installation on a PC that never had it.
+- **Finder drops.** We tested dropping on the remote desktop, in a window and in full screen, only in simulation. An automated drag from the real Finder to the remote file list passed.
+- **Blurred previews.** We have not verified on a physical PC that previews disappear and no picture is saved when Windows locks or shows protected content. Simulated tests passed.
+- **Linux app.** You cannot start desktop sharing from the app window yet. Use the command line as described in `docs/linux-host.md`. We have not tested the tray icon in Gaming Mode, or hiding and reopening the window by clicking it.
+- **New controls.** We have not checked the bitrate slider, **Manual cap** or the new performance stats in a live session, or the virtual display controls from rc.4 with a physical Windows display.
 
 ## Installation
 
