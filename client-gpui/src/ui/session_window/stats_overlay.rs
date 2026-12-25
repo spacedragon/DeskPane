@@ -3,17 +3,20 @@ use deskpane_i18n as tr;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{SessionWindowView, Surface, hud_choice};
+use super::{BANNER_HEIGHT, BANNER_TOP, SessionWindowView, Surface, hud_choice};
 use crate::model::state::ScaleMode;
 use crate::model::stats_overlay::{
-    HORIZONTAL_PAD_Y, OverlayPlacement, SafeAreaInput, StatsDetail, StatsMode, StatsPosition,
-    StatsSnapshot, VERTICAL_GAP, VERTICAL_PAD_X, VERTICAL_PAD_Y, choose_horizontal_layout,
-    estimate_vertical_size, place_overlay, safe_overlay_bounds,
+    HORIZONTAL_PAD_Y, SafeAreaInput, StatsDetail, StatsMode, StatsPosition, StatsSnapshot,
+    VERTICAL_GAP, VERTICAL_PAD_X, VERTICAL_PAD_Y, choose_horizontal_layout, estimate_vertical_size,
+    place_overlay, safe_overlay_bounds,
 };
 use crate::model::viewport::{RectF, SizeF};
 
 const FONT_SIZE: f32 = 12.0;
 const LINE_HEIGHT: f32 = 16.0;
+// Fits the detailed row across a 1512 pt display in every language.
+const DENSE_FONT_SIZE: f32 = 11.0;
+const DENSE_LINE_HEIGHT: f32 = 15.0;
 const SHADOW_PAD: f32 = 2.0;
 
 // Translucent dark glass background so the desktop stays visible behind the overlay.
@@ -23,40 +26,72 @@ const TEXT_FG: u32 = 0xFFFFFF;
 const TEXT_STROKE: u32 = 0x000000B3;
 const TEXT_SHADOW: u32 = 0x000000D9;
 
-/// Caches shaped item widths across video frames so 60–120 fps rendering does no
-/// redundant text shaping between 1-second stats samples.
+/// Shaped item widths, reused across video frames between the 1-second samples.
+///
+/// Within one level, position and language a width only ever grows. Changing
+/// numbers therefore never move the other items, shrink the box, or switch
+/// back and forth between one row and several.
 #[derive(Default)]
 pub(super) struct StatsOverlayCache {
+    key: Option<(StatsDetail, StatsPosition, tr::Language)>,
     items: Vec<String>,
     widths: Vec<f32>,
+    #[cfg(test)]
+    pill: super::tests::LayoutProbe,
 }
 
 impl StatsOverlayCache {
-    fn measure(&mut self, items: &[String], window: &Window) -> &[f32] {
+    fn measure(
+        &mut self,
+        detail: StatsDetail,
+        position: StatsPosition,
+        items: &[String],
+        font_size: f32,
+        window: &Window,
+    ) {
+        let key = Some((detail, position, tr::current()));
+        if self.key != key || self.items.len() != items.len() {
+            self.key = key;
+            self.items.clear();
+            self.widths = vec![0.0; items.len()];
+        }
         if self.items != items {
             let mut font = window.text_style().font();
             font.weight = FontWeight::MEDIUM;
-            let text_system = window.text_system();
-            self.items.clear();
-            self.items.extend(items.iter().cloned());
-            self.widths.clear();
-            self.widths.extend(items.iter().map(|line| {
+            for (width, line) in self.widths.iter_mut().zip(items) {
                 let run = TextRun {
                     len: line.len(),
                     font: font.clone(),
                     ..Default::default()
                 };
-                let shaped = text_system.shape_line(
+                let shaped = window.text_system().shape_line(
                     SharedString::from(line.clone()),
-                    px(FONT_SIZE),
+                    px(font_size),
                     &[run],
                     None,
                 );
-                f32::from(shaped.width).ceil() + SHADOW_PAD
-            }));
+                *width = width.max(f32::from(shaped.width).ceil() + SHADOW_PAD);
+            }
+            self.items = items.to_vec();
         }
-        &self.widths
     }
+}
+
+/// Bottom edge, in canvas coordinates, of a session hint the overlay must stay
+/// below: the centered capsule, or the stalled-picture tag in the top left.
+pub(super) fn banner_bottom(
+    position: StatsPosition,
+    detail: StatsDetail,
+    capsule: bool,
+    stalled: bool,
+) -> Option<f64> {
+    let collides = match position {
+        StatsPosition::TopLeft => stalled,
+        // The detailed row spans the window, so it also reaches the corner.
+        StatsPosition::TopCenter => capsule || (stalled && detail == StatsDetail::Detailed),
+        _ => false,
+    };
+    collides.then_some(f64::from(BANNER_TOP + BANNER_HEIGHT))
 }
 
 pub(super) struct OverlayRenderArgs<'a> {
@@ -68,6 +103,7 @@ pub(super) struct OverlayRenderArgs<'a> {
     pub scale_mode: ScaleMode,
     pub titlebar_offset: f64,
     pub is_fullscreen: bool,
+    pub top_banner_bottom: Option<f64>,
     pub obstacle: Option<Bounds<Pixels>>,
 }
 
@@ -117,15 +153,6 @@ pub(super) fn render_overlay(
     cache: &mut StatsOverlayCache,
     window: &Window,
 ) -> Option<Div> {
-    let (overlay, _) = build_overlay(args, cache, window)?;
-    Some(overlay)
-}
-
-fn build_overlay(
-    args: OverlayRenderArgs<'_>,
-    cache: &mut StatsOverlayCache,
-    window: &Window,
-) -> Option<(Div, OverlayPlacement)> {
     let safe_win = bounds_to_rect(window.fully_visible_bounds(), args.titlebar_offset);
     let safe_rect = safe_overlay_bounds(SafeAreaInput {
         canvas_size: args.canvas_size,
@@ -133,18 +160,25 @@ fn build_overlay(
         scale_mode: args.scale_mode,
         window_safe_in_canvas: safe_win,
         is_fullscreen: args.is_fullscreen,
+        top_banner_bottom: args.top_banner_bottom,
     });
     if safe_rect.width < 16.0 || safe_rect.height < 16.0 {
         return None;
     }
 
-    let items = args.snapshot.items(args.detail);
-    let widths = cache.measure(&items, window);
     let horizontal = args.position.is_horizontal();
-    let initial_size = if horizontal {
-        choose_horizontal_layout(widths, LINE_HEIGHT, safe_rect.width as f32).estimated_size
+    let (font_size, line_height) = if horizontal && args.detail == StatsDetail::Detailed {
+        (DENSE_FONT_SIZE, DENSE_LINE_HEIGHT)
     } else {
-        estimate_vertical_size(widths, LINE_HEIGHT, safe_rect.width as f32)
+        (FONT_SIZE, LINE_HEIGHT)
+    };
+    let items = args.snapshot.items(args.detail);
+    cache.measure(args.detail, args.position, &items, font_size, window);
+    let widths = &cache.widths;
+    let initial_size = if horizontal {
+        choose_horizontal_layout(widths, line_height, safe_rect.width as f32).estimated_size
+    } else {
+        estimate_vertical_size(widths, line_height, safe_rect.width as f32)
     };
     let obstacle = args
         .obstacle
@@ -155,8 +189,9 @@ fn build_overlay(
         return None;
     }
 
+    let slot_w = slot.width as f32;
     let mut pill = div()
-        .max_w_full()
+        .flex_none()
         .max_h_full()
         .overflow_hidden()
         .rounded(px(7.0))
@@ -166,19 +201,19 @@ fn build_overlay(
         .shadow(vec![
             BoxShadow::new(px(0.0), px(1.0), rgba(0x00000048).into()).blur_radius(px(4.0)),
         ])
-        .text_size(px(FONT_SIZE))
-        .line_height(px(LINE_HEIGHT))
+        .text_size(px(font_size))
+        .line_height(px(line_height))
         .font_weight(FontWeight::MEDIUM);
+    #[cfg(test)]
+    {
+        pill = pill.child(cache.pill.marker());
+    }
 
     if horizontal {
-        let layout = choose_horizontal_layout(widths, LINE_HEIGHT, slot.width as f32);
+        let layout = choose_horizontal_layout(widths, line_height, slot_w);
         let nowrap = !layout.wrap;
         pill = pill
-            .when(layout.wrap, |el| {
-                let tight_max =
-                    ((layout.estimated_size.width.ceil() as f32) + 4.0).min(slot.width as f32);
-                el.max_w(px(tight_max))
-            })
+            .w(px(layout.estimated_size.width as f32))
             .flex()
             .flex_row()
             .items_center()
@@ -188,15 +223,18 @@ fn build_overlay(
             .gap_x(px(layout.gap))
             .gap_y(px(VERTICAL_GAP))
             .when(layout.wrap, |el| el.flex_wrap())
-            .children(items.into_iter().map(|item| {
+            .children(items.into_iter().zip(widths).map(|(item, width)| {
                 div()
-                    .when(nowrap, |el| el.flex_shrink_0())
-                    .min_w_0()
+                    .w(px(*width))
                     .max_w_full()
+                    .flex_none()
                     .child(shadowed_text(item, nowrap))
             }));
     } else {
         pill = pill
+            .w(px(
+                estimate_vertical_size(widths, line_height, slot_w).width as f32,
+            ))
             .flex()
             .flex_col()
             .items_start()
@@ -229,7 +267,7 @@ fn build_overlay(
         container.items_end()
     };
 
-    Some((container.child(pill), placement))
+    Some(container.child(pill))
 }
 
 /// Renders the Control Center performance stats mode and position selectors.
@@ -321,93 +359,67 @@ fn build_controls<V: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        OverlayPlacement, OverlayRenderArgs, StatsOverlayCache, build_controls, build_overlay,
-    };
-    use crate::model::state::ScaleMode;
-    use crate::model::stats_overlay::{
-        StatsDetail, StatsMode, StatsPosition, StatsRoute, StatsSnapshot, StatsTxSnapshot,
-    };
-    use crate::model::viewport::SizeF;
-    use crate::sync::{AvSyncSnapshot, EffectiveSyncMode, SyncModePolicy, SyncValidity};
-    use crate::ui::session_window::tests::LayoutProbe;
-    use gpui_kit::prelude::FluentBuilder as _;
-    use gpui_kit::{
-        Bounds, Context, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement,
-        Pixels, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext, Window, div, point, px,
-        size,
-    };
-
-    fn sample_snapshot() -> StatsSnapshot {
-        StatsSnapshot {
-            sampled: true,
-            has_presented: true,
-            target: Some((60, 45_000_000)),
-            route: StatsRoute::DirectIpv4,
-            rtt_ms: Some(18),
-            tx: Some(StatsTxSnapshot {
-                mbps: 8.3,
-                peak_mbps: 24.1,
-                skips: 0,
-                drops: 0,
-            }),
-            rx_mbps: 24.7,
-            decoded_fps: 59.8,
-            submitted_fps: 59.9,
-            displayed_fps: 60.0,
-            max_gap_ms: 18.4,
-            long_gaps: 0,
-            decoder_drops: 0,
-            sequence_gaps: 1,
-            av_sync: AvSyncSnapshot {
-                policy: SyncModePolicy::Auto,
-                effective_mode: EffectiveSyncMode::Office,
-                validity: SyncValidity::Locked,
-                offset_ms: Some(-2.4),
-                uncertainty_ms: Some(10.0),
-                ..Default::default()
-            },
-        }
-    }
+    use super::super::{tests::LayoutProbe, top_banner};
+    use super::*;
+    use crate::model::stats_overlay::tests::{large_snapshot, lock_language, sample_snapshot};
+    // `gpui_kit::*` also exports a `test` macro.
+    use core::prelude::v1::test;
+    use gpui_kit::{TestAppContext, VisualTestContext};
 
     struct OverlayProbe {
         snapshot: StatsSnapshot,
         detail: StatsDetail,
         position: StatsPosition,
-        video_size: Option<(u32, u32)>,
         is_fullscreen: bool,
         obstacle: Option<Bounds<Pixels>>,
+        capsule: Option<LayoutProbe>,
         cache: StatsOverlayCache,
-        pill_probe: LayoutProbe,
-        last_placement: Option<OverlayPlacement>,
         canvas_events: Vec<&'static str>,
+    }
+
+    impl OverlayProbe {
+        fn new(detail: StatsDetail, position: StatsPosition) -> Self {
+            Self {
+                snapshot: sample_snapshot(),
+                detail,
+                position,
+                is_fullscreen: false,
+                obstacle: None,
+                capsule: None,
+                cache: Default::default(),
+                canvas_events: Vec::new(),
+            }
+        }
     }
 
     impl Render for OverlayProbe {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let vp = window.viewport_size();
-            let canvas_size = SizeF {
-                width: f64::from(vp.width).max(1.0),
-                height: f64::from(vp.height).max(1.0),
-            };
-            let built = build_overlay(
+            let overlay = render_overlay(
                 OverlayRenderArgs {
                     snapshot: &self.snapshot,
                     detail: self.detail,
                     position: self.position,
-                    canvas_size,
-                    video_size: self.video_size,
+                    canvas_size: SizeF {
+                        width: f64::from(vp.width),
+                        height: f64::from(vp.height),
+                    },
+                    video_size: Some((1920, 1080)),
                     scale_mode: ScaleMode::FitWindow,
                     titlebar_offset: 0.0,
                     is_fullscreen: self.is_fullscreen,
+                    top_banner_bottom: banner_bottom(
+                        self.position,
+                        self.detail,
+                        self.capsule.is_some(),
+                        false,
+                    ),
                     obstacle: self.obstacle,
                 },
                 &mut self.cache,
                 window,
             );
-            self.last_placement = built.as_ref().map(|(_, p)| *p);
             div()
-                .relative()
                 .size_full()
                 .child(
                     div()
@@ -424,37 +436,44 @@ mod tests {
                         )
                         .on_scroll(cx.listener(|s, _, _, _| s.canvas_events.push("scroll"))),
                 )
-                .when_some(built, |root, (overlay, _)| {
-                    root.child(overlay.child(self.pill_probe.marker()))
+                .children(overlay)
+                .when_some(self.capsule.as_ref(), |root, capsule| {
+                    root.child(top_banner(
+                        div().child(capsule.marker()).child("Remote input paused"),
+                    ))
                 })
         }
     }
 
+    type Probe<'a> = (Entity<OverlayProbe>, &'a mut VisualTestContext);
+
+    fn open(app: &mut TestAppContext, detail: StatsDetail, position: StatsPosition) -> Probe<'_> {
+        app.update(gpui_kit::init);
+        app.add_window_view(|_, _| OverlayProbe::new(detail, position))
+    }
+
+    /// Applies a change, redraws, and returns where the overlay box was painted.
+    fn paint((view, cx): &mut Probe<'_>, change: impl FnOnce(&mut OverlayProbe)) -> Bounds<Pixels> {
+        view.update(*cx, |s, cx| {
+            change(s);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.read_with(*cx, |s, _| s.cache.pill.bounds())
+    }
+
+    fn near(a: Pixels, b: f32) -> bool {
+        (f32::from(a) - b).abs() < 1.5
+    }
+
     #[test]
     fn overlay_never_intercepts_mouse_clicks_or_scrolls() {
-        deskpane_i18n::apply("en");
+        let _language = lock_language();
         let mut app = TestAppContext::single();
-        app.update(gpui_kit::init);
-        let (view, cx) = app.add_window_view(|_, _| OverlayProbe {
-            snapshot: sample_snapshot(),
-            detail: StatsDetail::Normal,
-            position: StatsPosition::BottomRight,
-            video_size: Some((1920, 1080)),
-            is_fullscreen: false,
-            obstacle: None,
-            cache: StatsOverlayCache::default(),
-            pill_probe: LayoutProbe::default(),
-            last_placement: None,
-            canvas_events: Vec::new(),
-        });
-        cx.simulate_resize(size(px(1280.0), px(720.0)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-
-        let placement = view.read_with(cx, |s, _| s.last_placement.expect("overlay placed"));
-        let target = point(
-            px((placement.rect.x + placement.rect.width * 0.5) as f32),
-            px((placement.rect.y + placement.rect.height * 0.5) as f32),
-        );
+        let mut probe = open(&mut app, StatsDetail::Normal, StatsPosition::BottomRight);
+        probe.1.simulate_resize(size(px(1280.0), px(720.0)));
+        let target = paint(&mut probe, |_| {}).center();
+        let (view, cx) = probe;
         cx.simulate_mouse_down(target, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
         cx.simulate_event(ScrollEvent {
@@ -468,189 +487,232 @@ mod tests {
     }
 
     #[test]
-    fn all_six_positions_and_fullscreen_button_avoidance_stay_in_video_rect() {
-        deskpane_i18n::apply("en");
+    fn painted_box_sits_at_each_position_and_avoids_the_fullscreen_button() {
+        let _language = lock_language();
         let mut app = TestAppContext::single();
-        app.update(gpui_kit::init);
-        let (view, cx) = app.add_window_view(|_, _| OverlayProbe {
-            snapshot: sample_snapshot(),
-            detail: StatsDetail::Normal,
-            position: StatsPosition::BottomRight,
-            video_size: Some((1920, 1080)),
-            is_fullscreen: true,
-            obstacle: Some(Bounds::new(
-                point(px(1560.0), px(848.0)),
-                size(px(40.0), px(40.0)),
-            )),
-            cache: StatsOverlayCache::default(),
-            pill_probe: LayoutProbe::default(),
-            last_placement: None,
-            canvas_events: Vec::new(),
-        });
-        // Pillarboxed: 16:9 inside 1800x900 -> video sits at x: 100..1700, y: 0..900.
-        cx.simulate_resize(size(px(1800.0), px(900.0)));
+        let mut probe = open(&mut app, StatsDetail::Normal, StatsPosition::BottomRight);
+        // 16:9 video in 1800x900 covers x 100..1700, so the safe area is
+        // x 112..1688 and y 12..888.
+        probe.1.simulate_resize(size(px(1800.0), px(900.0)));
         for position in StatsPosition::ALL {
+            let pill = paint(&mut probe, |s| s.position = position);
+            assert!(
+                if position.is_left() {
+                    near(pill.left(), 112.0)
+                } else if position.is_right() {
+                    near(pill.right(), 1688.0)
+                } else {
+                    near(pill.center().x, 900.0)
+                },
+                "{position:?}: {pill:?}"
+            );
+            assert!(
+                if position.is_top() {
+                    near(pill.top(), 12.0)
+                } else {
+                    near(pill.bottom(), 888.0)
+                },
+                "{position:?}: {pill:?}"
+            );
+            // Three rows in a corner, one row in the center.
+            assert_eq!(
+                pill.size.height > px(LINE_HEIGHT * 2.0),
+                !position.is_horizontal(),
+                "{position:?}: {pill:?}"
+            );
+        }
+
+        let button = Bounds::new(point(px(1640.0), px(848.0)), size(px(40.0), px(40.0)));
+        let dodged = paint(&mut probe, |s| {
+            s.position = StatsPosition::BottomRight;
+            s.is_fullscreen = true;
+            s.obstacle = Some(button);
+        });
+        assert!(!dodged.intersects(&button), "{dodged:?}");
+    }
+
+    #[test]
+    fn painted_row_wraps_only_when_narrow_and_never_moves_with_the_numbers() {
+        let _language = lock_language();
+        let mut app = TestAppContext::single();
+        let mut probe = open(&mut app, StatsDetail::Normal, StatsPosition::BottomCenter);
+        probe.1.simulate_resize(size(px(1280.0), px(720.0)));
+        let small = paint(&mut probe, |_| {});
+        assert!(small.size.height < px(LINE_HEIGHT * 2.0), "{small:?}");
+
+        let large = paint(&mut probe, |s| s.snapshot = large_snapshot());
+        assert!(large.size.width > small.size.width);
+        assert_eq!(large.size.height, small.size.height);
+        assert_eq!(paint(&mut probe, |s| s.snapshot = sample_snapshot()), large);
+
+        probe.1.simulate_resize(size(px(190.0), px(400.0)));
+        let narrow = paint(&mut probe, |_| {});
+        assert!(
+            narrow.left() >= px(0.0) && narrow.right() <= px(190.0),
+            "{narrow:?}"
+        );
+        assert!(narrow.size.height > px(LINE_HEIGHT * 2.0), "{narrow:?}");
+        // Still several rows once the numbers shrink again.
+        for snapshot in [large_snapshot(), sample_snapshot()] {
+            assert_eq!(paint(&mut probe, |s| s.snapshot = snapshot), narrow);
+        }
+    }
+
+    #[test]
+    fn painted_top_center_box_stays_clear_of_session_hints() {
+        let _language = lock_language();
+        let mut app = TestAppContext::single();
+        let mut probe = open(&mut app, StatsDetail::Minimal, StatsPosition::TopCenter);
+        for (w, h) in [(1512.0, 851.0), (800.0, 450.0), (480.0, 270.0)] {
+            probe.1.simulate_resize(size(px(w), px(h)));
             for detail in [
                 StatsDetail::Minimal,
                 StatsDetail::Normal,
                 StatsDetail::Detailed,
             ] {
-                view.update(cx, |s, cx| {
-                    s.position = position;
+                let alone = paint(&mut probe, |s| {
                     s.detail = detail;
-                    cx.notify();
+                    s.capsule = None;
                 });
-                cx.update(|window, cx| window.draw(cx).clear(cx));
-                let placement =
-                    view.read_with(cx, |s, _| s.last_placement.expect("overlay placed"));
-                // Strictly inside actual video x-bounds (100..1700) and y-bounds (0..900).
+                assert!(near(alone.top(), 12.0), "{detail:?}: {alone:?}");
+                let moved = paint(&mut probe, |s| s.capsule = Some(Default::default()));
+                let hint = probe
+                    .0
+                    .read_with(probe.1, |s, _| s.capsule.as_ref().unwrap().bounds());
                 assert!(
-                    placement.rect.x >= 100.0 && placement.rect.x + placement.rect.width <= 1700.0,
-                    "{position:?} {detail:?}: {:?}",
-                    placement.rect
+                    moved.top() > hint.bottom(),
+                    "{detail:?}: {moved:?} {hint:?}"
                 );
-                assert!(
-                    placement.rect.y >= 0.0 && placement.rect.y + placement.rect.height <= 900.0,
-                    "{position:?} {detail:?}: {:?}",
-                    placement.rect
-                );
-                if position == StatsPosition::BottomRight {
-                    assert!(
-                        placement.avoided_obstacle,
-                        "BottomRight should move aside for obstacle at BottomRight"
-                    );
-                }
+                assert!(near(moved.center().x, w / 2.0), "{detail:?}: {moved:?}");
             }
         }
     }
 
     #[test]
-    fn switching_mode_and_position_updates_preferences_immediately() {
-        deskpane_i18n::apply("en");
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::model::store::ClientPrefsStore::new(dir.path().join("prefs.json"));
-        let mut prefs = store.load();
-        prefs.local_preview = Some(Default::default());
-
-        let p = prefs.profile_mut(None);
-        assert_eq!(p.stats_mode(), StatsMode::Off);
-        p.set_stats_mode(StatsMode::Normal);
-        p.set_stats_position(StatsPosition::BottomCenter);
-        assert_eq!(p.stats_mode(), StatsMode::Normal);
-        assert_eq!(p.stats_position(), StatsPosition::BottomCenter);
-        store.save(&prefs).unwrap();
-
-        let loaded = store.load();
-        assert_eq!(loaded.profile(None).stats_mode(), StatsMode::Normal);
-        assert_eq!(
-            loaded.profile(None).stats_position(),
-            StatsPosition::BottomCenter
-        );
+    fn only_hints_in_the_same_place_move_the_overlay() {
+        use StatsDetail::{Detailed, Normal};
+        use StatsPosition::*;
+        for position in [TopRight, BottomLeft, BottomCenter, BottomRight] {
+            assert_eq!(banner_bottom(position, Detailed, true, true), None);
+        }
+        assert_eq!(banner_bottom(TopLeft, Normal, true, false), None);
+        assert_eq!(banner_bottom(TopLeft, Normal, false, true), Some(52.0));
+        assert_eq!(banner_bottom(TopCenter, Normal, false, true), None);
+        assert_eq!(banner_bottom(TopCenter, Detailed, false, true), Some(52.0));
     }
 
+    /// The other tests use a placeholder font. Only real glyph widths can show
+    /// that the detailed row fits a 1512 pt MacBook display.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn horizontal_overlay_wraps_without_overflowing_narrow_video_frame() {
-        deskpane_i18n::apply("en");
-        let mut app = TestAppContext::single();
+    fn detailed_row_fits_a_macbook_display_in_every_language() {
+        use ::gpui::HeadlessAppContext;
+        let _language = lock_language();
+        let mut app = HeadlessAppContext::with_platform(
+            std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
+            std::sync::Arc::new(()),
+            || Ok(None),
+        );
         app.update(gpui_kit::init);
-        let (view, cx) = app.add_window_view(|_, _| OverlayProbe {
-            snapshot: sample_snapshot(),
-            detail: StatsDetail::Normal,
-            position: StatsPosition::BottomCenter,
-            video_size: Some((1920, 1080)),
-            is_fullscreen: false,
-            obstacle: None,
-            cache: StatsOverlayCache::default(),
-            pill_probe: LayoutProbe::default(),
-            last_placement: None,
-            canvas_events: Vec::new(),
-        });
-
-        // Wide window: single horizontal line.
-        cx.simulate_resize(size(px(1280.0), px(720.0)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let wide_rect = view.read_with(cx, |s, _| s.last_placement.unwrap().rect);
-
-        // Narrow window: wraps onto multiple rows without exceeding canvas width.
-        cx.simulate_resize(size(px(240.0), px(400.0)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let narrow_rect = view.read_with(cx, |s, _| s.last_placement.unwrap().rect);
-        assert!(narrow_rect.width <= 240.0);
-        assert!(narrow_rect.x >= 0.0 && narrow_rect.x + narrow_rect.width <= 240.0);
-        assert!(narrow_rect.height > wide_rect.height);
+        let window = app
+            .open_window(size(px(1512.0), px(982.0)), |_, cx| {
+                cx.new(|_| OverlayProbe::new(StatsDetail::Detailed, StatsPosition::BottomCenter))
+            })
+            .unwrap();
+        for language in ["en", "zh-Hans", "zh-Hant"] {
+            deskpane_i18n::apply(language);
+            for position in [StatsPosition::BottomCenter, StatsPosition::BottomRight] {
+                for snapshot in [sample_snapshot(), large_snapshot()] {
+                    let pill = app
+                        .update_window(window.into(), |view, window, cx| {
+                            let view = view.downcast::<OverlayProbe>().unwrap();
+                            view.update(cx, |s, cx| {
+                                s.is_fullscreen = true;
+                                s.position = position;
+                                s.snapshot = snapshot;
+                                cx.notify();
+                            });
+                            window.draw(cx).clear(cx);
+                            view.read(cx).cache.pill.bounds()
+                        })
+                        .unwrap();
+                    if position.is_horizontal() {
+                        assert!(
+                            pill.size.height < px(LINE_HEIGHT * 2.0),
+                            "{language}: {pill:?}"
+                        );
+                    } else {
+                        assert!(pill.size.width < px(250.0), "{language}: {pill:?}");
+                    }
+                }
+            }
+        }
     }
 
-    struct ControlsAndOverlayProbe {
+    struct ControlsProbe {
         store: crate::model::store::ClientPrefsStore,
         prefs: crate::model::store::ClientPrefsData,
-        snapshot: StatsSnapshot,
         cache: StatsOverlayCache,
-        controls_probe: LayoutProbe,
-        last_placement: Option<OverlayPlacement>,
+        controls: LayoutProbe,
+        shown: bool,
     }
 
-    impl Render for ControlsAndOverlayProbe {
+    impl Render for ControlsProbe {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let vp = window.viewport_size();
-            let canvas_size = SizeF {
-                width: f64::from(vp.width).max(1.0),
-                height: f64::from(vp.height).max(1.0),
-            };
-            let p = self.prefs.profile(None);
-            let mode = p.stats_mode();
-            let position = p.stats_position();
-            let built = mode.detail().and_then(|detail| {
-                build_overlay(
+            let profile = self.prefs.profile(None);
+            let (mode, position) = (profile.stats_mode(), profile.stats_position());
+            let overlay = mode.detail().and_then(|detail| {
+                render_overlay(
                     OverlayRenderArgs {
-                        snapshot: &self.snapshot,
+                        snapshot: &sample_snapshot(),
                         detail,
                         position,
-                        canvas_size,
+                        canvas_size: SizeF {
+                            width: f64::from(vp.width),
+                            height: f64::from(vp.height),
+                        },
                         video_size: Some((1920, 1080)),
                         scale_mode: ScaleMode::FitWindow,
                         titlebar_offset: 0.0,
                         is_fullscreen: false,
+                        top_banner_bottom: None,
                         obstacle: None,
                     },
                     &mut self.cache,
                     window,
                 )
             });
-            self.last_placement = built.as_ref().map(|(_, pl)| *pl);
-            div()
-                .relative()
-                .size_full()
-                .when_some(built, |root, (overlay, _)| root.child(overlay))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(16.0))
-                        .top(px(16.0))
-                        .w(px(308.0))
-                        .child(div().relative().child(self.controls_probe.marker()).child(
-                            build_controls(
-                                mode,
-                                position,
-                                cx,
-                                |this, next, cx| {
-                                    this.prefs.profile_mut(None).set_stats_mode(next);
-                                    this.store.save(&this.prefs).unwrap();
-                                    cx.notify();
-                                },
-                                |this, pos, cx| {
-                                    this.prefs.profile_mut(None).set_stats_position(pos);
-                                    this.store.save(&this.prefs).unwrap();
-                                    cx.notify();
-                                },
-                            ),
-                        )),
-                )
+            self.shown = overlay.is_some();
+            div().size_full().children(overlay).child(
+                div()
+                    .absolute()
+                    .left(px(16.0))
+                    .top(px(16.0))
+                    .w(px(308.0))
+                    .child(self.controls.marker())
+                    .child(build_controls(
+                        mode,
+                        position,
+                        cx,
+                        |this, next, cx| {
+                            this.prefs.profile_mut(None).set_stats_mode(next);
+                            this.store.save(&this.prefs).unwrap();
+                            cx.notify();
+                        },
+                        |this, pos, cx| {
+                            this.prefs.profile_mut(None).set_stats_position(pos);
+                            this.store.save(&this.prefs).unwrap();
+                            cx.notify();
+                        },
+                    )),
+            )
         }
     }
 
     #[test]
     fn control_center_clicks_immediately_update_overlay_and_persist() {
-        deskpane_i18n::apply("en");
+        let _language = lock_language();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client_prefs.json");
         let store = crate::model::store::ClientPrefsStore::new(path.clone());
@@ -659,65 +721,65 @@ mod tests {
 
         let mut app = TestAppContext::single();
         app.update(gpui_kit::init);
-        let (view, cx) = app.add_window_view(|_, _| ControlsAndOverlayProbe {
-            store: crate::model::store::ClientPrefsStore::new(path.clone()),
+        let (view, cx) = app.add_window_view(|_, _| ControlsProbe {
+            store: crate::model::store::ClientPrefsStore::new(path),
             prefs,
-            snapshot: sample_snapshot(),
-            cache: StatsOverlayCache::default(),
-            controls_probe: LayoutProbe::default(),
-            last_placement: None,
+            cache: Default::default(),
+            controls: Default::default(),
+            shown: false,
         });
         cx.simulate_resize(size(px(1280.0), px(720.0)));
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
         // Starts Off -> no overlay rendered.
-        view.read_with(cx, |s, _| assert!(s.last_placement.is_none()));
+        view.read_with(cx, |s, _| assert!(!s.shown));
 
-        let box_bounds = view.read_with(cx, |s, _| s.controls_probe.bounds());
+        let box_bounds = view.read_with(cx, |s, _| s.controls.bounds());
         let mode_y = box_bounds.top() + px(35.0);
-        // Click 3rd button ("Normal", x around 62% of 308px width).
+        // Click 3rd button ("Normal").
         cx.simulate_click(
             point(box_bounds.left() + px(190.0), mode_y),
             Modifiers::none(),
         );
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        let normal_br = view.read_with(cx, |s, _| {
+        let normal_br_pill = view.read_with(cx, |s, _| {
             assert_eq!(s.prefs.profile(None).stats_mode(), StatsMode::Normal);
-            s.last_placement.expect("overlay appears immediately")
+            s.cache.pill.bounds()
         });
-        assert_eq!(normal_br.anchor, StatsPosition::BottomRight);
+        assert!((f32::from(normal_br_pill.right()) - 1268.0).abs() < 1.5);
         assert_eq!(store.load().profile(None).stats_mode(), StatsMode::Normal);
 
         // Position selector is now visible; click BottomCenter (row 2, middle column).
-        let expanded = view.read_with(cx, |s, _| s.controls_probe.bounds());
+        let expanded = view.read_with(cx, |s, _| s.controls.bounds());
         let bottom_row_y = expanded.bottom() - px(13.0);
         let center_x = expanded.left() + expanded.size.width / 2.0;
         cx.simulate_click(point(center_x, bottom_row_y), Modifiers::none());
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        let normal_bc = view.read_with(cx, |s, _| {
+        let normal_bc_pill = view.read_with(cx, |s, _| {
             assert_eq!(
                 s.prefs.profile(None).stats_position(),
                 StatsPosition::BottomCenter
             );
-            s.last_placement.expect("overlay moved immediately")
+            s.cache.pill.bounds()
         });
-        assert_eq!(normal_bc.anchor, StatsPosition::BottomCenter);
+        assert!((f32::from(normal_bc_pill.center().x) - 640.0).abs() < 1.5);
+        assert!(normal_bc_pill.size.height < normal_br_pill.size.height);
         assert_eq!(
             store.load().profile(None).stats_position(),
             StatsPosition::BottomCenter
         );
 
-        // Click 4th mode button ("Detailed") -> height grows immediately.
+        // Click 4th mode button ("Detailed").
         cx.simulate_click(
             point(box_bounds.left() + px(270.0), mode_y),
             Modifiers::none(),
         );
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        let detailed = view.read_with(cx, |s, _| {
+        let detailed_pill = view.read_with(cx, |s, _| {
             assert_eq!(s.prefs.profile(None).stats_mode(), StatsMode::Detailed);
-            s.last_placement.expect("detailed overlay rendered")
+            s.cache.pill.bounds()
         });
-        assert!(detailed.rect.height > normal_bc.rect.height);
+        assert!(detailed_pill.size.width > normal_bc_pill.size.width);
 
         // Click 1st mode button ("Off") -> overlay disappears immediately.
         cx.simulate_click(
@@ -727,7 +789,7 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         view.read_with(cx, |s, _| {
             assert_eq!(s.prefs.profile(None).stats_mode(), StatsMode::Off);
-            assert!(s.last_placement.is_none());
+            assert!(!s.shown);
         });
         assert_eq!(store.load().profile(None).stats_mode(), StatsMode::Off);
     }

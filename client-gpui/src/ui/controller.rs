@@ -189,7 +189,6 @@ pub struct AppController {
     pub sync_snapshot: AvSyncSnapshot,
     video_pacer: VideoPacingQueue<IncomingFrame>,
     last_applied_audio_extra_ms: f64,
-    pub show_stats: bool,
     pub network_audio_status_note: Option<String>,
     input_since: Instant,
 
@@ -369,7 +368,6 @@ impl AppController {
             sync_snapshot,
             video_pacer: VideoPacingQueue::default(),
             last_applied_audio_extra_ms: 0.0,
-            show_stats: false,
             network_audio_status_note: None,
             input_since: Instant::now(),
             audio_snapshot,

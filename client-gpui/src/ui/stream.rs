@@ -215,7 +215,6 @@ pub(super) struct Stream {
     pub desktop_input: bool,
     pub hevc_recovery: bool,
     pub holding: bool,
-    pub overlay: String,
     pub stats: crate::model::stats_overlay::StatsSnapshot,
     pub frame_rates: Option<FrameRates>,
     metrics_at: Option<Instant>,
@@ -261,7 +260,6 @@ impl Default for Stream {
             desktop_input: false,
             hevc_recovery: false,
             holding: false,
-            overlay: String::new(),
             stats: Default::default(),
             frame_rates: None,
             metrics_at: None,
@@ -716,7 +714,6 @@ impl Stream {
             sequence_gaps: rx.sequence_gaps,
             av_sync,
         };
-        self.overlay = self.stats.detailed_text();
         if let Some(log) = &self.log {
             let since_request = |at: Option<Instant>| {
                 at.zip(self.request_at)

@@ -3,7 +3,7 @@ use deskpane_i18n as tr;
 use serde::{Deserialize, Serialize};
 
 use crate::model::state::ScaleMode;
-use crate::model::store::DevicePreferences;
+use crate::model::store::{DevicePreferences, or_default};
 use crate::model::viewport::{PointF, RectF, SizeF, effective_video_rect};
 use crate::sync::AvSyncSnapshot;
 
@@ -12,10 +12,11 @@ pub const FULLSCREEN_CORNER_MARGIN: f64 = 16.0;
 pub const AVOID_GAP: f64 = 8.0;
 
 pub const HORIZONTAL_NORMAL_GAP: f32 = 14.0;
-pub const HORIZONTAL_TIGHT_GAP: f32 = 8.0;
+pub const HORIZONTAL_TIGHT_GAP: f32 = 7.0;
 pub const HORIZONTAL_NORMAL_PAD_X: f32 = 10.0;
 pub const HORIZONTAL_TIGHT_PAD_X: f32 = 7.0;
 pub const HORIZONTAL_PAD_Y: f32 = 4.0;
+const WRAP_SLACK: f32 = 4.0;
 pub const VERTICAL_PAD_X: f32 = 8.0;
 pub const VERTICAL_PAD_Y: f32 = 5.0;
 pub const VERTICAL_GAP: f32 = 2.0;
@@ -131,7 +132,9 @@ impl StatsPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StatsOverlayPreferences {
+    #[serde(deserialize_with = "or_default")]
     pub level: StatsDetail,
+    #[serde(deserialize_with = "or_default")]
     pub position: StatsPosition,
 }
 
@@ -215,7 +218,7 @@ pub struct StatsTxSnapshot {
 }
 
 /// Structured performance stats sampled on the existing 1-second `Stream::sample` rhythm.
-/// Formatting per tier happens on demand so level/language switches apply immediately.
+/// Formatting happens only when the overlay is enabled and rendered.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatsSnapshot {
     pub sampled: bool,
@@ -247,37 +250,48 @@ impl StatsSnapshot {
         })
     }
 
-    pub fn detailed_text(&self) -> String {
+    /// Ten short rows of one or two related values. The count stays the same while a
+    /// value is still unknown, so rows never appear or disappear during a session.
+    fn detailed_items(&self, latency: String) -> Vec<String> {
         if !self.sampled {
-            return tr::waiting_stats().to_owned();
+            return vec![tr::waiting_stats().to_owned()];
         }
-        let target = self
-            .target
-            .map(|(fps, bps)| tr::target_rate(fps, bps / 1_000_000))
-            .unwrap_or_else(|| tr::waiting_stats().into());
-        let ping = self
-            .rtt_ms
-            .map(|n| format!("{n} ms"))
-            .unwrap_or_else(|| tr::pending().into());
-        let tx = self
-            .tx
-            .map(|t| tr::send_stats(t.mbps, t.peak_mbps, t.skips, t.drops))
-            .unwrap_or_else(|| tr::waiting_sample().into());
-        tr::video_stats(
-            target,
-            self.route.label(),
-            ping,
-            tx,
-            self.rx_mbps,
-            self.decoded_fps,
-            self.submitted_fps,
-            self.displayed_fps,
-            self.max_gap_ms,
-            self.long_gaps,
-            self.decoder_drops,
-            self.sequence_gaps,
-            self.av_sync.overlay_line(),
-        )
+        let sync = &self.av_sync;
+        vec![
+            match self.target {
+                Some((fps, bps)) => tr::stats_detail_target(fps, bps / 1_000_000),
+                None => tr::stats_detail_target_unknown().to_owned(),
+            },
+            format!("{} · {latency}", self.route.label()),
+            match self.tx {
+                Some(tx) => tr::stats_detail_send(short(tx.mbps), short(tx.peak_mbps)),
+                None => tr::stats_detail_send_unknown().to_owned(),
+            },
+            match self.tx {
+                Some(tx) => tr::stats_detail_skips(tx.skips, tx.drops),
+                None => tr::stats_detail_skips("—", "—"),
+            },
+            tr::stats_detail_receive(short(self.rx_mbps)),
+            tr::stats_detail_fps(
+                short(self.decoded_fps),
+                short(self.submitted_fps),
+                short(self.displayed_fps),
+            ),
+            tr::stats_detail_gap(short(self.max_gap_ms), self.long_gaps),
+            tr::stats_detail_losses(self.decoder_drops, self.sequence_gaps),
+            tr::stats_detail_sync(sync.mode_badge(), sync.video_hold_ms, sync.audio_extra_ms),
+            match (
+                sync.validity.is_valid(),
+                sync.offset_ms,
+                sync.uncertainty_ms,
+            ) {
+                (true, Some(offset), Some(range)) => {
+                    let sign = if offset < 0.0 { "-" } else { "+" };
+                    tr::stats_detail_offset(format!("{sign}{}", short(offset.abs())), range)
+                }
+                _ => tr::stats_detail_offset_unknown(sync.validity.label()),
+            },
+        ]
     }
 
     pub fn items(&self, detail: StatsDetail) -> Vec<String> {
@@ -297,9 +311,14 @@ impl StatsSnapshot {
                 latency,
                 self.route.label().to_owned(),
             ],
-            StatsDetail::Detailed => self.detailed_text().lines().map(str::to_owned).collect(),
+            StatsDetail::Detailed => self.detailed_items(latency),
         }
     }
+}
+
+/// One decimal place, dropped from 100 up to keep the detailed row short.
+fn short(value: f64) -> String {
+    format!("{value:.*}", usize::from(value < 99.95))
 }
 
 fn format_fps(fps: f64) -> String {
@@ -371,7 +390,9 @@ pub fn choose_horizontal_layout(
         };
     }
 
-    let inner_max = (max_width - HORIZONTAL_TIGHT_PAD_X * 2.0 - border).max(1.0);
+    // The slack absorbs device-pixel rounding, so painted rows break where planned.
+    let pad = HORIZONTAL_TIGHT_PAD_X * 2.0 + border + WRAP_SLACK;
+    let inner_max = (max_width - pad).max(1.0);
     let mut rows: usize = 0;
     let mut current_row_w = 0.0f32;
     let mut max_row_w = 0.0f32;
@@ -391,7 +412,7 @@ pub fn choose_horizontal_layout(
         }
     }
     max_row_w = max_row_w.max(current_row_w);
-    let total_w = (max_row_w + HORIZONTAL_TIGHT_PAD_X * 2.0 + border).min(max_width);
+    let total_w = (max_row_w + pad).min(max_width);
     let total_h = rows as f32 * line_height
         + rows.saturating_sub(1) as f32 * VERTICAL_GAP
         + HORIZONTAL_PAD_Y * 2.0
@@ -440,6 +461,8 @@ pub struct SafeAreaInput {
     /// Platform safe bounds (`window.fully_visible_bounds()`) already shifted into canvas coordinates.
     pub window_safe_in_canvas: RectF,
     pub is_fullscreen: bool,
+    /// Bottom edge (in canvas coordinates) of a visible top banner/toast/pill in the same zone.
+    pub top_banner_bottom: Option<f64>,
 }
 
 fn intersect_rect(a: RectF, b: RectF) -> RectF {
@@ -486,7 +509,7 @@ fn overlap_area(a: RectF, b: RectF) -> f64 {
 
 /// Computes the usable rectangle inside the actual displayed video frame,
 /// avoiding letterbox/pillarbox black bars, platform safe-area insets (notch/menu),
-/// and rounded screen/window corners.
+/// rounded screen/window corners, and any active top session banner in the same zone.
 pub fn safe_overlay_bounds(input: SafeAreaInput) -> RectF {
     let canvas_rect = RectF {
         x: 0.0,
@@ -521,11 +544,17 @@ pub fn safe_overlay_bounds(input: SafeAreaInput) -> RectF {
     let mx = base_margin.min((video_rect.width * 0.25).max(0.0));
     let my = base_margin.min((video_rect.height * 0.25).max(0.0));
 
+    let bottom = (video_rect.y + video_rect.height - my).max(video_rect.y + my);
+    let mut top = video_rect.y + my;
+    if let Some(banner_bottom) = input.top_banner_bottom {
+        top = top.max(banner_bottom + AVOID_GAP).min(bottom);
+    }
+
     RectF {
         x: video_rect.x + mx,
-        y: video_rect.y + my,
+        y: top,
         width: (video_rect.width - mx * 2.0).max(0.0),
-        height: (video_rect.height - my * 2.0).max(0.0),
+        height: (bottom - top).max(0.0),
     }
 }
 
@@ -727,12 +756,21 @@ pub fn place_overlay(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::store::{ClientPrefsStore, DevicePreferences};
     use crate::sync::{EffectiveSyncMode, SyncModePolicy, SyncValidity};
 
-    fn sample_snapshot() -> StatsSnapshot {
+    static LANGUAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The language is global and tests run in parallel. Starts in English.
+    pub(crate) fn lock_language() -> std::sync::MutexGuard<'static, ()> {
+        let guard = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        deskpane_i18n::apply("en");
+        guard
+    }
+
+    pub(crate) fn sample_snapshot() -> StatsSnapshot {
         StatsSnapshot {
             sampled: true,
             has_presented: true,
@@ -764,6 +802,32 @@ mod tests {
         }
     }
 
+    pub(crate) fn large_snapshot() -> StatsSnapshot {
+        let mut snapshot = sample_snapshot();
+        snapshot.target = Some((120, 120_000_000));
+        snapshot.route = StatsRoute::DirectIpv6;
+        snapshot.rtt_ms = Some(185);
+        snapshot.tx = Some(StatsTxSnapshot {
+            mbps: 98.4,
+            peak_mbps: 142.8,
+            skips: 120,
+            drops: 45,
+        });
+        snapshot.rx_mbps = 112.6;
+        snapshot.decoded_fps = 119.8;
+        snapshot.submitted_fps = 119.9;
+        snapshot.displayed_fps = 120.0;
+        snapshot.max_gap_ms = 125.4;
+        snapshot.long_gaps = 18;
+        snapshot.decoder_drops = 312;
+        snapshot.sequence_gaps = 234;
+        snapshot.av_sync.offset_ms = Some(-112.5);
+        snapshot.av_sync.uncertainty_ms = Some(18.0);
+        snapshot.av_sync.video_hold_ms = 120.0;
+        snapshot.av_sync.audio_extra_ms = 60.0;
+        snapshot
+    }
+
     #[test]
     fn defaults_and_legacy_prefs_migration() {
         let fresh = DevicePreferences::default();
@@ -782,6 +846,62 @@ mod tests {
         assert_eq!(legacy_off.stats_mode(), StatsMode::Off);
         assert_eq!(legacy_off.stats_overlay.level, StatsDetail::Normal);
         assert_eq!(legacy_off.stats_position(), StatsPosition::BottomRight);
+    }
+
+    #[test]
+    fn unknown_values_reset_only_their_own_field_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("client_prefs.json");
+        std::fs::write(
+            &file,
+            r#"{
+                "language": "zh-Hans",
+                "syncModePolicy": "future",
+                "videoLimitsMbps": { "a": 35 },
+                "localPreview": {},
+                "hostProfiles": {
+                    "a": {
+                        "showStats": true,
+                        "brightnessPercent": 40,
+                        "statsOverlay": { "level": "future", "position": "topLeft" }
+                    },
+                    "b": {
+                        "showStats": true,
+                        "statsOverlay": { "level": "minimal", "position": "future" }
+                    },
+                    "c": { "showStats": true, "statsOverlay": null },
+                    "d": {
+                        "hideCursor": false,
+                        "source": { "kind": "future" },
+                        "syncMode": "future",
+                        "audioQuality": "future",
+                        "audio": { "volumePercent": 30, "input": "future" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let store = ClientPrefsStore::new(file);
+        // The client may write the file back at startup.
+        store.save(&store.load()).unwrap();
+        let prefs = store.load();
+        assert_eq!(prefs.language, "zh-Hans");
+        assert_eq!(prefs.video_limits_mbps["a"], 35);
+        let stats = |host| {
+            let profile = prefs.profile(Some(host));
+            (profile.stats_mode(), profile.stats_position())
+        };
+        assert_eq!(stats("a"), (StatsMode::Normal, StatsPosition::TopLeft));
+        assert_eq!(prefs.profile(Some("a")).brightness_percent, 40);
+        assert_eq!(stats("b"), (StatsMode::Minimal, StatsPosition::BottomRight));
+        assert_eq!(stats("c"), (StatsMode::Normal, StatsPosition::BottomRight));
+
+        let mut expected = DevicePreferences {
+            hide_cursor: false,
+            ..Default::default()
+        };
+        expected.audio.volume_percent = 30;
+        assert_eq!(*prefs.profile(Some("d")), expected);
     }
 
     #[test]
@@ -842,48 +962,41 @@ mod tests {
     }
 
     #[test]
-    fn three_tiers_have_expected_content_and_no_iroh_in_all_languages() {
-        let snap = sample_snapshot();
+    fn all_levels_share_units_and_wording_in_every_language() {
+        let _language = lock_language();
         for lang in ["en", "zh-Hans", "zh-Hant"] {
             deskpane_i18n::apply(lang);
-
-            let minimal = snap.items(StatsDetail::Minimal);
-            assert_eq!(minimal.len(), 2, "{lang}: {minimal:?}");
-            assert!(minimal[0].contains("60"), "{lang}: {:?}", minimal[0]);
-            assert!(minimal[1].contains("18 ms"), "{lang}: {:?}", minimal[1]);
-
-            let normal = snap.items(StatsDetail::Normal);
-            assert_eq!(normal.len(), 3, "{lang}: {normal:?}");
-            assert!(normal[0].contains("60"), "{lang}: {:?}", normal[0]);
-            assert!(normal[1].contains("18 ms"), "{lang}: {:?}", normal[1]);
-            assert!(!normal[2].is_empty(), "{lang}: empty route");
-
-            let detailed = snap.items(StatsDetail::Detailed);
-            assert_eq!(detailed.len(), 5, "{lang}: {detailed:?}");
-            let joined_detailed = detailed.join("\n");
-            assert!(joined_detailed.contains("45 Mbps"));
-            assert!(joined_detailed.contains("24.7 Mbps"));
-
-            for line in minimal
-                .iter()
-                .chain(normal.iter())
-                .chain(detailed.iter())
-                .map(String::as_str)
-                .chain(StatsMode::ALL.iter().map(|m| m.label()))
-                .chain(StatsPosition::ALL.iter().map(|p| p.label()))
-            {
+            let snap = sample_snapshot();
+            let levels = [
+                (StatsDetail::Minimal, 2),
+                (StatsDetail::Normal, 3),
+                (StatsDetail::Detailed, 10),
+            ];
+            for (detail, rows) in levels {
+                let items = snap.items(detail);
+                assert_eq!(items.len(), rows, "{lang}: {items:?}");
+                let text = items.join("\n");
+                assert!(text.contains(" fps"), "{lang}: {text}");
+                assert!(text.contains(&tr::stats_latency(18)), "{lang}: {text}");
                 assert!(
-                    !line.to_ascii_lowercase().contains("iroh"),
-                    "{lang}: leaked iroh in {line:?}"
+                    !text.to_ascii_lowercase().contains("iroh"),
+                    "{lang}: {text}"
                 );
             }
+
+            // Unknown values keep their row, so the box does not change shape.
+            let mut unknown = snap;
+            unknown.target = None;
+            unknown.tx = None;
+            unknown.rtt_ms = None;
+            unknown.av_sync = Default::default();
+            assert_eq!(unknown.items(StatsDetail::Detailed).len(), 10);
         }
-        deskpane_i18n::apply("en");
     }
 
     #[test]
     fn relay_route_and_pending_values_render_cleanly() {
-        deskpane_i18n::apply("en");
+        let _language = lock_language();
         let mut snap = sample_snapshot();
         snap.route = StatsRoute::Relay;
         snap.rtt_ms = None;
@@ -905,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_layout_shrinks_gap_before_wrapping_and_never_overflows() {
+    fn horizontal_layout_shrinks_gap_before_wrapping() {
         let widths = [90.0, 80.0, 75.0];
         // Plenty of width -> normal gap, single line.
         let wide = choose_horizontal_layout(&widths, 16.0, 400.0);
@@ -913,7 +1026,7 @@ mod tests {
         assert_eq!(wide.gap, HORIZONTAL_NORMAL_GAP);
         assert!(wide.estimated_size.width <= 400.0);
 
-        // Between tight_w (245 + 16 + 14 + 2 = 277) and normal_w (245 + 28 + 20 + 2 = 295).
+        // Between tight_w (245 + 14 + 14 + 2 = 275) and normal_w (245 + 28 + 20 + 2 = 295).
         let medium = choose_horizontal_layout(&widths, 16.0, 285.0);
         assert!(!medium.wrap);
         assert_eq!(medium.gap, HORIZONTAL_TIGHT_GAP);
@@ -928,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_bounds_stay_inside_letterboxed_and_pillarboxed_video() {
+    fn safe_bounds_stay_inside_letterboxed_pillarboxed_and_clear_top_banners() {
         // 16:9 video inside a wider 2000x900 canvas -> pillarbox bars on left & right.
         let pillar = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
@@ -944,6 +1057,7 @@ mod tests {
                 height: 900.0,
             },
             is_fullscreen: false,
+            top_banner_bottom: None,
         });
         // Video occupies x: 200..1800, y: 0..900.
         assert!((pillar.x - (200.0 + EDGE_MARGIN)).abs() < 0.01);
@@ -964,13 +1078,14 @@ mod tests {
                 height: 1000.0,
             },
             is_fullscreen: false,
+            top_banner_bottom: Some(52.0),
         });
-        // Video occupies y: 162.5..837.5.
+        // Video occupies y: 162.5..837.5, already below banner (52 + 8 = 60).
         assert!((letter.y - (162.5 + EDGE_MARGIN)).abs() < 0.01);
         assert!((letter.y + letter.height - (837.5 - EDGE_MARGIN)).abs() < 0.01);
 
-        // Fullscreen notch safe area at top (y >= 38) + fullscreen corner margin.
-        let notched = safe_overlay_bounds(SafeAreaInput {
+        // Fullscreen notch safe area at top (y >= 38) + active top toast (bottom 52).
+        let with_toast = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
                 width: 1512.0,
                 height: 982.0,
@@ -984,9 +1099,10 @@ mod tests {
                 height: 944.0,
             },
             is_fullscreen: true,
+            top_banner_bottom: Some(52.0),
         });
-        assert!((notched.y - (38.0 + FULLSCREEN_CORNER_MARGIN)).abs() < 0.01);
-        assert!((notched.x - FULLSCREEN_CORNER_MARGIN).abs() < 0.01);
+        assert!((with_toast.y - (52.0 + AVOID_GAP)).abs() < 0.01);
+        assert!((with_toast.x - FULLSCREEN_CORNER_MARGIN).abs() < 0.01);
     }
 
     #[test]

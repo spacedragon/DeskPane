@@ -53,7 +53,6 @@ impl AppController {
             ScaleMode::FitWindow
         };
         self.brightness = p.brightness_percent.clamp(20, 100) as f32 / 100.;
-        self.show_stats = p.show_stats;
         self.cursor_state.hide_local_cursor_enabled = p.hide_cursor;
         self.forward_system_shortcuts = p.forward_shortcuts;
         self.relative_mouse_mode = p.relative_mouse;

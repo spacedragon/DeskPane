@@ -45,6 +45,33 @@ fn navigation_buttons<V: 'static>(
 const TITLEBAR_HEIGHT: f64 = 44.0;
 const HUD_WIDTH: f64 = 340.0;
 const HUD_MARGIN: f64 = 16.0;
+const BANNER_TOP: f32 = 16.0;
+const BANNER_HEIGHT: f32 = 36.0;
+
+/// Centers a connection or notice capsule at the top of the canvas.
+fn top_banner(capsule: Div) -> Div {
+    div()
+        .absolute()
+        .top(px(BANNER_TOP))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            capsule
+                .h(px(BANNER_HEIGHT))
+                .px(px(14.0))
+                .rounded(px(18.0))
+                .bg(tokens::hud_bg())
+                .border_1()
+                .border_color(tokens::hud_border())
+                .text_color(rgb(0xF4F4F5))
+                .text_size(px(13.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0)),
+        )
+}
 
 // Keep the backdrop in place through mouse-up. A press inside the occluding
 // panel (including a slider drag) never arms a click on the backdrop.
@@ -2242,6 +2269,37 @@ impl Render for SessionWindowView {
                             })
                             .on_scroll(cx.listener(Self::handle_canvas_scroll)),
                     )
+                    // Below the session hints, so they always stay readable.
+                    .when_some(stats_state, |canvas, (snapshot, detail, position)| {
+                        let titlebar_offset = if titlebar_visible {
+                            TITLEBAR_HEIGHT
+                        } else {
+                            0.0
+                        };
+                        let top_banner_bottom = stats_overlay::banner_bottom(
+                            position,
+                            detail,
+                            toast.is_some() || host_connecting,
+                            holding,
+                        );
+                        let obstacle = is_fs.then(|| self.corner.occupied_bounds());
+                        canvas.children(stats_overlay::render_overlay(
+                            stats_overlay::OverlayRenderArgs {
+                                snapshot: &snapshot,
+                                detail,
+                                position,
+                                canvas_size: self.canvas_size,
+                                video_size,
+                                scale_mode,
+                                titlebar_offset,
+                                is_fullscreen: is_fs,
+                                top_banner_bottom,
+                                obstacle,
+                            },
+                            &mut self.stats_cache,
+                            window,
+                        ))
+                    })
                     .when(holding, |canvas| {
                         canvas.child(
                             div()
@@ -2259,31 +2317,11 @@ impl Render for SessionWindowView {
                     })
                     // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)
                     .when(host_connecting && toast.is_none(), |canvas| {
-                        canvas.child(
+                        canvas.child(top_banner(
                             div()
-                                .absolute()
-                                .top(px(16.0))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .h(px(36.0))
-                                        .px(px(14.0))
-                                        .rounded(px(18.0))
-                                        .bg(tokens::hud_bg())
-                                        .border_1()
-                                        .border_color(tokens::hud_border())
-                                        .text_color(rgb(0xF4F4F5))
-                                        .text_size(px(13.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
-                                        .child(tr::connecting_name(&host_name)),
-                                ),
-                        )
+                                .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
+                                .child(tr::connecting_name(&host_name)),
+                        ))
                     })
                     // 3b. Lightweight disconnect / error toast with Retry (visible EVEN in fullscreen!)
                     .when_some(toast, |canvas, notice| {
@@ -2293,86 +2331,43 @@ impl Render for SessionWindowView {
                             NoticeLevel::Success => tokens::SUCCESS,
                             NoticeLevel::Info => tokens::PRIMARY,
                         };
-                        canvas.child(
+                        canvas.child(top_banner(
                             div()
-                                .absolute()
-                                .top(px(16.0))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
+                                .child(status_dot(accent, 7.0))
+                                .child(notice.message)
+                                .when(host_disconnected_error, |pill| {
+                                    pill.child(
+                                        div()
+                                            .id("toast-btn-reconnect")
+                                            .px(px(10.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(tokens::PRIMARY))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.controller.update(cx, |ctrl, cx| {
+                                                    ctrl.retry_host_connection();
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(tr::retry()),
+                                    )
+                                })
                                 .child(
                                     div()
-                                        .h(px(36.0))
-                                        .px(px(14.0))
-                                        .rounded(px(18.0))
-                                        .bg(tokens::hud_bg())
-                                        .border_1()
-                                        .border_color(tokens::hud_border())
-                                        .text_color(rgb(0xF4F4F5))
-                                        .text_size(px(13.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(status_dot(accent, 7.0))
-                                        .child(notice.message)
-                                        .when(host_disconnected_error, |pill| {
-                                            pill.child(
-                                                div()
-                                                    .id("toast-btn-reconnect")
-                                                    .px(px(10.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(tokens::PRIMARY))
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.controller.update(cx, |ctrl, cx| {
-                                                            ctrl.retry_host_connection();
-                                                            cx.notify();
-                                                        });
-                                                    }))
-                                                    .child(tr::retry()),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id("toast-btn-dismiss")
-                                                .cursor_pointer()
-                                                .text_color(rgb(0xA1A1AA))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.controller.update(cx, |ctrl, cx| {
-                                                        ctrl.session_toast = None;
-                                                        cx.notify();
-                                                    });
-                                                }))
-                                                .child(Icon::new(LucideIcon::X).size(px(14.0))),
-                                        ),
+                                        .id("toast-btn-dismiss")
+                                        .cursor_pointer()
+                                        .text_color(rgb(0xA1A1AA))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.session_toast = None;
+                                                cx.notify();
+                                            });
+                                        }))
+                                        .child(Icon::new(LucideIcon::X).size(px(14.0))),
                                 ),
-                        )
-                    })
-                    .when_some(stats_state, |canvas, (snapshot, detail, position)| {
-                        let titlebar_offset = if titlebar_visible {
-                            TITLEBAR_HEIGHT
-                        } else {
-                            0.0
-                        };
-                        let obstacle = is_fs.then(|| self.corner.occupied_bounds());
-                        canvas.children(stats_overlay::render_overlay(
-                            stats_overlay::OverlayRenderArgs {
-                                snapshot: &snapshot,
-                                detail,
-                                position,
-                                canvas_size: self.canvas_size,
-                                video_size,
-                                scale_mode,
-                                titlebar_offset,
-                                is_fullscreen: is_fs,
-                                obstacle,
-                            },
-                            &mut self.stats_cache,
-                            window,
                         ))
                     })
                     // 5. Release Hint Capsule (bottom: 64px, 3s after entering Controlling, spec §8)

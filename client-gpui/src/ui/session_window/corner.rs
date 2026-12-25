@@ -76,14 +76,15 @@ impl Corner {
         )
     }
 
-    fn origin(&self) -> Point<Pixels> {
+    /// `slide` runs from 0 (fully shown) to 1 (tucked into the edge).
+    fn origin_at(&self, slide: f32) -> Point<Pixels> {
         let span = self.travel();
         if let Some(pos) = self.press.as_ref().and_then(|p| p.dragged) {
             return pos.clamp(&self.safe.origin, &(self.safe.origin + span));
         }
         let x = span.x * self.along.unwrap_or(0.);
         let y = self.along.map_or(px(12.).min(span.y), |t| span.y * t);
-        let slide = px(SIDE - HANDLE) * self.slide.offset;
+        let slide = px(SIDE - HANDLE) * slide;
         self.safe.origin
             + match self.edge {
                 Edge::Right => point(span.x + slide, y),
@@ -91,6 +92,10 @@ impl Corner {
                 Edge::Top => point(x, -slide),
                 Edge::Bottom => point(x, span.y + slide),
             }
+    }
+
+    fn origin(&self) -> Point<Pixels> {
+        self.origin_at(self.slide.offset)
     }
 
     fn drag_to(&mut self, pointer: Point<Pixels>) {
@@ -144,21 +149,7 @@ impl Corner {
     /// Full button bounds at its dragged or docked resting spot (ignoring idle slide),
     /// so overlays stay clear of it without jumping as it slides in and out.
     pub(super) fn occupied_bounds(&self) -> Bounds<Pixels> {
-        let span = self.travel();
-        let origin = if let Some(pos) = self.press.as_ref().and_then(|p| p.dragged) {
-            pos.clamp(&self.safe.origin, &(self.safe.origin + span))
-        } else {
-            let x = span.x * self.along.unwrap_or(0.);
-            let y = self.along.map_or(px(12.).min(span.y), |t| span.y * t);
-            self.safe.origin
-                + match self.edge {
-                    Edge::Right => point(span.x, y),
-                    Edge::Left => point(px(0.), y),
-                    Edge::Top => point(x, px(0.)),
-                    Edge::Bottom => point(x, span.y),
-                }
-        };
-        Bounds::new(origin, size(px(SIDE), px(SIDE)))
+        Bounds::new(self.origin_at(0.), size(px(SIDE), px(SIDE)))
     }
 
     pub(super) fn place_panel(&self, panel: Stateful<Div>) -> Stateful<Div> {
