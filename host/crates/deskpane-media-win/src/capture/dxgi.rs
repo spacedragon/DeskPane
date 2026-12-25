@@ -402,6 +402,23 @@ impl DxgiCaptureBackend {
         ((counter.max(0) as u128) * 1_000_000 / (self.qpc_freq as u128)) as u64
     }
 
+    fn present_instant(&self, last_present_qpc: i64, now: Instant) -> Option<Instant> {
+        if last_present_qpc <= 0 {
+            return None;
+        }
+        let mut now_qpc = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now_qpc);
+        }
+        if now_qpc <= last_present_qpc {
+            return Some(now);
+        }
+        let delta_ticks = (now_qpc - last_present_qpc) as u128;
+        let age_ns = delta_ticks.saturating_mul(1_000_000_000) / (self.qpc_freq as u128);
+        let age = std::time::Duration::from_nanos(age_ns.min(u128::from(u64::MAX)) as u64);
+        now.checked_sub(age)
+    }
+
     pub fn desktop_id(&self) -> u64 {
         self.desktop.id
     }
@@ -430,10 +447,10 @@ impl DxgiCaptureBackend {
         }
         unsafe { self.device.GetDeviceRemovedReason() }
             .map_err(|e| CaptureError::Backend(format!("snapshot upload failed: {e}")))?;
-        Ok(Some(self.frame()))
+        Ok(Some(self.frame(None)))
     }
 
-    fn frame(&mut self) -> CapturedGpuFrame {
+    fn frame(&mut self, present_at: Option<Instant>) -> CapturedGpuFrame {
         let force_idr = !self.first.ready();
         self.first.desktop();
         CapturedGpuFrame {
@@ -443,6 +460,7 @@ impl DxgiCaptureBackend {
             width: self.width,
             height: self.height,
             capture_ts_us: self.now_qpc_us(),
+            present_at,
             dirty_rects: Vec::new(),
             cursor_delta: self.cursor_provider.poll_cursor_delta(),
             force_idr,
@@ -618,7 +636,7 @@ impl CaptureBackend for DxgiCaptureBackend {
                 self.sample.pointer_only = true;
                 drop(_release_guard);
                 if self.first.ready() {
-                    return Ok(Some(self.frame()));
+                    return Ok(Some(self.frame(None)));
                 }
                 return self.initial_snapshot();
             }
@@ -651,8 +669,9 @@ impl CaptureBackend for DxgiCaptureBackend {
             self.context.CopyResource(&self.staging_gpu_tex, &src_tex);
         }
 
+        let present_at = self.present_instant(frame_info.LastPresentTime, Instant::now());
         drop(_release_guard);
-        Ok(Some(self.frame()))
+        Ok(Some(self.frame(present_at)))
     }
 
     fn handle_resize(&mut self, new_width: u32, new_height: u32) -> Result<(), CaptureError> {
