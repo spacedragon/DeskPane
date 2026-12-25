@@ -1,9 +1,12 @@
 //! Files dropped from this computer, through the real window, wire protocol and Host code.
 //! Synthetic files in temporary folders and a simulated desktop only.
 use std::fs;
+use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::prelude::v1::test; // GPUI exports another `test`.
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
 use deskpane_host::config::{HostStore, PairedClient};
@@ -12,9 +15,13 @@ use deskpane_host::server::{RunningHostServer, start_tls_server};
 use deskpane_host::session::HostRuntime;
 use gpui_kit::{TestAppContext, VisualTestContext};
 use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::*;
-use crate::transport::TlsTcpTransport;
+use crate::transport::{
+    BoxFuture, BoxedHostStream, ConnectedTransport, HostTransport, TlsTcpTransport, TransportError,
+    TransportTarget,
+};
 
 // Starts the whole controller, which other systems' test runners may not support.
 #[cfg(target_os = "macos")]
@@ -130,7 +137,115 @@ fn wait(
     panic!("timed out: {what}: {state}");
 }
 
+/// The real transport, but an upload stops in the middle, however fast this
+/// computer is. Once the client has sent `HOLD_AFTER` bytes it reads nothing
+/// until `release`. It only sends a few chunks ahead of the Host's answers.
+#[derive(Clone, Default)]
+struct HeldTransport(Arc<Mutex<Hold>>);
+
+#[derive(Default)]
+struct Hold {
+    armed: bool,
+    sent: usize,
+    reader: Option<Waker>,
+}
+
+const HOLD_AFTER: usize = 2 * 1024 * 1024;
+
+impl Hold {
+    fn holds(&self) -> bool {
+        self.armed && self.sent >= HOLD_AFTER
+    }
+}
+
+impl HeldTransport {
+    /// For the next upload.
+    fn arm(&self) {
+        let mut hold = self.0.lock().unwrap();
+        (hold.armed, hold.sent) = (true, 0);
+    }
+
+    fn holds(&self) -> bool {
+        self.0.lock().unwrap().holds()
+    }
+
+    fn release(&self) {
+        let mut hold = self.0.lock().unwrap();
+        assert!(hold.holds(), "the upload was not held");
+        hold.armed = false;
+        if let Some(reader) = hold.reader.take() {
+            reader.wake();
+        }
+    }
+}
+
+impl HostTransport for HeldTransport {
+    fn name(&self) -> &'static str {
+        TlsTcpTransport.name()
+    }
+
+    fn connect<'a>(
+        &'a self,
+        target: &'a TransportTarget,
+    ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+        Box::pin(async move {
+            let mut connected = TlsTcpTransport.connect(target).await?;
+            connected.stream = Box::new(HeldStream(connected.stream, self.clone()));
+            Ok(connected)
+        })
+    }
+}
+
+struct HeldStream(BoxedHostStream, HeldTransport);
+
+impl AsyncRead for HeldStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        {
+            let mut hold = self.1.0.lock().unwrap();
+            if hold.holds() {
+                hold.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        }
+        Pin::new(&mut self.0).poll_read(cx, into)
+    }
+}
+
+impl AsyncWrite for HeldStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let sent = Pin::new(&mut self.0).poll_write(cx, bytes);
+        if let Poll::Ready(Ok(sent)) = sent {
+            self.1.0.lock().unwrap().sent += sent;
+        }
+        sent
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 fn open<'a>(host: &Host, app: &'a mut TestAppContext) -> (View, &'a mut VisualTestContext) {
+    open_through(Arc::new(TlsTcpTransport), host, app)
+}
+
+fn open_through<'a>(
+    transport: Arc<dyn HostTransport>,
+    host: &Host,
+    app: &'a mut TestAppContext,
+) -> (View, &'a mut VisualTestContext) {
     app.update(gpui_kit::init);
     let record = host.record.clone();
     let (view, cx) = app.add_window_view(|_, cx| {
@@ -138,7 +253,7 @@ fn open<'a>(host: &Host, app: &'a mut TestAppContext) -> (View, &'a mut VisualTe
             record.clone(),
             "mac".into(),
             "Mac".into(),
-            Arc::new(TlsTcpTransport),
+            transport,
             VideoQueuePressure::new(),
         );
         conn.connect(None);
@@ -273,11 +388,12 @@ fn without_permission_a_drop_stays_local_until_access_is_granted() {
     assert_eq!(host.names(), ["a.txt"]);
 }
 
-/// Drops a folder with a large file, ends the upload with `stop`, and checks that
-/// the sources are intact and no complete-looking file reached the Host.
+/// Drops a folder with a large file, ends the upload with `stop` in the middle,
+/// and checks that the sources are intact and no complete-looking file reached
+/// the Host. The connection goes on after `stop`.
 fn interrupted(
     stop: impl FnOnce(&mut Host, &View, &mut VisualTestContext),
-    after: impl FnOnce(&Host, &View, &mut VisualTestContext, &[u8]),
+    after: impl FnOnce(&Host, &View, &mut VisualTestContext, &HeldTransport, &[u8]),
 ) {
     let mut host = Host::start(true);
     let big: Vec<u8> = (0..16 * 1024 * 1024u32).map(|n| (n % 251) as u8).collect();
@@ -286,10 +402,12 @@ fn interrupted(
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("big"), &big).unwrap();
     let mut app = TestAppContext::single();
-    let (view, cx) = open(&host, &mut app);
+    let transport = HeldTransport::default();
+    let (view, cx) = open_through(Arc::new(transport.clone()), &host, &mut app);
     wait(&view, cx, "connection", |v| {
         v.status == ConnectionStatus::Connected && !v.current_remote_dir.is_empty()
     });
+    transport.arm();
     view.update(cx, |v, cx| v.offer_dropped(vec![folder.clone()], cx));
     view.update(cx, |v, cx| v.send_dropped(v.current_remote_dir.clone(), cx));
     // Wait for data on the Host, not only in the send queue.
@@ -301,19 +419,21 @@ fn interrupted(
                 .iter()
                 .any(|e| e.path().extension().is_some_and(|x| x == suffix))
         };
-        has("meta")
+        transport.holds()
+            && has("meta")
             && entries
                 .into_iter()
                 .any(|e| e.path().extension().is_some_and(|x| x == "part") && size(e) > 0)
     });
     stop(&mut host, &view, cx);
+    transport.release();
     wait(&view, cx, "end", |v| {
         v.transfers[0].status != TransferStatus::Running
     });
     assert!(!host.files.path().join("docs/big").exists());
     assert_eq!(names(&folder), ["big"]);
     assert_eq!(fs::read(folder.join("big")).unwrap(), big);
-    after(&host, &view, cx, &big);
+    after(&host, &view, cx, &transport, &big);
     assert_eq!(fs::read(folder.join("big")).unwrap(), big);
 }
 
@@ -327,7 +447,7 @@ fn partials(host: &Host) -> bool {
 fn cancelling_a_dropped_upload_removes_the_partial_file() {
     interrupted(
         |_, view, cx| view.update(cx, |v, cx| v.cancel_transfer(v.transfers[0].id.clone(), cx)),
-        |host, view, cx, _| {
+        |host, view, cx, _, _| {
             view.read_with(cx, |v, _| {
                 assert_eq!(v.transfers[0].status, TransferStatus::Cancelled);
                 assert!(!v.transfers[0].resumable);
@@ -340,14 +460,12 @@ fn cancelling_a_dropped_upload_removes_the_partial_file() {
 #[test]
 fn withdrawing_permission_stops_a_dropped_upload_and_refuses_the_next_connection() {
     interrupted(
-        |host, view, cx| {
-            host.allow(false);
+        |host, _, _| host.allow(false),
+        |host, view, cx, _, _| {
             // Closing can overtake the Host's explanation while chunks are in flight.
             wait(view, cx, "loss", |v| {
                 v.status != ConnectionStatus::Connected
             });
-        },
-        |host, view, cx, _| {
             view.update(cx, |v, cx| v.reconnect(cx));
             wait(view, cx, "refusal", |v| {
                 v.status == ConnectionStatus::PermissionDenied
@@ -365,10 +483,11 @@ fn withdrawing_permission_stops_a_dropped_upload_and_refuses_the_next_connection
 fn a_dropped_upload_resumes_after_a_reconnect_and_arrives_intact() {
     interrupted(
         |_, view, cx| view.update(cx, |v, cx| v.reconnect(cx)),
-        |host, view, cx, big| {
+        |host, view, cx, transport, big| {
             wait(view, cx, "connection", |v| {
                 v.status == ConnectionStatus::Connected
             });
+            transport.arm();
             view.update(cx, |v, cx| {
                 assert!(v.transfers[0].resumable);
                 v.transfers[0].bytes_transferred = 0;
@@ -377,8 +496,11 @@ fn a_dropped_upload_resumes_after_a_reconnect_and_arrives_intact() {
             // Progress from byte zero would report Running instead.
             wait(view, cx, "resumed offset", |v| {
                 let t = &v.transfers[0];
-                t.status == TransferStatus::Resuming && t.bytes_transferred > 0
+                transport.holds()
+                    && t.status == TransferStatus::Resuming
+                    && t.bytes_transferred > 0
             });
+            transport.release();
             wait(view, cx, "completion", |v| completed(v) == 1);
             assert_eq!(fs::read(host.files.path().join("docs/big")).unwrap(), big);
             assert!(!partials(host));
@@ -389,14 +511,18 @@ fn a_dropped_upload_resumes_after_a_reconnect_and_arrives_intact() {
 #[test]
 fn losing_the_host_fails_a_dropped_upload() {
     interrupted(
-        |host, view, cx| {
-            // Drops every task and socket, as when the Host process dies.
-            host.tokio.take().unwrap().shutdown_background();
+        |host, _, _| {
+            // Drops every task and socket, as when the Host process dies. Unlike
+            // `shutdown_background` this waits until they are gone.
+            let tokio = host.tokio.take().unwrap();
+            tokio.shutdown_timeout(Duration::from_secs(10));
+        },
+        |_, view, cx, _, _| {
             wait(view, cx, "loss", |v| {
                 matches!(v.status, ConnectionStatus::Disconnected(_))
             });
+            view.read_with(cx, |v, _| assert!(v.transfers[0].resumable));
         },
-        |_, view, cx, _| view.read_with(cx, |v, _| assert!(v.transfers[0].resumable)),
     );
 }
 
