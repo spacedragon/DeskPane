@@ -546,14 +546,25 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func refreshPairedHostsPopup() {
-        storeData = pairingStore.load()
+        showPairedHosts(pairingStore.load())
+    }
+
+    /// The rows follow `storeData`. Another client may have changed its order,
+    /// so keep the selected device and not its position.
+    private func showPairedHosts(_ updated: ClientStoreData) {
+        let row = hostPopup.indexOfSelectedItem
+        let selected = storeData.hosts.indices.contains(row) ? storeData.hosts[row].hostId : nil
+        storeData = updated
         hostPopup.removeAllItems()
         if storeData.hosts.isEmpty {
             hostPopup.addItem(withTitle: "(No paired hosts)")
-            connectButton.isEnabled = false
+            connectButton.isEnabled = hostConnection.state.isConnected
         } else {
             for h in storeData.hosts {
                 hostPopup.addItem(withTitle: "\(h.hostName) (\(h.address):\(h.port))")
+            }
+            if let index = storeData.hosts.firstIndex(where: { $0.hostId == selected }) {
+                hostPopup.selectItem(at: index)
             }
             connectButton.isEnabled = true
         }
@@ -567,12 +578,9 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
             remoteDisplays = welcome.displays
             populateDisplaysPopup(selectedId: welcome.selectedDisplay?.id)
             clipboardToggle.isEnabled = true
-            let desiredClip = activeHostRecord?.clipboardEnabled ?? welcome.clipboardEnabled
-            clipboardToggle.state = desiredClip ? .on : .off
-            clipboardSync.setSessionConnected(true, initialClipboardEnabled: desiredClip)
-            if desiredClip != welcome.clipboardEnabled {
-                clipboardSync.setEnabled(desiredClip, notifyHost: true)
-            }
+            pairingStore.retryUnsavedOff()
+            let clip = clipboardSync.beginSession(saved: activeHostRecord?.clipboardEnabled, host: welcome.clipboardEnabled)
+            clipboardToggle.state = clip ? .on : .off
             inputController.setHostState(connected: true, hostControlEnabled: welcome.controlEnabled)
             if let preferred = activeHostRecord?.selectedDisplayId,
                preferred != welcome.selectedDisplay?.id,
@@ -684,8 +692,8 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         if var rec = activeHostRecord {
             rec.selectedDisplayId = disp.id
             activeHostRecord = rec
-            if let updated = try? pairingStore.updateSettings(rec, expected: storeData) {
-                storeData = updated
+            if let updated = try? pairingStore.setDisplay(disp.id, for: rec) {
+                showPairedHosts(updated)
             }
         }
     }
@@ -775,14 +783,32 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         syncCursorControllerState()
     }
 
+    private func showUnsavedClipboard(_ enabled: Bool) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Clipboard Setting Not Saved"
+        alert.informativeText = enabled
+            ? "Sync is on for this connection. It may be off the next time you connect."
+            : "Sync is off, but it may turn on again after you restart DeskPane."
+        alert.beginSheetModal(for: window)
+    }
+
     @objc private func clipboardToggleChanged() {
         let enabled = clipboardToggle.state == .on
         clipboardSync.setEnabled(enabled, notifyHost: true)
         if var rec = activeHostRecord {
             rec.clipboardEnabled = enabled
             activeHostRecord = rec
-            if let updated = try? pairingStore.updateSettings(rec, expected: storeData) {
-                storeData = updated
+            do {
+                showPairedHosts(try pairingStore.setClipboard(enabled, for: rec))
+            } catch {
+                if let saved = try? pairingStore.reload() {
+                    showPairedHosts(saved)
+                } else if !enabled, let index = storeData.hosts.firstIndex(where: { $0.hostId == rec.hostId }) {
+                    storeData.hosts[index].clipboardEnabled = false
+                }
+                showUnsavedClipboard(enabled)
             }
         }
     }

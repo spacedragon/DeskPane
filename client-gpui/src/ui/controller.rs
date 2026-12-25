@@ -1951,6 +1951,9 @@ impl AppController {
                 {
                     tracing::warn!("Could not persist updated Host routes");
                 }
+                if let Err(err) = self.pairing_store.retry_unsaved_off() {
+                    tracing::warn!(?err, "the clipboard preference is still not saved");
+                }
                 self.last_connect_error = None;
                 self.desktop_access = DesktopAccess::negotiated(&welcome.capabilities, !welcome.displays.is_empty());
                 if !self.desktop_access.input {
@@ -2682,6 +2685,7 @@ impl AppController {
                 );
             }
             Err(e) => {
+                self.reload_pairings();
                 self.pairing_status = Some(Err(tr::pairing_store_failed(&e)));
             }
         }
@@ -3301,9 +3305,34 @@ impl AppController {
         .detach();
     }
 
+    /// Another client may have added, removed or replaced devices meanwhile.
+    fn adopt_pairings(&mut self, updated: ClientStoreData) {
+        self.store_data = updated;
+        if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
+            self.save_preferences();
+        }
+        if self.selected_host_id.is_some() && self.selected_host().is_none() {
+            self.selected_host_id = self.store_data.hosts.first().map(|h| h.host_id.clone());
+            self.sync_selected_host_standby_prefs();
+            self.reconcile_standby_preview_for_selected_host();
+        }
+    }
+
+    /// After a failed save, so that trying again does not start from the same
+    /// old list. Whoever asks for a confirmation has to compare the pairing.
+    fn reload_pairings(&mut self) {
+        match self.pairing_store.reload() {
+            Ok(saved) => self.adopt_pairings(saved),
+            Err(err) => tracing::warn!(?err, "failed to read the saved pairings again"),
+        }
+    }
+
     pub fn remove_host(&mut self, host_id: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
         // Commit first. A failed write must leave even a live session untouched.
-        let updated = self.pairing_store.remove_host(host_id, &self.store_data)?;
+        let updated = self
+            .pairing_store
+            .remove_host(host_id, &self.store_data)
+            .inspect_err(|_| self.reload_pairings())?;
         if let Some(request) = &mut self.pending_pair_target {
             request.removed.insert(host_id.to_owned());
         }
@@ -3800,7 +3829,7 @@ impl AppController {
     }
 
     pub fn select_remote_display(&mut self, host_id: &str, display_id: String) {
-        let Some(mut host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+        let Some(host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
             return;
         };
         if !self.displays_for(&host).iter().any(|d| d.id == display_id) {
@@ -3818,15 +3847,23 @@ impl AppController {
                 self.start_active_network_video_stream(start_audio);
             }
         }
-        host.selected_display_id = Some(display_id);
-        if let Ok(updated) = self.pairing_store.update_host_settings(&host, &self.store_data) {
-            self.store_data = updated;
-            self.sync_selected_host_standby_prefs();
+        match self.pairing_store.set_display(&host, &display_id) {
+            Ok(updated) => {
+                self.adopt_pairings(updated);
+                self.sync_selected_host_standby_prefs();
+            }
+            Err(err) => tracing::warn!(?err, "failed to save the selected display"),
         }
     }
 
+    /// Off here, though the file may still say on.
+    pub fn clipboard_off_unsaved(&self, host_id: &str) -> bool {
+        self.pairing_store.has_unsaved_off(host_id)
+            && !(self.is_host_connected_for(host_id) && self.clipboard_state.is_on())
+    }
+
     pub fn set_clipboard_sync(&mut self, host_id: &str, mut enabled: bool) {
-        let Some(mut host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
+        let Some(host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
             return;
         };
         if self.is_host_connected_for(host_id) {
@@ -3854,14 +3891,19 @@ impl AppController {
                 ClipboardSyncState::Off
             };
         }
-        host.clipboard_enabled = enabled;
-        match self.pairing_store.update_host_settings(&host, &self.store_data) {
-            Ok(updated) => self.store_data = updated,
+        match self.pairing_store.set_clipboard(&host, enabled) {
+            Ok(updated) => self.adopt_pairings(updated),
             Err(err) => {
                 tracing::warn!(?err, "failed to save the clipboard preference");
                 // Turning it off counts for later connections all the same.
                 if let Some(host) = self.store_data.hosts.iter_mut().find(|h| h.host_id == host_id) {
                     host.clipboard_enabled &= enabled;
+                }
+                self.reload_pairings();
+                let message = if enabled { tr::clipboard_on_unsaved() } else { tr::clipboard_off_unsaved() };
+                self.push_notice(NoticeLevel::Warning, message.into());
+                if self.is_session_open() {
+                    self.push_session_toast(NoticeLevel::Warning, message);
                 }
             }
         }

@@ -219,6 +219,15 @@ impl UnpairDialog {
         }
     }
 
+    /// A failure reads the list again. The numbers of namesakes may have
+    /// moved, and a replaced pairing needs a new confirmation.
+    pub(super) fn refresh(&mut self, hosts: &[PairedHostRecord]) {
+        match hosts.iter().find(|h| h.host_id == self.target.host_id) {
+            Some(host) if UnpairTarget::new(host) == self.target => self.label = device_label(host, hosts),
+            _ => self.error = Some(UnpairError::Changed),
+        }
+    }
+
     pub(super) fn host_id(&self) -> &str {
         &self.target.host_id
     }
@@ -425,9 +434,15 @@ mod tests {
                         |p, target, cx| {
                             let current = target.matches(&p.data.hosts);
                             UnpairDialog::finish(&mut p.dialog, target, current, || {
-                                p.data = p.store.remove_host(&target.host_id, &p.data)?;
-                                Ok(())
+                                let removed = p.store.remove_host(&target.host_id, &p.data);
+                                if let Some(data) = removed.as_ref().ok().cloned().or_else(|| p.store.reload().ok()) {
+                                    p.data = data;
+                                }
+                                removed.map(|_| ())
                             });
+                            if let Some(dialog) = &mut p.dialog {
+                                dialog.refresh(&p.data.hosts);
+                            }
                             cx.notify();
                         },
                     )
@@ -587,5 +602,52 @@ mod tests {
             }
         }
         assert!(PairingStore::new(path).load().hosts == twins().hosts[1..]);
+    }
+
+    #[test]
+    fn unpair_after_another_client_saved_retries_or_asks_again() {
+        for replace in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("client_hosts.json");
+            fs::write(&path, serde_json::to_vec(&twins()).unwrap()).unwrap();
+            let mut app = TestAppContext::single();
+            app.update(gpui_kit::init);
+            let (view, cx) = app.add_window_view(|_, _| Probe {
+                store: PairingStore::new(path.clone()),
+                data: twins(),
+                selected: "idle".into(),
+                menu: OpenPopover::None,
+                dialog: UnpairDialog::new("live".into(), &twins().hosts),
+                status: HostStatus::Unknown,
+            });
+            cx.simulate_resize(size(px(900.), px(640.)));
+            let confirm = |cx: &mut gpui_kit::VisualTestContext| {
+                cx.run_until_parked();
+                let actions = cx.debug_bounds("unpair-actions").unwrap();
+                cx.simulate_click(point(actions.right() - px(20.), actions.center().y), Modifiers::none());
+                cx.run_until_parked();
+            };
+            let other = PairingStore::new(path.clone());
+            let saved = if replace {
+                let mut next = twins().hosts[1].clone();
+                next.auth_token = "new".into();
+                other.upsert_host(next, &twins()).unwrap()
+            } else {
+                other.remove_host("idle", &twins()).unwrap()
+            };
+            confirm(cx);
+            view.read_with(cx, |p, _| {
+                let dialog = p.dialog.as_ref().unwrap();
+                assert!(p.data == saved && p.store.load() == saved);
+                assert!(dialog.error == Some(if replace { super::UnpairError::Changed } else { super::UnpairError::Save }));
+                // Without its namesake it no longer needs a number.
+                assert_eq!(dialog.label, if replace { "#2 · Twin" } else { "Twin" });
+            });
+            confirm(cx);
+            view.read_with(cx, |p, _| {
+                assert_eq!(p.dialog.is_some(), replace);
+                assert!(p.store.load().hosts == if replace { saved.hosts } else { Vec::new() });
+            });
+        }
     }
 }

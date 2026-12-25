@@ -243,6 +243,8 @@ fn a_close_that_could_not_be_saved_survives_a_reconnect() {
         c.set_clipboard_sync("host", false);
         c.disconnect_host();
         assert!(!c.store_data.hosts[0].clipboard_enabled, "forgot the close");
+        assert_eq!(c.notices[0].message, tr::clipboard_off_unsaved());
+        assert_eq!(c.session_toast.as_ref().unwrap().message, tr::clipboard_off_unsaved());
         writable(true);
 
         // Saving anything else reads the old file again.
@@ -262,6 +264,79 @@ fn a_close_that_could_not_be_saved_survives_a_reconnect() {
         assert!(!saved(), "the later save left it out");
         c.set_clipboard_sync("host", true);
         assert!(saved() && c.pairing_store.load().hosts[0].clipboard_enabled);
+    });
+}
+
+#[test]
+fn a_close_that_met_a_busy_file_survives_a_reconnect() {
+    offline(|c, cx, net| {
+        let path = c.pairing_store.path().to_owned();
+        let saved = || PairingStore::new(path.clone()).load();
+        let other = PairingStore::new(path.clone());
+        c.retry_host_connection();
+        let (mut link, _) = net.accept(c, cx, Host::new(), 120_000);
+        link.take_control();
+
+        // Another client is saving at this moment.
+        let busy = other.lock().unwrap();
+        c.set_clipboard_sync("host", false);
+        assert_eq!(link.next(), off());
+        assert!(!c.clipboard_state.is_on() && !c.access.lease.permitted());
+        assert_eq!(c.session_toast.as_ref().unwrap().message, tr::clipboard_off_unsaved());
+        c.disconnect_host();
+
+        // It is still at it when the connection comes back.
+        c.retry_host_connection();
+        let (mut link, welcome) = net.accept(c, cx, Host::new(), 120_000);
+        assert!(welcome.clipboard_enabled && saved().hosts[0].clipboard_enabled);
+        assert_eq!(link.take_control_in_silence("busy file")[0], off());
+        assert!(!c.clipboard_state.is_on() && c.pairing_store.has_unsaved_off("host"));
+        c.disconnect_host();
+        drop(busy);
+
+        // The next connection saves it, next to what the other client did.
+        let mut extra = c.store_data.hosts[0].clone();
+        extra.host_id = "other".into();
+        extra.clipboard_enabled = true;
+        other.upsert_host(extra, &other.load()).unwrap();
+        c.retry_host_connection();
+        let (mut link, _) = net.accept(c, cx, Host::new(), 120_000);
+        assert_eq!(link.take_control_in_silence("saved late")[0], off());
+        let on: Vec<_> = saved().hosts.iter().map(|h| h.clipboard_enabled).collect();
+        assert!(on == [false, true] && !c.pairing_store.has_unsaved_off("host"));
+
+        // The list here is older than the file, which no longer matters.
+        c.set_clipboard_sync("host", true);
+        assert!(saved().hosts[0].clipboard_enabled && c.store_data == saved());
+
+        // A replaced pairing is not changed. It stays off here all the same.
+        let mut replacement = c.store_data.hosts[0].clone();
+        replacement.auth_token = "replacement".into();
+        other.upsert_host(replacement.clone(), &other.load()).unwrap();
+        c.set_clipboard_sync("host", false);
+        assert_eq!(c.notices[0].message, tr::clipboard_off_unsaved());
+        assert!(saved().hosts[0] == replacement);
+        assert_eq!(c.store_data.hosts[0].auth_token, "replacement");
+        assert!(!c.clipboard_state.is_on() && !c.store_data.hosts[0].clipboard_enabled);
+    });
+}
+
+#[test]
+fn a_failed_unpair_reads_the_list_again() {
+    offline(|c, cx, _| {
+        let other = PairingStore::new(c.pairing_store.path().to_owned());
+        let mut extra = c.store_data.hosts[0].clone();
+        extra.host_id = "other".into();
+        other.upsert_host(extra, &other.load()).unwrap();
+        assert!(c.remove_host("host", cx).is_err());
+        // Nothing but the list changed. The user may now confirm once more.
+        assert!(c.store_data == other.load() && c.is_session_open());
+        assert_eq!(c.selected_host_id.as_deref(), Some("host"));
+        c.remove_host("host", cx).unwrap();
+        assert_eq!(other.load().hosts.len(), 1);
+        assert_eq!(c.selected_host_id.as_deref(), Some("other"));
+        // The settings of a device that another client added have to exist.
+        c.profile(crate::ui::preferences::Surface::Settings);
     });
 }
 
@@ -287,7 +362,7 @@ fn a_save_settles_only_the_closes_that_it_wrote() {
     write(vec![host("a", true), host("b", true)]);
     lock(0o500);
     for id in ["a", "b"] {
-        assert!(store.update_host_settings(&host(id, false), &store.load()).is_err());
+        assert!(store.set_clipboard(&host(id, true), false).is_err());
     }
     lock(0o700);
     assert_eq!(on(&store), [("a".into(), false), ("b".into(), false)]);
@@ -300,20 +375,20 @@ fn a_save_settles_only_the_closes_that_it_wrote() {
 
     // A save that could not reach `a` does not settle it.
     lock(0o500);
-    assert!(store.update_host_settings(&host("a", false), &store.load()).is_err());
+    assert!(store.set_clipboard(&host("a", true), false).is_err());
     lock(0o700);
     write(vec![host("b", true)]);
-    store.update_host_settings(&host("b", false), &store.load()).unwrap();
+    store.set_clipboard(&host("b", true), false).unwrap();
     write(vec![host("a", true), host("b", true)]);
     assert_eq!(on(&store), [("a".into(), false), ("b".into(), true)]);
 
     // Turning it on again counts once that is saved.
-    store.update_host_settings(&host("a", true), &store.load()).unwrap();
+    store.set_clipboard(&host("a", true), true).unwrap();
     assert_eq!(on(&store), [("a".into(), true), ("b".into(), true)]);
 
     // A removed device takes its unsaved close along, once it is really gone.
     lock(0o500);
-    assert!(store.update_host_settings(&host("a", false), &store.load()).is_err());
+    assert!(store.set_clipboard(&host("a", true), false).is_err());
     assert!(store.remove_host("a", &store.load()).is_err());
     lock(0o700);
     assert_eq!(on(&store), [("a".into(), false), ("b".into(), true)]);

@@ -1891,6 +1891,9 @@ impl MainWindowView {
                                             cx,
                                         )),
                                 )
+                                .when(ctrl.clipboard_off_unsaved(&host.host_id), |card| {
+                                    card.child(setting_hint(tr::clipboard_off_unsaved()))
+                                })
                                 .child(
                                     div()
                                         .pt(px(10.))
@@ -2459,6 +2462,9 @@ impl MainWindowView {
                 UnpairDialog::finish(&mut view.unpair, target, current, || {
                     view.controller.update(cx, |ctrl, cx| ctrl.remove_host(&target.host_id, cx))
                 });
+                if let Some(dialog) = &mut view.unpair {
+                    dialog.refresh(&view.controller.read(cx).store_data.hosts);
+                }
                 cx.notify();
             },
         ))

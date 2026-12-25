@@ -200,6 +200,8 @@ CASES = {
     **{name: ("deskpane_gpui", IMAGES + "media::connection::" + name, 1) for name in (
         "reconnecting_repeats_a_local_close_before_control",
         "a_close_that_could_not_be_saved_survives_a_reconnect",
+        "a_close_that_met_a_busy_file_survives_a_reconnect",
+        "a_failed_unpair_reads_the_list_again",
         "a_late_failure_ends_only_the_connection_it_came_from",
         "a_save_settles_only_the_closes_that_it_wrote",
     )},
