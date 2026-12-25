@@ -384,7 +384,7 @@ impl DesktopBackend for WindowsDesktopBackend {
             return Ok(None);
         }
         // The clipboard is only open while bytes are copied.
-        let Some(raw) = read_win32_clipboard_image()? else {
+        let Some(raw) = read_copied_image()? else {
             return Ok(None);
         };
         clipboard_image_win32::decode_raw_image(raw)
@@ -998,10 +998,10 @@ impl OpenClipboardGuard {
     }
 
     /// For reading. Another program may hold the clipboard for a moment.
-    fn read() -> Result<Self, String> {
-        for attempt in 0..5 {
+    fn read(attempts: u32, pause_ms: u32) -> Result<Self, String> {
+        for attempt in 0..attempts {
             if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(4));
+                std::thread::sleep(Duration::from_millis(pause_ms.into()));
             }
             if let Some(open) = Self::try_read() {
                 return Ok(open);
@@ -1082,10 +1082,23 @@ pub fn clipboard_sequence() -> u32 {
 /// Copies the preferred image representation off the clipboard. Decoding
 /// happens later, away from the clipboard lock.
 pub fn read_win32_clipboard_image() -> Result<Option<clipboard_image_win32::RawImage>, String> {
+    read_image_within(5, 4)
+}
+
+/// For a worker that hears of a copy only once. Another program can take a
+/// while over a large image, so this waits as long as the listener for text.
+fn read_copied_image() -> Result<Option<clipboard_image_win32::RawImage>, String> {
+    read_image_within(COPY_RETRIES + 1, COPY_RETRY_MS)
+}
+
+fn read_image_within(
+    attempts: u32,
+    pause_ms: u32,
+) -> Result<Option<clipboard_image_win32::RawImage>, String> {
     if !win32_clipboard_offers_image() {
         return Ok(None);
     }
-    let _open = OpenClipboardGuard::read()?;
+    let _open = OpenClipboardGuard::read(attempts, pause_ms)?;
     Ok(clipboard_image_win32::take_raw_image(
         &Win32ClipboardFormats,
         &png_clipboard_formats(),
@@ -2513,6 +2526,21 @@ pub(crate) mod busy_clipboard_station_tests {
         assert!(Selection::new(sequence).unwrap().read_image(|| true).is_none());
         assert!(rival.close(), "closed under the other program");
         assert!(Selection::new(sequence).unwrap().read_image(|| true).is_some());
+        // Nothing announces the image again, so they wait as long as for text.
+        for relayed in [false, true] {
+            let rival = Rival::open(desktop);
+            let closing = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                rival.close()
+            });
+            let found = if relayed {
+                Selection::new(sequence).unwrap().read_image(|| true).is_some()
+            } else {
+                read_copied_image().is_ok_and(|image| image.is_some())
+            };
+            assert!(found, "image lost, relayed: {relayed}");
+            assert!(closing.join().unwrap(), "closed under the other program");
+        }
 
         // A program that never lets go is not asked for ever.
         set_win32_clipboard_text("held").unwrap();

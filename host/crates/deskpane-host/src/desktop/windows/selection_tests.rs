@@ -151,6 +151,7 @@ fn every_open_attempt_and_locked_read_needs_the_same_live_grant_and_stamp() {
         let opens = Cell::new(0);
         let reads = Cell::new(0);
         let sample = selection.sample(
+            5,
             || if current.get() { 7 } else { 0 },
             || {
                 opens.set(opens.get() + 1);

@@ -168,12 +168,13 @@ impl Selection {
     // must not take the lock away from a newer selection, even briefly.
     pub(super) fn sample<G, T>(
         self,
+        attempts: u32,
         current: impl Fn() -> u32,
         mut open: impl FnMut() -> Option<G>,
         pause: impl Fn(),
         read: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
-        for attempt in 0..5 {
+        for attempt in 0..attempts {
             if attempt != 0 {
                 pause();
             }
@@ -193,10 +194,17 @@ impl Selection {
         authorized: impl Fn() -> bool,
         read: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
+        // Busy text is reported again. An image is not, and another program
+        // can take a while over a large one.
+        let (attempts, pause_ms) = match kind {
+            Kind::Image => (super::COPY_RETRIES + 1, super::COPY_RETRY_MS),
+            Kind::Text => (5, 4),
+        };
         self.sample(
+            attempts,
             || if authorized() { Self::current(kind) } else { 0 },
             OpenClipboardGuard::try_read,
-            || std::thread::sleep(std::time::Duration::from_millis(4)),
+            || std::thread::sleep(std::time::Duration::from_millis(pause_ms.into())),
             read,
         )
     }
