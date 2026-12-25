@@ -45,6 +45,33 @@ fn navigation_buttons<V: 'static>(
 const TITLEBAR_HEIGHT: f64 = 44.0;
 const HUD_WIDTH: f64 = 340.0;
 const HUD_MARGIN: f64 = 16.0;
+const BANNER_TOP: f32 = 16.0;
+const BANNER_HEIGHT: f32 = 36.0;
+
+/// Centers a connection or notice capsule at the top of the canvas.
+fn top_banner(capsule: Div) -> Div {
+    div()
+        .absolute()
+        .top(px(BANNER_TOP))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            capsule
+                .h(px(BANNER_HEIGHT))
+                .px(px(14.0))
+                .rounded(px(18.0))
+                .bg(tokens::hud_bg())
+                .border_1()
+                .border_color(tokens::hud_border())
+                .text_color(rgb(0xF4F4F5))
+                .text_size(px(13.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0)),
+        )
+}
 
 // Keep the backdrop in place through mouse-up. A press inside the occluding
 // panel (including a slider drag) never arms a click on the backdrop.
@@ -82,6 +109,54 @@ fn hud_layer<V: 'static>(
         .child(panel.absolute().occlude())
 }
 mod corner;
+mod stats_overlay;
+
+const FILE_DROP_GROUP: &str = "session-canvas";
+
+/// Accepts files from this computer. GPUI reports their drag as a pressed mouse,
+/// which must not reach `on_move` and become remote input.
+fn accept_files<V: 'static>(
+    canvas: Stateful<Div>,
+    cx: &Context<V>,
+    on_move: fn(&mut V, &MouseMoveEvent, &mut Window, &mut Context<V>),
+    accept: fn(&mut V, Vec<std::path::PathBuf>, &mut Context<V>),
+) -> Stateful<Div> {
+    let canvas = canvas.on_mouse_move(cx.listener(move |view, ev, window, cx| {
+        if !cx.has_active_drag() {
+            on_move(view, ev, window, cx);
+        }
+    }));
+    canvas.on_drop(cx.listener(move |view, files: &ExternalPaths, _, cx| {
+        accept(view, files.paths().to_vec(), cx);
+    }))
+}
+
+/// Explains the drop while files are over the picture.
+fn file_drop_hint(content: impl IntoElement) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .border_2()
+        .border_color(rgb(tokens::PRIMARY))
+        .bg(rgba(0x00000080))
+        .flex()
+        .items_center()
+        .justify_center()
+        .invisible()
+        // GPUI tests the drag only for elements with a hitbox. A group adds one.
+        .group("file-drop-hint")
+        .group_drag_over::<ExternalPaths>(FILE_DROP_GROUP, |s| s.visible())
+        .child(
+            div()
+                .px(px(18.0))
+                .py(px(10.0))
+                .rounded(px(18.0))
+                .bg(tokens::hud_bg())
+                .text_color(rgb(0xF4F4F5))
+                .text_size(px(14.0))
+                .child(content),
+        )
+}
 
 pub struct SessionWindowView {
     controller: Entity<AppController>,
@@ -90,6 +165,7 @@ pub struct SessionWindowView {
     audio_volume_slider: Entity<SliderState>,
     canvas_size: SizeF,
     corner: corner::Corner,
+    stats_cache: stats_overlay::StatsOverlayCache,
     saved_hud: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -281,6 +357,7 @@ impl SessionWindowView {
             audio_volume_slider,
             canvas_size,
             corner: Default::default(),
+            stats_cache: Default::default(),
             saved_hud,
             _subscriptions: vec![
                 language_sub,
@@ -842,7 +919,7 @@ impl SessionWindowView {
                     "ayuv" => "AYUV",
                     _ => return None,
                 };
-                if !matches!(backend, "MFT-HW" | "MFT-SW" | "NVENC" | "INTEL-QSV") {
+                if !matches!(backend, "MFT-HW" | "MFT-SW" | "NVENC" | "AMF" | "INTEL-QSV") {
                     return None;
                 }
                 let label = format!("{backend} · {format}");
@@ -1823,28 +1900,12 @@ impl SessionWindowView {
                     ),
             )
             .when(network_selected, |hud| {
-                hud.child(
-                    div()
-                        .h(px(30.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(tr::show_stats())
-                        .child(
-                            Switch::new("hud-stats")
-                                .accessibility_label(tr::show_stats())
-                                .checked(ctrl.show_stats)
-                                .color(rgb(0x3B82F6))
-                                .on_change(cx.listener(|this, checked, _, cx| {
-                                    this.controller.update(cx, |ctrl, cx| {
-                                        ctrl.edit_profile(Surface::Session, |p| {
-                                            p.show_stats = *checked
-                                        });
-                                        cx.notify();
-                                    });
-                                })),
-                        ),
-                )
+                let profile = ctrl.profile(Surface::Session);
+                hud.child(stats_overlay::render_controls(
+                    profile.stats_mode(),
+                    profile.stats_position(),
+                    cx,
+                ))
             })
             .when(
                 ctrl.effective_control_state() == ControlState::Controlling,
@@ -2019,14 +2080,36 @@ impl Render for SessionWindowView {
             .session_host()
             .map(|h| h.host_name.clone())
             .unwrap_or_else(|| "Host".to_string());
+        let drop_hint = if ctrl.session_host().is_some() {
+            tr::ft_drop_hint(&host_name)
+        } else {
+            tr::ft_drop_no_host().to_owned()
+        };
         let frame_pb = ctrl
             .current_frame
             .as_ref()
             .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
+        let video_size = frame_pb.as_ref().map(|(_, w, h)| (*w, *h));
         let network_selected = ctrl.is_network_video_selected();
         let network_active = ctrl.network_video_active();
         let holding = network_active && ctrl.stream.holding;
-        let stats = (ctrl.show_stats && network_active).then(|| ctrl.stream.overlay.clone());
+        let stats_profile = ctrl.profile(Surface::Session);
+        let stats_state = network_active
+            .then(|| stats_profile.stats_mode().detail())
+            .flatten()
+            .map(|detail| {
+                let mut snapshot = ctrl.stream.stats;
+                if !snapshot.sampled {
+                    snapshot.av_sync = ctrl.sync_snapshot;
+                    snapshot.route =
+                        crate::model::stats_overlay::StatsRoute::from_path(ctrl.stream.metrics.path);
+                    snapshot.rtt_ms = match ctrl.host_link() {
+                        HostLink::Connected { quality, .. } => quality.rtt_ms,
+                        _ => None,
+                    };
+                }
+                (snapshot, detail, stats_profile.stats_position())
+            });
         if network_active && let Some(f) = &ctrl.current_frame {
             ctrl.stream.observe(
                 crate::bridge::display::frame_id(&f.pixel_buffer),
@@ -2140,6 +2223,7 @@ impl Render for SessionWindowView {
             // Main Video Canvas Surface
             .child(
                 div()
+                    .group(FILE_DROP_GROUP)
                     .relative()
                     .flex_1()
                     .w_full()
@@ -2205,7 +2289,6 @@ impl Render for SessionWindowView {
                             .id("session-input")
                             .absolute()
                             .inset_0()
-                            .on_mouse_move(cx.listener(Self::handle_canvas_mouse_move))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(Self::handle_canvas_mouse_down),
@@ -2236,8 +2319,47 @@ impl Render for SessionWindowView {
                                     Self::handle_canvas_mouse_down, Self::handle_canvas_mouse_up);
                                 canvas
                             })
-                            .on_scroll(cx.listener(Self::handle_canvas_scroll)),
+                            .on_scroll(cx.listener(Self::handle_canvas_scroll))
+                            .map(|canvas| {
+                                accept_files(canvas, cx, Self::handle_canvas_mouse_move, |this, paths, cx| {
+                                    this.controller.update(cx, |ctrl, cx| {
+                                        ctrl.drop_files_on_desktop(paths, cx);
+                                    });
+                                })
+                            }),
                     )
+                    // Below the session hints, so they always stay readable.
+                    .when_some(stats_state, |canvas, (snapshot, detail, position)| {
+                        let titlebar_offset = if titlebar_visible {
+                            TITLEBAR_HEIGHT
+                        } else {
+                            0.0
+                        };
+                        let top_banner_bottom = stats_overlay::banner_bottom(
+                            position,
+                            detail,
+                            toast.is_some() || host_connecting,
+                            holding,
+                        );
+                        let obstacle = is_fs.then(|| self.corner.occupied_bounds());
+                        canvas.children(stats_overlay::render_overlay(
+                            stats_overlay::OverlayRenderArgs {
+                                snapshot: &snapshot,
+                                detail,
+                                position,
+                                canvas_size: self.canvas_size,
+                                video_size,
+                                scale_mode,
+                                titlebar_offset,
+                                is_fullscreen: is_fs,
+                                top_banner_bottom,
+                                obstacle,
+                            },
+                            &mut self.stats_cache,
+                            window,
+                        ))
+                    })
+                    .child(file_drop_hint(drop_hint))
                     .when(holding, |canvas| {
                         canvas.child(
                             div()
@@ -2255,31 +2377,11 @@ impl Render for SessionWindowView {
                     })
                     // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)
                     .when(host_connecting && toast.is_none(), |canvas| {
-                        canvas.child(
+                        canvas.child(top_banner(
                             div()
-                                .absolute()
-                                .top(px(16.0))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .h(px(36.0))
-                                        .px(px(14.0))
-                                        .rounded(px(18.0))
-                                        .bg(tokens::hud_bg())
-                                        .border_1()
-                                        .border_color(tokens::hud_border())
-                                        .text_color(rgb(0xF4F4F5))
-                                        .text_size(px(13.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
-                                        .child(tr::connecting_name(&host_name)),
-                                ),
-                        )
+                                .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
+                                .child(tr::connecting_name(&host_name)),
+                        ))
                     })
                     // 3b. Lightweight disconnect / error toast with Retry (visible EVEN in fullscreen!)
                     .when_some(toast, |canvas, notice| {
@@ -2289,79 +2391,44 @@ impl Render for SessionWindowView {
                             NoticeLevel::Success => tokens::SUCCESS,
                             NoticeLevel::Info => tokens::PRIMARY,
                         };
-                        canvas.child(
+                        canvas.child(top_banner(
                             div()
-                                .absolute()
-                                .top(px(16.0))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
+                                .child(status_dot(accent, 7.0))
+                                .child(notice.message)
+                                .when(host_disconnected_error, |pill| {
+                                    pill.child(
+                                        div()
+                                            .id("toast-btn-reconnect")
+                                            .px(px(10.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(tokens::PRIMARY))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.controller.update(cx, |ctrl, cx| {
+                                                    ctrl.retry_host_connection();
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(tr::retry()),
+                                    )
+                                })
                                 .child(
                                     div()
-                                        .h(px(36.0))
-                                        .px(px(14.0))
-                                        .rounded(px(18.0))
-                                        .bg(tokens::hud_bg())
-                                        .border_1()
-                                        .border_color(tokens::hud_border())
-                                        .text_color(rgb(0xF4F4F5))
-                                        .text_size(px(13.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(status_dot(accent, 7.0))
-                                        .child(notice.message)
-                                        .when(host_disconnected_error, |pill| {
-                                            pill.child(
-                                                div()
-                                                    .id("toast-btn-reconnect")
-                                                    .px(px(10.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(tokens::PRIMARY))
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.controller.update(cx, |ctrl, cx| {
-                                                            ctrl.retry_host_connection();
-                                                            cx.notify();
-                                                        });
-                                                    }))
-                                                    .child(tr::retry()),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id("toast-btn-dismiss")
-                                                .cursor_pointer()
-                                                .text_color(rgb(0xA1A1AA))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.controller.update(cx, |ctrl, cx| {
-                                                        ctrl.session_toast = None;
-                                                        cx.notify();
-                                                    });
-                                                }))
-                                                .child(Icon::new(LucideIcon::X).size(px(14.0))),
-                                        ),
+                                        .id("toast-btn-dismiss")
+                                        .cursor_pointer()
+                                        .text_color(rgb(0xA1A1AA))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.session_toast = None;
+                                                cx.notify();
+                                            });
+                                        }))
+                                        .child(Icon::new(LucideIcon::X).size(px(14.0))),
                                 ),
-                        )
-                    })
-                    .when_some(stats, |canvas, text| {
-                        canvas.child(
-                            div()
-                                .absolute()
-                                .left(px(14.))
-                                .top(px(14.))
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(px(8.))
-                                .bg(rgba(0x101014D9))
-                                .text_color(rgb(0xFAFAFA))
-                                .text_size(px(12.))
-                                .child(text),
-                        )
+                        ))
                     })
                     // 5. Release Hint Capsule (bottom: 64px, 3s after entering Controlling, spec §8)
                     .when(show_release_hint, |canvas| {

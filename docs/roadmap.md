@@ -12,10 +12,11 @@ Plans are not promises. There are no release dates, and order and scope may chan
 | Scenes | Windows Hosts recognize office, games and media and adjust the stream. A scene can be remembered per application | Detection on Linux Hosts |
 | Independent terminal | Available on Windows and Linux Hosts, survives reconnects, needs separate permission. See [Independent Terminal](terminal.md) | A Linux service managed by systemd |
 | Linux Host | Runs without a desktop. KDE Wayland screen sharing is experimental and uses software encoding. Sharing can start on demand, and the system can restore an earlier consent. See [Linux Host](linux-host.md) | Hardware encoding, X11, single windows, verification with a real SteamOS display |
-| Clipboard | Bidirectional plain-text sync with Windows Hosts | Images, rich text, files, Linux Hosts. Verification of the Windows client with the real system clipboard |
+| Clipboard | Bidirectional plain-text sync with Windows Hosts and [image sync](windows-client.md#image-clipboard) with foreground Windows Hosts. Experimental bidirectional plain-text and PNG sync with an authorized [Linux Portal Host](linux-host.md) | Service-mode images, rich text, files. Verification on physical Linux desktops. Verification of the Windows client with the real system clipboard |
 | Several clients | A Host accepts only one control session at a time. Terminals can run alongside it | Read-only viewing and takeover |
 | Virtual display | Windows Hosts with the system service add a dedicated display in the signed-in session on request, using a driver downloaded on demand. See [Virtual Display](virtual-display.md) | Verification on a real computer, macOS and Linux Hosts |
-| Remote applications, local MCP, file transfer, independent remote sessions | Not implemented | See below |
+| File transfer | Upload and download with separate permission, conflict handling, resume and verification. Local files can also be dropped on a remote folder or the remote desktop. See [File Transfer](file-transfer.md) | Dragging remote files to this computer. Verification of drops on a live remote desktop and on real Windows and Linux desktops |
+| Remote applications, local MCP, independent remote sessions | Not implemented | See below |
 
 P0 to P5 below are suggested implementation phases. The terminal and headless Linux Host of P1 and the KDE screen sharing of P5 have partly been implemented ahead of time. The rules of P0 for several sessions and control are still to be implemented.
 M1, M2 and M4 in code comments and error messages are early numbers for full-screen video, system audio and single-window capture.
@@ -131,7 +132,7 @@ Record the combinations of distribution, desktop environment, graphics card and 
 
 ## File Transfer, Drag and Drop, Virtual Desktops and Clipboard
 
-The following requirements build on the [session and permission design of P0](#p0-design-and-target-experience). They are not scheduled and do not change the order of P0–P5 or the acceptance scope of P0. Except for the current state of the clipboard, everything below is a plan.
+The following requirements build on the [session and permission design of P0](#p0-design-and-target-experience). They are not scheduled and do not change the order of P0–P5 or the acceptance scope of P0. Except for the current state of the clipboard and of drag and drop, everything below is a plan or the original scope.
 
 ### Bidirectional File Transfer
 
@@ -143,6 +144,8 @@ Write to a temporary file first. After a disconnect, authenticate again and comp
 After an interruption and reconnect, only missing or damaged blocks are sent again, and the final digests match on both sides. Then change the source file, damage a block or withdraw permission, and confirm that different versions are never spliced together, damaged files are never published and nothing is resumed without permission.
 
 ### Bidirectional Drag and Drop
+
+**Available so far.** Local files can be dropped on the remote desktop, which asks for a remote folder first, or on the remote file list. See [Drag and Drop](file-transfer.md#drag-and-drop). Still open: finding the folder or window under the pointer on the Host, dragging remote files to this computer, and single windows.
 
 **Dependencies and suggested scope.** Reuses the sessions, authorization, progress and conflict handling of file transfer. Connect the system drag and drop interfaces of Finder and the remote desktop first, and determine the target from display, scaling and drop point. Copying is the default and keeps the source files.
 Drag and drop for single windows later depends on the window ownership and input targeting of P3. If the target does not accept files or cannot be confirmed, cancel the drop and explain why.
@@ -173,17 +176,19 @@ A remote disconnect does not affect the local side. The original identity return
 
 #### Current State
 
-Unicode plain text, including Chinese, emoji and line breaks, can be synced in both directions between Mac or Windows clients and Windows Hosts. Linux Hosts do not support it.
+Unicode plain text, including Chinese, emoji and line breaks, can be synced in both directions between Mac, Windows or [Linux clients](linux-client.md#clipboard) and Windows Hosts.
+
+Linux clients can sync plain text and PNG on X11 with XFixes or on Wayland with data control. The experimental [Linux Portal Host](linux-host.md) requires local consent (`--share-input --share-clipboard`), control and active video on an unlocked KDE Wayland desktop with data control. X11 Hosts and headless sessions do not offer sync. PNG requires negotiated image support and a current image grant.
 
 - **Switches.** The client saves the setting per device. It can be changed in the device settings or the control center of a session. New pairings have it on by default. The Windows service also has a master switch on the Host.
-- **When it syncs.** A connected control session is required. Only content that is new after connecting or enabling is synced. Existing content is not sent. Terminal sessions do not take part.
+- **When it syncs.** A connected control session is required. Copy again after connecting or enabling sync. Turning sync off cannot recall content already sent. Terminal sessions do not take part.
 - **When it is unavailable.** In service mode there is no sync while the tray has quit, the screen is locked or the UAC secure desktop is active.
-- **Limits.** One text may have at most 65,536 bytes of UTF-8. Longer texts are skipped. The paste shortcut does not wait for the write to be confirmed, so pasting immediately after copying may produce the old content. The client does not show whether the other side wrote the text successfully.
+- **Limits.** One text may have at most 65,536 bytes of UTF-8. Longer texts are skipped. For image limits and paste confirmation, see [Image clipboard](windows-client.md#image-clipboard).
 
 #### Suggested Extensions and Acceptance
 
-**Dependencies and suggested scope.** Depends on session authorization, graphical input control and capability negotiation of P0. First distinguish between enabled, written and refused, wait for the matching update to be written before pasting, and tell the user about failures and timeouts. Only one graphical session explicitly chosen by the current controller may sync in both directions. On switching the target, takeover or revocation, stop the old subscription and drop old updates in flight. The new target gets a new baseline. Read-only sessions and terminals do not subscribe automatically.
-Later, negotiate formats and size limits for images and rich text separately and keep an optional fallback to plain text. Copying files only passes authorized file references. Pasting reuses the file transfer session with its conflict handling, progress and cancellation.
+**Dependencies and suggested scope.** Depends on session authorization, graphical input control and capability negotiation of P0. Only one graphical session explicitly chosen by the current controller may sync in both directions. On switching the target, takeover or revocation, stop the old subscription and drop old updates in flight. The new target gets a new baseline. Read-only sessions and terminals do not subscribe automatically.
+Later, negotiate rich text formats and size limits and keep an optional fallback to plain text. Copying files only passes authorized file references. Pasting reuses the file transfer session with its conflict handling, progress and cancellation.
 
 **Acceptance.** Copy Chinese, emoji and multi-line text on both sides and confirm that each is written once without an echo. Paste immediately after a simulated delay, and the old value must not appear. Test 65,536 and 65,537 bytes, disabled sync, refused writes and reconnecting, and confirm that nothing is silently truncated and old content does not flow back.
 Simulate A in control and B read-only, then let B take over while an update from A arrives late. Confirm that the read-only side neither sends nor receives and that content from before the takeover does not enter the new session. After the extension, check image pixels, rich text styles and the fallback result in both directions. If pasting is cancelled after copying files, no partial files appear in the target directory.

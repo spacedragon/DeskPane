@@ -4,12 +4,15 @@ use deskpane_i18n as tr;
 use super::*;
 use crate::model::store::{CaptureInput, DevicePreferences};
 
+// Matches TestPatternVideoSource.deviceId in DeskPaneCore.
+const TEST_PATTERN_ID: &str = "deskpane-test-pattern-nv12";
+
 impl AppController {
     pub(in crate::ui) fn selected_is_live(&self) -> bool {
         self.selected_host_id == self.media_host_id
     }
 
-    fn profile_id(&self, surface: Surface) -> Option<&str> {
+    pub(in crate::ui) fn profile_id(&self, surface: Surface) -> Option<&str> {
         match surface {
             Surface::Settings => self.selected_host_id.as_deref(),
             Surface::Session => self.media_host_id.as_deref(),
@@ -50,7 +53,6 @@ impl AppController {
             ScaleMode::FitWindow
         };
         self.brightness = p.brightness_percent.clamp(20, 100) as f32 / 100.;
-        self.show_stats = p.show_stats;
         self.cursor_state.hide_local_cursor_enabled = p.hide_cursor;
         self.forward_system_shortcuts = p.forward_shortcuts;
         self.relative_mouse_mode = p.relative_mouse;
@@ -108,16 +110,13 @@ impl AppController {
     }
 
     fn standby_router(&self, source_override: Option<String>) -> VideoSourceRouter {
-        VideoSourceRouter::new(
+        let network_host = self.selected_host()
+            .is_some_and(|h| transport_kind_for_host(h) == TransportKind::Iroh);
+        route_inputs(
             self.profile(Surface::Settings).source.clone(),
             source_override,
-            self.selected_host()
-                .is_some_and(|h| transport_kind_for_host(h) == TransportKind::Iroh),
-            &self
-                .video_devices
-                .iter()
-                .map(|d| (d.id.as_str(), d.is_external, d.is_test_pattern))
-                .collect::<Vec<_>>(),
+            network_host,
+            &self.video_devices,
         )
     }
 
@@ -132,6 +131,9 @@ impl AppController {
         let VideoSourcePreference::LocalDevice { device_id } = router.preference else {
             return None;
         };
+        if device_id == TEST_PATTERN_ID {
+            return None;
+        }
         let profile = self.profile(surface);
         let name = profile
             .capture_name
@@ -147,8 +149,8 @@ impl AppController {
                 return;
             };
             let name = dev.name.clone();
-            let is_card = dev.is_external;
-            self.edit_profile(surface, |p| p.choose_source(Some((id, &name, is_card))));
+            let remember_input = !dev.is_test_pattern;
+            self.edit_profile(surface, |p| p.choose_source(Some((id, &name, remember_input))));
         } else {
             if !self.video_availability(surface).is_selectable() {
                 return;
@@ -239,5 +241,54 @@ impl AppController {
         };
         self.audio_snapshot = self.bridge.audio_snapshot();
         self.sync_native_control_hooks();
+    }
+}
+
+fn route_inputs(
+    mut source: VideoSourcePreference,
+    mut source_override: Option<String>,
+    network_host: bool,
+    devices: &[VideoDeviceInfo],
+) -> VideoSourceRouter {
+    // A hidden test source must never select the first real camera instead.
+    if !devices.iter().any(|d| d.is_test_pattern) {
+        if matches!(source_override.as_deref(), Some("test" | "test4k")) {
+            source_override = None;
+            source = VideoSourcePreference::LocalDevice { device_id: TEST_PATTERN_ID.into() };
+        }
+        if network_host
+            && matches!(&source, VideoSourcePreference::LocalDevice { device_id } if device_id == TEST_PATTERN_ID)
+        {
+            source = VideoSourcePreference::NetworkIroh;
+        }
+    }
+    let devices: Vec<_> = devices.iter()
+        .map(|d| (d.id.as_str(), d.is_external, d.is_test_pattern))
+        .collect();
+    VideoSourceRouter::new(source, source_override, network_host, &devices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NETWORK_VIDEO_DEVICE_ID, TEST_PATTERN_ID, VideoDeviceInfo, VideoSourcePreference, route_inputs};
+
+    #[test]
+    fn hidden_pattern_does_not_open_a_camera_or_block_network_video() {
+        let mut inputs = vec![VideoDeviceInfo { id: "camera".into(), ..Default::default() }];
+        let saved = VideoSourcePreference::LocalDevice { device_id: TEST_PATTERN_ID.into() };
+        for arg in [None, Some("test".to_owned()), Some("test4k".to_owned())] {
+            let local = route_inputs(saved.clone(), arg.clone(), false, &inputs);
+            assert!(local.active_video_device_id.is_none());
+            let host = route_inputs(saved.clone(), arg, true, &inputs);
+            assert_eq!(host.active_video_device_id.as_deref(), Some(NETWORK_VIDEO_DEVICE_ID));
+        }
+        inputs.push(VideoDeviceInfo {
+            id: TEST_PATTERN_ID.into(),
+            is_test_pattern: true,
+            ..Default::default()
+        });
+        let explicit = route_inputs(VideoSourcePreference::NetworkIroh, Some("test".into()), true, &inputs);
+        assert_eq!(explicit.active_video_device_id.as_deref(), Some(TEST_PATTERN_ID));
+        assert_eq!(route_inputs(saved, None, false, &inputs).active_video_device_id.as_deref(), Some(TEST_PATTERN_ID));
     }
 }

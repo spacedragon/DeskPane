@@ -275,6 +275,25 @@ jobs:
           --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
           ${{ matrix.skip }}
 
+      # Moves the real pointer from Finder to the transfer window. The runner's
+      # desktop is disposable. Never set this variable on a computer in use.
+      - name: Drag a file from Finder
+        if: runner.os == 'macOS'
+        working-directory: client-gpui
+        env:
+          DESKPANE_ISOLATED_DESKTOP: "1"
+          DESKPANE_DRAG_SCREENSHOTS: ${{ runner.temp }}/finder-drag
+        run: cargo test --locked --test macos_finder_drag
+
+      - name: Keep the screenshots of a failed drag
+        if: failure() && runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: finder-drag-screenshots
+          path: ${{ runner.temp }}/finder-drag
+          if-no-files-found: ignore
+          retention-days: 7
+
       # Mesa's software Vulkan driver draws the window on a virtual X server.
       - name: Check that the window appears unless a headless variable is set
         if: runner.os == 'Linux'

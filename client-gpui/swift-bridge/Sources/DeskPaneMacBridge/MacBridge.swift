@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import AVFoundation
 import CoreAudio
@@ -5,7 +6,26 @@ import CoreMedia
 import CoreVideo
 import DeskPaneCore
 import Foundation
+import ImageIO
+import os
 import VideoToolbox
+
+// Integration binaries use the app library. Their opt-in is process-wide,
+// one-way, and happens before the first bridge, clipboard or codec operation.
+private let testProcess = OSAllocatedUnfairLock(initialState: false)
+
+@_cdecl("dp_mac_isolate_test_process")
+public func dp_mac_isolate_test_process() {
+    testProcess.withLock { $0 = true }
+}
+
+private var isolated: Bool {
+    #if DESKPANE_ISOLATED_TESTS
+    return true
+    #else
+    return testProcess.withLock { $0 }
+    #endif
+}
 
 // MARK: - C ABI Callback Signatures
 
@@ -266,8 +286,10 @@ private final class MacBridgeController {
     private let lock = NSLock()
     /// Per-stream video sources (`0` = primary display/capture card; `1..N` = M4 per-window streams).
     private var videoSources: [UInt16: VideoSource] = [:]
-    private let audioController = AudioPassthroughController(hostManagedPreferences: true)
-    private let networkAudioPlayer = NetworkAudioPlayer()
+    // A decoder has neither a capture controller nor a playback engine.
+    private let devicesEnabled: Bool
+    private let audioController: AudioPassthroughController?
+    private let networkAudioPlayer: NetworkAudioPlayer
     private let cursorHelper = MacCursorHelper()
 
     // Hot-plug & app focus observers
@@ -289,17 +311,22 @@ private final class MacBridgeController {
         frameCallback: DPFrameCallback,
         eventCallback: DPEventCallback?,
         keyCallback: DPKeyEventCallback?,
-        userData: UnsafeMutableRawPointer?
+        userData: UnsafeMutableRawPointer?,
+        devices: Bool
     ) {
+        self.devicesEnabled = devices
+        self.audioController = devices ? AudioPassthroughController(hostManagedPreferences: true) : nil
+        self.networkAudioPlayer = devices ? NetworkAudioPlayer() : NetworkAudioPlayer.decodeOnly()
         self.frameCallback = frameCallback
         self.eventCallback = eventCallback
         self.keyCallback = keyCallback
         self.userData = userData
 
-        self.audioController.onStateChange = { [weak self] _ in
+        guard let audioController else { return }
+        audioController.onStateChange = { [weak self] _ in
             self?.emitAudioSnapshot()
         }
-        self.audioController.onDevicesChange = { [weak self] _ in
+        audioController.onDevicesChange = { [weak self] _ in
             self?.emitAudioSnapshot()
         }
         self.networkAudioPlayer.onStateChange = { [weak self] in
@@ -338,6 +365,7 @@ private final class MacBridgeController {
         }
 
         networkAudioPlayer.stop()
+        guard let audioController else { return }
         audioController.shutdown()
         cursorHelper.forceRestoreImmediately()
         removeKeyMonitor()
@@ -346,13 +374,15 @@ private final class MacBridgeController {
     // MARK: - Video Discovery & Switching
 
     func listVideoDevicesJSON() -> String {
-        let latest = CaptureVideoSource.listDevices(includeTestPattern: true)
+        guard devicesEnabled else { return "[]" }
+        let latest = CaptureVideoSource.listDevices()
         let dtos = latest.map(VideoDeviceDTO.init)
         return encodeJSON(dtos) ?? "[]"
     }
 
     func selectVideoDevice(id: String?) -> Int32 {
-        let devices = CaptureVideoSource.listDevices(includeTestPattern: true)
+        guard devicesEnabled else { return -1 }
+        let devices = CaptureVideoSource.listDevices()
 
         let target: VideoDeviceDescriptor?
         if let id, !id.isEmpty {
@@ -383,7 +413,7 @@ private final class MacBridgeController {
         }
         prev?.stop()
         if streamId == 0 {
-            audioController.setActiveVideoDevice(nil)
+            audioController?.setActiveVideoDevice(nil)
         }
     }
 
@@ -406,7 +436,8 @@ private final class MacBridgeController {
         let netSource = NetworkVideoSource(
             streamId: streamId,
             codec: codec,
-            sourceName: displayName
+            sourceName: displayName,
+            softwareOnly: !devicesEnabled
         )
         netSource.onSignalStateChange = { [weak self] state in
             self?.emitVideoSignalState(state, streamId: streamId, device: descriptor)
@@ -425,7 +456,7 @@ private final class MacBridgeController {
         lock.unlock()
 
         if streamId == 0 {
-            audioController.setActiveVideoDevice(descriptor)
+            audioController?.setActiveVideoDevice(descriptor)
             emitAudioSnapshot()
         }
         netSource.start()
@@ -524,6 +555,7 @@ private final class MacBridgeController {
     }
 
     private func activateVideoDevice(_ device: VideoDeviceDescriptor, streamId: UInt16) {
+        guard devicesEnabled else { return }
         lock.lock()
         let prev = videoSources.removeValue(forKey: streamId)
         lock.unlock()
@@ -560,7 +592,7 @@ private final class MacBridgeController {
         lock.unlock()
 
         if streamId == 0 {
-            audioController.setActiveVideoDevice(device)
+            audioController?.setActiveVideoDevice(device)
         }
         next.start()
         emitVideoDevicesList()
@@ -582,8 +614,8 @@ private final class MacBridgeController {
         channels: UInt8,
         frameDurationMs: UInt16
     ) -> Int32 {
-        let prefs = audioController.preferences
-        let effectiveMuted = audioController.effectiveMuted
+        let prefs = audioController?.preferences ?? AudioPreferences(inputSelection: .off)
+        let effectiveMuted = audioController?.effectiveMuted ?? true
         do {
             try networkAudioPlayer.start(
                 streamId: streamId,
@@ -656,10 +688,10 @@ private final class MacBridgeController {
     // MARK: - Audio Passthrough
 
     func audioSnapshotJSON() -> String {
-        let state = audioController.state
-        let prefs = audioController.preferences
-        let snapshot = audioController.deviceSnapshot
-        let effectiveMuted = audioController.effectiveMuted
+        let state = audioController?.state ?? .off
+        let prefs = audioController?.preferences ?? AudioPreferences(inputSelection: .off)
+        let snapshot = audioController?.deviceSnapshot ?? AudioDeviceListSnapshot()
+        let effectiveMuted = audioController?.effectiveMuted ?? true
 
         let activeOut = AudioDeviceMatcher.resolveOutput(
             selection: prefs.outputSelection,
@@ -756,7 +788,7 @@ private final class MacBridgeController {
             return encodeJSON(dto) ?? "{}"
         }
 
-        let telemetry = audioController.currentTelemetry()
+        let telemetry = audioController?.currentTelemetry()
 
         let stateKind: String
         var inputName: String? = nil
@@ -824,68 +856,80 @@ private final class MacBridgeController {
     }
 
     func setAudioMuted(_ muted: Bool) {
+        guard let audioController else { return }
         audioController.setMuted(muted)
         networkAudioPlayer.setMuted(audioController.effectiveMuted)
         emitAudioSnapshot()
     }
 
     func toggleAudioMuted() {
+        guard let audioController else { return }
         audioController.toggleMuted()
         networkAudioPlayer.setMuted(audioController.effectiveMuted)
         emitAudioSnapshot()
     }
 
     func setAudioVolume(_ volume: Float) {
+        guard let audioController else { return }
         audioController.setVolume(volume)
         networkAudioPlayer.setVolume(audioController.preferences.volume)
         emitAudioSnapshot()
     }
 
     func setAudioInputAuto() {
+        guard let audioController else { return }
         audioController.setInputSelection(.auto)
         emitAudioSnapshot()
     }
 
     func setAudioInputOff() {
+        guard let audioController else { return }
         audioController.setInputSelection(.off)
         emitAudioSnapshot()
     }
 
     func setAudioInputDevice(_ uid: String) {
+        guard let audioController else { return }
         audioController.setInputSelection(.device(uid: uid))
         emitAudioSnapshot()
     }
 
     func setAudioOutputDefault() {
+        guard let audioController else { return }
         audioController.setOutputSelection(.systemDefault)
         networkAudioPlayer.setOutputSelection(.systemDefault)
         emitAudioSnapshot()
     }
 
     func setAudioOutputDevice(_ uid: String) {
+        guard let audioController else { return }
         audioController.setOutputSelection(.device(uid: uid))
         networkAudioPlayer.setOutputSelection(.device(uid: uid))
         emitAudioSnapshot()
     }
 
     func setAudioMuteWhenInactive(_ enabled: Bool) {
+        guard let audioController else { return }
         audioController.setMuteWhenWindowInactive(enabled)
         networkAudioPlayer.setMuted(audioController.effectiveMuted)
         emitAudioSnapshot()
     }
 
     func retryAudioPermission() {
+        guard let audioController else { return }
         audioController.retryAuthorization()
         emitAudioSnapshot()
     }
 
     func refreshAudioDevices() {
+        guard let audioController else { return }
         audioController.refreshDevices()
         networkAudioPlayer.reconcileOutputDevice()
         emitAudioSnapshot()
     }
 
     func setWindowActive(_ active: Bool) {
+        guard let audioController else { return }
         audioController.setWindowActive(active)
         networkAudioPlayer.setMuted(audioController.effectiveMuted)
         if !active {
@@ -896,10 +940,12 @@ private final class MacBridgeController {
     // MARK: - Cursor & Raw Key Capture (IME Bypass)
 
     func setCursorHidden(_ hidden: Bool) {
+        guard devicesEnabled else { return }
         cursorHelper.setHidden(hidden)
     }
 
     func setKeyCapture(active: Bool, forwardSystemShortcuts: Bool) {
+        guard devicesEnabled else { return }
         let apply = { [weak self] in
             guard let self else { return }
             self.keyCaptureActive = active
@@ -921,6 +967,9 @@ private final class MacBridgeController {
     }
 
     private func installKeyMonitorIfNeeded() {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("unexpected observer in an isolated test")
+        #endif
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .keyUp, .flagsChanged]
@@ -1038,6 +1087,9 @@ private final class MacBridgeController {
     // MARK: - Observers & Event Emission
 
     private func installSystemObservers() {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("unexpected observer in an isolated test")
+        #endif
         let center = NotificationCenter.default
         let conn = center.addObserver(
             forName: .AVCaptureDeviceWasConnected,
@@ -1060,7 +1112,7 @@ private final class MacBridgeController {
         ) { [weak self] _ in
             guard let self else { return }
             self.cursorHelper.forceRestoreImmediately()
-            self.audioController.setWindowActive(false)
+            self.audioController?.setWindowActive(false)
             self.emitEvent(kind: 5, payload: "resign_active")
         }
         let becomeApp = center.addObserver(
@@ -1069,7 +1121,7 @@ private final class MacBridgeController {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            self.audioController.setWindowActive(true)
+            self.audioController?.setWindowActive(true)
             self.emitEvent(kind: 5, payload: "become_active")
         }
         let resignWin = center.addObserver(
@@ -1220,11 +1272,33 @@ public func dp_mac_create(
     _ keyCallback: DPKeyEventCallback?,
     _ userData: UnsafeMutableRawPointer?
 ) -> UnsafeMutableRawPointer {
+    #if DESKPANE_ISOLATED_TESTS
+    fatalError("production bridge requested by an isolated test")
+    #else
     let controller = MacBridgeController(
         frameCallback: frameCallback,
         eventCallback: eventCallback,
         keyCallback: keyCallback,
-        userData: userData
+        userData: userData,
+        devices: true
+    )
+    return Unmanaged.passRetained(controller).toOpaque()
+    #endif
+}
+
+/// Synthetic media and controller tests. Never install app or hot-plug observers.
+@_cdecl("dp_mac_create_decoder")
+public func dp_mac_create_decoder(
+    _ frameCallback: DPFrameCallback,
+    _ eventCallback: DPEventCallback?,
+    _ userData: UnsafeMutableRawPointer?
+) -> UnsafeMutableRawPointer {
+    let controller = MacBridgeController(
+        frameCallback: frameCallback,
+        eventCallback: eventCallback,
+        keyCallback: nil,
+        userData: userData,
+        devices: false
     )
     return Unmanaged.passRetained(controller).toOpaque()
 }
@@ -1238,6 +1312,9 @@ public func dp_mac_destroy(_ handle: UnsafeMutableRawPointer?) {
 
 @_cdecl("dp_mac_list_video_devices")
 public func dp_mac_list_video_devices(_ handle: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
+    #if DESKPANE_ISOLATED_TESTS
+    fatalError("unexpected video enumeration")
+    #endif
     guard let handle else { return makeOwnedCString("[]") }
     let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
     return makeOwnedCString(controller.listVideoDevicesJSON())
@@ -1248,6 +1325,9 @@ public func dp_mac_select_video_device(
     _ handle: UnsafeMutableRawPointer?,
     _ deviceIdCStr: UnsafePointer<CChar>?
 ) -> Int32 {
+    #if DESKPANE_ISOLATED_TESTS
+    fatalError("unexpected video selection")
+    #endif
     guard let handle else { return -2 }
     let controller = Unmanaged<MacBridgeController>.fromOpaque(handle).takeUnretainedValue()
     let id = deviceIdCStr.map { String(cString: $0) }
@@ -1327,7 +1407,7 @@ public func dp_mac_free_bytes(_ ptr: UnsafeMutablePointer<UInt8>?) {
 }
 
 /// Encodes one synthetic keyframe in Annex-B format using Apple Silicon VideoToolbox
-/// so Rust end-to-end integration tests can exercise real hardware decoding without static blobs.
+/// for tests that need a real bitstream without a camera or a screen.
 @_cdecl("dp_mac_encode_synthetic_annex_b")
 public func dp_mac_encode_synthetic_annex_b(
     _ codecByte: UInt8,
@@ -1343,9 +1423,15 @@ public func dp_mac_encode_synthetic_annex_b(
     let codec = NetworkVideoCodec(rawValue: codecByte) ?? .hevc
     let cmCodec: CMVideoCodecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
     var session: VTCompressionSession?
+    let softwareOnly = isolated
     let spec: [CFString: Any] = [
-        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any
+        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder:
+            (softwareOnly ? kCFBooleanFalse : kCFBooleanTrue) as Any
     ]
+    #if DESKPANE_ISOLATED_TESTS
+    precondition(spec[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] as? Bool == false)
+    precondition(spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] == nil)
+    #endif
     let st = VTCompressionSessionCreate(
         allocator: kCFAllocatorDefault,
         width: Int32(width),
@@ -1364,6 +1450,17 @@ public func dp_mac_encode_synthetic_annex_b(
     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
     VTCompressionSessionPrepareToEncodeFrames(session)
+    if softwareOnly {
+        var hardware: CFTypeRef?
+        // The SDK defines this optional property as false when unsupported.
+        let status = VTSessionCopyProperty(
+            session, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+            allocator: kCFAllocatorDefault, valueOut: &hardware
+        )
+        guard status == kVTPropertyNotSupportedErr || (status == noErr && hardware as? Bool == false) else {
+            return status == noErr ? -5 : status
+        }
+    }
 
     var pb: CVPixelBuffer?
     let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
@@ -1558,7 +1655,11 @@ public func dp_mac_mach_now_ns() -> UInt64 {
 
 @_cdecl("dp_mac_supports_hevc_444_decode")
 public func dp_mac_supports_hevc_444_decode() -> UInt8 {
+    #if DESKPANE_ISOLATED_TESTS
+    fatalError("HEVC capability probe in an isolated test")
+    #else
     NetworkVideoSource.probeHevc444HardwareDecodeSupport() ? 1 : 0
+    #endif
 }
 
 @_cdecl("dp_mac_audio_set_muted")
@@ -1671,31 +1772,178 @@ public func dp_mac_set_key_capture(
 
 // MARK: - Clipboard & Window Helpers
 
-@_cdecl("dp_mac_clipboard_change_count")
-public func dp_mac_clipboard_change_count() -> Int64 {
-    Int64(NSPasteboard.general.changeCount)
+// The Rust caller and Swift must agree on the exact board before any
+// clipboard call. Cache the name, not the user's pasteboard.
+private let boardName = ProcessInfo.processInfo.environment["DESKPANE_PASTEBOARD"]
+private let privateBoardName: String? = {
+    let prefix = "com.deskpane.test."
+    guard let name = boardName, name.hasPrefix(prefix),
+          let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
+          name == prefix + id.uuidString.lowercased() else { return nil }
+    return name
+}()
+
+@_cdecl("dp_mac_matches_private_board")
+public func dp_mac_matches_private_board(_ expected: UnsafePointer<CChar>?) -> UInt8 {
+    guard let expected, let name = privateBoardName else { return 0 }
+    return name == String(cString: expected) ? 1 : 0
 }
 
-@_cdecl("dp_mac_clipboard_read_string")
-public func dp_mac_clipboard_read_string() -> UnsafeMutablePointer<CChar>? {
-    let pb = NSPasteboard.general
-    guard pb.availableType(from: [.fileURL]) == nil,
-          let str = pb.string(forType: .string) else { return nil }
-    return makeOwnedCString(str)
+#if DESKPANE_ISOLATED_TESTS
+// Present only in the guarded library. A mismatched dylib must fail closed.
+@_cdecl("dp_mac_test_guard")
+public func dp_mac_test_guard() -> UInt8 { 1 }
+#endif
+
+private let clipboardBoard: NSPasteboard = {
+    #if !DESKPANE_ISOLATED_TESTS
+    if !isolated {
+        guard let name = boardName, !name.isEmpty else { return .general }
+        return NSPasteboard(name: .init(name))
+    }
+    #endif
+    guard let name = privateBoardName else { fatalError("missing or invalid private board") }
+    return NSPasteboard(name: .init(name))
+}()
+
+@_cdecl("dp_mac_clipboard_change_count")
+public func dp_mac_clipboard_change_count() -> Int64 {
+    Int64(clipboardBoard.changeCount)
+}
+
+/// Lengths of a result that is null although there is something to read. The
+/// length is 0 if there is nothing.
+private let unreadable = -1
+private let tooLarge = -2
+
+/// UTF-8 with its length, because text can contain NUL. Free the result with
+/// `dp_mac_free_bytes`.
+@_cdecl("dp_mac_clipboard_read_text")
+public func dp_mac_clipboard_read_text(
+    _ length: UnsafeMutablePointer<Int>
+) -> UnsafeMutablePointer<UInt8>? {
+    let pb = clipboardBoard
+    length.pointee = 0
+    guard pb.availableType(from: [.fileURL]) == nil, pb.availableType(from: [.string]) != nil
+    else { return nil }
+    guard let bytes = pb.string(forType: .string).map({ Array($0.utf8) }),
+          let copy = malloc(max(bytes.count, 1))
+    else {
+        length.pointee = unreadable
+        return nil
+    }
+    bytes.withUnsafeBytes { source in
+        if let start = source.baseAddress { memcpy(copy, start, source.count) }
+    }
+    length.pointee = bytes.count
+    return copy.assumingMemoryBound(to: UInt8.self)
 }
 
 @_cdecl("dp_mac_clipboard_write_string")
-public func dp_mac_clipboard_write_string(_ textCStr: UnsafePointer<CChar>?) {
-    guard let textCStr else { return }
+public func dp_mac_clipboard_write_string(_ textCStr: UnsafePointer<CChar>?) -> UInt8 {
+    guard let textCStr else { return 0 }
     let text = String(cString: textCStr)
-    let pb = NSPasteboard.general
+    let pb = clipboardBoard
     pb.clearContents()
-    pb.setString(text, forType: .string)
+    return pb.setString(text, forType: .string) ? 1 : 0
+}
+
+/// More than an uncompressed image of the largest shared size needs.
+private let maxClipboardImageBytes = 320 << 20
+
+private func ownedBytes(_ count: Int, _ fill: (UnsafeMutableRawPointer) -> Void) -> UnsafeMutablePointer<UInt8>? {
+    guard let copy = malloc(max(count, 1)) else { return nil }
+    fill(copy)
+    return copy.assumingMemoryBound(to: UInt8.self)
+}
+
+/// The bytes of a copied image as they are, PNG if there is one and TIFF
+/// otherwise. Nothing if the clipboard also has text or files, because then
+/// the image is only another view of those. Free with `dp_mac_free_bytes`.
+@_cdecl("dp_mac_clipboard_read_image")
+public func dp_mac_clipboard_read_image(
+    _ length: UnsafeMutablePointer<Int>
+) -> UnsafeMutablePointer<UInt8>? {
+    let pb = clipboardBoard
+    length.pointee = 0
+    guard pb.availableType(from: [.fileURL, .string]) == nil,
+          let type = pb.availableType(from: [.png, .tiff])
+    else { return nil }
+    length.pointee = unreadable
+    guard let data = pb.data(forType: type), !data.isEmpty else { return nil }
+    guard data.count <= maxClipboardImageBytes else {
+        length.pointee = tooLarge
+        return nil
+    }
+    let copy = ownedBytes(data.count) {
+        data.copyBytes(to: $0.assumingMemoryBound(to: UInt8.self), count: data.count)
+    }
+    if copy != nil { length.pointee = data.count }
+    return copy
+}
+
+/// Converts any image that macOS can read to sRGB pixels: 8 bits each of red,
+/// green, blue and alpha, not multiplied, without padding. Colors of another
+/// profile, such as that of the display in a screenshot, are converted. The
+/// size is checked before pixels are decoded. Safe on any thread.
+/// Returns 0, 1 if the image is too large, or 2 if it cannot be read.
+@_cdecl("dp_mac_decode_image")
+public func dp_mac_decode_image(
+    _ bytes: UnsafePointer<UInt8>?, _ length: Int, _ maxSide: UInt32, _ maxPixels: UInt64,
+    _ width: UnsafeMutablePointer<UInt32>, _ height: UnsafeMutablePointer<UInt32>,
+    _ pixels: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>
+) -> Int32 {
+    guard let bytes, length > 0 else { return 2 }
+    return autoreleasepool {
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes), count: length, deallocator: .none)
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let w = properties[kCGImagePropertyPixelWidth] as? Int, w > 0,
+              let h = properties[kCGImagePropertyPixelHeight] as? Int, h > 0
+        else { return 2 }
+        guard w <= Int(maxSide), h <= Int(maxSide), UInt64(w) * UInt64(h) <= maxPixels else { return 1 }
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, options),
+              image.width == w, image.height == h,
+              let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+              let format = vImage_CGImageFormat(
+                  bitsPerComponent: 8, bitsPerPixel: 32, colorSpace: sRGB,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)),
+              var buffer = try? vImage_Buffer(cgImage: image, format: format)
+        else { return 2 }
+        defer { buffer.free() }
+        let row = w * 4
+        guard let copy = ownedBytes(row * h, { out in
+            for y in 0..<h {
+                memcpy(out + y * row, buffer.data + y * buffer.rowBytes, row)
+            }
+        }) else { return 1 }
+        width.pointee = UInt32(w)
+        height.pointee = UInt32(h)
+        pixels.pointee = copy
+        return 0
+    }
+}
+
+/// Replaces the clipboard with a PNG if nobody copied since the change count
+/// was `expected`. Returns the new change count, or -1. The pasteboard has no
+/// lock, so a copy at the very moment between check and write is still lost.
+@_cdecl("dp_mac_clipboard_write_png")
+public func dp_mac_clipboard_write_png(
+    _ bytes: UnsafePointer<UInt8>?, _ length: Int, _ expected: Int64
+) -> Int64 {
+    guard let bytes, length > 0 else { return -1 }
+    let data = Data(bytes: bytes, count: length)
+    let pb = clipboardBoard
+    guard Int64(pb.changeCount) == expected else { return -1 }
+    pb.clearContents()
+    return pb.setData(data, forType: .png) ? Int64(pb.changeCount) : -1
 }
 
 @_cdecl("dp_mac_clipboard_read_file_paths")
 public func dp_mac_clipboard_read_file_paths() -> UnsafeMutablePointer<CChar>? {
-    let pb = NSPasteboard.general
+    let pb = clipboardBoard
     let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
     guard let urls = pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
           !urls.isEmpty
@@ -1712,20 +1960,28 @@ public func dp_mac_clipboard_read_file_paths() -> UnsafeMutablePointer<CChar>? {
     return makeOwnedCString(json)
 }
 
-@_cdecl("dp_mac_clipboard_write_file_paths")
-public func dp_mac_clipboard_write_file_paths(_ jsonCStr: UnsafePointer<CChar>?) -> UInt8 {
-    guard let jsonCStr else { return 0 }
+/// Writes only while the change count is still `expected`. Returns the count
+/// that this write got, or -1. AppKit cannot compare and clear in one step, so
+/// a copy made between those two lines is lost.
+@_cdecl("dp_mac_clipboard_write_file_paths_if_unchanged")
+public func dp_mac_clipboard_write_file_paths_if_unchanged(
+    _ jsonCStr: UnsafePointer<CChar>?, _ expected: Int64
+) -> Int64 {
+    guard let jsonCStr else { return -1 }
     let json = String(cString: jsonCStr)
     guard let data = json.data(using: .utf8),
           let paths = try? JSONSerialization.jsonObject(with: data) as? [String],
           !paths.isEmpty
     else {
-        return 0
+        return -1
     }
     let urls: [NSURL] = paths.map { NSURL(fileURLWithPath: $0) }
-    let pb = NSPasteboard.general
-    pb.clearContents()
-    return pb.writeObjects(urls) ? 1 : 0
+    let pb = clipboardBoard
+    guard Int64(pb.changeCount) == expected else { return -1 }
+    // Do not ask for the count again after writing. By then it can be that of
+    // a copy that someone else made.
+    let count = pb.clearContents()
+    return pb.writeObjects(urls) ? Int64(count) : -1
 }
 
 @_cdecl("dp_mac_pick_local_paths")

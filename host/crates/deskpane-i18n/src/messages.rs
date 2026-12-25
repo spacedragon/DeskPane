@@ -343,18 +343,6 @@ message!(mode_manual_media,
     "Manual (Media)",
     "手动（影音）",
     "手動（影音）");
-message!(stats_buffer(video: Display, audio: Display),
-    "    Buffer video {video:.0} ms / audio {audio:.0} ms",
-    "    缓冲 画面 {video:.0} ms / 音频 {audio:.0} ms",
-    "    緩衝 畫面 {video:.0} ms / 音訊 {audio:.0} ms");
-message!(stats_sync(mode: Display, off: Display, unc: Display, state: Display, extra: Display),
-    "A/V sync {mode}    Offset {off:+.1} ms (±{unc:.0} ms)    State {state}{extra}",
-    "音画同步 {mode}    时差 {off:+.1} ms (±{unc:.0} ms)    状态 {state}{extra}",
-    "影音同步 {mode}    時差 {off:+.1} ms (±{unc:.0} ms)    狀態 {state}{extra}");
-message!(stats_sync_unknown(mode: Display, state: Display),
-    "A/V sync {mode}    Offset —    State {state}",
-    "音画同步 {mode}    时差 —    状态 {state}",
-    "影音同步 {mode}    時差 —    狀態 {state}");
 message!(host_identity_changed,
     "The Host identity does not match the saved pairing. Pair again",
     "主机身份与配对记录不符，请重新配对",
@@ -1024,6 +1012,10 @@ message!(tip_terminals,
     "DeskPane · Remote terminal in use",
     "DeskPane · 远程终端使用中",
     "DeskPane · 遠端終端機使用中");
+message!(tip_idle,
+    "DeskPane · Idle",
+    "DeskPane · 空闲",
+    "DeskPane · 閒置");
 message!(tip_waiting,
     "DeskPane · Waiting for connections",
     "DeskPane · 等待连接",
@@ -1169,9 +1161,9 @@ message!(allow_clipboard,
     "允许剪贴板同步",
     "允許同步剪貼簿");
 message!(clipboard_hint,
-    "Plain text only, and only while the other side has control",
-    "仅纯文本，且只在对方控制期间同步",
-    "僅純文字，且只在對方控制期間同步");
+    "Sync text during remote control. Images also require a foreground Host and a compatible client.",
+    "仅在对方控制期间同步文本。同步图片还需使用前台主机和支持图片的客户端。",
+    "僅在對方控制期間同步文字。同步圖片還需使用前景主機和支援圖片的用戶端。");
 message!(no_paired_devices,
     "No paired devices yet",
     "还没有配对的设备",
@@ -1184,6 +1176,46 @@ message!(deny_terminal,
     "Remove terminal permission",
     "取消终端权限",
     "取消終端機權限");
+message!(gamepad_driver_title,
+    "Virtual gamepad driver",
+    "虚拟手柄驱动",
+    "虛擬手把驅動程式");
+message!(gamepad_install,
+    "Install gamepad driver",
+    "安装手柄驱动",
+    "安裝手把驅動程式");
+message!(gamepad_missing,
+    "Install ViGEmBus on this PC to use a remote gamepad.",
+    "在这台电脑上安装 ViGEmBus 后，即可使用远程手柄。",
+    "在這台電腦上安裝 ViGEmBus 後，即可使用遠端手把。");
+message!(gamepad_install_hint,
+    "DeskPane downloads and verifies ViGEmBus 1.22.0, a discontinued third-party driver. Approve the Windows prompt and finish setup.",
+    "DeskPane 将下载并验证已停止维护的第三方驱动 ViGEmBus 1.22.0。请确认 Windows 管理员提示并完成安装。",
+    "DeskPane 將下載並驗證已停止維護的第三方驅動程式 ViGEmBus 1.22.0。請確認 Windows 系統管理員提示並完成安裝。");
+message!(gamepad_installing,
+    "Setting up ViGEmBus… Follow any prompts from Windows and the installer.",
+    "正在安装 ViGEmBus… 请按 Windows 和安装程序的提示操作。",
+    "正在安裝 ViGEmBus… 請依照 Windows 與安裝程式的提示操作。");
+message!(gamepad_installed,
+    "ViGEmBus is installed. Choose Allow gamepad for a trusted device, then reconnect.",
+    "已安装 ViGEmBus。请为受信任的设备选择「允许手柄」，然后重新连接。",
+    "已安裝 ViGEmBus。請為信任的裝置選擇「允許手把」，然後重新連線。");
+message!(gamepad_restart,
+    "Restart Windows to finish installing ViGEmBus.",
+    "请重启 Windows 以完成 ViGEmBus 安装。",
+    "請重新啟動 Windows 以完成 ViGEmBus 安裝。");
+message!(gamepad_cancelled,
+    "Installation cancelled.",
+    "已取消安装。",
+    "已取消安裝。");
+message!(gamepad_failed,
+    "Could not install ViGEmBus. Check your network and administrator permissions, then try again.",
+    "未能安装 ViGEmBus。请检查网络和管理员权限后重试。",
+    "無法安裝 ViGEmBus。請檢查網路和系統管理員權限後再試一次。");
+message!(gamepad_unknown,
+    "Unable to check whether ViGEmBus is installed.",
+    "无法确认是否已安装 ViGEmBus。",
+    "無法確認是否已安裝 ViGEmBus。");
 message!(allow_gamepad,
     "Allow gamepad",
     "允许手柄",
@@ -1421,9 +1453,9 @@ message!(video_unavailable(reason: Display),
     "网络视频不可用 · {reason}",
     "無法使用網路視訊 · {reason}");
 message!(remembered_card(name: Display),
-    "The desktop opens with network video and audio · Saved capture card “{name}”",
-    "进入桌面时使用网络音视频 · 已记住采集卡「{name}」",
-    "開啟桌面時使用網路影音 · 已記住擷取卡「{name}」");
+    "The desktop opens with network video and audio · Saved external input “{name}”",
+    "进入桌面时使用网络音视频 · 已记住外部输入「{name}」",
+    "開啟桌面時使用網路影音 · 已記住外部輸入「{name}」");
 message!(auto_av,
     "Connect video and audio when opening the desktop",
     "进入桌面时自动连接视频和音频",
@@ -1820,14 +1852,18 @@ message!(sync_clipboard,
     "Clipboard sync",
     "剪贴板同步",
     "剪貼簿同步");
+message!(clipboard_sync_not_enabled,
+    "Clipboard sync is still off because the connection is busy. Try again in a moment.",
+    "连接繁忙，剪贴板同步仍处于关闭状态。请稍后重试。",
+    "連線忙碌，剪貼簿同步仍處於關閉狀態。請稍後再試。");
 message!(no_clipboard,
     "Host does not support clipboard sync",
     "主机不支持剪贴板同步",
     "主機不支援剪貼簿同步");
 message!(sync_text,
-    "Sync text between devices",
-    "同步本机和远程设备间的文本",
-    "同步本機和遠端裝置間的文字");
+    "Sync text and, if supported, images. Service mode syncs text only.",
+    "同步文本，双方都支持时也同步图片。服务模式仅同步文本。",
+    "同步文字，雙方都支援時也同步圖片。服務模式僅同步文字。");
 message!(next_connection,
     "Applies on next connection",
     "下次连接这台设备时生效",
@@ -1992,10 +2028,18 @@ message!(test_pattern,
     "4K test pattern",
     "4K 测试图",
     "4K 測試圖");
-message!(card_name(name: Display),
-    "Capture card · {name}",
-    "采集卡 · {name}",
-    "擷取卡 · {name}");
+message!(external_input,
+    "External input",
+    "外部输入",
+    "外部輸入");
+message!(external_input_name(name: Display),
+    "External input · {name}",
+    "外部输入 · {name}",
+    "外部輸入 · {name}");
+message!(no_external_input,
+    "No external input detected",
+    "未检测到外部输入",
+    "未偵測到外部輸入");
 message!(desktop_changed,
     "The Host desktop changed or is unavailable. Check for prompts on the Host.",
     "主机桌面已切换或无法访问。请在电脑前查看系统提示。",
@@ -2012,10 +2056,6 @@ message!(restoring_video,
     "Restoring video…",
     "主机正在重新获取画面…",
     "主機正在重新取得畫面…");
-message!(target_rate(fps: Display, rate: Display),
-    "Target {fps} fps  {rate} Mbps",
-    "目标 {fps} 帧/秒  {rate} Mbps",
-    "目標 {fps} 影格/秒  {rate} Mbps");
 message!(waiting_stats,
     "Waiting for Host stats",
     "等待主机统计",
@@ -2024,18 +2064,6 @@ message!(pending,
     "Pending",
     "待测",
     "待測");
-message!(send_stats(mbps: Display, peak: Display, skips: Display, drops: Display),
-    "Sent {mbps:.1} Mbps    Peak {peak:.1} Mbps    Skipped {skips}    Dropped {drops}",
-    "发送 {mbps:.1} Mbps    峰值 {peak:.1} Mbps    编码前跳过 {skips}    编码后丢弃 {drops}",
-    "傳送 {mbps:.1} Mbps    峰值 {peak:.1} Mbps    編碼前跳過 {skips}    編碼後捨棄 {drops}");
-message!(waiting_sample,
-    "Waiting for Host sample",
-    "等待主机采样",
-    "等待主機取樣");
-message!(video_stats(target: Display, path: Display, ping: Display, tx: Display, rate: Display, decoded: Display, submitted: Display, fps: Display, max: Display, long: Display, drops: Display, gaps: Display, sync_line: Display),
-    "{target}    {path}   RTT {ping}\n{tx}\nReceived {rate:.1} Mbps    Decoded {decoded:.1}    Submitted {submitted:.1}    Displayed {fps:.1} fps\nLongest gap {max:.1} ms    Long gaps {long}    Decoder drops {drops}    Total gaps {gaps}\n{sync_line}",
-    "{target}    {path}   往返 {ping}\n{tx}\n接收 {rate:.1} Mbps    解码 {decoded:.1}    提交 {submitted:.1}    显示 {fps:.1} 帧/秒\n最长间隔 {max:.1} ms    长间隔 {long}    解码丢帧 {drops}    缺口累计 {gaps}\n{sync_line}",
-    "{target}    {path}   往返 {ping}\n{tx}\n接收 {rate:.1} Mbps    解碼 {decoded:.1}    提交 {submitted:.1}    顯示 {fps:.1} 影格/秒\n最長間隔 {max:.1} ms    長間隔 {long}    解碼掉格 {drops}    缺口累計 {gaps}\n{sync_line}");
 message!(connected,
     "Connected",
     "已连接",
@@ -2112,6 +2140,46 @@ message!(copied,
     "Selection copied",
     "已复制选中内容",
     "已複製選取的內容");
+message!(copy_failed,
+    "Could not copy to this computer's clipboard",
+    "无法复制到本机剪贴板",
+    "無法複製到本機剪貼簿");
+message!(copied_text_too_large,
+    "The text you copied is too large to sync. The remote clipboard was not changed.",
+    "复制的文字过大，无法同步。远端剪贴板未更改。",
+    "複製的文字過大，無法同步。遠端剪貼簿未變更。");
+message!(copied_image_too_large,
+    "The image you copied is too large to sync. The remote clipboard was not changed.",
+    "复制的图片过大，无法同步。远端剪贴板未更改。",
+    "複製的圖片過大，無法同步。遠端剪貼簿未變更。");
+message!(paste_image_too_large,
+    "Not pasted: the image you copied is too large to sync. Copy a smaller part of it, or use Paste in the remote app's menu for what is on the remote clipboard.",
+    "未粘贴：复制的图片过大，无法同步。请复制较小的部分；如需粘贴远端剪贴板中的内容，请使用远端应用菜单中的“粘贴”。",
+    "未貼上：複製的圖片過大，無法同步。請複製較小的部分；如需貼上遠端剪貼簿中的內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_text_too_large,
+    "Not pasted: the text you copied is too large to sync. Copy less text, or use Paste in the remote app's menu for what is on the remote clipboard.",
+    "未粘贴：复制的文字过大，无法同步。请减少复制的内容；如需粘贴远端剪贴板中的内容，请使用远端应用菜单中的“粘贴”。",
+    "未貼上：複製的文字過大，無法同步。請減少複製的內容；如需貼上遠端剪貼簿中的內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_not_delivered,
+    "Paste canceled. Copy again to retry, or use Paste in the remote app's menu for what's on the remote clipboard.",
+    "粘贴已取消。请重新复制后重试。如需粘贴远端剪贴板中的现有内容，请使用远端应用菜单中的“粘贴”。",
+    "貼上已取消。請重新複製後再試。如需貼上遠端剪貼簿中的現有內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_delivery_unconfirmed,
+    "Paste canceled. Delivery to the remote clipboard is unconfirmed.",
+    "粘贴已取消。尚未确认复制的内容是否已送达远端剪贴板。",
+    "貼上已取消。尚未確認複製的內容是否已送達遠端剪貼簿。");
+message!(paste_text_stopped,
+    "Not pasted: text sync has stopped and resumes after you reconnect. To paste what is already on the remote clipboard, press the paste shortcut again.",
+    "未粘贴：文字同步已停止，重新连接后恢复。如需粘贴远端剪贴板中的已有内容，请再按一次粘贴快捷键。",
+    "未貼上：文字同步已停止，重新連線後恢復。如需貼上遠端剪貼簿中的現有內容，請再按一次貼上快速鍵。");
+message!(paste_waiting,
+    "Sending what you copied. It will be pasted when it arrives.",
+    "正在发送复制的内容，送达后会自动粘贴。",
+    "正在傳送複製的內容，送達後會自動貼上。");
+message!(paste_overtaken,
+    "Not pasted, because you pressed another key or clicked before the copied content arrived. Paste again.",
+    "未粘贴：复制的内容送达前，您按了其他键或点击了鼠标。请重新粘贴。",
+    "未貼上：複製的內容送達前，您按了其他按鍵或點按了滑鼠。請重新貼上。");
 message!(select_first,
     "Drag to select text first",
     "请先拖动鼠标选择要复制的内容",
@@ -2808,6 +2876,106 @@ message!(show_stats,
     "Show performance stats",
     "显示性能统计",
     "顯示效能統計");
+message!(stats_mode_minimal,
+    "Minimal",
+    "极简",
+    "極簡");
+message!(stats_mode_normal,
+    "Normal",
+    "普通",
+    "普通");
+message!(stats_mode_detailed,
+    "Detailed",
+    "详细",
+    "詳細");
+message!(stats_position,
+    "Position",
+    "显示位置",
+    "顯示位置");
+message!(stats_pos_top_left,
+    "Top Left",
+    "左上",
+    "左上");
+message!(stats_pos_top_center,
+    "Top Center",
+    "顶部居中",
+    "頂部置中");
+message!(stats_pos_top_right,
+    "Top Right",
+    "右上",
+    "右上");
+message!(stats_pos_bottom_left,
+    "Bottom Left",
+    "左下",
+    "左下");
+message!(stats_pos_bottom_center,
+    "Bottom Center",
+    "底部居中",
+    "底部置中");
+message!(stats_pos_bottom_right,
+    "Bottom Right",
+    "右下",
+    "右下");
+message!(stats_latency(ms: Display),
+    "Latency {ms} ms",
+    "延迟 {ms} ms",
+    "延遲 {ms} ms");
+message!(stats_latency_pending,
+    "Latency —",
+    "延迟 —",
+    "延遲 —");
+message!(stats_mode_fps(mode: Display, fps: Display),
+    "{mode} · {fps} fps",
+    "{mode} · {fps} fps",
+    "{mode} · {fps} fps");
+message!(stats_detail_target(fps: Display, rate: Display),
+    "Target {fps} fps · {rate} Mbps",
+    "目标 {fps} fps · {rate} Mbps",
+    "目標 {fps} fps · {rate} Mbps");
+message!(stats_detail_target_unknown,
+    "Target —",
+    "目标 —",
+    "目標 —");
+message!(stats_detail_send(mbps: Display, peak: Display),
+    "Sent {mbps} · Peak {peak} Mbps",
+    "发送 {mbps} · 峰值 {peak} Mbps",
+    "傳送 {mbps} · 峰值 {peak} Mbps");
+message!(stats_detail_send_unknown,
+    "Sent —",
+    "发送 —",
+    "傳送 —");
+message!(stats_detail_skips(skips: Display, drops: Display),
+    "Skip {skips} · Drop {drops}",
+    "跳过 {skips} · 丢弃 {drops}",
+    "跳過 {skips} · 捨棄 {drops}");
+message!(stats_detail_receive(rate: Display),
+    "Received {rate} Mbps",
+    "接收 {rate} Mbps",
+    "接收 {rate} Mbps");
+message!(stats_detail_fps(decoded: Display, submitted: Display, displayed: Display),
+    "Dec {decoded} · Sub {submitted} · Out {displayed} fps",
+    "解码 {decoded} · 提交 {submitted} · 显示 {displayed} fps",
+    "解碼 {decoded} · 提交 {submitted} · 顯示 {displayed} fps");
+message!(stats_detail_gap(max: Display, long: Display),
+    "Max gap {max} ms · Long {long}",
+    "最长间隔 {max} ms · 长间隔 {long}",
+    "最長間隔 {max} ms · 長間隔 {long}");
+message!(stats_detail_losses(drops: Display, gaps: Display),
+    "Dec drops {drops} · Gaps {gaps}",
+    "解码丢帧 {drops} · 缺口 {gaps}",
+    "解碼掉格 {drops} · 缺口 {gaps}");
+message!(stats_detail_sync(mode: Display, video: Display, audio: Display),
+    "Sync {mode} · Buf {video:.0}/{audio:.0} ms",
+    "同步 {mode} · 缓冲 {video:.0}/{audio:.0} ms",
+    "同步 {mode} · 緩衝 {video:.0}/{audio:.0} ms");
+message!(stats_detail_offset(off: Display, unc: Display),
+    "Offset {off} ±{unc:.0} ms",
+    "时差 {off} ±{unc:.0} ms",
+    "時差 {off} ±{unc:.0} ms");
+message!(stats_detail_offset_unknown(state: Display),
+    "Offset — · {state}",
+    "时差 — · {state}",
+    "時差 — · {state}");
 message!(exit_desktop,
     "Exit desktop",
     "退出桌面",
@@ -2826,12 +2994,12 @@ message!(video_receive_rate(rate: Display),
     "接收 {rate:.1} Mbps");
 message!(stream_frame_rates(capture: Display, decode: Display, display: Display),
     "Capture {capture}  ·  Decode {decode:.1}  ·  Display {display} fps",
-    "采集 {capture}  ·  解码 {decode:.1}  ·  呈现 {display} 帧/秒",
-    "擷取 {capture}  ·  解碼 {decode:.1}  ·  顯示 {display} 影格/秒");
+    "采集 {capture}  ·  解码 {decode:.1}  ·  呈现 {display} fps",
+    "擷取 {capture}  ·  解碼 {decode:.1}  ·  顯示 {display} fps");
 message!(rtt_change(ms: Display),
-    "RTT change {ms} ms",
-    "往返波动 {ms} ms",
-    "往返波動 {ms} ms");
+    "Latency change {ms} ms",
+    "延迟波动 {ms} ms",
+    "延遲波動 {ms} ms");
 message!(quic_tx_loss(count: Display),
     "QUIC send losses since last probe {count}",
     "上次探测以来 QUIC 发送丢包 {count}",
@@ -2921,9 +3089,9 @@ message!(foreground_host,
     "前台主机",
     "前景主機");
 message!(close_ends_sessions,
-    "Closing DeskPane ends all sessions and terminals.",
-    "关闭 DeskPane 将结束所有会话和终端。",
-    "關閉 DeskPane 將結束所有工作階段和終端機。");
+    "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
+    "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",
+    "結束 DeskPane 將結束所有工作階段和終端機。有系統匣時，關閉視窗後仍會繼續執行。");
 message!(stop_host,
     "Stop Host",
     "停止前台主机",
@@ -3022,8 +3190,8 @@ message!(frame_details(width: Display, height: Display, format: Display, delay: 
     "{width}×{height} · {format} · 傳遞 {delay} µs");
 message!(frame_stats(frame: Display, shown: Display, captured: Display, received: Display, displayed: Display, dropped: Display),
     "{frame} · {shown:.1}/{captured:.1} fps · Received {received} · Shown {displayed} · Dropped {dropped}",
-    "{frame} · {shown:.1}/{captured:.1} 帧/秒 · 收到 {received} · 显示 {displayed} · 丢帧 {dropped}",
-    "{frame} · {shown:.1}/{captured:.1} 影格/秒 · 收到 {received} · 顯示 {displayed} · 掉格 {dropped}");
+    "{frame} · {shown:.1}/{captured:.1} fps · 收到 {received} · 显示 {displayed} · 丢帧 {dropped}",
+    "{frame} · {shown:.1}/{captured:.1} fps · 收到 {received} · 顯示 {displayed} · 掉格 {dropped}");
 message!(fingerprint_short,
     "Fingerprint",
     "证书指纹",
@@ -3421,14 +3589,30 @@ message!(vd_modes_available(modes: Display),
     "Available: {modes}",
     "可用：{modes}",
     "可用：{modes}");
-message!(vd_layout_replace,
-    "Replace main",
-    "替代主屏",
-    "取代主螢幕");
+message!(vd_on_connect,
+    "Enabled for the next connection",
+    "已开启，下次连接时应用",
+    "已開啟，下次連線時套用");
+message!(vd_layout,
+    "Display mode",
+    "显示模式",
+    "顯示模式");
 message!(vd_layout_replace_only,
-    "Turn off main",
-    "仅关闭主屏",
-    "僅關閉主螢幕");
+    "Turn off original display",
+    "关闭原主屏",
+    "關閉原主螢幕");
+message!(vd_replace_only_hint,
+    "Use the virtual display as the main display. Restore the original display when you disconnect.",
+    "虚拟屏接替原主屏，断开后恢复原主屏。",
+    "虛擬螢幕接替原主螢幕，中斷連線後恢復原主螢幕。");
+message!(vd_mirror_hint,
+    "Show the same picture on both displays. Windows may use a lower resolution or refresh rate.",
+    "两块屏幕显示相同画面，分辨率或刷新率可能降低。",
+    "兩個螢幕顯示相同畫面，解析度或更新率可能降低。");
+message!(vd_extend_hint,
+    "Add a separate desktop area without changing the main display.",
+    "保留主屏，增加一块独立的桌面区域。",
+    "保留主螢幕，新增獨立的桌面區域。");
 message!(vd_layout_mirror,
     "Mirror",
     "复制",
@@ -3802,6 +3986,10 @@ message!(ft_clipboard_failed,
     "Could not put the received files on the clipboard.",
     "无法将接收的文件放入剪贴板。",
     "無法將接收的檔案放入剪貼簿。");
+message!(ft_clipboard_ended,
+    "Copied files are no longer being transferred, because the clipboard changed or another session uses it. Copy them again.",
+    "已停止传输复制的文件：剪贴板内容已变化，或正由另一个会话使用。请重新复制。",
+    "已停止傳輸複製的檔案：剪貼簿內容已變更，或正由另一個工作階段使用。請重新複製。");
 message!(ft_clipboard_ready,
     "Remote files fetched and ready to paste locally.",
     "远端文件已拉取并写入本地剪贴板，可直接粘贴。",
@@ -3818,3 +4006,27 @@ message!(ft_picker_select_dest,
     "Select download destination folder",
     "选择下载保存目录",
     "選擇下載儲存資料夾");
+message!(ft_drop_hint(host: Display),
+    "Drop to choose a folder on {host}",
+    "松开后选择「{host}」上的保存位置",
+    "放開後選擇「{host}」上的儲存位置");
+message!(ft_drop_no_host,
+    "Connect to a device before dropping files here.",
+    "请先连接设备，再将文件拖到这里。",
+    "請先連線裝置，再將檔案拖到這裡。");
+message!(ft_drop_choose(count: Display, dir: Display),
+    "Save {count} dropped item(s) to {dir}? To use another folder, open it below first.",
+    "将拖入的 {count} 个项目保存到 {dir}？如需更换位置，请先在下方打开目标文件夹。",
+    "將拖入的 {count} 個項目儲存到 {dir}？如需更換位置，請先在下方開啟目標資料夾。");
+message!(ft_drop_waiting(count: Display),
+    "{count} dropped item(s) are waiting. Nothing is sent until file transfer connects and you choose a folder.",
+    "拖入的 {count} 个项目正在等待。文件传输连接成功并由你选择文件夹后才会发送。",
+    "拖入的 {count} 個項目正在等待。檔案傳輸連線成功並由你選擇資料夾後才會傳送。");
+message!(ft_drop_send,
+    "Save here",
+    "保存到此处",
+    "儲存到此處");
+message!(ft_drop_list_hint,
+    "Drop files here to send them.",
+    "将文件拖到这里即可发送。",
+    "將檔案拖到這裡即可傳送。");

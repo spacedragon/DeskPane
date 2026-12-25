@@ -38,6 +38,9 @@ with tempfile.TemporaryDirectory() as temp, patch('os.execv') as execute:
     execute.assert_called_once_with(host, args)
     launch(state, host, client, allow_input=True, audio=True)
     execute.assert_called_with(host, args + ['--share-input', '--share-audio'])
+    refused(state, host, client, clipboard=True)
+    launch(state, host, client, allow_input=True, clipboard=True)
+    execute.assert_called_with(host, args + ['--share-input', '--share-clipboard'])
     launch(state, host, client, listen='127.0.0.1:40000', allow_relay=True)
     args[5] = '127.0.0.1:40000'
     execute.assert_called_with(host, args[:-1])

@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use deskpane_gpui::{
     model::{
         frame_rate::FrameRate,
+        stats_overlay::{StatsDetail, StatsSnapshot},
         store::{ClientPrefsData, ClientPrefsStore},
     },
     sync::{
@@ -531,7 +532,9 @@ fn chinese_ui_and_stats_labels_never_expose_underlying_library_names() {
             snap.offset_ms = Some(3.5);
             snap.uncertainty_ms = Some(7.0);
         }
-        let line = snap.overlay_line();
+        let line = StatsSnapshot { sampled: true, av_sync: snap, ..Default::default() }
+            .items(StatsDetail::Detailed)
+            .join("\n");
         let line_low = line.to_ascii_lowercase();
         for bad in forbidden {
             assert!(!line_low.contains(bad), "overlay line leaked '{bad}': {line}");

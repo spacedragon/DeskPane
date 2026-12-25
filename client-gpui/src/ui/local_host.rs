@@ -4,6 +4,8 @@
 //! One entity holds the state, so the rest of the client needs only a few
 //! hooks in `main_window.rs` and knows nothing about pipes or services.
 
+#[cfg(windows)]
+use deskpane_host::gamepad_driver::{self, Driver};
 use deskpane_i18n as tr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,6 +87,10 @@ pub struct LocalHostPanel {
     busy: bool,
     error: Option<String>,
     confirm: Option<Confirm>,
+    #[cfg(windows)]
+    gamepad_driver: Driver,
+    #[cfg(windows)]
+    installing_gamepad: bool,
     driver: Option<Detection>,
     /// Whether this computer may get the driver at all, see
     /// `platform_support`.
@@ -111,7 +117,12 @@ impl LocalHostPanel {
                         .background_spawn(async move {
                             (
                                 control.status(),
-                                driver.then(|| (control.display_driver(), control.display_driver_support())),
+                                driver.then(|| (
+                                    control.display_driver(),
+                                    control.display_driver_support(),
+                                    #[cfg(windows)]
+                                    gamepad_driver::detect(),
+                                )),
                             )
                         })
                         .await;
@@ -121,9 +132,13 @@ impl LocalHostPanel {
                         return;
                     }
                     let applied = this.update(cx, |this, cx| {
-                        if let Some((detection, support)) = detection {
-                            this.driver = detection;
-                            this.driver_support = support;
+                        if let Some(drivers) = detection {
+                            this.driver = drivers.0;
+                            this.driver_support = drivers.1;
+                            #[cfg(windows)]
+                            if !this.installing_gamepad {
+                                this.gamepad_driver = this.gamepad_driver.refreshed(drivers.2);
+                            }
                         }
                         this.apply(status, cx)
                     });
@@ -145,6 +160,10 @@ impl LocalHostPanel {
             busy: false,
             error: None,
             confirm: None,
+            #[cfg(windows)]
+            gamepad_driver: Driver::Unknown,
+            #[cfg(windows)]
+            installing_gamepad: false,
             driver: None,
             driver_support: Ok(()),
             driver_job: Arc::default(),
@@ -228,6 +247,44 @@ impl LocalHostPanel {
             },
             disconnect: snapshot.and_then(Snapshot::disconnect_target),
             notice: snapshot.and_then(Snapshot::control_notice),
+        }
+    }
+
+    /// On Linux the application owns its own StatusNotifierItem icon whenever a
+    /// desktop tray watcher is available, reflecting the foreground Host state.
+    #[cfg(target_os = "linux")]
+    pub fn tray(&self) -> crate::platform::tray::TrayState {
+        use crate::platform::tray::{IconLook, MenuLabels, TrayState};
+        let host_running = self.status.owner == HostOwner::Application(true);
+        let snapshot = host_running.then_some(self.status.snapshot.as_ref()).flatten();
+        let incoming = if host_running {
+            self.incoming()
+        } else {
+            Incoming::Idle
+        };
+        let enabled = !host_running || snapshot.is_some_and(|s| s.enabled);
+        let name = snapshot
+            .and_then(|s| s.controller.as_deref())
+            .unwrap_or_default();
+        TrayState {
+            look: IconLook {
+                enabled,
+                active: incoming != Incoming::Idle,
+                warning: snapshot.is_some_and(|s| s.pending.is_some()),
+            },
+            tip: if !host_running {
+                tr::tip_idle().into()
+            } else {
+                match incoming {
+                    Incoming::Controlled => tr::tip_controlled(name),
+                    Incoming::Viewing => tr::tip_viewed(name),
+                    Incoming::Terminals => tr::tip_terminals().into(),
+                    Incoming::Idle if enabled => tr::tip_waiting().into(),
+                    Incoming::Idle => tr::tip_paused().into(),
+                }
+            },
+            disconnect: snapshot.and_then(Snapshot::disconnect_target),
+            labels: MenuLabels::current(),
         }
     }
 
@@ -334,7 +391,7 @@ impl LocalHostPanel {
                 #[cfg(target_os = "linux")]
                 _cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 #[cfg(not(target_os = "linux"))]
-                NativeBridge::clipboard_write_string(&text);
+                NativeBridge::local_clipboard_write_string(&text);
             })
     }
 
@@ -433,6 +490,7 @@ impl LocalHostPanel {
                         page.child(self.render_pairing(&s, cx))
                             .child(self.render_devices(&s, cx))
                     })
+                    .children(self.render_gamepad_driver(cx))
                     .child(self.render_owner(cx))
                     .children(self.render_driver(cx)),
             )
@@ -808,6 +866,45 @@ impl LocalHostPanel {
                         .disabled(self.busy),
                     ),
             )
+    }
+
+    #[cfg(not(windows))]
+    fn render_gamepad_driver(&self, _: &mut Context<Self>) -> Option<Div> {
+        None
+    }
+
+    #[cfg(windows)]
+    fn render_gamepad_driver(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let message = match self.gamepad_driver {
+            _ if self.installing_gamepad => tr::gamepad_installing(),
+            Driver::Installed => tr::gamepad_installed(),
+            Driver::Missing => tr::gamepad_missing(),
+            Driver::Restart => tr::gamepad_restart(),
+            Driver::Cancelled => tr::gamepad_cancelled(),
+            Driver::Failed => tr::gamepad_failed(),
+            Driver::Unknown => tr::gamepad_unknown(),
+        };
+        Some(card(tr::gamepad_driver_title())
+            .child(muted(message))
+            .when(self.gamepad_driver.can_install() && !self.installing_gamepad, |card| {
+                let button = self.button("install-gamepad-driver", tr::gamepad_install(), cx, |this, cx| {
+                    if this.installing_gamepad || !this.gamepad_driver.can_install() || this.busy {
+                        return;
+                    }
+                    this.installing_gamepad = true;
+                    cx.notify();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx.background_spawn(async { gamepad_driver::install() }).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.installing_gamepad = false;
+                            this.gamepad_driver = result;
+                            cx.notify();
+                        });
+                    }).detach();
+                }).disabled(self.busy);
+                card.child(muted(tr::gamepad_install_hint()))
+                    .child(div().flex().child(button))
+            }))
     }
 
     /// How the Host runs is a property of this computer, not of a session.

@@ -1,4 +1,6 @@
 use deskpane_i18n as tr;
+use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -100,6 +102,9 @@ impl Default for ClientStoreData {
 
 pub struct PairingStore {
     file_path: PathBuf,
+    /// Devices whose clipboard was turned off while saving failed. The file
+    /// still says on until some later save, so no reload may believe it.
+    unsaved_off: Mutex<HashSet<String>>,
     #[cfg(test)]
     before_replace: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -118,6 +123,7 @@ impl PairingStore {
     pub fn new(file_path: PathBuf) -> Self {
         Self {
             file_path,
+            unsaved_off: Mutex::default(),
             #[cfg(test)]
             before_replace: None,
         }
@@ -158,19 +164,29 @@ impl PairingStore {
         Ok(data)
     }
 
+    /// Like `parse`, but without what turned out wrong since it was saved.
+    fn read(&self, bytes: &[u8]) -> std::io::Result<ClientStoreData> {
+        let mut data = Self::parse(bytes)?;
+        let unsaved_off = self.unsaved_off.lock();
+        for host in &mut data.hosts {
+            host.clipboard_enabled &= !unsaved_off.contains(&host.host_id);
+        }
+        Ok(data)
+    }
+
     pub fn load(&self) -> ClientStoreData {
         self.load_or_create().unwrap_or_default()
     }
 
     fn load_or_create(&self) -> std::io::Result<ClientStoreData> {
         match fs::read(&self.file_path) {
-            Ok(bytes) => return Self::parse(&bytes),
+            Ok(bytes) => return self.read(&bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
         let _lock = self.lock()?;
         match fs::read(&self.file_path) {
-            Ok(bytes) => Self::parse(&bytes),
+            Ok(bytes) => self.read(&bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let fresh = ClientStoreData::default();
                 self.write_json(&serde_json::to_vec_pretty(&fresh)?, None)?;
@@ -206,14 +222,15 @@ impl PairingStore {
     ) -> std::io::Result<ClientStoreData> {
         record.cert_fingerprint = normalize_fingerprint(&record.cert_fingerprint);
         let replacement = serde_json::to_value(&record)?;
-        self.edit_hosts(&record.host_id, current, |hosts, index| {
+        let result = self.edit_hosts(&record.host_id, current, |hosts, index| {
             if let Some(index) = index {
                 hosts[index] = replacement;
             } else {
                 hosts.push(replacement);
             }
             Ok(())
-        })
+        });
+        self.remember_off(&record, result)
     }
 
     pub fn remove_host(
@@ -221,10 +238,12 @@ impl PairingStore {
         host_id: &str,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
-        self.edit_hosts(host_id, current, |hosts, index| {
+        let data = self.edit_hosts(host_id, current, |hosts, index| {
             hosts.remove(index.ok_or_else(missing_pairing)?);
             Ok(())
-        })
+        })?;
+        self.unsaved_off.lock().remove(host_id);
+        Ok(data)
     }
 
     pub fn rename_host(
@@ -245,7 +264,7 @@ impl PairingStore {
         host: &PairedHostRecord,
         current: &ClientStoreData,
     ) -> std::io::Result<ClientStoreData> {
-        self.edit_hosts(&host.host_id, current, |hosts, index| {
+        let result = self.edit_hosts(&host.host_id, current, |hosts, index| {
             let index = index.ok_or_else(missing_pairing)?;
             let saved = &current.hosts[index];
             if host.auth_token != saved.auth_token || host.cert_fingerprint != saved.cert_fingerprint
@@ -257,7 +276,15 @@ impl PairingStore {
                 hosts[index]["selectedDisplayId"] = display.clone().into();
             }
             Ok(())
-        })
+        });
+        self.remember_off(host, result)
+    }
+
+    fn remember_off<T>(&self, host: &PairedHostRecord, result: std::io::Result<T>) -> std::io::Result<T> {
+        if result.is_err() && !host.clipboard_enabled {
+            self.unsaved_off.lock().insert(host.host_id.clone());
+        }
+        result
     }
 
     fn edit_hosts(
@@ -271,7 +298,7 @@ impl PairingStore {
             return Err(std::io::Error::other("Expected a pairing file"));
         }
         let bytes = fs::read(&self.file_path)?;
-        if &Self::parse(&bytes)? != current {
+        if &self.read(&bytes)? != current {
             return Err(std::io::Error::other("Saved pairings changed"));
         }
         let mut matches = current
@@ -292,10 +319,18 @@ impl PairingStore {
         let hosts = json["hosts"]
             .as_array_mut()
             .ok_or_else(|| std::io::Error::other("Invalid host list"))?;
+        // Every save also makes up for the closes that could not be saved.
+        for (value, host) in hosts.iter_mut().zip(&current.hosts) {
+            if self.unsaved_off.lock().contains(&host.host_id) {
+                value["clipboardEnabled"] = false.into();
+            }
+        }
         edit(hosts, index)?;
         let next = serde_json::to_vec_pretty(&json)?;
         let data = Self::parse(&next)?;
         self.write_json(&next, Some(&bytes))?;
+        // Only what this save wrote is settled.
+        self.unsaved_off.lock().retain(|id| !data.hosts.iter().any(|h| &h.host_id == id));
         Ok(data)
     }
 }
@@ -533,18 +568,32 @@ impl SessionHistoryStore {
     }
 }
 
+/// Reads a value this version does not know, such as a choice added by a newer
+/// one, as the default of that field instead of failing the whole file.
+pub(super) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Only durable user choices belong here. Never restore a live connection,
 /// permissions, or input ownership from the previous session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DevicePreferences {
+    #[serde(deserialize_with = "or_default")]
     pub source: VideoSourcePreference,
     /// Keep the binding even if the user switches to network while unplugged.
     pub capture_id: Option<String>,
     pub capture_name: Option<String>,
+    #[serde(deserialize_with = "or_default")]
     pub sync_mode: SyncModePolicy,
     pub audio: DeviceAudio,
     /// Only used for audio sent by this Host over the network.
+    #[serde(deserialize_with = "or_default")]
     pub audio_quality: NetworkAudioQuality,
     pub hide_cursor: bool,
     pub forward_shortcuts: bool,
@@ -553,6 +602,8 @@ pub struct DevicePreferences {
     pub original_scale: bool,
     pub brightness_percent: u8,
     pub show_stats: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub stats_overlay: crate::model::stats_overlay::StatsOverlayPreferences,
     /// Prefer HEVC 4:4:4 full-chroma streaming during Office scenes (default off).
     pub office_chroma_444: bool,
 }
@@ -573,6 +624,7 @@ impl Default for DevicePreferences {
             original_scale: false,
             brightness_percent: 100,
             show_stats: false,
+            stats_overlay: Default::default(),
             office_chroma_444: false,
         }
     }
@@ -581,8 +633,8 @@ impl Default for DevicePreferences {
 impl DevicePreferences {
     pub fn choose_source(&mut self, device: Option<(&str, &str, bool)>) {
         self.source = match device {
-            Some((id, name, is_card)) => {
-                if is_card {
+            Some((id, name, remember_input)) => {
+                if remember_input {
                     self.capture_id = Some(id.into());
                     self.capture_name = Some(name.into());
                 }
@@ -737,6 +789,22 @@ fn virtual_display_prefs_migrate_legacy_layouts_without_overwriting_new_entries(
     assert_eq!(prefs.virtual_display_pref("missing"), VirtualDisplayPreference::default());
 }
 
+#[test]
+fn retired_auto_replace_never_disables_a_monitor_by_default() {
+    use deskpane_protocol::VirtualDisplayLayout::{Mirror, ReplaceOnly};
+    let mut prefs: ClientPrefsData = serde_json::from_str(r#"{
+        "virtualDisplayLayouts": {"old":"replace", "off":"replace_only"},
+        "virtualDisplays": {"saved":{"layout":"replace","enabled":true}}
+    }"#).unwrap();
+    assert!(prefs.migrate_virtual_displays());
+    assert!(!prefs.migrate_virtual_displays());
+    for id in ["old", "saved", "new"] {
+        assert_eq!(prefs.virtual_display_pref(id).layout, Mirror);
+    }
+    assert!(prefs.virtual_display_pref("saved").enabled);
+    assert_eq!(prefs.virtual_display_pref("off").layout, ReplaceOnly);
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CaptureInput {
@@ -752,6 +820,7 @@ pub struct DeviceAudio {
     pub muted: bool,
     pub volume_percent: u8,
     pub mute_inactive: bool,
+    #[serde(deserialize_with = "or_default")]
     pub input: CaptureInput,
     pub output_uid: Option<String>,
 }
@@ -781,7 +850,7 @@ impl Default for VirtualDisplayPreference {
         Self {
             enabled: false,
             mode: deskpane_protocol::DisplayMode::new(1920, 1080, 60),
-            layout: deskpane_protocol::VirtualDisplayLayout::Replace,
+            layout: deskpane_protocol::VirtualDisplayLayout::Mirror,
         }
     }
 }
@@ -800,9 +869,9 @@ pub struct ClientPrefsData {
     /// Only look for new releases when asked.
     #[serde(default)]
     pub skip_update_check: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub video_source_preference: VideoSourcePreference,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub sync_mode_policy: SyncModePolicy,
     #[serde(default)]
     pub video_limits_mbps: std::collections::HashMap<String, u16>,
@@ -898,6 +967,16 @@ impl ClientPrefsData {
     /// without overwriting newer explicit preferences.
     pub fn migrate_virtual_displays(&mut self) -> bool {
         let mut changed = false;
+        use deskpane_protocol::VirtualDisplayLayout::{Mirror, Replace};
+        // Do not turn off a physical display without an explicit choice.
+        for layout in self.virtual_display_layouts.values_mut()
+            .chain(self.virtual_displays.values_mut().map(|pref| &mut pref.layout))
+        {
+            if *layout == Replace {
+                *layout = Mirror;
+                changed = true;
+            }
+        }
         for (host_id, &layout) in &self.virtual_display_layouts {
             if !self.virtual_displays.contains_key(host_id) {
                 self.virtual_displays.insert(

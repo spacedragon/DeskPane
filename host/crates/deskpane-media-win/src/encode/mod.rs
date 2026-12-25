@@ -7,9 +7,13 @@ mod async_wait;
 #[cfg(any(windows, test))]
 mod vbv;
 #[cfg(any(windows, test))]
+mod hevc_ltr;
+#[cfg(any(windows, test))]
 mod ltr;
 #[cfg(any(windows, test))]
 mod sample_clock;
+#[cfg(any(windows, test))]
+mod scene_cut;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Recovery {
@@ -22,6 +26,9 @@ pub enum Recovery {
     Full,
 }
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod amf;
 #[cfg(any(windows, test))]
 pub mod intel;
 #[cfg(windows)]
@@ -37,6 +44,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EncoderTier {
     Nvenc,
+    Amf,
     IntelQsv,
     MediaFoundationHw,
     MediaFoundationSw,
@@ -48,6 +56,7 @@ impl EncoderTier {
     pub fn name(self) -> &'static str {
         match self {
             Self::Nvenc => "NVENC",
+            Self::Amf => "AMF",
             Self::IntelQsv => "INTEL-QSV",
             Self::MediaFoundationHw => "MFT-HW",
             Self::MediaFoundationSw => "MFT-SW",
@@ -193,11 +202,14 @@ pub enum EncodeError {
     InvalidConfig(String),
     #[error("encoder session capacity reached: {0}")]
     SessionLimit(String),
+    /// A failed rate update left no safe session to keep during deferred reopening.
+    #[error("encoder session lost: {0}")]
+    SessionLost(String),
     #[error("hardware encode error: {0}")]
     Backend(String),
 }
 
-/// Hardware low-latency video encoder abstraction (Tier 1: NVENC D3D11; Tier 2: Media Foundation MFT).
+/// Hardware low-latency video encoder abstraction (NVENC, AMF or Media Foundation MFT).
 pub trait HardwareVideoEncoder: Send {
     fn tier(&self) -> EncoderTier;
     fn codec(&self) -> VideoCodec;
@@ -349,6 +361,17 @@ pub(crate) fn create_encoder_with_diagnostics(
                             encoder: Box::new(enc) as Box<dyn HardwareVideoEncoder>,
                             recovery_retry_used: false,
                         }),
+                    EncoderTier::Amf => {
+                        if !amf::wanted_for(adapter.vendor_id) {
+                            return Err(amf::cooldown_error());
+                        }
+                        amf::AmfEncoder::new_with_diagnostics(device, cfg).map(
+                            |(enc, recovery_retry_used)| policy::CandidateOpenSuccess {
+                                encoder: Box::new(enc) as Box<dyn HardwareVideoEncoder>,
+                                recovery_retry_used,
+                            },
+                        )
+                    }
                     EncoderTier::IntelQsv => Err(intel::IntelQsvBackend::unavailable_error(codec)),
                     EncoderTier::MediaFoundationHw => {
                         let mut hw_cfg = cfg;
@@ -422,6 +445,7 @@ pub fn reopen_at_rate(
     cfg.bitrate_bps = bitrate_bps;
     Ok(match current.tier() {
         EncoderTier::Nvenc => Box::new(nvenc::NvencEncoder::new(device, cfg)?),
+        EncoderTier::Amf => Box::new(amf::AmfEncoder::new(device, cfg)?),
         EncoderTier::IntelQsv => return Err(intel::IntelQsvBackend::unavailable_error(cfg.codec).error),
         EncoderTier::MediaFoundationHw => Box::new(mft::MftHardwareEncoder::new_hardware(device, cfg)?),
         EncoderTier::MediaFoundationSw => Box::new(mft::MftHardwareEncoder::new_software(device, cfg)?),
@@ -640,6 +664,7 @@ mod tests {
             (3840, 2160, 120, 2400, 2400),
         ] {
             assert_eq!(max(VideoCodec::Hevc, w, h, fps, Nvenc), hevc, "{w}x{h}@{fps}");
+            assert_eq!(max(VideoCodec::Hevc, w, h, fps, Amf), hevc, "{w}x{h}@{fps}");
             assert_eq!(max(VideoCodec::H264, w, h, fps, MediaFoundationHw), h264, "{w}x{h}@{fps}");
         }
         assert_eq!(max(VideoCodec::Hevc, 3840, 2160, 60, MediaFoundationSw), 450);
@@ -702,6 +727,7 @@ mod tests {
     #[test]
     fn encoder_tier_names_distinguish_hw_and_sw_mft() {
         assert_eq!(EncoderTier::Nvenc.name(), "NVENC");
+        assert_eq!(EncoderTier::Amf.name(), "AMF");
         assert_eq!(EncoderTier::IntelQsv.name(), "INTEL-QSV");
         assert_eq!(EncoderTier::MediaFoundationHw.name(), "MFT-HW");
         assert_eq!(EncoderTier::MediaFoundationSw.name(), "MFT-SW");

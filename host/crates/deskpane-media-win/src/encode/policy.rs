@@ -17,7 +17,7 @@ use super::{EncodeError, EncoderTier};
 
 /// Environment variable selecting a preferred or forced encoder backend.
 ///
-/// Supported values (case-insensitive): `auto` (default), `nvenc`,
+/// Supported values (case-insensitive): `auto` (default), `nvenc`, `amf`,
 /// `intel` (`qsv`/`vpl`), `mft` (MFT-HW then MFT-SW), `mft-hw`, `mft-sw`.
 pub const ENCODER_PREF_ENV: &str = "DESKPANE_ENCODER";
 
@@ -233,7 +233,7 @@ impl BackendCapabilities {
 
 /// User- or policy-selected encoder preference.
 ///
-/// Explicit backend selections (`Nvenc`, `IntelQsv`, `MftHw`, `MftSw`)
+/// Explicit backend selections (`Nvenc`, `Amf`, `IntelQsv`, `MftHw`, `MftSw`)
 /// are strictly honored: the selector never silently falls back to a different
 /// backend behind the user's back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -243,6 +243,7 @@ pub enum EncoderPreference {
     /// Legacy `DESKPANE_FORCE_MFT=1`: skip native vendor SDKs and use MFT-HW then MFT-SW.
     ForceMft,
     Nvenc,
+    Amf,
     IntelQsv,
     /// Any Media Foundation backend (`MFT-HW` then `MFT-SW`).
     MftAny,
@@ -256,6 +257,7 @@ impl EncoderPreference {
             Self::Auto => "auto",
             Self::ForceMft => "force-mft",
             Self::Nvenc => "nvenc",
+            Self::Amf => "amf",
             Self::IntelQsv => "intel",
             Self::MftAny => "mft",
             Self::MftHw => "mft-hw",
@@ -277,6 +279,7 @@ impl EncoderPreference {
             return match enc.as_str() {
                 "auto" => Ok(Self::Auto),
                 "nvenc" => Ok(Self::Nvenc),
+                "amf" => Ok(Self::Amf),
                 "intel" | "qsv" | "vpl" | "intel-qsv" => Ok(Self::IntelQsv),
                 "mft" => Ok(Self::MftAny),
                 "mft-hw" | "mfthw" => Ok(Self::MftHw),
@@ -873,7 +876,7 @@ pub fn build_candidate_plan(
 
     let native_for_vendor = match vendor {
         GpuVendor::Nvidia => Some(EncoderTier::Nvenc),
-        GpuVendor::Amd => None,
+        GpuVendor::Amd => Some(EncoderTier::Amf),
         GpuVendor::Intel => Some(EncoderTier::IntelQsv),
         GpuVendor::Other(_) => None,
     };
@@ -934,6 +937,11 @@ pub fn build_candidate_plan(
         EncoderPreference::Nvenc => {
             for &codec in &usable_codecs {
                 candidates.push((EncoderTier::Nvenc, codec));
+            }
+        }
+        EncoderPreference::Amf => {
+            for &codec in &usable_codecs {
+                candidates.push((EncoderTier::Amf, codec));
             }
         }
         EncoderPreference::IntelQsv => {
@@ -1004,6 +1012,7 @@ where
         // Explicit wrong-vendor check when a user manually forces a vendor backend.
         let required_vendor = match backend {
             EncoderTier::Nvenc => Some(GpuVendor::Nvidia),
+            EncoderTier::Amf => Some(GpuVendor::Amd),
             EncoderTier::IntelQsv => Some(GpuVendor::Intel),
             EncoderTier::MediaFoundationHw | EncoderTier::MediaFoundationSw => None,
             #[cfg(target_os = "linux")]
@@ -1208,6 +1217,12 @@ pub fn classify_runtime_error(
         } else {
             (FailureStage::Encode, FailureReason::BackendError)
         };
+    // AMF can discover a rejected rate change just before the next frame.
+    let stage = if matches!(error, EncodeError::SessionLost(_)) {
+        FailureStage::Reconfigure
+    } else {
+        stage
+    };
     let code = extract_numeric_status(&lower);
     EncoderAttempt::new(backend, codec, stage, reason, code, Some(&raw))
 }
@@ -1262,6 +1277,7 @@ pub fn classify_init_error(
         EncodeError::Backend(_) if lower.contains("createbitstreambuffer") => {
             (FailureStage::Allocate, FailureReason::BackendError)
         }
+        EncodeError::SessionLost(_) => (FailureStage::SessionOpen, FailureReason::BackendError),
         EncodeError::Backend(_) => (FailureStage::Initialize, FailureReason::BackendError),
     };
     let code = extract_numeric_status(&lower);
@@ -1411,7 +1427,9 @@ mod tests {
         assert_eq!(
             amd_plan.candidates,
             vec![
+                (EncoderTier::Amf, VideoCodec::Hevc),
                 (EncoderTier::MediaFoundationHw, VideoCodec::Hevc),
+                (EncoderTier::Amf, VideoCodec::H264),
                 (EncoderTier::MediaFoundationHw, VideoCodec::H264),
                 (EncoderTier::MediaFoundationSw, VideoCodec::Hevc),
                 (EncoderTier::MediaFoundationSw, VideoCodec::H264),
@@ -1495,6 +1513,13 @@ mod tests {
         );
         assert!(EncoderPreference::parse(Some("bogus"), None).is_err());
 
+        let preference = EncoderPreference::parse(Some("amf"), Some("1")).unwrap();
+        assert_eq!(preference, EncoderPreference::Amf);
+        assert_eq!(
+            build_candidate_plan(amd().vendor, &[VideoCodec::Hevc], preference).candidates,
+            [(EncoderTier::Amf, VideoCodec::Hevc)]
+        );
+
         // Forcing NVENC on an AMD card MUST fail with WrongVendor instead of falling back.
         let mut tracker = FailureTracker::default();
         let mut limiter = LogLimiter::default();
@@ -1534,6 +1559,9 @@ mod tests {
                 codec: VideoCodec::H264,
                 ..request
             })
+            .is_err());
+        assert!(BackendCapabilities::for_encoder(EncoderTier::Amf, true)
+            .check_request(&request)
             .is_err());
         assert!(BackendCapabilities::for_encoder(EncoderTier::Nvenc, false)
             .check_request(&request)
@@ -1632,6 +1660,228 @@ mod tests {
                 FailureReason::UnsupportedFrameRate
             ))
         );
+    }
+
+    #[test]
+    fn forced_amf_can_change_codec_but_never_backend_or_surface() {
+        let now = Instant::now();
+        let mut tracker = FailureTracker::default();
+        let mut limiter = LogLimiter::default();
+        let preference = EncoderPreference::parse(Some("amf"), Some("1")).unwrap();
+        let caps = BackendCapabilities::for_encoder(EncoderTier::Amf, true);
+        assert_eq!(caps.supported_formats, [PixelFormat::Nv12]);
+        let codecs = [VideoCodec::Hevc, VideoCodec::H264];
+        let rejected = select_encoder_with::<(), _>(
+            &amd(),
+            &codecs,
+            preference,
+            PixelFormat::Ayuv,
+            None,
+            &mut tracker,
+            &mut limiter,
+            now,
+            |_, _| panic!("AMF cannot accept AYUV"),
+        )
+        .unwrap_err();
+        assert!(rejected.1.selected_backend.is_none());
+        let (codec, diag) = select_encoder_with(
+            &amd(),
+            &codecs,
+            preference,
+            PixelFormat::Nv12,
+            None,
+            &mut tracker,
+            &mut limiter,
+            now,
+            |backend, codec| {
+                assert_eq!(backend, EncoderTier::Amf);
+                if codec == VideoCodec::Hevc {
+                    return Err(classify_init_error(
+                        backend,
+                        codec,
+                        EncodeError::Unavailable("rejected".into()),
+                    ));
+                }
+                Ok(CandidateOpenSuccess {
+                    encoder: codec,
+                    recovery_retry_used: true,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(codec, VideoCodec::H264);
+        assert!(diag.fallback_used && diag.recovery_retry_used);
+        assert_eq!(diag.to_wire().backend.as_deref(), Some("AMF"));
+        assert_eq!(
+            diag.pixel_format.chroma(),
+            deskpane_protocol::VideoChroma::Yuv420
+        );
+        let (_, blocked) = select_encoder_with::<(), _>(
+            &amd(),
+            &[VideoCodec::Hevc],
+            preference,
+            PixelFormat::Nv12,
+            None,
+            &mut tracker,
+            &mut limiter,
+            now,
+            |_, _| panic!("forced AMF must respect cooldown"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            blocked.last_failure.unwrap().reason,
+            FailureReason::InCooldown
+        );
+        let (_, wrong_vendor) = select_encoder_with::<(), _>(
+            &nvidia(),
+            &[VideoCodec::Hevc],
+            preference,
+            PixelFormat::Nv12,
+            None,
+            &mut tracker,
+            &mut limiter,
+            now,
+            |_, _| panic!("wrong vendor"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            wrong_vendor.last_failure.unwrap().reason,
+            FailureReason::WrongVendor
+        );
+    }
+
+    #[test]
+    fn missing_amf_runtime_only_allows_mft_in_auto_mode() {
+        for preference in [EncoderPreference::Amf, EncoderPreference::Auto] {
+            let result = select_encoder_with(
+                &amd(),
+                &[VideoCodec::Hevc],
+                preference,
+                PixelFormat::Nv12,
+                None,
+                &mut FailureTracker::default(),
+                &mut LogLimiter::default(),
+                Instant::now(),
+                |backend, _| match backend {
+                    EncoderTier::Amf => Err(EncoderAttemptError::new(
+                        EncodeError::Unavailable("amfrt64.dll missing".into()),
+                        FailureStage::RuntimeLoad,
+                        FailureReason::RuntimeMissing,
+                        None,
+                        "missing runtime",
+                    )),
+                    EncoderTier::MediaFoundationHw => Ok(CandidateOpenSuccess {
+                        encoder: backend,
+                        recovery_retry_used: false,
+                    }),
+                    other => panic!("unexpected backend {other:?}"),
+                },
+            );
+            let diag = if preference == EncoderPreference::Amf {
+                let (_, diag) = result.unwrap_err();
+                assert!(diag.selected_backend.is_none());
+                assert!(!diag.fallback_used);
+                *diag
+            } else {
+                let (backend, diag) = result.unwrap();
+                assert_eq!(backend, EncoderTier::MediaFoundationHw);
+                assert!(diag.fallback_used);
+                diag
+            };
+            assert_eq!(diag.attempts.len(), 1);
+            assert_eq!(diag.attempts[0].backend, EncoderTier::Amf);
+            assert_eq!(
+                diag.last_failure.unwrap().reason,
+                FailureReason::RuntimeMissing
+            );
+        }
+    }
+
+    #[test]
+    fn lost_amf_rate_session_falls_back_to_same_codec_mft_in_auto() {
+        let now = Instant::now();
+        let mut tracker = FailureTracker::default();
+        let mut limiter = LogLimiter::default();
+        let failure = classify_runtime_error(
+            EncoderTier::Amf,
+            VideoCodec::Hevc,
+            &EncodeError::SessionLost("rollback failed".into()),
+        );
+        assert_eq!(failure.stage, FailureStage::Reconfigure);
+        let delay = tracker.record_failure(
+            failure.backend,
+            failure.codec,
+            failure.stage,
+            failure.reason,
+            now,
+        );
+        let (selected, diag) = select_encoder_with(
+            &amd(),
+            &[VideoCodec::Hevc, VideoCodec::H264],
+            EncoderPreference::Auto,
+            PixelFormat::Nv12,
+            Some(failure),
+            &mut tracker,
+            &mut limiter,
+            now,
+            |backend, codec| {
+                Ok(CandidateOpenSuccess {
+                    encoder: (backend, codec),
+                    recovery_retry_used: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(selected, (EncoderTier::MediaFoundationHw, VideoCodec::Hevc));
+        assert!(diag.fallback_used);
+        assert_eq!(diag.attempts[0].reason, FailureReason::InCooldown);
+        assert_eq!(diag.last_failure.unwrap().stage, FailureStage::Reconfigure);
+        // AMF has a longer session guard. Its skip must not restart generic backoff.
+        let (_, diag) = select_encoder_with(
+            &amd(),
+            &[VideoCodec::Hevc],
+            EncoderPreference::Auto,
+            PixelFormat::Nv12,
+            None,
+            &mut tracker,
+            &mut limiter,
+            now + delay,
+            |backend, _| {
+                if backend == EncoderTier::Amf {
+                    return Err(super::super::amf::cooldown_error());
+                }
+                Ok(CandidateOpenSuccess {
+                    encoder: (),
+                    recovery_retry_used: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(diag.selected_backend, Some(EncoderTier::MediaFoundationHw));
+        assert_eq!(diag.attempts[0].stage, FailureStage::Cooldown);
+        assert_eq!(
+            tracker.consecutive_failures(EncoderTier::Amf, VideoCodec::Hevc),
+            1
+        );
+        let (_, diag) = select_encoder_with(
+            &amd(),
+            &[VideoCodec::Hevc],
+            EncoderPreference::Auto,
+            PixelFormat::Nv12,
+            None,
+            &mut tracker,
+            &mut limiter,
+            now + MAX_COOLDOWN,
+            |_, _| {
+                Ok(CandidateOpenSuccess {
+                    encoder: (),
+                    recovery_retry_used: false,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(diag.selected_backend, Some(EncoderTier::Amf));
+        assert!(!diag.fallback_used);
     }
 
     #[test]

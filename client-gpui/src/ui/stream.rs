@@ -215,13 +215,14 @@ pub(super) struct Stream {
     pub desktop_input: bool,
     pub hevc_recovery: bool,
     pub holding: bool,
-    pub overlay: String,
+    pub stats: crate::model::stats_overlay::StatsSnapshot,
     pub frame_rates: Option<FrameRates>,
     metrics_at: Option<Instant>,
     pub requests: u64,
     pub handoff_us: u64,
     pub input_peak: u64,
     pub last_decode: Option<u16>,
+    picked_at: Option<Instant>,
     waiting: Option<Instant>,
     behind: Option<(u16, Instant)>,
     target: Option<(u32, u32)>,
@@ -259,13 +260,14 @@ impl Default for Stream {
             desktop_input: false,
             hevc_recovery: false,
             holding: false,
-            overlay: String::new(),
+            stats: Default::default(),
             frame_rates: None,
             metrics_at: None,
             requests: 0,
             handoff_us: 0,
             input_peak: 0,
             last_decode: None,
+            picked_at: None,
             waiting: None,
             behind: None,
             target: None,
@@ -354,6 +356,14 @@ impl Stream {
         self.desktop_input && active.is_some() && active == next && !self.visibility.suspended()
     }
 
+    /// Counts the picture of `sequence` as drawn, for tests without a window.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn draw_without_window(&mut self, sequence: u64) {
+        let frame = VideoPresented { epoch: (sequence >> 16) as u32, seq: sequence as u16 };
+        let now = crate::bridge::NativeBridge::mach_now_ns() as f64 / 1e9;
+        self.display.lock().presented(frame, now);
+    }
+
     pub fn input_token(&self, ack: VideoPresented) -> Option<u32> {
         if self.desktop_input {
             self.health
@@ -405,6 +415,7 @@ impl Stream {
         counts.submitted = None;
         *self.display.lock() = counts;
         self.last_decode = None;
+        self.picked_at = None;
         self.waiting = None;
     }
 
@@ -439,7 +450,15 @@ impl Stream {
 
     pub fn picked(&mut self, seq: u16) {
         self.last_decode = Some(seq);
+        self.picked_at = Some(Instant::now());
         self.display.lock().pick(seq);
+    }
+
+    /// Whether a change outside the picture can be drawn with the next one.
+    /// When pictures stop, the 200 ms tick draws what was left waiting.
+    pub fn next_picture_is_near(&self, now: Instant) -> bool {
+        self.picked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
     }
 
     pub fn observe(
@@ -678,32 +697,31 @@ impl Stream {
         let slot_drops = overwritten.saturating_sub(slots);
         let vt_drops = vt.0.saturating_sub(drops);
         self.counters = (decoded, overwritten, vt.0);
-        let target = self
-            .target
-            .map(|(fps, bps)| tr::target_rate(fps, bps / 1_000_000))
-            .unwrap_or_else(|| tr::waiting_stats().into());
-        let ping = rtt
-            .map(|n| format!("{n} ms"))
-            .unwrap_or_else(|| tr::pending().into());
-        let tx = host
-            .zip(send)
-            .map(|(w, mbps)| {
-                tr::send_stats(mbps, w.peak_100ms_bytes as f64 * 0.00008, w.budget_skips + w.hold_skips + w.pressure_skips, w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed)
-            })
-            .unwrap_or_else(|| tr::waiting_sample().into());
-        let sync_line = av_sync.overlay_line();
-        let path = match rx.path {
-            "direct_ipv4" => tr::route_direct_v4(),
-            "direct_ipv6" => tr::route_direct_v6(),
-            "relay" => tr::route_relay(),
-            "other" => tr::route_other(),
-            _ => tr::unknown(),
+        let tx_snapshot = host.zip(send).map(|(w, mbps)| {
+            crate::model::stats_overlay::StatsTxSnapshot {
+                mbps,
+                peak_mbps: w.peak_100ms_bytes as f64 * 0.00008,
+                skips: w.budget_skips + w.hold_skips + w.pressure_skips,
+                drops: w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed,
+            }
+        });
+        self.stats = crate::model::stats_overlay::StatsSnapshot {
+            sampled: true,
+            has_presented: !self.legacy && d.first_presented.is_some(),
+            target: self.target,
+            route: crate::model::stats_overlay::StatsRoute::from_path(rx.path),
+            rtt_ms: rtt,
+            tx: tx_snapshot,
+            rx_mbps: rx.bitrate_mbps,
+            decoded_fps,
+            submitted_fps: submitted as f64 / seconds,
+            displayed_fps: fps,
+            max_gap_ms: d.max_ms,
+            long_gaps: d.long,
+            decoder_drops: vt_drops,
+            sequence_gaps: rx.sequence_gaps,
+            av_sync,
         };
-        self.overlay = tr::video_stats(
-            target, path, ping, tx, rx.bitrate_mbps, decoded_fps,
-            submitted as f64 / seconds, fps, d.max_ms, d.long, vt_drops,
-            rx.sequence_gaps, sync_line,
-        );
         if let Some(log) = &self.log {
             let since_request = |at: Option<Instant>| {
                 at.zip(self.request_at)
@@ -735,7 +753,7 @@ impl Stream {
             let mut row = json!({
                 "elapsed_ms":self.start.elapsed().as_millis() as u64,"window_ms":(seconds*1000.) as u64,
                 "epoch":self.health.map(|h|h.0.epoch),"host_last_seq":self.health.and_then(|h|h.0.latest),
-                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC"|"INTEL-QSV")),
+                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC"|"AMF"|"INTEL-QSV")),
                 "send_peak_100ms_mbps":host.map(|h|h.peak_100ms_bytes as f64*0.00008),
                 "send_mbps":send,"path":rx.path,"ping_rtt_ms":rtt,
                 "rx_mbps":rx.bitrate_mbps,"rx_fps":rx.rx_fps,"gap_total":rx.sequence_gaps,
@@ -1176,6 +1194,22 @@ mod tests {
         ] {
             assert_eq!(Rebuild::classify(reason), category);
         }
+    }
+
+    #[test]
+    fn ui_changes_wait_only_while_pictures_arrive() {
+        let ms = Duration::from_millis;
+        let mut s = Stream::default();
+        assert!(!s.next_picture_is_near(Instant::now()));
+        s.picked(10);
+        let at = s.picked_at.unwrap();
+        assert!(s.next_picture_is_near(at + ms(17)));
+        assert!(!s.next_picture_is_near(at + ms(100)));
+        s.picked(11);
+        assert!(s.next_picture_is_near(s.picked_at.unwrap() + ms(99)));
+        // A new source has not delivered anything yet.
+        s.invalidate();
+        assert!(!s.next_picture_is_near(at));
     }
 
     #[test]

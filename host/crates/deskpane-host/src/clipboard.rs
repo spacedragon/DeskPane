@@ -1,6 +1,30 @@
 use deskpane_protocol::{ClipboardAck, ClipboardUpdate, MAX_CLIPBOARD_TEXT_BYTES};
 use uuid::Uuid;
 
+/// Only a refusal known to precede any clipboard change rules out an echo.
+#[derive(Debug)]
+pub(crate) enum WriteFailure {
+    NotWritten(String),
+    Uncertain(String),
+}
+
+impl WriteFailure {
+    pub(crate) fn direct(reason: String) -> Self {
+        // desktop/windows.rs returns these before EmptyClipboard. Other errors
+        // can follow a partial change. Never infer this from a helper's ACK.
+        match reason.as_str() {
+            "OpenClipboard failed" | "clipboard unavailable in service mode" => Self::NotWritten(reason),
+            _ => Self::Uncertain(reason),
+        }
+    }
+
+    pub(crate) fn reason(self) -> String {
+        match self {
+            Self::NotWritten(reason) | Self::Uncertain(reason) => reason,
+        }
+    }
+}
+
 /// Coordinates bidirectional plain-text clipboard synchronization on the Host.
 ///
 /// Design invariants:
@@ -24,6 +48,20 @@ impl ClipboardCoordinator {
     /// Processes an incoming update from the connected macOS Client.
     /// Returns `(ack, should_write_to_os)`.
     pub fn handle_remote_update(
+        &mut self,
+        update: &ClipboardUpdate,
+        clipboard_enabled: bool,
+    ) -> (ClipboardAck, bool) {
+        let (ack, write) = self.prepare_remote_update(update, clipboard_enabled);
+        if write {
+            // Callers without write feedback still need immediate suppression.
+            self.pending_echo_suppression = Some(update.text.clone());
+            self.last_broadcast_text = Some(update.text.clone());
+        }
+        (ack, write)
+    }
+
+    pub(crate) fn prepare_remote_update(
         &mut self,
         update: &ClipboardUpdate,
         clipboard_enabled: bool,
@@ -53,8 +91,6 @@ impl ClipboardCoordinator {
         }
 
         self.host_seq += 1;
-        self.pending_echo_suppression = Some(update.text.clone());
-        self.last_broadcast_text = Some(update.text.clone());
 
         (
             ClipboardAck {
@@ -65,6 +101,33 @@ impl ClipboardCoordinator {
             },
             true,
         )
+    }
+
+    /// The session cannot consume a local notification until this write returns.
+    /// Leave an earlier echo intact if this attempt never touched the board.
+    pub(crate) fn finish_write(
+        &mut self,
+        ack: &mut ClipboardAck,
+        text: String,
+        result: Result<(), WriteFailure>,
+    ) {
+        if ack.host_seq == self.host_seq && !matches!(result, Err(WriteFailure::NotWritten(_))) {
+            self.pending_echo_suppression = Some(text);
+        }
+        if let Err(failure) = result {
+            ack.applied = false;
+            ack.reason = Some(failure.reason());
+        }
+    }
+
+    /// The native foreground relay rejects its own window's selections before
+    /// publishing. Keep duplicate tracking only until another copy replaces
+    /// this successful write. Unknown handoffs still need content suppression.
+    #[cfg(windows)]
+    pub(crate) fn owner_filtered(&mut self, ack: &ClipboardAck) {
+        if ack.applied && ack.host_seq == self.host_seq {
+            self.last_broadcast_text = self.pending_echo_suppression.take();
+        }
     }
 
     /// Processes a local Windows clipboard change notification (`WM_CLIPBOARDUPDATE`).
@@ -108,6 +171,23 @@ impl ClipboardCoordinator {
         })
     }
 
+    /// Shared by text and images, so that the client can order them.
+    pub(crate) fn next_seq(&mut self) -> u64 {
+        self.host_seq += 1;
+        self.host_seq
+    }
+
+    /// False for the echo of a remote update and for repeated notifications.
+    pub(crate) fn is_news(&self, text: &str) -> bool {
+        self.pending_echo_suppression.as_deref() != Some(text)
+            && self.last_broadcast_text.as_deref() != Some(text)
+    }
+
+    /// Something else replaced the last text, so copying it again counts.
+    pub(crate) fn forget_last(&mut self) {
+        self.last_broadcast_text = None;
+    }
+
     /// Resets session-local duplicate tracking on reconnect so newly copied text in a fresh
     /// session is always forwarded.
     pub fn reset_for_new_session(&mut self) {
@@ -115,3 +195,6 @@ impl ClipboardCoordinator {
         self.last_broadcast_text = None;
     }
 }
+
+#[cfg(test)]
+mod tests;

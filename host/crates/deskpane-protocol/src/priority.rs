@@ -2,6 +2,37 @@ use std::collections::VecDeque;
 
 use crate::{InputEvent, MessageBody, WireMessage, MAX_OUTBOUND_QUEUE_LEN};
 
+/// Input that a peer can miss without holding or typing anything wrong. A
+/// first press or a release of a key or button is not: a shortcut without its
+/// modifier is another shortcut.
+pub fn is_expendable_input(msg: &WireMessage) -> bool {
+    match &msg.body {
+        // The next full snapshot follows, or the peer lets this one expire.
+        MessageBody::Gamepad(_) => true,
+        MessageBody::InputEvent(ev) => matches!(
+            ev.event,
+            InputEvent::MouseMoveAbs { .. }
+                | InputEvent::MouseWheel { .. }
+                | InputEvent::Key { pressed: true, repeat: true, .. }
+        ),
+        _ => false,
+    }
+}
+
+fn moves_pointer(msg: &WireMessage) -> bool {
+    matches!(&msg.body, MessageBody::InputEvent(ev) if matches!(ev.event, InputEvent::MouseMoveAbs { .. }))
+}
+
+fn starts_at_pointer(msg: &WireMessage) -> bool {
+    matches!(&msg.body, MessageBody::InputEvent(ev) if matches!(ev.event,
+        InputEvent::MouseButton { pressed: true, .. } | InputEvent::MouseWheel { .. }))
+}
+
+fn releases_button(msg: &WireMessage) -> bool {
+    matches!(&msg.body, MessageBody::InputEvent(ev)
+        if matches!(ev.event, InputEvent::MouseButton { pressed: false, .. }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MessagePriority {
     Control,
@@ -22,6 +53,7 @@ impl MessagePriority {
             | MessageBody::DisplayState(_)
             | MessageBody::SelectDisplay(_)
             | MessageBody::ControlState(_)
+            | MessageBody::ClipboardPolicy { .. }
             | MessageBody::ReleaseAllInput(_)
             | MessageBody::StartStream(_)
             | MessageBody::SetVideoPolicy(_)
@@ -56,7 +88,10 @@ impl MessagePriority {
             | MessageBody::FileClipboardState { .. }
             | MessageBody::FileClipboardUpdate(_)
             | MessageBody::FileClipboardAck(_)
-            | MessageBody::FileClipboardFetch(_) => Self::Clipboard,
+            | MessageBody::FileClipboardFetch(_)
+            | MessageBody::ClipboardImageState { .. }
+            | MessageBody::ClipboardImageOffer(_)
+            | MessageBody::ClipboardImageAck(_) => Self::Clipboard,
             MessageBody::FileTransferListDir(_)
             | MessageBody::FileTransferDirListing(_)
             | MessageBody::FileTransferMkdir(_)
@@ -74,6 +109,9 @@ impl MessagePriority {
 
 /// Bounded outbound send queue that prioritizes control and input messages ahead of clipboard data,
 /// coalescing consecutive absolute mouse move events to keep input latency low.
+///
+/// `max_total` counts every frame that has not been handed out by `pop`. An accepted control, device
+/// toggle, first press or release is never evicted. A caller that cannot lose one must handle a refusal.
 #[derive(Debug)]
 pub struct PrioritizedOutboundQueue {
     max_total: usize,
@@ -116,6 +154,38 @@ impl PrioritizedOutboundQueue {
             MessageBody::FileClipboardUpdate(_) | MessageBody::FileClipboardAck(_)));
     }
 
+    /// Retire unsent copied text. Returns whether there was any.
+    pub fn discard_clipboard_text(&mut self) -> bool {
+        let before = self.clipboard.len();
+        self.clipboard.retain(|m| !matches!(m.body, MessageBody::ClipboardUpdate(_)));
+        self.clipboard.len() != before
+    }
+
+    /// Withdraw one paste target without discarding later copies in the FIFO.
+    pub fn discard_clipboard_update(&mut self, update_id: &str) -> bool {
+        let before = self.clipboard.len();
+        self.clipboard.retain(|msg| !matches!(&msg.body,
+            MessageBody::ClipboardUpdate(update) if update.update_id == update_id));
+        self.clipboard.len() != before
+    }
+
+    /// Take back the offer of one image. Returns whether it had yet to leave.
+    pub fn discard_clipboard_image_offer(&mut self, update_id: &str) -> bool {
+        let before = self.clipboard.len();
+        self.clipboard.retain(|msg| !matches!(&msg.body,
+            MessageBody::ClipboardImageOffer(offer) if offer.update_id == update_id));
+        self.clipboard.len() != before
+    }
+
+    /// Retire everything unsent about images. A change of permission overtakes
+    /// it, so it would seem to belong to the new permission.
+    pub fn discard_clipboard_images(&mut self) {
+        self.clipboard.retain(|m| !matches!(m.body,
+            MessageBody::ClipboardImageState { .. }
+                | MessageBody::ClipboardImageOffer(_)
+                | MessageBody::ClipboardImageAck(_)));
+    }
+
     /// Discard only this download's unsent data. The completion and
     /// concurrent transfers on the same connection must still be delivered.
     pub fn discard_download(&mut self, transfer_id: &str) {
@@ -133,13 +203,23 @@ impl PrioritizedOutboundQueue {
     /// Enqueues a message. Returns `true` if accepted (possibly after coalescing or dropping lower-priority
     /// stale data), or `false` if dropped because queue is saturated with equal/higher priority frames.
     pub fn push(&mut self, msg: WireMessage) -> bool {
-        let priority = MessagePriority::for_message(&msg);
+        // Turning device sync off is admitted like control. Turning it on is
+        // not, so it can never evict input.
+        let withdrawal = matches!(&msg.body, MessageBody::ClipboardToggle(t) if !t.enabled);
+        let priority = if withdrawal {
+            MessagePriority::Control
+        } else {
+            MessagePriority::for_message(&msg)
+        };
 
-        // ReleaseAllInput invalidates any unsent queued input events so a stale KeyDown
-        // can never be transmitted after ReleaseAllInput.
+        // ReleaseAllInput invalidates any unsent queued keyboard/mouse events so a stale
+        // KeyDown can never be transmitted after ReleaseAllInput, while preserving queued
+        // Gamepad snapshots (including one-shot None unplugs) in FIFO order.
         if matches!(msg.body, MessageBody::ReleaseAllInput(_)) {
-            self.dropped_count += self.input.len() as u64;
-            self.input.clear();
+            let before = self.input.len();
+            self.input
+                .retain(|queued| matches!(queued.body, MessageBody::Gamepad(_)));
+            self.dropped_count += (before - self.input.len()) as u64;
         }
 
         // Coalesce consecutive mouse move events at the tail of the input queue.
@@ -163,7 +243,7 @@ impl PrioritizedOutboundQueue {
                 MessagePriority::Control => {
                     if self.file_transfer.pop_front().is_some()
                         || self.clipboard.pop_front().is_some()
-                        || self.input.pop_front().is_some()
+                        || self.evict_input(&msg)
                     {
                         self.dropped_count += 1;
                     } else {
@@ -174,6 +254,7 @@ impl PrioritizedOutboundQueue {
                 MessagePriority::Input => {
                     if self.file_transfer.pop_front().is_some()
                         || self.clipboard.pop_front().is_some()
+                        || self.evict_input(&msg)
                     {
                         self.dropped_count += 1;
                     } else {
@@ -199,12 +280,57 @@ impl PrioritizedOutboundQueue {
         }
 
         match priority {
+            // Ahead of anything that could renew control, but behind earlier
+            // toggles, which must not undo it.
+            MessagePriority::Control if withdrawal => {
+                let at = self
+                    .control
+                    .iter()
+                    .rposition(|m| matches!(m.body, MessageBody::ClipboardToggle(_)))
+                    .map_or(0, |last| last + 1);
+                self.control.insert(at, msg);
+            }
             MessagePriority::Control => self.control.push_back(msg),
             MessagePriority::Input => self.input.push_back(msg),
+            // Once accepted, order an enable with control and never evict it.
+            MessagePriority::Clipboard if matches!(msg.body, MessageBody::ClipboardToggle(_)) => {
+                self.control.push_back(msg)
+            }
             MessagePriority::Clipboard => self.clipboard.push_back(msg),
             MessagePriority::FileTransfer => self.file_transfer.push_back(msg),
         }
         true
+    }
+
+    /// Drops the oldest expendable input, but not the move that tells where a
+    /// later click or wheel step happens. `incoming` comes after all of it.
+    /// The last move of a drag goes only if there is nothing else: if the
+    /// session ended instead, the peer would let go at that older place too.
+    /// An expendable `incoming` cannot end the session, so it goes instead.
+    fn evict_input(&mut self, incoming: &WireMessage) -> bool {
+        let (mut position_used, mut drag_ends) = (starts_at_pointer(incoming), releases_button(incoming));
+        let (mut oldest, mut last_resort) = (None, None);
+        for (at, msg) in self.input.iter().enumerate().rev() {
+            if moves_pointer(msg) {
+                match (position_used, drag_ends) {
+                    (true, _) => {}
+                    (false, true) => last_resort = Some(at),
+                    (false, false) => oldest = Some(at),
+                }
+                // Any earlier position is overruled by this one.
+                (position_used, drag_ends) = (false, false);
+                continue;
+            }
+            position_used |= starts_at_pointer(msg);
+            drag_ends |= releases_button(msg);
+            if is_expendable_input(msg) {
+                oldest = Some(at);
+            }
+        }
+        if is_expendable_input(incoming) {
+            last_resort = None;
+        }
+        oldest.or(last_resort).and_then(|at| self.input.remove(at)).is_some()
     }
 
     pub fn pop(&mut self) -> Option<WireMessage> {

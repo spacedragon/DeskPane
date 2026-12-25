@@ -2139,10 +2139,14 @@ impl MainWindowView {
                     host,
                     cx,
                     |this, address, label, cx| {
-                        NativeBridge::clipboard_write_string(address);
+                        let copied = NativeBridge::local_clipboard_write_string(address);
                         this.popover = OpenPopover::None;
                         this.controller.update(cx, |c, cx| {
-                            c.push_notice(NoticeLevel::Info, tr::copy_success(label));
+                            if copied {
+                                c.push_notice(NoticeLevel::Info, tr::copy_success(label));
+                            } else {
+                                c.push_notice(NoticeLevel::Warning, tr::copy_failed().into());
+                            }
                             cx.notify();
                         });
                         cx.notify();

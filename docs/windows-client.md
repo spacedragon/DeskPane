@@ -24,6 +24,32 @@ On Windows the application, the service, its agent and tray and the elevated hel
 
 Graphical control, view only and the [terminal](terminal.md) are authorized separately. A device that is allowed to control cannot open a terminal by default.
 
+## Image clipboard
+
+A macOS or Windows client can sync still images both ways with a **Windows Host running in the foreground**. The installed Windows service does not negotiate image sync, even when a user is signed in and the tray is running. The tray can relay plain text if both sides allow clipboard sync. Stopping the service does not automatically start a foreground Host.
+
+Allow clipboard sync on the Host and enable **Clipboard sync** for the paired device on the client. The same switch covers images even if the hint mentions only text. Control the ordinary, unlocked desktop. Both ends must support images and confirm the current clipboard permissions. File transfer permission is separate. Older versions without image support can still sync text if permitted. Pasting after copying an unsupported image may insert whatever is already on the destination clipboard.
+
+### What to copy
+
+- Copy the image itself or send a screenshot to the clipboard on either computer, then paste it into an app on the other. Copying a saved screenshot in Finder or Explorer selects a [file](file-transfer.md). Text or files take precedence over an image offered alongside them. Try **Copy Image** or capture the selection as a screenshot.
+- macOS reads PNG or TIFF and writes PNG. Windows reads PNG or a compatible bitmap (DIBV5 or DIB) and publishes DIBV5 plus PNG when available. DeskPane sends an 8-bit-per-channel PNG with transparency when present. Mac screenshots convert to sRGB. Prefer PNG for transparency. Windows bitmaps with all alpha bytes zero are treated as opaque.
+- Limits are **16,384 pixels per side**, **33,177,600 pixels total** and **32 MiB per encoded PNG**. Crop an oversized image and copy it again.
+
+### If paste has to wait
+
+When you press ⌘V, Ctrl+V or Shift+Insert in the remote desktop, DeskPane can wait up to 20 seconds for the Host to confirm the pending copy. If you see “Sending what you copied”, wait. Another key or click can cancel the shortcut. When copying from the Host, let the transfer finish before pasting locally.
+
+- “Delivery to the remote clipboard is unconfirmed” means the paste was canceled but the copy may still arrive. Copy again before retrying.
+- If DeskPane detects an oversized copy or the Host reports a failed write, the shortcut stays blocked for that copy while sync is active. Copy less or copy again to retry.
+- If the Host reports that text sync is off, the waiting paste is canceled. Pressing the shortcut again can paste what's already on the Host. The remote app's **Paste** menu command also uses the Host's current clipboard.
+
+A newer copy of text or an image can replace a pending image only if DeskPane can sync the new content. Text over 64 KiB in UTF-8 is skipped, so the earlier image may still arrive. DeskPane suppresses echoes, so an immediate repeat of the same image on the Host may be skipped.
+
+When you disconnect, lose control or turn sync off, DeskPane cancels queued copies. Data already handed off for delivery can still arrive. On macOS, a simultaneous local copy can be overwritten.
+
+The foreground Windows Host may skip a copy if it loses desktop access or cannot tell which clipboard contents are current. Image sync may need fresh permission even if text works again. **Copy again after switching Hosts, reconnecting or restoring access.**
+
 ## Audio Quality and Scenes
 
 The control center offers the same choices on macOS and Windows. They are saved per Host.

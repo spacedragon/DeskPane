@@ -1828,6 +1828,7 @@ dependencies = [
  "deskpane-media-win",
  "deskpane-protocol",
  "flate2",
+ "futures-core",
  "gilrs",
  "gpui",
  "gpui-kit",
@@ -1863,6 +1864,7 @@ dependencies = [
  "webpki-roots",
  "windows 0.62.2",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -1876,6 +1878,7 @@ dependencies = [
  "deskpane-protocol",
  "evdev",
  "libc",
+ "png",
  "portable-pty",
  "rand 0.8.8",
  "rcgen 0.13.2",
@@ -1892,8 +1895,12 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vigem-client",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
  "windows 0.58.0",
  "windows-sys 0.59.0",
+ "x11rb",
 ]
 
 [[package]]
