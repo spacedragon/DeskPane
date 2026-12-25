@@ -45,6 +45,33 @@ fn navigation_buttons<V: 'static>(
 const TITLEBAR_HEIGHT: f64 = 44.0;
 const HUD_WIDTH: f64 = 340.0;
 const HUD_MARGIN: f64 = 16.0;
+const BANNER_TOP: f32 = 16.0;
+const BANNER_HEIGHT: f32 = 36.0;
+
+/// Centers a connection or notice capsule at the top of the canvas.
+fn top_banner(capsule: Div) -> Div {
+    div()
+        .absolute()
+        .top(px(BANNER_TOP))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            capsule
+                .h(px(BANNER_HEIGHT))
+                .px(px(14.0))
+                .rounded(px(18.0))
+                .bg(tokens::hud_bg())
+                .border_1()
+                .border_color(tokens::hud_border())
+                .text_color(rgb(0xF4F4F5))
+                .text_size(px(13.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0)),
+        )
+}
 
 // Keep the backdrop in place through mouse-up. A press inside the occluding
 // panel (including a slider drag) never arms a click on the backdrop.
@@ -82,6 +109,7 @@ fn hud_layer<V: 'static>(
         .child(panel.absolute().occlude())
 }
 mod corner;
+mod stats_overlay;
 
 const FILE_DROP_GROUP: &str = "session-canvas";
 
@@ -135,8 +163,10 @@ pub struct SessionWindowView {
     focus_handle: FocusHandle,
     brightness_slider: Entity<SliderState>,
     audio_volume_slider: Entity<SliderState>,
+    bitrate_slider: Entity<SliderState>,
     canvas_size: SizeF,
     corner: corner::Corner,
+    stats_cache: stats_overlay::StatsOverlayCache,
     saved_hud: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -233,6 +263,8 @@ impl SessionWindowView {
 
         let (audio_volume_slider, ctrl_obs, vol_sub) =
             preferences::bind_volume(&controller, Surface::Session, window, cx);
+        let (bitrate_slider, bitrate_obs, bitrate_sub) =
+            super::bitrate::bind_bitrate_slider(&controller, window, cx);
 
         let bright_sub = cx.subscribe_in(
             &brightness_slider,
@@ -326,14 +358,18 @@ impl SessionWindowView {
             focus_handle,
             brightness_slider,
             audio_volume_slider,
+            bitrate_slider,
             canvas_size,
             corner: Default::default(),
+            stats_cache: Default::default(),
             saved_hud,
             _subscriptions: vec![
                 language_sub,
                 ctrl_obs,
                 bright_sub,
                 vol_sub,
+                bitrate_obs,
+                bitrate_sub,
                 act_sub,
                 visibility_sub,
                 bounds_sub,
@@ -1104,8 +1140,31 @@ impl SessionWindowView {
             .actual_audio
             .clone()
             .unwrap_or_else(|| tr::waiting_audio().into());
-        let limit = ctrl.video_policy().max_mbps;
-        let limit_label = limit.map_or_else(|| tr::auto().to_owned(), |v| format!("{v} Mbps"));
+        let bitrate_state = ctrl.bitrate_state();
+        let limit = bitrate_state.manual_limit_mbps;
+        let show_start_controls = bitrate_state.host_supports_start_mbps;
+        let limit_label = if show_start_controls {
+            match limit {
+                Some(v) => tr::bitrate_cap_value(v),
+                None => tr::bitrate_auto_value(bitrate_state.auto_start_mbps()),
+            }
+        } else {
+            limit.map_or_else(|| tr::auto().to_owned(), |v| format!("{v} Mbps"))
+        };
+        let bitrate_range_hint = if !show_start_controls {
+            tr::bitrate_hint(bitrate_state.host_max_mbps)
+        } else if let Some(cap) = limit {
+            tr::bitrate_manual_hint(
+                bitrate_state.recommended_mbps,
+                cap,
+                bitrate_state.host_max_mbps,
+            )
+        } else {
+            tr::bitrate_recommended_hint(
+                bitrate_state.recommended_mbps,
+                bitrate_state.host_max_mbps,
+            )
+        };
         let limit_hint = if network_active && !ctrl.host_video_policy {
             tr::limit_unsupported()
         } else if ctrl.video_policy().game {
@@ -1689,53 +1748,121 @@ impl SessionWindowView {
                                 .child(tr::bitrate())
                                 .child(div().text_size(px(12.0)).child(limit_label)),
                         )
-                        .child(
-                            div().flex().gap(px(4.0)).children(
-                                std::iter::once((tr::auto().to_owned(), None))
-                                .chain(
-                                    host_limits.presets().into_iter().map(|n| (n.to_string(), Some(n))),
-                                )
-                                .chain([("−", false), ("+", true)].map(|(label, up)| {
-                                    (label.to_owned(), Some(step_mbps(limit.unwrap_or(45), up)))
-                                }))
-                                .enumerate()
-                                .map(|(index, (label, value))| {
-                                    div()
-                                        .id(("video-limit", index))
-                                        .role(Role::Button)
-                                        .aria_label(tr::bitrate_label(
-                                            value.map_or_else(|| label.clone(), |n| n.to_string()),
-                                        ))
-                                        .tab_index(0)
-                                        .focus_visible(|s| s.border_2().border_color(rgb(0x60a5fa)))
-                                        .flex_1()
-                                        .h(px(26.0))
-                                        .text_size(px(12.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .bg(rgba(if limit == value && index <= host_limits.presets().len() {
-                                            0xFFFFFF40
-                                        } else {
-                                            0xFFFFFF14
-                                        }))
-                                        .hover(|s| s.bg(rgba(0xFFFFFF33)))
+                        .when(show_start_controls, |el| {
+                            let cap_target = bitrate_state.slider_mbps();
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div().flex_1().child(
+                                            Slider::new(&self.bitrate_slider)
+                                                .accessibility_label(tr::bitrate()),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        hud_choice(
+                                            ("video-bitrate-mode", 0usize),
+                                            tr::bitrate_label(tr::bitrate_mode_auto()),
+                                            tr::bitrate_mode_auto(),
+                                            bitrate_state.is_auto(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.set_video_limit(None, cx);
+                                            });
+                                        })),
+                                    )
+                                    .child(
+                                        hud_choice(
+                                            ("video-bitrate-mode", 1usize),
+                                            tr::bitrate_label(tr::bitrate_mode_cap()),
+                                            tr::bitrate_mode_cap(),
+                                            !bitrate_state.is_auto(),
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.controller.update(cx, |ctrl, cx| {
-                                                ctrl.set_video_limit(value, cx)
+                                                ctrl.set_video_limit(Some(cap_target), cx);
                                             });
-                                        }))
-                                        .child(label)
-                                }),
+                                        })),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div().flex().gap(px(4.0)).children(
+                                (!show_start_controls)
+                                    .then(|| (tr::auto().to_owned(), None, false))
+                                    .into_iter()
+                                    .chain(
+                                        host_limits
+                                            .presets()
+                                            .into_iter()
+                                            .map(|n| (n.to_string(), Some(n), false)),
+                                    )
+                                    .chain([("−", false), ("+", true)].map(|(label, up)| {
+                                        let base = if show_start_controls {
+                                            bitrate_state.slider_mbps()
+                                        } else {
+                                            limit.unwrap_or(45)
+                                        };
+                                        (label.to_owned(), Some(step_mbps(base, up)), true)
+                                    }))
+                                    .enumerate()
+                                    .map(|(index, (label, value, is_step))| {
+                                        let selected = !is_step && limit == value;
+                                        div()
+                                            .id(("video-limit", index))
+                                            .role(Role::Button)
+                                            .aria_label(tr::bitrate_label(
+                                                value.map_or_else(
+                                                    || label.clone(),
+                                                    |n| n.to_string(),
+                                                ),
+                                            ))
+                                            .tab_index(0)
+                                            .focus_visible(|s| {
+                                                s.border_2().border_color(rgb(0x60a5fa))
+                                            })
+                                            .flex_1()
+                                            .h(px(26.0))
+                                            .text_size(px(12.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .bg(rgba(if selected {
+                                                0xFFFFFF40
+                                            } else {
+                                                0xFFFFFF14
+                                            }))
+                                            .hover(|s| s.bg(rgba(0xFFFFFF33)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.controller.update(cx, |ctrl, cx| {
+                                                    if is_step && show_start_controls {
+                                                        if let Some(v) = value {
+                                                            ctrl.set_video_bitrate_slider(v, cx);
+                                                        }
+                                                    } else {
+                                                        ctrl.set_video_limit(value, cx);
+                                                    }
+                                                });
+                                            }))
+                                            .child(label)
+                                    }),
                             ),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(rgb(0xA1A1AA))
-                                .child(tr::bitrate_hint(host_limits.max_mbps)),
+                                .child(bitrate_range_hint),
                         )
                         .child(
                             div()
@@ -1870,28 +1997,12 @@ impl SessionWindowView {
                     ),
             )
             .when(network_selected, |hud| {
-                hud.child(
-                    div()
-                        .h(px(30.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(tr::show_stats())
-                        .child(
-                            Switch::new("hud-stats")
-                                .accessibility_label(tr::show_stats())
-                                .checked(ctrl.show_stats)
-                                .color(rgb(0x3B82F6))
-                                .on_change(cx.listener(|this, checked, _, cx| {
-                                    this.controller.update(cx, |ctrl, cx| {
-                                        ctrl.edit_profile(Surface::Session, |p| {
-                                            p.show_stats = *checked
-                                        });
-                                        cx.notify();
-                                    });
-                                })),
-                        ),
-                )
+                let profile = ctrl.profile(Surface::Session);
+                hud.child(stats_overlay::render_controls(
+                    profile.stats_mode(),
+                    profile.stats_position(),
+                    cx,
+                ))
             })
             .when(
                 ctrl.effective_control_state() == ControlState::Controlling,
@@ -2075,10 +2186,27 @@ impl Render for SessionWindowView {
             .current_frame
             .as_ref()
             .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
+        let video_size = frame_pb.as_ref().map(|(_, w, h)| (*w, *h));
         let network_selected = ctrl.is_network_video_selected();
         let network_active = ctrl.network_video_active();
         let holding = network_active && ctrl.stream.holding;
-        let stats = (ctrl.show_stats && network_active).then(|| ctrl.stream.overlay.clone());
+        let stats_profile = ctrl.profile(Surface::Session);
+        let stats_state = network_active
+            .then(|| stats_profile.stats_mode().detail())
+            .flatten()
+            .map(|detail| {
+                let mut snapshot = ctrl.stream.stats;
+                if !snapshot.sampled {
+                    snapshot.av_sync = ctrl.sync_snapshot;
+                    snapshot.route =
+                        crate::model::stats_overlay::StatsRoute::from_path(ctrl.stream.metrics.path);
+                    snapshot.rtt_ms = match ctrl.host_link() {
+                        HostLink::Connected { quality, .. } => quality.rtt_ms,
+                        _ => None,
+                    };
+                }
+                (snapshot, detail, stats_profile.stats_position())
+            });
         if network_active && let Some(f) = &ctrl.current_frame {
             ctrl.stream.observe(
                 crate::bridge::display::frame_id(&f.pixel_buffer),
@@ -2297,6 +2425,37 @@ impl Render for SessionWindowView {
                                 })
                             }),
                     )
+                    // Below the session hints, so they always stay readable.
+                    .when_some(stats_state, |canvas, (snapshot, detail, position)| {
+                        let titlebar_offset = if titlebar_visible {
+                            TITLEBAR_HEIGHT
+                        } else {
+                            0.0
+                        };
+                        let top_banner_bottom = stats_overlay::banner_bottom(
+                            position,
+                            detail,
+                            toast.is_some() || host_connecting,
+                            holding,
+                        );
+                        let obstacle = is_fs.then(|| self.corner.occupied_bounds());
+                        canvas.children(stats_overlay::render_overlay(
+                            stats_overlay::OverlayRenderArgs {
+                                snapshot: &snapshot,
+                                detail,
+                                position,
+                                canvas_size: self.canvas_size,
+                                video_size,
+                                scale_mode,
+                                titlebar_offset,
+                                is_fullscreen: is_fs,
+                                top_banner_bottom,
+                                obstacle,
+                            },
+                            &mut self.stats_cache,
+                            window,
+                        ))
+                    })
                     .child(file_drop_hint(drop_hint))
                     .when(holding, |canvas| {
                         canvas.child(
@@ -2315,31 +2474,11 @@ impl Render for SessionWindowView {
                     })
                     // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)
                     .when(host_connecting && toast.is_none(), |canvas| {
-                        canvas.child(
+                        canvas.child(top_banner(
                             div()
-                                .absolute()
-                                .top(px(16.0))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .h(px(36.0))
-                                        .px(px(14.0))
-                                        .rounded(px(18.0))
-                                        .bg(tokens::hud_bg())
-                                        .border_1()
-                                        .border_color(tokens::hud_border())
-                                        .text_color(rgb(0xF4F4F5))
-                                        .text_size(px(13.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
-                                        .child(tr::connecting_name(&host_name)),
-                                ),
-                        )
+                                .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
+                                .child(tr::connecting_name(&host_name)),
+                        ))
                     })
                     // 3b. Lightweight disconnect / error toast with Retry (visible EVEN in fullscreen!)
                     .when_some(toast, |canvas, notice| {
@@ -2349,79 +2488,44 @@ impl Render for SessionWindowView {
                             NoticeLevel::Success => tokens::SUCCESS,
                             NoticeLevel::Info => tokens::PRIMARY,
                         };
-                        canvas.child(
+                        canvas.child(top_banner(
                             div()
-                                .absolute()
-                                .top(px(16.0))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
+                                .child(status_dot(accent, 7.0))
+                                .child(notice.message)
+                                .when(host_disconnected_error, |pill| {
+                                    pill.child(
+                                        div()
+                                            .id("toast-btn-reconnect")
+                                            .px(px(10.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(tokens::PRIMARY))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.controller.update(cx, |ctrl, cx| {
+                                                    ctrl.retry_host_connection();
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(tr::retry()),
+                                    )
+                                })
                                 .child(
                                     div()
-                                        .h(px(36.0))
-                                        .px(px(14.0))
-                                        .rounded(px(18.0))
-                                        .bg(tokens::hud_bg())
-                                        .border_1()
-                                        .border_color(tokens::hud_border())
-                                        .text_color(rgb(0xF4F4F5))
-                                        .text_size(px(13.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(status_dot(accent, 7.0))
-                                        .child(notice.message)
-                                        .when(host_disconnected_error, |pill| {
-                                            pill.child(
-                                                div()
-                                                    .id("toast-btn-reconnect")
-                                                    .px(px(10.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(tokens::PRIMARY))
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.controller.update(cx, |ctrl, cx| {
-                                                            ctrl.retry_host_connection();
-                                                            cx.notify();
-                                                        });
-                                                    }))
-                                                    .child(tr::retry()),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id("toast-btn-dismiss")
-                                                .cursor_pointer()
-                                                .text_color(rgb(0xA1A1AA))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.controller.update(cx, |ctrl, cx| {
-                                                        ctrl.session_toast = None;
-                                                        cx.notify();
-                                                    });
-                                                }))
-                                                .child(Icon::new(LucideIcon::X).size(px(14.0))),
-                                        ),
+                                        .id("toast-btn-dismiss")
+                                        .cursor_pointer()
+                                        .text_color(rgb(0xA1A1AA))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.update(cx, |ctrl, cx| {
+                                                ctrl.session_toast = None;
+                                                cx.notify();
+                                            });
+                                        }))
+                                        .child(Icon::new(LucideIcon::X).size(px(14.0))),
                                 ),
-                        )
-                    })
-                    .when_some(stats, |canvas, text| {
-                        canvas.child(
-                            div()
-                                .absolute()
-                                .left(px(14.))
-                                .top(px(14.))
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(px(8.))
-                                .bg(rgba(0x101014D9))
-                                .text_color(rgb(0xFAFAFA))
-                                .text_size(px(12.))
-                                .child(text),
-                        )
+                        ))
                     })
                     // 5. Release Hint Capsule (bottom: 64px, 3s after entering Controlling, spec §8)
                     .when(show_release_hint, |canvas| {

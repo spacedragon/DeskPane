@@ -13,9 +13,10 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 use uuid::Uuid;
 
 use crate::audio_stream::{default_audio_stream_provider, ActiveAudioStream, AudioStreamProvider};
-use crate::clipboard::ClipboardCoordinator;
+use crate::clipboard::{ClipboardCoordinator, WriteFailure};
+use crate::service_clipboard::LocalCopy;
 use crate::config::{now_unix_secs, HostState, HostStore, PairedClient};
-use crate::desktop::DesktopBackend;
+use crate::desktop::{text_samples::{TextQueue, TextSamples}, DesktopBackend};
 use crate::input_state::InputStateTracker;
 use crate::pairing::Decision;
 use crate::pairing::{
@@ -41,6 +42,86 @@ pub enum HostControlCommand {
     ClipboardPolicyChanged,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct DesktopControls {
+    rx: broadcast::Receiver<HostControlCommand>,
+    client_id: String,
+    pending: Option<Result<HostControlCommand, broadcast::error::RecvError>>,
+}
+
+#[cfg(target_os = "linux")]
+impl DesktopControls {
+    pub(crate) fn new(rx: broadcast::Receiver<HostControlCommand>, client_id: &str) -> Self {
+        Self { rx, client_id: client_id.into(), pending: None }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_none() && self.rx.is_empty()
+    }
+
+    // A pending control change suspends the portal before the select loop
+    // handles it. Skip only other clients' clipboard notices. Keep the first
+    // remaining command (or lost-message error) for normal ordered delivery.
+    fn clipboard_clear(&mut self) -> bool {
+        use broadcast::error::{RecvError, TryRecvError};
+        while self.pending.is_none() {
+            self.pending = Some(match self.rx.try_recv() {
+                Ok(HostControlCommand::SetClipboardEnabled { client_id, .. })
+                    if client_id != self.client_id => continue,
+                Ok(cmd) => Ok(cmd),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Closed) => Err(RecvError::Closed),
+                Err(TryRecvError::Lagged(n)) => Err(RecvError::Lagged(n)),
+            });
+        }
+        false
+    }
+
+    pub(crate) fn keep_route(&mut self, current: u64, policy: u64) -> bool {
+        self.clipboard_clear() && current == policy && policy != 0
+    }
+
+    // Called under the state lock used by policy withdrawal.
+    pub(crate) fn register_reader(
+        &mut self,
+        transfers: &crate::image_transfer::ImageTransfers,
+        images: bool,
+        current: u64,
+        policy: u64,
+        reader: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        // Text and images share one native worker, even when the peer
+        // negotiated only text. A withdrawal can also race opening it,
+        // before clear_client has a registered flag to invalidate.
+        let route = reader.filter(|live| {
+            if self.keep_route(current, policy) {
+                return true;
+            }
+            live.store(false, std::sync::atomic::Ordering::Release);
+            false
+        });
+        let mut registered = transfers.route.lock().unwrap();
+        match &route {
+            Some(live) => {
+                if !registered.as_ref().is_some_and(|(_, old)| Arc::ptr_eq(old, live)) {
+                    *registered = Some((self.client_id.clone(), live.clone()));
+                }
+            }
+            None => {
+                registered.take_if(|(id, _)| id == &self.client_id);
+            }
+        }
+        route.filter(|_| images)
+    }
+
+    pub(crate) async fn recv(&mut self) -> Result<HostControlCommand, broadcast::error::RecvError> {
+        match self.pending.take() {
+            Some(cmd) => cmd,
+            None => self.rx.recv().await,
+        }
+    }
+}
+
 /// Public connection hints only. Never publish authentication tokens here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +136,9 @@ pub(crate) struct DesktopSession {
     pub started: Instant,
     pub controlled_since: Option<Instant>,
     pub acquisition: u64,
+    // Separate from saved policy. Only the desktop session can register
+    // its source. A policy withdrawal may unregister it synchronously.
+    clipboard_client: Option<String>,
     pub stop: tokio::sync::watch::Sender<()>,
 }
 
@@ -77,6 +161,7 @@ fn delayed_control_restarts_only_the_notice_clock() {
         started: start,
         controlled_since: None,
         acquisition: 0,
+        clipboard_client: None,
         stop: tokio::sync::watch::channel(()).0,
     };
     let later = start + Duration::from_secs(60);
@@ -100,6 +185,14 @@ mod control_notice_tests {
     use crate::{config::PairedClient, desktop::mock::MockDesktopBackend};
     use deskpane_protocol::{Hello, InputEvent, InputEventMessage, KeyCode, SelectDisplay};
 
+    mod samples;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(super) enum First {
+        Control,
+        Relay,
+    }
+
     struct Visit {
         runtime: Arc<HostRuntime>,
         stream: tokio::io::DuplexStream,
@@ -108,18 +201,53 @@ mod control_notice_tests {
 
     impl Visit {
         async fn start(capabilities: Capabilities) -> Self {
-            Self::at(Arc::new(MockDesktopBackend::default()), capabilities).await
+            Self::open(capabilities, false, false).await.0
         }
 
-        async fn at(desktop: Arc<dyn DesktopBackend>, capabilities: Capabilities) -> Self {
+        async fn open(capabilities: Capabilities, blocked: bool, sync: bool) -> (Self, Welcome) {
+            Self::open_ordered(capabilities, blocked, sync, None).await
+        }
+
+        async fn open_ordered(
+            capabilities: Capabilities,
+            blocked: bool,
+            sync: bool,
+            first: Option<First>,
+        ) -> (Self, Welcome) {
+            Self::on_board(capabilities, blocked, sync, first, Arc::new(MockDesktopBackend::default())).await
+        }
+
+        async fn on_board(
+            capabilities: Capabilities,
+            blocked: bool,
+            sync: bool,
+            first: Option<First>,
+            desktop: Arc<dyn DesktopBackend>,
+        ) -> (Self, Welcome) {
+            Self::configured(capabilities, blocked, sync, desktop, |runtime| {
+                if first.is_some() {
+                    runtime.service_clipboard = Some(crate::service_clipboard::ServiceClipboard::new(!blocked, || true));
+                    runtime.first_clipboard_event = first;
+                }
+            }).await
+        }
+
+        async fn configured(
+            capabilities: Capabilities,
+            blocked: bool,
+            sync: bool,
+            desktop: Arc<dyn DesktopBackend>,
+            configure: impl FnOnce(&mut HostRuntime),
+        ) -> (Self, Welcome) {
             let dir = tempfile::tempdir().unwrap();
             let store = HostStore::new(dir.path()).unwrap();
             let mut state = store.load_state().unwrap();
+            state.clipboard_blocked = blocked;
             state.paired_clients.push(PairedClient {
                 client_id: "visitor".into(),
                 client_name: "Visitor".into(),
                 auth_token: "token".into(),
-                clipboard_enabled: false,
+                clipboard_enabled: sync,
                 gamepad_enabled: false,
                 gamepad_revision: 0,
                 desktop_share: Default::default(),
@@ -128,7 +256,9 @@ mod control_notice_tests {
                 paired_at_unix: 1,
             });
             store.save_state(&state).unwrap();
-            let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
+            let mut runtime = HostRuntime::new(store, state, desktop, false, None);
+            configure(&mut runtime);
+            let runtime = Arc::new(runtime);
             let (stream, server) = tokio::io::duplex(64 * 1024);
             tokio::spawn(handle_connection(server, runtime.clone()));
             let mut visit = Self {
@@ -146,8 +276,8 @@ mod control_notice_tests {
                 }))
                 .await;
             let welcome = read_message(&mut visit.stream).await.unwrap().unwrap();
-            assert!(matches!(welcome.body, MessageBody::Welcome(_)));
-            visit
+            let MessageBody::Welcome(welcome) = welcome.body else { panic!() };
+            (visit, welcome)
         }
 
         async fn send(&mut self, body: MessageBody) {
@@ -158,7 +288,7 @@ mod control_notice_tests {
 
         async fn mode(&mut self, active: bool) {
             let reason = "test".into();
-            self.send(MessageBody::ControlState(ControlState { active, reason }))
+            self.send(MessageBody::ControlState(ControlState { text_control_epoch: None, active, reason }))
                 .await;
         }
 
@@ -177,6 +307,200 @@ mod control_notice_tests {
             let slot = self.runtime.desktop_session.lock().unwrap();
             let visit = slot.as_ref().unwrap();
             (visit.controlled_since.is_some(), visit.acquisition)
+        }
+    }
+
+    #[tokio::test]
+    async fn clipboard_relay_after_control_keeps_first_copy() {
+        reopened_relay(First::Control).await;
+    }
+
+    #[tokio::test]
+    async fn clipboard_relay_before_control_keeps_first_copy() {
+        reopened_relay(First::Relay).await;
+    }
+
+    async fn reopened_relay(first: First) {
+        let mut received = Vec::new();
+        for blocked in [true, false] {
+            let (mut visit, welcome) = Visit::open_ordered(Capabilities {
+                clipboard_policy: Some(0),
+                ..Default::default()
+            }, blocked, true, Some(first)).await;
+            // Flush setup. On this current-thread runtime neither switch
+            // nor publish yields to the session between here and the read.
+            visit.control().await;
+            let host = &visit.runtime;
+            let relay = host.service_clipboard.as_ref().unwrap();
+            let old = relay.generation();
+            if !blocked {
+                relay.publish(old, "previous grant".into());
+                host.set_clipboard_allowed(false).await.unwrap();
+            }
+            relay.publish(old, "blocked".into());
+            host.set_clipboard_allowed(true).await.unwrap();
+            let policy = host.current_clipboard_policy("visitor").await;
+            assert_ne!(Some(policy), welcome.capabilities.clipboard_policy);
+            let current = relay.generation();
+            assert_ne!(current, 0);
+            assert_ne!(current, old);
+            relay.publish(old, "late".into());
+            relay.publish(current, "first".into());
+
+            // FIFO marker bounds the observation without a timing sleep.
+            let mut seen = Vec::new();
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(3), read_message(&mut visit.stream))
+                    .await.unwrap_or_else(|_| panic!("missing marker, {first:?}, blocked={blocked}, {seen:?}"))
+                    .unwrap().unwrap();
+                match msg.body {
+                    MessageBody::ClipboardPolicy { generation } => {
+                        assert_eq!(generation, policy);
+                        seen.push("policy".to_owned());
+                        relay.publish(current, "marker".into());
+                    }
+                    MessageBody::ClipboardUpdate(update) if update.text == "marker" => break,
+                    MessageBody::ClipboardUpdate(update) => seen.push(update.text),
+                    other => panic!("{other:?}"),
+                }
+            }
+            received.push(seen);
+        }
+        assert_eq!(received, [["policy", "first"], ["policy", "first"]], "{first:?}");
+    }
+
+    #[tokio::test]
+    async fn clipboard_reopen_after_failed_save_requires_a_new_echo() {
+        for fail_reopen in [false, true] {
+            reopen_after_failed_save(fail_reopen).await;
+        }
+    }
+
+    async fn reopen_after_failed_save(fail_reopen: bool) {
+        let (mut visit, welcome) = Visit::open(Capabilities {
+            clipboard_policy: Some(0),
+            ..Default::default()
+        }, false, true).await;
+        let old = welcome.capabilities.clipboard_policy.unwrap();
+        assert_ne!(old, 0);
+        // Current-thread runtime, no suspension between switches. The
+        // session can observe only the final state. No background retry.
+        let host = &visit.runtime;
+        host.store.fail_next_write();
+        assert!(host.set_clipboard_allowed(false).await.unwrap_err().contains("injected"));
+        assert_eq!(host.current_clipboard_policy("visitor").await, 0);
+        assert!(!host.store.load_state().unwrap().clipboard_blocked);
+        if fail_reopen {
+            host.store.fail_next_write();
+            assert!(host.set_clipboard_allowed(true).await.is_err());
+            assert_eq!(host.current_clipboard_policy("visitor").await, 0);
+        }
+        host.set_clipboard_allowed(true).await.unwrap();
+        let new = host.current_clipboard_policy("visitor").await;
+        let mut notice = None;
+        for (echo, text, expected) in [
+            (None, "in flight", false),
+            (Some(old), "late echo", false),
+            (Some(new), "fresh", true),
+        ] {
+            if let Some(generation) = echo {
+                visit.send(MessageBody::ClipboardPolicy { generation }).await;
+            }
+            visit.send(MessageBody::ClipboardUpdate(deskpane_protocol::ClipboardUpdate {
+                source_device_id: "visitor".into(),
+                update_id: text.into(),
+                host_seq: None,
+                text: text.into(),
+            })).await;
+            // The negative ACK may arrive before the new policy. Only
+            // echo after both have arrived, just as a client would.
+            let mut answered = false;
+            while !answered || notice.is_none() {
+                let msg = tokio::time::timeout(Duration::from_secs(3), read_message(&mut visit.stream))
+                    .await.unwrap().unwrap().unwrap();
+                match msg.body {
+                    MessageBody::ClipboardPolicy { generation } => notice = Some(generation),
+                    MessageBody::ClipboardAck(ack) => {
+                        assert_eq!(ack.update_id, text);
+                        assert_eq!(ack.applied, expected, "{text}, old={old} new={new}");
+                        answered = true;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(visit.runtime.desktop.get_clipboard_text().unwrap().as_deref(), expected.then_some(text));
+        }
+        assert_ne!(old, new);
+        assert_eq!(notice, Some(new));
+        assert_eq!(visit.runtime.clipboard_policy(&visit.runtime.store.load_state().unwrap(), "visitor"), new);
+    }
+
+    #[tokio::test]
+    async fn clipboard_policy_without_a_relay_fences_old_writes_and_echoes() {
+        use deskpane_protocol::{ClipboardToggle, ClipboardUpdate};
+        async fn read(visit: &mut Visit) -> MessageBody {
+            tokio::time::timeout(Duration::from_secs(3), read_message(&mut visit.stream))
+                .await.unwrap().unwrap().unwrap().body
+        }
+        async fn copy(visit: &mut Visit, text: &str) -> bool {
+            visit.send(MessageBody::ClipboardUpdate(ClipboardUpdate {
+                source_device_id: "visitor".into(),
+                update_id: text.into(),
+                host_seq: None,
+                text: text.into(),
+            })).await;
+            let MessageBody::ClipboardAck(ack) = read(visit).await else { panic!() };
+            ack.applied
+        }
+
+        // Already connected legacy clients can keep sending, but the Host
+        // must reject both the blocked copy and any that arrive after reopening.
+        let (mut legacy, welcome) = Visit::open(Capabilities::default(), false, true).await;
+        assert!(welcome.clipboard_enabled);
+        assert!(copy(&mut legacy, "initial").await);
+        legacy.runtime.set_clipboard_allowed(false).await.unwrap();
+        assert!(!copy(&mut legacy, "while off").await);
+        legacy.runtime.set_clipboard_allowed(true).await.unwrap();
+        assert!(!copy(&mut legacy, "after reopening").await);
+
+        for modern in [false, true] {
+            let (mut visit, welcome) = Visit::open(Capabilities {
+                clipboard_policy: modern.then_some(0),
+                ..Default::default()
+            }, true, true).await;
+            assert!(!welcome.clipboard_enabled);
+            assert_eq!(welcome.capabilities.clipboard_text, modern);
+            assert_eq!(welcome.capabilities.clipboard_policy, modern.then_some(0));
+            visit.send(MessageBody::ClipboardToggle(ClipboardToggle { enabled: true })).await;
+            assert!(!copy(&mut visit, "blocked").await);
+            visit.runtime.set_clipboard_allowed(true).await.unwrap();
+            if !modern {
+                // A legacy peer gets no new message type and cannot fence
+                // old copies. Sync needs a reconnect after withdrawal.
+                assert!(!copy(&mut visit, "legacy").await);
+                continue;
+            }
+            let MessageBody::ClipboardPolicy { generation } = read(&mut visit).await else { panic!() };
+            assert_ne!(generation, 0);
+            assert!(!copy(&mut visit, "in flight").await);
+            visit.send(MessageBody::ClipboardPolicy { generation }).await;
+            assert!(copy(&mut visit, "first").await);
+
+            // A different process changes the saved policy twice between
+            // reads. This session sees only the final enabled state.
+            let store = HostStore::new(visit.runtime.store.dir()).unwrap();
+            let state = store.load_state().unwrap();
+            let other = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+            other.set_clipboard_allowed(false).await.unwrap();
+            other.set_clipboard_allowed(true).await.unwrap();
+            visit.runtime.refresh_state(&mut *visit.runtime.state.lock().await).unwrap();
+            let MessageBody::ClipboardPolicy { generation: next } = read(&mut visit).await else { panic!() };
+            assert_ne!(next, generation);
+            visit.send(MessageBody::ClipboardPolicy { generation }).await;
+            assert!(!copy(&mut visit, "stale echo").await);
+            assert_eq!(visit.runtime.desktop.get_clipboard_text().unwrap().as_deref(), Some("first"));
+            visit.send(MessageBody::ClipboardPolicy { generation: next }).await;
+            assert!(copy(&mut visit, "second").await);
         }
     }
 
@@ -276,7 +600,8 @@ mod control_notice_tests {
         // Without a report, with a false one and with input that goes nowhere.
         for capabilities in [Capabilities::default()].into_iter().chain(reporting()) {
             let desktop = crate::desktop::unsupported::UnsupportedDesktopBackend::new("test");
-            let mut visit = Visit::at(Arc::new(desktop), capabilities).await;
+            let (mut visit, _) =
+                Visit::on_board(capabilities, false, false, None, Arc::new(desktop)).await;
             assert_eq!(visit.control().await, (false, 0));
             visit.mode(true).await;
             assert_eq!(visit.control().await, (false, 0));
@@ -319,6 +644,11 @@ pub struct HostRuntime {
     pub active_session_client_id: Mutex<Option<String>>,
     pub(crate) desktop_session: std::sync::Mutex<Option<DesktopSession>>,
     pub control_tx: broadcast::Sender<HostControlCommand>,
+    // The policy lock can see a complete off/on while the desktop loop
+    // is busy. A device toggle must not reopen text ahead of that pause.
+    pub(crate) text_epoch: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    first_clipboard_event: Option<control_notice_tests::First>,
     pub heartbeat_timeout: Duration,
     /// Service only. Changing the generation cancels even a blocked read/write.
     pub service_gate: Option<tokio::sync::watch::Sender<bool>>,
@@ -348,6 +678,7 @@ pub struct HostRuntime {
     pub(crate) service_file_user: bool,
     pub file_transfers: crate::file_transfer::FileTransferRegistry,
     pub file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore,
+    pub image_transfers: crate::image_transfer::ImageTransfers,
     pub video_pressure: crate::file_transfer::VideoQueuePressure,
     /// Optional sandbox root override for file transfer sessions (primarily for tests or restricted setups).
     pub file_transfer_root: Option<std::path::PathBuf>,
@@ -377,6 +708,9 @@ impl HostRuntime {
             active_session_client_id: Mutex::new(None),
             desktop_session: Default::default(),
             control_tx,
+            text_epoch: tokio::sync::watch::channel(1).0,
+            #[cfg(test)]
+            first_clipboard_event: None,
             heartbeat_timeout: Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS as u64),
             service_gate: None,
             service_clipboard: None,
@@ -406,6 +740,7 @@ impl HostRuntime {
             service_file_user: false,
             file_transfers: crate::file_transfer::FileTransferRegistry::new(),
             file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
+            image_transfers: Default::default(),
             video_pressure: crate::file_transfer::VideoQueuePressure::new(),
             file_transfer_root: None,
         }
@@ -584,8 +919,9 @@ impl HostRuntime {
         };
         let withdrawal = Withdrawal::DeviceClipboard(device.clone());
         if enabled {
+            let revision = st.device_clipboard_revision(client_id);
             return self.grant(&mut st, withdrawal, |latest| {
-                device.find(latest).map(|c| c.clipboard_enabled = true)
+                device.grant_clipboard(latest, revision)
             });
         }
         self.withdraw(&mut st, withdrawal).map(|()| true)
@@ -688,13 +1024,82 @@ impl HostRuntime {
     }
 
     pub(crate) async fn file_clipboard_generation(&self, hello: &deskpane_protocol::Hello) -> u64 {
-        let mut state = self.state.lock().await;
+        self.clipboard_generation(&mut *self.state.lock().await, hello, |c| c.clipboard_enabled && c.file_transfer_enabled)
+    }
+
+    /// Images need no permission beyond the clipboard itself.
+    pub(crate) async fn image_clipboard_generation(&self, hello: &deskpane_protocol::Hello) -> u64 {
+        self.image_generation_locked(&mut *self.state.lock().await, hello)
+    }
+
+    pub(crate) fn image_generation_locked(&self, state: &mut HostState, hello: &deskpane_protocol::Hello) -> u64 {
+        self.clipboard_generation(state, hello, |c| c.clipboard_enabled)
+    }
+
+    fn clipboard_generation(
+        &self,
+        state: &mut HostState,
+        hello: &deskpane_protocol::Hello,
+        allowed: impl FnOnce(&PairedClient) -> bool,
+    ) -> u64 {
         if !state.control_enabled || state.clipboard_blocked
-            || !paired(&mut state, hello).is_some_and(|c| c.clipboard_enabled && c.file_transfer_enabled)
+            || !paired(state, hello).is_some_and(|c| allowed(c))
         {
             return 0;
         }
-        self.service_clipboard.as_ref().map_or(1, |b| b.generation())
+        // Anything from before a change of policy must not match later.
+        match (self.clipboard_policy(state, &hello.client_id), &self.service_clipboard) {
+            (0, _) => 0,
+            (_, Some(relay)) => relay.generation(),
+            (policy, None) => policy,
+        }
+    }
+
+    pub(crate) fn stop_clipboard_source(&self, client: &str) {
+        let mut slot = self.desktop_session.lock().unwrap();
+        if let Some(visit) = slot.as_mut().filter(|v| v.clipboard_client.as_deref() == Some(client)) {
+            visit.clipboard_client = None;
+            if let Some(relay) = &self.service_clipboard {
+                relay.requested(false);
+            }
+        }
+    }
+
+    fn clipboard_source_live(&self, client: &str) -> bool {
+        self.desktop_session.lock().unwrap().as_ref()
+            .is_some_and(|v| v.clipboard_client.as_deref() == Some(client))
+    }
+
+    // The relay captures its native boundary at requested(true). Subscribe
+    // downstream first. Direct notifications have no tag, so replace their
+    // cursor at every acquisition, including a rapid off/on between polls.
+    // The caller then renews its `TextSamples`, if the desktop has them.
+    async fn start_clipboard_source(
+        &self,
+        hello: &deskpane_protocol::Hello,
+        changes: &mut broadcast::Receiver<String>,
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        if !state.control_enabled || !paired(&mut state, hello).is_some_and(|c| c.clipboard_enabled) {
+            return false;
+        }
+        let mut slot = self.desktop_session.lock().unwrap();
+        let Some(visit) = slot.as_mut() else { return false };
+        if visit.clipboard_client.is_some() {
+            return false;
+        }
+        *changes = changes.resubscribe();
+        visit.clipboard_client = Some(hello.client_id.clone());
+        if let Some(relay) = &self.service_clipboard {
+            relay.requested(true);
+        }
+        true
+    }
+
+    // One step per falling edge under the state lock. Zero is terminal:
+    // a live connection must never mistake a wrapped value for an old grant.
+    pub(crate) fn revoke_text_control(&self) {
+        self.text_epoch.send_modify(|epoch| *epoch = next_text_epoch(*epoch));
     }
 
     pub async fn set_control_enabled(&self, enabled: bool) -> Result<(), String> {
@@ -710,12 +1115,32 @@ impl HostRuntime {
         self.withdraw(&mut st, Withdrawal::Control)
     }
 
+    pub(crate) fn clipboard_policy(&self, state: &HostState, _client_id: &str) -> u64 {
+        #[cfg(target_os = "linux")]
+        if self.linux_share.is_some() || self.on_demand.is_some() {
+            return state.portal_clipboard_policy(_client_id);
+        }
+        if state.clipboard_blocked || self.service_clipboard.as_ref().is_some_and(|b| !b.allowed()) {
+            0
+        } else {
+            state.shared_clipboard_policy(_client_id)
+        }
+    }
+
+    pub(crate) async fn current_clipboard_policy(&self, client_id: &str) -> u64 {
+        self.clipboard_policy(&*self.state.lock().await, client_id)
+    }
+
     /// Service and foreground Host only: the local switch for every device.
-    pub(crate) async fn set_clipboard_allowed(&self, allowed: bool) -> Result<(), String> {
+    pub async fn set_clipboard_allowed(&self, allowed: bool) -> Result<(), String> {
         let mut st = self.state.lock().await;
         if allowed {
+            // A withdrawal takes effect in memory even if its save failed.
+            // Reopening before the retry must persist that boundary too.
+            let revision = st.clipboard_revision;
             return self
                 .grant(&mut st, Withdrawal::Clipboard, |latest| {
+                    latest.clipboard_revision = latest.clipboard_revision.max(revision);
                     latest.clipboard_blocked = false;
                     Some(())
                 })
@@ -875,6 +1300,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(
                     deskpane_protocol::SessionRequest::Terminal { .. }
                         | deskpane_protocol::SessionRequest::FileTransfer { .. }
+                        | deskpane_protocol::SessionRequest::ClipboardImage { .. }
                 )
             );
             let (disconnect, mut stop) = tokio::sync::watch::channel(());
@@ -1185,6 +1611,146 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
     .await;
 }
 
+fn next_text_epoch(epoch: u64) -> u64 {
+    if epoch == 0 { 0 } else { epoch.checked_add(1).unwrap_or(0) }
+}
+
+// Do not hold a policy lock while waiting for the transport. A complete
+// frame already submitted cannot be recalled. Abandon the stream if only
+// its prefix left before revocation, rather than completing it under a new grant.
+async fn write_text_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &WireMessage,
+    epoch: u64,
+    current: &tokio::sync::watch::Sender<u64>,
+) -> Result<(), deskpane_protocol::FrameError> {
+    use std::task::Poll;
+    use tokio::io::AsyncWriteExt;
+    let frame = deskpane_protocol::encode_frame(msg)?;
+    let mut sent = 0;
+    let mut change = current.subscribe();
+    while sent < frame.len() {
+        let n = tokio::select! {
+            biased;
+            _ = change.changed() => None,
+            n = std::future::poll_fn(|cx| {
+                let guard = current.borrow();
+                if *guard != epoch {
+                    return Poll::Ready(None);
+                }
+                std::pin::Pin::new(&mut *writer).poll_write(cx, &frame[sent..]).map(Some)
+            }) => n,
+        };
+        match n {
+            None if sent == 0 => return Ok(()),
+            None => return Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into()),
+            Some(Ok(0)) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+            Some(n) => sent += n?,
+        }
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refresh_clipboard_queue(
+    latest: u64,
+    policy: &mut u64,
+    confirmed_policy: &mut u64,
+    outbound: &mut PrioritizedOutboundQueue,
+    images: &mut crate::session_images::SessionImages,
+    check_clipboard: &mut bool,
+    clipboard: &mut ClipboardCoordinator,
+    clipboard_rx: &mut broadcast::Receiver<String>,
+    live_policy: bool,
+) -> bool {
+    if latest != *policy {
+        *policy = latest;
+        *confirmed_policy = 0;
+        outbound.discard_clipboard_text();
+        outbound.discard_clipboard_images();
+        images.doubt();
+        *check_clipboard = true;
+        clipboard.reset_for_new_session();
+        *clipboard_rx = clipboard_rx.resubscribe();
+        if live_policy && !outbound.push(WireMessage::v1(MessageBody::ClipboardPolicy {
+            generation: *policy,
+        })) {
+            return false;
+        }
+    }
+    true
+}
+
+fn confirm_clipboard_policy(generation: u64, policy: u64, confirmed_policy: &mut u64) {
+    if generation == policy {
+        *confirmed_policy = generation;
+    }
+}
+
+fn remote_text_allowed(
+    runtime: &HostRuntime,
+    state: &mut HostState,
+    hello: &deskpane_protocol::Hello,
+    clipboard_enabled: bool,
+    confirmed_policy: u64,
+) -> bool {
+    clipboard_enabled && confirmed_policy != 0
+        && confirmed_policy == runtime.clipboard_policy(state, &hello.client_id)
+        && paired(state, hello).is_some_and(|c| c.clipboard_enabled)
+}
+
+async fn local_copy_allowed(
+    runtime: &HostRuntime,
+    client_id: &str,
+    clipboard_enabled: bool,
+    policy: u64,
+    live_policy: bool,
+    confirmed_policy: u64,
+) -> bool {
+    clipboard_enabled && policy != 0 && (live_policy || confirmed_policy == policy)
+        && runtime.current_clipboard_policy(client_id).await == policy
+}
+
+/// Whether the user copied something that this session has yet to look at.
+/// Nobody takes copies from the relay while `sharing` is off.
+fn copies_queued(
+    sharing: bool,
+    relay: &Option<broadcast::Receiver<(u64, LocalCopy)>>,
+    files: &Option<broadcast::Receiver<Vec<std::path::PathBuf>>>,
+) -> bool {
+    sharing && relay.as_ref().is_some_and(|rx| !rx.is_empty())
+        || files.as_ref().is_some_and(|rx| !rx.is_empty())
+}
+
+pub(crate) async fn queue_local_text(
+    clipboard: &mut ClipboardCoordinator,
+    images: &mut crate::session_images::SessionImages,
+    outbound: &mut PrioritizedOutboundQueue,
+    host_id: &str,
+    text: String,
+    allowed: bool,
+) {
+    if clipboard.is_news(&text) {
+        for body in images.local_text(clipboard).await {
+            outbound.push(WireMessage::v1(body));
+        }
+    }
+    if let Some(update) = clipboard.handle_local_change(host_id, text, allowed) {
+        outbound.push(WireMessage::v1(MessageBody::ClipboardUpdate(update)));
+    }
+}
+
+fn queued_text<'a>(
+    samples: &'a Option<TextSamples>,
+    changes: &'a broadcast::Receiver<String>,
+) -> &'a dyn TextQueue {
+    match samples {
+        Some(samples) => samples,
+        None => changes,
+    }
+}
+
 async fn handle_control_session<S>(
     stream: &mut S,
     runtime: Arc<HostRuntime>,
@@ -1214,6 +1780,7 @@ async fn handle_control_session<S>(
             (Ok(()), None) => Err("deskpane:invalid_token"),
             (Ok(()), Some((clipboard_enabled, file_transfer_enabled, desktop_share))) => Ok((
                 runtime.control_tx.subscribe(),
+                *runtime.text_epoch.borrow(),
                 st.host_id.clone(),
                 st.host_name.clone(),
                 st.control_enabled,
@@ -1225,7 +1792,8 @@ async fn handle_control_session<S>(
         }
     };
     let (
-        mut control_rx,
+        control_rx,
+        mut text_epoch,
         host_id,
         host_name,
         mut host_control_enabled,
@@ -1278,6 +1846,14 @@ async fn handle_control_session<S>(
             control_rx,
         )
         .await;
+        return;
+    }
+
+    // One image of the desktop session that this client already has.
+    if let Some(deskpane_protocol::SessionRequest::ClipboardImage { update_id, direction }) =
+        hello.session.clone()
+    {
+        crate::image_transfer::serve(stream, &runtime, hello, update_id, direction).await;
         return;
     }
 
@@ -1339,6 +1915,7 @@ async fn handle_control_session<S>(
             started: Instant::now(),
             controlled_since: None,
             acquisition: 0,
+            clipboard_client: None,
             stop: disconnect,
         });
     }
@@ -1365,8 +1942,10 @@ async fn handle_control_session<S>(
             }
             if let Some(bridge) = &self.runtime.service_clipboard {
                 bridge.requested(false);
+                bridge.want_images(false);
             }
             self.runtime.file_clipboard_offers.clear_all();
+            self.runtime.image_transfers.withdraw();
             if let Some(claim) = self.gamepad {
                 self.runtime.gamepad.lock().unwrap().release(claim);
             }
@@ -1519,10 +2098,47 @@ async fn handle_control_session<S>(
             _ => None,
         }
     };
+    let mut client_control_active = true;
+    // Until such a client reports its mode, the visit counts as watching.
+    // Clients with `desktop_input` did this before the capability existed.
+    // Older ones may never report, so they count as controlling at once.
+    // A peer negotiating virtual displays must always confirm control.
+    let mut control_confirmed =
+        !(hello.capabilities.control_state || hello.capabilities.desktop_input || virtual_display.is_some());
+    // A peer that never reports its mode keeps the legacy default. Once
+    // it reports, only an active picture under current permission starts text.
+    let mut implicit_text = control_confirmed && host_control_enabled;
+    let mut legacy_text = host_control_enabled;
+    let mut text_control = false;
     clipboard_enabled &= supports_clipboard;
-    if let Some(bridge) = bridge {
-        bridge.requested(clipboard_enabled);
+    let mut clipboard_rx = desktop.subscribe_clipboard_changes();
+    // A relay already tags its copies. Without one, every new permission for
+    // text also needs a boundary that a paused listener cannot step over.
+    let mut samples = if bridge.is_none() { desktop.subscribe_text_samples() } else { None };
+    let mut managed_rx = bridge.map(|b| b.subscribe());
+    if clipboard_enabled && host_control_enabled && control_confirmed
+        && runtime.start_clipboard_source(&hello, &mut clipboard_rx).await
+    {
+        if let Some(samples) = &mut samples {
+            samples.renew();
+        }
     }
+    let live_policy = supports_clipboard && hello.capabilities.clipboard_text
+        && hello.capabilities.clipboard_policy.is_some();
+    #[cfg(target_os = "linux")]
+    let mut control_rx = DesktopControls::new(control_rx, &hello.client_id);
+    #[cfg(not(target_os = "linux"))]
+    let mut control_rx = control_rx;
+    let mut policy = runtime.current_clipboard_policy(&hello.client_id).await;
+    // Welcome precedes all input on this connection. Later grants need an
+    // echo so a copy already in flight cannot cross a revocation.
+    let mut confirmed_policy = policy;
+    let epoch_negotiated = live_policy && hello.capabilities.control_state
+        && hello.capabilities.keyboard && hello.capabilities.mouse_absolute && supports_desktop_input
+        && hello.capabilities.text_control_epoch == Some(0);
+    let announced_epoch = |enabled: bool, epoch: u64| {
+        epoch_negotiated.then_some(if enabled { epoch } else { 0 })
+    };
     let file_state = hello.capabilities.file_clipboard_state && hello.capabilities.clipboard_text
         && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
         && supports_clipboard && supports_desktop_input && file_transfer_enabled;
@@ -1534,6 +2150,9 @@ async fn handle_control_session<S>(
         && !hello.capabilities.control_state && !hello.capabilities.desktop_input
         && clipboard_enabled && file_transfer_enabled && host_control_enabled
         && runtime.file_clipboard_allowed(&hello).await;
+    let image_state = hello.capabilities.clipboard_image && live_policy && hello.capabilities.control_state
+        && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
+        && supports_clipboard && supports_desktop_input && desktop.clipboard_image_supported();
     let frosted_preview = hello.capabilities.frosted_preview && independent && supports_hevc_recovery;
     let negotiated_caps = Capabilities {
         gamepad: slot_guard.gamepad.is_some(),
@@ -1543,10 +2162,14 @@ async fn handle_control_session<S>(
         video_policy,
         video_max_mbps: video_policy.then_some(deskpane_protocol::VideoPolicy::MAX),
         video_max_fps: video_policy.then_some(deskpane_media_win::pipeline::MAX_FPS as u16),
+        video_start_mbps: video_policy,
         keyboard: hello.capabilities.keyboard && supports_desktop_input,
         mouse_absolute: hello.capabilities.mouse_absolute && supports_desktop_input,
         mouse_relative: false,
-        clipboard_text: hello.capabilities.clipboard_text && supports_clipboard,
+        clipboard_text: hello.capabilities.clipboard_text && supports_clipboard
+            && (live_policy || policy != 0),
+        clipboard_policy: live_policy.then_some(policy),
+        text_control_epoch: announced_epoch(host_control_enabled, text_epoch),
         video_stream: hello.capabilities.video_stream && supports_video_stream,
         audio_stream: hello.capabilities.audio_stream && supports_audio_stream,
         video_visibility: visibility,
@@ -1562,6 +2185,7 @@ async fn handle_control_session<S>(
         file_transfer: false,
         file_clipboard: file_state || legacy_files,
         file_clipboard_state: file_state,
+        clipboard_image: image_state,
     };
     let welcome = WireMessage::v1(MessageBody::Welcome(Welcome {
         session_id: session_id.clone(),
@@ -1572,7 +2196,8 @@ async fn handle_control_session<S>(
         heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         heartbeat_timeout_ms: runtime.heartbeat_timeout.as_millis() as u32,
         control_enabled: host_control_enabled,
-        clipboard_enabled: clipboard_enabled && bridge.is_none_or(|b| b.generation() != 0),
+        // Report the preference without opening the relay for a watcher.
+        clipboard_enabled: clipboard_enabled && policy != 0 && bridge.is_none_or(|b| b.available()),
         selected_display: selected_display_id
             .as_deref()
             .and_then(|id| displays.iter().find(|d| d.id == id).cloned()),
@@ -1596,6 +2221,11 @@ async fn handle_control_session<S>(
     clipboard.reset_for_new_session();
     let mut file_clipboard = crate::file_transfer::FileClipboardCoordinator::default();
     let client_supports_file_clipboard = hello.capabilities.file_clipboard || file_state;
+    let mut images = crate::session_images::SessionImages::new(
+        runtime.clone(), desktop.clone(), hello.clone(), host_id.clone(),
+    );
+    #[cfg(target_os = "linux")]
+    { images.portal = linux_share.clone(); }
     let mut file_revision = 0u64;
     let mut file_generation = 0;
     let mut confirmed_revision = Some(0);
@@ -1620,13 +2250,6 @@ async fn handle_control_session<S>(
     let mut last_input = None;
     let (audio_status_tx, mut audio_status_rx) = mpsc::unbounded_channel::<AudioStreamStatus>();
 
-    let mut client_control_active = true;
-    // Until such a client reports its mode, the visit counts as watching.
-    // Clients with `desktop_input` did this before the capability existed.
-    // Older ones may never report, so they count as controlling at once.
-    // A peer negotiating virtual displays must always confirm control.
-    let mut control_confirmed =
-        !(hello.capabilities.control_state || hello.capabilities.desktop_input || virtual_display.is_some());
     // Ordered, bounded, and void once control ends. Dropping it on any exit,
     // including errors and cancellation, starts the display's grace period.
     // Created before the resume below, so a session cancelled while resuming
@@ -1664,9 +2287,13 @@ async fn handle_control_session<S>(
     let mut control_paused_for_display_change = false;
     let mut last_activity = Instant::now();
 
-    let mut clipboard_rx = desktop.subscribe_clipboard_changes();
-    let mut clipboard_files_rx: Option<broadcast::Receiver<Vec<std::path::PathBuf>>> = None;
-    let mut managed_rx = bridge.map(|b| b.subscribe());
+    // Copied files replace an older image even where this client may not use
+    // files. It hears of them only with `file_generation`.
+    let mut clipboard_files_rx: Option<broadcast::Receiver<Vec<std::path::PathBuf>>> =
+        if image_state { desktop.subscribe_clipboard_file_changes() } else { None };
+    let mut pending_copy = None;
+    #[cfg(test)]
+    let mut first = runtime.first_clipboard_event;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut display_poll = tokio::time::interval(Duration::from_secs(2));
 
@@ -1721,17 +2348,78 @@ async fn handle_control_session<S>(
     tokio::pin!(next);
 
     loop {
-        // A portal grant is scoped to one unlocked, controlled video stream.
-        // Replacing the receiver discards any copies queued under the old grant.
+        let mut check_clipboard = std::mem::take(&mut check_files);
+        if control_paused_for_display_change && !client_control_active {
+            text_control = false;
+        }
+        // Images and files can still need the shared source before a
+        // visible controller has reconfirmed text after a Host pause.
+        let current_control = || text_epoch != 0 && text_epoch == *runtime.text_epoch.borrow();
+        let text_allowed = (implicit_text || text_control) && current_control();
+        if !text_allowed {
+            outbound.discard_clipboard_text();
+        }
+        let sharing = clipboard_enabled && host_control_enabled && control_confirmed
+            && (text_allowed || client_control_active && (image_state || file_state || legacy_active))
+            && !control_paused_for_display_change;
+        if check_clipboard {
+            if !sharing {
+                runtime.stop_clipboard_source(&hello.client_id);
+                outbound.discard_clipboard_text();
+            } else if !runtime.clipboard_source_live(&hello.client_id)
+                && runtime.start_clipboard_source(&hello, &mut clipboard_rx).await
+            {
+                if let Some(samples) = &mut samples {
+                    samples.renew();
+                }
+                // Keep host_seq across grants, but an identical new copy counts.
+                clipboard.reset_for_new_session();
+                outbound.discard_clipboard_text();
+            }
+        }
+        // Recheck at use. A withdrawal can race opening the shared source.
+        let text_active = || sharing && text_allowed && hello.capabilities.clipboard_text
+            && runtime.clipboard_source_live(&hello.client_id)
+            && current_control();
+        // A relay notification can win the race with the control notice.
+        // Only the relay tags copies with a grant, so never advance policy
+        // on the strength of an untagged desktop notification.
+        let relay_ready = bridge.is_some() && pending_copy.is_some();
+        if (check_clipboard || relay_ready) && supports_clipboard {
+            let latest = runtime.current_clipboard_policy(&hello.client_id).await;
+            let reopened = latest != policy;
+            if !refresh_clipboard_queue(
+                latest, &mut policy, &mut confirmed_policy, &mut outbound, &mut images,
+                &mut check_clipboard, &mut clipboard, &mut clipboard_rx, live_policy,
+            ) {
+                break;
+            }
+            if let Some(samples) = samples.as_mut().filter(|_| reopened) {
+                samples.renew();
+            }
+        }
+        if let Some(samples) = &mut samples {
+            samples.settle();
+        }
+        // Refresh policy before opening the new reader so resubscribe
+        // cannot discard its first copy. Each grant needs unlocked video.
+        #[cfg(target_os = "linux")]
+        let mut initial_images = None;
         #[cfg(target_os = "linux")]
         let linux_clipboard_continues = if let Some(share) = linux_share.as_ref().filter(|_| supports_clipboard) {
             let controlling = clipboard_enabled && host_control_enabled && network_selected
                 && client_control_active && control_confirmed && !control_paused_for_display_change
-                && control_rx.is_empty();
+                && control_rx.clipboard_clear();
             let allowed = if controlling {
                 let mut st = runtime.state.lock().await;
-                st.control_enabled && !st.clipboard_blocked
-                    && paired(&mut st, &hello).is_some_and(|c| c.clipboard_enabled)
+                let granted = st.control_enabled && !st.clipboard_blocked
+                    && paired(&mut st, &hello).is_some_and(|c| c.clipboard_enabled);
+                if granted && bridge.is_none() {
+                    initial_images = crate::linux::clipboard::InitialImages::new(
+                        image_state, runtime.clipboard_policy(&st, &hello.client_id), policy,
+                    );
+                }
+                granted
             } else {
                 false
             };
@@ -1739,13 +2427,64 @@ async fn handle_control_session<S>(
             // Preserve the sequence, but never equate a new owner's identical
             // text with a duplicate notification or our previous write.
             clipboard.reset_for_new_session();
-            share.update_clipboard(allowed, &mut clipboard_rx)
+            let continued = share.update_clipboard(allowed, &mut clipboard_rx, initial_images.as_mut());
+            let st = runtime.state.lock().await;
+            let route = control_rx.register_reader(
+                &runtime.image_transfers, image_state,
+                runtime.clipboard_policy(&st, &hello.client_id), policy, share.image_route(),
+            );
+            if image_state && images.route_changed(route) {
+                check_clipboard = true;
+                outbound.discard_clipboard_images();
+            } else {
+                initial_images = None;
+            }
+            continued
         } else {
             true
         };
+        // The state precedes the first image that needs it.
+        if image_state && check_clipboard {
+            let allowed = host_control_enabled && clipboard_enabled && control_confirmed
+                && client_control_active && !control_paused_for_display_change;
+            #[cfg(target_os = "linux")]
+            let allowed = allowed && images.route_live();
+            if let Some(state) = images.refresh_after_controls(
+                allowed, policy, file_revision, || control_rx.is_empty(),
+                #[cfg(target_os = "linux")]
+                initial_images,
+            ).await {
+                outbound.push(WireMessage::v1(state));
+            }
+        }
+        if let Some((generation, copy)) = pending_copy.take() {
+            let allowed = local_copy_allowed(
+                &runtime, &hello.client_id, clipboard_enabled, policy, live_policy, confirmed_policy,
+            ).await;
+            // Recheck the original grant after any await during refresh.
+            let source = match bridge {
+                Some(relay) => Some(relay.copy_generation(&copy)),
+                None => samples.as_ref().map(|samples| samples.grant()),
+            };
+            if generation == source {
+                match copy {
+                    LocalCopy::Image(image) => {
+                        let read = images.relayed(generation, image);
+                        for body in images.handle(read, &mut clipboard, None).await {
+                            outbound.push(WireMessage::v1(body));
+                        }
+                    }
+                    LocalCopy::Text(text) if text_active() => {
+                        queue_local_text(
+                            &mut clipboard, &mut images, &mut outbound, &host_id, text, allowed,
+                        ).await;
+                    }
+                    LocalCopy::Text(_) => {}
+                }
+            }
+        }
         let queued_generation = file_generation;
-        if check_files && (file_state || legacy_active) {
-            check_files = false;
+        if check_clipboard && (file_state || legacy_active) {
             let generation = if host_control_enabled && clipboard_enabled && file_transfer_enabled
                 && control_confirmed && client_control_active && !control_paused_for_display_change
             {
@@ -1756,7 +2495,8 @@ async fn handle_control_session<S>(
             if generation != file_generation || Some(file_revision) != confirmed_revision {
                 file_clipboard.clear();
                 runtime.file_clipboard_offers.clear_client(&hello.client_id);
-                clipboard_files_rx = if generation != 0 {
+                // Subscribed anew, so that files from before a grant stay here.
+                clipboard_files_rx = if generation != 0 || image_state {
                     desktop.subscribe_clipboard_file_changes()
                 } else {
                     None
@@ -1784,12 +2524,35 @@ async fn handle_control_session<S>(
         }
         // Drain prioritized outbound messages first.
         while let Some(mut msg) = outbound.pop() {
+            // Text or an image has replaced files that were copied before.
+            if match &msg.body {
+                MessageBody::ClipboardUpdate(_) | MessageBody::ClipboardImageOffer(_) => true,
+                MessageBody::ClipboardAck(ack) => ack.applied,
+                MessageBody::ClipboardImageAck(ack) => {
+                    ack.stage == deskpane_protocol::ClipboardImageStage::Applied
+                }
+                _ => false,
+            } {
+                file_clipboard.forget_last();
+            }
             #[cfg(target_os = "linux")]
             if matches!(msg.body, MessageBody::ClipboardUpdate(_))
                 && linux_share.as_ref().is_some_and(|share| !linux_clipboard_continues
-                    || !control_rx.is_empty() || !share.clipboard_current(&clipboard_rx))
+                    || !control_rx.clipboard_clear() || !share.clipboard_current(&clipboard_rx))
             {
                 continue;
+            }
+            if matches!(msg.body, MessageBody::ClipboardUpdate(_))
+                && (policy == 0 || runtime.current_clipboard_policy(&hello.client_id).await != policy
+                    || !text_active())
+            {
+                continue;
+            }
+            if let MessageBody::ClipboardImageOffer(offer) = &msg.body {
+                if !images.can_send(&offer.update_id).await {
+                    runtime.image_transfers.finish(&offer.update_id);
+                    continue;
+                }
             }
             // Metadata collection may have spanned a relay or policy change.
             if matches!(msg.body, MessageBody::FileClipboardUpdate(_))
@@ -1807,7 +2570,12 @@ async fn handle_control_session<S>(
                         && !control_paused_for_display_change && control_rx.is_empty());
                 }
             }
-            if let Err(e) = write_message(&mut writer, &msg).await {
+            let written = if matches!(msg.body, MessageBody::ClipboardUpdate(_)) {
+                write_text_frame(&mut writer, &msg, text_epoch, &runtime.text_epoch).await
+            } else {
+                write_message(&mut writer, &msg).await
+            };
+            if let Err(e) = written {
                 // write_message checks the full JSON frame before writing any
                 // bytes. Escaping can exceed the limit even for 64 KiB of text.
                 #[cfg(target_os = "linux")]
@@ -1835,9 +2603,9 @@ async fn handle_control_session<S>(
                     Ok(Some(msg)) => {
                         last_activity = Instant::now();
                         #[cfg(target_os = "linux")]
-                        if matches!(msg.body, MessageBody::ClipboardUpdate(_)) && !control_rx.is_empty() {
+                        if matches!(msg.body, MessageBody::ClipboardUpdate(_) | MessageBody::ClipboardImageOffer(_)) && !control_rx.clipboard_clear() {
                             if let Some(share) = &linux_share {
-                                share.update_clipboard(false, &mut clipboard_rx);
+                                share.update_clipboard(false, &mut clipboard_rx, None);
                             }
                         }
                         match msg.body {
@@ -1853,6 +2621,7 @@ async fn handle_control_session<S>(
                                     selected_display_id = Some(found.id.clone());
                                     layout_revision += 1;
                                     slot_guard.retire_input();
+                                    check_files |= control_paused_for_display_change;
                                     control_paused_for_display_change = false;
                                     publish_control(host_control_enabled && client_control_active && control_confirmed);
                                     {
@@ -1904,8 +2673,11 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ControlState(state) => {
+                                if image_state && !state.active {
+                                    images.pause();
+                                }
                                 check_files = true;
-                                if file_state { file_revision += 1; }
+                                if file_state || image_state { file_revision += 1; }
                                 if !state.active && matches!(state.reason.as_str(), "signal_lost" | "awaiting_picture") {
                                     if let Some(video) = &slot_guard.active_video {
                                         video.pause_preview();
@@ -1917,6 +2689,36 @@ async fn handle_control_session<S>(
                                 // picture has the display, but no input yet.
                                 if state.active || state.reason != "signal_lost" {
                                     display_control = state.active || state.reason == "awaiting_picture";
+                                }
+                                implicit_text = false;
+                                let waiting = !state.active && state.reason == "awaiting_picture"
+                                    && !control_paused_for_display_change;
+                                // A valid input declaration can still predate this permission.
+                                // Never treat it (or its subsequent hide) as text confirmation.
+                                let matches_epoch = if epoch_negotiated {
+                                    state.text_control_epoch == Some(text_epoch)
+                                } else {
+                                    legacy_text
+                                };
+                                text_control = host_control_enabled && current_control()
+                                    && (state.active && matches_epoch || waiting && text_control);
+                                if text_control && !text_allowed && sharing {
+                                    // A source already open for other formats may
+                                    // have buffered copies from before confirmation.
+                                    clipboard_rx = clipboard_rx.resubscribe();
+                                    if let Some(samples) = &mut samples {
+                                        samples.renew();
+                                    }
+                                    // Nor may the relay label with the present
+                                    // grant what its user's process read earlier.
+                                    // Subscribe first: a copy can follow the new
+                                    // generation at once and is not sent again.
+                                    // Its number refuses any that precede it.
+                                    managed_rx = bridge.map(|b| b.subscribe());
+                                    if let Some(relay) = bridge {
+                                        relay.renew_text();
+                                    }
+                                    clipboard.reset_for_new_session();
                                 }
                                 client_control_active = state.active;
                                 control_confirmed = true;
@@ -2008,7 +2810,7 @@ async fn handle_control_session<S>(
                             }
                             MessageBody::ClipboardToggle(toggle) if supports_clipboard => {
                                 check_files = true;
-                                if file_state { file_revision += 1; }
+                                if file_state || image_state { file_revision += 1; }
                                 let saved = runtime
                                     .set_clipboard_enabled(&hello.client_id, &hello.auth_token, toggle.enabled)
                                     .await;
@@ -2017,20 +2819,35 @@ async fn handle_control_session<S>(
                                 if let Err(e) = saved {
                                     tracing::warn!("clipboard permission could not be saved: {e}");
                                 }
-                                if let Some(bridge) = bridge {
-                                    bridge.requested(clipboard_enabled);
-                                }
+                            }
+                            MessageBody::ClipboardPolicy { generation } if live_policy => {
+                                confirm_clipboard_policy(generation, policy, &mut confirmed_policy);
                             }
                             MessageBody::ClipboardUpdate(update) => {
-                                let (mut ack, should_write) = clipboard.handle_remote_update(&update, clipboard_enabled);
+                                let mut state = runtime.state.lock().await;
+                                let allowed = text_active() && remote_text_allowed(
+                                    &runtime, &mut state, &hello, clipboard_enabled, confirmed_policy,
+                                );
+                                let (mut ack, should_write) = clipboard.prepare_remote_update(&update, allowed);
                                 if should_write {
+                                    for body in images.give_way(&mut clipboard).await {
+                                        outbound.push(WireMessage::v1(body));
+                                    }
+                                    #[cfg(windows)]
+                                    let owner_filtered = bridge.is_some()
+                                        && crate::desktop::windows::selection::Order::filters_owner(&clipboard_rx);
                                     let result = match bridge {
-                                        Some(bridge) => bridge.write(&update.text).await,
-                                        None => desktop.set_clipboard_text(&update.text),
+                                        Some(bridge) => {
+                                            let generation = bridge.generation();
+                                            drop(state);
+                                            bridge.write_at(generation, &update.text).await
+                                        }
+                                        None => desktop.set_clipboard_text(&update.text).map_err(WriteFailure::direct),
                                     };
-                                    if let Err(e) = result {
-                                        ack.applied = false;
-                                        ack.reason = Some(e);
+                                    clipboard.finish_write(&mut ack, update.text, result);
+                                    #[cfg(windows)]
+                                    if owner_filtered && ack.applied {
+                                        clipboard.owner_filtered(&ack);
                                     }
                                 }
                                 outbound.push(WireMessage::v1(MessageBody::ClipboardAck(ack)));
@@ -2045,6 +2862,14 @@ async fn handle_control_session<S>(
                                 outbound.push(WireMessage::v1(MessageBody::FileClipboardAck(ack)));
                             }
                             MessageBody::FileClipboardAck(_) => {}
+                            MessageBody::ClipboardImageOffer(offer) if image_state => {
+                                let confirmed = confirmed_policy != 0
+                                    && confirmed_policy == runtime.current_clipboard_policy(&hello.client_id).await;
+                                for body in images.offer(offer, confirmed, &mut clipboard).await {
+                                    outbound.push(WireMessage::v1(body));
+                                }
+                            }
+                            MessageBody::ClipboardImageAck(ack) if image_state => images.acknowledged(&ack),
                             MessageBody::SetAppScene(request) if preferences.is_some() => {
                                 let display = slot_guard.active_video.as_ref().and_then(|video| displays.iter().find(|d| d.id == video.display_id));
                                 let sample = scene_read.as_ref().map(|read| read()).unwrap_or_default();
@@ -2445,17 +3270,31 @@ async fn handle_control_session<S>(
                 }
             }
             local_clip = async {
-                if let (Some(rx), Some(bridge)) = (&mut managed_rx, bridge) {
-                    let (generation, text) = rx.recv().await.ok()?;
-                    (generation == bridge.generation()).then_some(text)
-                } else {
-                    clipboard_rx.recv().await.ok()
+                #[cfg(test)]
+                if first == Some(control_notice_tests::First::Control) {
+                    std::future::pending::<()>().await;
                 }
-            } => {
-                if let Some(text) = local_clip {
-                    if let Some(update) = clipboard.handle_local_change(&host_id, text, clipboard_enabled) {
-                        outbound.push(WireMessage::v1(MessageBody::ClipboardUpdate(update)));
-                    }
+                if let (Some(rx), Some(bridge)) = (&mut managed_rx, bridge) {
+                    let (generation, copy) = rx.recv().await.ok()?;
+                    (generation == bridge.copy_generation(&copy)).then_some((Some(generation), copy))
+                } else if let Some(samples) = &mut samples {
+                    samples.next().await.map(|(grant, text)| (Some(grant), LocalCopy::Text(text)))
+                } else {
+                    clipboard_rx.recv().await.ok().map(|text| (None, LocalCopy::Text(text)))
+                }
+            }, if sharing => {
+                #[cfg(test)]
+                if local_clip.is_some() { first = None; }
+                pending_copy = local_clip;
+            }
+            // The branches of the queued copies are ready, so they come first.
+            event = images.next(), if image_state && !images.waiting_for_text(queued_text(&samples, &clipboard_rx))
+                && !(images.receiving() && copies_queued(sharing, &managed_rx, &clipboard_files_rx)) =>
+            {
+                let newer = || copies_queued(sharing, &managed_rx, &clipboard_files_rx);
+                let text = queued_text(&samples, &clipboard_rx);
+                for body in images.handle_unless(event, &mut clipboard, Some(text), &newer).await {
+                    outbound.push(WireMessage::v1(body));
                 }
             }
             local_file_clip = async {
@@ -2472,6 +3311,11 @@ async fn handle_control_session<S>(
             } => {
                 if let Some(paths) = local_file_clip {
                     check_files = true;
+                    if file_clipboard.is_news(&paths) {
+                        for body in images.give_way(&mut clipboard).await {
+                            outbound.push(WireMessage::v1(body));
+                        }
+                    }
                     let authorized = file_generation != 0
                         && runtime.file_clipboard_generation(&hello).await == file_generation;
                     if let Some(update) = file_clipboard.handle_local_change(&host_id, paths, authorized) {
@@ -2489,12 +3333,32 @@ async fn handle_control_session<S>(
                     clipboard_files_rx = None;
                 }
             }
-            cmd = control_rx.recv() => {
+            cmd = async {
+                #[cfg(test)]
+                if first == Some(control_notice_tests::First::Relay) {
+                    std::future::pending::<()>().await;
+                }
+                control_rx.recv().await
+            } => {
+                #[cfg(test)]
+                { first = None; }
                 // If commands were lost we cannot rule out revocation.
                 if let Ok(cmd) = cmd {
                     check_files = true;
                     match cmd {
                         HostControlCommand::SetControlEnabled(enabled) => {
+                            if !enabled {
+                                // The snapshot and command subscription share the policy lock.
+                                // Count ordered edges, never jump to the newest watch value:
+                                // off/on/off/on can all be waiting here at once. Lag ends the visit.
+                                if host_control_enabled {
+                                    text_epoch = next_text_epoch(text_epoch);
+                                }
+                                implicit_text = false;
+                                legacy_text = false;
+                                text_control = false;
+                                outbound.discard_clipboard_text();
+                            }
                             host_control_enabled = enabled;
                             if let Some(video) = &slot_guard.active_video {
                                 video.pause_preview();
@@ -2504,10 +3368,13 @@ async fn handle_control_session<S>(
                             if !enabled {
                                 slot_guard.release_input();
                             }
-                            outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                            if !outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                                text_control_epoch: announced_epoch(enabled, text_epoch),
                                 active: enabled,
                                 reason: if enabled { "ready".to_string() } else { "host_paused".to_string() },
-                            })));
+                            }))) {
+                                break;
+                            }
                         }
                         HostControlCommand::SelectDisplay(disp_id) => {
                             selected_display_id = Some(disp_id);
@@ -2533,20 +3400,21 @@ async fn handle_control_session<S>(
                             ).await;
                             break;
                         }
+                        // The new number is what makes images start over, and
+                        // only once however many notices there are.
                         HostControlCommand::ClipboardPolicyChanged => confirmed_revision = None,
                         HostControlCommand::SetClipboardEnabled { client_id, enabled: requested } if client_id == hello.client_id => {
-                            if !requested { confirmed_revision = None; }
+                            if !requested {
+                                confirmed_revision = None;
+                                images.doubt();
+                            }
                             // The message may be older than a toggle of this session.
                             let enabled = paired(&mut *runtime.state.lock().await, &hello)
                                 .is_some_and(|c| c.clipboard_enabled);
-                            let changed = clipboard_enabled != (enabled && supports_clipboard);
                             clipboard_enabled = enabled && supports_clipboard;
                             if !clipboard_enabled {
                                 file_clipboard.clear();
                                 runtime.file_clipboard_offers.clear_client(&hello.client_id);
-                            }
-                            if let Some(bridge) = bridge.filter(|_| changed) {
-                                bridge.requested(clipboard_enabled);
                             }
                         }
                         // Honor a withdrawal even if a new grant raced ahead of this command.
@@ -2564,6 +3432,7 @@ async fn handle_control_session<S>(
                                     pause_input_for_display_change();
                                     slot_guard.retire_input();
                                     outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                                        text_control_epoch: None,
                                         active: false,
                                         reason: "display_changed".to_string(),
                                     })));
@@ -2654,6 +3523,7 @@ async fn handle_control_session<S>(
                         pause_input_for_display_change();
                         slot_guard.retire_input();
                         outbound.push(WireMessage::v1(MessageBody::ControlState(ControlState {
+                            text_control_epoch: None,
                             active: false,
                             reason: "display_changed".to_string(),
                         })));
@@ -2706,6 +3576,9 @@ async fn handle_control_session<S>(
                 }
             }
             _ = tick.tick() => {
+                // Keep the periodic refresh from winning the controlled race.
+                #[cfg(test)]
+                if first.is_some() { continue; }
                 check_files = true;
                 #[cfg(target_os = "linux")]
                 if linux_share.as_ref().is_some_and(|share| !share.live()) {
@@ -2784,5 +3657,215 @@ fn approval_rate_is_global_across_names_and_clients() {
             allow_prompt(&mut attempts, now + Duration::from_secs(t)),
             expected
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod policy_echo_tests {
+    use super::*;
+    use crate::{policy::tests::storage::hosts, session_images::SessionImages};
+    use deskpane_protocol::{ClipboardUpdate, Hello};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    // Live policy negotiated, device sync enabled, no relay.
+    struct Peer {
+        runtime: Arc<HostRuntime>,
+        hello: Hello,
+        policy: u64,
+        confirmed: u64,
+        outbound: PrioritizedOutboundQueue,
+        images: SessionImages,
+        clipboard: ClipboardCoordinator,
+        rx: broadcast::Receiver<String>,
+    }
+
+    impl Peer {
+        async fn new(runtime: &Arc<HostRuntime>, id: &str, token: &str) -> Self {
+            let hello = Hello {
+                client_id: id.into(),
+                client_name: id.into(),
+                auth_token: token.into(),
+                capabilities: Capabilities {
+                    clipboard_text: true,
+                    clipboard_policy: Some(0),
+                    ..Default::default()
+                },
+                session: None,
+            };
+            let policy = runtime.current_clipboard_policy(id).await;
+            assert_eq!(policy, 1);
+            Self {
+                runtime: runtime.clone(),
+                images: SessionImages::new(
+                    runtime.clone(), runtime.desktop.clone(), hello.clone(), "model".into(),
+                ),
+                hello,
+                policy,
+                confirmed: policy,
+                outbound: Default::default(),
+                clipboard: Default::default(),
+                rx: runtime.desktop.subscribe_clipboard_changes(),
+            }
+        }
+
+        async fn refresh(&mut self) {
+            let latest = self.runtime.current_clipboard_policy(&self.hello.client_id).await;
+            let mut check = true;
+            assert!(refresh_clipboard_queue(
+                latest, &mut self.policy, &mut self.confirmed, &mut self.outbound,
+                &mut self.images, &mut check, &mut self.clipboard, &mut self.rx, true,
+            ));
+        }
+
+        async fn copy(&mut self, text: &str) {
+            let allowed = local_copy_allowed(
+                &self.runtime, &self.hello.client_id, true, self.policy, true, self.confirmed,
+            ).await;
+            queue_local_text(
+                &mut self.clipboard, &mut self.images, &mut self.outbound, "model",
+                text.into(), allowed,
+            ).await;
+        }
+
+        fn expect_policy(&mut self, expected: u64) {
+            assert!(matches!(self.outbound.pop().unwrap().body,
+                MessageBody::ClipboardPolicy { generation } if generation == expected));
+        }
+
+        fn expect_text(&mut self, expected: &str) {
+            let MessageBody::ClipboardUpdate(update) = self.outbound.pop().unwrap().body else {
+                panic!("expected host text");
+            };
+            assert_eq!(update.text, expected);
+            assert!(self.outbound.is_empty());
+        }
+
+        // Stop at the coordinator's write decision, before any desktop operation.
+        async fn expect_upload(&mut self, text: &str, expected: bool) {
+            let mut state = self.runtime.state.lock().await;
+            let allowed = remote_text_allowed(
+                &self.runtime, &mut state, &self.hello, true, self.confirmed,
+            );
+            let update = ClipboardUpdate {
+                update_id: Uuid::new_v4().to_string(),
+                source_device_id: self.hello.client_id.clone(),
+                host_seq: None,
+                text: text.into(),
+            };
+            let before = self.clipboard.current_seq();
+            let (ack, write) = self.clipboard.handle_remote_update(&update, allowed);
+            assert_eq!((ack.applied, write), (expected, expected));
+            assert_eq!(ack.host_seq, before + u64::from(expected));
+        }
+    }
+
+    async fn reopen_a(writer: &HostRuntime, reader: &HostRuntime) {
+        let mut notices = reader.control_tx.subscribe();
+        for enabled in [false, true] {
+            assert!(writer.set_clipboard_enabled("one", "a", enabled).await.unwrap());
+        }
+        reader.refresh_state(&mut *reader.state.lock().await).unwrap();
+        assert!(matches!(notices.try_recv().unwrap(),
+            HostControlCommand::SetClipboardEnabled { client_id, enabled: true }
+                if client_id == "one"));
+        assert!(matches!(notices.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn host_queues_policy_before_new_text_without_waiting_for_echo() {
+        let (_dir, writer, reader) = hosts();
+        let reader = Arc::new(reader);
+        let mut a = Peer::new(&reader, "one", "a").await;
+        let mut b = Peer::new(&reader, "two", "b").await;
+        a.copy("old text").await;
+        b.copy("kept").await;
+        assert_eq!((a.outbound.len(), b.outbound.len()), (1, 1));
+
+        reopen_a(&writer, &reader).await;
+        a.refresh().await;
+        b.refresh().await;
+        assert_eq!((a.policy, a.confirmed, b.policy, b.confirmed), (2, 0, 1, 1));
+        assert_eq!(a.outbound.len(), 1);
+        a.copy("new text 🙂").await;
+        assert_eq!(a.outbound.len(), 2);
+        a.expect_policy(2);
+        a.expect_text("new text 🙂");
+        assert_eq!(a.confirmed, 0);
+        b.expect_text("kept");
+        b.copy("goes on").await;
+        b.expect_text("goes on");
+
+        for peer in [&mut a, &mut b] {
+            peer.copy("before all off").await;
+            assert_eq!(peer.outbound.len(), 1);
+        }
+        let mut notices = reader.control_tx.subscribe();
+        reader.set_clipboard_allowed(false).await.unwrap();
+        assert!(matches!(notices.try_recv().unwrap(), HostControlCommand::ClipboardPolicyChanged));
+        assert!(matches!(notices.try_recv(), Err(TryRecvError::Empty)));
+        for peer in [&mut a, &mut b] {
+            peer.refresh().await;
+            assert_eq!((peer.policy, peer.confirmed), (0, 0));
+            peer.expect_policy(0);
+            assert!(peer.outbound.is_empty());
+            peer.copy("after all off").await;
+            assert!(peer.outbound.is_empty());
+            peer.expect_upload("sent while all off", false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn modeled_client_upload_requires_current_echo_after_one_refresh() {
+        let (_dir, writer, reader) = hosts();
+        let reader = Arc::new(reader);
+        let mut a = Peer::new(&reader, "one", "a").await;
+        let mut b = Peer::new(&reader, "two", "b").await;
+        a.expect_upload("first", true).await;
+        reopen_a(&writer, &reader).await;
+        a.refresh().await;
+        b.refresh().await;
+        a.expect_policy(2);
+        assert!(a.outbound.is_empty());
+        assert_eq!(a.confirmed, 0);
+        a.expect_upload("not echoed", false).await;
+        confirm_clipboard_policy(1, a.policy, &mut a.confirmed);
+        assert_eq!(a.confirmed, 0);
+        a.expect_upload("stale echo", false).await;
+        a.copy("still goes down").await;
+        a.expect_text("still goes down");
+        b.expect_upload("independent", true).await;
+        confirm_clipboard_policy(2, a.policy, &mut a.confirmed);
+        assert_eq!(a.confirmed, 2);
+        a.expect_upload("current echo", true).await;
+    }
+}
+
+#[cfg(test)]
+mod text_control_tests {
+    use super::*;
+    use std::{future::Future, task::{Context, Waker}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn revocation_drops_an_unstarted_copy_and_abandons_a_partial_frame() {
+        assert_eq!(next_text_epoch(u64::MAX), 0);
+        assert_eq!(next_text_epoch(0), 0);
+        let msg = WireMessage::v1(MessageBody::ClipboardUpdate(deskpane_protocol::ClipboardUpdate {
+            update_id: "prefix".into(), source_device_id: "host".into(), text: "private".into(), host_seq: Some(1),
+        }));
+        for started in [false, true] {
+            let (mut writer, mut reader) = tokio::io::duplex(1);
+            if !started { writer.write_all(&[42]).await.unwrap(); }
+            let epoch = tokio::sync::watch::channel(1).0;
+            let mut copy = Box::pin(write_text_frame(&mut writer, &msg, 1, &epoch));
+            assert!(copy.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            epoch.send_replace(2);
+            epoch.send_replace(3);
+            assert_eq!(copy.await.is_err(), started);
+            drop(writer);
+            let mut bytes = vec![];
+            reader.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, [if started { deskpane_protocol::encode_frame(&msg).unwrap()[0] } else { 42 }]);
+        }
     }
 }

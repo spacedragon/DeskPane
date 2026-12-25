@@ -3,7 +3,9 @@ use crate::transport::{BoxFuture, ConnectedTransport, TransportError};
 use deskpane_protocol::{VirtualDisplayRequest, framing::encode_frame};
 use tokio::io::{AsyncReadExt, DuplexStream, duplex};
 
-struct Pipe(Sender<DuplexStream>);
+pub(crate) const PIPE_CAPACITY: usize = 1024;
+
+pub(crate) struct Pipe(pub(crate) Sender<DuplexStream>);
 
 impl HostTransport for Pipe {
     fn name(&self) -> &'static str {
@@ -15,7 +17,7 @@ impl HostTransport for Pipe {
         _: &'a TransportTarget,
     ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
         Box::pin(async move {
-            let (client, peer) = duplex(1024);
+            let (client, peer) = duplex(PIPE_CAPACITY);
             self.0.send(peer).await.unwrap();
             Ok(ConnectedTransport {
                 stream: Box::new(client),
@@ -28,11 +30,41 @@ impl HostTransport for Pipe {
     }
 }
 
-async fn connect(
+pub(crate) async fn connect(
     client: &HostSessionClient,
     peers: &Receiver<DuplexStream>,
     id: &str,
     modern: bool,
+) -> DuplexStream {
+    connect_with_policy(client, peers, id, modern.then_some(1)).await
+}
+
+pub(crate) async fn connect_with_policy(
+    client: &HostSessionClient,
+    peers: &Receiver<DuplexStream>,
+    id: &str,
+    policy: Option<u64>,
+) -> DuplexStream {
+    connect_with_heartbeat(client, peers, id, policy, 60000).await
+}
+
+pub(super) async fn connect_with_heartbeat(
+    client: &HostSessionClient,
+    peers: &Receiver<DuplexStream>,
+    id: &str,
+    policy: Option<u64>,
+    heartbeat_interval_ms: u32,
+) -> DuplexStream {
+    connect_with_epoch(client, peers, id, policy, heartbeat_interval_ms, None).await
+}
+
+pub(crate) async fn connect_with_epoch(
+    client: &HostSessionClient,
+    peers: &Receiver<DuplexStream>,
+    id: &str,
+    policy: Option<u64>,
+    heartbeat_interval_ms: u32,
+    text_control_epoch: Option<u64>,
 ) -> DuplexStream {
     client.connect(
         PairedHostRecord {
@@ -59,15 +91,19 @@ async fn connect(
         host_name: id.into(),
         capabilities: Capabilities {
             file_clipboard: true,
-            file_clipboard_state: modern,
+            file_clipboard_state: policy.is_some(),
+            clipboard_policy: policy,
+            text_control_epoch,
+            // Allow desktop access in Connected despite the empty fixture display list.
+            virtual_display: true,
             ..Default::default()
         },
         control_enabled: true,
-        clipboard_enabled: true,
+        clipboard_enabled: policy != Some(0),
         selected_display: None,
         displays: vec![],
         route_ticket: None,
-        heartbeat_interval_ms: 60000,
+        heartbeat_interval_ms,
         heartbeat_timeout_ms: 120000,
         file_transfer: None,
         terminal: None,
@@ -82,6 +118,19 @@ async fn connect(
     peer
 }
 
+/// The grant for copied text, once the client has read the Welcome. A stream
+/// that will never carry text again fails here instead of waiting forever.
+pub(crate) async fn text_grant(client: &HostSessionClient) -> TextGrant {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(grant) = client.grant_clipboard_text() {
+                return grant;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.expect("this stream does not allow text")
+}
+
 fn remove() -> WireMessage {
     WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest {
         mode: None,
@@ -90,12 +139,19 @@ fn remove() -> WireMessage {
     }))
 }
 
-async fn block_write(client: &HostSessionClient, old: &mut DuplexStream) -> Vec<u8> {
-    let msg = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+/// Observe the writer without moving any queued messages.
+pub(crate) fn write_progress(client: &HostSessionClient) -> (usize, bool) {
+    let active = client.active.lock();
+    let out = active.as_ref().unwrap().outbound.lock();
+    (out.queue.len(), out.writing_text.is_some())
+}
+
+pub(crate) async fn block_write(client: &HostSessionClient, old: &mut DuplexStream) -> Vec<u8> {
+    let msg = WireMessage::v1(MessageBody::ClipboardAck(ClipboardAck {
         update_id: "flight".into(),
-        source_device_id: "client".into(),
-        host_seq: None,
-        text: "x".repeat(4096),
+        host_seq: 0,
+        applied: false,
+        reason: Some("x".repeat(4096)),
     }));
     let frame = encode_frame(&msg).unwrap();
     client.send(msg);
@@ -110,6 +166,8 @@ async fn block_write(client: &HostSessionClient, old: &mut DuplexStream) -> Vec<
 
 #[tokio::test]
 async fn blocked_desktop_shutdown() {
+    #[cfg(target_os = "macos")]
+    NativeBridge::isolate_test_process();
     tokio::time::timeout(Duration::from_secs(6), async {
         for explicit in [false, true] {
             let (tx, peers) = async_channel::unbounded();
@@ -152,6 +210,8 @@ async fn blocked_desktop_shutdown() {
 
 #[tokio::test]
 async fn failed_or_stalled_write_cannot_hold_a_closing_session() {
+    #[cfg(target_os = "macos")]
+    NativeBridge::isolate_test_process();
     tokio::time::timeout(Duration::from_secs(4), async {
         let (tx, peers) = async_channel::unbounded();
         let (client, _events) = HostSessionClient::new(Arc::new(Pipe(tx)));
@@ -183,6 +243,8 @@ async fn failed_or_stalled_write_cannot_hold_a_closing_session() {
 
 #[tokio::test]
 async fn outbound_file_offers_require_the_current_connections_confirmation() {
+    #[cfg(target_os = "macos")]
+    NativeBridge::isolate_test_process();
     tokio::time::timeout(Duration::from_secs(5), async {
         let (tx, peers) = async_channel::unbounded();
         let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
@@ -200,12 +262,12 @@ async fn outbound_file_offers_require_the_current_connections_confirmation() {
                 total_bytes: 6,
             },
         ));
-        // An ordinary text message fences the same FIFO as the file offer.
-        let marker = WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+        // An ordinary confirmation fences the same FIFO as the file offer.
+        let marker = WireMessage::v1(MessageBody::ClipboardAck(ClipboardAck {
             update_id: "marker".into(),
-            source_device_id: "client".into(),
-            host_seq: None,
-            text: "fixture".into(),
+            host_seq: 0,
+            applied: true,
+            reason: None,
         }));
         let assert_silent =
             async |peer: &mut DuplexStream, grant: &tokio::sync::watch::Receiver<()>| {
@@ -233,6 +295,7 @@ async fn outbound_file_offers_require_the_current_connections_confirmation() {
             }
         };
         let control = WireMessage::v1(MessageBody::ControlState(WireControlState {
+            text_control_epoch: None,
             active: true,
             reason: "test".into(),
         }));
@@ -265,4 +328,17 @@ async fn outbound_file_offers_require_the_current_connections_confirmation() {
     })
     .await
     .unwrap();
+}
+
+// The writer signals only for Left::InDoubt. Pre-send the resume signal so
+// observation does not introduce a wait between timeout and cleanup.
+#[cfg(deskpane_isolated_tests)]
+pub(crate) fn observe_timeout(client: &HostSessionClient) -> tokio::sync::oneshot::Receiver<()> {
+    let (reached, expired) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    resume.send(()).unwrap();
+    let active = client.active.lock();
+    let mut out = active.as_ref().unwrap().outbound.lock();
+    assert!(out.pause_cleanup.replace((reached, wait)).is_none());
+    expired
 }

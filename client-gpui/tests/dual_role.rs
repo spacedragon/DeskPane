@@ -49,7 +49,7 @@ impl Visitor {
             .connect(self.record.clone(), "legacy".into(), name.into());
         until("connected", || match self.events.try_recv().ok()? {
             HostClientEvent::Connected { .. } => Some(()),
-            HostClientEvent::Disconnected { reason } => panic!("refused: {reason}"),
+            HostClientEvent::Disconnected { reason, .. } => panic!("refused: {reason}"),
             _ => None,
         });
     }
@@ -126,6 +126,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
         visitor
             .client
             .send(WireMessage::v1(MessageBody::ControlState(ControlState {
+                text_control_epoch: None,
                 active,
                 reason: "test".into(),
             })));

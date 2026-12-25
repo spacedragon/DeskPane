@@ -1,6 +1,6 @@
 //! Use compositor-authorized data control only. Never create a surface,
 //! steal keyboard focus, synthesize an input serial or request PRIMARY.
-use super::{Backend, Change, Result, LIMIT, TIMEOUT};
+use super::{Backend, Change, Payload, Result, LIMIT, PNG_LIMIT, PNG_TIMEOUT, TIMEOUT};
 use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
@@ -15,19 +15,33 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle,
 };
 
+const PNG: &str = "image/png";
 const TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+
+/// Where a selection goes, what is left of it and when it last moved.
+type Outgoing = (File, std::io::Cursor<std::sync::Arc<[u8]>>, Instant);
 
 #[derive(Default)]
 struct State {
+    access: super::Access,
     stopped: bool,
+    selection: u64,
     listening: bool,
     changed: bool,
     marker: String,
     mime: Option<String>,
+    has_png: bool,
+    image: bool,
+    requested: bool,
+    other: bool,
+    own: bool,
+    text_alternative: bool,
+
     skip: bool,
     deferred: Option<Deferred>,
     incoming: Option<(UnixStream, Vec<u8>, Instant)>,
-    outgoing: Vec<(File, Vec<u8>, Instant)>,
+    retry_after: Option<Instant>,
+    outgoing: Vec<Outgoing>,
 }
 
 delegate_noop!(State: ignore WlSeat);
@@ -57,7 +71,7 @@ impl Drop for Deferred {
     }
 }
 
-type SetSelection = Box<dyn Fn(&QueueHandle<State>, String)>;
+type SetSelection = Box<dyn Fn(&QueueHandle<State>, Payload)>;
 struct Wayland {
     queue: EventQueue<State>,
     state: State,
@@ -98,6 +112,10 @@ fn connect(listen: bool) -> Result<Wayland> {
 
 impl State {
     fn offer(&mut self, mime: String) {
+        self.has_png |= mime == PNG;
+        self.own |= mime == self.marker;
+        self.text_alternative |=
+            mime.starts_with("text/") || matches!(mime.as_str(), "STRING" | "TEXT" | "UTF8_STRING");
         if mime == self.marker
             || matches!(
                 mime.as_str(),
@@ -121,7 +139,7 @@ impl State {
         }
     }
 
-    fn send(&mut self, fd: OwnedFd, text: &str) {
+    fn send(&mut self, fd: OwnedFd, item: &Payload) {
         if self.outgoing.len() >= 8 {
             return;
         }
@@ -134,42 +152,98 @@ impl State {
                 return;
             }
         }
-        self.outgoing
-            .push((File::from(fd), text.as_bytes().to_vec(), Instant::now()));
+        self.outgoing.push((
+            File::from(fd),
+            std::io::Cursor::new(match item {
+                Payload::Text(s) => std::sync::Arc::from(s.as_bytes()),
+                Payload::Png(png) => png.clone(),
+            }),
+            Instant::now(),
+        ));
     }
 
-    fn transfer(&mut self) -> Option<Vec<u8>> {
+    fn transfer(&mut self) -> Change {
         self.outgoing.retain_mut(|(file, bytes, start)| {
-            if start.elapsed() > TIMEOUT {
+            if start.elapsed() > PNG_TIMEOUT {
                 return false;
             }
-            match file.write(bytes) {
-                Ok(n) => {
-                    bytes.drain(..n);
-                    !bytes.is_empty()
+            while bytes.position() < bytes.get_ref().len() as u64 {
+                if !self.access.active() {
+                    return false;
                 }
-                Err(e) => e.kind() == ErrorKind::WouldBlock,
+                match file.write(&bytes.get_ref()[bytes.position() as usize..]) {
+                    Ok(0) => return false,
+                    Ok(n) => {
+                        bytes.set_position(bytes.position() + n as u64);
+                        *start = Instant::now();
+                    }
+                    Err(e) => return e.kind() == ErrorKind::WouldBlock,
+                }
             }
+            false
         });
-        let (stream, mut bytes, start) = self.incoming.take()?;
-        if start.elapsed() > TIMEOUT {
-            return None;
-        }
-        match (&stream)
-            .take((LIMIT + 1 - bytes.len()) as u64)
-            .read_to_end(&mut bytes)
-        {
-            Ok(_) if bytes.len() <= LIMIT => Some(bytes),
-            Err(e) if e.kind() == ErrorKind::WouldBlock && bytes.len() <= LIMIT => {
-                self.incoming = Some((stream, bytes, start));
-                None
+        let Some((stream, mut bytes, start)) = self.incoming.take() else {
+            return Change::Unchanged;
+        };
+        let limit = if self.image { PNG_LIMIT } else { LIMIT };
+        if start.elapsed() <= if self.image { PNG_TIMEOUT } else { TIMEOUT } {
+            if !self.access.active() {
+                return Change::Unchanged;
             }
-            _ => None,
+            let prev = bytes.len();
+            // Read at most one byte beyond the cap. Do not wait for EOF or
+            // attempt UTF-8 decoding after overflow, even across chunks.
+            let result = (&stream)
+                .take((limit + 1 - bytes.len()) as u64)
+                .read_to_end(&mut bytes);
+            if bytes.len() > limit {
+                self.deferred = None;
+                return if self.image {
+                    Change::Unchanged
+                } else {
+                    Change::TooLarge
+                };
+            }
+            match result {
+                Ok(_) => {
+                    self.deferred = None;
+                    return if self.image {
+                        Change::Png(bytes)
+                    } else {
+                        Change::Text(bytes)
+                    };
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let start = if self.image && prev < bytes.len() {
+                        Instant::now()
+                    } else {
+                        start
+                    };
+                    self.incoming = Some((stream, bytes, start));
+                    return if self.image {
+                        Change::Unchanged
+                    } else {
+                        Change::Busy
+                    };
+                }
+                Err(_) => (),
+            }
         }
+        // Drop this pipe and its partial bytes. The current offer can be
+        // requested again, but never while paused or after replacement.
+        if self.image {
+            self.deferred = None;
+            return Change::Unchanged;
+        }
+        self.retry_after = Some(Instant::now() + TIMEOUT);
+        Change::Busy
     }
 }
 
 impl Backend for Wayland {
+    fn bind_access(&mut self, access: super::Access) {
+        self.state.access = access;
+    }
     fn poll(&mut self, paused: bool) -> Result<Change> {
         if let Some(guard) = self.queue.prepare_read() {
             match guard.read() {
@@ -183,9 +257,16 @@ impl Backend for Wayland {
         self.queue.dispatch_pending(&mut self.state)?;
         if paused {
             self.state.incoming = None;
-        } else if let Some(offer) = self.state.deferred.take() {
+            self.state.requested = false;
+        } else if let Some(offer) = self.state.deferred.as_ref().filter(|_| {
+            (!self.state.image || self.state.requested)
+                && self.state.incoming.is_none()
+                && self.state.retry_after.is_none_or(|t| Instant::now() >= t)
+        }) {
+            self.state.retry_after = None;
             let (rx, tx) = UnixStream::pair()?;
             rx.set_nonblocking(true)?;
+            self.state.access.check()?;
             (offer.0)(Some(&tx));
             self.state.incoming = Some((rx, Vec::new(), Instant::now()));
         }
@@ -193,21 +274,44 @@ impl Backend for Wayland {
         if self.state.stopped {
             return Err("data control withdrawn".into());
         }
+        if paused {
+            return Ok(Change::Unchanged);
+        }
         let changed = std::mem::take(&mut self.state.changed);
+        if changed && self.state.image {
+            return Ok(Change::PngOffer);
+        }
+        if changed && self.state.other {
+            return Ok(Change::Other);
+        }
         Ok(match self.state.transfer() {
-            Some(bytes) => Change::Text(bytes),
-            None if changed => Change::Clear,
-            None => Change::Unchanged,
+            Change::Unchanged if !self.state.image && self.state.deferred.is_some() => Change::Busy,
+            Change::Unchanged if changed => Change::Clear,
+            change => change,
         })
+    }
+
+    fn selection(&self) -> u64 {
+        self.state.selection
     }
 
     fn pending(&self) -> bool {
         self.state.incoming.is_some()
     }
 
-    fn write(&mut self, text: String) -> Result<()> {
+    fn sync(&mut self) -> Result<()> {
+        self.queue.roundtrip(&mut self.state)?;
+        Ok(())
+    }
+    fn request_png(&mut self) -> Result<()> {
+        self.state.requested = self.state.image;
+        Ok(())
+    }
+    fn publish(&mut self, text: Payload) -> Result<()> {
         self.state.incoming = None;
         self.state.deferred = None;
+        self.state.retry_after = None;
+        self.state.access.check()?;
         (self.set)(&self.queue.handle(), text);
         self.queue.roundtrip(&mut self.state)?;
         if self.state.stopped {
@@ -229,8 +333,9 @@ macro_rules! data_control {
             let device = manager.get_data_device(seat, q, ());
             let marker = marker.to_owned();
             Some(Box::new(move |q, text| {
+                let png=matches!(text,Payload::Png(_));
                 let source = manager.create_data_source(q, text);
-                for t in TYPES { source.offer(t.into()); }
+                if png { source.offer(PNG.into()); } else {for t in TYPES { source.offer(t.into()); }}
                 source.offer(marker.clone());
                 device.set_selection(Some(&source));
             }))
@@ -240,14 +345,26 @@ macro_rules! data_control {
             event_created_child!(State, Device, [device::EVT_DATA_OFFER_OPCODE => (Offer, ())]);
             fn event(state: &mut Self, _: &Device, event: device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
                 match event {
-                    device::Event::DataOffer { .. } => { state.mime = None; state.skip = false; }
+                    device::Event::DataOffer { .. } => { state.mime = None; state.skip = false; state.has_png=false;state.own=false;state.text_alternative=false; }
                     device::Event::Selection { id } => {
-                        state.changed = true;
+                        state.selection = state.selection.wrapping_add(1);
+                        state.changed = state.listening;
+                        state.image=false;
+                        state.requested=false;
+                        // An empty selection retires queued writes just like X11 owner loss.
+                        state.other=state.listening && id.is_none();
+                        state.retry_after = None;
                         state.incoming = None;
                         state.deferred = None;
                         if let Some(offer) = id {
+                            state.other=state.listening && !state.own;
                             if state.listening && !state.skip {
+                                if state.has_png && !state.text_alternative && state.mime.is_none() {
+                                    state.mime=Some(PNG.into());
+                                    state.image=true;
+                                }
                                 if let Some(mime) = state.mime.take() {
+                                    state.other=false;
                                     state.deferred = Some(Deferred(Box::new(move |tx| match tx {
                                         Some(tx) => offer.receive(mime.clone(), tx.as_fd()),
                                         None => offer.destroy(),
@@ -271,10 +388,10 @@ macro_rules! data_control {
             }
         }
 
-        impl Dispatch<Source, String> for State {
-            fn event(state: &mut Self, source: &Source, event: source::Event, text: &String, _: &Connection, _: &QueueHandle<Self>) {
+        impl Dispatch<Source, Payload> for State {
+            fn event(state: &mut Self, source: &Source, event: source::Event, text: &Payload, _: &Connection, _: &QueueHandle<Self>) {
                 match event {
-                    source::Event::Send {mime_type, fd} if TYPES.contains(&mime_type.as_str()) => state.send(fd, text),
+                    source::Event::Send {mime_type, fd} if match text {Payload::Text(_)=>TYPES.contains(&mime_type.as_str()),Payload::Png(_)=>mime_type==PNG} => state.send(fd, text),
                     source::Event::Cancelled => source.destroy(),
                     _ => (),
                 }
@@ -308,7 +425,7 @@ mod wlr {
 #[cfg(test)]
 #[test]
 #[ignore = "only through scripts/test-linux-clipboard.sh"]
-fn isolated_delayed_offer() {
+fn isolated_wayland_transfer_after_revoke() {
     use super::Clipboard;
     use std::time::Duration;
     assert_eq!(
@@ -342,4 +459,39 @@ fn isolated_delayed_offer() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(changes.try_recv().unwrap(), "after grant");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "only through scripts/test-linux-clipboard.sh"]
+fn isolated_wayland_transfer_without_eof() {
+    use super::{Clipboard, TextRead};
+    use std::time::Duration;
+    assert_eq!(
+        std::env::var("DESKPANE_ISOLATED_CLIPBOARD").as_deref(),
+        Ok("1")
+    );
+    let mut owner = connect(true).unwrap();
+    let reader = Clipboard::open().unwrap();
+    owner.write("controlled pipe".into()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while owner.state.outgoing.is_empty() {
+        assert!(Instant::now() < deadline);
+        owner.queue.roundtrip(&mut owner.state).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (mut writer, _, _) = owner.state.outgoing.pop().unwrap();
+    writer.write_all(&vec![b'a'; LIMIT]).unwrap();
+    assert_eq!(reader.read_text(), TextRead::Busy);
+    assert_eq!(reader.count(), 0);
+    writer.write_all(b"b").unwrap();
+    // Keep the source open. The reader must terminate the transfer on its own.
+    while reader.read_text() != TextRead::TooLarge {
+        assert!(Instant::now() < deadline);
+    }
+    let count = reader.count();
+    assert!(count > 0);
+    assert!(writer.write_all(b"more").is_err());
+    assert_eq!(reader.read_text(), TextRead::TooLarge);
+    assert_eq!(reader.count(), count);
 }

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use deskpane_gpui::bridge::ClipboardText;
 use deskpane_gpui::model::clipboard::ClipboardSyncController;
 use deskpane_gpui::model::input::{InputSessionController, map_mac_keycode};
 use deskpane_gpui::model::link::LinkQuality;
@@ -74,7 +75,7 @@ fn pairing_store_reads_swift_client_hosts_json_compatibly() {
         .upsert_host(PairedHostRecord {
             selected_display_id: Some("example-display-2".to_string()),
             ..host.clone()
-        })
+        }, &loaded)
         .unwrap();
     assert_eq!(
         updated.hosts[0].selected_display_id.as_deref(),
@@ -268,11 +269,12 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
     clip.set_session_connected(true, true, 10);
 
     // Unchanged count does not dump pre-existing clipboard.
-    assert!(clip.poll_local_change(10, || Some("old".into())).is_none());
+    assert!(clip.poll_local_change(10, || ClipboardText::Text("old".into())).is_none());
 
     // Local change produces ClipboardUpdate.
     let msg = clip
-        .poll_local_change(11, || Some("hello world".into()))
+        .poll_local_change(11, || ClipboardText::Text("hello world".into()))
+        .unwrap()
         .unwrap();
     assert!(matches!(msg.body, MessageBody::ClipboardUpdate(_)));
 
@@ -283,11 +285,13 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
         host_seq: Some(5),
         text: "from windows".into(),
     };
-    let ack = clip.handle_remote_update(&remote, |_| 12).unwrap();
+    assert!(clip.handle_remote_update(&remote, |_| None).is_none());
+    assert_eq!(clip.last_confirmed_host_seq, 0);
+    let ack = clip.handle_remote_update(&remote, |_| Some(12)).unwrap();
     assert!(matches!(ack.body, MessageBody::ClipboardAck(ref a) if a.applied && a.host_seq == 5));
     // Polling changeCount 12 must be suppressed (no echo loop!).
     assert!(
-        clip.poll_local_change(12, || Some("from windows".into()))
+        clip.poll_local_change(12, || ClipboardText::Text("from windows".into()))
             .is_none()
     );
 
@@ -298,7 +302,7 @@ fn clipboard_controller_suppresses_echo_and_enforces_monotonic_seq() {
         host_seq: Some(4),
         text: "stale".into(),
     };
-    assert!(clip.handle_remote_update(&stale, |_| 13).is_none());
+    assert!(clip.handle_remote_update(&stale, |_| Some(13)).is_none());
 }
 
 #[test]
@@ -509,6 +513,9 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
 
     let state = HostState {
         clipboard_blocked: false,
+        clipboard_revision: 0,
+        #[cfg(target_os = "linux")]
+        device_clipboard_revisions: Default::default(),
         host_id: "host-test-1".into(),
         host_name: "TEST-ExampleHost".into(),
         control_enabled: true,
@@ -661,6 +668,9 @@ async fn end_to_end_session_lifecycle_binds_tls_host_link_to_desktop_session() {
 
     let state = HostState {
         clipboard_blocked: false,
+        clipboard_revision: 0,
+        #[cfg(target_os = "linux")]
+        device_clipboard_revisions: Default::default(),
         host_id: "host-auto-1".into(),
         host_name: "TEST-AUTO-HOST".into(),
         control_enabled: true,

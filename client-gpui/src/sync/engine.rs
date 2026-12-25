@@ -181,23 +181,6 @@ impl AvSyncSnapshot {
             SyncModePolicy::Media => tr::mode_manual_media().to_string(),
         }
     }
-
-    /// Concise Chinese performance-overlay line with no underlying library names.
-    pub fn overlay_line(&self) -> String {
-        let mode = self.mode_badge();
-        let state = self.validity.label();
-        match (self.validity.is_valid(), self.offset_ms, self.uncertainty_ms) {
-            (true, Some(off), Some(unc)) => {
-                let extra = if self.video_hold_ms >= 0.5 || self.audio_extra_ms >= 0.5 {
-                    tr::stats_buffer(self.video_hold_ms, self.audio_extra_ms)
-                } else {
-                    String::new()
-                };
-                tr::stats_sync(&mode, off, unc, state, &extra)
-            }
-            _ => tr::stats_sync_unknown(&mode, state),
-        }
-    }
 }
 
 /// Core cross-stream AV synchronization estimator and smooth bounded actuator controller.
@@ -1016,7 +999,6 @@ mod tests {
         let s = eng.snapshot(t0, 1_000_000_000);
         assert_eq!(s.validity, SyncValidity::Disconnected);
         assert_eq!(s.offset_ms, None);
-        assert!(s.overlay_line().contains("Offset —"));
 
         // Connected, video active, no audio
         eng.on_connected(t0);

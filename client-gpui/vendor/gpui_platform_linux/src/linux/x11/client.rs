@@ -1850,9 +1850,9 @@ impl X11Client {
             .log_with_level(log::Level::Debug);
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) -> bool {
         let mut state = self.0.borrow_mut();
-        state
+        if state
             .clipboard
             .set_text(
                 std::borrow::Cow::Owned(item.text().unwrap_or_default()),
@@ -1860,8 +1860,18 @@ impl X11Client {
                 clipboard::WaitConfig::None,
             )
             .context("X11: Failed to write to clipboard (clipboard)")
-            .log_with_level(log::Level::Debug);
+            .log_with_level(log::Level::Debug)
+            .is_none()
+        {
+            return false;
+        }
         state.clipboard_item.replace(item);
+        true
+    }
+
+    pub(crate) fn local_clipboard_text(&self) -> Option<String> {
+        let state = self.0.try_borrow().ok()?;
+        state.clipboard.get_text().ok()?.text()
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {

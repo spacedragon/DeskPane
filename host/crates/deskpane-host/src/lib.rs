@@ -1,9 +1,12 @@
 pub mod audio_stream;
 pub mod capabilities;
 pub mod clipboard;
+pub mod clipboard_image;
 pub mod cli;
 pub mod config;
 pub mod gamepad;
+pub mod image_transfer;
+pub mod image_writer;
 #[cfg(any(windows, test))]
 pub mod gamepad_driver;
 pub mod desktop;
@@ -32,6 +35,7 @@ pub mod scene;
 pub mod server;
 pub mod service_clipboard;
 pub mod session;
+mod session_images;
 pub mod terminal;
 pub mod video_stream;
 pub mod virtual_display;

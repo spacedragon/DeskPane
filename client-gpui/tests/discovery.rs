@@ -169,7 +169,7 @@ impl Visitor {
             .connect(record.clone(), "legacy".into(), "Visitor".into());
         let routes = until("connected", 15, || match self.events.try_recv().ok()? {
             HostClientEvent::Connected { routes, .. } => Some(routes),
-            HostClientEvent::Disconnected { reason } => panic!("refused: {reason}"),
+            HostClientEvent::Disconnected { reason, .. } => panic!("refused: {reason}"),
             _ => None,
         });
         println!("connected after {:?}", start.elapsed());
@@ -201,6 +201,7 @@ impl Visitor {
     fn control(&self, active: bool) {
         self.client
             .send(WireMessage::v1(MessageBody::ControlState(ControlState {
+                text_control_epoch: None,
                 active,
                 reason: "test".into(),
             })));
@@ -348,7 +349,7 @@ fn watch_reconnect_and_revoke(
             let host = Host::start(dir, next);
             let routes = visitor.connect(&record).expect("a refreshed route");
             let pairs = PairingStore::new(dir.join("pairs.json"));
-            pairs.upsert_host(record.clone()).unwrap();
+            pairs.upsert_host(record.clone(), &pairs.load()).unwrap();
             assert!(routes.apply(&pairs, &mut record).unwrap());
             assert!(has_port(&address(&record.address), next));
             find(found, &id, next);

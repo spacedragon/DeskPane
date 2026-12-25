@@ -25,6 +25,8 @@ use tokio::time::{sleep, timeout};
 
 #[tokio::test]
 async fn ticket_pair_save_reconnect_and_control() {
+    #[cfg(target_os = "macos")]
+    deskpane_gpui::bridge::NativeBridge::isolate_test_process();
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("iroh.json"), r#"{"relay_url":"off"}"#).unwrap();
     let store = HostStore::new(dir.path()).unwrap();
@@ -85,7 +87,7 @@ async fn ticket_pair_save_reconnect_and_control() {
             auth_token: outcome.auth_token.unwrap(),
             clipboard_enabled: true,
             selected_display_id: None,
-        })
+        }, &pair_store.load())
         .unwrap();
     let record = pair_store.load().hosts.remove(0);
     assert_eq!(
@@ -144,6 +146,7 @@ async fn ticket_pair_save_reconnect_and_control() {
             ),
             "{ev:?}"
         );
+        let HostClientEvent::Connected { session_id, welcome, .. } = ev else { unreachable!() };
         // A new connection must collect its own baselines before reporting deltas.
         for second in [false, true] {
             let HostClientEvent::RttUpdated { quality, .. } = receive().await else {
@@ -161,18 +164,38 @@ async fn ticket_pair_save_reconnect_and_control() {
         client.send(WireMessage::v1(MessageBody::ClipboardToggle(
             ClipboardToggle { enabled: true },
         )));
+        // Text is refused until the client says that it is in control.
+        let mut input = deskpane_gpui::model::input::InputSessionController::default();
+        input.set_host_state(true, welcome.control_enabled);
+        input.set_video_signal_active(true);
+        let active = input.set_user_control_enabled(true);
+        drop(client.queue_control(active, &input, Some((session_id, welcome.capabilities.text_control_epoch.unwrap()))));
         let text = "test ".repeat(12000);
-        client.send(WireMessage::v1(MessageBody::ClipboardUpdate(
-            ClipboardUpdate {
+        // A Linux Host shares with a new device only once it has asked. The
+        // grant then comes with the policy that answers the switch above.
+        let grant = loop {
+            if let Some(grant) = client.grant_clipboard_text() {
+                break grant;
+            }
+            match receive().await {
+                HostClientEvent::ClipboardPolicyChanged(_) | HostClientEvent::RttUpdated { .. }
+                    if cfg!(target_os = "linux") => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(client.send_clipboard_text(
+            &grant,
+            WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
                 update_id: seq.to_string(),
                 source_device_id: "Mac".into(),
                 host_seq: None,
                 text: text.clone(),
-            },
-        )));
+            })),
+        ));
         loop {
             match receive().await {
-                HostClientEvent::ClipboardAck(ack) => {
+                HostClientEvent::ClipboardAck(source, ack) => {
+                    assert_eq!(source, session_id);
                     assert!(ack.applied);
                     break;
                 }
@@ -228,6 +251,8 @@ const FIRST_VIDEO: (deskpane_protocol::VideoCodec, u32, u32, &str) =
 
 #[tokio::test]
 async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_slot() {
+    #[cfg(target_os = "macos")]
+    deskpane_gpui::bridge::NativeBridge::isolate_test_process();
     use deskpane_gpui::bridge::{NativeBridge, format_fourcc};
     use deskpane_host::video_stream::{VideoStreamProducerHandle, VideoStreamProvider};
     use deskpane_media_win::{
@@ -238,7 +263,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // Generate real Apple Silicon Hardware VideoToolbox Annex-B keyframes for HEVC & H.264.
+    // Generate synthetic Annex-B keyframes for HEVC & H.264.
     let (first_codec, first_w, first_h, fourcc) = FIRST_VIDEO;
     let hevc_idr = if first_codec == VideoCodec::Hevc {
         NativeBridge::encode_synthetic_annex_b_for_test(VideoCodec::Hevc, 640, 360)
@@ -348,6 +373,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     let mut rt = HostRuntime::new(store, state, desktop, true, None);
     #[cfg(target_os = "macos")]
     let shade = Arc::new(std::sync::atomic::AtomicU8::new(51));
+    rt.audio_stream_provider = None;
     rt.video_stream_provider = Some(Arc::new(TestVideoProvider {
         #[cfg(target_os = "macos")]
         shade: shade.clone(),
@@ -390,7 +416,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     .unwrap();
     assert!(outcome.approved);
 
-    let (bridge, shared_video, frame_wakeup_rx, _bridge_ev_rx) = NativeBridge::new();
+    let (bridge, shared_video, frame_wakeup_rx, _bridge_ev_rx) = NativeBridge::decode_only();
     let bridge = Arc::new(bridge);
     let (client, event_rx) = HostSessionClient::new(transport);
     client.set_media_bridge(bridge.clone());
@@ -434,7 +460,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
     #[cfg(target_os = "macos")]
     let mode = |active, reason: &str| {
         client.send(WireMessage::v1(MessageBody::ControlState(
-            deskpane_protocol::ControlState { active, reason: reason.into() },
+            deskpane_protocol::ControlState { text_control_epoch: None, active, reason: reason.into() },
         )));
     };
     #[cfg(target_os = "macos")]
@@ -458,7 +484,7 @@ async fn end_to_end_iroh_uni_stream_video_decodes_via_real_videotoolbox_to_420f_
         cursor_mode: StreamCursorMode::RemoteOnly,
     })));
 
-    // Wait for real VideoToolbox hardware decode to deliver a 420f IOSurface frame into slot 0!
+    // Wait for a decoded 420f IOSurface frame in slot 0.
     let decoded_hevc = timeout(Duration::from_secs(8), async {
         loop {
             let _ = frame_wakeup_rx.recv().await;
@@ -737,11 +763,11 @@ async fn live_vm_4k_stream_probe() {
     };
     if save_home.is_some() {
         let store = PairingStore::new(key_dir.join("client_hosts.json"));
-        store.upsert_host(paired_record.clone()).unwrap();
+        store.upsert_host(paired_record.clone(), &store.load()).unwrap();
         eprintln!("[probe] saved paired host to {}", store.path().display());
     }
 
-    let (bridge, shared_video, frame_wakeup_rx, bridge_ev_rx) = NativeBridge::new();
+    let (bridge, shared_video, frame_wakeup_rx, bridge_ev_rx) = NativeBridge::decode_only();
     let bridge = Arc::new(bridge);
     let (client, event_rx) = HostSessionClient::new(transport);
     client.set_media_bridge(bridge.clone());
@@ -848,7 +874,7 @@ async fn live_vm_4k_stream_probe() {
                     HostClientEvent::RttUpdated { quality, .. } => {
                         eprintln!("[probe] {quality:?}");
                     }
-                    HostClientEvent::Disconnected { reason } => {
+                    HostClientEvent::Disconnected { reason, .. } => {
                         panic!("[probe] Disconnected: {reason}");
                     }
                     other => {
@@ -898,6 +924,8 @@ async fn live_vm_4k_stream_probe() {
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 #[tokio::test]
 async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
+    #[cfg(target_os = "macos")]
+    deskpane_gpui::bridge::NativeBridge::isolate_test_process();
     use deskpane_gpui::bridge::NativeBridge;
     use deskpane_host::audio_stream::{AudioStreamProducerHandle, AudioStreamProvider};
     use deskpane_media_win::{
@@ -986,6 +1014,7 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
     let state = store.load_state().unwrap();
     let desktop = Arc::new(MockDesktopBackend::default());
     let mut rt = HostRuntime::new(store, state, desktop, true, None);
+    rt.video_stream_provider = None;
     rt.audio_stream_provider = Some(Arc::new(TestOpusAudioProvider));
     let runtime = Arc::new(rt);
     let server = IrohServer::start_with_default_port(runtime.clone(), 0)
@@ -1034,11 +1063,8 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
         selected_display_id: None,
     };
 
-    let (bridge, _shared_video, _frame_wakeup_rx, _bridge_ev_rx) = NativeBridge::new();
+    let (bridge, _shared_video, _frame_wakeup_rx, _bridge_ev_rx) = NativeBridge::decode_only();
     let bridge = Arc::new(bridge);
-    // Preserve user's persisted mute preference and keep muted only during the automated test.
-    let prior_muted = bridge.audio_snapshot().is_muted_pref;
-    bridge.set_audio_muted(true);
 
     let (client, event_rx) = HostSessionClient::new(transport);
     client.set_media_bridge(bridge.clone());
@@ -1132,7 +1158,6 @@ async fn end_to_end_iroh_datagram_opus_decodes_via_native_bridge() {
     )));
     sleep(Duration::from_millis(100)).await;
     bridge.stop_network_audio();
-    bridge.set_audio_muted(prior_muted);
     client.disconnect();
     server.shutdown().await;
 }

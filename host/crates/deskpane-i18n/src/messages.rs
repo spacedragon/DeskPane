@@ -343,18 +343,6 @@ message!(mode_manual_media,
     "Manual (Media)",
     "手动（影音）",
     "手動（影音）");
-message!(stats_buffer(video: Display, audio: Display),
-    "    Buffer video {video:.0} ms / audio {audio:.0} ms",
-    "    缓冲 画面 {video:.0} ms / 音频 {audio:.0} ms",
-    "    緩衝 畫面 {video:.0} ms / 音訊 {audio:.0} ms");
-message!(stats_sync(mode: Display, off: Display, unc: Display, state: Display, extra: Display),
-    "A/V sync {mode}    Offset {off:+.1} ms (±{unc:.0} ms)    State {state}{extra}",
-    "音画同步 {mode}    时差 {off:+.1} ms (±{unc:.0} ms)    状态 {state}{extra}",
-    "影音同步 {mode}    時差 {off:+.1} ms (±{unc:.0} ms)    狀態 {state}{extra}");
-message!(stats_sync_unknown(mode: Display, state: Display),
-    "A/V sync {mode}    Offset —    State {state}",
-    "音画同步 {mode}    时差 —    状态 {state}",
-    "影音同步 {mode}    時差 —    狀態 {state}");
 message!(host_identity_changed,
     "The Host identity does not match the saved pairing. Pair again",
     "主机身份与配对记录不符，请重新配对",
@@ -1173,9 +1161,9 @@ message!(allow_clipboard,
     "允许剪贴板同步",
     "允許同步剪貼簿");
 message!(clipboard_hint,
-    "Plain text only, and only while the other side has control",
-    "仅纯文本，且只在对方控制期间同步",
-    "僅純文字，且只在對方控制期間同步");
+    "Sync text during remote control. Images also require a foreground Host and a compatible client.",
+    "仅在对方控制期间同步文本。同步图片还需使用前台主机和支持图片的客户端。",
+    "僅在對方控制期間同步文字。同步圖片還需使用前景主機和支援圖片的用戶端。");
 message!(no_paired_devices,
     "No paired devices yet",
     "还没有配对的设备",
@@ -1864,14 +1852,26 @@ message!(sync_clipboard,
     "Clipboard sync",
     "剪贴板同步",
     "剪貼簿同步");
+message!(clipboard_sync_not_enabled,
+    "Clipboard sync is still off because the connection is busy. Try again in a moment.",
+    "连接繁忙，剪贴板同步仍处于关闭状态。请稍后重试。",
+    "連線忙碌，剪貼簿同步仍處於關閉狀態。請稍後再試。");
+message!(clipboard_off_unsaved,
+    "Clipboard sync is off, but the choice wasn’t saved. It may turn on again after you restart DeskPane.",
+    "剪贴板同步已关闭，但此设置未能保存。重新启动 DeskPane 后可能会再次开启。",
+    "剪貼簿同步已關閉，但此設定未能儲存。重新啟動 DeskPane 後可能會再次開啟。");
+message!(clipboard_on_unsaved,
+    "The clipboard setting wasn’t saved. Sync will be off the next time you connect.",
+    "剪贴板设置未能保存。下次连接时，剪贴板同步仍会关闭。",
+    "剪貼簿設定未能儲存。下次連線時，剪貼簿同步仍會關閉。");
 message!(no_clipboard,
     "Host does not support clipboard sync",
     "主机不支持剪贴板同步",
     "主機不支援剪貼簿同步");
 message!(sync_text,
-    "Sync text between devices",
-    "同步本机和远程设备间的文本",
-    "同步本機和遠端裝置間的文字");
+    "Sync text and, if supported, images. Service mode syncs text only.",
+    "同步文本，双方都支持时也同步图片。服务模式仅同步文本。",
+    "同步文字，雙方都支援時也同步圖片。服務模式僅同步文字。");
 message!(next_connection,
     "Applies on next connection",
     "下次连接这台设备时生效",
@@ -2005,9 +2005,21 @@ message!(confirm_unpair(host_name: Display),
     "取消配对 {host_name}？",
     "取消配對 {host_name}？");
 message!(unpair_warning,
-    "This removes the saved token and disconnects now. You will need to pair again to connect.",
-    "取消配对将删除本地保存的授权令牌并立即断开当前连接，下次连接前需要重新配对。",
-    "取消配對將刪除本機儲存的授權權杖並立即中斷目前連線，下次連線前需要重新配對。");
+    "This removes the pairing from this computer and closes any sessions with this device. You’ll need to pair again to reconnect.",
+    "将从本机移除此配对，并关闭与这台设备的所有会话。下次连接前需要重新配对。",
+    "將從本機移除此配對，並關閉與這台裝置的所有工作階段。下次連線前需要重新配對。");
+message!(unpair_device(name: Display, status: Display),
+    "Unpair {name} ({status})…",
+    "取消配对 {name}（{status}）…",
+    "取消配對 {name}（{status}）…");
+message!(unpair_changed,
+    "This pairing has changed. Cancel and select the device again before unpairing.",
+    "此配对已更改。请先取消，再重新选择设备并确认要移除的新配对。",
+    "此配對已變更。請先取消，再重新選取裝置並確認要移除的新配對。");
+message!(unpair_failed,
+    "Couldn’t update the local pairing file. It may be read-only, in use or just changed. Check the device, then try again.",
+    "无法更新本地配对文件。文件可能不可写、正在使用或刚被更改。请核对设备后重试。",
+    "無法更新本機配對檔案。檔案可能無法寫入、正在使用或剛被變更。請核對裝置後再試。");
 message!(do_unpair,
     "Unpair",
     "确认取消配对",
@@ -2052,10 +2064,6 @@ message!(restoring_video,
     "Restoring video…",
     "主机正在重新获取画面…",
     "主機正在重新取得畫面…");
-message!(target_rate(fps: Display, rate: Display),
-    "Target {fps} fps  {rate} Mbps",
-    "目标 {fps} 帧/秒  {rate} Mbps",
-    "目標 {fps} 影格/秒  {rate} Mbps");
 message!(waiting_stats,
     "Waiting for Host stats",
     "等待主机统计",
@@ -2064,18 +2072,6 @@ message!(pending,
     "Pending",
     "待测",
     "待測");
-message!(send_stats(mbps: Display, peak: Display, skips: Display, drops: Display),
-    "Sent {mbps:.1} Mbps    Peak {peak:.1} Mbps    Skipped {skips}    Dropped {drops}",
-    "发送 {mbps:.1} Mbps    峰值 {peak:.1} Mbps    编码前跳过 {skips}    编码后丢弃 {drops}",
-    "傳送 {mbps:.1} Mbps    峰值 {peak:.1} Mbps    編碼前跳過 {skips}    編碼後捨棄 {drops}");
-message!(waiting_sample,
-    "Waiting for Host sample",
-    "等待主机采样",
-    "等待主機取樣");
-message!(video_stats(target: Display, path: Display, ping: Display, tx: Display, rate: Display, decoded: Display, submitted: Display, fps: Display, max: Display, long: Display, drops: Display, gaps: Display, sync_line: Display),
-    "{target}    {path}   RTT {ping}\n{tx}\nReceived {rate:.1} Mbps    Decoded {decoded:.1}    Submitted {submitted:.1}    Displayed {fps:.1} fps\nLongest gap {max:.1} ms    Long gaps {long}    Decoder drops {drops}    Total gaps {gaps}\n{sync_line}",
-    "{target}    {path}   往返 {ping}\n{tx}\n接收 {rate:.1} Mbps    解码 {decoded:.1}    提交 {submitted:.1}    显示 {fps:.1} 帧/秒\n最长间隔 {max:.1} ms    长间隔 {long}    解码丢帧 {drops}    缺口累计 {gaps}\n{sync_line}",
-    "{target}    {path}   往返 {ping}\n{tx}\n接收 {rate:.1} Mbps    解碼 {decoded:.1}    提交 {submitted:.1}    顯示 {fps:.1} 影格/秒\n最長間隔 {max:.1} ms    長間隔 {long}    解碼掉格 {drops}    缺口累計 {gaps}\n{sync_line}");
 message!(connected,
     "Connected",
     "已连接",
@@ -2152,6 +2148,46 @@ message!(copied,
     "Selection copied",
     "已复制选中内容",
     "已複製選取的內容");
+message!(copy_failed,
+    "Could not copy to this computer's clipboard",
+    "无法复制到本机剪贴板",
+    "無法複製到本機剪貼簿");
+message!(copied_text_too_large,
+    "The text you copied is too large to sync. The remote clipboard was not changed.",
+    "复制的文字过大，无法同步。远端剪贴板未更改。",
+    "複製的文字過大，無法同步。遠端剪貼簿未變更。");
+message!(copied_image_too_large,
+    "The image you copied is too large to sync. The remote clipboard was not changed.",
+    "复制的图片过大，无法同步。远端剪贴板未更改。",
+    "複製的圖片過大，無法同步。遠端剪貼簿未變更。");
+message!(paste_image_too_large,
+    "Not pasted: the image you copied is too large to sync. Copy a smaller part of it, or use Paste in the remote app's menu for what is on the remote clipboard.",
+    "未粘贴：复制的图片过大，无法同步。请复制较小的部分；如需粘贴远端剪贴板中的内容，请使用远端应用菜单中的“粘贴”。",
+    "未貼上：複製的圖片過大，無法同步。請複製較小的部分；如需貼上遠端剪貼簿中的內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_text_too_large,
+    "Not pasted: the text you copied is too large to sync. Copy less text, or use Paste in the remote app's menu for what is on the remote clipboard.",
+    "未粘贴：复制的文字过大，无法同步。请减少复制的内容；如需粘贴远端剪贴板中的内容，请使用远端应用菜单中的“粘贴”。",
+    "未貼上：複製的文字過大，無法同步。請減少複製的內容；如需貼上遠端剪貼簿中的內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_not_delivered,
+    "Paste canceled. Copy again to retry, or use Paste in the remote app's menu for what's on the remote clipboard.",
+    "粘贴已取消。请重新复制后重试。如需粘贴远端剪贴板中的现有内容，请使用远端应用菜单中的“粘贴”。",
+    "貼上已取消。請重新複製後再試。如需貼上遠端剪貼簿中的現有內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_delivery_unconfirmed,
+    "Paste canceled. Delivery to the remote clipboard is unconfirmed.",
+    "粘贴已取消。尚未确认复制的内容是否已送达远端剪贴板。",
+    "貼上已取消。尚未確認複製的內容是否已送達遠端剪貼簿。");
+message!(paste_text_stopped,
+    "Not pasted: text sync has stopped and resumes after you reconnect. To paste what is already on the remote clipboard, press the paste shortcut again.",
+    "未粘贴：文字同步已停止，重新连接后恢复。如需粘贴远端剪贴板中的已有内容，请再按一次粘贴快捷键。",
+    "未貼上：文字同步已停止，重新連線後恢復。如需貼上遠端剪貼簿中的現有內容，請再按一次貼上快速鍵。");
+message!(paste_waiting,
+    "Sending what you copied. It will be pasted when it arrives.",
+    "正在发送复制的内容，送达后会自动粘贴。",
+    "正在傳送複製的內容，送達後會自動貼上。");
+message!(paste_overtaken,
+    "Not pasted, because you pressed another key or clicked before the copied content arrived. Paste again.",
+    "未粘贴：复制的内容送达前，您按了其他键或点击了鼠标。请重新粘贴。",
+    "未貼上：複製的內容送達前，您按了其他按鍵或點按了滑鼠。請重新貼上。");
 message!(select_first,
     "Drag to select text first",
     "请先拖动鼠标选择要复制的内容",
@@ -2800,6 +2836,30 @@ message!(bitrate_hint(max: Display),
     "Per Host · 2–{max} Mbps · Adapts to bandwidth",
     "按主机保存 · 2–{max} Mbps · 随可用带宽自动调整",
     "依主機儲存 · 2–{max} Mbps · 隨可用頻寬自動調整");
+message!(bitrate_auto_value(mbps: Display),
+    "Auto · Start {mbps} Mbps",
+    "自动 · 起点 {mbps} Mbps",
+    "自動 · 起點 {mbps} Mbps");
+message!(bitrate_cap_value(mbps: Display),
+    "Cap · {mbps} Mbps",
+    "上限 · {mbps} Mbps",
+    "上限 · {mbps} Mbps");
+message!(bitrate_mode_auto,
+    "Auto (no cap)",
+    "自动（不设上限）",
+    "自動（不設上限）");
+message!(bitrate_mode_cap,
+    "Manual cap",
+    "手动上限",
+    "手動上限");
+message!(bitrate_recommended_hint(rec: Display, max: Display),
+    "Recommended {rec} Mbps · Slider adjusts Auto start only (no fixed cap); use Manual cap or a preset to limit bandwidth (2–{max} Mbps)",
+    "推荐 {rec} Mbps · 滑块仅调自动起点（不设死上限）；如需限流请点“手动上限”或下方档位（2–{max} Mbps）",
+    "建議 {rec} Mbps · 滑桿僅調自動起點（不設死上限）；如需限流請點「手動上限」或下方檔位（2–{max} Mbps）");
+message!(bitrate_manual_hint(rec: Display, cap: Display, max: Display),
+    "Recommended {rec} Mbps · Manual cap active (max {cap} Mbps) · Switch to Auto to remove cap (2–{max} Mbps)",
+    "推荐 {rec} Mbps · 已设手动上限（不超过 {cap} Mbps）· 切回自动可解除上限（2–{max} Mbps）",
+    "建議 {rec} Mbps · 已設手動上限（不超過 {cap} Mbps）· 切回自動可解除上限（2–{max} Mbps）");
 message!(frame_rate,
     "Frame rate",
     "帧率",
@@ -2848,6 +2908,106 @@ message!(show_stats,
     "Show performance stats",
     "显示性能统计",
     "顯示效能統計");
+message!(stats_mode_minimal,
+    "Minimal",
+    "极简",
+    "極簡");
+message!(stats_mode_normal,
+    "Normal",
+    "普通",
+    "普通");
+message!(stats_mode_detailed,
+    "Detailed",
+    "详细",
+    "詳細");
+message!(stats_position,
+    "Position",
+    "显示位置",
+    "顯示位置");
+message!(stats_pos_top_left,
+    "Top Left",
+    "左上",
+    "左上");
+message!(stats_pos_top_center,
+    "Top Center",
+    "顶部居中",
+    "頂部置中");
+message!(stats_pos_top_right,
+    "Top Right",
+    "右上",
+    "右上");
+message!(stats_pos_bottom_left,
+    "Bottom Left",
+    "左下",
+    "左下");
+message!(stats_pos_bottom_center,
+    "Bottom Center",
+    "底部居中",
+    "底部置中");
+message!(stats_pos_bottom_right,
+    "Bottom Right",
+    "右下",
+    "右下");
+message!(stats_latency(ms: Display),
+    "Latency {ms} ms",
+    "延迟 {ms} ms",
+    "延遲 {ms} ms");
+message!(stats_latency_pending,
+    "Latency —",
+    "延迟 —",
+    "延遲 —");
+message!(stats_mode_fps(mode: Display, fps: Display),
+    "{mode} · {fps} fps",
+    "{mode} · {fps} fps",
+    "{mode} · {fps} fps");
+message!(stats_detail_target(fps: Display, rate: Display),
+    "Target {fps} fps · {rate} Mbps",
+    "目标 {fps} fps · {rate} Mbps",
+    "目標 {fps} fps · {rate} Mbps");
+message!(stats_detail_target_unknown,
+    "Target —",
+    "目标 —",
+    "目標 —");
+message!(stats_detail_send(mbps: Display, peak: Display),
+    "Sent {mbps} · Peak {peak} Mbps",
+    "发送 {mbps} · 峰值 {peak} Mbps",
+    "傳送 {mbps} · 峰值 {peak} Mbps");
+message!(stats_detail_send_unknown,
+    "Sent —",
+    "发送 —",
+    "傳送 —");
+message!(stats_detail_skips(skips: Display, drops: Display),
+    "Skip {skips} · Drop {drops}",
+    "跳过 {skips} · 丢弃 {drops}",
+    "跳過 {skips} · 捨棄 {drops}");
+message!(stats_detail_receive(rate: Display),
+    "Received {rate} Mbps",
+    "接收 {rate} Mbps",
+    "接收 {rate} Mbps");
+message!(stats_detail_fps(decoded: Display, submitted: Display, displayed: Display),
+    "Dec {decoded} · Sub {submitted} · Out {displayed} fps",
+    "解码 {decoded} · 提交 {submitted} · 显示 {displayed} fps",
+    "解碼 {decoded} · 提交 {submitted} · 顯示 {displayed} fps");
+message!(stats_detail_gap(max: Display, long: Display),
+    "Max gap {max} ms · Long {long}",
+    "最长间隔 {max} ms · 长间隔 {long}",
+    "最長間隔 {max} ms · 長間隔 {long}");
+message!(stats_detail_losses(drops: Display, gaps: Display),
+    "Dec drops {drops} · Gaps {gaps}",
+    "解码丢帧 {drops} · 缺口 {gaps}",
+    "解碼掉格 {drops} · 缺口 {gaps}");
+message!(stats_detail_sync(mode: Display, video: Display, audio: Display),
+    "Sync {mode} · Buf {video:.0}/{audio:.0} ms",
+    "同步 {mode} · 缓冲 {video:.0}/{audio:.0} ms",
+    "同步 {mode} · 緩衝 {video:.0}/{audio:.0} ms");
+message!(stats_detail_offset(off: Display, unc: Display),
+    "Offset {off} ±{unc:.0} ms",
+    "时差 {off} ±{unc:.0} ms",
+    "時差 {off} ±{unc:.0} ms");
+message!(stats_detail_offset_unknown(state: Display),
+    "Offset — · {state}",
+    "时差 — · {state}",
+    "時差 — · {state}");
 message!(exit_desktop,
     "Exit desktop",
     "退出桌面",
@@ -2866,12 +3026,12 @@ message!(video_receive_rate(rate: Display),
     "接收 {rate:.1} Mbps");
 message!(stream_frame_rates(capture: Display, decode: Display, display: Display),
     "Capture {capture}  ·  Decode {decode:.1}  ·  Display {display} fps",
-    "采集 {capture}  ·  解码 {decode:.1}  ·  呈现 {display} 帧/秒",
-    "擷取 {capture}  ·  解碼 {decode:.1}  ·  顯示 {display} 影格/秒");
+    "采集 {capture}  ·  解码 {decode:.1}  ·  呈现 {display} fps",
+    "擷取 {capture}  ·  解碼 {decode:.1}  ·  顯示 {display} fps");
 message!(rtt_change(ms: Display),
-    "RTT change {ms} ms",
-    "往返波动 {ms} ms",
-    "往返波動 {ms} ms");
+    "Latency change {ms} ms",
+    "延迟波动 {ms} ms",
+    "延遲波動 {ms} ms");
 message!(quic_tx_loss(count: Display),
     "QUIC send losses since last probe {count}",
     "上次探测以来 QUIC 发送丢包 {count}",
@@ -3174,8 +3334,8 @@ message!(frame_details(width: Display, height: Display, format: Display, delay: 
     "{width}×{height} · {format} · 傳遞 {delay} µs");
 message!(frame_stats(frame: Display, shown: Display, captured: Display, received: Display, displayed: Display, dropped: Display),
     "{frame} · {shown:.1}/{captured:.1} fps · Received {received} · Shown {displayed} · Dropped {dropped}",
-    "{frame} · {shown:.1}/{captured:.1} 帧/秒 · 收到 {received} · 显示 {displayed} · 丢帧 {dropped}",
-    "{frame} · {shown:.1}/{captured:.1} 影格/秒 · 收到 {received} · 顯示 {displayed} · 掉格 {dropped}");
+    "{frame} · {shown:.1}/{captured:.1} fps · 收到 {received} · 显示 {displayed} · 丢帧 {dropped}",
+    "{frame} · {shown:.1}/{captured:.1} fps · 收到 {received} · 顯示 {displayed} · 掉格 {dropped}");
 message!(fingerprint_short,
     "Fingerprint",
     "证书指纹",
@@ -3970,6 +4130,10 @@ message!(ft_clipboard_failed,
     "Could not put the received files on the clipboard.",
     "无法将接收的文件放入剪贴板。",
     "無法將接收的檔案放入剪貼簿。");
+message!(ft_clipboard_ended,
+    "Copied files are no longer being transferred, because the clipboard changed or another session uses it. Copy them again.",
+    "已停止传输复制的文件：剪贴板内容已变化，或正由另一个会话使用。请重新复制。",
+    "已停止傳輸複製的檔案：剪貼簿內容已變更，或正由另一個工作階段使用。請重新複製。");
 message!(ft_clipboard_ready,
     "Remote files fetched and ready to paste locally.",
     "远端文件已拉取并写入本地剪贴板，可直接粘贴。",

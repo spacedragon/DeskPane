@@ -204,7 +204,11 @@ public final class CoreAudioAUHALEngine: AudioPassthroughEngine {
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
 
-    public init() {}
+    public init() {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("local device access in an isolated test")
+        #endif
+    }
 
     deinit {
         // Strictly synchronous teardown with zero `[weak self]` / `objc_initWeak`.

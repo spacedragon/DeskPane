@@ -57,6 +57,13 @@ pub struct DesktopShare {
 pub struct HostState {
     #[serde(default)]
     pub clipboard_blocked: bool,
+    /// Count withdrawals even if another Host process sees only the reopen.
+    #[serde(default)]
+    pub clipboard_revision: u64,
+    /// Linux device withdrawals since pairing. Old state files start at zero.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub device_clipboard_revisions: std::collections::BTreeMap<String, u64>,
     pub host_id: String,
     pub host_name: String,
     pub selected_display_id: Option<String>,
@@ -71,6 +78,9 @@ impl Default for HostState {
             .unwrap_or_else(|_| "DeskPane-Host".to_string());
         Self {
             clipboard_blocked: false,
+            clipboard_revision: 0,
+            #[cfg(target_os = "linux")]
+            device_clipboard_revisions: Default::default(),
             host_id: Uuid::new_v4().to_string(),
             host_name,
             selected_display_id: None,
@@ -155,6 +165,8 @@ fn tighten(dir: &Path, home: &Path) {
             });
         if let Err(e) = result {
             tracing::warn!("cannot restrict {}: {e}", path.display());
+            // Below a link everything is a place the user chose.
+            return;
         }
     }
 }
@@ -162,6 +174,8 @@ fn tighten(dir: &Path, home: &Path) {
 #[derive(Debug, Clone)]
 pub struct HostStore {
     dir: PathBuf,
+    #[cfg(test)]
+    fail_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HostStore {
@@ -172,7 +186,16 @@ impl HostStore {
         if let Some(home) = std::env::var_os("HOME") {
             tighten(&dir, Path::new(&home));
         }
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            #[cfg(test)]
+            fail_write: Default::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&self) {
+        self.fail_write.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn default_state_dir() -> PathBuf {
@@ -268,7 +291,12 @@ impl HostStore {
     /// The devices paired with the identity in `dir`. Creates nothing. A state
     /// that cannot be read is an error, never a reason to start over.
     pub(crate) fn pairings(dir: &Path) -> Result<Vec<PairedClient>, ConfigError> {
-        match (Self { dir: dir.into() }).read_state() {
+        let store = Self {
+            dir: dir.into(),
+            #[cfg(test)]
+            fail_write: Default::default(),
+        };
+        match store.read_state() {
             Ok(state) => Ok(state.paired_clients),
             Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -289,6 +317,10 @@ impl HostStore {
     }
 
     fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected state write failure").into());
+        }
         let json = serde_json::to_string_pretty(state)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp, json.as_bytes())?;

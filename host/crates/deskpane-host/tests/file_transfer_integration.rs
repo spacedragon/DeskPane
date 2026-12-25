@@ -753,11 +753,22 @@ async fn cancel_and_disconnect_do_not_affect_desktop_control_or_other_transfers(
     assert!(matches!(pong.body, MessageBody::Pong(p) if p.seq == 42));
 }
 
-#[tokio::test]
-async fn legacy_desktop_cannot_infer_file_permission_from_a_disabled_relay() {
-    let mut fx = make_fixture(vec![paired_device("mac", true, true)]);
-    Arc::get_mut(&mut fx.runtime).unwrap().service_clipboard =
-        Some(deskpane_host::service_clipboard::ServiceClipboard::new(false, || true));
+async fn legacy_reply(stream: &mut DuplexStream) -> MessageBody {
+    tokio::time::timeout(Duration::from_secs(3), read_message(stream))
+        .await
+        .expect("legacy desktop reply timed out")
+        .unwrap()
+        .unwrap()
+        .body
+}
+
+async fn legacy_desktop_offer(
+    fx: &Fixture,
+) -> (
+    DuplexStream,
+    deskpane_protocol::Welcome,
+    deskpane_protocol::FileClipboardAck,
+) {
     let mut stream = spawn_session(fx.runtime.clone());
     let hello = Hello {
         client_id: "mac".into(),
@@ -770,28 +781,114 @@ async fn legacy_desktop_cannot_infer_file_permission_from_a_disabled_relay() {
         },
         session: Some(SessionRequest::Desktop),
     };
-    write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello))).await.unwrap();
-    let MessageBody::Welcome(w) = read_message(&mut stream).await.unwrap().unwrap().body else {
+    write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello)))
+        .await
+        .unwrap();
+    let MessageBody::Welcome(w) = legacy_reply(&mut stream).await else {
         panic!("expected desktop welcome");
     };
-    assert!(w.capabilities.clipboard_text);
-    assert!(!w.clipboard_enabled && !w.capabilities.file_clipboard && !w.capabilities.file_clipboard_state);
-    // Simulate an in-flight or non-compliant offer. The Host still checks independently.
+    assert_eq!(w.capabilities.clipboard_policy, None);
+    // Send even when denied, as an in-flight or non-compliant offer could arrive.
     let update = FileClipboardUpdate {
         update_id: "late".into(),
         source_device_id: "mac".into(),
         host_seq: None,
         items: vec![FileClipboardItem {
-            item_id: 1, name: "sample.txt".into(), is_dir: false, size_bytes: 6,
+            item_id: 1,
+            name: "sample.txt".into(),
+            is_dir: false,
+            size_bytes: 6,
         }],
         total_bytes: 6,
     };
-    write_message(&mut stream, &WireMessage::v1(MessageBody::FileClipboardUpdate(update))).await.unwrap();
-    let MessageBody::FileClipboardAck(ack) = read_message(&mut stream).await.unwrap().unwrap().body else {
-        panic!("expected rejection");
+    write_message(
+        &mut stream,
+        &WireMessage::v1(MessageBody::FileClipboardUpdate(update)),
+    )
+    .await
+    .unwrap();
+    let MessageBody::FileClipboardAck(ack) = legacy_reply(&mut stream).await else {
+        panic!("expected file clipboard ack");
     };
-    assert!(!ack.applied);
-    assert_eq!(ack.reason.as_deref(), Some("file_clipboard_unauthorized"));
+    assert_eq!(ack.update_id, "late");
+    (stream, w, ack)
+}
+
+#[tokio::test]
+async fn legacy_desktop_cannot_infer_file_permission_from_a_disabled_relay() {
+    for host_blocked in [false, true] {
+        let mut fx = make_fixture(vec![paired_device("mac", true, true)]);
+        if host_blocked {
+            // An ordinary Host without a relay must honor the saved switch by itself.
+            let mut state = fx.runtime.store.load_state().unwrap();
+            state.clipboard_blocked = true;
+            fx.runtime.store.save_state(&state).unwrap();
+        } else {
+            // The relay alone can withhold access while the saved switch is on.
+            Arc::get_mut(&mut fx.runtime).unwrap().service_clipboard = Some(
+                deskpane_host::service_clipboard::ServiceClipboard::new(false, || true),
+            );
+        }
+        let (mut stream, w, ack) = legacy_desktop_offer(&fx).await;
+        // Legacy clients can prefer saved sync over Welcome.clipboard_enabled.
+        // They cannot learn about a Host denial through a live policy notice.
+        assert!(!w.capabilities.clipboard_text);
+        assert!(
+            !w.clipboard_enabled
+                && !w.capabilities.file_clipboard
+                && !w.capabilities.file_clipboard_state
+        );
+        assert!(!ack.applied);
+        assert_eq!(ack.reason.as_deref(), Some("file_clipboard_unauthorized"));
+
+        let text = ClipboardUpdate {
+            update_id: "blocked".into(),
+            source_device_id: "mac".into(),
+            host_seq: None,
+            text: "blocked".into(),
+        };
+        write_message(
+            &mut stream,
+            &WireMessage::v1(MessageBody::ClipboardUpdate(text)),
+        )
+        .await
+        .unwrap();
+        let MessageBody::ClipboardAck(ack) = legacy_reply(&mut stream).await else {
+            panic!("expected text rejection");
+        };
+        assert_eq!(ack.update_id, "blocked");
+        assert!(!ack.applied);
+        assert_eq!(ack.reason.as_deref(), Some("clipboard_sync_disabled"));
+
+        // The separately authorized file workspace remains available.
+        let (_files, reply) = open_file_transfer(fx.runtime.clone(), "mac", true).await;
+        assert!(matches!(reply.body, MessageBody::Welcome(w) if w.file_transfer.is_some()));
+    }
+}
+
+#[tokio::test]
+async fn legacy_desktop_with_text_still_needs_file_permission() {
+    for files in [false, true] {
+        let mut fx = make_fixture(vec![paired_device("mac", files, true)]);
+        Arc::get_mut(&mut fx.runtime).unwrap().service_clipboard = Some(
+            deskpane_host::service_clipboard::ServiceClipboard::new(true, || true),
+        );
+        let (mut stream, w, ack) = legacy_desktop_offer(&fx).await;
+        assert!(w.capabilities.clipboard_text);
+        assert!(w.clipboard_enabled);
+        assert!(!w.capabilities.file_clipboard_state);
+        assert_eq!(w.capabilities.file_clipboard, files);
+        assert_eq!(ack.applied, files);
+        assert_eq!(
+            ack.reason.as_deref(),
+            (!files).then_some("file_clipboard_unauthorized")
+        );
+
+        let relay = fx.runtime.service_clipboard.as_ref().unwrap();
+        relay.publish(relay.generation(), "shared text".into());
+        assert!(matches!(legacy_reply(&mut stream).await,
+            MessageBody::ClipboardUpdate(update) if update.text == "shared text"));
+    }
 }
 
 #[tokio::test]

@@ -185,6 +185,9 @@ public final class CaptureVideoSource: NSObject, VideoSource {
         deviceName: String,
         outputPixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     ) {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("local device access in an isolated test")
+        #endif
         self.deviceId = deviceId
         self.deviceName = deviceName
         self.outputPixelFormat = outputPixelFormat
@@ -254,6 +257,9 @@ public final class CaptureVideoSource: NSObject, VideoSource {
     public static func listDevices(
         includeTestPattern: Bool = CommandLine.arguments.contains("--test")
     ) -> [VideoDeviceDescriptor] {
+        #if DESKPANE_ISOLATED_TESTS
+        fatalError("local device access in an isolated test")
+        #endif
         var deviceTypes: [AVCaptureDevice.DeviceType] = []
         if #available(macOS 14.0, *) {
             deviceTypes.append(.external)

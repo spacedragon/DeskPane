@@ -291,6 +291,7 @@ impl Visit {
         };
         visit
             .send(MessageBody::ControlState(deskpane_protocol::ControlState {
+                text_control_epoch: None,
                 active: true,
                 reason: "test".into(),
             }))

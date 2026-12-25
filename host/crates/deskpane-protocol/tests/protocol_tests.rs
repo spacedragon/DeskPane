@@ -516,7 +516,11 @@ fn negotiated_video_generation_roundtrip_does_not_change_legacy_headers() {
 fn limit_negotiation_and_validation() {
     use deskpane_protocol::{VideoPolicy, Capabilities};
     let legacy = serde_json::to_string(&Capabilities::default()).unwrap();
-    assert!(!legacy.contains("video_policy") && !legacy.contains("video_max_mbps"));
+    assert!(
+        !legacy.contains("video_policy")
+            && !legacy.contains("video_max_mbps")
+            && !legacy.contains("video_start_mbps")
+    );
     assert!(!serde_json::from_str::<Capabilities>(&legacy).unwrap().video_policy);
     for game in [true, false] {
         for max_mbps in [None, Some(2), Some(45), Some(0), Some(1), Some(46), Some(240), Some(u16::MAX)] {
@@ -528,6 +532,22 @@ fn limit_negotiation_and_validation() {
             }
         }
     }
+    let auto_start = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy {
+        game: true,
+        max_mbps: None,
+        start_mbps: Some(89),
+        ..Default::default()
+    }));
+    assert_eq!(decode_frame(&encode_frame(&auto_start).unwrap()).unwrap(), auto_start);
+    let invalid_start = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy {
+        game: true,
+        max_mbps: None,
+        start_mbps: Some(1),
+        ..Default::default()
+    }));
+    assert!(encode_frame(&invalid_start).is_err());
+    // Default VideoPolicy omits start_mbps on the wire for older Hosts.
+    assert!(!serde_json::to_string(&VideoPolicy::default()).unwrap().contains("start_mbps"));
 }
 
 #[test]
@@ -845,6 +865,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
         max_mbps: Some(50),
         max_fps: Some(60),
         office_chroma_444: true,
+        ..Default::default()
     }));
     assert_eq!(decode_frame(&encode_frame(&policy).unwrap()).unwrap(), policy);
 
@@ -1222,4 +1243,141 @@ fn file_transfer_and_file_clipboard_protocol_roundtrip_limits_and_backcompat() {
     assert!(matches!(q.pop().unwrap().body, MessageBody::InputEvent(_)));
     assert!(matches!(q.pop().unwrap().body, MessageBody::ClipboardUpdate(_)));
     assert!(matches!(q.pop().unwrap().body, MessageBody::FileTransferChunk(_)));
+}
+
+#[test]
+fn clipboard_image_messages_are_small_optional_and_bounded() {
+    use deskpane_protocol::*;
+    // Older peers neither send nor see the capability.
+    let old = serde_json::to_value(Capabilities::default()).unwrap();
+    assert!(old.get("clipboard_image").is_none());
+    assert!(!serde_json::from_value::<Capabilities>(old).unwrap().clipboard_image);
+
+    let offer = ClipboardImageOffer {
+        update_id: "image-1".into(),
+        source_device_id: "mac".into(),
+        host_seq: None,
+        width: 7680,
+        height: 4320,
+        size_bytes: CLIPBOARD_IMAGE_MAX_BYTES,
+        sha256: "ab".repeat(32),
+    };
+    let ack = ClipboardImageAck {
+        update_id: "image-1".into(),
+        host_seq: 4,
+        stage: ClipboardImageStage::Rejected,
+        reason: Some("superseded".into()),
+    };
+    for body in [
+        MessageBody::ClipboardImageState { revision: 3, enabled: true },
+        MessageBody::ClipboardImageOffer(offer.clone()),
+        MessageBody::ClipboardImageAck(ack),
+    ] {
+        let msg = WireMessage::v1(body);
+        assert_eq!(MessagePriority::for_message(&msg), MessagePriority::Clipboard);
+        let frame = encode_frame(&msg).unwrap();
+        assert!(frame.len() < 1024);
+        assert_eq!(decode_frame(&frame).unwrap(), msg);
+    }
+
+    let refuse = |change: fn(&mut ClipboardImageOffer)| {
+        let mut bad = offer.clone();
+        change(&mut bad);
+        assert!(encode_frame(&WireMessage::v1(MessageBody::ClipboardImageOffer(bad))).is_err());
+    };
+    refuse(|o| o.size_bytes = 0);
+    refuse(|o| o.size_bytes += 1);
+    refuse(|o| o.width = 0);
+    refuse(|o| o.height += 1);
+    refuse(|o| (o.width, o.height) = (CLIPBOARD_IMAGE_MAX_SIDE + 1, 1));
+    refuse(|o| (o.width, o.height) = (u32::MAX, u32::MAX));
+    refuse(|o| o.sha256 = "short".into());
+    refuse(|o| o.update_id.clear());
+    refuse(|o| o.update_id = "x".repeat(200));
+
+    let session = SessionRequest::ClipboardImage {
+        update_id: "image-1".into(),
+        direction: ClipboardImageDirection::Upload,
+    };
+    assert_eq!(
+        serde_json::to_value(&session).unwrap(),
+        serde_json::json!({ "kind": "clipboard_image", "update_id": "image-1", "direction": "upload" })
+    );
+}
+
+#[test]
+fn a_queue_without_input_makes_room_as_before() {
+    use deskpane_protocol::FileTransferCancel;
+    // A Host sends no input and no device toggle through this queue.
+    let ping = |seq| WireMessage::v1(MessageBody::Ping(Ping { seq, sent_at_ms: 0 }));
+    let text = |id: &str| {
+        WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: id.into(),
+            source_device_id: "host".into(),
+            host_seq: Some(1),
+            text: "synthetic".into(),
+        }))
+    };
+    let file = |id: &str| {
+        WireMessage::v1(MessageBody::FileTransferAck(deskpane_protocol::FileTransferAck {
+            transfer_id: id.into(),
+            entry_id: 0,
+            acked_offset: 0,
+            completed: false,
+            verified_sha256: None,
+            error_code: None,
+            error_message: None,
+        }))
+    };
+    let mut q = PrioritizedOutboundQueue::new(4);
+    for msg in [file("f1"), text("t1"), text("t2"), ping(1)] {
+        assert!(q.push(msg));
+    }
+    assert!(!q.push(file("f2")), "a file never makes room for itself");
+    assert!(q.push(ping(2)), "files go first");
+    assert!(q.push(text("t3")), "then the oldest copy");
+    assert!(q.push(ping(3)));
+    assert!(q.push(ping(4)));
+    assert!(!q.push(text("t4")) && !q.push(ping(5)));
+    let cancel = WireMessage::v1(MessageBody::FileTransferCancel(FileTransferCancel {
+        transfer_id: "f1".into(),
+        reason: "stop".into(),
+    }));
+    assert!(!q.push(cancel));
+    assert_eq!(q.dropped_count(), 8);
+    for seq in 1..=4 {
+        assert_eq!(q.pop(), Some(ping(seq)));
+    }
+    assert_eq!(q.pop(), None);
+}
+
+#[test]
+fn text_control_epoch_is_optional_on_v1_frames() {
+    #[derive(Deserialize)]
+    struct OldControl {
+        active: bool,
+        reason: String,
+    }
+    #[derive(Deserialize)]
+    struct OldCapabilities {
+        clipboard_text: bool,
+    }
+    for epoch in [None, Some(0), Some(1), Some(u64::MAX)] {
+        let caps = deskpane_protocol::Capabilities { text_control_epoch: epoch, ..Default::default() };
+        let value = serde_json::to_value(&caps).unwrap();
+        assert_eq!(value.get("text_control_epoch").is_some(), epoch.is_some());
+        assert!(serde_json::from_value::<OldCapabilities>(value.clone()).unwrap().clipboard_text);
+        assert_eq!(serde_json::from_value::<deskpane_protocol::Capabilities>(value).unwrap(), caps);
+        let msg = WireMessage::v1(MessageBody::ControlState(deskpane_protocol::ControlState {
+            active: epoch != Some(0), reason: "fixture".into(), text_control_epoch: epoch,
+        }));
+        let frame = encode_frame(&msg).unwrap();
+        assert_eq!(decode_frame(&frame).unwrap(), msg);
+        let value: serde_json::Value = serde_json::from_slice(&frame[4..]).unwrap();
+        let payload = &value["payload"];
+        assert_eq!(payload.get("text_control_epoch").is_some(), epoch.is_some());
+        let old: OldControl = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(old.active, epoch != Some(0));
+        assert_eq!(old.reason, "fixture");
+    }
 }

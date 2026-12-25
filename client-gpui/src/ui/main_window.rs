@@ -1,5 +1,8 @@
 mod app_settings;
 mod presence;
+mod unpair;
+
+use unpair::UnpairDialog;
 
 use deskpane_i18n as tr;
 use super::preferences::{self, Surface};
@@ -39,10 +42,10 @@ impl SidebarNav {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OpenPopover {
     None,
-    DeviceMore,
+    DeviceMore(String),
     Notifications,
 }
 
@@ -76,7 +79,7 @@ pub struct MainWindowView {
     pair_fp_input: Entity<InputState>,
 
     // Unpair confirmation modal (spec §13 secondary confirmation)
-    confirm_unpair_host: Option<(String, String)>,
+    unpair: Option<UnpairDialog>,
 
     // Audio volume slider in Capture Card / Settings view
     audio_volume_slider: Entity<SliderState>,
@@ -391,7 +394,7 @@ impl MainWindowView {
             pair_port_input,
             pair_code_input,
             pair_fp_input,
-            confirm_unpair_host: None,
+            unpair: None,
             audio_volume_slider,
             _subscriptions: vec![
                 ctrl_obs, search_sub, vol_sub, focus_sub, visibility_sub, release_sub, host_obs, host_sub, updates_obs,
@@ -446,6 +449,9 @@ impl MainWindowView {
     }
 
     fn open_pair_modal(&mut self, cx: &mut Context<Self>) {
+        if self.unpair.is_some() {
+            return;
+        }
         self.popover = OpenPopover::None;
         self.pair_method = PairMethod::Lan;
         self.pair_modal_open = true;
@@ -513,12 +519,11 @@ impl MainWindowView {
         let ctrl = self.controller.read(cx);
         let update_offered = ctrl.updates.read(cx).phase.offer().is_some();
         let query = self.search_query.trim().to_lowercase();
-        let hosts: Vec<PairedHostRecord> = ctrl
+        let hosts: Vec<_> = ctrl
             .store_data
             .hosts
             .iter()
             .filter(|h| query.is_empty() || h.host_name.to_lowercase().contains(&query))
-            .cloned()
             .collect();
         let selected_id = ctrl.selected_host_id.as_deref().filter(|_| self.nav.shows_device());
         div()
@@ -609,69 +614,15 @@ impl MainWindowView {
                         )
                     })
                     .children(hosts.into_iter().map(|host| {
-                        let is_selected = selected_id == Some(host.host_id.as_str());
-                        let status = self.host_status(&host.host_id, ctrl);
-                        let host_id = host.host_id.clone();
-
-                        div()
-                            .id(SharedString::from(format!("sidebar-host-{}", host.host_id)))
-                            .role(Role::Button)
-                            .aria_label(host.host_name.clone())
-                            .aria_description(status.label())
-                            .tab_index(0)
-                            .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
-                            .flex_shrink_0()
-                            .h(px(36.0))
-                            .px(px(10.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .cursor_pointer()
-                            .when(is_selected, |el| {
-                                el.bg(rgb(tokens::LIST_ACTIVE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(tokens::FG))
-                            })
-                            .when(!is_selected, |el| {
-                                el.text_color(rgb(if status.reachable() {
-                                    tokens::FG
-                                } else {
-                                    tokens::SECONDARY_FG
-                                }))
-                                .hover(|h| h.bg(rgb(tokens::LIST_ACTIVE)))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.nav = SidebarNav::DeviceDetail;
-                                this.popover = OpenPopover::None;
-                                this.controller.update(cx, |ctrl, cx| {
-                                    ctrl.select_host(host_id.clone());
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(LucideIcon::Monitor)
-                                    .size(px(16.0))
-                                    .text_color(rgb(if is_selected {
-                                        tokens::FG
-                                    } else {
-                                        tokens::SECONDARY_FG
-                                    })),
-                            )
-                            .child(div().flex_1().truncate().child(host.host_name.clone()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(rgb(status.colors().1))
-                                    .child(status_dot(status.colors().2, 7.0))
-                                    .child(status.label()),
-                            )
+                        unpair::device_row(
+                            &host.host_id,
+                            unpair::device_label(host, &ctrl.store_data.hosts),
+                            self.host_status(&host.host_id, ctrl),
+                            selected_id == Some(host.host_id.as_str()),
+                            cx,
+                            Self::select_device,
+                            Self::request_unpair,
+                        )
                     }))
                     .children(self.render_nearby(&query, cx)),
             )
@@ -831,7 +782,9 @@ impl MainWindowView {
 
         let host_title = selected_host
             .as_ref()
-            .map_or_else(|| tr::local_preview().to_string(), |h| h.host_name.clone());
+            .map_or_else(|| tr::local_preview().to_string(), |h| {
+                unpair::device_label(h, &ctrl.store_data.hosts)
+            });
         let source = if network_selected {
             tr::network_video().to_string()
         } else {
@@ -920,16 +873,9 @@ impl MainWindowView {
                             .text_color(rgb(tokens::FG))
                             .min_w_0().truncate().child(host_title),
                     )
-                    .when(selected_host.is_some(), |row| row.child(
-                        Button::new("btn-device-more").accessibility_label(tr::device_actions())
-                            .icon(Icon::new(LucideIcon::Ellipsis).size(px(16.0)))
-                            .ghost()
-                            .small()
-                            .tooltip(tr::device_actions())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_popover(OpenPopover::DeviceMore, cx);
-                            }))),
-                    )
+                    .when_some(selected_host.as_ref(), |row, host| {
+                        row.child(unpair::device_more(&host.host_id, cx, Self::toggle_popover))
+                    })
                     .child(div().flex_1())
                     .when(session_open, |row| row.child(
                         Button::new("btn-open-session-window")
@@ -1945,6 +1891,9 @@ impl MainWindowView {
                                             cx,
                                         )),
                                 )
+                                .when(ctrl.clipboard_off_unsaved(&host.host_id), |card| {
+                                    card.child(setting_hint(tr::clipboard_off_unsaved()))
+                                })
                                 .child(
                                     div()
                                         .pt(px(10.))
@@ -2185,69 +2134,28 @@ impl MainWindowView {
 
     fn render_popovers(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ctrl = self.controller.read(cx);
-        match self.popover {
+        match &self.popover {
             OpenPopover::None => None,
-            OpenPopover::DeviceMore => {
-                let host = ctrl.selected_host().cloned()?;
-                let ticket = host.address.strip_prefix(deskpane_iroh::PREFIX);
-                let addr_full = ticket
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| host.route_label());
-                let copy_label = if ticket.is_some() {
-                    tr::copy_ticket()
-                } else {
-                    tr::copy_address()
-                };
-                let host_id = host.host_id.clone();
-                let host_name = host.host_name.clone();
-                Some(
-                    div()
-                        .absolute()
-                        .left(px(412.0))
-                        .top(px(52.0))
-                        .w(px(190.0))
-                        .p(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(tokens::BG))
-                        .border_1()
-                        .border_color(rgb(tokens::BORDER))
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            Button::new("pop-copy-addr")
-                                .label(copy_label)
-                                .ghost()
-                                .small()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    NativeBridge::clipboard_write_string(&addr_full);
-                                    this.popover = OpenPopover::None;
-                                    this.controller.update(cx, |c, cx| {
-                                        c.push_notice(
-                                            NoticeLevel::Info,
-                                            tr::copy_success(copy_label),
-                                        );
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("pop-unpair")
-                                .label(tr::unpair())
-                                .ghost()
-                                .small()
-                                .danger()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.popover = OpenPopover::None;
-                                    this.confirm_unpair_host =
-                                        Some((host_id.clone(), host_name.clone()));
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                )
+            OpenPopover::DeviceMore(id) => {
+                let host = ctrl.selected_host().filter(|h| &h.host_id == id)?;
+                Some(unpair::device_menu(
+                    host,
+                    cx,
+                    |this, address, label, cx| {
+                        let copied = NativeBridge::local_clipboard_write_string(address);
+                        this.popover = OpenPopover::None;
+                        this.controller.update(cx, |c, cx| {
+                            if copied {
+                                c.push_notice(NoticeLevel::Info, tr::copy_success(label));
+                            } else {
+                                c.push_notice(NoticeLevel::Warning, tr::copy_failed().into());
+                            }
+                            cx.notify();
+                        });
+                        cx.notify();
+                    },
+                    Self::request_unpair,
+                ).into_any_element())
             }
             OpenPopover::Notifications => {
                 let notices = ctrl.notices.clone();
@@ -2329,6 +2237,7 @@ impl MainWindowView {
             div()
                 .absolute()
                 .inset_0()
+                .occlude()
                 .bg(rgba(0x00000066))
                 .flex()
                 .items_center()
@@ -2520,73 +2429,45 @@ impl MainWindowView {
         )
     }
 
-    fn render_unpair_confirm_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (host_id, host_name) = self.confirm_unpair_host.clone()?;
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000066))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(380.0))
-                        .p(px(22.0))
-                        .rounded(px(12.0))
-                        .bg(rgb(tokens::BG))
-                        .border_1()
-                        .border_color(rgb(tokens::BORDER))
-                        .shadow_xl()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(tr::confirm_unpair(&host_name)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(rgb(tokens::MUTED_FG))
-                                .child(tr::unpair_warning()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(
-                                    Button::new("btn-cancel-unpair")
-                                        .label(tr::cancel())
-                                        .outline()
-                                        .small()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm_unpair_host = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("btn-confirm-unpair")
-                                        .label(tr::do_unpair())
-                                        .danger()
-                                        .small()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.confirm_unpair_host = None;
-                                            this.controller.update(cx, |ctrl, cx| {
-                                                ctrl.remove_host(&host_id, cx);
-                                                cx.notify();
-                                            });
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
+    fn select_device(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.nav = SidebarNav::DeviceDetail;
+        self.popover = OpenPopover::None;
+        self.controller.update(cx, |ctrl, cx| {
+            ctrl.select_host(host_id);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn request_unpair(&mut self, host_id: String, cx: &mut Context<Self>) {
+        if self.pair_modal_open || self.unpair.is_some() {
+            return;
+        }
+        self.popover = OpenPopover::None;
+        self.unpair = UnpairDialog::new(host_id, &self.controller.read(cx).store_data.hosts);
+        cx.notify();
+    }
+
+    fn render_unpair_confirm_modal(&self, cx: &Context<Self>) -> Option<Div> {
+        let dialog = self.unpair.as_ref()?;
+        Some(dialog.render(
+            self.host_status(dialog.host_id(), self.controller.read(cx)),
+            cx,
+            |view, cx| {
+                view.unpair = None;
+                cx.notify();
+            },
+            |view, target, cx| {
+                let current = target.matches(&view.controller.read(cx).store_data.hosts);
+                UnpairDialog::finish(&mut view.unpair, target, current, || {
+                    view.controller.update(cx, |ctrl, cx| ctrl.remove_host(&target.host_id, cx))
+                });
+                if let Some(dialog) = &mut view.unpair {
+                    dialog.refresh(&view.controller.read(cx).store_data.hosts);
+                }
+                cx.notify();
+            },
+        ))
     }
 }
 

@@ -29,6 +29,10 @@ impl Sampler {
         self.period = period(fps);
     }
 
+    pub(super) fn period(&self) -> Duration {
+        self.period
+    }
+
     /// A new image arrived. False means that it has to wait for `due`.
     pub fn offer(&mut self, now: Instant) -> bool {
         // A source nominally at the target rate jitters and is never exact.
@@ -58,7 +62,6 @@ impl Sampler {
     }
 
     /// Never leave an older timestamp pending behind a forced repair.
-    #[cfg(any(windows, test))]
     pub(super) fn repair<T>(&mut self, now: Instant, fresh: Option<T>, waiting: &mut Option<T>) -> Option<T> {
         self.take(now);
         fresh.or(waiting.take())
@@ -187,9 +190,10 @@ impl Cadence {
         cadence
     }
 
-    /// Game mode preserves the negotiated hard-capped frame rate target and
-    /// never soft-downshifts for slow encoding; entering game mode restores
-    /// the hard-capped target immediately without waiting for step-up.
+    /// Game mode follows actual updates up to the client's requested rate,
+    /// without clamping to host display refresh or integer-dividing by codec
+    /// level, and never soft-downshifts for slow encoding. Entering game mode
+    /// restores the requested target immediately without waiting for step-up.
     pub fn set_game(&mut self, game: bool) {
         if self.game != game {
             self.game = game;
@@ -221,7 +225,11 @@ impl Cadence {
     }
 
     pub fn fps(&self) -> u32 {
-        self.fps_for(self.divisor)
+        if self.game {
+            self.requested
+        } else {
+            self.fps_for(self.divisor)
+        }
     }
 
     /// Rate by which the bitrate is divided. A game at 60 fps on a 144 Hz
@@ -251,7 +259,7 @@ impl Cadence {
 
     /// `now` is sample completion, `busy` is its capture thread cost. Returns true when
     /// the rate changed. Single spikes and sparse desktop updates never do that.
-    /// In game mode, only negotiated codec and display hard caps limit `fps()`.
+    /// In game mode, `fps()` stays at the client-requested target and never soft-downshifts.
     pub fn observe(&mut self, now: Instant, busy: Duration) -> bool {
         let frame_period = period(self.fps());
         let sample = busy.min(frame_period * 2);
@@ -685,7 +693,8 @@ mod tests {
                 let mut now = Instant::now();
                 c.set_game(game);
                 c.request(request);
-                assert_eq!(c.fps(), 60);
+                let start_fps = if game { request } else { 60 };
+                assert_eq!(c.fps(), start_fps);
                 for &(ms, frames, peak_us, reported) in windows {
                     let peak = Duration::from_micros(peak_us);
                     let step = (Duration::from_millis(ms) - peak) / (frames - 1);
@@ -695,7 +704,13 @@ mod tests {
                         now += if i == 0 { peak } else { step };
                         c.observe(now, if i == 0 { peak } else { typical });
                     }
-                    let expected = if game || typical_us == 12_000 { 60 } else { reported };
+                    let expected = if game {
+                        request
+                    } else if typical_us == 12_000 {
+                        60
+                    } else {
+                        reported
+                    };
                     assert_eq!(c.fps(), expected, "{request} {game} {typical_us}");
                 }
             }
@@ -723,7 +738,8 @@ mod tests {
             assert!(!sampler.due(now));
             for fps in [request, 60, 120, 60] {
                 c.request(fps);
-                assert_eq!((c.fps(), c.budget_fps()), (60, 60));
+                assert_eq!(c.fps(), fps);
+                assert_eq!(c.budget_fps(), fps);
                 sampler.set_fps(c.fps());
                 for _ in 0..60 {
                     now += period(60);
@@ -751,16 +767,21 @@ mod tests {
             }
             assert_eq!(c.fps(), requested, "game mode must not auto-downshift {requested} fps");
         }
-        // Negotiated hard caps (display refresh and codec level 5.2) still apply.
+        // Game mode caps only by the client-requested frame rate (clamped to
+        // MIN_FPS..=MAX_FPS), not by host display refresh or integer level division.
         for (requested, refresh, expected) in [
-            (240, Some(60), 60),
-            (120, Some(60), 60),
-            (240, None, 120),
-            (144, Some(144), 72),
+            (240, Some(60), 240),
+            (120, Some(60), 120),
+            (240, None, 240),
+            (144, Some(144), 144),
+            (75, Some(60), 75),
         ] {
             let mut c = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, refresh);
             c.set_game(true);
-            assert_eq!(c.fps(), expected, "hard cap requested={requested} refresh={refresh:?}");
+            assert_eq!(c.fps(), expected, "game cap requested={requested} refresh={refresh:?}");
+            // Leaving game mode restores non-game refresh/level limits cleanly.
+            c.set_game(false);
+            assert!(c.fps() <= refresh.unwrap_or(MAX_FPS));
         }
     }
 

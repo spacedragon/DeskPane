@@ -14,12 +14,18 @@ pub(super) fn listen(id: u32, channel: Channel, first: bool) -> Result<NamedPipe
     } else {
         "O:SYD:P(A;;GA;;;SY)(A;;0x12008b;;;IU)(A;;0x12008b;;;BA)"
     })?;
+    // Images move in large blocks. Everything else is short.
+    let (input, output) = if channel == Channel::ClipboardImage {
+        (clipboard::IMAGE_PIPE_BUFFER, clipboard::IMAGE_PIPE_BUFFER)
+    } else {
+        (MAX_REQUEST, MAX_REPLY)
+    };
     unsafe {
         ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
-            .in_buffer_size(MAX_REQUEST as _)
-            .out_buffer_size(MAX_REPLY as _)
+            .in_buffer_size(input as _)
+            .out_buffer_size(output as _)
             .create_with_security_attributes_raw(
                 pipe_name(id, channel),
                 std::ptr::from_mut(&mut acl.attributes()).cast(),
@@ -98,6 +104,10 @@ async fn exchange(
         let relay = host.runtime.service_clipboard.as_ref().ok_or_else(denied)?;
         return clipboard::exchange(&mut pipe, relay).await;
     }
+    if let Request::ClipboardImage {} = request {
+        let relay = host.runtime.service_clipboard.as_ref().ok_or_else(denied)?;
+        return clipboard::exchange_image(&mut pipe, relay).await;
+    }
     let response = host.apply(request).await?;
     let bytes = serde_json::to_vec(&response)?;
     if bytes.len() > MAX_REPLY {
@@ -119,7 +129,13 @@ pub async fn serve(
     loop {
         pipe.connect().await?;
         let next = listen(id, channel, false)?;
-        let _ = timeout(Duration::from_secs(1), exchange(pipe, id, channel, host)).await;
+        // Converting and passing on one image takes longer than anything else.
+        let limit = if channel == Channel::ClipboardImage {
+            clipboard::IMAGE_EXCHANGE_LIMIT
+        } else {
+            Duration::from_secs(1)
+        };
+        let _ = timeout(limit, exchange(pipe, id, channel, host)).await;
         pipe = next;
     }
 }

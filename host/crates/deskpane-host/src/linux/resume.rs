@@ -1286,6 +1286,40 @@ mod tests {
         assert_eq!(saved[1].desktop_share, share(false, false));
     }
 
+    /// Only the command line can share the clipboard, whatever a pairing says.
+    #[tokio::test]
+    async fn a_grant_for_the_desktop_never_includes_the_clipboard() {
+        let (_dir, mut rt) = by_grant(consented);
+        for id in ["iroh:a", "iroh:b"] {
+            assert!(rt.set_clipboard_enabled(id, "test", true).await.unwrap());
+            assert!(rt.set_desktop_input_enabled(id, true).await.unwrap());
+        }
+        // No device was selected, so there is nobody to allow it for.
+        rt.on_demand.as_mut().unwrap().allow_clipboard(true);
+        let granted = options(&rt, "iroh:a").await.unwrap();
+        assert!(granted.input && !granted.clipboard && !granted.audio);
+        let policy = rt.on_demand.as_ref().unwrap();
+        let share = policy.request(&rt, &desktop("iroh:a")).await.unwrap();
+        assert!(!share.clipboard_supported() && !share.clipboard_image_supported());
+        rt.on_demand = None;
+
+        for allowed in [false, true] {
+            let state = rt.state.get_mut();
+            let mut policy = OnDemand::new(&rt.store, state, "iroh:a", true, false).unwrap();
+            policy.allow_clipboard(allowed);
+            rt.on_demand = Some(policy);
+            assert_eq!(options(&rt, "iroh:a").await.unwrap().clipboard, allowed);
+            assert!(options(&rt, "iroh:b").await.is_none());
+            // The switch of the device applies on top and at once.
+            assert_ne!(rt.current_clipboard_policy("iroh:a").await, 0);
+            assert!(rt.set_clipboard_enabled("iroh:a", "test", false).await.unwrap());
+            assert_eq!(rt.current_clipboard_policy("iroh:a").await, 0);
+            assert_ne!(rt.current_clipboard_policy("iroh:b").await, 0);
+            assert!(rt.set_clipboard_enabled("iroh:a", "test", true).await.unwrap());
+            rt.on_demand = None;
+        }
+    }
+
     /// Takes something away from device a while device b keeps everything.
     async fn take_away(rt: &HostRuntime, how: &str) {
         match how {
@@ -1463,6 +1497,13 @@ mod tests {
         symlink(&chosen, &earlier).unwrap();
         assert!(!shares(&earlier));
         assert_eq!(mode(&chosen), 0o775);
+        // Nor anything below a link in place of the first directory.
+        let moved = home.join("moved");
+        fs::remove_dir_all(&own).unwrap();
+        fs::create_dir_all(moved.join("Host")).unwrap();
+        symlink(&moved, &own).unwrap();
+        assert!(!shares(&earlier));
+        assert_eq!((mode(&moved), mode(&moved.join("Host"))), (0o775, 0o775));
     }
 
     #[test]

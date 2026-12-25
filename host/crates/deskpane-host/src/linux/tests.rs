@@ -481,6 +481,7 @@ async fn media_roundtrip(clipboard: bool) {
         let mut observed = peer.subscribe();
         let control = |active| {
             WireMessage::v1(MessageBody::ControlState(ControlState {
+                text_control_epoch: None,
                 active,
                 reason: "test".into(),
             }))
@@ -624,3 +625,5 @@ async fn media_roundtrip(clipboard: bool) {
     client.close().await;
     host.close().await;
 }
+
+mod clipboard_quic;

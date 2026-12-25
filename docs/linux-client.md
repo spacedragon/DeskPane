@@ -16,6 +16,29 @@ OpenH264 built from source is not covered by Cisco's patent licence, which appli
 
 The focused session forwards GPUI key events, absolute pointer motion, scrolling and mouse buttons while control is active. Press and release Ctrl+Alt alone to return to viewing. Desktop shortcuts reserved by the compositor cannot be intercepted. Modifiers use the left-hand protocol codes and shifted punctuation assumes a US layout. The Linux backend pairs presses, repeats and releases by XKB keycode so overlapping keys retain their original mappings across layout changes. There is no global keyboard grab or relative pointer lock.
 
+## Clipboard
+
+Copying an address and using copy or paste in the terminal work without a remote session. These actions use GPUI's existing window connection. On Wayland, pasting requires keyboard focus and copying requires a focused window and a keyboard or pointer press.
+
+For bidirectional desktop sync, enable clipboard sync, take control and wait for the Host to allow sharing. The [Linux Portal Host](linux-host.md) also requires local consent and active video. Only the regular clipboard is shared. Selecting text for middle-click paste does not trigger sync.
+
+- **X11 client** — DeskPane uses XFixes to track clipboard ownership.
+- **Wayland client** — DeskPane needs an independent connection, exactly one seat and permission to use `ext-data-control-v1` or `wlr-data-control-v1`. If Wayland access fails, DeskPane leaves sync off even if Xwayland is available. It never requests focus or injects keys to obtain access.
+- **No display** — Neither text nor image sync is available.
+
+Copy plain UTF-8 text (up to 64 KiB, without NUL) or use **Copy Image** to copy `image/png`. PNG requires image support on both ends and a current image grant. Copying a file in a file manager does not transfer it. File lists are unsupported.
+
+When an app offers several formats, supported plain text takes priority over PNG.
+
+- **X11** prefers `UTF8_STRING`, then `text/plain;charset=utf-8`, then `text/plain`. The targets `TEXT`, `STRING` and `text/html` also block PNG. If the only choices are `text/rtf` and `image/png`, X11 can use the PNG.
+- **Wayland** prefers `text/plain;charset=utf-8`, then `UTF8_STRING`, then `text/plain`. Any `text/*` format (including `text/rtf`), `TEXT` or `STRING` blocks PNG.
+
+If a peer cannot receive live clipboard permission updates, you may need to reconnect after permissions change.
+
+Start with a fresh copy after authorization. While the window is unfocused, DeskPane can track changes without requesting their contents and read a recent selection on return if authorization still holds. Disabling sync, losing control or reconnecting invalidates pending work. Copies made without authorization are not replayed. **Copy again after access returns.** Rapid copies can supersede unfinished reads. Without a clipboard manager, content owned by DeskPane may disappear when sharing ends.
+
+`scripts/test-linux-clipboard.sh --client` exercises the client on private displays. In addition to the [Host test requirements](linux-host.md), it opens a GPUI window with wgpu in a second KWin compositor nested on the private X server. The separate `--image-checks` mode covers PNG and text-only negotiation over loopback with a simulated portal. The text-only case disables image support on the test client. It does not verify compatibility with older releases.
+
 ## Audio
 
 Opus and PCM play through the system default output. PulseAudio or PipeWire with PulseAudio compatibility provides libpulse.so.0 at runtime. Without it, the rest of the application still starts. Select the output in desktop settings.

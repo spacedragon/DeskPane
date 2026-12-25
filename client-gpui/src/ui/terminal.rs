@@ -558,7 +558,7 @@ impl TerminalWorkspaceView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = NativeBridge::clipboard_read_string() else {
+        let Some(text) = NativeBridge::local_clipboard_read_string() else {
             self.notice = Some(tr::clipboard_empty);
             cx.notify();
             return;
@@ -572,10 +572,8 @@ impl TerminalWorkspaceView {
     fn copy(&mut self, cx: &mut Context<Self>) {
         let text = self.active_tab().and_then(TerminalTab::selected_text);
         self.notice = Some(match text.filter(|text| !text.is_empty()) {
-            Some(text) => {
-                NativeBridge::clipboard_write_string(&text);
-                tr::copied
-            }
+            Some(text) if NativeBridge::local_clipboard_write_string(&text) => tr::copied,
+            Some(_) => tr::copy_failed,
             None => tr::select_first,
         });
         cx.notify();

@@ -7,6 +7,7 @@ use deskpane_i18n as tr;
 use std::{sync::Arc, time::Instant};
 
 use async_channel::Receiver;
+use deskpane_host::clipboard_image::{EncodedImage, ImageError};
 use deskpane_protocol::VideoCodec;
 
 use super::*;
@@ -15,6 +16,9 @@ use super::*;
 #[derive(Clone)]
 pub enum PixelBuffer {}
 pub struct SendablePixelBuffer(pub PixelBuffer);
+
+/// An image in the form that the local clipboard takes.
+pub type PreparedImage = EncodedImage;
 
 pub mod display {
     use super::PixelBuffer;
@@ -155,10 +159,58 @@ impl NativeBridge {
     pub fn clipboard_change_count() -> i64 {
         0
     }
-    pub fn clipboard_read_string() -> Option<String> {
+    /// The change count that a copy will have once it can be read, if there is
+    /// one that `clipboard_change_count` does not cover yet.
+    pub fn clipboard_pending() -> Option<i64> {
         None
     }
-    pub fn clipboard_write_string(_text: &str) {}
+    pub fn clipboard_read_text() -> super::ClipboardText {
+        super::ClipboardText::None
+    }
+    pub fn clipboard_write_string(_text: &str) -> bool {
+        false
+    }
+
+    /// For something the user does on this computer, such as copying from a
+    /// terminal. Works without a session. Desktop sync must never use it.
+    pub fn local_clipboard_read_string() -> Option<String> {
+        None
+    }
+
+    /// See `local_clipboard_read_string`. False if the copy failed.
+    pub fn local_clipboard_write_string(_text: &str) -> bool {
+        false
+    }
+
+    /// Whether text on the clipboard can be read and written here.
+    pub fn clipboard_supported() -> bool {
+        false
+    }
+
+    pub fn clipboard_set_access(_access: super::ClipboardAccess) {}
+
+    /// Independent of `clipboard_supported`, which covers text.
+    pub fn clipboard_image_supported() -> bool {
+        false
+    }
+
+    /// Takes the raw bytes. Nothing if the clipboard also has text or files.
+    pub fn clipboard_read_image() -> Result<Option<super::PendingImage>, super::Unreadable> {
+        Ok(None)
+    }
+
+    /// Verifies and converts. Slow, so call it on a worker.
+    pub fn clipboard_prepare_image(image: EncodedImage) -> Result<PreparedImage, ImageError> {
+        image.decode()?;
+        Ok(image)
+    }
+
+    /// Writes only while the change count is still `expected`, and returns
+    /// the new one. Otherwise a newer copy stays on the clipboard.
+    pub fn clipboard_write_image(_image: PreparedImage, _expected: i64) -> Option<i64> {
+        None
+    }
+
     pub fn clipboard_read_file_paths() -> Option<Vec<std::path::PathBuf>> {
         None
     }
