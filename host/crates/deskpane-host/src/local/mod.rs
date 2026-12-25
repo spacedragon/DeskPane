@@ -160,6 +160,8 @@ pub fn valid_device_id(id: &str) -> bool {
 pub enum Channel {
     Audio,
     Clipboard,
+    /// Images only, so that a large one never holds up text.
+    ClipboardImage,
     Status,
     Operator,
     Admin,
@@ -169,6 +171,7 @@ pub enum Channel {
 #[serde(tag = "action", deny_unknown_fields)]
 pub enum Request {
     Clipboard {},
+    ClipboardImage {},
     SetClipboard {
         allowed: bool,
     },
@@ -215,6 +218,7 @@ impl Request {
     pub fn channel(&self) -> Channel {
         match self {
             Self::Clipboard {} => Channel::Clipboard,
+            Self::ClipboardImage {} => Channel::ClipboardImage,
             Self::SetClipboard { .. } | Self::Disconnect {} | Self::DisconnectDesktop { .. } => {
                 Channel::Operator
             }
@@ -394,6 +398,7 @@ mod tests {
     fn isolate_clipboard_and_disconnect_from_status_and_admin() {
         for request in [
             Request::Clipboard {},
+            Request::ClipboardImage {},
             Request::TrayStatus {},
             Request::Disconnect {},
             Request::DisconnectDesktop { id: "visit".into() },
@@ -405,6 +410,7 @@ mod tests {
                 Channel::Operator,
                 Channel::Admin,
                 Channel::Clipboard,
+                Channel::ClipboardImage,
                 Channel::Audio,
             ] {
                 assert_eq!(

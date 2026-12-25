@@ -1,0 +1,569 @@
+//! Isolated Mac only. Real controller events and authenticated loopback QUIC,
+//! with both clipboards and the input destination in memory.
+use super::*;
+use crate::transport::{
+    BoxFuture, BoxedHostStream, ConnectedTransport, HostTransport, IrohTransport, TransportError,
+    TransportTarget,
+    client::{
+        shared_runtime,
+        wire_log::{self, Wire},
+    },
+};
+use core::prelude::v1::test;
+use deskpane_host::config::PairedClient;
+use deskpane_protocol::{ClipboardAck, framing::decode_frame};
+use parking_lot::Mutex;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[path = "image_quic.rs"]
+mod image_quic;
+
+#[derive(Default)]
+struct Board(i64, String);
+
+impl LocalClipboard for Board {
+    fn pending(&mut self) -> Option<i64> {
+        None
+    }
+    fn change_count(&mut self) -> i64 {
+        self.0
+    }
+    fn read_text(&mut self) -> ClipboardText {
+        ClipboardText::Text(self.1.clone())
+    }
+    fn write_text(&mut self, text: &str) -> Option<i64> {
+        self.1 = text.into();
+        self.0 += 1;
+        Some(self.0)
+    }
+}
+
+#[derive(Default)]
+struct Trace {
+    dials: Vec<Instant>,
+    welcomes: Vec<(bool, Option<u64>)>,
+    errors: usize,
+    dropped: usize,
+    // Once the prefix is accepted, record every byte until stream drop.
+    body: Vec<u8>,
+    accepted: Vec<u8>,
+    limit: usize,
+    blocked: Option<Waker>,
+    released: bool,
+    short: usize,
+}
+
+struct Limited(IrohTransport, Arc<Mutex<Trace>>);
+
+fn check_loopback(target: &TransportTarget) {
+    let addr = deskpane_iroh::parse_ticket(target.address.strip_prefix("iroh:").unwrap()).unwrap();
+    assert!(addr.relay_urls().next().is_none());
+    assert!(addr.ip_addrs().next().is_some() && addr.ip_addrs().all(|a| a.ip().is_loopback()));
+}
+
+impl HostTransport for Limited {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn connect<'a>(
+        &'a self,
+        target: &'a TransportTarget,
+    ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+        Box::pin(async move {
+            check_loopback(target);
+            self.1.lock().dials.push(Instant::now());
+            let mut c = self.0.connect(target).await?;
+            c.stream = Box::new(Stream(c.stream, self.1.clone()));
+            Ok(c)
+        })
+    }
+}
+
+struct Stream(BoxedHostStream, Arc<Mutex<Trace>>);
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.1.lock().dropped += 1;
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, b)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        let Stream(inner, trace) = self.get_mut();
+        let mut t = trace.lock();
+        let mut send = bytes;
+        if let Ok(WireMessage {
+            body: MessageBody::ClipboardUpdate(copy),
+            ..
+        }) = decode_frame(bytes)
+        {
+            match copy.text.as_str() {
+                "DP-short" => send = &bytes[..10],
+                "DP-zero" | "DP-cut" if t.body.is_empty() => {
+                    t.limit = if copy.text == "DP-zero" { 0 } else { 10 };
+                    t.body = bytes.to_vec();
+                }
+                _ => {}
+            }
+        }
+        let tracked = !t.body.is_empty() && (t.limit > 0 || bytes == t.body);
+        if tracked && !t.released {
+            let room = t.limit - t.accepted.len();
+            if room == 0 {
+                t.blocked = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            send = &bytes[..room.min(bytes.len())];
+        }
+        let result = Pin::new(inner).poll_write(cx, send);
+        if let Poll::Ready(Ok(n)) = result {
+            if tracked {
+                t.accepted.extend_from_slice(&bytes[..n]);
+            } else if send.len() < bytes.len() {
+                t.short += 1;
+            }
+        }
+        result
+    }
+}
+
+struct HeldAck {
+    session_id: u64,
+    ack: ClipboardAck,
+}
+
+struct Fixture {
+    host: Arc<HostRuntime>,
+    desktop: Arc<MockDesktopBackend>,
+    changes: tokio::sync::broadcast::Receiver<String>,
+    trace: Arc<Mutex<Trace>>,
+    acks: Receiver<HeldAck>,
+    ui: async_channel::Sender<HostClientEvent>,
+}
+
+impl Fixture {
+    fn keys(&self, key: KeyCode) -> Vec<bool> {
+        self.desktop
+            .recorded_inputs()
+            .into_iter()
+            .filter_map(|i| match i {
+                RecordedInput::Key {
+                    key: k,
+                    pressed,
+                    repeat: false,
+                } if k == key => Some(pressed),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn switch(&self, on: bool) {
+        shared_runtime()
+            .block_on(self.host.set_clipboard_allowed(on))
+            .unwrap();
+    }
+
+    fn deliver(&self, held: &HeldAck) {
+        self.ui
+            .try_send(HostClientEvent::ClipboardAck(held.session_id, held.ack.clone()))
+            .unwrap();
+    }
+
+    fn quiet(&mut self) {
+        assert!(matches!(
+            self.changes.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(self.acks.is_empty());
+    }
+}
+
+impl Session<'_, Fixture> {
+    fn put(&mut self, text: &str) {
+        self.ctrl.update(self.app, |ctrl, _| {
+            ctrl.local_clipboard.write_text(text).unwrap();
+        });
+    }
+
+    fn start_copy(&mut self, name: &str) {
+        self.put(name);
+        self.shortcut();
+        assert!(self.waiting());
+        assert!(
+            self.ctrl
+                .read_with(self.app, |ctrl, _| ctrl.clipboard_controller.unconfirmed())
+        );
+    }
+
+    fn acknowledged(&mut self, name: &str, old: Option<&HeldAck>) -> HeldAck {
+        let before = self.host.keys(KeyCode::KeyV);
+        self.start_copy(name);
+        let acks = self.host.acks.clone();
+        self.until("actual Host acknowledgment", |_| !acks.is_empty());
+        let held = acks.try_recv().unwrap();
+        assert!(held.ack.applied);
+        assert_eq!(self.host.changes.try_recv().unwrap(), name);
+        if let Some(old) = old {
+            assert_ne!(old.ack.update_id, held.ack.update_id);
+            self.host.deliver(old);
+            self.app.run_until_parked();
+            assert!(self.host.ui.is_empty());
+        }
+        assert!(self.waiting());
+        assert!(
+            self.ctrl
+                .read_with(self.app, |ctrl, _| ctrl.clipboard_controller.unconfirmed())
+        );
+        assert_eq!(self.host.keys(KeyCode::KeyV), before);
+        self.host.deliver(&held);
+        let desktop = self.host.desktop.clone();
+        self.until("confirmed shortcut", |ctrl| {
+            !ctrl.clipboard_controller.unconfirmed()
+                && ctrl.input_controller.paste_waiting_since().is_none()
+                && desktop
+                    .recorded_inputs()
+                    .iter()
+                    .filter(|i| {
+                        matches!(
+                            i,
+                            RecordedInput::Key {
+                                key: KeyCode::KeyV,
+                                ..
+                            }
+                        )
+                    })
+                    .count()
+                    >= before.len() + 2
+        });
+        self.host.deliver(&held);
+        self.app.run_until_parked();
+        assert_eq!(
+            self.host.keys(KeyCode::KeyV),
+            [before, vec![true, false]].concat()
+        );
+        self.host.quiet();
+        held
+    }
+
+    fn interrupt(&mut self, limit: usize) {
+        let trace = self.host.trace.clone();
+        {
+            let mut t = trace.lock();
+            t.body.clear();
+            t.accepted.clear();
+            t.released = false;
+        }
+        self.start_copy(if limit == 0 { "DP-zero" } else { "DP-cut" });
+        self.until("backpressure", |_| trace.lock().blocked.is_some());
+        assert_eq!(trace.lock().accepted.len(), limit);
+        assert!(self.waiting());
+        // The shortcut's modifier release is already queued behind the copy.
+        self.host.switch(false);
+        self.until("withdrawal", |ctrl| !ctrl.access.lease.permitted());
+        assert!(!self.waiting());
+        self.until("no pending copy", |ctrl| !ctrl.clipboard_controller.unconfirmed());
+    }
+
+    fn resume(&mut self, old: &HeldAck) {
+        self.put("DP-closed");
+        self.until("blocked poll", |ctrl| {
+            assert!(ctrl.host_link().is_connected() && !ctrl.access.lease.permitted());
+            true
+        });
+        self.host.deliver(old);
+        self.app.run_until_parked();
+        assert!(!self.waiting());
+        self.host.switch(true);
+        self.until("new grant", |ctrl| ctrl.access.lease.permitted());
+        self.host.quiet();
+    }
+}
+
+fn isolate() {
+    NativeBridge::isolate_test_process();
+    assert!(deskpane_iroh::loopback_only() && !NativeBridge::clipboard_supported());
+}
+
+fn loopback_host(
+    desktop: Arc<dyn DesktopBackend>,
+) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServer, PairedHostRecord, IrohTransport) {
+    let rt = shared_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let key = crate::platform::profile_dir().join("client_iroh.key");
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut state = store.load_state().unwrap();
+    state.paired_clients.push(PairedClient {
+        client_id: deskpane_iroh::device_id(deskpane_iroh::load_secret(&key).unwrap().public()),
+        client_name: "fixture".into(),
+        auth_token: "fixture".into(),
+        clipboard_enabled: true,
+        file_transfer_enabled: false,
+        gamepad_enabled: false,
+        gamepad_revision: 0,
+        terminal_enabled: false,
+        paired_at_unix: 1,
+    });
+    store.save_state(&state).unwrap();
+    let mut host = HostRuntime::new(store, state, desktop, false, None);
+    host.video_stream_provider = None;
+    host.audio_stream_provider = None;
+    host.scene_source = None;
+    host.gamepad_source = None;
+    let host = Arc::new(host);
+    let server = rt
+        .block_on(IrohServer::start_with_options(host.clone(), 0, true))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(server.bound_sockets().as_slice(), [addr] if addr.ip().is_loopback()));
+    let start = Instant::now();
+    while server.status().ticket.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = server.status();
+    assert!(!status.mdns && status.relay_url.is_none());
+    let record = PairedHostRecord {
+        host_id: format!("iroh:{}", status.endpoint_id),
+        host_name: "fixture".into(),
+        address: format!("iroh:{}", status.ticket.unwrap()),
+        port: 0,
+        cert_fingerprint: status.endpoint_id,
+        auth_token: "fixture".into(),
+        clipboard_enabled: true,
+        selected_display_id: None,
+    };
+
+    (dir, host, server, record, IrohTransport::new(key))
+}
+
+#[test]
+fn a_partial_copy_ends_only_its_session() {
+    isolate();
+    let desktop = Arc::new(MockDesktopBackend::default());
+    let (_dir, host, server, record, transport) = loopback_host(desktop.clone());
+    let rt = shared_runtime();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let (client, events) = HostSessionClient::new(Arc::new(Limited(transport, trace.clone())));
+    client.set_local_clipboard(true);
+    let (ui, rx) = async_channel::unbounded();
+    let (hold, acks) = async_channel::unbounded();
+    // Forward every lifecycle event without alteration. Only text ACKs wait.
+    let tx = ui.clone();
+    let observation = trace.clone();
+    rt.spawn(async move {
+        while let Ok(event) = events.recv().await {
+            match event {
+                HostClientEvent::ClipboardAck(session_id, ack) => {
+                    hold.try_send(HeldAck { session_id, ack }).unwrap();
+                    continue;
+                }
+                HostClientEvent::Connected { ref welcome, .. } => {
+                    observation
+                        .lock()
+                        .welcomes
+                        .push((welcome.clipboard_enabled, welcome.capabilities.clipboard_policy));
+                }
+                HostClientEvent::Disconnected { .. } => observation.lock().errors += 1,
+                HostClientEvent::ClipboardPolicyChanged(_) => {
+                    let mut t = observation.lock();
+                    if let Some(waker) = t.blocked.take() {
+                        t.released = true;
+                        waker.wake();
+                    }
+                }
+                _ => {}
+            }
+            if tx.try_send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    ctrl.update(&mut app, |ctrl, cx| {
+        assert!(ctrl.video_devices.is_empty() && ctrl.current_frame.is_none());
+        assert!(ctrl.audio_snapshot.inputs.is_empty() && ctrl.audio_snapshot.outputs.is_empty());
+        ctrl.host_client = Arc::new(client);
+        ctrl._host_task = AppController::spawn_host_events(rx, cx);
+        ctrl.local_clipboard = Box::new(Board::default());
+    });
+    let changes = desktop.subscribe_clipboard_changes();
+    let mut s = Session {
+        app: &mut app,
+        ctrl,
+        host: Fixture {
+            host: host.clone(),
+            desktop,
+            changes,
+            trace: trace.clone(),
+            acks,
+            ui,
+        },
+    };
+    s.save(&record);
+    s.connect(&record.host_id);
+    assert!(!s.ctrl.read_with(s.app, |ctrl, _| ctrl.auto_reconnect));
+    let mut old = s.acknowledged("DP-short", None);
+    assert_eq!(trace.lock().short, 1);
+    s.interrupt(0);
+    s.resume(&old);
+    old = s.acknowledged("DP-same-stream", Some(&old));
+    {
+        let t = trace.lock();
+        assert!(t.accepted.is_empty() && t.released);
+        assert_eq!((t.dials.len(), t.errors, t.dropped), (1, 0, 0));
+    }
+
+    let mut timing = Vec::new();
+    for round in 1..=2 {
+        if round == 2 {
+            s.ctrl.update(s.app, |ctrl, _| {
+                ctrl.edit_profile(Surface::Session, |p| p.auto_reconnect = true)
+            });
+        }
+        s.ctrl.update(s.app, |ctrl, cx| {
+            assert_eq!(ctrl.auto_reconnect, round == 2);
+            ctrl.handle_bridge_event(
+                BridgeEvent::RawKey(crate::bridge::RawKeyEvent {
+                    captured: Instant::now(),
+                    key: KeyCode::KeyA,
+                    pressed: true,
+                    is_repeat: false,
+                    modifier_bits: 0,
+                }),
+                cx,
+            );
+        });
+        let desktop = s.host.desktop.clone();
+        s.until("held key", |_| {
+            desktop
+                .recorded_inputs()
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        RecordedInput::Key {
+                            key: KeyCode::KeyA,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+                .count()
+                == round
+        });
+        assert_eq!(s.host.keys(KeyCode::KeyA).len(), 2 * round - 1);
+        let pastes = s.host.keys(KeyCode::KeyV);
+        let previous = desktop.get_clipboard_text().unwrap();
+        s.interrupt(10);
+        s.until("visible link error", |ctrl| {
+            matches!(ctrl.host_link(), HostLink::Error(_))
+        });
+        let lost = s.ctrl.read_with(s.app, |ctrl, _| {
+            assert!(ctrl.last_connect_error.is_some() && !ctrl.input_controller.has_control());
+            assert!(!ctrl.clipboard_controller.connected && !ctrl.manual_disconnect);
+            ctrl.last_disconnect_at.unwrap()
+        });
+        s.until("Host releases the control slot", |_| {
+            host.active_session_client_id
+                .try_lock()
+                .is_ok_and(|id| id.is_none())
+        });
+        assert_eq!(s.host.keys(KeyCode::KeyA), [true, false].repeat(round));
+        assert_eq!(desktop.get_clipboard_text().unwrap(), previous);
+        assert_eq!(s.host.keys(KeyCode::KeyV), pastes);
+        s.host.quiet();
+        {
+            let mut t = trace.lock();
+            assert_eq!((t.dials.len(), t.errors, t.dropped), (round, round, round));
+            assert!(t.released && t.body.len() > 10);
+            assert_eq!(t.accepted, t.body[..10]);
+            t.body.clear();
+        }
+        if round == 1 {
+            s.until("default leaves retry to the user", |ctrl| {
+                assert!(matches!(ctrl.host_link(), HostLink::Error(_)));
+                lost.elapsed() >= Duration::from_millis(4300)
+            });
+            assert_eq!(trace.lock().dials.len(), 1);
+            timing.push(lost.elapsed().as_millis());
+            s.ctrl.update(s.app, |ctrl, _| ctrl.retry_host_connection());
+        }
+        s.until("one retry", |ctrl| {
+            assert_eq!(trace.lock().errors, round);
+            assert!(lost.elapsed() < Duration::from_secs(8));
+            ctrl.host_link().is_connected()
+        });
+        {
+            let t = trace.lock();
+            assert_eq!(t.dials.len(), round + 1);
+            assert_eq!(t.welcomes[round], (false, Some(0)));
+            if round == 2 {
+                let dial = t.dials[round].duration_since(lost);
+                assert!(dial >= Duration::from_secs(4));
+                timing.extend([dial.as_millis(), lost.elapsed().as_millis()]);
+            }
+        }
+        s.ctrl.read_with(s.app, |ctrl, _| {
+            assert!(ctrl.input_controller.has_control());
+            assert!(!ctrl.access.lease.permitted());
+        });
+        assert!(!s.waiting());
+        s.resume(&old);
+        assert_eq!(s.host.keys(KeyCode::KeyV), pastes);
+        old = s.acknowledged(if round == 1 { "DP-manual" } else { "DP-auto" }, Some(&old));
+    }
+    let wire = wire_log::since(0);
+    let copies: Vec<_> = wire
+        .iter()
+        .filter_map(|(_, w)| match w {
+            Wire::Copy { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        wire.iter()
+            .filter(|(_, w)| matches!(w, Wire::Key(KeyCode::KeyA, true)))
+            .count(),
+        2
+    );
+    assert!(
+        !wire
+            .iter()
+            .any(|(_, w)| matches!(w, Wire::Key(KeyCode::KeyA, false)))
+    );
+    assert_eq!(copies, ["DP-short", "DP-same-stream", "DP-manual", "DP-auto"]);
+    assert_eq!(s.host.keys(KeyCode::KeyV), [true, false].repeat(4));
+    assert_eq!(trace.lock().errors, 2);
+    s.host.quiet();
+    std::fs::write(
+        crate::platform::profile_dir().join("recovery-ms"),
+        format!("{} {} {}", timing[0], timing[1], timing[2]),
+    )
+    .unwrap();
+    s.ctrl.update(s.app, |ctrl, _| ctrl.disconnect_host());
+    rt.block_on(server.shutdown());
+}
+
+#[path = "text_policy.rs"]
+mod text_policy;

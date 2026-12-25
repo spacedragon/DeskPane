@@ -257,6 +257,7 @@ pub trait Backend: 'static {
 }
 
 pub struct Player<B: Backend> {
+    devices: bool,
     shared: Arc<Shared>,
     #[cfg(windows)]
     thread: Mutex<Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>>,
@@ -269,7 +270,14 @@ pub struct Player<B: Backend> {
 
 impl<B: Backend> Default for Player<B> {
     fn default() -> Self {
+        Self::with_devices(true)
+    }
+}
+
+impl<B: Backend> Player<B> {
+    pub fn with_devices(devices: bool) -> Self {
         let player = Self {
+            devices,
             shared: Arc::new(Shared {
                 prefs: Mutex::new(Prefs {
                     muted: false,
@@ -293,9 +301,7 @@ impl<B: Backend> Default for Player<B> {
         player.refresh_devices();
         player
     }
-}
 
-impl<B: Backend> Player<B> {
     pub fn prefs(&self, change: impl FnOnce(&mut Prefs)) {
         change(&mut self.shared.prefs.lock());
     }
@@ -344,6 +350,9 @@ impl<B: Backend> Player<B> {
             },
         });
         *self.shared.jitter.lock() = Jitter::new(0.0);
+        if !self.devices {
+            return Ok(());
+        }
         let shared = self.shared.clone();
         let (stop, stopped) = mpsc::channel();
         #[cfg(target_os = "linux")]
@@ -619,6 +628,9 @@ impl<B: Backend> Player<B> {
 
     /// Listing devices can block on drivers, so it never runs on the UI thread.
     pub fn refresh_devices(&self) {
+        if !self.devices {
+            return;
+        }
         let shared = Arc::downgrade(&self.shared);
         let _ = std::thread::Builder::new()
             .name("deskpane-audio-devices".into())

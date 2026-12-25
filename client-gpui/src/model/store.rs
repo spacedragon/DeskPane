@@ -1,4 +1,6 @@
 use deskpane_i18n as tr;
+use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -100,11 +102,14 @@ impl Default for ClientStoreData {
 
 pub struct PairingStore {
     file_path: PathBuf,
+    /// Devices whose clipboard was turned off while saving failed. The file
+    /// still says on until some later save, so no reload may believe it.
+    unsaved_off: Mutex<HashSet<String>>,
 }
 
 impl PairingStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path }
+        Self { file_path, unsaved_off: Mutex::default() }
     }
 
     pub fn default_path() -> PathBuf {
@@ -123,8 +128,10 @@ impl PairingStore {
         match fs::read_to_string(&self.file_path) {
             Ok(content) => match serde_json::from_str::<ClientStoreData>(&content) {
                 Ok(mut parsed) => {
+                    let unsaved_off = self.unsaved_off.lock();
                     for host in &mut parsed.hosts {
                         host.cert_fingerprint = normalize_fingerprint(&host.cert_fingerprint);
+                        host.clipboard_enabled &= !unsaved_off.contains(&host.host_id);
                     }
                     parsed
                 }
@@ -150,25 +157,38 @@ impl PairingStore {
         file.write_all(json.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(&self.file_path).map_err(|e| e.error)?;
+        // Only what this save wrote is settled.
+        self.unsaved_off.lock().retain(|id| {
+            !data.hosts.iter().any(|h| &h.host_id == id && !h.clipboard_enabled)
+        });
         Ok(())
     }
 
     pub fn upsert_host(&self, mut record: PairedHostRecord) -> std::io::Result<ClientStoreData> {
         record.cert_fingerprint = normalize_fingerprint(&record.cert_fingerprint);
         let mut data = self.load();
+        let (id, off) = (record.host_id.clone(), !record.clipboard_enabled);
         if let Some(existing) = data.hosts.iter_mut().find(|h| h.host_id == record.host_id) {
             *existing = record;
         } else {
             data.hosts.push(record);
         }
-        self.save(&data)?;
-        Ok(data)
+        let saved = self.save(&data);
+        let mut unsaved_off = self.unsaved_off.lock();
+        if saved.is_ok() {
+            // Turned on by the user, which `save` cannot tell from an old copy.
+            unsaved_off.remove(&id);
+        } else if off {
+            unsaved_off.insert(id);
+        }
+        saved.map(|()| data)
     }
 
     pub fn remove_host(&self, host_id: &str) -> std::io::Result<ClientStoreData> {
         let mut data = self.load();
         data.hosts.retain(|h| h.host_id != host_id);
         self.save(&data)?;
+        self.unsaved_off.lock().remove(host_id);
         Ok(data)
     }
 

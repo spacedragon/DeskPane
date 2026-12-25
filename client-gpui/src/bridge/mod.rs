@@ -38,7 +38,94 @@ mod headless;
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 use headless as native;
 
-pub use native::{NativeBridge, PixelBuffer, SendablePixelBuffer, display};
+pub use native::{NativeBridge, PixelBuffer, PreparedImage, SendablePixelBuffer, display};
+
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+impl NativeBridge {
+    // Choose before AppController reads preferences or reconciles standby
+    // preview. A test child runs the same library test executable.
+    pub fn new() -> (Self, Arc<SharedBridgeState>, Receiver<()>, Receiver<BridgeEvent>) {
+        Self::with_devices::<{ !cfg!(test) }>()
+    }
+
+    /// Integration tests link the ordinary library. Keep packet decoding and
+    /// frame callbacks, but never discover, watch or open local media devices.
+    pub fn decode_only() -> (Self, Arc<SharedBridgeState>, Receiver<()>, Receiver<BridgeEvent>) {
+        Self::with_devices::<false>()
+    }
+}
+
+/// What the session may do with the local clipboard right now.
+///
+/// While `Off`, the shared controller does not touch the clipboard, and the
+/// platform refuses as well: reads return nothing and writes fail. Entering
+/// `Off` drops everything that was read.
+///
+/// This only governs desktop sync. What the user copies or pastes on this
+/// computer goes through `local_clipboard_read_string` and its counterpart.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardAccess {
+    /// No session, no permission or no control. What is on the clipboard when
+    /// access starts again is the new baseline, never news.
+    #[default]
+    Off,
+    /// Still permitted, but the window lost focus. Where the clipboard stays
+    /// available, sync continues: people switch to another window to paste
+    /// what they just copied. Otherwise a copy made meanwhile must raise the
+    /// change count on return, and an unchanged clipboard must not.
+    Paused,
+    Active,
+}
+
+/// What desktop sync finds when it looks for text at the current change count.
+///
+/// Reading must not hold up the UI thread. Where text arrives asynchronously,
+/// it is `Busy` until it is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardText {
+    /// All of it, unaltered. The shared controller checks the size as well.
+    Text(String),
+    /// Certainly no text that could be shared, such as only an image or
+    /// files, or no access.
+    None,
+    /// Certainly text, but longer than `MAX_CLIPBOARD_TEXT_BYTES` in UTF-8.
+    /// Transferring the rest of it is not necessary. Such a copy raises the
+    /// change count once, like any other.
+    TooLarge,
+    /// Cannot tell yet: another program holds the clipboard, or its owner has
+    /// not answered. The controller asks again at the same change count.
+    ///
+    /// Where the change count moves only after a copy was read, there is
+    /// nothing to ask for yet. Such a platform names the count that the copy
+    /// will have in `clipboard_pending`, from the moment it knows of the copy
+    /// until the count moves. A copy that replaces it gets a higher number.
+    /// Otherwise the previous copy would seem to be the newest one.
+    Busy,
+}
+
+impl ClipboardText {
+    /// For platforms that get the whole text anyway.
+    pub fn from_read(text: Option<String>) -> Self {
+        match text {
+            Some(text) if text.len() > deskpane_protocol::MAX_CLIPBOARD_TEXT_BYTES => Self::TooLarge,
+            Some(text) => Self::Text(text),
+            None => Self::None,
+        }
+    }
+}
+
+/// Something is on the clipboard that could be an image, but reading it failed.
+/// Not the same as no image: the user copied something that has to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unreadable;
+
+/// Bytes taken from the clipboard. Call it on a worker to get the pixels.
+pub type PendingImage = Box<
+    dyn FnOnce() -> Result<
+            deskpane_host::clipboard_image::ClipboardImage,
+            deskpane_host::clipboard_image::ImageError,
+        > + Send,
+>;
 
 pub struct IncomingFrame {
     pub stream_id: u16,

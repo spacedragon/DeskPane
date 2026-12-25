@@ -1,9 +1,11 @@
 pub mod chroma;
 pub mod clipboard;
+pub mod clipboard_owner;
 pub mod display_driver;
 pub mod file_clipboard;
 pub mod frame_rate;
 pub mod input;
+pub mod paste;
 pub(crate) mod last_picture;
 pub mod link;
 pub mod local_host;

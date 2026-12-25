@@ -1161,9 +1161,9 @@ message!(allow_clipboard,
     "允许剪贴板同步",
     "允許同步剪貼簿");
 message!(clipboard_hint,
-    "Plain text only, and only while the other side has control",
-    "仅纯文本，且只在对方控制期间同步",
-    "僅純文字，且只在對方控制期間同步");
+    "Sync text during remote control. Images also require a foreground Host and a compatible client.",
+    "仅在对方控制期间同步文本。同步图片还需使用前台主机和支持图片的客户端。",
+    "僅在對方控制期間同步文字。同步圖片還需使用前景主機和支援圖片的用戶端。");
 message!(no_paired_devices,
     "No paired devices yet",
     "还没有配对的设备",
@@ -1852,14 +1852,18 @@ message!(sync_clipboard,
     "Clipboard sync",
     "剪贴板同步",
     "剪貼簿同步");
+message!(clipboard_sync_not_enabled,
+    "Clipboard sync is still off because the connection is busy. Try again in a moment.",
+    "连接繁忙，剪贴板同步仍处于关闭状态。请稍后重试。",
+    "連線忙碌，剪貼簿同步仍處於關閉狀態。請稍後再試。");
 message!(no_clipboard,
     "Host does not support clipboard sync",
     "主机不支持剪贴板同步",
     "主機不支援剪貼簿同步");
 message!(sync_text,
-    "Sync text between devices",
-    "同步本机和远程设备间的文本",
-    "同步本機和遠端裝置間的文字");
+    "Sync text and, if supported, images. Service mode syncs text only.",
+    "同步文本，双方都支持时也同步图片。服务模式仅同步文本。",
+    "同步文字，雙方都支援時也同步圖片。服務模式僅同步文字。");
 message!(next_connection,
     "Applies on next connection",
     "下次连接这台设备时生效",
@@ -2124,6 +2128,46 @@ message!(copied,
     "Selection copied",
     "已复制选中内容",
     "已複製選取的內容");
+message!(copy_failed,
+    "Could not copy to this computer's clipboard",
+    "无法复制到本机剪贴板",
+    "無法複製到本機剪貼簿");
+message!(copied_text_too_large,
+    "The text you copied is too large to sync. The remote clipboard was not changed.",
+    "复制的文字过大，无法同步。远端剪贴板未更改。",
+    "複製的文字過大，無法同步。遠端剪貼簿未變更。");
+message!(copied_image_too_large,
+    "The image you copied is too large to sync. The remote clipboard was not changed.",
+    "复制的图片过大，无法同步。远端剪贴板未更改。",
+    "複製的圖片過大，無法同步。遠端剪貼簿未變更。");
+message!(paste_image_too_large,
+    "Not pasted: the image you copied is too large to sync. Copy a smaller part of it, or use Paste in the remote app's menu for what is on the remote clipboard.",
+    "未粘贴：复制的图片过大，无法同步。请复制较小的部分；如需粘贴远端剪贴板中的内容，请使用远端应用菜单中的“粘贴”。",
+    "未貼上：複製的圖片過大，無法同步。請複製較小的部分；如需貼上遠端剪貼簿中的內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_text_too_large,
+    "Not pasted: the text you copied is too large to sync. Copy less text, or use Paste in the remote app's menu for what is on the remote clipboard.",
+    "未粘贴：复制的文字过大，无法同步。请减少复制的内容；如需粘贴远端剪贴板中的内容，请使用远端应用菜单中的“粘贴”。",
+    "未貼上：複製的文字過大，無法同步。請減少複製的內容；如需貼上遠端剪貼簿中的內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_not_delivered,
+    "Paste canceled. Copy again to retry, or use Paste in the remote app's menu for what's on the remote clipboard.",
+    "粘贴已取消。请重新复制后重试。如需粘贴远端剪贴板中的现有内容，请使用远端应用菜单中的“粘贴”。",
+    "貼上已取消。請重新複製後再試。如需貼上遠端剪貼簿中的現有內容，請使用遠端應用程式選單中的「貼上」。");
+message!(paste_delivery_unconfirmed,
+    "Paste canceled. Delivery to the remote clipboard is unconfirmed.",
+    "粘贴已取消。尚未确认复制的内容是否已送达远端剪贴板。",
+    "貼上已取消。尚未確認複製的內容是否已送達遠端剪貼簿。");
+message!(paste_text_stopped,
+    "Not pasted: text sync has stopped and resumes after you reconnect. To paste what is already on the remote clipboard, press the paste shortcut again.",
+    "未粘贴：文字同步已停止，重新连接后恢复。如需粘贴远端剪贴板中的已有内容，请再按一次粘贴快捷键。",
+    "未貼上：文字同步已停止，重新連線後恢復。如需貼上遠端剪貼簿中的現有內容，請再按一次貼上快速鍵。");
+message!(paste_waiting,
+    "Sending what you copied. It will be pasted when it arrives.",
+    "正在发送复制的内容，送达后会自动粘贴。",
+    "正在傳送複製的內容，送達後會自動貼上。");
+message!(paste_overtaken,
+    "Not pasted, because you pressed another key or clicked before the copied content arrived. Paste again.",
+    "未粘贴：复制的内容送达前，您按了其他键或点击了鼠标。请重新粘贴。",
+    "未貼上：複製的內容送達前，您按了其他按鍵或點按了滑鼠。請重新貼上。");
 message!(select_first,
     "Drag to select text first",
     "请先拖动鼠标选择要复制的内容",
@@ -3930,6 +3974,10 @@ message!(ft_clipboard_failed,
     "Could not put the received files on the clipboard.",
     "无法将接收的文件放入剪贴板。",
     "無法將接收的檔案放入剪貼簿。");
+message!(ft_clipboard_ended,
+    "Copied files are no longer being transferred, because the clipboard changed or another session uses it. Copy them again.",
+    "已停止传输复制的文件：剪贴板内容已变化，或正由另一个会话使用。请重新复制。",
+    "已停止傳輸複製的檔案：剪貼簿內容已變更，或正由另一個工作階段使用。請重新複製。");
 message!(ft_clipboard_ready,
     "Remote files fetched and ready to paste locally.",
     "远端文件已拉取并写入本地剪贴板，可直接粘贴。",

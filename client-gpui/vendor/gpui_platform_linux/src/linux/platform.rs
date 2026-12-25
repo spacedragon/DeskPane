@@ -283,6 +283,30 @@ async fn listen_for_system_power_events(
     Ok(())
 }
 
+// DeskPane local actions use the UI thread's existing display and input
+// serial. Never open a background data-control connection for these actions.
+thread_local! {
+    static LOCAL_DISPLAY: RefCell<std::rc::Weak<RefCell<DisplayConnection>>> =
+        const { RefCell::new(std::rc::Weak::new()) };
+}
+
+/// Read plain text for an explicit paste in a local window.
+pub fn local_clipboard_text() -> Option<String> {
+    let display = LOCAL_DISPLAY.with(|slot| slot.borrow().upgrade())?;
+    display.try_borrow().ok()?.local_clipboard_text()
+}
+
+/// Submit a user-initiated copy using the current display's permissions.
+pub fn copy_local_text(text: &str) -> bool {
+    LOCAL_DISPLAY
+        .with(|slot| slot.borrow().upgrade())
+        .is_some_and(|display| {
+            display.try_borrow().is_ok_and(|connection| {
+                connection.write_to_clipboard(ClipboardItem::new_string(text.to_owned()))
+            })
+        })
+}
+
 /// GPUI's platform for Linux and FreeBSD.
 ///
 /// One event loop serves the whole process. The foreground executor and power listener are
@@ -293,7 +317,7 @@ pub(crate) struct LinuxPlatform {
     /// The event loop, until `run` takes it.
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
-    connection: RefCell<DisplayConnection>,
+    connection: Rc<RefCell<DisplayConnection>>,
     allowed_modes: WindowingModes,
     /// The mode to start in, applied when `run` starts. Windowed in the process's own
     /// environment when unset.
@@ -338,7 +362,9 @@ impl LinuxPlatform {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            connection: Rc::new(RefCell::new(DisplayConnection::Headless(
+                HeadlessConnection::new(),
+            ))),
             allowed_modes,
             initial_windowing: RefCell::new(None),
             startup_environment: RefCell::new(Some(startup)),
@@ -660,6 +686,7 @@ impl Platform for LinuxPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         self.connect_initially();
+        LOCAL_DISPLAY.with(|slot| slot.replace(Rc::downgrade(&self.connection)));
         on_finish_launching();
 
         let mut event_loop = self
@@ -1170,7 +1197,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_clipboard(item)
+        self.connection.borrow().write_to_clipboard(item);
     }
 
     fn read_from_primary(&self) -> Option<ClipboardItem> {

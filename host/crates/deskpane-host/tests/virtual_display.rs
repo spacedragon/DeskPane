@@ -119,7 +119,7 @@ async fn request_as(client: &mut DuplexStream, mode: Option<DisplayMode>, layout
 }
 
 async fn take_control(client: &mut DuplexStream) {
-    send(client, MessageBody::ControlState(ControlState { active: true, reason: "ready".into() })).await;
+    send(client, MessageBody::ControlState(ControlState { text_control_epoch: None, active: true, reason: "ready".into() })).await;
 }
 
 #[tokio::test]
@@ -293,7 +293,7 @@ async fn waiting_requests_are_void_once_control_ends() {
     for mode in [DisplayMode::new(1920, 1080, 60), DisplayMode::new(2560, 1440, 120)] {
         request(&mut client, Some(mode)).await;
     }
-    send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: "paused".into() })).await;
+    send(&mut client, MessageBody::ControlState(ControlState { text_control_epoch: None, active: false, reason: "paused".into() })).await;
     // Whatever had not run yet is refused; nothing runs afterwards.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let toggles = host.mock.state().toggles.len();
@@ -476,7 +476,7 @@ async fn a_display_change_or_a_stopped_picture_does_not_keep_the_visitor_from_re
         next(&mut client, |b| matches!(b, MessageBody::ControlState(c) if !c.active && c.reason == "display_changed")).await;
         if lost_picture {
             // The client restarts its picture and says so.
-            send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: "signal_lost".into() })).await;
+            send(&mut client, MessageBody::ControlState(ControlState { text_control_epoch: None, active: false, reason: "signal_lost".into() })).await;
         }
         request(&mut client, None).await;
         let s = status(&mut client, |s| matches!(s.state, VirtualDisplayState::Off | VirtualDisplayState::Failed)).await;
@@ -494,7 +494,7 @@ async fn without_control_the_display_cannot_be_removed_whatever_the_picture_does
     status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
     // The visitor only watches now. A picture that stops changes nothing.
     for reason in ["user_toggle", "signal_lost"] {
-        send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: reason.into() })).await;
+        send(&mut client, MessageBody::ControlState(ControlState { text_control_epoch: None, active: false, reason: reason.into() })).await;
         request(&mut client, None).await;
         let s = status(&mut client, |s| matches!(s.state, VirtualDisplayState::Off | VirtualDisplayState::Failed)).await;
         assert_eq!(s.reason.as_deref(), Some(reason::CONTROLLER_ONLY));
@@ -517,7 +517,7 @@ async fn losing_control_still_stops_restoring_the_mode() {
     let mode = DisplayMode::new(3440, 1440, 100);
     request(&mut client, Some(mode)).await;
     status(&mut client, |s| s.state == VirtualDisplayState::Active).await;
-    send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: "paused".into() })).await;
+    send(&mut client, MessageBody::ControlState(ControlState { text_control_epoch: None, active: false, reason: "paused".into() })).await;
     // Give the session time to handle the message, then provoke a reset.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let sets = host.mock.state().mode_sets.len();
@@ -601,7 +601,7 @@ async fn a_host_left_without_any_display_takes_the_next_visitor() {
 
 /// What the client sends when it takes control before there is a picture.
 async fn await_picture(client: &mut DuplexStream) {
-    send(client, MessageBody::ControlState(ControlState { active: false, reason: "awaiting_picture".into() })).await;
+    send(client, MessageBody::ControlState(ControlState { text_control_epoch: None, active: false, reason: "awaiting_picture".into() })).await;
 }
 
 /// Everything the Host says about the display within a moment.
@@ -709,7 +709,7 @@ async fn a_watching_visitor_neither_learns_of_it_nor_wakes_or_starts_anything() 
     unplug(&host);
     let (mut client, _task) = connect(&host, true).await;
     for reason in ["user_toggle", "signal_lost"] {
-        send(&mut client, MessageBody::ControlState(ControlState { active: false, reason: reason.into() })).await;
+        send(&mut client, MessageBody::ControlState(ControlState { text_control_epoch: None, active: false, reason: reason.into() })).await;
     }
     assert!(said(&mut client).await.iter().all(|s| !s.alone));
     request(&mut client, Some(DisplayMode::new(1920, 1080, 60))).await;
