@@ -23,6 +23,7 @@ use crate::session::HostRuntime;
 use crate::video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider};
 
 mod always;
+pub use always::identity_entry;
 pub mod clipboard;
 pub(crate) mod image;
 mod resume;
@@ -68,6 +69,11 @@ impl HostRuntime {
         clipboard: bool,
     ) -> Result<(), String> {
         self.check_share(client)?;
+        // Consent that the user has withdrawn must not count here either.
+        OnDemand::for_granted(&self.store)
+            .map_err(|_| "cannot lock private portal storage; check permissions and other Hosts")?
+            .finish_withdrawal(self)
+            .await?;
         let mut command = helper();
         if input {
             command.arg("input");

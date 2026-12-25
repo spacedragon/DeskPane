@@ -65,6 +65,23 @@ pub struct DesktopSharing {
     /// Whether KDE shares without asking again. None if that is not offered.
     #[serde(default)]
     pub always: Option<bool>,
+    /// Why KDE cannot be told to share without asking.
+    #[serde(default)]
+    pub unidentified: Option<Unidentified>,
+    /// The user wants to be asked again, but not every earlier consent is
+    /// removed yet. Nothing is shared until it is.
+    #[serde(default)]
+    pub withdrawing: bool,
+}
+
+/// Why the portal does not know this application by its identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unidentified {
+    /// It does not accept the desktop entry of the identity.
+    Refused,
+    /// It is too old to be told.
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

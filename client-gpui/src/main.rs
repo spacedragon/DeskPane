@@ -168,7 +168,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             deskpane_gpui::ui::dock::install(&controller, cx);
             let local_control = std::sync::Arc::new(LocalHostControl::default());
-            let local_host = cx.new(|cx| LocalHostPanel::new(local_control.clone(), cx));
+            let local_host = cx.new(|cx| LocalHostPanel::new(local_control.clone(), updated, cx));
 
             #[cfg(target_os = "linux")]
             let linux_window_state = deskpane_gpui::platform::tray::MainWindowTrayState::default();

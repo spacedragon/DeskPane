@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 
 use deskpane_host::local::{
     DesktopSharing, Device, DisconnectTarget, Request, SharingFailure, SharingUnavailable, Snapshot,
+    Unidentified,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -64,16 +65,8 @@ impl Action {
             Self::Request(make, id) => control.request(make(id)),
             Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
-            Self::StartApplication => {
-                control.start_application()?;
-                control.remember(true);
-                Ok(())
-            }
-            Self::StopApplication => {
-                control.remember(false);
-                control.stop_application();
-                Ok(())
-            }
+            Self::StartApplication => control.turn_on(),
+            Self::StopApplication => control.turn_off(),
             Self::InstallDisplayDriver | Self::ReuseDisplayDriver | Self::RepairDisplayDriver => Ok(()),
         }
     }
@@ -90,6 +83,8 @@ struct Confirm {
 pub enum LocalHostEvent {
     /// A visitor just took control of this computer.
     Controlled(String),
+    /// Remote access was on but could not be turned on again.
+    NotRestored(String),
 }
 
 pub struct LocalHostPanel {
@@ -115,7 +110,8 @@ pub struct LocalHostPanel {
 impl EventEmitter<LocalHostEvent> for LocalHostPanel {}
 
 impl LocalHostPanel {
-    pub fn new(control: Arc<LocalHostControl>, cx: &mut Context<Self>) -> Self {
+    /// `updated` is the first start after an update.
+    pub fn new(control: Arc<LocalHostControl>, updated: bool, cx: &mut Context<Self>) -> Self {
         let poll = {
             let control = control.clone();
             cx.spawn(async move |this, cx| {
@@ -165,10 +161,13 @@ impl LocalHostPanel {
         if restoring {
             let control = control.clone();
             cx.spawn(async move |this, cx| {
-                let result = cx.background_spawn(async move { control.restore() }).await;
+                let result = cx.background_spawn(async move { control.restore(updated) }).await;
                 let _ = this.update(cx, |this, cx| {
                     this.busy = false;
                     this.error = result.err().map(|e| e.to_string());
+                    if let Some(error) = &this.error {
+                        cx.emit(LocalHostEvent::NotRestored(error.clone()));
+                    }
                     cx.notify();
                 });
             })
@@ -738,6 +737,11 @@ impl LocalHostPanel {
     fn render_sharing(&self, s: &Snapshot, sharing: DesktopSharing, cx: &mut Context<Self>) -> Div {
         // Whatever the state, a permission that was given can be withdrawn.
         let button = match sharing.always {
+            _ if sharing.withdrawing => {
+                Some(self.button("local-ask-kde-again", tr::retry(), cx, |this, cx| {
+                    this.run(Action::plain(|_| Request::AskToShareDesktop {}), cx)
+                }))
+            }
             Some(true) => Some(self.button("local-ask-kde", tr::ask_to_share(), cx, |this, cx| {
                 this.ask(
                     Confirm {
@@ -1562,6 +1566,7 @@ fn sharing_card(s: &Snapshot, sharing: DesktopSharing) -> Div {
         }
         .to_owned(),
         _ if s.iroh.is_none() => tr::sharing_without_network_video().into(),
+        _ if sharing.withdrawing => tr::sharing_withdrawing().into(),
         _ if sharing.waiting => {
             let name = s.controller.as_deref().filter(|name| !name.is_empty());
             tr::sharing_waiting(name.unwrap_or(tr::paired_device()))
@@ -1586,6 +1591,20 @@ fn sharing_card(s: &Snapshot, sharing: DesktopSharing) -> Div {
             },
             |card| card.child(muted(tr::sharing_terminals_work())),
         )
+        .children(sharing.unidentified.map(|reason| muted(unidentified(reason))))
+}
+
+/// Why **Always allow** is missing and what helps.
+fn unidentified(reason: Unidentified) -> String {
+    #[cfg(target_os = "linux")]
+    let entry = deskpane_host::linux::identity_entry();
+    #[cfg(not(target_os = "linux"))]
+    let entry: Option<(std::path::PathBuf, bool)> = None;
+    match (reason, entry) {
+        (Unidentified::Refused, Some((file, true))) => tr::kde_entry_refused(file.display()),
+        (Unidentified::Refused, Some((file, false))) => tr::kde_entry_missing(file.display()),
+        _ => tr::kde_portal_too_old().into(),
+    }
 }
 
 fn card(title: &'static str) -> Div {

@@ -649,6 +649,11 @@ async fn isolated_kde_consent() {
         store().save_state(rt.state.get_mut()).unwrap();
         deskpane_iroh::load_secret(&store().dir().join("host_iroh.key")).unwrap();
     }
+    // The entry of the user names a program that is gone, as after an update.
+    let theirs = home.join(".local/share/applications/deskpane.desktop");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    let broken = "[Desktop Entry]\nType=Application\nName=Mine\nExec=/gone/deskpane\n";
+    std::fs::write(&theirs, broken).unwrap();
     always::provide_identity();
     // A new Host each time, as after a restart of the application.
     let host = || {
@@ -700,7 +705,7 @@ async fn isolated_kde_consent() {
         // that fails before the portal has seen it.
         let rt = host();
         let policy = rt.on_demand.as_ref().unwrap();
-        assert_eq!(policy.ask_kde("deny").await, Ok(Some(false)));
+        assert_eq!(policy.ask_kde("deny").await.unwrap().always, Some(false));
         assert_eq!(consent(), 1);
         let mut broken = host_with(rt, || Command::new("/nonexistent"));
         assert!(broken.on_demand.as_ref().unwrap().request(&broken, &hello).await.is_err());
@@ -710,11 +715,15 @@ async fn isolated_kde_consent() {
         return;
     }
     // Each way on its own, first the consent that was saved before the restart.
-    let kde = async |action| host().on_demand.as_ref().unwrap().ask_kde(action).await;
-    assert_eq!(kde("status").await, Ok(Some(true)));
-    assert_eq!(kde("deny").await, Ok(Some(false)));
+    let kde = async |action| {
+        let rt = host();
+        let answer = rt.on_demand.as_ref().unwrap().ask_kde(action).await;
+        answer.unwrap().always
+    };
+    assert_eq!(kde("status").await, Some(true));
+    assert_eq!(kde("deny").await, Some(false));
     assert!(opens(host()).await, "saved consent was lost in the restart");
-    assert_eq!(kde("allow").await, Ok(Some(true)));
+    assert_eq!(kde("allow").await, Some(true));
     for entry in std::fs::read_dir(home.join("state/portal")).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
@@ -729,6 +738,7 @@ async fn isolated_kde_consent() {
     host().set_portal_always(false).await.unwrap();
     assert_eq!(consent(), 0);
     assert!(!opens(host()).await, "opened after the consent was withdrawn");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), broken);
 }
 
 fn host_with(mut rt: HostRuntime, helper: fn() -> Command) -> HostRuntime {

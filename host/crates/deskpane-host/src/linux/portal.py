@@ -19,7 +19,7 @@ CAST = 'org.freedesktop.portal.ScreenCast'
 REMOTE = 'org.freedesktop.portal.RemoteDesktop'
 REGISTRY = 'org.freedesktop.host.portal.Registry'
 # The name of the desktop entry and of the window.
-APP = 'deskpane'
+APP = 'io.github.spacedragon.DeskPane'
 V = GLib.Variant
 
 

@@ -345,7 +345,23 @@ impl MainWindowView {
         let host_sub = cx.subscribe_in(
             &local_host,
             window,
-            |this, _, LocalHostEvent::Controlled(name), window, cx| {
+            |this, _, event, window, cx| {
+                let name = match event {
+                    LocalHostEvent::Controlled(name) => name,
+                    LocalHostEvent::NotRestored(error) => {
+                        let text = tr::remote_access_not_restored(error);
+                        let session = this.controller.update(cx, |ctrl, _| {
+                            ctrl.push_notice(NoticeLevel::Warning, text);
+                            ctrl.is_session_open()
+                        });
+                        // The page says why. A list behind a bell is easy to miss.
+                        if !session {
+                            this.nav = SidebarNav::LocalHost;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
                 let outgoing = this.controller.update(cx, |ctrl, cx| {
                     ctrl.push_session_toast(NoticeLevel::Warning, tr::control_started(name));
                     cx.notify();

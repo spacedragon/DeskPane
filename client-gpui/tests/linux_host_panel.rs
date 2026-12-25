@@ -68,18 +68,56 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
     });
     assert!(host.start_application().is_err());
     // The next start turns remote access on again, but only after a choice.
-    let next = LocalHostControl::default();
-    assert!(!next.remembered());
-    next.remember(true);
+    let marker = profile.path().join("remote_access_on");
+    std::fs::remove_file(&marker).unwrap();
+    let started = |restore: bool| {
+        let next = LocalHostControl::default();
+        if restore {
+            assert!(next.remembered());
+            next.restore(false).unwrap();
+        } else {
+            assert!(!next.remembered());
+            next.turn_on().unwrap();
+        }
+        next
+    };
+    let next = started(false);
     assert!(next.remembered());
-    next.restore().unwrap();
+    next.close_panel();
+    let next = started(true);
     assert_eq!(next.status().owner, HostOwner::Application(true));
     assert_eq!(next.status().snapshot.unwrap().devices.len(), 1);
     next.close_panel();
     assert!(next.remembered(), "quitting is no choice");
-    next.remember(false);
-    next.remember(false);
+    // Pausing and stopping are.
+    let next = started(true);
+    next.request(Request::Pause {}).unwrap();
     assert!(!next.remembered());
+    next.request(Request::Resume {}).unwrap();
+    assert!(next.remembered());
+    next.request(Request::Pause {}).unwrap();
+    next.close_panel();
+    // Turning it on means on, although it was paused.
+    let next = started(false);
+    assert!(next.status().snapshot.unwrap().enabled);
+    next.turn_off().unwrap();
+    next.turn_off().unwrap();
+    assert!(!next.remembered());
+    // Paused elsewhere. The Host must not keep the port and the directory.
+    let next = started(false);
+    next.request(Request::Pause {}).unwrap();
+    next.close_panel();
+    std::fs::write(&marker, "").unwrap();
+    let next = started(true);
+    assert_eq!(next.status().owner, HostOwner::Application(false));
+    assert!(!next.remembered());
+    // A choice that cannot be saved is not silently lost, but still holds now.
+    let next = started(false);
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    assert!(next.turn_off().is_err());
+    assert_eq!(next.status().owner, HostOwner::Application(false));
+    std::fs::remove_dir(&marker).unwrap();
     // Deterministically close after the Host worker exists but before
     // binding any listener. A generic startup error must not pass this test.
     let (closed, receiver) = tokio::sync::watch::channel(false);

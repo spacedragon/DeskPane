@@ -160,6 +160,16 @@ impl LocalHostControl {
     pub fn request(&self, request: Request) -> io::Result<()> {
         let owner = self.owner();
         match route(owner, &request) {
+            // Pausing says as much as turning it off: stay off after a restart.
+            Route::Direct if matches!(request, Request::Pause {}) => {
+                let saved = self.remember(false);
+                self.direct(owner, request)?;
+                saved
+            }
+            Route::Direct if matches!(request, Request::Resume {}) => {
+                self.direct(owner, request)?;
+                self.remember(true)
+            }
             Route::Direct => self.direct(owner, request).map(drop),
             Route::Elevate(role) => elevate(&role),
             Route::Refuse => Err(io::Error::other(tr::local_host_not_running())),
@@ -289,37 +299,58 @@ impl LocalHostControl {
     }
 
     /// Only for a choice of the user. Quitting is none.
-    pub fn remember(&self, on: bool) {
+    fn remember(&self, on: bool) -> io::Result<()> {
         if !cfg!(target_os = "linux") {
-            return;
+            return Ok(());
         }
+        let marker = Self::marker();
+        // The Host may keep its state elsewhere, so nothing created this yet.
         let saved = if on {
-            std::fs::write(Self::marker(), "")
+            deskpane_iroh::private_dir(&super::profile_dir())
+                .and_then(|()| std::fs::write(marker, ""))
         } else {
-            std::fs::remove_file(Self::marker())
-        };
-        match saved {
-            Err(e) if on || e.kind() != io::ErrorKind::NotFound => {
-                tracing::warn!("cannot remember the state of remote access: {e}")
+            match std::fs::remove_file(marker) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
             }
-            _ => (),
-        }
+        };
+        saved.map_err(|e| {
+            tracing::warn!("cannot remember the state of remote access: {e}");
+            io::Error::other(tr::remote_access_not_saved())
+        })
     }
 
-    /// After an update the previous version still runs for a moment.
-    pub fn restore(&self) -> io::Result<()> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            match self.start_application() {
-                Err(e)
-                    if e.kind() == io::ErrorKind::AddrInUse
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                result => return result,
-            }
+    /// The user turns remote access on, also if it was paused before.
+    pub fn turn_on(&self) -> io::Result<()> {
+        self.start_application()?;
+        if cfg!(target_os = "linux") {
+            self.direct(self.owner(), Request::Resume {})?;
         }
+        self.remember(true)
+    }
+
+    /// The user turns remote access off. Sessions end whatever can be saved.
+    pub fn turn_off(&self) -> io::Result<()> {
+        let saved = self.remember(false);
+        self.stop_application();
+        saved
+    }
+
+    /// Turns remote access on as the user left it. Tries once: another program
+    /// that holds the port does not give it up by itself. Only `updated`, the
+    /// first start after an update, waits for the previous version to quit.
+    pub fn restore(&self, updated: bool) -> io::Result<()> {
+        if updated {
+            wait_for_port(listen_addr(), std::time::Duration::from_secs(20));
+        }
+        self.start_application()?;
+        let paused = |s: Snapshot| !s.enabled;
+        if self.status().snapshot.is_some_and(paused) {
+            // Paused elsewhere, for example on the command line. A paused Host
+            // must not hold the port and the state directory.
+            return self.turn_off();
+        }
+        Ok(())
     }
 
     /// Retire this panel permanently, including starts already in progress.
@@ -398,15 +429,30 @@ fn elevate(_role: &str) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+fn listen_addr() -> std::net::SocketAddr {
+    if deskpane_iroh::loopback_only() {
+        ([127, 0, 0, 1], 0).into()
+    } else {
+        ([0, 0, 0, 0], deskpane_iroh::DEFAULT_QUIC_PORT).into()
+    }
+}
+
+/// Only looks at the port. Starting a whole Host would disturb the one that
+/// still runs.
+fn wait_for_port(addr: std::net::SocketAddr, limit: std::time::Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < deadline
+        && matches!(std::net::TcpListener::bind(addr), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 fn open(
     closed: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<(ForegroundHost, Option<Earlier>)> {
     use deskpane_host::local::ForegroundOptions;
-    let listen = if deskpane_iroh::loopback_only() {
-        ([127, 0, 0, 1], 0).into()
-    } else {
-        ([0, 0, 0, 0], deskpane_iroh::DEFAULT_QUIC_PORT).into()
-    };
+    let listen = listen_addr();
     #[cfg(target_os = "linux")]
     let (dir, earlier) = host_dir(
         LocalHostControl::isolated().then(super::profile_dir),
@@ -569,6 +615,24 @@ mod tests {
                 assert_eq!(left.unknown_to(&snapshot), None);
             }
         }
+    }
+
+    #[test]
+    fn an_update_waits_for_the_port_but_not_forever() {
+        use std::time::{Duration, Instant};
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        let start = Instant::now();
+        wait_for_port(addr, Duration::from_millis(300));
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        let previous = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let start = Instant::now();
+        wait_for_port(addr, Duration::from_secs(20));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        previous.join().unwrap();
     }
 
     #[test]

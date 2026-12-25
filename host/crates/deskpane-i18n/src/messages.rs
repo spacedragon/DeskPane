@@ -3265,9 +3265,37 @@ message!(ask_to_share_question,
     "恢复 KDE 询问？",
     "恢復 KDE 詢問？");
 message!(ask_to_share_detail,
-    "A running desktop session ends now. KDE asks for your consent the next time a device connects.",
-    "正在进行的桌面会话会立即断开。下次有设备连接时，KDE 会重新请你确认。",
-    "進行中的桌面工作階段會立即中斷。下次有裝置連線時，KDE 會重新請你確認。");
+    "A running desktop session ends now and the saved approvals of all devices are removed. KDE asks for your consent the next time a device connects.",
+    "正在进行的桌面会话会立即断开，所有设备已保存的批准都会清除。下次有设备连接时，KDE 会重新请你确认。",
+    "進行中的桌面工作階段會立即中斷，所有裝置已儲存的核准都會清除。下次有裝置連線時，KDE 會重新請你確認。");
+message!(withdrawal_unfinished,
+    "Not every saved approval could be removed. Try again.",
+    "已保存的批准没有全部清除，请重试。",
+    "已儲存的核准沒有全部清除，請再試一次。");
+message!(sharing_withdrawing,
+    "Not every saved approval is removed yet. Until then no device can open the desktop. DeskPane keeps trying.",
+    "已保存的批准还没有全部清除。清除完成前，任何设备都不能打开桌面。DeskPane 会继续重试。",
+    "已儲存的核准還沒有全部清除。清除完成前，任何裝置都不能開啟桌面。DeskPane 會繼續重試。");
+message!(kde_entry_refused(file: Display),
+    "KDE does not recognize DeskPane, so it cannot be told to always allow sharing. Rename or remove {file}, then turn remote access off and on again.",
+    "KDE 无法识别 DeskPane，因此不能设置始终允许。请重命名或删除 {file}，然后停止本机被控并重新开启。",
+    "KDE 無法識別 DeskPane，因此不能設定一律允許。請重新命名或刪除 {file}，然後停止本機受控並重新開啟。");
+message!(kde_entry_missing(file: Display),
+    "KDE does not recognize DeskPane, because {file} could not be created. Allow DeskPane to write there, then turn remote access off and on again.",
+    "无法创建 {file}，因此 KDE 不能识别 DeskPane。请允许 DeskPane 写入该位置，然后停止本机被控并重新开启。",
+    "無法建立 {file}，因此 KDE 不能識別 DeskPane。請允許 DeskPane 寫入該位置，然後停止本機受控並重新開啟。");
+message!(kde_portal_too_old,
+    "The desktop portal of this system is too old for Always allow, so KDE may ask each time. A system update can change that.",
+    "本机的桌面门户版本过旧，不支持“始终允许”，KDE 可能每次都会询问。更新系统后可能会支持。",
+    "本機的桌面入口版本過舊，不支援「一律允許」，KDE 可能每次都會詢問。更新系統後可能會支援。");
+message!(remote_access_not_restored(reason: Display),
+    "Remote access was on but could not be turned on again. {reason}",
+    "本机被控上次是开启的，但这次没能自动恢复。{reason}",
+    "本機受控上次是開啟的，但這次沒能自動恢復。{reason}");
+message!(remote_access_not_saved,
+    "DeskPane could not save whether remote access is on. Check the setting again after a restart.",
+    "DeskPane 无法保存本机被控的开关状态。重启后请再检查一次。",
+    "DeskPane 無法儲存本機受控的開關狀態。重新啟動後請再檢查一次。");
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",

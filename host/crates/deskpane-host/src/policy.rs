@@ -485,6 +485,24 @@ impl HostRuntime {
     /// Runs for as long as the Host listens. New connections read the saved
     /// state themselves. This ends the ones that are already open.
     pub(crate) async fn watch_state(&self) {
+        // On its own, because the desktop portal can take seconds to answer.
+        #[cfg(target_os = "linux")]
+        tokio::join!(self.watch_policy(), self.watch_withdrawal());
+        #[cfg(not(target_os = "linux"))]
+        self.watch_policy().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn watch_withdrawal(&self) {
+        loop {
+            if let Err(e) = self.finish_withdrawal().await {
+                tracing::warn!("consent is not withdrawn completely yet: {e}");
+            }
+            tokio::time::sleep(SWEEP_RETRY).await;
+        }
+    }
+
+    async fn watch_policy(&self) {
         let mut failing = false;
         let mut seen = None;
         #[cfg(target_os = "linux")]

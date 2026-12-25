@@ -17,6 +17,8 @@ always = helper.with_name('always.py')
 module = runpy.run_path(str(helper))
 Portal, V, ROOT, BUS, CAST, REMOTE, REGISTRY = [
     module[k] for k in ('Portal', 'V', 'ROOT', 'BUS', 'CAST', 'REMOTE', 'REGISTRY')]
+# Never the name of an entry that belongs to the user.
+APP = 'io.github.spacedragon.DeskPane'
 
 
 def method(name, args, reply='o'):
@@ -129,21 +131,24 @@ def check_always(permissions, offer):
         return json.loads(child.stdout)
 
     entry = ('kde-authorized', 'remote-desktop')
-    asking = {'supported': True, 'allowed': False}
+    asking = {'identity': 'registered', 'allowed': False}
     assert run('status') == asking and run('deny') == asking and not permissions
     # A permission of all unidentified programs or of another one is not ours.
     others = {'': ['yes'], 'other': ['yes']}
     permissions[entry] = dict(others)
     assert run('status') == asking
-    assert run('allow') == run('status') == {'supported': True, 'allowed': True}
-    assert permissions == {entry: {**others, 'deskpane': ['yes']}}
+    assert run('allow') == run('status') == {'identity': 'registered', 'allowed': True}
+    assert permissions == {entry: {**others, APP: ['yes']}}
     # Without the identity it can only be withdrawn.
-    offer(False)
-    assert run('status') == {'supported': False, 'allowed': True}
-    assert run('deny') == {'supported': False, 'allowed': False}
-    assert run('allow') == {'supported': False, 'allowed': False}
-    assert permissions == {entry: others}
-    offer(True)
+    for error, reason in [('org.freedesktop.portal.Error.InvalidArgument', 'refused'),
+                          ('org.freedesktop.DBus.Error.UnknownMethod', 'unsupported')]:
+        permissions[entry][APP] = ['yes']
+        offer(error)
+        assert run('status') == {'identity': reason, 'allowed': True}
+        assert run('deny') == {'identity': reason, 'allowed': False}
+        assert run('allow') == {'identity': reason, 'allowed': False}
+        assert permissions == {entry: others}
+    offer(None)
 
 
 def check(home):
@@ -161,20 +166,20 @@ def check(home):
     versions = {CAST: 4, REMOTE: 2}
     replacement = None
     registered = []
-    registry = True
+    registry = None
 
-    def offer(supported):
+    def offer(error):
         nonlocal registry
-        registry = supported
+        registry = error
 
     def call(connection, sender, path, interface, name, params, invocation):
         args = params.unpack()
         if name == 'Register':
             registered.append((sender, len(calls), args))
-            if registry:
+            if registry is None:
                 invocation.return_value(None)
             else:
-                invocation.return_dbus_error('org.freedesktop.portal.Error.InvalidArgument', '')
+                invocation.return_dbus_error(registry, '')
             return
         calls.append((name, args))
         if name.startswith('Notify'):
@@ -230,7 +235,7 @@ def check(home):
     try:
         grant = Portal(True)
         # Before anything else, or the portal has already chosen an identity.
-        assert [entry[1:] for entry in registered] == [(0, ('deskpane', {}))]
+        assert [entry[1:] for entry in registered] == [(0, (APP, {}))]
         check_lock_observer(grant)
         assert grant.size == (1280, 800) and grant.input
         assert [name for name, _ in calls] == ['CreateSession', 'SelectDevices', 'SelectSources', 'Start']
@@ -264,9 +269,9 @@ def check(home):
                        for name, args in calls if name.startswith('Select'))
             versions[interface] += 1
         # Portals without the registry or the desktop entry still share.
-        registry = False
+        registry = 'org.freedesktop.DBus.Error.UnknownMethod'
         assert Portal(True).input
-        registry = True
+        registry = None
         reply_devices = 1
         assert Portal(True, True).replacement is None
         reply_devices = 3

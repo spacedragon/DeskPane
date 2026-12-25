@@ -24,8 +24,12 @@ pub(crate) struct OnDemand {
     asking: Mutex<Option<String>>,
     failure: Mutex<Option<SharingFailure>>,
     active: Mutex<Option<Arc<Portal>>>,
-    /// Whether KDE shares without asking, as last seen. None if not offered.
-    always: Arc<Mutex<Option<bool>>>,
+    /// Whether KDE shares without asking, as last seen.
+    always: Arc<Mutex<always::Answer>>,
+    /// One question to KDE at a time, so that no answer is outdated.
+    kde_turn: Arc<tokio::sync::Mutex<()>>,
+    /// The user wants to be asked again, but not every consent is removed yet.
+    withdrawing: AtomicBool,
     /// Replaces the portal helper. Tests never touch the real desktop.
     #[cfg(test)]
     pub(super) helper: fn() -> Command,
@@ -62,6 +66,36 @@ struct Saved {
 
 fn filename(dir: &Path, client: &str) -> PathBuf {
     dir.join("portal").join(sha256_hex(client.as_bytes()))
+}
+
+/// Exists while the user wants to be asked again but consent may be left over.
+/// Beside the directory of the records, since that may be what cannot be written.
+fn withdrawal(store: &HostStore) -> PathBuf {
+    store.dir().join("portal_withdrawal")
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+fn is_record(name: &std::ffi::OsStr) -> bool {
+    name.len() == 64 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Removes the consent of every device, paired or not. Goes on after an error,
+/// so that as little as possible is left. The caller holds the pairing lock.
+fn remove_all(store: &HostStore) -> io::Result<()> {
+    let dir = store.dir().join("portal");
+    let mut result = Ok(());
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        // A directory of that name holds no consent.
+        if is_record(&entry.file_name()) && !entry.file_type()?.is_dir() {
+            result = result.and(fs::remove_file(entry.path()));
+        }
+    }
+    sync_dir(&dir)?;
+    result
 }
 
 fn private(meta: &fs::Metadata) -> bool {
@@ -120,8 +154,7 @@ fn sweep(store: &HostStore) -> io::Result<()> {
     let mut records = Vec::new();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        if name.len() == 64 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit) {
+        if is_record(&entry.file_name()) {
             records.push(entry.path());
         }
     }
@@ -347,6 +380,9 @@ impl OnDemand {
             failure: Mutex::default(),
             active: Mutex::default(),
             always: Arc::default(),
+            kde_turn: Arc::default(),
+            // Uncertain counts as unfinished.
+            withdrawing: AtomicBool::new(withdrawal(store).try_exists().unwrap_or(true)),
             #[cfg(test)]
             helper,
             #[cfg(test)]
@@ -398,11 +434,14 @@ impl OnDemand {
     }
 
     pub(super) fn status(&self) -> DesktopSharing {
+        let kde = *self.always.lock().unwrap();
         DesktopSharing {
             unavailable: None,
             waiting: self.asking.lock().unwrap().is_some(),
             failed: *self.failure.lock().unwrap(),
-            always: *self.always.lock().unwrap(),
+            always: kde.always,
+            unidentified: kde.unidentified,
+            withdrawing: self.withdrawing.load(Relaxed),
         }
     }
 
@@ -414,7 +453,12 @@ impl OnDemand {
     }
 
     /// Reads or changes KDE's permission and remembers the answer.
-    pub(super) async fn ask_kde(&self, action: &str) -> Result<Option<bool>, String> {
+    pub(super) async fn ask_kde(&self, action: &str) -> Result<always::Answer, String> {
+        let _turn = self.kde_turn.lock().await;
+        self.ask_kde_now(action).await
+    }
+
+    async fn ask_kde_now(&self, action: &str) -> Result<always::Answer, String> {
         let answer = always::run(self.kde_command(action)).await?;
         *self.always.lock().unwrap() = answer;
         Ok(answer)
@@ -424,12 +468,58 @@ impl OnDemand {
     pub(super) fn refresh_kde(&self) {
         if self.by_grant() {
             let (cmd, always) = (self.kde_command("status"), self.always.clone());
+            let turn = self.kde_turn.clone();
             tokio::spawn(async move {
+                let _turn = turn.lock().await;
                 if let Ok(answer) = always::run(cmd).await {
                     *always.lock().unwrap() = answer;
                 }
             });
         }
+    }
+
+    /// From now on nothing is shared until all earlier consent is removed, also
+    /// after a restart. The caller holds the state lock.
+    pub(super) fn begin_withdrawal(&self, store: &HostStore) {
+        self.withdrawing.store(true, Relaxed);
+        let noted = File::create(withdrawal(store))
+            .and_then(|file| file.sync_all())
+            .and_then(|()| sync_dir(store.dir()));
+        if let Err(e) = noted {
+            tracing::warn!("cannot note the withdrawal of consent: {e}");
+        }
+    }
+
+    pub(super) async fn finish_withdrawal(&self, runtime: &HostRuntime) -> Result<(), String> {
+        if !self.withdrawing.load(Relaxed) {
+            return Ok(());
+        }
+        let _turn = self.kde_turn.lock().await;
+        // Another attempt may have finished it meanwhile.
+        if !self.withdrawing.load(Relaxed) {
+            return Ok(());
+        }
+        let kde = self.ask_kde_now("deny").await;
+        let _state = runtime.state.lock().await;
+        // Whatever KDE says, remove as much as possible.
+        remove_all(&runtime.store).map_err(|e| {
+            tracing::warn!("cannot remove the saved portal consent: {e}");
+            deskpane_i18n::withdrawal_unfinished()
+        })?;
+        if !kde.is_ok_and(|answer| answer.always != Some(true)) {
+            return Err(deskpane_i18n::withdrawal_unfinished().into());
+        }
+        let note = withdrawal(&runtime.store);
+        match fs::remove_file(&note).and_then(|()| sync_dir(runtime.store.dir())) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!("cannot complete the withdrawal of consent: {e}");
+                return Err(deskpane_i18n::withdrawal_unfinished().into());
+            }
+            _ => (),
+        }
+        self.withdrawing.store(false, Relaxed);
+        *self.failure.lock().unwrap() = None;
+        Ok(())
     }
 
     pub(super) fn stop(&self, client: Option<&str>) {
@@ -462,6 +552,10 @@ impl OnDemand {
         hello: &Hello,
     ) -> Result<Arc<Portal>, String> {
         let mut cancelled = self.cancelled.subscribe();
+        // Only a device that may ask is worth an attempt.
+        self.permitted(&mut *runtime.state.lock().await, hello)
+            .ok_or(CLOSED)?;
+        self.finish_withdrawal(runtime).await?;
         let unreadable = |e: io::Error| {
             tracing::warn!("cannot use the saved portal consent: {e}");
             *self.failure.lock().unwrap() = Some(SharingFailure::Storage);
@@ -470,6 +564,9 @@ impl OnDemand {
         let (asking, options, vault, old) = {
             let mut state = runtime.state.lock().await;
             let options = self.permitted(&mut state, hello).ok_or(CLOSED)?;
+            if self.withdrawing.load(Relaxed) {
+                return Err(CLOSED.into());
+            }
             let vault = match &self.selected {
                 Some(selected) => selected.vault.clone(),
                 None => Vault::open(
@@ -1541,7 +1638,7 @@ mod tests {
         fn answer(action: &str) -> Command {
             let mut cmd = Command::new("/bin/sh");
             let allowed = action == "allow";
-            let script = format!(r#"echo '{{"supported":true,"allowed":{allowed}}}'"#);
+            let script = format!(r#"echo '{{"identity":"registered","allowed":{allowed}}}'"#);
             cmd.args(["-c", &script]);
             cmd
         }
@@ -1568,6 +1665,118 @@ mod tests {
         rt.on_demand.as_mut().unwrap().kde = |_| Command::new("/nonexistent");
         assert!(rt.set_portal_always(false).await.is_err());
         assert!(!share.live() && !consent.exists());
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    /// The Host of the application on the state of `rt`. Its portal agrees at once.
+    fn granting(rt: &HostRuntime) -> HostRuntime {
+        let mut state = rt.store.load_state().unwrap();
+        state.paired_clients[0].desktop_share.view = true;
+        rt.store.save_state(&state).unwrap();
+        let store = HostStore::new(rt.store.dir()).unwrap();
+        let mut policy = OnDemand::for_granted(&store).unwrap();
+        policy.helper = consented;
+        let desktop = crate::desktop::create_default_backend(false);
+        let mut host = HostRuntime::new(store, state, desktop, false, None);
+        host.on_demand = Some(policy);
+        host
+    }
+
+    const ASKS: &str = r#"echo '{"identity":"registered","allowed":false}'"#;
+
+    #[tokio::test]
+    async fn asking_again_ends_the_session_before_kde_answers() {
+        let (_dir, rt) = fixture();
+        let mut host = granting(&rt);
+        host.on_demand.as_mut().unwrap().kde = |_| shell("exec sleep 60");
+        let policy = host.on_demand.as_ref().unwrap();
+        let share = policy.request(&host, &desktop("iroh:a")).await.unwrap();
+        assert!(share.live());
+        let slow = tokio::time::timeout(Duration::from_secs(1), host.set_portal_always(false));
+        assert!(slow.await.is_err(), "KDE has not answered");
+        assert!(!share.live() && policy.current().is_none());
+        // Whoever comes back now is not let in by what may be left over.
+        assert!(policy.status().withdrawing);
+        let hello = desktop("iroh:a");
+        let back = policy.request(&host, &hello);
+        let back = tokio::time::timeout(Duration::from_secs(1), back).await;
+        assert!(!matches!(back, Ok(Ok(_))) && policy.current().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_withdrawal_stays_visible_and_shares_nothing() {
+        let (_dir, rt) = fixture();
+        let mut host = granting(&rt);
+        host.on_demand.as_mut().unwrap().kde = |_| shell(ASKS);
+        let state = rt.store.load_state().unwrap();
+        let records = ["iroh:a", "iroh:b"].map(|id| {
+            let lock = host.on_demand.as_ref().unwrap().lock.clone();
+            let vault = Vault::open(lock, &rt.store, &state, id, false, false).unwrap();
+            vault.save("saved".into()).unwrap();
+            vault.path
+        });
+        let removable = |yes: bool| {
+            let mode = if yes { 0o700 } else { 0o500 };
+            let dir = rt.store.dir().join("portal");
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let refused = async |host: &HostRuntime| {
+            let policy = host.on_demand.as_ref().unwrap();
+            assert!(policy.request(host, &desktop("iroh:a")).await.is_err());
+            assert!(policy.status().withdrawing && policy.current().is_none());
+        };
+        // KDE has complied, but the records of paired devices are still there.
+        removable(false);
+        let unfinished = Err(deskpane_i18n::withdrawal_unfinished().to_string());
+        assert_eq!(host.set_portal_always(false).await, unfinished);
+        refused(&host).await;
+        // Trying again does not claim success either, nor does a new start.
+        assert_eq!(host.set_portal_always(false).await, unfinished);
+        drop(host);
+        let mut host = granting(&rt);
+        host.on_demand.as_mut().unwrap().kde = |_| shell(ASKS);
+        refused(&host).await;
+        // The other way round: KDE does not answer, or has not complied.
+        removable(true);
+        host.on_demand.as_mut().unwrap().kde = |_| shell("exit 1");
+        assert_eq!(host.set_portal_always(false).await, unfinished);
+        assert!(records.iter().all(|path| !path.exists()));
+        refused(&host).await;
+        host.on_demand.as_mut().unwrap().kde =
+            |_| shell(r#"echo '{"identity":"registered","allowed":true}'"#);
+        assert_eq!(host.set_portal_always(false).await, unfinished);
+        refused(&host).await;
+        // Once both are done a device can ask again.
+        host.on_demand.as_mut().unwrap().kde = |_| shell(ASKS);
+        assert_eq!(host.set_portal_always(false).await, Ok(()));
+        let policy = host.on_demand.as_ref().unwrap();
+        assert!(!policy.status().withdrawing && !withdrawal(&rt.store).exists());
+        assert!(policy.request(&host, &desktop("iroh:a")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_watcher_completes_a_withdrawal() {
+        let (_dir, rt) = fixture();
+        let mut host = granting(&rt);
+        host.on_demand.as_mut().unwrap().kde = |_| shell("exit 1");
+        assert!(host.set_portal_always(false).await.is_err());
+        drop(host);
+        let mut host = granting(&rt);
+        host.on_demand.as_mut().unwrap().kde = |_| shell(ASKS);
+        let done = async {
+            while host.on_demand.as_ref().unwrap().status().withdrawing {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            () = host.watch_state() => unreachable!(),
+            result = tokio::time::timeout(Duration::from_secs(10), done) => result.unwrap(),
+        }
     }
 
     /// The umask belongs to the process, so this runs in one of its own.
