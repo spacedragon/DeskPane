@@ -12,7 +12,7 @@ Plans are not promises. There are no release dates, and order and scope may chan
 | Scenes | Windows Hosts recognize office, games and media and adjust the stream. A scene can be remembered per application | Detection on Linux Hosts |
 | Independent terminal | Available on Windows and Linux Hosts, survives reconnects, needs separate permission. See [Independent Terminal](terminal.md) | A Linux service managed by systemd |
 | Linux Host | Runs without a desktop. KDE Wayland screen sharing is experimental and uses software encoding. Sharing can start on demand, and the system can restore an earlier consent. See [Linux Host](linux-host.md) | Hardware encoding, X11, single windows, verification with a real SteamOS display |
-| Clipboard | Bidirectional plain-text sync with Windows Hosts | Images, rich text, files, Linux Hosts. Verification of the Windows client with the real system clipboard |
+| Clipboard | Bidirectional plain-text sync with Windows Hosts. Experimental opt-in sync with KDE Wayland Hosts, see [Linux Host](linux-host.md) | Images, rich text, files, other Linux desktops. Verification of the Windows client with the real system clipboard |
 | Several clients | A Host accepts only one control session at a time. Terminals can run alongside it | Read-only viewing and takeover |
 | Virtual display | Windows Hosts with the system service add a dedicated display in the signed-in session on request, using a driver downloaded on demand. See [Virtual Display](virtual-display.md) | Verification on a real computer, macOS and Linux Hosts |
 | Remote applications, local MCP, file transfer, independent remote sessions | Not implemented | See below |
@@ -173,7 +173,7 @@ A remote disconnect does not affect the local side. The original identity return
 
 #### Current State
 
-Unicode plain text, including Chinese, emoji and line breaks, can be synced in both directions between Mac or Windows clients and Windows Hosts. Linux Hosts do not support it.
+Unicode plain text, including Chinese, emoji and line breaks, can be synced in both directions between Mac or Windows clients and Windows Hosts. Linux Hosts support it as an experimental opt-in on KDE Wayland, see [Linux Host](linux-host.md).
 
 - **Switches.** The client saves the setting per device. It can be changed in the device settings or the control center of a session. New pairings have it on by default. The Windows service also has a master switch on the Host.
 - **When it syncs.** A connected control session is required. Only content that is new after connecting or enabling is synced. Existing content is not sent. Terminal sessions do not take part.
