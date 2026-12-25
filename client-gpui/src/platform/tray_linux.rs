@@ -19,13 +19,15 @@ use tokio::sync::mpsc;
 use zbus::{
     Connection, MatchRule, MessageStream, Proxy,
     connection::Builder,
-    fdo::DBusProxy,
+    fdo::{DBusProxy, RequestNameFlags, RequestNameReply},
     interface,
     names::{BusName, WellKnownName},
     object_server::SignalEmitter,
     zvariant::{OwnedObjectPath, OwnedValue, StructureBuilder, Value},
 };
 
+const INSTANCE_PATH: &str = "/Instance";
+const INSTANCE_INTERFACE: &str = "io.deskpane.Instance";
 const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const WATCHER_INTERFACE: &str = "org.kde.StatusNotifierWatcher";
@@ -40,6 +42,7 @@ const ID_SEPARATOR: i32 = 4;
 const ID_QUIT: i32 = 5;
 const ID_DISCONNECT_ALL: i32 = 6;
 
+const STARTUP_WAIT: Duration = Duration::from_secs(2);
 const DBUS_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
@@ -47,12 +50,20 @@ static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
-    /// The icon was activated or "Open DeskPane" was selected in the menu.
-    Open,
+    /// The icon was activated, "Open DeskPane" was selected in the menu, or a
+    /// second instance asked this one to show its window. Carries an optional
+    /// xdg-activation token supplied by the desktop or launcher.
+    Open(Option<String>),
     Disconnect(DisconnectTarget),
     Quit,
     /// Whether a StatusNotifierWatcher with an active tray host is reachable.
     Availability(bool),
+}
+
+/// Outcome of acquiring the per-profile single-instance D-Bus name.
+pub enum Instance {
+    First(Tray),
+    Running,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,7 +101,6 @@ impl MenuLabels {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayState {
-    pub visible: bool,
     pub look: IconLook,
     pub tip: String,
     pub disconnect: Option<DisconnectTarget>,
@@ -100,7 +110,6 @@ pub struct TrayState {
 impl Default for TrayState {
     fn default() -> Self {
         Self {
-            visible: true,
             look: IconLook {
                 enabled: true,
                 active: false,
@@ -125,6 +134,7 @@ struct SharedState {
     revision: u32,
     icon_pixmap: Vec<(i32, i32, Vec<u8>)>,
     item_id: String,
+    activation_token: Option<String>,
 }
 
 impl SharedState {
@@ -135,7 +145,12 @@ impl SharedState {
             revision: 1,
             icon_pixmap,
             item_id,
+            activation_token: None,
         }
+    }
+
+    fn take_activation_token(&mut self) -> Option<String> {
+        self.activation_token.take().filter(|t| !t.is_empty())
     }
 
     fn status_name(&self) -> &'static str {
@@ -165,34 +180,24 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Starts the Linux StatusNotifierItem tray on the session D-Bus without
-    /// blocking startup. Any D-Bus error leaves `shown()` false.
+    /// Starts the Linux StatusNotifierItem tray and acquires the per-profile
+    /// single-instance D-Bus name when `instance_name` is provided.
+    ///
+    /// If another instance already owns `instance_name`, forwards
+    /// `activation_token` to it over D-Bus and returns `Instance::Running`.
+    /// When D-Bus is unavailable or times out, starts normally with `shown()`
+    /// staying false.
     pub fn start(
-        item_id: String,
-        initial: TrayState,
-        notify: impl Fn(TrayEvent) + Send + Sync + 'static,
-    ) -> Self {
-        Self::start_internal(None, item_id, initial, notify)
-    }
-
-    /// Connects to an explicit D-Bus address (used by private-bus tests).
-    pub fn start_with_address(
-        address: String,
-        item_id: String,
-        initial: TrayState,
-        notify: impl Fn(TrayEvent) + Send + Sync + 'static,
-    ) -> Self {
-        Self::start_internal(Some(address), item_id, initial, notify)
-    }
-
-    fn start_internal(
         address: Option<String>,
+        instance_name: Option<String>,
+        activation_token: Option<String>,
         item_id: String,
         initial: TrayState,
         notify: impl Fn(TrayEvent) + Send + Sync + 'static,
-    ) -> Self {
+    ) -> Instance {
         let shown = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let notify: NotifyCallback = Arc::new(notify);
         let worker_shown = shown.clone();
         let worker_initial = initial.clone();
@@ -206,25 +211,39 @@ impl Tray {
                     Ok(rt) => rt,
                     Err(error) => {
                         tracing::warn!("tray runtime unavailable: {error}");
+                        let _ = ready_tx.send(true);
                         return;
                     }
                 };
                 runtime.block_on(run_worker(
                     address,
+                    instance_name,
+                    activation_token,
                     item_id,
                     worker_initial,
                     rx,
                     worker_shown,
                     notify,
+                    ready_tx,
                 ));
             })
             .ok();
-        Self {
+        let is_first = thread
+            .as_ref()
+            .and_then(|_| ready_rx.recv_timeout(STARTUP_WAIT).ok())
+            .unwrap_or(true);
+        if !is_first {
+            if let Some(handle) = thread {
+                let _ = handle.join();
+            }
+            return Instance::Running;
+        }
+        Instance::First(Self {
             commands: Mutex::new(Some(tx)),
             last_state: Mutex::new(initial),
             shown,
             thread: Mutex::new(thread),
-        }
+        })
     }
 
     pub fn set(&self, state: TrayState) {
@@ -267,6 +286,18 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+struct InstanceService {
+    notify: NotifyCallback,
+}
+
+#[interface(name = "io.deskpane.Instance")]
+impl InstanceService {
+    fn open(&self, activation_token: &str) {
+        let token = (!activation_token.is_empty()).then(|| activation_token.to_owned());
+        (self.notify)(TrayEvent::Open(token));
     }
 }
 
@@ -323,31 +354,6 @@ impl StatusNotifierItem {
     }
 
     #[zbus(property)]
-    fn overlay_icon_name(&self) -> &'static str {
-        ""
-    }
-
-    #[zbus(property)]
-    fn overlay_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        Vec::new()
-    }
-
-    #[zbus(property)]
-    fn attention_icon_name(&self) -> &'static str {
-        ""
-    }
-
-    #[zbus(property)]
-    fn attention_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        Vec::new()
-    }
-
-    #[zbus(property)]
-    fn attention_movie_name(&self) -> &'static str {
-        ""
-    }
-
-    #[zbus(property)]
     fn icon_theme_path(&self) -> &'static str {
         ""
     }
@@ -358,7 +364,8 @@ impl StatusNotifierItem {
     }
 
     fn activate(&self, _x: i32, _y: i32) {
-        (self.notify)(TrayEvent::Open);
+        let token = self.shared.lock().unwrap().take_activation_token();
+        (self.notify)(TrayEvent::Open(token));
     }
 
     fn secondary_activate(&self, _x: i32, _y: i32) {}
@@ -367,19 +374,14 @@ impl StatusNotifierItem {
 
     fn scroll(&self, _delta: i32, _orientation: &str) {}
 
-    fn provide_xdg_activation_token(&self, _token: &str) {}
-
-    #[zbus(signal)]
-    async fn new_title(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+    fn provide_xdg_activation_token(&self, token: &str) {
+        if !token.is_empty() {
+            self.shared.lock().unwrap().activation_token = Some(token.to_owned());
+        }
+    }
 
     #[zbus(signal)]
     async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn new_attention_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn new_overlay_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
@@ -517,16 +519,16 @@ fn encode_menu_node(
 
 /// Only accepts a disconnect click that still matches the currently active
 /// disconnect target kind, matching the Windows tray menu guard.
-fn resolve_menu_click(id: i32, state: &TrayState) -> Option<TrayEvent> {
+fn resolve_menu_click(id: i32, shared: &mut SharedState) -> Option<TrayEvent> {
     match id {
-        ID_OPEN => Some(TrayEvent::Open),
-        ID_DISCONNECT_DESKTOP => match &state.disconnect {
+        ID_OPEN => Some(TrayEvent::Open(shared.take_activation_token())),
+        ID_DISCONNECT_DESKTOP => match &shared.tray.disconnect {
             Some(DisconnectTarget::Desktop(visit)) => Some(TrayEvent::Disconnect(
                 DisconnectTarget::Desktop(visit.clone()),
             )),
             _ => None,
         },
-        ID_DISCONNECT_ALL => match &state.disconnect {
+        ID_DISCONNECT_ALL => match &shared.tray.disconnect {
             Some(DisconnectTarget::All) => Some(TrayEvent::Disconnect(DisconnectTarget::All)),
             _ => None,
         },
@@ -643,8 +645,8 @@ impl DBusMenu {
             return;
         }
         let event = {
-            let guard = self.shared.lock().unwrap();
-            resolve_menu_click(id, &guard.tray)
+            let mut guard = self.shared.lock().unwrap();
+            resolve_menu_click(id, &mut guard)
         };
         if let Some(event) = event {
             (self.notify)(event);
@@ -689,9 +691,11 @@ where
 
 async fn connect_bus(
     address: Option<&str>,
+    instance_name: Option<&str>,
+    activation_token: Option<&str>,
     shared: Arc<Mutex<SharedState>>,
     notify: NotifyCallback,
-) -> zbus::Result<(Connection, String)> {
+) -> zbus::Result<Option<(Connection, String)>> {
     let builder = match address {
         Some(addr) => Builder::address(addr)?,
         None => Builder::session()?,
@@ -700,13 +704,43 @@ async fn connect_bus(
         shared: shared.clone(),
         notify: notify.clone(),
     };
-    let menu = DBusMenu { shared, notify };
+    let menu = DBusMenu {
+        shared,
+        notify: notify.clone(),
+    };
+    let instance = InstanceService { notify };
     let conn = builder
         .method_timeout(DBUS_TIMEOUT)
         .serve_at(ITEM_PATH, sni)?
         .serve_at(MENU_PATH, menu)?
+        .serve_at(INSTANCE_PATH, instance)?
         .build()
         .await?;
+
+    if let Some(name_str) = instance_name
+        && let Ok(name) = WellKnownName::try_from(name_str)
+    {
+        let taken = match conn
+            .request_name_with_flags(name, RequestNameFlags::DoNotQueue.into())
+            .await
+        {
+            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => false,
+            Ok(RequestNameReply::Exists | RequestNameReply::InQueue)
+            | Err(zbus::Error::NameTaken) => true,
+            Err(error) => {
+                tracing::debug!("single-instance name request failed: {error}");
+                false
+            }
+        };
+        if taken {
+            if let Ok(proxy) = Proxy::new(&conn, name_str, INSTANCE_PATH, INSTANCE_INTERFACE).await
+            {
+                let token = activation_token.unwrap_or("");
+                let _ = proxy.call::<_, _, ()>("Open", &(token,)).await;
+            }
+            return Ok(None);
+        }
+    }
 
     let seq = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let candidate = format!("org.kde.StatusNotifierItem-{}-{seq}", std::process::id());
@@ -717,21 +751,16 @@ async fn connect_bus(
             .map(|name| name.as_str().to_owned())
             .unwrap_or_else(|| ITEM_PATH.to_owned()),
     };
-    Ok((conn, service_name))
+    Ok(Some((conn, service_name)))
 }
 
 async fn sync_watcher(
     conn: &Connection,
     dbus: &DBusProxy<'_>,
     service_name: &str,
-    visible: bool,
     shown: &AtomicBool,
     notify: &NotifyCallback,
 ) {
-    if !visible {
-        set_shown(shown, notify, false);
-        return;
-    }
     let watcher_name = BusName::from_static_str(WATCHER_SERVICE).expect("valid watcher name");
     let has_owner = dbus.name_has_owner(watcher_name).await.unwrap_or(false);
     if !has_owner {
@@ -761,23 +790,42 @@ async fn sync_watcher(
     set_shown(shown, notify, host_registered);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker(
     address: Option<String>,
+    instance_name: Option<String>,
+    activation_token: Option<String>,
     item_id: String,
     initial: TrayState,
     mut commands: mpsc::UnboundedReceiver<Command>,
     shown: Arc<AtomicBool>,
     notify: NotifyCallback,
+    ready: std::sync::mpsc::Sender<bool>,
 ) {
-    let shared = Arc::new(Mutex::new(SharedState::new(item_id, initial.clone())));
-    let (conn, service_name) =
-        match connect_bus(address.as_deref(), shared.clone(), notify.clone()).await {
-            Ok(connected) => connected,
-            Err(error) => {
-                tracing::debug!("Linux tray disabled (session D-Bus unavailable): {error}");
-                return;
-            }
-        };
+    let shared = Arc::new(Mutex::new(SharedState::new(item_id, initial)));
+    let (conn, service_name) = match connect_bus(
+        address.as_deref(),
+        instance_name.as_deref(),
+        activation_token.as_deref(),
+        shared.clone(),
+        notify.clone(),
+    )
+    .await
+    {
+        Ok(Some(connected)) => {
+            let _ = ready.send(true);
+            connected
+        }
+        Ok(None) => {
+            let _ = ready.send(false);
+            return;
+        }
+        Err(error) => {
+            tracing::debug!("Linux tray disabled (session D-Bus unavailable): {error}");
+            let _ = ready.send(true);
+            return;
+        }
+    };
 
     let Ok(dbus) = DBusProxy::new(&conn).await else {
         return;
@@ -801,68 +849,26 @@ async fn run_worker(
         Err(_) => None,
     };
 
-    sync_watcher(
-        &conn,
-        &dbus,
-        &service_name,
-        initial.visible,
-        &shown,
-        &notify,
-    )
-    .await;
+    sync_watcher(&conn, &dbus, &service_name, &shown, &notify).await;
 
     loop {
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Update(next)) => {
-                    let (look_changed, status_changed, tip_changed, menu_changed, visible_changed, revision, status_name, visible) = {
+                    let (revision, status_name) = {
                         let mut guard = shared.lock().unwrap();
-                        let prev = guard.tray.clone();
-                        let prev_status = guard.status_name();
-                        let look_changed = prev.look != next.look;
-                        let tip_changed = prev.tip != next.tip;
-                        let menu_changed = tip_changed
-                            || prev.disconnect != next.disconnect
-                            || prev.labels != next.labels;
-                        let visible_changed = prev.visible != next.visible;
-                        if look_changed {
-                            guard.icon_pixmap = icon_pixmaps(next.look);
-                        }
-                        if menu_changed {
-                            guard.revision = guard.revision.wrapping_add(1).max(1);
-                        }
+                        guard.icon_pixmap = icon_pixmaps(next.look);
+                        guard.revision = guard.revision.wrapping_add(1).max(1);
                         guard.tray = next;
-                        let next_status = guard.status_name();
-                        (
-                            look_changed,
-                            prev_status != next_status,
-                            tip_changed,
-                            menu_changed,
-                            visible_changed,
-                            guard.revision,
-                            next_status,
-                            guard.tray.visible,
-                        )
+                        (guard.revision, guard.status_name())
                     };
-
-                    if visible_changed {
-                        sync_watcher(&conn, &dbus, &service_name, visible, &shown, &notify).await;
-                    }
                     if let Ok(item_ref) = conn.object_server().interface::<_, StatusNotifierItem>(ITEM_PATH).await {
                         let emitter = item_ref.signal_emitter();
-                        if look_changed {
-                            let _ = StatusNotifierItem::new_icon(emitter).await;
-                        }
-                        if status_changed {
-                            let _ = StatusNotifierItem::new_status(emitter, status_name).await;
-                        }
-                        if tip_changed {
-                            let _ = StatusNotifierItem::new_tool_tip(emitter).await;
-                        }
+                        let _ = StatusNotifierItem::new_icon(emitter).await;
+                        let _ = StatusNotifierItem::new_status(emitter, status_name).await;
+                        let _ = StatusNotifierItem::new_tool_tip(emitter).await;
                     }
-                    if menu_changed
-                        && let Ok(menu_ref) = conn.object_server().interface::<_, DBusMenu>(MENU_PATH).await
-                    {
+                    if let Ok(menu_ref) = conn.object_server().interface::<_, DBusMenu>(MENU_PATH).await {
                         let _ = DBusMenu::layout_updated(menu_ref.signal_emitter(), revision, ID_ROOT).await;
                     }
                 }
@@ -876,8 +882,7 @@ async fn run_worker(
                     if args.new_owner.is_none() {
                         set_shown(&shown, &notify, false);
                     } else {
-                        let visible = shared.lock().unwrap().tray.visible;
-                        sync_watcher(&conn, &dbus, &service_name, visible, &shown, &notify).await;
+                        sync_watcher(&conn, &dbus, &service_name, &shown, &notify).await;
                     }
                 }
                 None => break,
@@ -897,8 +902,7 @@ async fn run_worker(
                         member.as_deref(),
                         Some("StatusNotifierHostRegistered" | "StatusNotifierHostUnregistered")
                     ) {
-                        let visible = shared.lock().unwrap().tray.visible;
-                        sync_watcher(&conn, &dbus, &service_name, visible, &shown, &notify).await;
+                        sync_watcher(&conn, &dbus, &service_name, &shown, &notify).await;
                     }
                 }
                 Some(Err(_)) => continue,
@@ -1116,30 +1120,61 @@ mod tests {
 
     #[test]
     fn stale_disconnect_click_cannot_trigger_different_target_kind() {
-        let idle = TrayState::default();
-        assert_eq!(resolve_menu_click(ID_DISCONNECT_DESKTOP, &idle), None);
-        assert_eq!(resolve_menu_click(ID_DISCONNECT_ALL, &idle), None);
+        let mut idle = SharedState::new("deskpane-test".into(), TrayState::default());
+        assert_eq!(resolve_menu_click(ID_DISCONNECT_DESKTOP, &mut idle), None);
+        assert_eq!(resolve_menu_click(ID_DISCONNECT_ALL, &mut idle), None);
 
-        let desktop = TrayState {
-            disconnect: Some(DisconnectTarget::Desktop("visit-42".into())),
-            ..TrayState::default()
-        };
+        let mut desktop = SharedState::new(
+            "deskpane-test".into(),
+            TrayState {
+                disconnect: Some(DisconnectTarget::Desktop("visit-42".into())),
+                ..TrayState::default()
+            },
+        );
         assert_eq!(
-            resolve_menu_click(ID_DISCONNECT_DESKTOP, &desktop),
+            resolve_menu_click(ID_DISCONNECT_DESKTOP, &mut desktop),
             Some(TrayEvent::Disconnect(DisconnectTarget::Desktop(
                 "visit-42".into()
             )))
         );
-        assert_eq!(resolve_menu_click(ID_DISCONNECT_ALL, &desktop), None);
+        assert_eq!(resolve_menu_click(ID_DISCONNECT_ALL, &mut desktop), None);
 
-        let terminals = TrayState {
-            disconnect: Some(DisconnectTarget::All),
-            ..TrayState::default()
-        };
-        assert_eq!(resolve_menu_click(ID_DISCONNECT_DESKTOP, &terminals), None);
+        let mut terminals = SharedState::new(
+            "deskpane-test".into(),
+            TrayState {
+                disconnect: Some(DisconnectTarget::All),
+                ..TrayState::default()
+            },
+        );
         assert_eq!(
-            resolve_menu_click(ID_DISCONNECT_ALL, &terminals),
+            resolve_menu_click(ID_DISCONNECT_DESKTOP, &mut terminals),
+            None
+        );
+        assert_eq!(
+            resolve_menu_click(ID_DISCONNECT_ALL, &mut terminals),
             Some(TrayEvent::Disconnect(DisconnectTarget::All))
         );
+    }
+
+    #[test]
+    fn open_menu_click_consumes_activation_token_once() {
+        let mut state = SharedState::new("deskpane-test".into(), TrayState::default());
+        state.activation_token = Some("tok-123".into());
+        assert_eq!(
+            resolve_menu_click(ID_OPEN, &mut state),
+            Some(TrayEvent::Open(Some("tok-123".into())))
+        );
+        assert_eq!(
+            resolve_menu_click(ID_OPEN, &mut state),
+            Some(TrayEvent::Open(None))
+        );
+    }
+
+    #[test]
+    fn external_activation_token_is_scoped_and_restored() {
+        gpui_linux::with_activation_token(Some("outer".into()), || {
+            let inner = gpui_linux::with_activation_token(Some("inner".into()), || "ok");
+            assert_eq!(inner, "ok");
+        });
     }
 }

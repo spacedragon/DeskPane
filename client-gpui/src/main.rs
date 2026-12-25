@@ -88,8 +88,22 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     let (tray, tray_events) = if !chrome::hidden() {
-        let (tray, events) = deskpane_gpui::platform::tray::start();
-        (Some(std::rc::Rc::new(tray)), Some(events))
+        use deskpane_gpui::platform::tray::{self, Instance};
+        // After an update the previous version waits for this one and then quits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let started = loop {
+            match tray::start() {
+                (Instance::Running, _) if updated && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                other => break other,
+            }
+        };
+        match started {
+            (Instance::First(tray), events) => (Some(std::rc::Rc::new(tray)), Some(events)),
+            // The running instance was asked to show its window instead.
+            (Instance::Running, _) => return,
+        }
     } else {
         (None, None)
     };
@@ -221,7 +235,7 @@ fn main() {
                 cx.spawn(async move |cx| {
                     while let Ok(event) = events.recv().await {
                         match event {
-                            TrayEvent::Open => {
+                            TrayEvent::Open(token) => {
                                 let (ctrl, host, control, tray_ref, window_state) = (
                                     controller.clone(),
                                     local_host.clone(),
@@ -237,6 +251,7 @@ fn main() {
                                         tray_ref,
                                         window_state,
                                         true,
+                                        token,
                                         cx,
                                     );
                                 });
@@ -291,6 +306,7 @@ fn main() {
                                                 tray_ref,
                                                 window_state,
                                                 false,
+                                                None,
                                                 cx,
                                             );
                                         }
@@ -444,6 +460,7 @@ fn bind_linux_main_window(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn show_or_reopen_linux_main_window(
     controller: Entity<AppController>,
     local_host: Entity<LocalHostPanel>,
@@ -451,6 +468,7 @@ fn show_or_reopen_linux_main_window(
     tray: Option<std::rc::Rc<deskpane_gpui::platform::tray::Tray>>,
     window_state: deskpane_gpui::platform::tray::MainWindowTrayState,
     focus: bool,
+    activation_token: Option<String>,
     cx: &mut App,
 ) {
     if chrome::hidden() {
@@ -462,7 +480,9 @@ fn show_or_reopen_linux_main_window(
         let ok = handle
             .update(cx, |_, window, _| {
                 if focus {
-                    chrome::restore_main(window);
+                    gpui_linux::with_activation_token(activation_token.clone(), || {
+                        chrome::restore_main(window);
+                    });
                 }
             })
             .is_ok();
@@ -492,7 +512,14 @@ fn show_or_reopen_linux_main_window(
     });
     cx.spawn(async move |cx| {
         match opening.await {
-            Ok(_) if focus => cx.update(|cx| cx.activate(true)),
+            Ok((handle, _)) if focus => cx.update(|cx| {
+                let _ = handle.update(cx, |_, window, _| {
+                    gpui_linux::with_activation_token(activation_token, || {
+                        window.activate_window();
+                    });
+                });
+                cx.activate(true);
+            }),
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(?error, "failed to reopen main window from tray");

@@ -267,7 +267,6 @@ impl LocalHostPanel {
             .and_then(|s| s.controller.as_deref())
             .unwrap_or_default();
         TrayState {
-            visible: !crate::ui::chrome::hidden(),
             look: IconLook {
                 enabled,
                 active: incoming != Incoming::Idle,

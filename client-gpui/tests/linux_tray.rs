@@ -7,7 +7,7 @@
 
 #![cfg(target_os = "linux")]
 
-use deskpane_gpui::platform::tray::{IconLook, Tray, TrayEvent, TrayState};
+use deskpane_gpui::platform::tray::{IconLook, Instance, Tray, TrayEvent, TrayState};
 use deskpane_host::local::DisconnectTarget;
 use std::{
     collections::HashMap,
@@ -159,7 +159,6 @@ fn private_dbus_watcher_lifecycle_and_menu_actions() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     let initial = TrayState {
-        visible: true,
         look: IconLook {
             enabled: true,
             active: false,
@@ -169,14 +168,18 @@ fn private_dbus_watcher_lifecycle_and_menu_actions() {
         disconnect: None,
         labels: Default::default(),
     };
-    let tray = Tray::start_with_address(
-        bus.address.clone(),
+    let Instance::First(tray) = Tray::start(
+        Some(bus.address.clone()),
+        Some("io.deskpane.Instance.p_lifecycle".into()),
+        None,
         "deskpane-test".into(),
         initial,
         move |event| {
             let _ = tx.send(event);
         },
-    );
+    ) else {
+        panic!("expected first instance");
+    };
 
     // 1. No watcher present: shown() stays false.
     std::thread::sleep(Duration::from_millis(250));
@@ -266,23 +269,36 @@ fn private_dbus_watcher_lifecycle_and_menu_actions() {
         std::thread::sleep(Duration::from_millis(100));
         assert!(rx.try_recv().is_err());
 
-        // Clicking Open and Activate emit TrayEvent::Open.
+        // Clicking Open and Activate emit TrayEvent::Open, consuming any
+        // preceding ProvideXdgActivationToken exactly once.
+        item.call::<_, _, ()>("ProvideXdgActivationToken", &("menu-tok",))
+            .await
+            .unwrap();
         click_menu_item(&client_conn, &service, menu_path.as_str(), open_id).await;
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            TrayEvent::Open
+            TrayEvent::Open(Some("menu-tok".into()))
+        );
+        item.call::<_, _, ()>("ProvideXdgActivationToken", &("act-tok",))
+            .await
+            .unwrap();
+        item.call::<_, _, ()>("Activate", &(0i32, 0i32))
+            .await
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            TrayEvent::Open(Some("act-tok".into()))
         );
         item.call::<_, _, ()>("Activate", &(0i32, 0i32))
             .await
             .unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            TrayEvent::Open
+            TrayEvent::Open(None)
         );
 
         // 4. Switch to controlled state: Disconnect becomes enabled and works.
         tray.set(TrayState {
-            visible: true,
             look: IconLook {
                 enabled: true,
                 active: true,
@@ -364,4 +380,70 @@ fn private_dbus_watcher_lifecycle_and_menu_actions() {
         drop(client_conn);
         drop(watcher_conn2);
     });
+}
+
+#[test]
+fn single_instance_per_profile_and_no_dbus_fallback() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("skipping private D-Bus test: dbus-daemon unavailable");
+        return;
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let Instance::First(first) = Tray::start(
+        Some(bus.address.clone()),
+        Some("io.deskpane.Instance.p_alpha".into()),
+        None,
+        "deskpane-alpha".into(),
+        TrayState::default(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    ) else {
+        panic!("expected first alpha instance");
+    };
+
+    // Second launch for the same profile asks the first to open and exits.
+    let second = Tray::start(
+        Some(bus.address.clone()),
+        Some("io.deskpane.Instance.p_alpha".into()),
+        Some("launch-tok-99".into()),
+        "deskpane-alpha".into(),
+        TrayState::default(),
+        |_| {},
+    );
+    assert!(matches!(second, Instance::Running));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        TrayEvent::Open(Some("launch-tok-99".into()))
+    );
+
+    // Different profile coexists as its own first instance.
+    let Instance::First(other) = Tray::start(
+        Some(bus.address.clone()),
+        Some("io.deskpane.Instance.p_beta".into()),
+        None,
+        "deskpane-beta".into(),
+        TrayState::default(),
+        |_| {},
+    ) else {
+        panic!("expected separate beta instance");
+    };
+
+    // Missing D-Bus starts normally with shown() == false.
+    let Instance::First(no_bus) = Tray::start(
+        Some("unix:path=/nonexistent/deskpane-tray-bus".into()),
+        Some("io.deskpane.Instance.p_alpha".into()),
+        None,
+        "deskpane-nobus".into(),
+        TrayState::default(),
+        |_| {},
+    ) else {
+        panic!("expected no-dbus fallback to start as First");
+    };
+    assert!(!no_bus.shown());
+
+    no_bus.close();
+    other.close();
+    first.close();
 }

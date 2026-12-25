@@ -9,7 +9,7 @@ mod linux;
 #[cfg(windows)]
 pub use deskpane_host::local::tray::{IconLook, Instance, Tray, TrayEvent, TrayState};
 #[cfg(target_os = "linux")]
-pub use linux::{IconLook, MenuLabels, Tray, TrayEvent, TrayState};
+pub use linux::{IconLook, Instance, MenuLabels, Tray, TrayEvent, TrayState};
 
 #[cfg(windows)]
 pub fn start() -> std::io::Result<(Instance, async_channel::Receiver<TrayEvent>)> {
@@ -21,16 +21,30 @@ pub fn start() -> std::io::Result<(Instance, async_channel::Receiver<TrayEvent>)
 }
 
 #[cfg(target_os = "linux")]
-pub fn start() -> (Tray, async_channel::Receiver<TrayEvent>) {
+pub fn start() -> (Instance, async_channel::Receiver<TrayEvent>) {
     let (tx, rx) = async_channel::unbounded();
-    let item_id = match std::env::var_os(super::PROFILE_VAR) {
-        Some(_) => format!("deskpane-{}", profile_name()),
-        None => "deskpane".into(),
+    let (item_id, instance_name) = match std::env::var_os(super::PROFILE_VAR) {
+        Some(_) => {
+            let hash = profile_name();
+            (
+                format!("deskpane-{hash}"),
+                format!("io.deskpane.Instance.p_{hash}"),
+            )
+        }
+        None => ("deskpane".into(), "io.deskpane.Instance".into()),
     };
-    let tray = Tray::start(item_id, TrayState::default(), move |event| {
-        let _ = tx.try_send(event);
-    });
-    (tray, rx)
+    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    let instance = Tray::start(
+        None,
+        Some(instance_name),
+        activation_token,
+        item_id,
+        TrayState::default(),
+        move |event| {
+            let _ = tx.try_send(event);
+        },
+    );
+    (instance, rx)
 }
 
 /// An isolated profile runs next to the user's own application.
