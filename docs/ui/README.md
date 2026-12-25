@@ -266,12 +266,16 @@ All options are **saved per device**. Changing one device does not affect others
 
 | Card | Content |
 | --- | --- |
-| Display and clipboard (显示与剪贴板) | Display, clipboard sync |
-| Video and audio (视频与音频) | Video source (network video, each capture card, 4K test pattern), mute, volume, mute when the window loses focus, entry “capture and audio details” (采集与音频详情) |
+| Display and clipboard (显示与剪贴板) | Display, virtual display switch, clipboard sync. Show mode, resolution, refresh rate and actions only when the switch is on. |
+| Video and audio (视频与音频) | Video source (Network video and one External input dropdown for capture cards and built-in or virtual cameras), mute, volume, mute when the window loses focus, entry “capture and audio details” (采集与音频详情) |
 | Remote control (远程控制) | Hide the local cursor while controlling, forward system shortcuts, reconnect automatically |
 | About this client (关于此客户端) | Name of this computer, Client ID, network transport, configuration file path |
 
 The switches in the mockup only show their style. The code is authoritative for default values.
+
+The same selectors appear in the control center. Turn off original display temporarily disables the original main display. Mirror (the default) can use a lower shared mode. Extend adds desktop space.
+
+The macOS app exposes the synthetic 4K test pattern only when launched with `--test`. For example, launch the app executable with `--test --source test` to start with that pattern. A normal launch keeps it out of the device list, including after hot-plug.
 
 ### 6.2 Terminal Window
 
@@ -331,8 +335,8 @@ The keyboard and mouse tag of the former title bar could be clicked to toggle co
 **Control center**: top right, 16 from the edges, width 340, corner radius 12, `hud.bg`. Full content in [ControlCenter.dc.html](mockups/ControlCenter.dc.html).
 
 1. Title and close button. In full screen the close button is replaced by “leave full screen” (退出全屏).
-2. Display, clipboard sync.
-3. Video source: network video, capture cards.
+2. Display, virtual display switch and clipboard sync.
+3. Network video and the External input dropdown, as in Device Settings.
 4. Picture: fit to window or 1 : 1 original pixels, brightness.
 5. Audio: mute, volume. For network video only, audio quality (automatic, PCM, Opus 128, Opus 256) and the actual current format.
 6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 50, 100, −, +, up to 240 Mbps. The steps are 1 Mbps below 20, 5 below 60 and 10 above. An older Host accepts 45 at most, so 45 replaces 50 and 100. Frame rate: automatic (the refresh rate of the display the window is on), 1.5× and 2×, labelled with the resulting number such as “120 fps”. The heading shows the rate the Host really uses. Both are saved per Host and apply to the running stream. Network video only.

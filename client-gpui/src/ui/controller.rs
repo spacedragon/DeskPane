@@ -434,21 +434,49 @@ impl AppController {
             while rx.recv().await.is_ok() {
                 let Ok(wake) = this.update(cx, |ctrl, cx| {
                     let last = ctrl.stream.last_decode;
+                    let shown = ctrl.presented_frames;
                     ctrl.consume_latest_frame();
-                    cx.notify();
-                    let game = ctrl.can_draw_game();
-                    let changed = ctrl.stream.last_decode != last;
-                    ctrl.stream.game_draw.after_update(cx, game, changed)
+                    ctrl.notify_ui(ctrl.presented_frames != shown, cx);
+                    ctrl.game_wake(ctrl.stream.last_decode != last, cx)
                 }) else {
                     break;
                 };
                 // The frame source enters GPUI. Release the entity and app
                 // borrows above first, and keep normal refresh as fallback.
                 if let Some(wake) = wake {
-                    wake.request();
+                    wake();
                 }
             }
         })
+    }
+
+    /// An early draw for a picture that this update picked, if one is allowed.
+    fn game_wake(&mut self, changed: bool, cx: &App) -> Option<impl FnOnce() + use<>> {
+        let game = self.can_draw_game();
+        let wake = self.stream.game_draw.after_update(cx, game, changed)?;
+        // A faster stream than the display cannot show every picture anyway.
+        #[cfg(target_os = "macos")]
+        let pair = self.target_fps() <= self.display_hz;
+        Some(move || {
+            #[cfg(target_os = "macos")]
+            if pair {
+                return wake.request_video();
+            }
+            wake.request();
+        })
+    }
+
+    /// Pass `now` when the update changed a picture. Anything else can wait for
+    /// the next picture while a game streams, so that it does not use up a
+    /// display refresh to draw the same picture again.
+    fn notify_ui(&self, now: bool, cx: &mut Context<Self>) {
+        // Only measured on macOS.
+        let wait = cfg!(target_os = "macos")
+            && self.can_draw_game()
+            && self.stream.next_picture_is_near(Instant::now());
+        if now || !wait {
+            cx.notify();
+        }
     }
 
     fn spawn_bridge_events(rx: Receiver<BridgeEvent>, cx: &mut Context<Self>) -> Task<()> {
@@ -457,7 +485,7 @@ impl AppController {
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         ctrl.handle_bridge_event(ev, cx);
-                        cx.notify();
+                        ctrl.notify_ui(false, cx);
                     })
                     .is_ok();
                 if !alive {
@@ -470,15 +498,20 @@ impl AppController {
     fn spawn_host_events(rx: Receiver<HostClientEvent>, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
-                let alive = this
-                    .update(cx, |ctrl, cx| {
-                        ctrl.handle_host_event(ev, cx);
-                        ctrl.prune_preview(cx);
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !alive {
+                let Ok(wake) = this.update(cx, |ctrl, cx| {
+                    let last = ctrl.stream.last_decode;
+                    let shown = ctrl.presented_frames;
+                    ctrl.handle_host_event(ev, cx);
+                    let pruned = ctrl.prune_preview(cx);
+                    ctrl.notify_ui(pruned || ctrl.presented_frames != shown, cx);
+                    // Health can release a decoded picture that waited for its
+                    // epoch, before the frame pump gets to it.
+                    ctrl.game_wake(ctrl.stream.last_decode != last, cx)
+                }) else {
                     break;
+                };
+                if let Some(wake) = wake {
+                    wake();
                 }
             }
         })
@@ -497,8 +530,9 @@ impl AppController {
                     auto_exit_secs.is_some_and(|secs| start.elapsed() >= Duration::from_secs(secs));
                 let alive = this
                     .update(cx, |ctrl, cx| {
+                        let shown = ctrl.presented_frames;
                         ctrl.on_periodic_tick(ticks);
-                        ctrl.prune_preview(cx);
+                        let pruned = ctrl.prune_preview(cx);
                         if ticks.is_multiple_of(50) {
                             ctrl.picture_cleanup.retry();
                         }
@@ -506,7 +540,7 @@ impl AppController {
                             ctrl.shutdown();
                             cx.quit();
                         }
-                        cx.notify();
+                        ctrl.notify_ui(pruned || ctrl.presented_frames != shown, cx);
                     })
                     .is_ok();
                 if !alive || should_exit {

@@ -4,6 +4,8 @@ pub mod clipboard;
 pub mod cli;
 pub mod config;
 pub mod gamepad;
+#[cfg(any(windows, test))]
+pub mod gamepad_driver;
 pub mod desktop;
 pub mod display_driver;
 pub mod elevation;
@@ -13,6 +15,7 @@ pub mod iroh_server;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod local;
+mod logging;
 pub mod pairing;
 pub mod preview {
     use deskpane_protocol::FrostedPreview;

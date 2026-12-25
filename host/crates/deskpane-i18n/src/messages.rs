@@ -1184,6 +1184,46 @@ message!(deny_terminal,
     "Remove terminal permission",
     "取消终端权限",
     "取消終端機權限");
+message!(gamepad_driver_title,
+    "Virtual gamepad driver",
+    "虚拟手柄驱动",
+    "虛擬手把驅動程式");
+message!(gamepad_install,
+    "Install gamepad driver",
+    "安装手柄驱动",
+    "安裝手把驅動程式");
+message!(gamepad_missing,
+    "Install ViGEmBus on this PC to use a remote gamepad.",
+    "在这台电脑上安装 ViGEmBus 后，即可使用远程手柄。",
+    "在這台電腦上安裝 ViGEmBus 後，即可使用遠端手把。");
+message!(gamepad_install_hint,
+    "DeskPane downloads and verifies ViGEmBus 1.22.0, a discontinued third-party driver. Approve the Windows prompt and finish setup.",
+    "DeskPane 将下载并验证已停止维护的第三方驱动 ViGEmBus 1.22.0。请确认 Windows 管理员提示并完成安装。",
+    "DeskPane 將下載並驗證已停止維護的第三方驅動程式 ViGEmBus 1.22.0。請確認 Windows 系統管理員提示並完成安裝。");
+message!(gamepad_installing,
+    "Setting up ViGEmBus… Follow any prompts from Windows and the installer.",
+    "正在安装 ViGEmBus… 请按 Windows 和安装程序的提示操作。",
+    "正在安裝 ViGEmBus… 請依照 Windows 與安裝程式的提示操作。");
+message!(gamepad_installed,
+    "ViGEmBus is installed. Choose Allow gamepad for a trusted device, then reconnect.",
+    "已安装 ViGEmBus。请为受信任的设备选择「允许手柄」，然后重新连接。",
+    "已安裝 ViGEmBus。請為信任的裝置選擇「允許手把」，然後重新連線。");
+message!(gamepad_restart,
+    "Restart Windows to finish installing ViGEmBus.",
+    "请重启 Windows 以完成 ViGEmBus 安装。",
+    "請重新啟動 Windows 以完成 ViGEmBus 安裝。");
+message!(gamepad_cancelled,
+    "Installation cancelled.",
+    "已取消安装。",
+    "已取消安裝。");
+message!(gamepad_failed,
+    "Could not install ViGEmBus. Check your network and administrator permissions, then try again.",
+    "未能安装 ViGEmBus。请检查网络和管理员权限后重试。",
+    "無法安裝 ViGEmBus。請檢查網路和系統管理員權限後再試一次。");
+message!(gamepad_unknown,
+    "Unable to check whether ViGEmBus is installed.",
+    "无法确认是否已安装 ViGEmBus。",
+    "無法確認是否已安裝 ViGEmBus。");
 message!(allow_gamepad,
     "Allow gamepad",
     "允许手柄",
@@ -1421,9 +1461,9 @@ message!(video_unavailable(reason: Display),
     "网络视频不可用 · {reason}",
     "無法使用網路視訊 · {reason}");
 message!(remembered_card(name: Display),
-    "The desktop opens with network video and audio · Saved capture card “{name}”",
-    "进入桌面时使用网络音视频 · 已记住采集卡「{name}」",
-    "開啟桌面時使用網路影音 · 已記住擷取卡「{name}」");
+    "The desktop opens with network video and audio · Saved external input “{name}”",
+    "进入桌面时使用网络音视频 · 已记住外部输入「{name}」",
+    "開啟桌面時使用網路影音 · 已記住外部輸入「{name}」");
 message!(auto_av,
     "Connect video and audio when opening the desktop",
     "进入桌面时自动连接视频和音频",
@@ -1980,10 +2020,18 @@ message!(test_pattern,
     "4K test pattern",
     "4K 测试图",
     "4K 測試圖");
-message!(card_name(name: Display),
-    "Capture card · {name}",
-    "采集卡 · {name}",
-    "擷取卡 · {name}");
+message!(external_input,
+    "External input",
+    "外部输入",
+    "外部輸入");
+message!(external_input_name(name: Display),
+    "External input · {name}",
+    "外部输入 · {name}",
+    "外部輸入 · {name}");
+message!(no_external_input,
+    "No external input detected",
+    "未检测到外部输入",
+    "未偵測到外部輸入");
 message!(desktop_changed,
     "The Host desktop changed or is unavailable. Check for prompts on the Host.",
     "主机桌面已切换或无法访问。请在电脑前查看系统提示。",
@@ -3409,14 +3457,30 @@ message!(vd_modes_available(modes: Display),
     "Available: {modes}",
     "可用：{modes}",
     "可用：{modes}");
-message!(vd_layout_replace,
-    "Replace main",
-    "替代主屏",
-    "取代主螢幕");
+message!(vd_on_connect,
+    "Enabled for the next connection",
+    "已开启，下次连接时应用",
+    "已開啟，下次連線時套用");
+message!(vd_layout,
+    "Display mode",
+    "显示模式",
+    "顯示模式");
 message!(vd_layout_replace_only,
-    "Turn off main",
-    "仅关闭主屏",
-    "僅關閉主螢幕");
+    "Turn off original display",
+    "关闭原主屏",
+    "關閉原主螢幕");
+message!(vd_replace_only_hint,
+    "Use the virtual display as the main display. Restore the original display when you disconnect.",
+    "虚拟屏接替原主屏，断开后恢复原主屏。",
+    "虛擬螢幕接替原主螢幕，中斷連線後恢復原主螢幕。");
+message!(vd_mirror_hint,
+    "Show the same picture on both displays. Windows may use a lower resolution or refresh rate.",
+    "两块屏幕显示相同画面，分辨率或刷新率可能降低。",
+    "兩個螢幕顯示相同畫面，解析度或更新率可能降低。");
+message!(vd_extend_hint,
+    "Add a separate desktop area without changing the main display.",
+    "保留主屏，增加一块独立的桌面区域。",
+    "保留主螢幕，新增獨立的桌面區域。");
 message!(vd_layout_mirror,
     "Mirror",
     "复制",

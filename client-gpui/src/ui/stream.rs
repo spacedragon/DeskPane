@@ -222,6 +222,7 @@ pub(super) struct Stream {
     pub handoff_us: u64,
     pub input_peak: u64,
     pub last_decode: Option<u16>,
+    picked_at: Option<Instant>,
     waiting: Option<Instant>,
     behind: Option<(u16, Instant)>,
     target: Option<(u32, u32)>,
@@ -266,6 +267,7 @@ impl Default for Stream {
             handoff_us: 0,
             input_peak: 0,
             last_decode: None,
+            picked_at: None,
             waiting: None,
             behind: None,
             target: None,
@@ -405,6 +407,7 @@ impl Stream {
         counts.submitted = None;
         *self.display.lock() = counts;
         self.last_decode = None;
+        self.picked_at = None;
         self.waiting = None;
     }
 
@@ -439,7 +442,15 @@ impl Stream {
 
     pub fn picked(&mut self, seq: u16) {
         self.last_decode = Some(seq);
+        self.picked_at = Some(Instant::now());
         self.display.lock().pick(seq);
+    }
+
+    /// Whether a change outside the picture can be drawn with the next one.
+    /// When pictures stop, the 200 ms tick draws what was left waiting.
+    pub fn next_picture_is_near(&self, now: Instant) -> bool {
+        self.picked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
     }
 
     pub fn observe(
@@ -735,7 +746,7 @@ impl Stream {
             let mut row = json!({
                 "elapsed_ms":self.start.elapsed().as_millis() as u64,"window_ms":(seconds*1000.) as u64,
                 "epoch":self.health.map(|h|h.0.epoch),"host_last_seq":self.health.and_then(|h|h.0.latest),
-                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC"|"INTEL-QSV")),
+                "host":host,"encoder":encoder.filter(|s|matches!(*s,"MFT-HW"|"MFT-SW"|"NVENC"|"AMF"|"INTEL-QSV")),
                 "send_peak_100ms_mbps":host.map(|h|h.peak_100ms_bytes as f64*0.00008),
                 "send_mbps":send,"path":rx.path,"ping_rtt_ms":rtt,
                 "rx_mbps":rx.bitrate_mbps,"rx_fps":rx.rx_fps,"gap_total":rx.sequence_gaps,
@@ -1176,6 +1187,22 @@ mod tests {
         ] {
             assert_eq!(Rebuild::classify(reason), category);
         }
+    }
+
+    #[test]
+    fn ui_changes_wait_only_while_pictures_arrive() {
+        let ms = Duration::from_millis;
+        let mut s = Stream::default();
+        assert!(!s.next_picture_is_near(Instant::now()));
+        s.picked(10);
+        let at = s.picked_at.unwrap();
+        assert!(s.next_picture_is_near(at + ms(17)));
+        assert!(!s.next_picture_is_near(at + ms(100)));
+        s.picked(11);
+        assert!(s.next_picture_is_near(s.picked_at.unwrap() + ms(99)));
+        // A new source has not delivered anything yet.
+        s.invalidate();
+        assert!(!s.next_picture_is_near(at));
     }
 
     #[test]

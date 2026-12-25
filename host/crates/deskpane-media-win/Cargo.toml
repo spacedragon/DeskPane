@@ -3,15 +3,18 @@ name = "deskpane-media-win"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "DeskPane Windows zero-copy GPU capture (DXGI/WGC), D3D11 BGRA->NV12 420f conversion, and hardware video encoding (NVENC + MFT)"
+description = "DeskPane Windows zero-copy GPU capture (DXGI/WGC), D3D11 BGRA->NV12 420f conversion, and hardware video encoding (NVENC, AMF, MFT)"
 
 [dependencies]
 deskpane-protocol = { path = "../deskpane-protocol" }
 mousiki = "0.2.1"
 thiserror = "2"
+
+[dev-dependencies]
 tracing = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+tracing = "0.1"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
