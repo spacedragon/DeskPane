@@ -2388,8 +2388,9 @@ async fn handle_control_session<S>(
                             &mut clipboard, &mut images, &mut outbound, &host_id, text, allowed,
                         ).await;
                     }
-                    LocalCopy::Text(_) => {}
-                    LocalCopy::Unshared => {
+                    // Not for this client, or not yet, but still newer than
+                    // its image.
+                    LocalCopy::Text(_) | LocalCopy::Unshared => {
                         for body in images.give_way(&mut clipboard).await {
                             outbound.push(WireMessage::v1(body));
                         }

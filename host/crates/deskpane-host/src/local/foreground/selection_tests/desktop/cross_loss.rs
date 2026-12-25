@@ -40,7 +40,7 @@ fn reader(images: &SessionImages, epoch: u64) -> ImageGrant {
 async fn held_write(
     relay: &ServiceClipboard, epoch: u64,
 ) -> (impl std::future::Future<Output = Result<(), String>> + '_, ImageWrite) {
-    let mut pending = Box::pin(relay.write_image_at(epoch, pixels()));
+    let mut pending = Box::pin(relay.write_image_at(epoch, relay.copies(), pixels()));
     tokio::select! {
         biased;
         _ = &mut pending => panic!("write should be waiting for the foreground"),

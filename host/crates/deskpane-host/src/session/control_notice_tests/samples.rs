@@ -159,6 +159,51 @@ async fn text_read_for_a_source_opened_by_images_ends_at_confirmation() {
     }).await.expect("session did not drain");
 }
 
+// Text that the client may not get yet is still newer than its upload.
+#[tokio::test]
+async fn text_that_is_not_shared_yet_replaces_an_image_on_its_way() {
+    use crate::clipboard_image::{ClipboardImage, EncodedImage};
+    use deskpane_protocol::ClipboardImageStage::{Accepted, Rejected};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut visit, _) = Visit::configured(
+            Capabilities { clipboard_image: true, ..negotiated() },
+            false, true, Arc::new(MockDesktopBackend::default()),
+            |runtime| runtime.service_clipboard = Some(
+                crate::service_clipboard::ServiceClipboard::new(true, || true),
+            ),
+        ).await;
+        let runtime = visit.runtime.clone();
+        let relay = runtime.service_clipboard.as_ref().unwrap();
+        visit.send(MessageBody::ControlState(ControlState {
+            active: true, reason: "ready".into(), text_control_epoch: None,
+        })).await;
+        visit.barrier(1, &[]).await;
+        let image = ClipboardImage::new(1, 1, vec![1, 2, 3, 255]).unwrap();
+        let offer = EncodedImage::encode(&image).unwrap().offer("up".into(), "peer".into(), None);
+        visit.send(MessageBody::ClipboardImageOffer(offer)).await;
+        let mut answers = Vec::new();
+        for seq in [2, 3] {
+            visit.send(MessageBody::Ping(Ping { seq, sent_at_ms: 0 })).await;
+            loop {
+                match read_message(&mut visit.stream).await.unwrap().unwrap().body {
+                    MessageBody::Pong(_) => break,
+                    MessageBody::ClipboardImageAck(ack) => answers.push((ack.stage, ack.reason)),
+                    MessageBody::ClipboardImageState { .. } => (),
+                    other => panic!("{other:?}"),
+                }
+            }
+            if seq == 2 {
+                assert_eq!(answers, [(Accepted, None)]);
+                relay.publish(relay.generation(), "newer".into());
+                while !relay.copies_drained() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        assert_eq!(answers[1..], [(Rejected, Some("superseded".into()))]);
+    }).await.expect("session did not drain");
+}
+
 // The user's process runs on another thread. It can publish at any point of the
 // confirmation, just before the relay's new generation or just after.
 #[tokio::test]

@@ -22,7 +22,7 @@ use deskpane_protocol::{
     ClipboardImageStage::{self, Accepted, Applied, Rejected},
     ClipboardToggle, ClipboardUpdate, ControlState, ErrorCode, Hello, MessageBody, SessionRequest, WireMessage,
 };
-use std::{future::Future, io::Read, process::Stdio};
+use std::{future::Future, io::Read, process::Stdio, sync::atomic::AtomicUsize};
 use tokio::{
     io::{duplex, DuplexStream},
     net::windows::named_pipe::{ClientOptions, ServerOptions},
@@ -30,13 +30,45 @@ use tokio::{
 use windows_sys::Win32::System::StationsAndDesktops::SetThreadDesktop;
 
 const PIPE: &str = "DESKPANE_TEST_PIPE";
-/// While this file exists the screen counts as locked, for both processes.
-const LOCKED: &str = "DESKPANE_TEST_LOCKED";
-/// Longer than the helper and the session take to notice anything.
-const SETTLE: Duration = Duration::from_millis(900);
+/// Files in this directory are signals between the two processes.
+const SIGNALS: &str = "DESKPANE_TEST_SIGNALS";
+/// While it exists the screen counts as locked, for both processes.
+const LOCKED: &str = "locked";
+/// While it exists the tray does not finish converting an image.
+const HOLD: &str = "hold";
+/// The tray has begun to convert the image that it is held at.
+const CONVERTING: &str = "converting";
+
+/// Exchanges completed over the text and the image pipe.
+static LOOKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+fn signal(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(SIGNALS).unwrap()).join(name)
+}
+
+fn raise(name: &str) {
+    std::fs::write(signal(name), "").unwrap();
+}
+
+fn lower(name: &str) {
+    std::fs::remove_file(signal(name)).unwrap();
+}
 
 fn unlocked() -> bool {
-    !std::env::var_os(LOCKED).is_some_and(|file| PathBuf::from(file).exists())
+    !signal(LOCKED).exists()
+}
+
+/// The tray has looked at the clipboard, from start to end, after this call
+/// and passed on what it found.
+async fn looked() {
+    let before = LOOKS.each_ref().map(|n| n.load(Ordering::SeqCst));
+    within(async {
+        // One exchange may have been under way.
+        while LOOKS.iter().zip(before).any(|(n, before)| n.load(Ordering::SeqCst) < before + 2) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 }
 
 fn station_runtime(desktop: usize) -> tokio::runtime::Runtime {
@@ -68,7 +100,16 @@ fn tray_child() {
         std::process::exit(0);
     });
     let window = ReaderWindow::new();
-    let helper = Helper::new(unlocked, Arc::new(clipboard_image_win32::dibv5_for));
+    let convert = |image: &EncodedImage| {
+        if signal(HOLD).exists() {
+            raise(CONVERTING);
+            while signal(HOLD).exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        clipboard_image_win32::dibv5_for(image)
+    };
+    let helper = Helper::new(unlocked, Arc::new(convert));
     station_runtime(desktop).block_on(run(window.handle(), &helper, |channel| {
         ClientOptions::new().open(format!("{pipe}-{channel:?}"))
     }));
@@ -85,7 +126,7 @@ async fn serve(name: String, channel: Channel, runtime: Arc<HostRuntime>) -> Res
         pipe.connect().await?;
         let next = listen(false)?;
         let relay = runtime.service_clipboard.as_ref().unwrap();
-        let _ = tokio::time::timeout(IMAGE_EXCHANGE_LIMIT, async {
+        let done = tokio::time::timeout(IMAGE_EXCHANGE_LIMIT, async {
             let mut request = vec![0; pipe.read_u16().await?.into()];
             pipe.read_exact(&mut request).await?;
             match serde_json::from_slice(&request)? {
@@ -95,6 +136,9 @@ async fn serve(name: String, channel: Channel, runtime: Arc<HostRuntime>) -> Res
             }
         })
         .await;
+        if matches!(done, Ok(Ok(()))) {
+            LOOKS[usize::from(channel == Channel::ClipboardImage)].fetch_add(1, Ordering::SeqCst);
+        }
         pipe = next;
     }
 }
@@ -165,7 +209,7 @@ impl Visitor {
         if images {
             visitor.enabled(true).await;
         }
-        tokio::time::sleep(SETTLE).await;
+        looked().await;
         visitor
     }
 
@@ -260,7 +304,7 @@ impl Visitor {
     /// Nothing about the clipboard arrives. The client's text proves that
     /// everything before it was handled.
     async fn silent(&mut self) {
-        tokio::time::sleep(SETTLE).await;
+        looked().await;
         let marker = ClipboardUpdate {
             update_id: "marker".into(),
             source_device_id: "mac".into(),
@@ -307,10 +351,9 @@ fn service_child() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let locked = dir.path().join("locked");
     let pipe = format!(r"\\.\pipe\DeskPane-test-{}", uuid::Uuid::new_v4());
     // Before any other thread runs, and only in this process.
-    unsafe { std::env::set_var(LOCKED, &locked) };
+    unsafe { std::env::set_var(SIGNALS, dir.path()) };
     let desktop = enter_private_station();
     let mut tray = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["winsvc::clipboard::session_tests::tray_child", "--exact", "--ignored", "--nocapture"])
@@ -349,7 +392,7 @@ fn service_child() {
         other_programs_and_limits(&host).await;
         ended_transfers(&host).await;
         sync_off(&host).await;
-        locked_screen(&host, &locked).await;
+        locked_screen(&host).await;
         old_client(&host).await;
     });
     drop(tray.stdin.take());
@@ -380,30 +423,45 @@ async fn copies_replace_uploads(host: &Arc<HostRuntime>) {
     let image = EncodedImage::encode(&picture(20, 64, 64)).unwrap();
     let files = vec![PathBuf::from(r"C:\DeskPane\theirs.txt")];
     let theirs = picture(21, 40, 30);
-    for noticed in [true, false] {
-        for kind in ["files", "image", "text"] {
+    // More than the client gets.
+    let long = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
+    // While the upload is on its way, and when the tray has the image already.
+    for converting in [false, true] {
+        for kind in ["files", "image", "text", "long text"] {
             visitor.offer(kind, &image).await;
-            if !noticed {
-                // Complete before the tray looks at the clipboard again.
+            if converting {
+                raise(HOLD);
                 visitor.upload(kind, &image).await;
+                within(async {
+                    while !signal(CONVERTING).exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
             }
             match kind {
                 "files" => set_win32_clipboard_files(&files).unwrap(),
                 "image" => host_copies(&theirs),
-                _ => set_win32_clipboard_text("theirs").unwrap(),
+                "text" => set_win32_clipboard_text("theirs").unwrap(),
+                _ => set_win32_clipboard_text(&long).unwrap(),
             }
-            assert_eq!(visitor.answer(kind).await, rejected("superseded"), "{kind} {noticed}");
+            if converting {
+                lower(HOLD);
+                lower(CONVERTING);
+            }
+            assert_eq!(visitor.answer(kind).await, rejected("superseded"), "{kind} {converting}");
             match kind {
-                "files" => (),
                 "image" => visitor.gets(&theirs).await,
-                _ => visitor.gets_text("theirs").await,
+                "text" => visitor.gets_text("theirs").await,
+                _ => (),
             }
-            tokio::time::sleep(SETTLE).await;
+            looked().await;
             assert!(visitor.pixels(kind, Upload).await.is_none());
             match kind {
                 "files" => assert_eq!(get_win32_clipboard_files().unwrap().as_ref(), Some(&files)),
                 "image" => assert!(host_image().as_ref() == Some(&theirs)),
-                _ => assert_eq!(get_win32_clipboard_text().unwrap().as_deref(), Some("theirs")),
+                "text" => assert_eq!(get_win32_clipboard_text().unwrap().as_deref(), Some("theirs")),
+                _ => assert!(get_win32_clipboard_text().unwrap().as_ref() == Some(&long)),
             }
             visitor.sends("next", &picture(22, 32, 8)).await;
         }
@@ -426,25 +484,15 @@ async fn other_programs_and_limits(host: &Arc<HostRuntime>) {
             windows_sys::Win32::System::Threading::GetCurrentThreadId(),
         ) as usize
     };
-    for held in [60, 250] {
-        // Another program reads the copy before the tray gets to it.
-        let image = picture(held as u8, 90, 60);
-        host_copies(&image);
-        let rival = Rival::open(desktop);
-        tokio::time::sleep(Duration::from_millis(held)).await;
-        assert!(rival.close());
-        visitor.gets(&image).await;
-        // And while an image of the client is about to be written.
-        let image = picture(held as u8 + 1, 90, 60);
-        let encoded = EncodedImage::encode(&image).unwrap();
-        visitor.offer("held", &encoded).await;
-        let rival = Rival::open(desktop);
-        visitor.upload("held", &encoded).await;
-        tokio::time::sleep(Duration::from_millis(held)).await;
-        assert!(rival.close());
-        assert_eq!(visitor.answer("held").await, (Applied, None));
-        assert!(host_image() == Some(image));
-    }
+    // Another program reads the copy and takes its time. The tray has looked
+    // in vain by then, and gets the copy once the other program is done. How
+    // a write waits is tested without a session.
+    let image = picture(60, 90, 60);
+    host_copies(&image);
+    let rival = Rival::open(desktop);
+    looked().await;
+    assert!(rival.close(), "closed under the other program");
+    visitor.gets(&image).await;
 
     // One pixel too wide: it stays here, and the session goes on.
     let side = clipboard_image_win32::MAX_SIDE;
@@ -496,34 +544,34 @@ async fn sync_off(host: &Arc<HostRuntime>) {
             }
             visitor.enabled(enabled).await;
             if enabled {
-                tokio::time::sleep(SETTLE).await;
+                looked().await;
                 host_copies(&picture(shade, 32, 8));
                 visitor.gets(&picture(shade, 32, 8)).await;
             } else {
                 host_copies(&picture(shade, 32, 8));
                 visitor.send(MessageBody::ClipboardImageOffer(image.offer("off".into(), "mac".into(), None))).await;
                 assert_eq!(visitor.answer("off").await, rejected("not_allowed"));
-                tokio::time::sleep(SETTLE).await;
+                looked().await;
                 assert!(host_image() == Some(picture(shade, 32, 8)));
             }
         }
     }
 }
 
-async fn locked_screen(host: &Arc<HostRuntime>, locked: &std::path::Path) {
+async fn locked_screen(host: &Arc<HostRuntime>) {
     let mut visitor = Visitor::new(host, modern()).await;
     let image = EncodedImage::encode(&picture(60, 64, 64)).unwrap();
     // An image on its way in either direction ends with the lock.
     host_copies(&picture(61, 32, 8));
     let download = visitor.offered().await.update_id;
-    std::fs::write(locked, "").unwrap();
+    raise(LOCKED);
     visitor.enabled(false).await;
     assert!(visitor.pixels(&download, Download).await.is_none());
     host_copies(&picture(62, 32, 8));
     visitor.send(MessageBody::ClipboardImageOffer(image.offer("locked".into(), "mac".into(), None))).await;
     assert_eq!(visitor.answer("locked").await, rejected("not_allowed"));
-    tokio::time::sleep(SETTLE).await;
-    std::fs::remove_file(locked).unwrap();
+    looked().await;
+    lower(LOCKED);
     visitor.enabled(true).await;
     // What was copied meanwhile stays here.
     visitor.silent().await;
@@ -535,10 +583,10 @@ async fn locked_screen(host: &Arc<HostRuntime>, locked: &std::path::Path) {
     visitor.offer(id, &image).await;
     let mut pixels = visitor.pixels(id, Upload).await.unwrap();
     pixels.write_all(&image.png()[..100]).await.unwrap();
-    std::fs::write(locked, "").unwrap();
+    raise(LOCKED);
     visitor.enabled(false).await;
     assert_eq!(within(pixels.read(&mut [0])).await.unwrap_or(0), 0);
-    std::fs::remove_file(locked).unwrap();
+    lower(LOCKED);
     visitor.enabled(true).await;
     assert!(host_image() == Some(picture(64, 32, 8)));
 }

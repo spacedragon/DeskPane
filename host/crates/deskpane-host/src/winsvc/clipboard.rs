@@ -1,5 +1,5 @@
 use super::*;
-use crate::clipboard_image::{EncodedImage, ImageError};
+use crate::clipboard_image::{png_size, EncodedImage, ImageError, PNG_START_BYTES};
 use crate::desktop::windows::{
     clipboard_image_win32, clipboard_sequence, read_win32_clipboard_image,
     write_relayed_clipboard_image,
@@ -7,7 +7,10 @@ use crate::desktop::windows::{
 use crate::image_writer::ImageWriter;
 use crate::service_clipboard::ServiceClipboard;
 use deskpane_protocol::{CLIPBOARD_IMAGE_MAX_BYTES, MAX_CLIPBOARD_TEXT_BYTES};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use windows_sys::Win32::System::{DataExchange::*, Memory::*};
 
@@ -45,10 +48,13 @@ pub async fn exchange(
     relay: &ServiceClipboard,
 ) -> Result<()> {
     let id = relay.exchange_text_write(pipe).await?;
-    if let Some(text) = receive(pipe).await? {
-        relay.publish(id, text);
-    }
-    pipe.write_u8(1).await
+    // Publishing ends an older image, so the helper may count on that once it
+    // has the answer. It hears if the session will not learn of the text.
+    let known = match receive(pipe).await? {
+        Some(text) => relay.publish(id, text),
+        None => true,
+    };
+    pipe.write_u8(u8::from(known)).await
 }
 
 #[cfg(test)]
@@ -159,7 +165,7 @@ async fn poll(
             *baseline = (id, GetClipboardSequenceNumber());
         }
         if applied {
-            helper.shared_text(baseline.1);
+            helper.passed_on(baseline.1);
         }
     } else {
         local = unsafe { local_text(hwnd, id, baseline, ordinary) };
@@ -170,9 +176,11 @@ async fn poll(
         *baseline = (0, 0);
     }
     send(&mut pipe, local.as_deref()).await?;
-    pipe.read_u8().await?;
-    if local.is_some() {
-        helper.shared_text(baseline.1);
+    let known = pipe.read_u8().await? == 1;
+    if local.is_some() && known {
+        helper.passed_on(baseline.1);
+    } else {
+        helper.kept_back(baseline.1);
     }
     Ok(())
 }
@@ -182,12 +190,9 @@ async fn poll(
 pub(super) const IMAGE_EXCHANGE_LIMIT: Duration = Duration::from_secs(15);
 pub(super) const IMAGE_PIPE_BUFFER: usize = 1 << 20;
 const NO_IMAGE: u32 = u32::MAX;
-/// Instead of an image: the user copied files, which this relay does not
-/// carry. They still replace an older image that is on its way.
-const FILES: u32 = u32::MAX - 1;
-
-/// How long the session may take to end an image that a copy has overtaken.
-const HANDOVER_LIMIT: Duration = Duration::from_millis(500);
+/// Instead of an image: the user copied something that the session does not
+/// get, such as files. It still replaces an older image that is on its way.
+const UNSHARED: u32 = u32::MAX - 1;
 
 /// The helper's answers about an image for the user's clipboard.
 const REFUSED: u8 = 0;
@@ -199,12 +204,12 @@ const OVERTAKEN: u8 = 2;
 /// What the user copied, as the helper passes it on.
 enum Copy {
     Image(EncodedImage),
-    Files,
+    Unshared,
 }
 
 async fn send_copy(pipe: &mut (impl AsyncWriteExt + Unpin), copy: Option<&Copy>) -> Result<()> {
     match copy {
-        Some(Copy::Files) => pipe.write_u32(FILES).await,
+        Some(Copy::Unshared) => pipe.write_u32(UNSHARED).await,
         Some(Copy::Image(image)) => send_image(pipe, Some(image.png())).await,
         None => send_image(pipe, None).await,
     }
@@ -228,14 +233,20 @@ async fn receive_image(pipe: &mut (impl AsyncReadExt + Unpin)) -> Result<Option<
     }
 }
 
-/// Checks the length before reading and the PNG header after, never the
-/// pixels.
+/// Checks the length and the PNG header first, never the pixels. Memory only
+/// grows with what arrives, not with what the other side announces.
 async fn receive_png(pipe: &mut (impl AsyncReadExt + Unpin), size: u32) -> Result<EncodedImage> {
-    if size > CLIPBOARD_IMAGE_MAX_BYTES {
+    if size > CLIPBOARD_IMAGE_MAX_BYTES || (size as usize) < PNG_START_BYTES {
         return Err(denied());
     }
-    let mut png = vec![0; size as usize];
+    let mut png = vec![0; PNG_START_BYTES];
     pipe.read_exact(&mut png).await?;
+    png_size(&png).map_err(|_| denied())?;
+    let rest = u64::from(size) - PNG_START_BYTES as u64;
+    AsyncReadExt::take(&mut *pipe, rest).read_to_end(&mut png).await?;
+    if png.len() != size as usize {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     EncodedImage::from_png_bytes(png).map_err(|_| denied())
 }
 
@@ -247,40 +258,45 @@ async fn receive_png(pipe: &mut (impl AsyncReadExt + Unpin), size: u32) -> Resul
 /// generation. Once the helper has converted it, it asks again, and may only
 /// write if the session still wants this image under that generation. Only
 /// a write that happened confirms it. A copy that the session has not heard of
-/// yet wins over the image, whose end the session then announces as such.
+/// yet wins over the image, which the session then reports as superseded.
 /// Then the helper may pass on a copy the user made, which counts only under
 /// the generation it was read under.
 pub async fn exchange_image(
     pipe: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     relay: &ServiceClipboard,
 ) -> Result<()> {
-    let id = relay.image_generation();
+    // Together, so that an image never goes out under the number of an earlier
+    // round. The round can end while the helper has yet to read the number.
+    let (id, write) = relay.take_image_write_with_generation();
     pipe.write_u64(id).await?;
-    let write = if id == 0 {
-        None
-    } else {
-        relay.take_image_write()
-    };
+    let write = write.filter(|write| relay.wants_image(id, write));
     send_image(pipe, write.as_ref().map(|w| &w.image.png()[..])).await?;
     if let Some(mut write) = write {
         let mut answer = pipe.read_u8().await?;
         if answer == DONE {
-            let go = !write.result.is_closed() && relay.image_generation() == id;
+            let go = relay.wants_image(id, &write);
             pipe.write_u8(u8::from(go)).await?;
-            answer = if go { pipe.read_u8().await? } else { REFUSED };
+            answer = if go {
+                tokio::select! {
+                    answer = pipe.read_u8() => answer?,
+                    // The end of the pipe tells a helper that waits for a
+                    // busy clipboard to give up.
+                    () = write.result.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
+                }
+            } else {
+                REFUSED
+            };
         }
-        // If the session has already ended the image it knows of something
-        // newer, which this must not end.
-        if answer == OVERTAKEN && !write.result.is_closed() {
-            relay.publish_unshared(id);
-            let _ = tokio::time::timeout(HANDOVER_LIMIT, write.result.closed()).await;
+        if answer == OVERTAKEN {
+            write.overtake();
         }
         let _ = write.result.send(answer == DONE);
     }
     match pipe.read_u32().await? {
         NO_IMAGE => (),
-        _ if id == 0 => return Err(denied()),
-        FILES => relay.publish_unshared(id),
+        // Not even read if it belongs to a round that is over.
+        _ if id == 0 || relay.image_generation() != id => return Err(denied()),
+        UNSHARED => relay.publish_unshared(id),
         size => relay.publish_image(id, receive_png(pipe, size).await?),
     }
     pipe.write_u8(1).await
@@ -296,6 +312,8 @@ pub(super) struct Helper {
     publishing: tokio::sync::Mutex<()>,
     /// Image generation and clipboard sequence last accounted for.
     images: std::sync::Mutex<(u64, u32)>,
+    /// Clipboard sequence of text that the text loop does not pass on.
+    kept_back: AtomicU32,
     ordinary: fn() -> bool,
     /// Verifies the PNG and builds the bitmap that goes next to it.
     convert: Convert,
@@ -307,6 +325,7 @@ impl Helper {
             writer: Default::default(),
             publishing: Default::default(),
             images: Default::default(),
+            kept_back: Default::default(),
             ordinary,
             convert,
         }
@@ -318,14 +337,20 @@ impl Helper {
         }
     }
 
-    /// Text that the session sent or has just got is not news to it, so it
-    /// does not win over an image that comes after.
-    fn shared_text(&self, sequence: u32) {
+    /// Text that the session sent, or has taken from the user, is not news to
+    /// it, so it does not win over an image that comes after.
+    fn passed_on(&self, sequence: u32) {
         let mut seen = self.images.lock().unwrap();
         // Unless the user copied again since then.
         if seen.1 != 0 && clipboard_sequence() == sequence {
             seen.1 = sequence;
         }
+    }
+
+    /// Text that the session does not get, for example because it is too long.
+    /// The image loop then says that there is something newer.
+    fn kept_back(&self, sequence: u32) {
+        self.kept_back.store(sequence, Ordering::SeqCst);
     }
 
     /// Converts on a worker, asks the SYSTEM side whether the image is still
@@ -347,7 +372,9 @@ impl Helper {
         }
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<bool>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Option<u32>>();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<Option<u32>>();
+        let ended = Arc::new(AtomicBool::new(false));
+        let gone = ended.clone();
         let (convert, ordinary) = (self.convert.clone(), self.ordinary);
         self.writer.lock().await.start(move |current| {
             let dib = convert(&image).map_err(|error| error.to_string())?;
@@ -355,8 +382,9 @@ impl Helper {
             // A closed pipe or a timeout drops the sender: no write.
             let go = go_rx.recv_timeout(IMAGE_EXCHANGE_LIMIT).unwrap_or(false);
             let written = if go {
-                write_relayed_clipboard_image(image.png(), &dib, expected, &|| {
-                    ordinary() && current()
+                let wait = || ordinary() && !gone.load(Ordering::SeqCst);
+                write_relayed_clipboard_image(image.png(), &dib, expected, &wait, &|| {
+                    wait() && current()
                 })
             } else {
                 Err("the session no longer wants this image".into())
@@ -374,7 +402,16 @@ impl Helper {
         if !go {
             return Ok(());
         }
-        let written = done_rx.await.ok().flatten();
+        let written = tokio::select! {
+            biased;
+            written = &mut done_rx => written,
+            // Nothing is due before the answer, so the session is gone.
+            _ = pipe.read_u8() => {
+                ended.store(true, Ordering::SeqCst);
+                done_rx.await
+            }
+        };
+        let written = written.ok().flatten();
         if let Some(sequence) = written {
             // Our own write is not a copy to report back.
             *self.images.lock().unwrap() = (id, sequence);
@@ -401,6 +438,15 @@ impl Helper {
             if seen.1 == sequence {
                 return None;
             }
+            // Text is up to the text loop. Until it is done with it, no image
+            // may replace it.
+            let has = |format| unsafe { IsClipboardFormatAvailable(format) } != 0;
+            if has(clipboard_image_win32::CF_UNICODETEXT)
+                && !has(clipboard_image_win32::CF_HDROP)
+                && self.kept_back.load(Ordering::SeqCst) != sequence
+            {
+                return None;
+            }
             std::mem::replace(&mut *seen, (id, sequence))
         };
         if !(self.ordinary)() {
@@ -412,9 +458,12 @@ impl Helper {
             return None;
         };
         let Some(raw) = raw else {
-            // CF_HDROP. Files count before anything offered next to them.
-            let files = unsafe { IsClipboardFormatAvailable(15) } != 0;
-            return files.then_some((sequence, Copy::Files));
+            // Files, or text that was kept back. They count before anything
+            // offered next to them.
+            let newer = [clipboard_image_win32::CF_HDROP, clipboard_image_win32::CF_UNICODETEXT]
+                .iter()
+                .any(|&format| unsafe { IsClipboardFormatAvailable(format) } != 0);
+            return newer.then_some((sequence, Copy::Unshared));
         };
         let image = tokio::task::spawn_blocking(move || {
             let pixels = clipboard_image_win32::decode_raw_image(raw).ok()?;
@@ -521,6 +570,8 @@ async fn run<P: AsyncReadExt + AsyncWriteExt + Unpin>(
 }
 
 #[cfg(test)]
+mod pipe_tests;
+#[cfg(test)]
 mod session_tests;
 
 /// Both sides of the image relay over an in-memory pipe, with real Win32
@@ -587,6 +638,14 @@ mod tests {
         }
     }
 
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+
+    /// Always the ordinary desktop.
+    fn asked() -> bool {
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
     struct Rig {
         relay: Arc<ServiceClipboard>,
         helper: Arc<Helper>,
@@ -606,7 +665,7 @@ mod tests {
             // The private station has no input desktop, so it never counts
             // as the ordinary one. Everything else is as in production.
             let helper = Arc::new(Helper::new(
-                || true,
+                asked,
                 Arc::new(move |image: &EncodedImage| {
                     let _ = started.send(());
                     held.wait();
@@ -628,9 +687,10 @@ mod tests {
             let (relay, helper) = (self.relay.clone(), self.helper.clone());
             tokio::spawn(async move {
                 let (mut system, mut user) = tokio::io::duplex(1 << 16);
+                // As with a real pipe, one side ends with the other.
                 tokio::join!(
-                    exchange_image(&mut system, &relay),
-                    helper.exchange(&mut user)
+                    async move { exchange_image(&mut system, &relay).await },
+                    async move { helper.exchange(&mut user).await }
                 )
             })
         }
@@ -646,7 +706,11 @@ mod tests {
             image: &EncodedImage,
         ) -> tokio::task::JoinHandle<std::result::Result<(), String>> {
             let (relay, image) = (self.relay.clone(), image.clone());
-            tokio::spawn(async move { relay.write_image(image).await })
+            let mut write = Box::pin(async move { relay.write_image(image).await });
+            // The relay has the image when this returns.
+            let mut now = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(write.as_mut(), &mut now).is_pending());
+            tokio::spawn(write)
         }
 
         /// Forgets conversions that started earlier.
@@ -662,10 +726,6 @@ mod tests {
                 "{next:?}"
             );
         }
-    }
-
-    async fn queued() {
-        tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
     #[test]
@@ -734,10 +794,10 @@ mod tests {
             })
             .build()
             .unwrap();
-        runtime.block_on(relay_scenarios());
+        runtime.block_on(relay_scenarios(desktop));
     }
 
-    async fn relay_scenarios() {
+    async fn relay_scenarios(desktop: usize) {
         let mut rig = Rig::new();
         let (a, _) = sample(1);
         copy_image(&a);
@@ -763,7 +823,6 @@ mod tests {
         // but is not reported back.
         let (c, c_png) = sample(3);
         let write = rig.send(&c_png);
-        queued().await;
         rig.settle().await;
         assert_eq!(write.await.unwrap(), Ok(()));
         assert_eq!(clipboard_image(), Some(c.clone()));
@@ -776,7 +835,6 @@ mod tests {
         rig.drain();
         rig.pause.hold();
         let write = rig.send(&d_png);
-        queued().await;
         let transaction = rig.transact();
         rig.converting.recv().await.unwrap();
         rig.helper.give_way().await;
@@ -790,10 +848,32 @@ mod tests {
             get_win32_clipboard_text().unwrap().as_deref(),
             Some("newer text")
         );
-        // A session that sent this text itself has ended the image before.
-        let (_, LocalCopy::Unshared) = rig.copies.try_recv().unwrap() else {
-            panic!()
-        };
+        rig.settle().await;
+        rig.no_copy();
+
+        // The image loop has now seen the text, but it is up to the text loop.
+        // Until that has passed it on, no image replaces it.
+        for passed_on in [false, true] {
+            let (image, png) = sample(5);
+            if passed_on {
+                rig.helper.passed_on(clipboard_sequence());
+            }
+            let write = rig.send(&png);
+            rig.settle().await;
+            if passed_on {
+                assert_eq!(write.await.unwrap(), Ok(()));
+                assert_eq!(clipboard_image(), Some(image));
+            } else {
+                assert_eq!(write.await.unwrap(), Err("superseded".into()));
+                assert_eq!(get_win32_clipboard_text().unwrap().as_deref(), Some("newer text"));
+            }
+            rig.no_copy();
+        }
+        // Text that stays here still ends an image on its way.
+        set_win32_clipboard_text("kept back").unwrap();
+        rig.helper.kept_back(clipboard_sequence());
+        rig.settle().await;
+        assert!(matches!(rig.copies.try_recv(), Ok((_, LocalCopy::Unshared))));
         rig.settle().await;
         rig.no_copy();
 
@@ -809,7 +889,6 @@ mod tests {
         rig.drain();
         rig.pause.hold();
         let write = rig.send(&e_png);
-        queued().await;
         let transaction = rig.transact();
         rig.converting.recv().await.unwrap();
         let before = clipboard_sequence();
@@ -819,8 +898,7 @@ mod tests {
         rig.relay.allow(true);
         rig.pause.release();
         let (system, user) = transaction.await.unwrap();
-        system.unwrap();
-        user.unwrap();
+        assert!(system.is_err() && user.is_err(), "a copy for a round that is over");
         assert!(write.await.unwrap().is_err());
         assert_ne!(clipboard_sequence(), before);
         assert_eq!(clipboard_image(), Some(f.clone()));
@@ -839,7 +917,6 @@ mod tests {
         rig.drain();
         rig.pause.hold();
         let write = rig.send(&h_png);
-        queued().await;
         let transaction = rig.transact();
         rig.converting.recv().await.unwrap();
         let before = clipboard_sequence();
@@ -858,7 +935,6 @@ mod tests {
         rig.drain();
         rig.pause.hold();
         let write = rig.send(&i_png);
-        queued().await;
         let (mut system, mut user) = tokio::io::duplex(1 << 16);
         let helper = rig.helper.clone();
         let user_side = tokio::spawn(async move { helper.exchange(&mut user).await });
@@ -879,7 +955,6 @@ mod tests {
 
         // A conversion that fails is reported and leaves the clipboard.
         let write = rig.send(&EncodedImage::from_png_bytes(damaged(&i_png)).unwrap());
-        queued().await;
         rig.settle().await;
         assert!(write.await.unwrap().is_err());
         assert_eq!(clipboard_image(), Some(g.clone()));
@@ -895,8 +970,7 @@ mod tests {
         rig.no_copy();
 
         // A copy that the session has not heard of yet wins over its image,
-        // before and during the conversion. The session hears of it before
-        // the image fails, and has time to end it.
+        // before and during the conversion.
         for during in [false, true] {
             let (theirs, _) = sample(12);
             let (_, png) = sample(13);
@@ -905,32 +979,51 @@ mod tests {
             if !during {
                 copy_image(&theirs);
             }
-            let mut write = rig.send(&png);
-            queued().await;
-            let transaction = rig.transact();
+            let write = rig.send(&png);
+                let transaction = rig.transact();
             if during {
                 rig.converting.recv().await.unwrap();
                 copy_image(&theirs);
             }
             rig.pause.release();
-            let next = tokio::time::timeout(Duration::from_secs(5), rig.copies.recv()).await;
-            assert_eq!(next.unwrap().unwrap(), (id, LocalCopy::Unshared));
-            assert!(tokio::time::timeout(Duration::from_millis(100), &mut write).await.is_err());
-            write.abort();
             let (system, user) = transaction.await.unwrap();
             system.unwrap();
             user.unwrap();
+            assert_eq!(write.await.unwrap(), Err("superseded".into()));
             assert_eq!(clipboard_image(), Some(theirs.clone()));
             let (_, LocalCopy::Image(sent)) = rig.copies.try_recv().unwrap() else { panic!() };
             assert_eq!(sent.decode().unwrap(), theirs);
             rig.no_copy();
         }
+        // The session ends while the helper waits for another program to
+        // close the clipboard. It stops waiting, or it would write as soon as
+        // the other program is done.
+        set_win32_clipboard_text("theirs").unwrap();
+        rig.helper.passed_on(clipboard_sequence());
+        let before = clipboard_sequence();
+        let (_, png) = sample(15);
+        rig.drain();
+        rig.pause.hold();
+        let write = rig.send(&png);
+        let transaction = rig.transact();
+        rig.converting.recv().await.unwrap();
+        let rival = Rival::open(desktop);
+        let start = ASKED.load(Ordering::SeqCst);
+        rig.pause.release();
+        while ASKED.load(Ordering::SeqCst) < start + 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        write.abort();
+        let _ = transaction.await.unwrap();
+        assert!(rival.close());
+        assert!(rig.helper.writer.lock().await.finished().await.is_err());
+        assert_eq!(clipboard_sequence(), before);
+
         // Text of the session itself is not such a copy.
         set_win32_clipboard_text("from the session").unwrap();
-        rig.helper.shared_text(clipboard_sequence());
+        rig.helper.passed_on(clipboard_sequence());
         let (g, png) = sample(14);
         let write = rig.send(&png);
-        queued().await;
         rig.settle().await;
         assert_eq!(write.await.unwrap(), Ok(()));
         assert_eq!(clipboard_image(), Some(g));
@@ -961,7 +1054,7 @@ mod tests {
     async fn stale_and_hostile_peers(rig: &mut Rig) {
         let (_, k_png) = sample(11);
 
-        // A copy read under an earlier generation is dropped.
+        // A copy read under an earlier generation is refused unread.
         let (mut system, mut user) = tokio::io::duplex(1 << 16);
         let relay = rig.relay.clone();
         let system_side = tokio::spawn(async move { exchange_image(&mut system, &relay).await });
@@ -969,9 +1062,8 @@ mod tests {
         assert_eq!(user.read_u32().await.unwrap(), NO_IMAGE);
         rig.relay.allow(false);
         rig.relay.allow(true);
-        send_image(&mut user, Some(k_png.png())).await.unwrap();
-        assert_eq!(user.read_u8().await.unwrap(), 1);
-        system_side.await.unwrap().unwrap();
+        user.write_u32(k_png.png().len() as u32).await.unwrap();
+        assert!(system_side.await.unwrap().is_err());
         rig.no_copy();
 
         // The SYSTEM side passes PNG bytes on without decoding them; the

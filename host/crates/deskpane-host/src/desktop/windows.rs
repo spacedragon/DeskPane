@@ -1012,22 +1012,28 @@ impl OpenClipboardGuard {
 
     #[cfg(test)]
     fn open() -> Result<Self, String> {
-        Self::open_as(null_mut(), 5, 4)
+        Self::open_as(null_mut(), 5, 4, &|| true)
     }
 
     /// For writing without staying the owner.
-    fn write(attempts: u32, pause_ms: u32) -> Result<Self, String> {
+    fn write(attempts: u32, pause_ms: u32, wait: &dyn Fn() -> bool) -> Result<Self, String> {
         let window = ReaderWindow::new();
-        let mut open = Self::open_as(window.handle(), attempts, pause_ms)?;
+        let mut open = Self::open_as(window.handle(), attempts, pause_ms, wait)?;
         open.0 = Some(window);
         Ok(open)
     }
 
     /// `owner` becomes the clipboard owner if the clipboard is emptied.
-    fn open_as(owner: HWND, attempts: u32, pause_ms: u32) -> Result<Self, String> {
+    /// `wait` tells before each further attempt whether it is still worth it.
+    fn open_as(
+        owner: HWND, attempts: u32, pause_ms: u32, wait: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
         for attempt in 0..attempts {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(pause_ms.into()));
+                if !wait() {
+                    return Err("the write is no longer wanted".into());
+                }
             }
             if unsafe { OpenClipboard(owner) } != 0 {
                 return Ok(Self(None));
@@ -1146,18 +1152,20 @@ pub fn write_win32_clipboard_image(
     expected: u32,
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<u32, String> {
-    place_clipboard_image(png, dibv5, expected, current, false, (5, 4))
+    place_clipboard_image(png, dibv5, expected, &|| true, current, false, (5, 4))
 }
 
 /// For the tray of the service, which writes on a worker and reports its own
-/// writes to nobody.
+/// writes to nobody. Unlike `current`, `wait` may be asked again and again
+/// while another program has the clipboard.
 pub(crate) fn write_relayed_clipboard_image(
     png: &[u8],
     dibv5: &[u8],
     expected: u32,
+    wait: &dyn Fn() -> bool,
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<u32, String> {
-    place_clipboard_image(png, dibv5, expected, current, false, PATIENT)
+    place_clipboard_image(png, dibv5, expected, wait, current, false, PATIENT)
 }
 
 /// The Host's own write, which its listener does not report back.
@@ -1167,7 +1175,11 @@ fn write_host_clipboard_image(
     expected: u32,
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<u32, String> {
-    place_clipboard_image(png, dibv5, expected, current, true, PATIENT)
+    // A Host without a relay can run where the desktop never counts as the
+    // ordinary one. Only losing it ends the wait.
+    let ordinary = crate::local::windows::ordinary;
+    let lasts = !ordinary();
+    place_clipboard_image(png, dibv5, expected, &|| lasts || ordinary(), current, true, PATIENT)
 }
 
 /// Attempts and the pause between them in milliseconds, for a worker. As long
@@ -1178,16 +1190,19 @@ fn place_clipboard_image(
     png: &[u8],
     dibv5: &[u8],
     expected: u32,
+    wait: &dyn Fn() -> bool,
     current: &(dyn Fn() -> bool + Sync),
     own: bool,
     (attempts, pause_ms): (u32, u32),
 ) -> Result<u32, String> {
     let png_format = png_clipboard_formats()[0];
     let owner = if own { LISTENER_WINDOW.load(Ordering::SeqCst) } else { 0 };
+    // `current` can only be asked once, right before the write.
+    let wait = || clipboard_sequence() == expected && wait();
     let open = if own {
-        OpenClipboardGuard::open_as(owner as HWND, attempts, pause_ms)?
+        OpenClipboardGuard::open_as(owner as HWND, attempts, pause_ms, &wait)?
     } else {
-        OpenClipboardGuard::write(attempts, pause_ms)?
+        OpenClipboardGuard::write(attempts, pause_ms, &wait)?
     };
     if !current() {
         return Err("clipboard image is no longer current".into());
@@ -2495,6 +2510,44 @@ pub(crate) mod busy_clipboard_station_tests {
         }
     }
 
+    /// How long a write waits for another program, and what ends that early.
+    fn write_while_busy(desktop: usize) {
+        use std::cell::{Cell, RefCell};
+        let place = |expected, wait: &dyn Fn() -> bool, asked: &AtomicU32| {
+            let current = || asked.fetch_add(1, Ordering::SeqCst) == 0;
+            write_relayed_clipboard_image(b"png", b"dib", expected, wait, &current)
+        };
+        set_win32_clipboard_text("theirs").unwrap();
+        let before = clipboard_sequence();
+        let rival = RefCell::new(Some(Rival::open(desktop)));
+        let (waited, asked) = (Cell::new(0), AtomicU32::new(0));
+        let count = |more: bool| {
+            waited.set(waited.get() + 1);
+            more
+        };
+
+        // For good, no longer wanted, and older than what is there.
+        assert!(place(before, &|| count(true), &asked).is_err());
+        assert_eq!(waited.take(), COPY_RETRIES);
+        assert!(place(before, &|| count(false), &asked).is_err());
+        assert_eq!(waited.take(), 1);
+        assert!(place(before - 1, &|| count(true), &asked).is_err());
+        assert_eq!(waited.take(), 0);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(clipboard_sequence(), before);
+
+        // The other program is done after a while. `current` is asked once.
+        let release = || {
+            if waited.get() == 2 {
+                assert!(rival.take().unwrap().close(), "closed under the other program");
+            }
+            count(true)
+        };
+        assert_eq!(place(before, &release, &asked), Ok(clipboard_sequence()));
+        assert_eq!((waited.get(), asked.load(Ordering::SeqCst)), (3, 1));
+        assert_ne!(clipboard_sequence(), before);
+    }
+
     #[test]
     fn a_copy_that_another_program_is_reading_is_not_lost() {
         run_in_child("desktop::windows::busy_clipboard_station_tests::child");
@@ -2507,6 +2560,7 @@ pub(crate) mod busy_clipboard_station_tests {
             return;
         }
         let desktop = enter_private_station();
+        write_while_busy(desktop);
         let window = ReaderWindow::new();
         let hwnd = window.handle();
         assert!(!hwnd.is_null());
