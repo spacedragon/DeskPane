@@ -50,19 +50,19 @@ fn from_host(seq: u64) -> MessageBody {
     })
 }
 
-fn reads(local: &Fake) -> usize {
+pub(super) fn reads(local: &Fake) -> usize {
     local.board().reads
 }
 
 /// The modifier and the key of each shortcut that pastes.
-const SHORTCUTS: [(KeyCode, KeyCode); 3] = [
+pub(super) const SHORTCUTS: [(KeyCode, KeyCode); 3] = [
     (KeyCode::ControlLeft, KeyCode::KeyV),
     (KeyCode::MetaLeft, KeyCode::KeyV),
     (KeyCode::ShiftLeft, KeyCode::Insert),
 ];
 
 /// Pressed, held for a moment and let go, as the platform reports it.
-fn press(c: &mut AppController, cx: &mut gpui_kit::Context<'_, AppController>, (modifier, key): (KeyCode, KeyCode)) {
+pub(super) fn press(c: &mut AppController, cx: &mut gpui_kit::Context<'_, AppController>, (modifier, key): (KeyCode, KeyCode)) {
     for (key, pressed, is_repeat) in [
         (modifier, true, false), (key, true, false), (key, true, true), (key, false, false), (modifier, false, false),
     ] {
@@ -79,7 +79,7 @@ fn shortcut(c: &mut AppController, cx: &mut gpui_kit::Context<'_, AppController>
 /// How often V or Insert was pressed. Nothing but keys may have left, and all
 /// of them were let go again.
 #[track_caller]
-fn pastes(frames: &[MessageBody]) -> usize {
+pub(super) fn pastes(frames: &[MessageBody]) -> usize {
     let (mut down, mut count) = (Vec::new(), 0);
     for frame in frames {
         let MessageBody::InputEvent(e) = frame else { panic!("{frames:?}") };

@@ -77,6 +77,43 @@ fn earlier_enable_cannot_undo_a_later_close() {
     assert_eq!(out.pop(), None);
 }
 
+/// The Host counts what it hears, and files and images need the same number.
+#[test]
+fn a_refused_change_does_not_cost_files_and_images() {
+    NativeBridge::isolate_test_process();
+    let click = || WireMessage::v1(MessageBody::ControlState(WireControlState {
+        active: true, reason: "user_toggle".into(), text_control_epoch: None,
+    }));
+    for (refused, before) in [(toggle(true), vec![click(), toggle(false)]), (click(), vec![toggle(true)])] {
+        let mut out = DesktopOutbound {
+            host_control: true, clipboard_policy: Some(1), images: Images::Unconfirmed, ..Default::default()
+        };
+        let mut heard = before.len() as u64;
+        for msg in before {
+            out.push(msg);
+        }
+        while out.pop().is_some() {}
+        for i in 0..N {
+            out.push(filler(i));
+        }
+        out.push(refused.clone());
+        assert_eq!(out.queue.len(), N);
+        // What the Host said before does not count for the refused change.
+        out.confirm_images(heard, true);
+        assert!(out.confirm(heard, true).is_none());
+        assert!(matches!(out.image_access(), super::images::ImageAccess::No));
+        while let Some(msg) = out.pop() {
+            assert_ne!(msg, refused);
+        }
+        out.push(refused.clone());
+        assert_eq!(out.pop(), Some(refused));
+        heard += 1;
+        out.confirm_images(heard, true);
+        assert!(out.confirm(heard, true).is_some(), "files stay off");
+        assert!(matches!(out.image_access(), super::images::ImageAccess::Granted(_)), "images stay off");
+    }
+}
+
 #[tokio::test]
 async fn stalled_writer_delivers_off_before_resume() {
     NativeBridge::isolate_test_process();

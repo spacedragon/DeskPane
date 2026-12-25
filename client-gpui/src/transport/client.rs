@@ -563,12 +563,12 @@ impl DesktopOutbound {
             self.clipboard_disabled = true;
             self.end_text();
         }
-        // Count even a dropped request. The Host cannot confirm a revision
-        // it never received, so queue saturation can only disable sharing.
-        self.revision += 1;
         self.invalidate();
         self.end_images();
         let queued = self.enqueue(msg);
+        // The Host counts only what it receives. A refused request leaves
+        // control or sync off here, so an earlier number cannot grant anything.
+        self.revision += u64::from(queued);
         if let Some(active) = control {
             self.controlling = active && queued;
             if active && !queued && self.text_grant.is_none() && !self.text_control_paused {
@@ -1432,6 +1432,15 @@ impl HostSessionClient {
         let active = self.active.lock();
         let (Some(handle), Some(grant)) = (active.as_ref(), grant) else { return TextAccess::Ended };
         handle.outbound.lock().text_access(grant)
+    }
+
+    /// Whether the Host heard that sync is on for this device, or will. False
+    /// after a full queue refused to take that message, or without a session.
+    pub(crate) fn sync_is_on(&self) -> bool {
+        self.active.lock().as_ref().is_some_and(|handle| {
+            let out = handle.outbound.lock();
+            !out.delivery.failed && !out.clipboard_disabled
+        })
     }
 
     /// Why copied text cannot leave, though both sides share the clipboard.

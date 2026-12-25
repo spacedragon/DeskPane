@@ -1,6 +1,8 @@
 //! Exercise device intent before and after the desktop writer takes it.
 use super::*;
+use super::super::mixed::{SHORTCUTS, pastes, press, reads};
 use deskpane_host::desktop::mock::RecordedInput;
+use deskpane_i18n as tr;
 use deskpane_protocol::{KeyCode, MAX_OUTBOUND_QUEUE_LEN as N, Pong};
 
 fn off() -> MessageBody {
@@ -126,6 +128,108 @@ fn device_off_survives_a_full_queue_and_failed_reopen() {
         }
         reopen(c, w);
     });
+}
+
+/// Everything the user can see, what is saved, and what both ends do agree.
+#[track_caller]
+fn agree(c: &AppController, w: &Wire, on: bool) {
+    let ours = |hosts: &[PairedHostRecord]| hosts.iter().find(|h| h.host_id == "host").unwrap().clipboard_enabled;
+    assert_eq!(c.clipboard_state.is_on(), on, "shown");
+    assert_eq!(ours(&c.store_data.hosts), on, "in memory");
+    assert_eq!(ours(&c.pairing_store.load().hosts), on, "saved");
+    assert_eq!(c.clipboard_controller.enabled, on, "used by a paste");
+    assert_eq!(c.access.lease.permitted(), on, "shared");
+    assert_eq!(saved(w), on, "on the Host");
+}
+
+fn deliver(w: &mut Wire, frames: &[MessageBody]) {
+    for batch in frames.chunks(16) {
+        assert!(w.exchange(batch.iter().cloned()).is_empty());
+    }
+}
+
+#[test]
+fn an_enable_that_cannot_leave_turns_the_switch_back() {
+    controlled_in(|c, w, cx| {
+        let paste = |c: &mut AppController, cx: &mut _| {
+            press(c, cx, SHORTCUTS[0]);
+            c.host_client.memory_sent()
+        };
+        w.toggle(c, false);
+        agree(c, w, false);
+        c.session_toast = None;
+        // Twice, as the user tries again too early.
+        for _ in 0..2 {
+            let filler = fill(c, N);
+            c.set_clipboard_sync("host", true);
+            agree(c, w, false);
+            let toast = c.session_toast.take().expect("the switch went back without a word");
+            assert_eq!(toast.message, tr::clipboard_sync_not_enabled());
+            assert_eq!(c.notices[0].message, toast.message);
+            // Neither now nor later does a tick make up for it.
+            c.on_periodic_tick(1);
+            let sent = c.host_client.memory_sent();
+            assert_eq!(sent, filler);
+            deliver(w, &sent);
+        }
+
+        // What is copied now stays here. The Host pastes its own, as whenever
+        // the user turned sync off.
+        w.local.copy(Some("private"), None);
+        let before = reads(&w.local);
+        for _ in 0..3 { c.on_periodic_tick(1); }
+        assert!(c.host_client.memory_sent().is_empty());
+        for _ in 0..2 {
+            assert_eq!(pastes(&paste(c, cx)), 1);
+            assert!(c.session_toast.is_none());
+        }
+        assert_eq!(reads(&w.local), before);
+        agree(c, w, false);
+
+        w.toggle(c, true);
+        agree(c, w, true);
+        assert!(c.session_toast.is_none());
+        w.works(c, "new host text", "new client text");
+        assert_eq!(pastes(&paste(c, cx)), 1);
+
+        // A copy that has not arrived yet still holds up the paste.
+        w.local.copy(Some("newer"), None);
+        let frames = paste(c, cx);
+        let (copies, keys): (Vec<_>, Vec<_>) = frames.into_iter()
+            .partition(|f| matches!(f, MessageBody::ClipboardUpdate(_)));
+        assert!(matches!(&copies[..], [MessageBody::ClipboardUpdate(copy)] if copy.text == "newer"));
+        assert_eq!(pastes(&keys), 0);
+        assert!(c.input_controller.paste_waiting_since().is_some());
+    });
+}
+
+#[test]
+fn turning_sync_off_always_counts() {
+    for count in [0, N - 1, N] {
+        controlled(|c, w| {
+            let old = c.access.grant.clone().unwrap();
+            w.local.copy(Some("queued"), None);
+            c.on_periodic_tick(1);
+            let filler = fill(c, count);
+            c.set_clipboard_sync("host", false);
+            assert!(!old.is_live() && !c.access.lease.permitted());
+            assert!(!c.clipboard_state.is_on() && !c.pairing_store.load().hosts[0].clipboard_enabled);
+            w.local.copy(Some("private"), None);
+            c.on_periodic_tick(1);
+            let sent = c.host_client.memory_sent();
+            if count == N {
+                // Nothing could give up its place, so the session is over.
+                assert!(sent.is_empty(), "{sent:?}");
+                fill(c, 1);
+                assert!(c.host_client.memory_sent().is_empty());
+                return;
+            }
+            assert_eq!(sent[0], off());
+            assert_eq!(sent[1..], filler[..]);
+            deliver(w, &sent);
+            agree(c, w, false);
+        });
+    }
 }
 
 #[test]

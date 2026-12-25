@@ -3766,7 +3766,7 @@ impl AppController {
         }
     }
 
-    pub fn set_clipboard_sync(&mut self, host_id: &str, enabled: bool) {
+    pub fn set_clipboard_sync(&mut self, host_id: &str, mut enabled: bool) {
         let Some(mut host) = self.store_data.hosts.iter().find(|h| h.host_id == host_id).cloned() else {
             return;
         };
@@ -3778,6 +3778,17 @@ impl AppController {
             let msg = self.clipboard_controller.set_enabled(enabled, change_count);
             self.send_control(msg.into_iter().collect());
             self.file_clipboard_controller.reset();
+            // Sync is on only if the Host hears of it. Otherwise it stays off
+            // everywhere, and the user turns it on again. Off always counts:
+            // if it cannot be sent, the session ends.
+            if enabled && !self.host_client.sync_is_on() {
+                enabled = false;
+                self.clipboard_controller.set_enabled(false, change_count);
+                self.sync_clipboard_access();
+                let message = tr::clipboard_sync_not_enabled();
+                self.push_notice(NoticeLevel::Warning, message.into());
+                self.push_session_toast(NoticeLevel::Warning, message);
+            }
             self.clipboard_state = if enabled {
                 ClipboardSyncState::On { last_synced_at: self.clipboard_controller.last_synced_at }
             } else {

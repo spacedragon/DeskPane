@@ -1864,6 +1864,10 @@ message!(sync_clipboard,
     "Clipboard sync",
     "剪贴板同步",
     "剪貼簿同步");
+message!(clipboard_sync_not_enabled,
+    "Clipboard sync is still off because the connection is busy. Try again in a moment.",
+    "连接繁忙，剪贴板同步仍处于关闭状态。请稍后重试。",
+    "連線忙碌，剪貼簿同步仍處於關閉狀態。請稍後再試。");
 message!(no_clipboard,
     "Host does not support clipboard sync",
     "主机不支持剪贴板同步",

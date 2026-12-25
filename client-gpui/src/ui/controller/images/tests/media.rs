@@ -139,6 +139,10 @@ impl Wire {
 }
 
 fn controlled(run: impl FnOnce(&mut AppController, &mut Wire)) {
+    controlled_in(|c, w, _| run(c, w));
+}
+
+fn controlled_in(run: impl FnOnce(&mut AppController, &mut Wire, &mut gpui_kit::Context<'_, AppController>)) {
     NativeBridge::isolate_test_process();
     assert!(deskpane_iroh::loopback_only() && !NativeBridge::clipboard_supported());
     assert!(std::env::var_os(crate::platform::PROFILE_VAR).is_some_and(|p| !p.is_empty()));
@@ -147,7 +151,7 @@ fn controlled(run: impl FnOnce(&mut AppController, &mut Wire)) {
     let mut app = TestAppContext::single();
     app.update(gpui_kit::init);
     let controller = app.new(|cx| AppController::new(None, None, cx));
-    controller.update(&mut app, |c, _| {
+    controller.update(&mut app, |c, cx| {
         assert!(c.video_devices.is_empty() && c.current_frame.is_none());
         let mut host = Host::new();
         let rt = Arc::get_mut(&mut host.runtime).unwrap();
@@ -203,7 +207,7 @@ fn controlled(run: impl FnOnce(&mut AppController, &mut Wire)) {
         c.set_control_state(Mode::Controlling);
         assert!(matches!(&w.flush(c)[..], [MessageBody::ControlState(s)] if s.active));
         assert!(c.access.lease.permitted());
-        run(c, &mut w);
+        run(c, &mut w, cx);
     });
 }
 
