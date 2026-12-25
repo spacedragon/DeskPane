@@ -1161,9 +1161,9 @@ message!(allow_clipboard,
     "允许剪贴板同步",
     "允許同步剪貼簿");
 message!(clipboard_hint,
-    "Sync text during remote control. Images also require a foreground Host and a compatible client.",
-    "仅在对方控制期间同步文本。同步图片还需使用前台主机和支持图片的客户端。",
-    "僅在對方控制期間同步文字。同步圖片還需使用前景主機和支援圖片的用戶端。");
+    "Sync text and, if the client supports them, images during remote control.",
+    "仅在对方控制期间同步文本，客户端支持时也同步图片。",
+    "僅在對方控制期間同步文字，用戶端支援時也同步圖片。");
 message!(no_paired_devices,
     "No paired devices yet",
     "还没有配对的设备",
