@@ -44,6 +44,7 @@ Files and folders can be dragged from Finder to a Host. Dragging copies: sources
 - Without permission or a connection, dropped files stay in the window as a pending choice. After access is granted, reconnect and confirm the folder. Further drops join the pending ones. If two pending items share a name, the later one stays pending until you send it separately.
 - Dragging remote files to this computer is not available. Use **Download**. Single application windows do not exist in DeskPane yet, so they cannot accept drops.
 - Windows and Linux clients share this window code. Dropping on them has not been tested on a real desktop.
+- Verified so far: an automated drag from the real Finder to the remote file list on macOS. Dropping on the remote desktop picture, windowed and in full screen, has only been tested with simulated windows and drags.
 
 ## Traffic Priority Isolation
 

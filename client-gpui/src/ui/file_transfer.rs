@@ -17,7 +17,11 @@ use deskpane_protocol::{
     ConflictDecision, ConflictPolicy, ErrorCode, FileEntryInfo, FileTransferDirection,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{Disableable as _, Icon, button::{Button, ButtonVariants as _}, switch::Switch};
+use gpui_kit::component::{
+    Disableable as _, Icon,
+    button::{Button, ButtonVariants as _},
+    switch::Switch,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
@@ -396,7 +400,10 @@ impl FileTransferWorkspaceView {
     /// including commands that it never read.
     fn interrupt(&mut self) {
         for rec in &mut self.transfers {
-            if matches!(rec.status, TransferStatus::Running | TransferStatus::Resuming) {
+            if matches!(
+                rec.status,
+                TransferStatus::Running | TransferStatus::Resuming
+            ) {
                 rec.status = TransferStatus::Failed(tr::ft_disconnected().into());
                 rec.resumable = true;
             }
@@ -531,9 +538,11 @@ impl FileTransferWorkspaceView {
             // One upload cannot hold two items of the same name. A later one stays
             // pending, so that sending it next raises the usual conflict question.
             let mut names = std::collections::HashSet::new();
-            let (paths, later) = std::mem::take(&mut self.dropped).into_iter().partition(|p| {
-                names.insert(p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-            });
+            let (paths, later) = std::mem::take(&mut self.dropped)
+                .into_iter()
+                .partition(|p| {
+                    names.insert(p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                });
             self.dropped = later;
             self.start_upload_to(paths, dir, cx);
         }
@@ -580,13 +589,16 @@ impl FileTransferWorkspaceView {
                 conflict_policy: self.conflict_policy,
             },
         );
-        self.start(FileTransferCommand::Upload {
-            transfer_id,
-            local_sources: sources,
-            remote_dest_dir: dir,
-            conflict_policy: self.conflict_policy,
-            resume_token: Some(resume_token),
-        }, cx);
+        self.start(
+            FileTransferCommand::Upload {
+                transfer_id,
+                local_sources: sources,
+                remote_dest_dir: dir,
+                conflict_policy: self.conflict_policy,
+                resume_token: Some(resume_token),
+            },
+            cx,
+        );
     }
 
     fn start_download(&mut self, remote_path: String, cx: &mut Context<Self>) {
@@ -620,13 +632,16 @@ impl FileTransferWorkspaceView {
                 conflict_policy: self.conflict_policy,
             },
         );
-        self.start(FileTransferCommand::Download {
-            transfer_id,
-            remote_source_path: remote_path,
-            local_dest_dir: self.local_download_dir.clone(),
-            conflict_policy: self.conflict_policy,
-            resume_token: Some(resume_token),
-        }, cx);
+        self.start(
+            FileTransferCommand::Download {
+                transfer_id,
+                remote_source_path: remote_path,
+                local_dest_dir: self.local_download_dir.clone(),
+                conflict_policy: self.conflict_policy,
+                resume_token: Some(resume_token),
+            },
+            cx,
+        );
     }
 
     fn resume_transfer(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -748,14 +763,18 @@ impl FileTransferWorkspaceView {
                         .flex_shrink_0()
                         .flex()
                         .gap(px(8.0))
-                        .child(Button::new("ft-drop-cancel").label(tr::cancel()).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.dropped.clear();
-                                cx.notify();
-                            }),
-                        ))
+                        .child(
+                            Button::new("ft-drop-cancel")
+                                .debug_selector(|| "ft-drop-cancel".into())
+                                .label(tr::cancel())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dropped.clear();
+                                    cx.notify();
+                                })),
+                        )
                         .child(
                             Button::new("ft-drop-send")
+                                .debug_selector(|| "ft-drop-send".into())
                                 .primary()
                                 .label(tr::ft_drop_send())
                                 .disabled(!ready)

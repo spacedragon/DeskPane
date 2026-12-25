@@ -1,8 +1,8 @@
 //! Files dropped from this computer, through the real window, wire protocol and Host code.
 //! Synthetic files in temporary folders and a simulated desktop only.
 use std::fs;
-use std::prelude::v1::test; // GPUI exports another `test`.
 use std::path::Path;
+use std::prelude::v1::test; // GPUI exports another `test`.
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -10,11 +10,15 @@ use deskpane_host::config::{HostStore, PairedClient};
 use deskpane_host::desktop::mock::MockDesktopBackend;
 use deskpane_host::server::{RunningHostServer, start_tls_server};
 use deskpane_host::session::HostRuntime;
-use tempfile::TempDir;
 use gpui_kit::{TestAppContext, VisualTestContext};
+use tempfile::TempDir;
 
 use super::*;
 use crate::transport::TlsTcpTransport;
+
+// Starts the whole controller, which other systems' test runners may not support.
+#[cfg(target_os = "macos")]
+mod desktop;
 
 struct Host {
     tokio: Option<tokio::runtime::Runtime>,
@@ -23,7 +27,7 @@ struct Host {
     files: TempDir,
     record: PairedHostRecord,
     _state: TempDir,
-    _turn: MutexGuard<'static, ()>,
+    _turn: Option<MutexGuard<'static, ()>>,
 }
 
 /// Every connection in this process shares two network threads. One test at a time
@@ -32,7 +36,14 @@ static TURN: Mutex<()> = Mutex::new(());
 
 impl Host {
     fn start(allowed: bool) -> Self {
-        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::start_with(
+            allowed,
+            Some(TURN.lock().unwrap_or_else(PoisonError::into_inner)),
+        )
+    }
+
+    /// Without `turn` only for a second Host in the same test.
+    fn start_with(allowed: bool, turn: Option<MutexGuard<'static, ()>>) -> Self {
         let tokio = tokio::runtime::Runtime::new().unwrap();
         let (state_dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let store = HostStore::new(state_dir.path()).unwrap();
@@ -67,11 +78,23 @@ impl Host {
             clipboard_enabled: false,
             selected_display_id: None,
         };
-        Self { tokio: Some(tokio), runtime, _server: server, files, record, _state: state_dir, _turn: turn }
+        Self {
+            tokio: Some(tokio),
+            runtime,
+            _server: server,
+            files,
+            record,
+            _state: state_dir,
+            _turn: turn,
+        }
     }
 
     fn allow(&self, enabled: bool) {
-        self.tokio.as_ref().unwrap().block_on(self.runtime.set_file_transfer_enabled("mac", enabled)).unwrap();
+        self.tokio
+            .as_ref()
+            .unwrap()
+            .block_on(self.runtime.set_file_transfer_enabled("mac", enabled))
+            .unwrap();
     }
 
     fn names(&self) -> Vec<String> {
@@ -156,7 +179,7 @@ fn files_dropped_on_the_desktop_wait_for_a_folder_and_never_overwrite() {
     view.update(cx, |v, cx| v.offer_dropped(vec![source.clone()], cx));
     wait(&view, cx, "listing", listed);
     view.read_with(cx, |v, _| {
-        assert_eq!(v.dropped, [source.clone()]);
+        assert_eq!(v.dropped, std::slice::from_ref(&source));
         assert!(v.transfers.is_empty());
     });
     assert_eq!(host.names(), ["a.txt"]);
@@ -164,11 +187,19 @@ fn files_dropped_on_the_desktop_wait_for_a_folder_and_never_overwrite() {
     view.update(cx, |v, cx| v.send_dropped(v.current_remote_dir.clone(), cx));
     wait(&view, cx, "conflict", |v| !v.pending_conflicts.is_empty());
     assert_eq!(host.names(), ["a.txt"]);
-    view.update(cx, |v, cx| v.resolve_conflict(ConflictDecision::KeepBoth, cx));
+    view.update(cx, |v, cx| {
+        v.resolve_conflict(ConflictDecision::KeepBoth, cx)
+    });
     wait(&view, cx, "upload", |v| completed(v) == 1);
     assert_eq!(host.names(), ["a (1).txt", "a.txt"]);
-    assert_eq!(fs::read_to_string(host.files.path().join("a.txt")).unwrap(), "theirs");
-    assert_eq!(fs::read_to_string(host.files.path().join("a (1).txt")).unwrap(), "mine");
+    assert_eq!(
+        fs::read_to_string(host.files.path().join("a.txt")).unwrap(),
+        "theirs"
+    );
+    assert_eq!(
+        fs::read_to_string(host.files.path().join("a (1).txt")).unwrap(),
+        "mine"
+    );
     assert_eq!(fs::read_to_string(&source).unwrap(), "mine");
 }
 
@@ -221,7 +252,9 @@ fn without_permission_a_drop_stays_local_until_access_is_granted() {
     let mut app = TestAppContext::single();
     let (view, cx) = open(&host, &mut app);
     view.update(cx, |v, cx| v.offer_dropped(vec![source], cx));
-    wait(&view, cx, "refusal", |v| v.status == ConnectionStatus::PermissionDenied);
+    wait(&view, cx, "refusal", |v| {
+        v.status == ConnectionStatus::PermissionDenied
+    });
     view.update(cx, |v, cx| v.send_dropped("/".into(), cx));
     view.read_with(cx, |v, _| {
         assert_eq!(v.dropped.len(), 1);
@@ -231,7 +264,9 @@ fn without_permission_a_drop_stays_local_until_access_is_granted() {
 
     host.allow(true);
     view.update(cx, |v, cx| v.reconnect(cx));
-    wait(&view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
+    wait(&view, cx, "connection", |v| {
+        v.status == ConnectionStatus::Connected
+    });
     assert!(host.names().is_empty());
     view.update(cx, |v, cx| v.send_dropped(v.current_remote_dir.clone(), cx));
     wait(&view, cx, "upload", |v| completed(v) == 1);
@@ -261,11 +296,20 @@ fn interrupted(
     wait(&view, cx, "checkpoint", |_| {
         let size = |e: fs::DirEntry| e.metadata().map_or(0, |m| m.len());
         let entries: Vec<_> = fs::read_dir(host.files.path()).unwrap().flatten().collect();
-        let has = |suffix: &str| entries.iter().any(|e| e.path().extension().is_some_and(|x| x == suffix));
-        has("meta") && entries.into_iter().any(|e| e.path().extension().is_some_and(|x| x == "part") && size(e) > 0)
+        let has = |suffix: &str| {
+            entries
+                .iter()
+                .any(|e| e.path().extension().is_some_and(|x| x == suffix))
+        };
+        has("meta")
+            && entries
+                .into_iter()
+                .any(|e| e.path().extension().is_some_and(|x| x == "part") && size(e) > 0)
     });
     stop(&mut host, &view, cx);
-    wait(&view, cx, "end", |v| v.transfers[0].status != TransferStatus::Running);
+    wait(&view, cx, "end", |v| {
+        v.transfers[0].status != TransferStatus::Running
+    });
     assert!(!host.files.path().join("docs/big").exists());
     assert_eq!(names(&folder), ["big"]);
     assert_eq!(fs::read(folder.join("big")).unwrap(), big);
@@ -274,7 +318,9 @@ fn interrupted(
 }
 
 fn partials(host: &Host) -> bool {
-    host.names().iter().any(|name| name.starts_with(".deskpane-part-"))
+    host.names()
+        .iter()
+        .any(|name| name.starts_with(".deskpane-part-"))
 }
 
 #[test]
@@ -297,11 +343,15 @@ fn withdrawing_permission_stops_a_dropped_upload_and_refuses_the_next_connection
         |host, view, cx| {
             host.allow(false);
             // Closing can overtake the Host's explanation while chunks are in flight.
-            wait(view, cx, "loss", |v| v.status != ConnectionStatus::Connected);
+            wait(view, cx, "loss", |v| {
+                v.status != ConnectionStatus::Connected
+            });
         },
         |host, view, cx, _| {
             view.update(cx, |v, cx| v.reconnect(cx));
-            wait(view, cx, "refusal", |v| v.status == ConnectionStatus::PermissionDenied);
+            wait(view, cx, "refusal", |v| {
+                v.status == ConnectionStatus::PermissionDenied
+            });
             view.update(cx, |v, cx| v.resume_transfer(0, cx));
             view.read_with(cx, |v, _| {
                 assert!(matches!(v.transfers[0].status, TransferStatus::Failed(_)));
@@ -316,7 +366,9 @@ fn a_dropped_upload_resumes_after_a_reconnect_and_arrives_intact() {
     interrupted(
         |_, view, cx| view.update(cx, |v, cx| v.reconnect(cx)),
         |host, view, cx, big| {
-            wait(view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
+            wait(view, cx, "connection", |v| {
+                v.status == ConnectionStatus::Connected
+            });
             view.update(cx, |v, cx| {
                 assert!(v.transfers[0].resumable);
                 v.transfers[0].bytes_transferred = 0;
@@ -340,7 +392,9 @@ fn losing_the_host_fails_a_dropped_upload() {
         |host, view, cx| {
             // Drops every task and socket, as when the Host process dies.
             host.tokio.take().unwrap().shutdown_background();
-            wait(view, cx, "loss", |v| matches!(v.status, ConnectionStatus::Disconnected(_)));
+            wait(view, cx, "loss", |v| {
+                matches!(v.status, ConnectionStatus::Disconnected(_))
+            });
         },
         |_, view, cx, _| view.read_with(cx, |v, _| assert!(v.transfers[0].resumable)),
     );
@@ -354,7 +408,9 @@ fn a_send_that_the_connection_never_read_ends_and_can_be_resumed() {
     files.iter().for_each(|f| fs::write(f, "mine").unwrap());
     let mut app = TestAppContext::single();
     let (view, cx) = open(&host, &mut app);
-    wait(&view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
+    wait(&view, cx, "connection", |v| {
+        v.status == ConnectionStatus::Connected
+    });
     view.update(cx, |v, cx| {
         // A second drop joins the first. Dropping the same file twice sends it once.
         v.offer_dropped(vec![files[0].clone()], cx);
@@ -367,7 +423,9 @@ fn a_send_that_the_connection_never_read_ends_and_can_be_resumed() {
         assert!(v.transfers[0].resumable);
         v.reconnect(cx);
     });
-    wait(&view, cx, "reconnection", |v| v.status == ConnectionStatus::Connected);
+    wait(&view, cx, "reconnection", |v| {
+        v.status == ConnectionStatus::Connected
+    });
     assert!(host.names().is_empty());
     view.update(cx, |v, cx| v.resume_transfer(0, cx));
     wait(&view, cx, "upload", |v| completed(v) == 1);
@@ -383,7 +441,9 @@ fn equal_names_from_two_folders_are_sent_one_after_the_other() {
     fs::write(&files[1], "second").unwrap();
     let mut app = TestAppContext::single();
     let (view, cx) = open(&host, &mut app);
-    wait(&view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
+    wait(&view, cx, "connection", |v| {
+        v.status == ConnectionStatus::Connected
+    });
     view.update(cx, |v, cx| {
         v.offer_dropped(files.to_vec(), cx);
         v.send_dropped(v.current_remote_dir.clone(), cx);
@@ -391,7 +451,10 @@ fn equal_names_from_two_folders_are_sent_one_after_the_other() {
     });
     wait(&view, cx, "upload", |v| completed(v) == 1);
     assert_eq!(host.names(), ["a.txt"]);
-    assert_eq!(fs::read_to_string(host.files.path().join("a.txt")).unwrap(), "first");
+    assert_eq!(
+        fs::read_to_string(host.files.path().join("a.txt")).unwrap(),
+        "first"
+    );
     view.read_with(cx, |v, _| assert_eq!(v.dropped, files[1..]));
 }
 
@@ -403,7 +466,9 @@ fn a_disconnect_ends_an_upload_that_was_accepted_but_not_reported() {
     fs::write(&source, "mine").unwrap();
     let mut app = TestAppContext::single();
     let (view, cx) = open(&host, &mut app);
-    wait(&view, cx, "connection", |v| v.status == ConnectionStatus::Connected);
+    wait(&view, cx, "connection", |v| {
+        v.status == ConnectionStatus::Connected
+    });
     view.update(cx, |v, cx| {
         v.offer_dropped(vec![source], cx);
         v.send_dropped(v.current_remote_dir.clone(), cx);

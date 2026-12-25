@@ -31,8 +31,12 @@ struct CGPoint {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, at: CGPoint, button: u32)
-    -> *mut c_void;
+    fn CGEventCreateMouseEvent(
+        source: *const c_void,
+        kind: u32,
+        at: CGPoint,
+        button: u32,
+    ) -> *mut c_void;
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CGEventCreate(source: *const c_void) -> *mut c_void;
     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
@@ -68,7 +72,10 @@ fn pointer() -> CGPoint {
 fn screenshot(name: &str) {
     if let Some(folder) = std::env::var_os("DESKPANE_DRAG_SCREENSHOTS") {
         let _ = fs::create_dir_all(&folder);
-        let _ = Command::new("screencapture").arg("-x").arg(Path::new(&folder).join(name)).status();
+        let _ = Command::new("screencapture")
+            .arg("-x")
+            .arg(Path::new(&folder).join(name))
+            .status();
     }
 }
 
@@ -87,7 +94,10 @@ fn drag(from: CGPoint, to: CGPoint) {
         let t = f64::from(step) / 40.0;
         mouse(
             DRAGGED,
-            CGPoint { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t },
+            CGPoint {
+                x: from.x + (to.x - from.x) * t,
+                y: from.y + (to.y - from.y) * t,
+            },
         );
     }
     // Let the destination accept the item before the button goes up.
@@ -110,12 +120,18 @@ fn wait_for(path: &Path, content: &[u8]) -> bool {
 }
 
 fn icon_position() -> Result<CGPoint, String> {
-    let script =
-        format!("tell application \"Finder\" to get desktop position of file \"{NAME}\" of desktop");
-    let output =
-        Command::new("osascript").args(["-e", &script]).output().map_err(|e| e.to_string())?;
+    let script = format!(
+        "tell application \"Finder\" to get desktop position of file \"{NAME}\" of desktop"
+    );
+    let output = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let numbers: Vec<f64> = text.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let numbers: Vec<f64> = text
+        .split(',')
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
     match numbers[..] {
         [x, y] => Ok(CGPoint { x, y }),
         _ => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
@@ -124,7 +140,10 @@ fn icon_position() -> Result<CGPoint, String> {
 
 fn drag_in(remote: &Path, local: &Path, content: &[u8]) -> Result<(), String> {
     let icon = icon_position()?;
-    let list = CGPoint { x: ORIGIN + LIST.0, y: ORIGIN + LIST.1 };
+    let list = CGPoint {
+        x: ORIGIN + LIST.0,
+        y: ORIGIN + LIST.1,
+    };
     // SAFETY: Plain queries about the main display.
     let (wide, high) = unsafe {
         let display = CGMainDisplayID();
@@ -151,7 +170,9 @@ pub fn run() {
     let files = tempfile::tempdir().unwrap();
     let content: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
     let remote = files.path().join(NAME);
-    let local = PathBuf::from(std::env::var_os("HOME").unwrap()).join("Desktop").join(NAME);
+    let local = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Desktop")
+        .join(NAME);
     assert!(!local.exists(), "{} already exists", local.display());
     fs::write(&local, &content).unwrap();
 
@@ -175,7 +196,11 @@ pub fn run() {
     runtime.file_transfer_root = Some(files.path().to_path_buf());
     let tokio = tokio::runtime::Runtime::new().unwrap();
     let server = tokio
-        .block_on(start_tls_server("127.0.0.1:0", &identity, Arc::new(runtime)))
+        .block_on(start_tls_server(
+            "127.0.0.1:0",
+            &identity,
+            Arc::new(runtime),
+        ))
         .unwrap();
     let record = PairedHostRecord {
         host_id: "host".into(),
@@ -200,31 +225,33 @@ pub fn run() {
         exit(i32::from(result.is_err()));
     });
 
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-        gpui_kit::init(cx);
-        let bounds = Bounds::new(
-            point(px(ORIGIN as f32), px(ORIGIN as f32)),
-            size(px(SIZE.0 as f32), px(SIZE.1 as f32)),
-        );
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: None,
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, move |_, cx| {
-            cx.new(|cx| {
-                let (connection, events) = FileTransferConnection::new(
-                    record.clone(),
-                    "mac".into(),
-                    "Mac".into(),
-                    Arc::new(TlsTcpTransport),
-                    VideoQueuePressure::new(),
-                );
-                connection.connect(None);
-                FileTransferWorkspaceView::with_connection(record, connection, events, cx)
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let bounds = Bounds::new(
+                point(px(ORIGIN as f32), px(ORIGIN as f32)),
+                size(px(SIZE.0 as f32), px(SIZE.1 as f32)),
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |_, cx| {
+                cx.new(|cx| {
+                    let (connection, events) = FileTransferConnection::new(
+                        record.clone(),
+                        "mac".into(),
+                        "Mac".into(),
+                        Arc::new(TlsTcpTransport),
+                        VideoQueuePressure::new(),
+                    );
+                    connection.connect(None);
+                    FileTransferWorkspaceView::with_connection(record, connection, events, cx)
+                })
             })
-        })
-        .detach();
-        cx.activate(true);
-    });
+            .detach();
+            cx.activate(true);
+        });
 }

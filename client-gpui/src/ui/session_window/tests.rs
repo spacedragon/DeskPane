@@ -384,7 +384,7 @@ fn files_over_the_picture_show_the_hint_and_never_become_remote_input() {
     cx.simulate_event(FileDropEvent::Exited);
     assert!(!shown(cx));
     view.read_with(cx, |p, _| {
-        assert_eq!(p.dropped, [file.clone()]);
+        assert_eq!(p.dropped, std::slice::from_ref(&file));
         assert_eq!(p.forwarded, 0);
     });
     // Ordinary input works again after the drop.
