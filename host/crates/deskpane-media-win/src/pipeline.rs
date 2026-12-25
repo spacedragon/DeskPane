@@ -595,6 +595,12 @@ fn run_windows_display_pipeline<F>(
             // `fps` divides the bitrate, `cadence.fps()` schedules samples.
             let mut fps = cadence.budget_fps();
             let mut pacer = pacing::FramePacer::new(cadence.fps());
+            pacer.set_game(
+                config
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|c| !c.media.load(Ordering::Acquire)),
+            );
             let due_timer = pacing::DueTimer::new();
             let mut local_cut = false;
             let mut picture = cadence::PictureMask::default();
@@ -620,13 +626,13 @@ fn run_windows_display_pipeline<F>(
                     let before = std::time::Instant::now();
                     media_only = false;
                     capture.foreground = config.recovery.as_ref().and_then(|c| c.foreground());
-                    cadence.set_game(
-                        config
-                            .recovery
-                            .as_ref()
-                            .is_some_and(|c| !c.media.load(Ordering::Acquire)),
-                    );
+                    let game_mode = config
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|c| !c.media.load(Ordering::Acquire));
+                    cadence.set_game(game_mode);
                     cadence.request(requested());
+                    pacer.set_game(game_mode);
                     pacer.set_fps(cadence.fps());
                     if cadence.budget_fps() != fps {
                         quality.set_fps(fps, cadence.budget_fps());
@@ -718,7 +724,7 @@ fn run_windows_display_pipeline<F>(
                         .is_some_and(|ctrl| ctrl.immediate_compact(&mut local_cut));
                     if immediate {
                         quality.local_cut(before);
-                    } else if pacer.has_waiting() {
+                    } else if pacer.has_waiting() && due_timer.is_high_resolution() {
                         due_timer.sleep_until_due(
                             || pacer.wait_until_due(std::time::Instant::now()),
                             || stop.load(Ordering::Acquire),
@@ -727,7 +733,12 @@ fn run_windows_display_pipeline<F>(
                             return Ok(());
                         }
                     }
-                    let timeout = pacer.next_acquire_timeout_ms(immediate, cadence.fps());
+                    let timeout = pacer.next_acquire_timeout_ms(
+                        std::time::Instant::now(),
+                        immediate,
+                        cadence.fps(),
+                        due_timer.is_high_resolution(),
+                    );
                     let ticket = config.recovery.as_ref()
                         .filter(|_| capture.ordinary() && !masked)
                         .and_then(|ctrl| ctrl.preview.begin());
@@ -776,8 +787,14 @@ fn run_windows_display_pipeline<F>(
                     acquire.fps = cadence.fps();
                     let sampled = std::time::Instant::now();
                     let present_at = fresh.as_ref().and_then(|f| f.present_at);
-                    let resolved =
-                        pacer.resolve(sampled, immediate, fresh, present_at, |f| f.force_idr);
+                    let resolved = pacer.resolve(
+                        sampled,
+                        immediate,
+                        fresh,
+                        present_at,
+                        acquire.pointer_only,
+                        |f| f.force_idr,
+                    );
                     acquire.surplus = resolved.surplus;
                     acquire.waited = resolved.waited;
                     let fresh = resolved.frame;

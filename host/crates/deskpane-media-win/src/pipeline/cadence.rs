@@ -259,7 +259,7 @@ impl Cadence {
 
     /// `now` is sample completion, `busy` is its capture thread cost. Returns true when
     /// the rate changed. Single spikes and sparse desktop updates never do that.
-    /// In game mode, only negotiated codec and display hard caps limit `fps()`.
+    /// In game mode, `fps()` stays at the client-requested target and never soft-downshifts.
     pub fn observe(&mut self, now: Instant, busy: Duration) -> bool {
         let frame_period = period(self.fps());
         let sample = busy.min(frame_period * 2);
