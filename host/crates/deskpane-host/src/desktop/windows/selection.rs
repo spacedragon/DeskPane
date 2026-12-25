@@ -195,7 +195,7 @@ impl Selection {
     ) -> Option<T> {
         self.sample(
             || if authorized() { Self::current(kind) } else { 0 },
-            || (unsafe { super::OpenClipboard(std::ptr::null_mut()) } != 0).then(|| OpenClipboardGuard),
+            OpenClipboardGuard::try_read,
             || std::thread::sleep(std::time::Duration::from_millis(4)),
             read,
         )

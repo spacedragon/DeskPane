@@ -3,7 +3,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,9 +39,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG,
-    WM_CLIPBOARDUPDATE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, KillTimer, RegisterClassW, SetTimer, TranslateMessage,
+    HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WM_TIMER, WNDCLASSW,
 };
 
 use crate::elevation::{is_process_elevated, UipiWarnRateLimiter};
@@ -625,14 +625,8 @@ pub(crate) fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
 }
 
 pub(crate) fn get_win32_clipboard_text() -> Result<Option<String>, String> {
-    unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
-        }
-        let result = read_open_text();
-        CloseClipboard();
-        Ok(result)
-    }
+    let _open = OpenClipboardGuard::try_read().ok_or("OpenClipboard failed")?;
+    Ok(read_open_text())
 }
 
 // The caller holds the clipboard open for the entire copy.
@@ -708,6 +702,14 @@ fn spawn_clipboard_listener_thread() {
         .expect("spawn Win32 clipboard thread");
 }
 
+/// Another program that watches the clipboard reads a new copy at the same
+/// moment as the listener. The listener then looks again, for this long.
+const COPY_RETRY_TIMER: usize = 1;
+const COPY_RETRY_MS: u32 = 10;
+const COPY_RETRIES: u32 = 30;
+/// Looks left for the copy that could not be read yet.
+static COPY_RETRIES_LEFT: AtomicU32 = AtomicU32::new(0);
+
 unsafe extern "system" fn clipboard_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -723,43 +725,83 @@ unsafe extern "system" fn clipboard_wnd_proc(
                 tx.send(Selection::stable(before, clipboard_sequence()), ());
             }
         }
-        // Include file precedence and CloseClipboard in the sample. A switch
-        // during either operation cannot give old text a new sequence.
-        let before = clipboard_sequence();
-        if let Ok(Some(files)) = get_win32_clipboard_files() {
-            if let Some(tx) = CLIPBOARD_FILES_TX.get() {
-                let _ = tx.send(files);
-            }
-        } else if let Some(tx) = CLIPBOARD_TX.get() {
-            let text = get_win32_clipboard_text();
-            // Reading the files can fail while they are still offered.
-            let files = IsClipboardFormatAvailable(CF_HDROP) != 0;
-            let stamp = if files {
-                0
+        // A newer copy replaces one that was still waiting. Never sleep on
+        // this thread: a timer looks again.
+        let retries = if report_copy(true) { 0 } else { COPY_RETRIES };
+        COPY_RETRIES_LEFT.store(retries, Ordering::SeqCst);
+        if !hwnd.is_null() {
+            if retries == 0 {
+                KillTimer(hwnd, COPY_RETRY_TIMER);
             } else {
-                Selection::stable(before, clipboard_sequence())
-            };
-            match text {
-                Ok(Some(value)) => {
-                    // The number from before the read, not `stamp`. Reading can
-                    // itself render the text and advance the number, which must
-                    // not cost a new copy, nor make an old one look new.
-                    if let Some(samples) = CLIPBOARD_SAMPLES_TX.get() {
-                        let selection = if files { 0 } else { before };
-                        let _ = samples.send(TextSample { text: value.clone(), selection });
-                    }
-                    tx.send(stamp, value)
-                }
-                // Only OpenClipboard can fail here. Never sleep on this thread.
-                Err(_) if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 => {
-                    selection::text_busy(stamp);
-                }
-                _ => (),
+                SetTimer(hwnd, COPY_RETRY_TIMER, COPY_RETRY_MS, None);
             }
         }
         return 0;
     }
+    if msg == WM_TIMER && wparam == COPY_RETRY_TIMER {
+        // Zero for a timer message from before the timer was stopped.
+        let mut left = COPY_RETRIES_LEFT.load(Ordering::SeqCst);
+        if left != 0 {
+            left = if report_copy(false) { 0 } else { left - 1 };
+            COPY_RETRIES_LEFT.store(left, Ordering::SeqCst);
+        }
+        if left == 0 {
+            KillTimer(hwnd, COPY_RETRY_TIMER);
+        }
+        return 0;
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Passes on the files or the text on the clipboard. False if they are there
+/// but another program holds the clipboard. `first` for the first look at a
+/// copy.
+unsafe fn report_copy(first: bool) -> bool {
+    // Include file precedence and CloseClipboard in the sample. A switch
+    // during either operation cannot give old text a new sequence.
+    let before = clipboard_sequence();
+    match get_win32_clipboard_files() {
+        Ok(Some(files)) => {
+            if let Some(tx) = CLIPBOARD_FILES_TX.get() {
+                let _ = tx.send(files);
+            }
+            return true;
+        }
+        // Text beside files does not count, so there is nothing else to read.
+        Err(_) if IsClipboardFormatAvailable(CF_HDROP) != 0 => return false,
+        _ => (),
+    }
+    let Some(tx) = CLIPBOARD_TX.get() else { return true };
+    let text = get_win32_clipboard_text();
+    // Reading the files can fail while they are still offered.
+    let files = IsClipboardFormatAvailable(CF_HDROP) != 0;
+    let stamp = if files {
+        0
+    } else {
+        Selection::stable(before, clipboard_sequence())
+    };
+    match text {
+        Ok(Some(value)) => {
+            // The number from before the read, not `stamp`. Reading can
+            // itself render the text and advance the number, which must
+            // not cost a new copy, nor make an old one look new.
+            if let Some(samples) = CLIPBOARD_SAMPLES_TX.get() {
+                let selection = if files { 0 } else { before };
+                let _ = samples.send(TextSample { text: value.clone(), selection });
+            }
+            tx.send(stamp, value);
+            true
+        }
+        // Only OpenClipboard can fail here.
+        Err(_) if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 => {
+            // The foreground relay reads on its own from this hint.
+            if first {
+                selection::text_busy(stamp);
+            }
+            false
+        }
+        _ => true,
+    }
 }
 
 #[repr(C)]
@@ -773,38 +815,32 @@ struct DropFilesHeader {
 
 fn get_win32_clipboard_files() -> Result<Option<Vec<PathBuf>>, String> {
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    let _open = OpenClipboardGuard::try_read().ok_or("OpenClipboard failed")?;
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return Err("OpenClipboard failed".to_string());
+        let handle = GetClipboardData(CF_HDROP);
+        if handle.is_null() {
+            return Ok(None);
         }
-        let result = (|| {
-            let handle = GetClipboardData(CF_HDROP);
-            if handle.is_null() {
-                return Ok(None);
+        let hdrop = handle as HDROP;
+        let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
+        if count == 0 {
+            return Ok(None);
+        }
+        let max_items = count.min(deskpane_protocol::FILE_CLIPBOARD_MAX_ITEMS as u32);
+        let mut paths = Vec::with_capacity(max_items as usize);
+        for i in 0..max_items {
+            let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+            if len == 0 {
+                continue;
             }
-            let hdrop = handle as HDROP;
-            let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
-            if count == 0 {
-                return Ok(None);
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+            if copied > 0 {
+                let path = PathBuf::from(OsString::from_wide(&buf[..copied as usize]));
+                paths.push(path);
             }
-            let max_items = count.min(deskpane_protocol::FILE_CLIPBOARD_MAX_ITEMS as u32);
-            let mut paths = Vec::with_capacity(max_items as usize);
-            for i in 0..max_items {
-                let len = DragQueryFileW(hdrop, i, null_mut(), 0);
-                if len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u16; (len as usize) + 1];
-                let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
-                if copied > 0 {
-                    let path = PathBuf::from(OsString::from_wide(&buf[..copied as usize]));
-                    paths.push(path);
-                }
-            }
-            Ok((!paths.is_empty()).then_some(paths))
-        })();
-        CloseClipboard();
-        result
+        }
+        Ok((!paths.is_empty()).then_some(paths))
     }
 }
 
@@ -912,11 +948,69 @@ fn png_clipboard_formats() -> [u32; 2] {
     })
 }
 
-/// The clipboard stays open until this is dropped.
-struct OpenClipboardGuard;
+/// A window to open the clipboard with for reading.
+///
+/// Programs that open it without naming a window all share one open clipboard:
+/// each of them succeeds, and the first to close it closes it for the others,
+/// who then find no data although it is offered. With a window of its own a
+/// reader has the clipboard to itself, or learns that it is busy.
+pub struct ReaderWindow(HWND);
+
+impl ReaderWindow {
+    pub fn new() -> Self {
+        const STATIC: [u16; 7] = [83, 84, 65, 84, 73, 67, 0];
+        // Null if Windows refuses one. The clipboard then opens as shared.
+        Self(unsafe {
+            CreateWindowExW(
+                0, STATIC.as_ptr(), null(), 0, 0, 0, 0, 0,
+                HWND_MESSAGE, null_mut(), GetModuleHandleW(null()), null(),
+            )
+        })
+    }
+
+    pub fn handle(&self) -> HWND {
+        self.0
+    }
+}
+
+impl Default for ReaderWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ReaderWindow {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+}
+
+/// The clipboard stays open until this is dropped. The window goes after it.
+struct OpenClipboardGuard(#[allow(dead_code)] Option<ReaderWindow>);
 
 impl OpenClipboardGuard {
-    /// Another process may hold the clipboard for a moment.
+    /// One attempt to open the clipboard for reading.
+    fn try_read() -> Option<Self> {
+        let window = ReaderWindow::new();
+        (unsafe { OpenClipboard(window.handle()) } != 0).then(|| Self(Some(window)))
+    }
+
+    /// For reading. Another program may hold the clipboard for a moment.
+    fn read() -> Result<Self, String> {
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            if let Some(open) = Self::try_read() {
+                return Ok(open);
+            }
+        }
+        Err("clipboard is busy".into())
+    }
+
+    #[cfg(test)]
     fn open() -> Result<Self, String> {
         Self::open_as(null_mut())
     }
@@ -928,7 +1022,7 @@ impl OpenClipboardGuard {
                 std::thread::sleep(Duration::from_millis(4));
             }
             if unsafe { OpenClipboard(owner) } != 0 {
-                return Ok(Self);
+                return Ok(Self(None));
             }
         }
         Err("clipboard is busy".into())
@@ -991,7 +1085,7 @@ pub fn read_win32_clipboard_image() -> Result<Option<clipboard_image_win32::RawI
     if !win32_clipboard_offers_image() {
         return Ok(None);
     }
-    let _open = OpenClipboardGuard::open()?;
+    let _open = OpenClipboardGuard::read()?;
     Ok(clipboard_image_win32::take_raw_image(
         &Win32ClipboardFormats,
         &png_clipboard_formats(),
@@ -2312,5 +2406,123 @@ mod text_sample_station_tests {
             assert_eq!(sample.selection == 0, with_files, "files: {with_files}");
             assert!(samples.try_recv().is_err());
         }
+    }
+}
+
+/// The clipboard while another program reads it. Uses a window station of its
+/// own, as above.
+#[cfg(test)]
+pub(crate) mod busy_clipboard_station_tests {
+    use super::clipboard_image_private_station_tests::{enter_private_station, run_in_child, CHILD};
+    use super::*;
+    use std::sync::mpsc;
+    use windows_sys::Win32::System::{
+        DataExchange::EnumClipboardFormats, StationsAndDesktops::SetThreadDesktop,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+
+    /// Another program that has the clipboard open. Like many, it names no
+    /// window for it.
+    pub(crate) struct Rival(mpsc::Sender<()>, std::thread::JoinHandle<bool>);
+
+    impl Rival {
+        /// `desktop` as returned by `enter_private_station`.
+        pub(crate) fn open(desktop: usize) -> Self {
+            let (opened_tx, opened) = mpsc::channel();
+            let (close, closed) = mpsc::channel();
+            let thread = std::thread::spawn(move || unsafe {
+                assert_ne!(SetThreadDesktop(desktop as _), 0);
+                assert_ne!(OpenClipboard(null_mut()), 0);
+                opened_tx.send(()).unwrap();
+                let _ = closed.recv();
+                let kept = EnumClipboardFormats(0) != 0;
+                CloseClipboard();
+                kept
+            });
+            opened.recv().unwrap();
+            Self(close, thread)
+        }
+
+        /// Whether it had the clipboard until now.
+        pub(crate) fn close(self) -> bool {
+            self.0.send(()).unwrap();
+            self.1.join().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_copy_that_another_program_is_reading_is_not_lost() {
+        run_in_child("desktop::windows::busy_clipboard_station_tests::child");
+    }
+
+    #[test]
+    #[ignore = "started by a_copy_that_another_program_is_reading_is_not_lost"]
+    fn child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let desktop = enter_private_station();
+        let window = ReaderWindow::new();
+        let hwnd = window.handle();
+        assert!(!hwnd.is_null());
+        CLIPBOARD_TX.get_or_init(|| Notices::new(8));
+        let mut texts = CLIPBOARD_SAMPLES_TX.get_or_init(|| broadcast::channel(8).0).subscribe();
+        let mut files = CLIPBOARD_FILES_TX.get_or_init(|| broadcast::channel(8).0).subscribe();
+        let changed = || unsafe { clipboard_wnd_proc(hwnd, WM_CLIPBOARDUPDATE, 0, 0) };
+        // The listener's message loop.
+        let run = |ms: u64| unsafe {
+            let end = Instant::now() + Duration::from_millis(ms);
+            let mut msg: MSG = std::mem::zeroed();
+            while Instant::now() < end {
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    clipboard_wnd_proc(hwnd, msg.message, msg.wParam, msg.lParam);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        set_win32_clipboard_text("text").unwrap();
+        let rival = Rival::open(desktop);
+        changed();
+        run(50);
+        assert!(texts.try_recv().is_err());
+        assert!(rival.close(), "closed under the other program");
+        run(200);
+        let sample = texts.try_recv().expect("copy lost");
+        assert_eq!((&*sample.text, sample.selection), ("text", clipboard_sequence()));
+        assert!(texts.try_recv().is_err());
+
+        let paths = [PathBuf::from(r"C:\DeskPane\test.txt")];
+        set_win32_clipboard_files(&paths).unwrap();
+        let rival = Rival::open(desktop);
+        changed();
+        assert!(files.try_recv().is_err());
+        assert!(rival.close(), "closed under the other program");
+        run(200);
+        assert_eq!(files.try_recv().expect("files lost"), paths);
+        assert!(files.try_recv().is_err());
+
+        // Images are read by a worker, which waits for a moment on its own.
+        let image = ClipboardImage::new(1, 1, vec![9, 9, 9, 255]).unwrap();
+        let image = EncodedImage::encode(&image).unwrap();
+        let dib = clipboard_image_win32::dibv5_for(&image).unwrap();
+        let sequence =
+            write_win32_clipboard_image(image.png(), &dib, clipboard_sequence(), &|| true).unwrap();
+        let rival = Rival::open(desktop);
+        assert!(read_win32_clipboard_image().is_err());
+        assert!(Selection::new(sequence).unwrap().read_image(|| true).is_none());
+        assert!(rival.close(), "closed under the other program");
+        assert!(Selection::new(sequence).unwrap().read_image(|| true).is_some());
+
+        // A program that never lets go is not asked for ever.
+        set_win32_clipboard_text("held").unwrap();
+        let rival = Rival::open(desktop);
+        changed();
+        run(1500);
+        assert_eq!(COPY_RETRIES_LEFT.load(Ordering::SeqCst), 0);
+        assert!(rival.close());
+        run(50);
+        assert!(texts.try_recv().is_err());
+        assert!(files.try_recv().is_err());
     }
 }

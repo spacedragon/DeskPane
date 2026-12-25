@@ -14,7 +14,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use windows::Win32::{
-    Foundation::{GlobalFree, HANDLE, HGLOBAL},
+    Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -31,10 +31,24 @@ fn private() -> Option<PathBuf> {
         .then(|| crate::platform::profile_dir().join("clipboard.txt"))
 }
 
-struct Open;
+/// The window, if any, goes after the clipboard is closed.
+struct Open(#[allow(dead_code)] Option<ReaderWindow>);
 impl Open {
-    /// Another process may hold the clipboard for a moment.
+    /// For writing. The clipboard then belongs to no window.
     fn new(current: &dyn Fn() -> bool) -> Option<Self> {
+        Self::with(None, current)
+    }
+
+    /// For reading. Without a window, any other program that reads a new copy
+    /// at the same moment could close the clipboard under this one, which would
+    /// look like a copy without text.
+    fn read(current: &dyn Fn() -> bool) -> Option<Self> {
+        Self::with(Some(ReaderWindow::new()), current)
+    }
+
+    /// Another process may hold the clipboard for a moment.
+    fn with(window: Option<ReaderWindow>, current: &dyn Fn() -> bool) -> Option<Self> {
+        let owner = window.as_ref().map(|window| HWND(window.handle()));
         for attempt in 0..5 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(4));
@@ -42,8 +56,8 @@ impl Open {
             if !current() {
                 return None;
             }
-            if unsafe { OpenClipboard(None) }.is_ok() {
-                let open = Self;
+            if unsafe { OpenClipboard(owner) }.is_ok() {
+                let open = Self(window);
                 return current().then_some(open);
             }
         }
@@ -74,7 +88,7 @@ fn read(current: &dyn Fn() -> bool) -> Option<Option<String>> {
     if let Some(path) = private() {
         return current().then(|| std::fs::read_to_string(path).ok());
     }
-    let _open = Open::new(current)?;
+    let _open = Open::read(current)?;
     let text = read_open(current);
     current().then_some(text)
 }
@@ -598,7 +612,7 @@ fn still_own(own: Own, current: &dyn Fn() -> bool) -> Option<bool> {
         }
         return std::fs::read_to_string(path).ok().map(|text| Own::text(&text) == own);
     }
-    let _open = Open::new(current)?;
+    let _open = Open::read(current)?;
     if !current() {
         return None;
     }
@@ -684,7 +698,7 @@ pub fn read_file_paths(current: &dyn Fn() -> bool) -> Option<Vec<PathBuf>> {
         return None;
     }
     let valid = || current() && *GATE.lock() == gate;
-    let _open = Open::new(&valid)?;
+    let _open = Open::read(&valid)?;
     let paths = files_while_open(&valid)?;
     valid().then_some(paths)
 }
@@ -812,7 +826,7 @@ pub fn read_image(current: &dyn Fn() -> bool) -> Result<Option<PendingImage>, Un
     if !offered() {
         return valid().then_some(None).ok_or(Unreadable);
     }
-    let open = Open::new(&valid).ok_or(Unreadable)?;
+    let open = Open::read(&valid).ok_or(Unreadable)?;
     let read = clipboard_image_win32::take_raw_image(&formats, png_formats());
     drop(open);
     if !valid() {
@@ -948,6 +962,7 @@ pub fn write_image(
 use crate::bridge::{ClipboardAccess, ClipboardText, PendingImage, Unreadable};
 use deskpane_host::clipboard_image::{EncodedImage, ImageError};
 use deskpane_host::desktop::windows::clipboard_image_win32::{self, RawImage};
+use deskpane_host::desktop::windows::ReaderWindow;
 use parking_lot::Mutex;
 
 #[cfg(test)]
@@ -2131,10 +2146,14 @@ mod private_station_tests {
     }
 
     /// Another program that keeps the clipboard open until dropped. It opens
-    /// with its own window: opens without one share a single lock.
+    /// with its own window, or like many programs without one.
     struct Holder(Option<std::sync::mpsc::Sender<()>>, Option<std::thread::JoinHandle<()>>);
     impl Holder {
         fn new(desktop: isize) -> Self {
+            Self::with(desktop, true)
+        }
+
+        fn with(desktop: isize, named: bool) -> Self {
             let (opened_tx, opened) = std::sync::mpsc::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
             let thread = std::thread::spawn(move || unsafe {
@@ -2156,9 +2175,10 @@ mod private_station_tests {
                     std::ptr::null(),
                 );
                 assert_ne!(window, 0, "{}", std::io::Error::last_os_error());
-                OpenClipboard(Some(windows::Win32::Foundation::HWND(window as _))).unwrap();
+                OpenClipboard(named.then_some(HWND(window as _))).unwrap();
                 opened_tx.send(()).unwrap();
                 let _ = released.recv();
+                // Fails if someone else closed it.
                 CloseClipboard().unwrap();
                 DestroyWindow(window);
             });
@@ -2316,8 +2336,37 @@ mod private_station_tests {
 
         escaped_text_at_the_frame_limit();
         busy_clipboard(desktop);
+        read_beside_another_reader(desktop, &encoded);
         paste_waits_for_the_newest_copy();
         empty();
+    }
+
+    /// Another reader of the same copy costs a moment, not the copy, and is
+    /// not cut short.
+    fn read_beside_another_reader(desktop: isize, image: &EncodedImage) {
+        assert!(write_text("copy"));
+        change_count();
+        let rival = Holder::with(desktop, false);
+        assert_eq!(read(&|| true), None, "busy, not empty");
+        assert_eq!(sync_read_text(&|| true), ClipboardText::Busy);
+        drop(rival);
+        assert_eq!(sync_read_text(&|| true), ClipboardText::Text("copy".into()));
+
+        assert!(write_file_paths(&[PathBuf::from(r"C:\DeskPane\test.txt")], &|| true));
+        let rival = Holder::with(desktop, false);
+        assert_eq!(read_file_paths(&|| true), None);
+        drop(rival);
+        assert!(read_file_paths(&|| true).is_some());
+
+        let dib = deskpane_host::desktop::windows::clipboard_image_win32::dibv5_for(image).unwrap();
+        let before = sequence() as u32;
+        deskpane_host::desktop::windows::write_win32_clipboard_image(image.png(), &dib, before, &|| true)
+            .unwrap();
+        change_count();
+        let rival = Holder::with(desktop, false);
+        assert!(read_image(&|| true).is_err());
+        drop(rival);
+        assert!(matches!(read_image(&|| true), Ok(Some(_))));
     }
 
     /// Text within its own limit whose finished message is exactly `size`

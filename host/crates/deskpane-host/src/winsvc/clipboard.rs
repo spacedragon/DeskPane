@@ -115,6 +115,22 @@ unsafe fn read_text(hwnd: HWND) -> Result<Option<String>> {
     Ok(text)
 }
 
+/// Text copied since `baseline`, which then moves on. If another program holds
+/// the clipboard it stays, so that the next round finds the same copy.
+unsafe fn local_text(hwnd: HWND, id: u64, baseline: &mut (u64, u32)) -> Option<String> {
+    let seq = GetClipboardSequenceNumber();
+    if baseline.0 == id && baseline.1 != 0 {
+        if seq == baseline.1 {
+            return None;
+        }
+        let text = read_text(hwnd).ok()?;
+        *baseline = (id, seq);
+        return text;
+    }
+    *baseline = (id, seq);
+    None
+}
+
 async fn poll(hwnd: HWND, baseline: &mut (u64, u32), helper: &Helper) -> Result<()> {
     let mut pipe = connect(Channel::Clipboard)?;
     let command = serde_json::to_vec(&Request::Clipboard {})?;
@@ -135,15 +151,7 @@ async fn poll(hwnd: HWND, baseline: &mut (u64, u32), helper: &Helper) -> Result<
             *baseline = (id, GetClipboardSequenceNumber());
         }
     } else {
-        unsafe {
-            let seq = GetClipboardSequenceNumber();
-            if baseline.0 != id || baseline.1 == 0 {
-                *baseline = (id, seq);
-            } else if seq != baseline.1 {
-                local = read_text(hwnd)?;
-                *baseline = (id, seq);
-            }
-        }
+        local = unsafe { local_text(hwnd, id, baseline) };
     }
     pipe.write_u8(u8::from(applied)).await?;
     if !ordinary() {
@@ -307,7 +315,7 @@ impl Helper {
     /// sequence it was read at. A new generation only takes a baseline.
     async fn local_image(&self, id: u64) -> Option<(u32, EncodedImage)> {
         let sequence = clipboard_sequence();
-        {
+        let before = {
             let mut seen = self.images.lock().unwrap();
             if id == 0 || seen.0 != id || seen.1 == 0 {
                 *seen = (id, sequence);
@@ -316,12 +324,17 @@ impl Helper {
             if seen.1 == sequence {
                 return None;
             }
-            *seen = (id, sequence);
-        }
+            std::mem::replace(&mut *seen, (id, sequence))
+        };
         if !(self.ordinary)() {
             return None;
         }
-        let raw = read_win32_clipboard_image().ok()??;
+        let Ok(raw) = read_win32_clipboard_image() else {
+            // Another program holds the clipboard. Look again next time.
+            *self.images.lock().unwrap() = before;
+            return None;
+        };
+        let raw = raw?;
         let image = tokio::task::spawn_blocking(move || {
             let pixels = clipboard_image_win32::decode_raw_image(raw).ok()?;
             EncodedImage::encode(&pixels).ok()
@@ -428,7 +441,10 @@ mod tests {
     use crate::desktop::windows::clipboard_image_private_station_tests::{
         CHILD, enter_private_station, run_in_child,
     };
-    use crate::desktop::windows::{get_win32_clipboard_text, set_win32_clipboard_text};
+    use crate::desktop::windows::busy_clipboard_station_tests::Rival;
+    use crate::desktop::windows::{
+        get_win32_clipboard_text, set_win32_clipboard_text, ReaderWindow,
+    };
     use crate::service_clipboard::LocalCopy;
     use std::sync::{Condvar, Mutex};
     use tokio::sync::{broadcast, mpsc};
@@ -556,6 +572,52 @@ mod tests {
 
     async fn queued() {
         tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    #[test]
+    fn helper_reads_a_copy_again_that_another_program_was_reading() {
+        run_in_child("winsvc::clipboard::tests::busy_child");
+    }
+
+    #[test]
+    #[ignore = "started by helper_reads_a_copy_again_that_another_program_was_reading"]
+    fn busy_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let desktop = enter_private_station();
+        let window = ReaderWindow::new();
+        let look = |baseline: &mut _| unsafe { local_text(window.handle(), 7, baseline) };
+
+        // The private station has no input desktop, so it never counts as the
+        // ordinary one and no text comes out. The baseline tells whether the
+        // copy was read.
+        set_win32_clipboard_text("before").unwrap();
+        let mut baseline = (0, 0);
+        assert_eq!(look(&mut baseline), None);
+        let first = (7, clipboard_sequence());
+        assert_eq!(baseline, first);
+        set_win32_clipboard_text("copy").unwrap();
+        let rival = Rival::open(desktop);
+        look(&mut baseline);
+        assert_eq!(baseline, first, "copy lost");
+        assert!(rival.close(), "closed under the other program");
+        look(&mut baseline);
+        assert_eq!(baseline, (7, clipboard_sequence()));
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let helper = Helper::new(|| true, Arc::new(clipboard_image_win32::dibv5_for));
+        let local = || runtime.block_on(helper.local_image(7));
+        assert!(local().is_none());
+        let (image, _) = sample(1);
+        copy_image(&image);
+        let rival = Rival::open(desktop);
+        assert!(local().is_none());
+        assert!(rival.close(), "closed under the other program");
+        let (sequence, read) = local().expect("copy lost");
+        assert_eq!(sequence, clipboard_sequence());
+        assert_eq!(read.decode().unwrap(), image);
+        assert!(local().is_none());
     }
 
     #[test]
