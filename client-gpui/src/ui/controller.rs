@@ -216,6 +216,7 @@ pub struct AppController {
     pub(super) awaiting_desktop: bool,
     pub terminal_windows: HashMap<String, AnyWindowHandle>,
     pub file_transfer_windows: HashMap<String, AnyWindowHandle>,
+    file_transfer_views: HashMap<String, WeakEntity<super::file_transfer::FileTransferWorkspaceView>>,
     pub video_pressure: deskpane_host::file_transfer::VideoQueuePressure,
     pub(super) desktop_used: Instant,
     pub session_started_at: Option<Instant>,
@@ -393,6 +394,7 @@ impl AppController {
             awaiting_desktop: false,
             terminal_windows: HashMap::new(),
             file_transfer_windows: HashMap::new(),
+            file_transfer_views: HashMap::new(),
             video_pressure: deskpane_host::file_transfer::VideoQueuePressure::new(),
             desktop_used: Instant::now(),
             session_started_at: None,
@@ -2722,12 +2724,33 @@ impl AppController {
     }
 
     fn close_file_transfer_window(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        self.file_transfer_views.remove(host_id);
         if let Some(handle) = self.file_transfer_windows.remove(host_id) {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
 
+    /// The Host cannot confirm which folder or window lies under the pointer, so files
+    /// dropped on the remote desktop wait in the transfer window for a chosen folder.
+    pub fn drop_files_on_desktop(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        let Some(id) = self.session_host().map(|h| h.host_id.clone()) else {
+            self.push_session_toast(NoticeLevel::Warning, tr::ft_drop_no_host());
+            cx.notify();
+            return;
+        };
+        self.open_file_transfer(Some(id), paths, cx);
+    }
+
     pub fn open_file_transfer_window(&mut self, host_id: Option<String>, cx: &mut Context<Self>) {
+        self.open_file_transfer(host_id, Vec::new(), cx);
+    }
+
+    fn open_file_transfer(
+        &mut self,
+        host_id: Option<String>,
+        dropped: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let host_id = host_id.or_else(|| self.selected_host_id.clone());
         let Some(host) = host_id
             .as_deref()
@@ -2747,6 +2770,9 @@ impl AppController {
                 .update(cx, |_, window, _| super::chrome::activate(window))
                 .is_ok();
             if alive {
+                if let Some(view) = self.file_transfer_views.get(&host.host_id) {
+                    let _ = view.update(cx, |view, cx| view.offer_dropped(dropped, cx));
+                }
                 return;
             }
             self.file_transfer_windows.remove(&host.host_id);
@@ -2778,8 +2804,8 @@ impl AppController {
                 ctrl.file_transfer_windows
                     .insert(map_host_id.clone(), handle);
             });
-            cx.new(|cx| {
-                crate::ui::file_transfer::FileTransferWorkspaceView::new(
+            let view = cx.new(|cx| {
+                let mut view = crate::ui::file_transfer::FileTransferWorkspaceView::new(
                     host,
                     client_id,
                     client_name,
@@ -2788,8 +2814,14 @@ impl AppController {
                     ctrl_for_view,
                     window,
                     cx,
-                )
-            })
+                );
+                view.offer_dropped(dropped, cx);
+                view
+            });
+            controller.update(cx, |ctrl, _| {
+                ctrl.file_transfer_views.insert(map_host_id, view.downgrade());
+            });
+            view
         })
         .detach_and_log_err(cx);
     }
