@@ -67,6 +67,19 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
         }
     });
     assert!(host.start_application().is_err());
+    // The next start turns remote access on again, but only after a choice.
+    let next = LocalHostControl::default();
+    assert!(!next.remembered());
+    next.remember(true);
+    assert!(next.remembered());
+    next.restore().unwrap();
+    assert_eq!(next.status().owner, HostOwner::Application(true));
+    assert_eq!(next.status().snapshot.unwrap().devices.len(), 1);
+    next.close_panel();
+    assert!(next.remembered(), "quitting is no choice");
+    next.remember(false);
+    next.remember(false);
+    assert!(!next.remembered());
     // Deterministically close after the Host worker exists but before
     // binding any listener. A generic startup error must not pass this test.
     let (closed, receiver) = tokio::sync::watch::channel(false);

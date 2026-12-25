@@ -22,6 +22,7 @@ use crate::local::{DesktopSharing, SharingUnavailable};
 use crate::session::HostRuntime;
 use crate::video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider};
 
+mod always;
 pub mod clipboard;
 pub(crate) mod image;
 mod resume;
@@ -102,7 +103,11 @@ impl HostRuntime {
     /// be shared, terminals and files still work and the status says why.
     pub fn enable_desktop_sharing(&mut self) {
         match environment().and_then(|()| OnDemand::for_granted(&self.store)) {
-            Ok(policy) => self.on_demand = Some(policy),
+            Ok(policy) => {
+                always::provide_identity();
+                policy.refresh_kde();
+                self.on_demand = Some(policy);
+            }
             Err(reason) => {
                 self.terminal_only = true;
                 self.sharing_unavailable = Some(reason);
@@ -142,9 +147,11 @@ impl HostRuntime {
             return Err("portal sharing requires a fresh, non-simulated ordinary-user Host".into());
         }
         environment().map_err(|reason| match reason {
-            SharingUnavailable::Root => "portal sharing requires a fresh, non-simulated ordinary-user Host".into(),
-            _ => "sharing requires a KDE Wayland Desktop Mode session. Gaming Mode and headless sessions are unsupported".into(),
-        })
+            SharingUnavailable::Root => "portal sharing requires a fresh, non-simulated ordinary-user Host",
+            _ => "sharing requires a KDE Wayland Desktop Mode session. Gaming Mode and headless sessions are unsupported",
+        })?;
+        always::provide_identity();
+        Ok(())
     }
 
     fn install_share(&mut self, portal: Arc<Portal>) {

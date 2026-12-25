@@ -270,6 +270,12 @@ impl LocalHost {
                     return Err(denied());
                 }
             }
+            #[cfg(target_os = "linux")]
+            Request::AlwaysShareDesktop {} | Request::AskToShareDesktop {} => {
+                rt.set_portal_always(matches!(req, Request::AlwaysShareDesktop {}))
+                    .await
+                    .map_err(io::Error::other)?;
+            }
             Request::Revoke { ref id } => {
                 if !rt.revoke_client(id).await.map_err(io::Error::other)? {
                     return Err(denied());

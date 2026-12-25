@@ -229,7 +229,13 @@ async fn on_demand_roundtrip(by_grant: bool, steps: &[(usize, bool, bool)]) {
     };
     policy.helper = || {
         let mut cmd = helper();
-        cmd.env_clear().env("PATH", "/usr/bin").arg("synthetic");
+        // GStreamer keeps generated code in a file there. Without them it uses
+        // /tmp and crashes if the user has no space left in it.
+        cmd.env_clear()
+            .env("HOME", std::env::temp_dir())
+            .env("XDG_RUNTIME_DIR", std::env::temp_dir())
+            .env("PATH", "/usr/bin")
+            .arg("synthetic");
         cmd
     };
     rt.on_demand = Some(policy);
@@ -627,3 +633,105 @@ async fn media_roundtrip(clipboard: bool) {
 }
 
 mod clipboard_quic;
+
+/// Runs twice with the same home, see the script. The dialog of KDE is real but
+/// nobody answers it, so a request that needs it does not come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "only through scripts/test-linux-consent.sh"]
+async fn isolated_kde_consent() {
+    let phase = std::env::var("DESKPANE_ISOLATED_CONSENT").unwrap();
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let first = phase == "first";
+    let id = "iroh:consent";
+    let store = || HostStore::new(home.join("state")).unwrap();
+    if first {
+        let (_dir, mut rt) = fixture(id);
+        store().save_state(rt.state.get_mut()).unwrap();
+        deskpane_iroh::load_secret(&store().dir().join("host_iroh.key")).unwrap();
+    }
+    always::provide_identity();
+    // A new Host each time, as after a restart of the application.
+    let host = || {
+        let state = store().load_state().unwrap();
+        let mut rt = HostRuntime::new(store(), state, create_default_backend(false), false, None);
+        let mut policy = OnDemand::for_granted(&rt.store).unwrap();
+        policy.kde = always::command;
+        rt.on_demand = Some(policy);
+        rt
+    };
+    let hello = Hello {
+        client_id: id.into(),
+        client_name: "fixture".into(),
+        auth_token: "fixture-token".into(),
+        session: Some(deskpane_protocol::SessionRequest::Desktop),
+        capabilities: Capabilities {
+            video_stream: true,
+            ..Default::default()
+        },
+    };
+    // Whether the desktop opens without a question.
+    let opens = |rt: HostRuntime| {
+        let hello = &hello;
+        async move {
+            let policy = rt.on_demand.as_ref().unwrap();
+            let request = policy.request(&rt, hello);
+            let result = tokio::time::timeout(Duration::from_secs(6), request).await;
+            let share = match result {
+                Err(_) => return false,
+                Ok(share) => share.unwrap(),
+            };
+            assert!(share.input && share.live());
+            assert_eq!(share.size, (1280, 800));
+            policy.stop(None);
+            // The portal still ends the session for a moment.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            true
+        }
+    };
+    let consent = || std::fs::read_dir(home.join("state/portal")).unwrap().count();
+    if first {
+        assert!(host().set_desktop_input_enabled(id, true).await.unwrap());
+        assert!(!opens(host()).await, "opened without any consent");
+        host().set_portal_always(true).await.unwrap();
+        for _ in 0..3 {
+            assert!(opens(host()).await, "asked again after a reconnect");
+        }
+        // The saved consent alone is enough as well, and survives an attempt
+        // that fails before the portal has seen it.
+        let rt = host();
+        let policy = rt.on_demand.as_ref().unwrap();
+        assert_eq!(policy.ask_kde("deny").await, Ok(Some(false)));
+        assert_eq!(consent(), 1);
+        let mut broken = host_with(rt, || Command::new("/nonexistent"));
+        assert!(broken.on_demand.as_ref().unwrap().request(&broken, &hello).await.is_err());
+        broken.on_demand.as_mut().unwrap().helper = helper;
+        assert!(opens(broken).await, "restored consent was not accepted");
+        host().set_portal_always(true).await.unwrap();
+        return;
+    }
+    // Each way on its own, first the consent that was saved before the restart.
+    let kde = async |action| host().on_demand.as_ref().unwrap().ask_kde(action).await;
+    assert_eq!(kde("status").await, Ok(Some(true)));
+    assert_eq!(kde("deny").await, Ok(Some(false)));
+    assert!(opens(host()).await, "saved consent was lost in the restart");
+    assert_eq!(kde("allow").await, Ok(Some(true)));
+    for entry in std::fs::read_dir(home.join("state/portal")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert!(opens(host()).await, "asked despite the permission of KDE");
+    // Only the grant of the device decides who may use it.
+    assert!(host().set_desktop_view_enabled(id, false).await.unwrap());
+    let rt = host();
+    assert!(rt.on_demand.as_ref().unwrap().request(&rt, &hello).await.is_err());
+    drop(rt);
+    assert!(host().set_desktop_input_enabled(id, true).await.unwrap());
+    assert!(opens(host()).await);
+    host().set_portal_always(false).await.unwrap();
+    assert_eq!(consent(), 0);
+    assert!(!opens(host()).await, "opened after the consent was withdrawn");
+}
+
+fn host_with(mut rt: HostRuntime, helper: fn() -> Command) -> HostRuntime {
+    rt.on_demand.as_mut().unwrap().helper = helper;
+    rt
+}

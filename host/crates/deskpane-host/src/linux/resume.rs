@@ -23,10 +23,14 @@ pub(crate) struct OnDemand {
     /// The device whose consent dialog may be open.
     asking: Mutex<Option<String>>,
     failure: Mutex<Option<SharingFailure>>,
-    active: Mutex<Option<(Arc<Portal>, Vault)>>,
+    active: Mutex<Option<Arc<Portal>>>,
+    /// Whether KDE shares without asking, as last seen. None if not offered.
+    always: Arc<Mutex<Option<bool>>>,
     /// Replaces the portal helper. Tests never touch the real desktop.
     #[cfg(test)]
     pub(super) helper: fn() -> Command,
+    #[cfg(test)]
+    pub(super) kde: fn(&str) -> Command,
 }
 
 struct Selected {
@@ -198,9 +202,10 @@ impl Vault {
         })
     }
 
-    // Unlink and sync before disclosing a single-use credential to the child.
-    // A crash or a denied request may lose consent, never replay it.
-    fn take(&self) -> io::Result<Option<String>> {
+    // The record stays until the portal has answered. An attempt that fails on
+    // the way must not cost the consent. The portal itself accepts every
+    // credential once and asks again for one that it no longer knows.
+    fn load(&self) -> io::Result<Option<String>> {
         let file = match File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -211,14 +216,16 @@ impl Vault {
             Err(e) => return Err(e),
         };
         let meta = file.metadata()?;
-        self.clear()?;
-        if !private(&meta) || !meta.is_file() || meta.nlink() != 1 || meta.len() > 8192 {
-            return Ok(None);
-        }
-        Ok(serde_json::from_reader::<_, Saved>(file.take(8192))
-            .ok()
+        let usable = private(&meta) && meta.is_file() && meta.nlink() == 1 && meta.len() <= 8192;
+        let token = usable
+            .then(|| serde_json::from_reader::<_, Saved>(file.take(8192)).ok())
+            .flatten()
             .filter(|s| s.scope == self.scope && valid(&s.token))
-            .map(|s| s.token))
+            .map(|s| s.token);
+        if token.is_none() {
+            self.clear()?;
+        }
+        Ok(token)
     }
 
     fn clear(&self) -> io::Result<()> {
@@ -231,7 +238,7 @@ impl Vault {
 
     fn save(&self, token: String) -> io::Result<()> {
         if !valid(&token) {
-            return Ok(());
+            return self.clear();
         }
         let mut temp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         serde_json::to_writer(
@@ -339,8 +346,11 @@ impl OnDemand {
             asking: Mutex::default(),
             failure: Mutex::default(),
             active: Mutex::default(),
+            always: Arc::default(),
             #[cfg(test)]
             helper,
+            #[cfg(test)]
+            kde: |_| Command::new("/nonexistent"),
         }
     }
 
@@ -384,7 +394,7 @@ impl OnDemand {
 
     pub(crate) fn current(&self) -> Option<Arc<Portal>> {
         let active = self.active.lock().unwrap();
-        active.as_ref().map(|(portal, _)| portal.clone())
+        active.clone()
     }
 
     pub(super) fn status(&self) -> DesktopSharing {
@@ -392,6 +402,33 @@ impl OnDemand {
             unavailable: None,
             waiting: self.asking.lock().unwrap().is_some(),
             failed: *self.failure.lock().unwrap(),
+            always: *self.always.lock().unwrap(),
+        }
+    }
+
+    fn kde_command(&self, action: &str) -> Command {
+        #[cfg(not(test))]
+        return always::command(action);
+        #[cfg(test)]
+        (self.kde)(action)
+    }
+
+    /// Reads or changes KDE's permission and remembers the answer.
+    pub(super) async fn ask_kde(&self, action: &str) -> Result<Option<bool>, String> {
+        let answer = always::run(self.kde_command(action)).await?;
+        *self.always.lock().unwrap() = answer;
+        Ok(answer)
+    }
+
+    /// The user can also change it in the system settings.
+    pub(super) fn refresh_kde(&self) {
+        if self.by_grant() {
+            let (cmd, always) = (self.kde_command("status"), self.always.clone());
+            tokio::spawn(async move {
+                if let Ok(answer) = always::run(cmd).await {
+                    *always.lock().unwrap() = answer;
+                }
+            });
         }
     }
 
@@ -399,15 +436,9 @@ impl OnDemand {
         let mut active = self.active.lock().unwrap();
         if active
             .as_ref()
-            .is_some_and(|(p, _)| client.is_none_or(|id| p.client == id))
+            .is_some_and(|p| client.is_none_or(|id| p.client == id))
         {
-            let (portal, vault) = active.take().unwrap();
-            // A local stop in Plasma can arrive as helper termination.
-            // Fail closed if it died before we asked it to stop.
-            if !portal.live() && vault.clear().is_err() {
-                tracing::warn!("could not forget interrupted portal session");
-            }
-            portal.close();
+            active.take().unwrap().close();
         }
     }
 
@@ -451,7 +482,7 @@ impl OnDemand {
                 )
                 .map_err(unreadable)?,
             };
-            let old = vault.take().map_err(unreadable)?;
+            let old = vault.load().map_err(unreadable)?;
             *self.asking.lock().unwrap() = Some(hello.client_id.clone());
             *self.failure.lock().unwrap() = None;
             (Asking(self), options, vault, old)
@@ -470,9 +501,16 @@ impl OnDemand {
             biased;
             _ = cancelled.changed() => return Err(CLOSED.into()),
             result = Portal::launch(cmd, &hello.client_id, options.input, options.audio, Consent::Remember(old.as_deref())) => {
-                result.inspect_err(|e| *self.failure.lock().unwrap() = Some(failure(e)))?
+                result.inspect_err(|e| {
+                    *self.failure.lock().unwrap() = Some(failure(e));
+                    // Declined by hand. Everything else keeps the consent.
+                    if e == "portal_cancelled" && vault.clear().is_err() {
+                        tracing::warn!("declined portal consent could not be removed");
+                    }
+                })?
             }
         };
+        self.refresh_kde();
         let mut state = runtime.state.lock().await;
         // Consent can take a while. A change saved meanwhile disables this, and
         // consent for other permissions than the current ones is not kept.
@@ -485,13 +523,15 @@ impl OnDemand {
             portal.close();
             return Err(CLOSED.into());
         }
-        if let Some(token) = replacement {
-            if vault.save(token).is_err() {
-                tracing::warn!("portal consent could not be saved");
-            }
+        let saved = match replacement {
+            Some(token) => vault.save(token),
+            None => vault.clear(),
+        };
+        if saved.is_err() {
+            tracing::warn!("portal consent could not be saved");
         }
         let portal = Arc::new(portal.with_clipboard(options.clipboard));
-        *self.active.lock().unwrap() = Some((portal.clone(), vault));
+        *self.active.lock().unwrap() = Some(portal.clone());
         drop(asking);
         Ok(portal)
     }
@@ -652,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_consumption_rotation_and_restart() {
+    fn exclusive_use_rotation_and_restart() {
         let (_dir, rt) = fixture();
         let open = || {
             open_vault(
@@ -665,22 +705,23 @@ mod tests {
         };
         let vault = open().unwrap();
         assert!(open().is_err());
-        assert!(vault.take().unwrap().is_none());
+        assert!(vault.load().unwrap().is_none());
         vault.save("first".into()).unwrap();
         assert_eq!(vault.path.metadata().unwrap().mode() & 0o777, 0o600);
         drop(vault);
         let vault = open().unwrap();
-        assert_eq!(vault.take().unwrap().as_deref(), Some("first"));
-        assert!(vault.take().unwrap().is_none());
+        for _ in 0..2 {
+            assert_eq!(vault.load().unwrap().as_deref(), Some("first"));
+        }
         vault.save("next".into()).unwrap();
-        assert_eq!(vault.take().unwrap().as_deref(), Some("next"));
+        assert_eq!(vault.load().unwrap().as_deref(), Some("next"));
         fs::write(&vault.path, b"broken").unwrap();
-        assert!(vault.take().unwrap().is_none());
+        assert!(vault.load().unwrap().is_none() && !vault.path.exists());
         vault.save("unsafe".into()).unwrap();
         fs::set_permissions(&vault.path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(vault.take().unwrap().is_none());
+        assert!(vault.load().unwrap().is_none());
         symlink("other", &vault.path).unwrap();
-        assert!(vault.take().is_err());
+        assert!(vault.load().is_err());
     }
 
     #[test]
@@ -696,14 +737,14 @@ mod tests {
         save();
         assert!(open_vault(&rt.store, st, "iroh:b", false, false)
             .unwrap()
-            .take()
+            .load()
             .unwrap()
             .is_none());
         for (input, audio) in [(true, false), (false, true)] {
             save();
             assert!(open_vault(&rt.store, st, "iroh:a", input, audio)
                 .unwrap()
-                .take()
+                .load()
                 .unwrap()
                 .is_none());
         }
@@ -715,7 +756,7 @@ mod tests {
             save();
             assert!(open_vault(&rt.store, &state, "iroh:a", false, false)
                 .unwrap()
-                .take()
+                .load()
                 .unwrap()
                 .is_none());
         }
@@ -959,7 +1000,7 @@ mod tests {
         let mut state = rt.store.load_state().unwrap();
         let policy = OnDemand::new(&rt.store, &mut state, "iroh:a", true, false).unwrap();
         assert!(!b.exists());
-        assert_eq!(policy.vault().take().unwrap().as_deref(), Some("newer"));
+        assert_eq!(policy.vault().load().unwrap().as_deref(), Some("newer"));
     }
 
     #[tokio::test]
@@ -1012,7 +1053,7 @@ mod tests {
             assert!(kept.symlink_metadata().is_ok(), "{kept:?}");
         }
         let running = vault("iroh:a");
-        assert_eq!(running.take().unwrap().as_deref(), Some("newer"));
+        assert_eq!(running.load().unwrap().as_deref(), Some("newer"));
 
         // A cleanup that has to wait for the lock says so.
         fs::write(path("iroh:b"), "left over").unwrap();
@@ -1192,7 +1233,7 @@ mod tests {
         assert!(tokio::time::timeout(wait, policy.request(&rt, &hello))
             .await
             .is_err());
-        assert!(policy.current().is_none() && !policy.vault().path.exists());
+        assert!(policy.current().is_none() && policy.vault().path.exists());
         assert!(policy.allows(&hello, DesktopShare::default()));
         let (result, revoked) = tokio::join!(policy.request(&rt, &hello), async {
             tokio::time::sleep(wait).await;
@@ -1437,15 +1478,96 @@ mod tests {
         };
         // The same permissions as before restore the same consent.
         let a = vault(&policy, "iroh:a");
-        assert_eq!(a.take().unwrap().as_deref(), Some("iroh:a"));
+        assert_eq!(a.load().unwrap().as_deref(), Some("iroh:a"));
         a.save("iroh:a".into()).unwrap();
         rt.on_demand = Some(policy);
         assert!(rt.set_desktop_input_enabled("iroh:a", true).await.unwrap());
         let policy = rt.on_demand.as_ref().unwrap();
         policy.request(&rt, &desktop("iroh:a")).await.unwrap();
-        assert_eq!(a.take().unwrap().as_deref(), Some("next"));
+        assert_eq!(a.load().unwrap().as_deref(), Some("next"));
         let b = vault(policy, "iroh:b");
-        assert_eq!(b.take().unwrap().as_deref(), Some("iroh:b"));
+        assert_eq!(b.load().unwrap().as_deref(), Some("iroh:b"));
+    }
+
+    #[tokio::test]
+    async fn only_a_decline_or_an_answer_without_consent_forgets_it() {
+        fn declined() -> Command {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", r"read -r token; printf 'E\0\0\0\0\0\0\0\011cancelled'"]);
+            cmd
+        }
+        fn broken() -> Command {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "read -r token; exit 1"]);
+            cmd
+        }
+        fn unsaved() -> Command {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r"printf 'H\0\0\0\0\0\0\0\031[1280,800,1280,800,false]'
+                  printf 'R\0\0\0\0\0\0\0\004null'
+                  exec sleep 60",
+            ]);
+            cmd
+        }
+        let (_dir, mut rt) = by_grant(broken);
+        assert!(rt.set_desktop_view_enabled("iroh:a", true).await.unwrap());
+        let state = rt.store.load_state().unwrap();
+        let lock = rt.on_demand.as_ref().unwrap().lock.clone();
+        let vault = Vault::open(lock, &rt.store, &state, "iroh:a", false, false).unwrap();
+        for (helper, kept) in [
+            (broken as fn() -> Command, true),
+            (consented, true),
+            (declined, false),
+            (unsaved, false),
+        ] {
+            vault.save("saved".into()).unwrap();
+            rt.on_demand.as_mut().unwrap().helper = helper;
+            let policy = rt.on_demand.as_ref().unwrap();
+            let share = policy.request(&rt, &desktop("iroh:a")).await;
+            assert_eq!(vault.load().unwrap().is_some(), kept);
+            if let Ok(share) = share {
+                // The helper ends by itself, as after a lost stream.
+                share.closed.send_replace(true);
+                policy.stop(None);
+                assert_eq!(vault.load().unwrap().is_some(), kept);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawing_the_permission_of_kde_ends_shares_and_forgets_consent() {
+        fn answer(action: &str) -> Command {
+            let mut cmd = Command::new("/bin/sh");
+            let allowed = action == "allow";
+            let script = format!(r#"echo '{{"supported":true,"allowed":{allowed}}}'"#);
+            cmd.args(["-c", &script]);
+            cmd
+        }
+        let (_dir, mut rt) = by_grant(consented);
+        // Not offered until KDE has answered, and an error changes nothing.
+        assert!(rt.set_portal_always(true).await.is_err());
+        assert_eq!(rt.on_demand.as_ref().unwrap().status().always, None);
+        rt.on_demand.as_mut().unwrap().kde = answer;
+        rt.set_portal_always(true).await.unwrap();
+        let policy = rt.on_demand.as_ref().unwrap();
+        assert_eq!(policy.status().always, Some(true));
+        // It replaces the question of KDE, never the grant of the device.
+        assert!(policy.request(&rt, &desktop("iroh:a")).await.is_err());
+        assert!(rt.set_desktop_input_enabled("iroh:a", true).await.unwrap());
+        let share = policy.request(&rt, &desktop("iroh:a")).await.unwrap();
+        let consent = filename(rt.store.dir(), "iroh:a");
+        assert!(share.live() && consent.exists());
+        rt.set_portal_always(false).await.unwrap();
+        assert_eq!(policy.status().always, Some(false));
+        assert!(!share.live() && !consent.exists());
+        assert!(options(&rt, "iroh:a").await.is_some());
+        // Even if KDE cannot be told, nothing keeps running.
+        let share = policy.request(&rt, &desktop("iroh:a")).await.unwrap();
+        rt.on_demand.as_mut().unwrap().kde = |_| Command::new("/nonexistent");
+        assert!(rt.set_portal_always(false).await.is_err());
+        assert!(!share.live() && !consent.exists());
     }
 
     /// The umask belongs to the process, so this runs in one of its own.

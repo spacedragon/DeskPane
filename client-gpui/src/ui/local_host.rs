@@ -64,8 +64,13 @@ impl Action {
             Self::Request(make, id) => control.request(make(id)),
             Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
-            Self::StartApplication => control.start_application(),
+            Self::StartApplication => {
+                control.start_application()?;
+                control.remember(true);
+                Ok(())
+            }
             Self::StopApplication => {
+                control.remember(false);
                 control.stop_application();
                 Ok(())
             }
@@ -156,6 +161,19 @@ impl LocalHostPanel {
                 }
             })
         };
+        let restoring = control.remembered();
+        if restoring {
+            let control = control.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx.background_spawn(async move { control.restore() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.error = result.err().map(|e| e.to_string());
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         Self {
             control,
             status: Status {
@@ -165,7 +183,7 @@ impl LocalHostPanel {
                 earlier: None,
             },
             router: RoleRouter::default(),
-            busy: false,
+            busy: restoring,
             error: None,
             confirm: None,
             #[cfg(windows)]
@@ -494,7 +512,7 @@ impl LocalHostPanel {
                     .gap(px(20.0))
                     .children(self.render_request(&s, cx))
                     .when(running, |page| {
-                        page.children(s.desktop_sharing.map(|sharing| sharing_card(&s, sharing)))
+                        page.children(s.desktop_sharing.map(|sharing| self.render_sharing(&s, sharing, cx)))
                             .child(self.render_pairing(&s, cx))
                             .child(self.render_devices(&s, cx))
                     })
@@ -715,6 +733,39 @@ impl LocalHostPanel {
                         self.render_device(index, device, s, cx)
                     }),
             )
+    }
+
+    fn render_sharing(&self, s: &Snapshot, sharing: DesktopSharing, cx: &mut Context<Self>) -> Div {
+        // Whatever the state, a permission that was given can be withdrawn.
+        let button = match sharing.always {
+            Some(true) => Some(self.button("local-ask-kde", tr::ask_to_share(), cx, |this, cx| {
+                this.ask(
+                    Confirm {
+                        title: tr::ask_to_share_question().into(),
+                        detail: tr::ask_to_share_detail().into(),
+                        button: tr::ask_to_share(),
+                        danger: false,
+                        action: Action::plain(|_| Request::AskToShareDesktop {}),
+                    },
+                    cx,
+                )
+            })),
+            Some(false) => Some(self.button("local-always-share", tr::always_share(), cx, |this, cx| {
+                this.ask(
+                    Confirm {
+                        title: tr::always_share_question().into(),
+                        detail: tr::always_share_detail().into(),
+                        button: tr::always_share(),
+                        danger: false,
+                        action: Action::plain(|_| Request::AlwaysShareDesktop {}),
+                    },
+                    cx,
+                )
+            })),
+            None => None,
+        };
+        sharing_card(s, sharing)
+            .children(button.map(|button| div().flex().child(button.disabled(self.busy))))
     }
 
     /// Allowing asks first, taking away works at once and always.
@@ -1523,6 +1574,7 @@ fn sharing_card(s: &Snapshot, sharing: DesktopSharing) -> Div {
             SharingFailure::Other => tr::sharing_failed(),
         }
         .into(),
+        _ if sharing.always == Some(true) => tr::kde_never_asks().into(),
         _ => tr::sharing_hint().into(),
     };
     card(tr::desktop_sharing())

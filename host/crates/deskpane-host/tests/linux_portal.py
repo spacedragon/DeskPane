@@ -13,8 +13,10 @@ from unittest.mock import patch
 from gi.repository import Gio, GLib
 
 helper = Path(__file__).resolve().parents[1] / 'src/linux/portal.py'
+always = helper.with_name('always.py')
 module = runpy.run_path(str(helper))
-Portal, V, ROOT, BUS, CAST, REMOTE = [module[k] for k in ('Portal', 'V', 'ROOT', 'BUS', 'CAST', 'REMOTE')]
+Portal, V, ROOT, BUS, CAST, REMOTE, REGISTRY = [
+    module[k] for k in ('Portal', 'V', 'ROOT', 'BUS', 'CAST', 'REMOTE', 'REGISTRY')]
 
 
 def method(name, args, reply='o'):
@@ -82,6 +84,68 @@ def check_lock_observer(portal):
     second.close_sync(None)
 
 
+def serve_permissions(bus):
+    """The portal permission store, in memory and only on the private bus."""
+    name = 'org.freedesktop.impl.portal.PermissionStore'
+    tables = {}
+
+    def call(connection, sender, path, interface, method, params, invocation):
+        table, *args = params.unpack()
+        if method == 'Lookup':
+            entry = tables.get((table, args[0]))
+            if entry is None:
+                invocation.return_dbus_error('org.freedesktop.portal.Error.NotFound', '')
+            else:
+                invocation.return_value(V('(a{sas}v)', (entry, V('y', 0))))
+            return
+        if method == 'SetPermission':
+            create, entry, app, values = args
+            assert create
+            tables.setdefault((table, entry), {})[app] = values
+        else:
+            entry, app = args
+            del tables[table, entry][app]
+        invocation.return_value(None)
+
+    def signature(*types):
+        return ''.join(f'<arg type="{i}" direction="in"/>' for i in types)
+
+    info = Gio.DBusNodeInfo.new_for_xml(
+        f'<node><interface name="{name}"><method name="Lookup">{signature("s", "s")}'
+        '<arg type="a{sas}" direction="out"/><arg type="v" direction="out"/></method>'
+        f'<method name="SetPermission">{signature("s", "b", "s", "s", "as")}</method>'
+        f'<method name="DeletePermission">{signature("s", "s", "s")}</method></interface></node>')
+    bus.register_object('/' + name.replace('.', '/'), info.interfaces[0], call, None, None)
+    assert bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                         'RequestName', V('(su)', (name, 4)), None, Gio.DBusCallFlags.NONE,
+                         2000, None).unpack() == (1,)
+    return tables
+
+
+def check_always(permissions, offer):
+    def run(action):
+        child = subprocess.run(['/usr/bin/python3', '-I', '-c', always.read_text(), action],
+                               capture_output=True, timeout=5)
+        return json.loads(child.stdout)
+
+    entry = ('kde-authorized', 'remote-desktop')
+    asking = {'supported': True, 'allowed': False}
+    assert run('status') == asking and run('deny') == asking and not permissions
+    # A permission of all unidentified programs or of another one is not ours.
+    others = {'': ['yes'], 'other': ['yes']}
+    permissions[entry] = dict(others)
+    assert run('status') == asking
+    assert run('allow') == run('status') == {'supported': True, 'allowed': True}
+    assert permissions == {entry: {**others, 'deskpane': ['yes']}}
+    # Without the identity it can only be withdrawn.
+    offer(False)
+    assert run('status') == {'supported': False, 'allowed': True}
+    assert run('deny') == {'supported': False, 'allowed': False}
+    assert run('allow') == {'supported': False, 'allowed': False}
+    assert permissions == {entry: others}
+    offer(True)
+
+
 def check(home):
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     owner = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
@@ -96,9 +160,22 @@ def check(home):
     stream_count = 1
     versions = {CAST: 4, REMOTE: 2}
     replacement = None
+    registered = []
+    registry = True
+
+    def offer(supported):
+        nonlocal registry
+        registry = supported
 
     def call(connection, sender, path, interface, name, params, invocation):
         args = params.unpack()
+        if name == 'Register':
+            registered.append((sender, len(calls), args))
+            if registry:
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error('org.freedesktop.portal.Error.InvalidArgument', '')
+            return
         calls.append((name, args))
         if name.startswith('Notify'):
             invocation.return_value(None)
@@ -136,7 +213,8 @@ def check(home):
     for op, types in [('KeyboardKeycode', 'iu'), ('PointerButton', 'iu'),
                       ('PointerMotionAbsolute', 'udd'), ('PointerAxis', 'dd')]:
         remote += method('Notify' + op, select + list(types), '')
-    xml = f'<node><interface name="{CAST}">{screen}</interface><interface name="{REMOTE}">{remote}</interface></node>'
+    xml = f'<node><interface name="{CAST}">{screen}</interface><interface name="{REMOTE}">{remote}</interface>'
+    xml += f'<interface name="{REGISTRY}">{method("Register", ["s", "a{sv}"], "")}</interface></node>'
     info = Gio.DBusNodeInfo.new_for_xml(xml)
     # The fake service must dispatch even while the client is in call_sync.
     context = GLib.MainContext.new()
@@ -144,12 +222,15 @@ def check(home):
     for interface in info.interfaces:
         bus.register_object(ROOT, interface, call,
                             lambda conn, sender, path, iface, name: V('u', versions[iface]), None)
+    permissions = serve_permissions(bus)
     context.pop_thread_default()
     loop = GLib.MainLoop.new(context, False)
     thread = threading.Thread(target=loop.run, daemon=True)
     thread.start()
     try:
         grant = Portal(True)
+        # Before anything else, or the portal has already chosen an identity.
+        assert [entry[1:] for entry in registered] == [(0, ('deskpane', {}))]
         check_lock_observer(grant)
         assert grant.size == (1280, 800) and grant.input
         assert [name for name, _ in calls] == ['CreateSession', 'SelectDevices', 'SelectSources', 'Start']
@@ -182,6 +263,10 @@ def check(home):
             assert all('restore_token' not in args[-1] and 'persist_mode' not in args[-1]
                        for name, args in calls if name.startswith('Select'))
             versions[interface] += 1
+        # Portals without the registry or the desktop entry still share.
+        registry = False
+        assert Portal(True).input
+        registry = True
         reply_devices = 1
         assert Portal(True, True).replacement is None
         reply_devices = 3
@@ -291,6 +376,8 @@ def check(home):
             finally:
                 media.stop(b'V')
         assert media.remote_fd is None and media.first_video
+
+        check_always(permissions, offer)
 
         # Excess pictures must be refused before encoding, at most 30 per second.
         module['Gst'].init(None)

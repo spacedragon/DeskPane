@@ -3236,6 +3236,38 @@ message!(host_state_unreadable(dir: Display, error: Display),
     "The pairings in {dir} cannot be read, so remote access was not started: {error}",
     "无法读取 {dir} 中的配对记录，因此没有开启本机被控：{error}",
     "無法讀取 {dir} 中的配對記錄，因此沒有開啟本機受控：{error}");
+message!(kde_permission_failed,
+    "KDE did not confirm the change. Try again.",
+    "KDE 没有确认这项更改，请重试。",
+    "KDE 沒有確認這項變更，請再試一次。");
+message!(kde_never_asks,
+    "KDE no longer asks for devices that may use keyboard and mouse. For devices that may only view, it still asks once.",
+    "对允许使用键鼠的设备，KDE 不再询问。对只能看屏幕的设备，仍会询问一次。",
+    "對允許使用鍵鼠的裝置，KDE 不再詢問。對只能看螢幕的裝置，仍會詢問一次。");
+message!(always_share,
+    "Always allow",
+    "始终允许",
+    "一律允許");
+message!(ask_to_share,
+    "Ask again",
+    "恢复询问",
+    "恢復詢問");
+message!(always_share_question,
+    "Share the desktop without KDE asking?",
+    "共享桌面时不再经 KDE 询问？",
+    "分享桌面時不再經 KDE 詢問？");
+message!(always_share_detail,
+    "Devices that you allow to control this computer can then see the screen and use keyboard and mouse without KDE asking, also after a restart and when nobody is here. Pairing and the permissions of each device still apply. Other programs running under your user account could pretend to be DeskPane and share the desktop without KDE asking. You can withdraw this here at any time.",
+    "开启后，你已允许控制本机的设备不用再经 KDE 批准，就能看到画面、控制键鼠，重启后或无人在场时也一样。配对和每台设备的权限仍然有效。同一用户下运行的其他程序也可能冒用 DeskPane 的身份，不经 KDE 询问就共享桌面。你可以随时在这里撤销。",
+    "開啟後，你已允許控制本機的裝置不用再經 KDE 批准，就能看到畫面、控制鍵鼠，重新啟動後或無人在場時也一樣。配對和每台裝置的權限仍然有效。同一使用者下執行的其他程式也可能冒用 DeskPane 的身分，不經 KDE 詢問就分享桌面。你可以隨時在這裡撤銷。");
+message!(ask_to_share_question,
+    "Let KDE ask again?",
+    "恢复 KDE 询问？",
+    "恢復 KDE 詢問？");
+message!(ask_to_share_detail,
+    "A running desktop session ends now. KDE asks for your consent the next time a device connects.",
+    "正在进行的桌面会话会立即断开。下次有设备连接时，KDE 会重新请你确认。",
+    "進行中的桌面工作階段會立即中斷。下次有裝置連線時，KDE 會重新請你確認。");
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",

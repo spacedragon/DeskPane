@@ -62,6 +62,9 @@ pub struct DesktopSharing {
     pub waiting: bool,
     /// Why the last request ended without a desktop.
     pub failed: Option<SharingFailure>,
+    /// Whether KDE shares without asking again. None if that is not offered.
+    #[serde(default)]
+    pub always: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +273,9 @@ pub enum Request {
     DenyDesktopInput {
         id: String,
     },
+    /// Lets KDE share with every device that has a grant without asking again.
+    AlwaysShareDesktop {},
+    AskToShareDesktop {},
     /// Forgets a paired device and ends its sessions.
     Revoke {
         id: String,
@@ -294,6 +300,7 @@ impl Request {
             | Self::DenyFileTransfer { .. }
             | Self::DenyDesktopView { .. }
             | Self::DenyDesktopInput { .. }
+            | Self::AskToShareDesktop {}
             | Self::Revoke { .. } => Channel::Operator,
             Self::Approve { .. }
             | Self::Resume {}
@@ -301,7 +308,8 @@ impl Request {
             | Self::AllowTerminal { .. }
             | Self::AllowFileTransfer { .. }
             | Self::AllowDesktopView { .. }
-            | Self::AllowDesktopInput { .. } => Channel::Admin,
+            | Self::AllowDesktopInput { .. }
+            | Self::AlwaysShareDesktop {} => Channel::Admin,
         }
     }
 }

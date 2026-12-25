@@ -277,6 +277,51 @@ impl LocalHostControl {
         }
     }
 
+    /// Linux has no service that keeps the Host running. Its application turns
+    /// remote access on again if the user had left it on. Kept apart from the
+    /// preferences, which another part of the application writes as a whole.
+    fn marker() -> std::path::PathBuf {
+        super::profile_dir().join("remote_access_on")
+    }
+
+    pub fn remembered(&self) -> bool {
+        cfg!(target_os = "linux") && Self::marker().exists()
+    }
+
+    /// Only for a choice of the user. Quitting is none.
+    pub fn remember(&self, on: bool) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let saved = if on {
+            std::fs::write(Self::marker(), "")
+        } else {
+            std::fs::remove_file(Self::marker())
+        };
+        match saved {
+            Err(e) if on || e.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!("cannot remember the state of remote access: {e}")
+            }
+            _ => (),
+        }
+    }
+
+    /// After an update the previous version still runs for a moment.
+    pub fn restore(&self) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match self.start_application() {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Retire this panel permanently, including starts already in progress.
     pub fn close_panel(&self) {
         self.closed.send_replace(true);

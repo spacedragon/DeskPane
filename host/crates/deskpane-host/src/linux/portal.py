@@ -17,6 +17,9 @@ ROOT = '/org/freedesktop/portal/desktop'
 BUS = 'org.freedesktop.portal.Desktop'
 CAST = 'org.freedesktop.portal.ScreenCast'
 REMOTE = 'org.freedesktop.portal.RemoteDesktop'
+REGISTRY = 'org.freedesktop.host.portal.Registry'
+# The name of the desktop entry and of the window.
+APP = 'deskpane'
 V = GLib.Variant
 
 
@@ -91,8 +94,20 @@ class Portal:
             options['restore_token'] = V('s', token)
         return options
 
+    def identify(self):
+        # Without this the portal derives the identity from the way the Host was
+        # started, and consent given to one identity is unknown to the others.
+        # Must come first on a connection. Older portals do not offer it.
+        try:
+            self.bus.call_sync(BUS, ROOT, REGISTRY, 'Register', V('(sa{sv})', (APP, {})),
+                               None, Gio.DBusCallFlags.NONE, 3000, None)
+            trace('identity', 'registered')
+        except GLib.Error:
+            trace('identity', 'unavailable')
+
     def __init__(self, allow_input, resume=False, token=None):
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.identify()
         self.interface = REMOTE if allow_input else CAST
         self.path = self.request(self.interface, 'CreateSession', '', (), {
             'session_handle_token': V('s', 'dp' + secrets.token_hex(12)),

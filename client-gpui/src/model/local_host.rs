@@ -288,10 +288,12 @@ mod tests {
         let grants = [
             Request::AllowDesktopView { id: id.clone() },
             Request::AllowDesktopInput { id: id.clone() },
+            Request::AlwaysShareDesktop {},
         ];
         let reductions = [
             Request::DenyDesktopView { id: id.clone() },
             Request::DenyDesktopInput { id },
+            Request::AskToShareDesktop {},
         ];
         for request in grants.iter().chain(&reductions) {
             assert_eq!(route(HostOwner::Application(true), request), Route::Direct);
