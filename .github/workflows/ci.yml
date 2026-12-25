@@ -50,6 +50,27 @@ jobs:
           PATH="$RUNNER_TEMP/about:$PATH" python3 scripts/third-party-notices.py
           git diff --exit-code --stat
 
+  # Granting a permission and saving it work differently on Linux. These tests
+  # use a mock desktop, so they need no display or portal.
+  linux-host-integration:
+    name: Linux (Host integration)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Rust tests
+        working-directory: host
+        run: cargo test --locked -p deskpane-host --test host_integration
+
   macos:
     name: macOS (Rust + Swift + Smoke)
     runs-on: macos-26
