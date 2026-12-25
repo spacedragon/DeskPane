@@ -12,7 +12,20 @@ use std::path::PathBuf;
 /// Set to keep every file of one run apart from the user's real profile.
 pub const PROFILE_VAR: &str = "DESKPANE_PROFILE_DIR";
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for `PROFILE_VAR` in one test, since the environment is shared.
+    pub(crate) static TEST_PROFILE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn var(name: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    if name == PROFILE_VAR
+        && let Some(path) = TEST_PROFILE.with_borrow(Clone::clone)
+    {
+        return Some(path);
+    }
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

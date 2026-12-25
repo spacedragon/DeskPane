@@ -15,7 +15,8 @@ Plans are not promises. There are no release dates, and order and scope may chan
 | Clipboard | Bidirectional plain-text sync with Windows Hosts and [image sync](windows-client.md#image-clipboard) with foreground Windows Hosts. Experimental bidirectional plain-text and PNG sync with an authorized [Linux Portal Host](linux-host.md) | Service-mode images, rich text, files. Verification on physical Linux desktops. Verification of the Windows client with the real system clipboard |
 | Several clients | A Host accepts only one control session at a time. Terminals can run alongside it | Read-only viewing and takeover |
 | Virtual display | Windows Hosts with the system service add a dedicated display in the signed-in session on request, using a driver downloaded on demand. See [Virtual Display](virtual-display.md) | Verification on a real computer, macOS and Linux Hosts |
-| Remote applications, local MCP, file transfer, independent remote sessions | Not implemented | See below |
+| File transfer | Upload and download with separate permission, conflict handling, resume and verification. Local files can also be dropped on a remote folder or the remote desktop. See [File Transfer](file-transfer.md) | Dragging remote files to this computer. Verification of drops on a live remote desktop and on real Windows and Linux desktops |
+| Remote applications, local MCP, independent remote sessions | Not implemented | See below |
 
 P0 to P5 below are suggested implementation phases. The terminal and headless Linux Host of P1 and the KDE screen sharing of P5 have partly been implemented ahead of time. The rules of P0 for several sessions and control are still to be implemented.
 M1, M2 and M4 in code comments and error messages are early numbers for full-screen video, system audio and single-window capture.
@@ -131,7 +132,7 @@ Record the combinations of distribution, desktop environment, graphics card and 
 
 ## File Transfer, Drag and Drop, Virtual Desktops and Clipboard
 
-The following requirements build on the [session and permission design of P0](#p0-design-and-target-experience). They are not scheduled and do not change the order of P0–P5 or the acceptance scope of P0. Except for the current state of the clipboard, everything below is a plan.
+The following requirements build on the [session and permission design of P0](#p0-design-and-target-experience). They are not scheduled and do not change the order of P0–P5 or the acceptance scope of P0. Except for the current state of the clipboard and of drag and drop, everything below is a plan or the original scope.
 
 ### Bidirectional File Transfer
 
@@ -143,6 +144,8 @@ Write to a temporary file first. After a disconnect, authenticate again and comp
 After an interruption and reconnect, only missing or damaged blocks are sent again, and the final digests match on both sides. Then change the source file, damage a block or withdraw permission, and confirm that different versions are never spliced together, damaged files are never published and nothing is resumed without permission.
 
 ### Bidirectional Drag and Drop
+
+**Available so far.** Local files can be dropped on the remote desktop, which asks for a remote folder first, or on the remote file list. See [Drag and Drop](file-transfer.md#drag-and-drop). Still open: finding the folder or window under the pointer on the Host, dragging remote files to this computer, and single windows.
 
 **Dependencies and suggested scope.** Reuses the sessions, authorization, progress and conflict handling of file transfer. Connect the system drag and drop interfaces of Finder and the remote desktop first, and determine the target from display, scaling and drop point. Copying is the default and keeps the source files.
 Drag and drop for single windows later depends on the window ownership and input targeting of P3. If the target does not accept files or cannot be confirmed, cancel the drop and explain why.

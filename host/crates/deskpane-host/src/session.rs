@@ -2638,7 +2638,12 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::ReleaseAllInput(rel) => {
-                                let released = slot_guard.release_input();
+                                // Only release held keyboard and mouse state. Local UI overlays
+                                // (such as Control Center) send ReleaseAllInput so held keys do
+                                // not stick, and must not unplug the virtual gamepad; explicit
+                                // GamepadMessage { state: None }, ControlState, StopStream,
+                                // display retirement, and the snapshot lifetime own unplugging.
+                                let released = slot_guard.held.release_all(desktop.as_ref());
                                 tracing::debug!(released, reason = %rel.reason, "processed release_all_input");
                             }
                             MessageBody::VideoPresented(ack) if visibility => {

@@ -1393,11 +1393,14 @@ async fn run_paced_upload_sender(
         }
 
         proceed(basis.as_ref()).await;
-        let mut reader = StreamingEntryReader::open(
-            path,
-            plan.resume_offset,
-            plan.resume_prefix_sha256.as_deref(),
-        )?;
+        // Resuming hashes everything sent before. Doing that here would hold up the
+        // heartbeat until a large upload loses its own connection.
+        let (path, checkpoint) = (path.clone(), plan.resume_prefix_sha256);
+        let mut reader = tokio::task::spawn_blocking(move || {
+            StreamingEntryReader::open(&path, plan.resume_offset, checkpoint.as_deref())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let resumed = reader.offset() > 0;
         sent_total = sent_total.saturating_add(reader.offset());
 

@@ -757,27 +757,58 @@ mod virtual_display {
 }
 
 #[test]
-fn gamepad_snapshots_roundtrip_and_release_discards_queued_state() {
-    use deskpane_protocol::{GamepadMessage, GamepadState, ReleaseAllInput};
+fn gamepad_snapshots_roundtrip_and_survive_release_all_input() {
+    use deskpane_protocol::{
+        GamepadMessage, GamepadState, InputEvent, InputEventMessage, KeyCode, ReleaseAllInput,
+    };
     let mut queue = PrioritizedOutboundQueue::new(8);
     let held = GamepadState {
         buttons: 0xf7ff,
         sticks: [i16::MIN, 0, i16::MAX, -1],
         triggers: [0, 255],
     };
-    for state in [Some(held), None] {
-        let msg = WireMessage::v1(MessageBody::Gamepad(GamepadMessage {
-            video_epoch: Some(5),
-            state,
-        }));
-        assert_eq!(decode_frame(&encode_frame(&msg).unwrap()).unwrap(), msg);
-        assert!(queue.push(msg));
+    let pad_held = WireMessage::v1(MessageBody::Gamepad(GamepadMessage {
+        video_epoch: Some(5),
+        state: Some(held),
+    }));
+    let pad_unplug = WireMessage::v1(MessageBody::Gamepad(GamepadMessage {
+        video_epoch: Some(5),
+        state: None,
+    }));
+    for msg in [&pad_held, &pad_unplug] {
+        assert_eq!(&decode_frame(&encode_frame(msg).unwrap()).unwrap(), msg);
     }
+
+    let key_down = WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        1,
+        InputEvent::Key {
+            key: KeyCode::KeyW,
+            pressed: true,
+            repeat: false,
+        },
+    )));
+    let key_up = WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        2,
+        InputEvent::Key {
+            key: KeyCode::KeyW,
+            pressed: false,
+            repeat: false,
+        },
+    )));
+
+    assert!(queue.push(key_down));
+    assert!(queue.push(pad_held.clone()));
+    assert!(queue.push(key_up));
+    assert!(queue.push(pad_unplug.clone()));
+
     let release = WireMessage::v1(MessageBody::ReleaseAllInput(ReleaseAllInput {
-        reason: "window_blur".into(),
+        reason: "control_center".into(),
     }));
     assert!(queue.push(release.clone()));
+    assert_eq!(queue.dropped_count(), 2);
     assert_eq!(queue.pop(), Some(release));
+    assert_eq!(queue.pop(), Some(pad_held));
+    assert_eq!(queue.pop(), Some(pad_unplug));
     assert_eq!(queue.pop(), None);
 }
 

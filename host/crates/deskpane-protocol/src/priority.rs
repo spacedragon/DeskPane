@@ -212,11 +212,14 @@ impl PrioritizedOutboundQueue {
             MessagePriority::for_message(&msg)
         };
 
-        // ReleaseAllInput invalidates any unsent queued input events so a stale KeyDown
-        // can never be transmitted after ReleaseAllInput.
+        // ReleaseAllInput invalidates any unsent queued keyboard/mouse events so a stale
+        // KeyDown can never be transmitted after ReleaseAllInput, while preserving queued
+        // Gamepad snapshots (including one-shot None unplugs) in FIFO order.
         if matches!(msg.body, MessageBody::ReleaseAllInput(_)) {
-            self.dropped_count += self.input.len() as u64;
-            self.input.clear();
+            let before = self.input.len();
+            self.input
+                .retain(|queued| matches!(queued.body, MessageBody::Gamepad(_)));
+            self.dropped_count += (before - self.input.len()) as u64;
         }
 
         // Coalesce consecutive mouse move events at the tail of the input queue.
