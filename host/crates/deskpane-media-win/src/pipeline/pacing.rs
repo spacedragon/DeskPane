@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 
 /// In game mode, ignore pointer-only DXGI updates while real game frames have
 /// arrived within this window (~33 ms). The latest cursor position is read at
-/// conversion time (`plan1_cursor_overlay`) and rides on the next game frame;
-/// once the picture goes static, pointer-only updates still emit immediately.
+/// conversion time (`plan1_cursor_overlay`) and rides on the next game frame.
+/// Without one, the newest ignored update is emitted when the window ends, so
+/// the position where the pointer came to rest is never lost. Pointer-only
+/// updates of a static picture emit immediately.
 pub(super) const GAME_POINTER_ONLY_SUPPRESS_WINDOW: Duration = Duration::from_millis(33);
 
 /// Outcome of feeding one capture poll into [`FramePacer`].
@@ -32,6 +34,8 @@ pub struct FramePacer<T> {
     waiting: Option<T>,
     game: bool,
     last_real_frame_at: Option<Instant>,
+    /// Newest pointer-only update that no emitted frame has shown yet.
+    held_pointer: Option<T>,
 }
 
 impl<T> FramePacer<T> {
@@ -41,6 +45,7 @@ impl<T> FramePacer<T> {
             waiting: None,
             game: false,
             last_real_frame_at: None,
+            held_pointer: None,
         }
     }
 
@@ -60,6 +65,7 @@ impl<T> FramePacer<T> {
     pub fn clear_waiting(&mut self) {
         self.waiting = None;
         self.last_real_frame_at = None;
+        self.held_pointer = None;
     }
 
     /// Remaining time until the parked frame becomes due.
@@ -132,10 +138,46 @@ impl<T> FramePacer<T> {
             self.last_real_frame_at = Some(now);
         }
 
-        let fresh = fresh.filter(|frame| {
-            !self.should_suppress_pointer_only(now, immediate, pointer_only, is_force_idr(frame))
-        });
+        let force_idr = fresh.as_ref().is_some_and(&is_force_idr);
+        let fresh = if self.should_suppress_pointer_only(now, immediate, pointer_only, force_idr) {
+            self.held_pointer = fresh.or(self.held_pointer.take());
+            None
+        } else {
+            fresh
+        };
+        let release = fresh.is_none()
+            && self.held_pointer.is_some()
+            && !self.should_suppress_pointer_only(now, immediate, true, false);
+        let fresh = if release {
+            self.held_pointer.take()
+        } else {
+            fresh
+        };
 
+        let mut resolved = self.pace(now, immediate, fresh, present_at, is_force_idr);
+        if release {
+            // Not a new picture, so it must not count as a desktop update.
+            resolved.surplus = false;
+            resolved.waited = resolved.frame.is_some();
+        }
+        if resolved.frame.is_some() {
+            // Conversion reads the newest cursor position for every frame.
+            self.held_pointer = None;
+        }
+        resolved
+    }
+
+    fn pace<F>(
+        &mut self,
+        now: Instant,
+        immediate: bool,
+        fresh: Option<T>,
+        present_at: Option<Instant>,
+        is_force_idr: F,
+    ) -> ResolvedFrame<T>
+    where
+        F: Fn(&T) -> bool,
+    {
         if immediate {
             let frame = self.sampler.repair(now, fresh, &mut self.waiting);
             return ResolvedFrame {
@@ -736,6 +778,111 @@ mod tests {
                 .resolve(t_office_mouse, false, Some(5), None, true, |_| false)
                 .frame,
             Some(5)
+        );
+    }
+
+    #[test]
+    fn last_pointer_position_is_sent_once_after_the_picture_stops() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let game = || {
+            let mut pacer = FramePacer::<u32>::new(120);
+            pacer.set_game(true);
+            let first = pacer.resolve(at(0), false, Some(1), Some(at(0)), false, |_| false);
+            assert_eq!(first.frame, Some(1));
+            for (ms, id) in [(10, 2), (20, 3)] {
+                let held = pacer.resolve(at(ms), false, Some(id), None, true, |_| false);
+                assert_eq!((held.frame, held.surplus), (None, false));
+            }
+            pacer
+        };
+
+        // The pointer stops inside the window and the picture never changes
+        // again. Its last position goes out once, when the window ends.
+        let mut pacer = game();
+        assert_eq!(
+            pacer
+                .resolve(at(33), false, None, None, false, |_| false)
+                .frame,
+            None
+        );
+        let last = pacer.resolve(at(34), false, None, None, false, |_| false);
+        assert_eq!(
+            (last.frame, last.waited, last.surplus),
+            (Some(3), true, false)
+        );
+        for step in 0..100 {
+            let idle = pacer.resolve(at(42 + step * 8), false, None, None, false, |_| false);
+            assert_eq!(idle.frame, None);
+        }
+
+        // A new game frame inside the window already shows that position.
+        let mut pacer = game();
+        let next = pacer.resolve(at(25), false, Some(4), Some(at(25)), false, |_| false);
+        assert_eq!(next.frame, Some(4));
+        for step in 0..100 {
+            let idle = pacer.resolve(at(33 + step * 8), false, None, None, false, |_| false);
+            assert_eq!(idle.frame, None);
+        }
+
+        // So does a pointer move after the window, and a forced repair.
+        let mut pacer = game();
+        let moved = pacer.resolve(at(40), false, Some(5), None, true, |_| false);
+        assert_eq!(moved.frame, Some(5));
+        assert_eq!(
+            pacer
+                .resolve(at(80), false, None, None, false, |_| false)
+                .frame,
+            None
+        );
+        let mut pacer = game();
+        let repair = pacer.resolve(at(22), true, None, None, false, |_| false);
+        assert_eq!(repair.frame, Some(3));
+        assert_eq!(
+            pacer
+                .resolve(at(80), false, None, None, false, |_| false)
+                .frame,
+            None
+        );
+
+        // A masked or changed desktop discards it.
+        let mut pacer = game();
+        pacer.clear_waiting();
+        assert_eq!(
+            pacer
+                .resolve(at(40), false, None, None, false, |_| false)
+                .frame,
+            None
+        );
+
+        // At a target slower than the window it waits for its slot, unlike a
+        // desktop update, and is still sent once.
+        let mut pacer = FramePacer::<u32>::new(15);
+        pacer.set_game(true);
+        assert!(pacer
+            .resolve(at(0), false, Some(1), Some(at(0)), false, |_| false)
+            .frame
+            .is_some());
+        assert_eq!(
+            pacer
+                .resolve(at(20), false, Some(2), None, true, |_| false)
+                .frame,
+            None
+        );
+        let parked = pacer.resolve(at(40), false, None, None, false, |_| false);
+        assert_eq!((parked.frame, parked.surplus), (None, false));
+        assert!(pacer.has_waiting());
+        assert_eq!(
+            pacer
+                .resolve(at(67), false, None, None, false, |_| false)
+                .frame,
+            Some(2)
+        );
+        assert_eq!(
+            pacer
+                .resolve(at(200), false, None, None, false, |_| false)
+                .frame,
+            None
         );
     }
 
