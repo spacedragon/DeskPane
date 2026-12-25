@@ -250,6 +250,44 @@ impl LocalHostPanel {
         }
     }
 
+    /// On Linux the application owns its own StatusNotifierItem icon whenever a
+    /// desktop tray watcher is available, reflecting the foreground Host state.
+    #[cfg(target_os = "linux")]
+    pub fn tray(&self) -> crate::platform::tray::TrayState {
+        use crate::platform::tray::{IconLook, MenuLabels, TrayState};
+        let host_running = self.status.owner == HostOwner::Application(true);
+        let snapshot = host_running.then_some(self.status.snapshot.as_ref()).flatten();
+        let incoming = if host_running {
+            self.incoming()
+        } else {
+            Incoming::Idle
+        };
+        let enabled = !host_running || snapshot.is_some_and(|s| s.enabled);
+        let name = snapshot
+            .and_then(|s| s.controller.as_deref())
+            .unwrap_or_default();
+        TrayState {
+            look: IconLook {
+                enabled,
+                active: incoming != Incoming::Idle,
+                warning: snapshot.is_some_and(|s| s.pending.is_some()),
+            },
+            tip: if !host_running {
+                tr::tip_idle().into()
+            } else {
+                match incoming {
+                    Incoming::Controlled => tr::tip_controlled(name),
+                    Incoming::Viewing => tr::tip_viewed(name),
+                    Incoming::Terminals => tr::tip_terminals().into(),
+                    Incoming::Idle if enabled => tr::tip_waiting().into(),
+                    Incoming::Idle => tr::tip_paused().into(),
+                }
+            },
+            disconnect: snapshot.and_then(Snapshot::disconnect_target),
+            labels: MenuLabels::current(),
+        }
+    }
+
     /// The page for a controlled computer covers the client.
     pub fn covers_client(&self) -> bool {
         self.router.shows_host()
