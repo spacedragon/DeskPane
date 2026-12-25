@@ -928,12 +928,7 @@ impl AppController {
         if let Some(limit) = self.prefs.video_limits_mbps.get_mut(&id) {
             *limit = clamped;
         } else {
-            let rec = self.bitrate_state().recommended_mbps;
-            if clamped == rec {
-                self.prefs.video_start_mbps.remove(&id);
-            } else {
-                self.prefs.video_start_mbps.insert(id, clamped);
-            }
+            self.prefs.video_start_mbps.insert(id, clamped);
         }
         self.save_preferences();
         self.send_video_policy();
@@ -3096,6 +3091,7 @@ impl AppController {
             self.sync_selected_host_standby_prefs();
             self.reconcile_standby_preview_for_selected_host();
             self.prefs.video_limits_mbps.remove(host_id);
+            self.prefs.video_start_mbps.remove(host_id);
             self.prefs.frame_rates.remove(host_id);
             self.prefs.virtual_display_layouts.remove(host_id);
             self.prefs.virtual_displays.remove(host_id);

@@ -102,11 +102,13 @@ impl BitrateState {
 
     /// Starting bitrate hint to place on `VideoPolicy::start_mbps`.
     ///
-    /// Returns `None` when a manual cap is active or when connected to an older
-    /// Host that does not advertise `Capabilities::video_start_mbps`.
+    /// Sent only when in Auto mode, the Host supports `video_start_mbps`, and
+    /// the user explicitly customized a starting reference. Formula defaults
+    /// are computed by the Host when a stream opens so mid-stream FPS, chroma,
+    /// resolution, or codec changes never overwrite measured path bandwidth.
     pub fn wire_start_mbps(self) -> Option<u16> {
         if self.is_auto() && self.host_supports_start_mbps {
-            Some(self.auto_start_mbps())
+            self.auto_start_override_mbps
         } else {
             None
         }
@@ -149,9 +151,10 @@ mod tests {
 
         let state = BitrateState::resolve(ctx, None, None, limits);
         assert!(state.is_auto());
-        assert_eq!(state.recommended_mbps, 113);
-        assert_eq!(state.slider_mbps(), 113);
-        assert_eq!(state.wire_start_mbps(), Some(113));
+        assert_eq!(state.recommended_mbps, 114);
+        assert_eq!(state.slider_mbps(), 114);
+        // Formula defaults stay off the wire; the Host computes them on stream open.
+        assert_eq!(state.wire_start_mbps(), None);
         assert!(!state.is_custom_auto_start());
 
         // Dragging the slider in Auto mode sets a custom start reference without a manual cap.
@@ -183,7 +186,7 @@ mod tests {
         let limits = new_host_limits();
         let state = BitrateState::resolve(ctx, Some(25), Some(90), limits);
         assert!(!state.is_auto());
-        assert_eq!(state.recommended_mbps, 80);
+        assert_eq!(state.recommended_mbps, 75);
         assert_eq!(state.slider_mbps(), 25);
         assert_eq!(state.wire_start_mbps(), None);
         let policy =

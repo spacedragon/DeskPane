@@ -143,6 +143,10 @@ impl Rate {
         }
     }
 
+    pub fn is_opened(&self) -> bool {
+        self.opened
+    }
+
     /// Applies an Auto-mode starting bitrate reference without imposing a hard
     /// ceiling. Congestion control remains free to ramp higher or lower.
     pub fn set_start_hint(&mut self, start_bps: u32) {
@@ -1096,14 +1100,18 @@ mod tests {
 
     #[test]
     fn recommended_auto_start_scales_up_and_down_without_a_fixed_ceiling() {
-        // 4K60 recommended start (80 Mbps) starts at 80 Mbps on LAN (not capped at 45 Mbps),
+        // 4K60 recommended start (75 Mbps) starts at 75 Mbps on LAN (not capped at 45 Mbps),
         // then rises freely to the 160 Mbps codec ceiling on a 1 Gbps path.
         let mut r = Rate::new(45_000_000, 2);
-        r.set_format(80_000_000, 160_000_000);
-        assert_eq!(r.target, 80_000_000);
-        assert_eq!(r.effective(), 80_000_000);
+        r.set_format(75_000_000, 160_000_000);
+        assert_eq!(r.target, 75_000_000);
+        assert_eq!(r.effective(), 75_000_000);
         let mut fast = Path::new(&r, 1000., 2.);
         fast.run(&mut r, 10., f64::MAX);
+        assert_eq!(r.effective(), 160_000_000);
+
+        // Later format/fps changes never drop a climbed 160 Mbps target back to the start.
+        r.set_format(114_000_000, 240_000_000);
         assert_eq!(r.effective(), 160_000_000);
 
         // User-adjusted Auto start hint (60 Mbps) moves the starting point without
@@ -1114,14 +1122,19 @@ mod tests {
         fast2.run(&mut r, 10., f64::MAX);
         assert!(r.effective() > 100_000_000, "expected uncapped rise, got {}", r.effective());
 
-        r.set_start_hint_at(fast2.now, 80_000_000);
+        r.set_start_hint_at(fast2.now, 75_000_000);
         let mut narrow = Path::new(&r, 25., 4.);
         narrow.run(&mut r, 15., f64::MAX);
-        assert!(r.effective() < 30_000_000, "expected congestion drop, got {}", r.effective());
+        let measured_narrow = r.effective();
+        assert!(measured_narrow < 30_000_000, "expected congestion drop, got {measured_narrow}");
 
-        // High-RTT WAN links still start conservatively even if recommended start is 80 Mbps.
+        // Mid-stream format/fps changes never raise a measured narrow-path target.
+        r.set_format(114_000_000, 240_000_000);
+        assert_eq!(r.effective(), measured_narrow);
+
+        // High-RTT WAN links still start conservatively even if recommended start is 75 Mbps.
         let mut wan = Rate::new(45_000_000, 100);
-        wan.set_format(80_000_000, 160_000_000);
+        wan.set_format(75_000_000, 160_000_000);
         assert_eq!(wan.effective(), 8_000_000);
     }
 

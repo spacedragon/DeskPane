@@ -472,22 +472,14 @@ impl Gate {
     fn set_policy(&mut self, policy: VideoPolicy) {
         if policy.valid() && policy != self.policy {
             let prev_start = self.policy.auto_start_bps();
-            let prev_manual = self.policy.max_mbps;
             self.policy = policy;
             self.refresh_limit();
+            // Only apply a new Auto starting bitrate when the user explicitly
+            // changed `start_mbps` on a running stream. Never overwrite the
+            // measured path estimate when FPS, chroma, resolution, or mode changes.
             let next_start = self.policy.auto_start_bps();
-            if self.policy.max_mbps.is_none() && (next_start != prev_start || prev_manual.is_some())
-            {
-                let hint = next_start.or_else(|| {
-                    let f = self.format.as_ref()?;
-                    Some(self.recommended_start_bps(
-                        f.codec?,
-                        f.width?,
-                        f.height?,
-                        f.fps.unwrap_or(self.stats.target_fps),
-                    ))
-                });
-                if let Some(bps) = hint {
+            if self.rate.is_opened() && self.policy.max_mbps.is_none() && next_start != prev_start {
+                if let Some(bps) = next_start {
                     self.rate.set_start_hint(bps);
                     self.publish_rate();
                 }
@@ -3963,7 +3955,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_uses_recommended_start_and_start_hint_without_imposing_a_cap() {
+    fn auto_mode_uses_recommended_start_and_preserves_measured_rate_across_format_changes() {
         let gate = Arc::new(Mutex::new(Gate::new(60)));
         let (tx, _rx) = mpsc::channel(4);
         let (status_tx, _status_rx) = mpsc::unbounded_channel();
@@ -3979,7 +3971,7 @@ mod tests {
             token,
             release: None,
         };
-        // 4K60 HEVC 4:2:0 starts at the formula recommendation (80 Mbps), not hardcoded 45 Mbps.
+        // 4K60 HEVC 4:2:0 starts at the formula recommendation (75 Mbps), not hardcoded 45 Mbps.
         assert!(sink.push(StreamPipelineEvent::Started {
             stream_id: 0,
             codec: deskpane_protocol::VideoCodec::Hevc,
@@ -3990,37 +3982,124 @@ mod tests {
         }));
         {
             let mut g = gate.lock().unwrap();
-            assert_eq!(g.rate.effective(), 80_000_000);
+            assert_eq!(g.rate.effective(), 75_000_000);
             assert_eq!(g.rate.ceiling(), 160_000_000);
 
-            // Adjusting Auto start hint moves target immediately without imposing a cap.
+            // Simulate congestion settling the measured link estimate at 20 Mbps.
+            g.rate.target = 20_000_000;
+            assert_eq!(g.rate.effective(), 20_000_000);
+
+            // Mid-stream FPS change (60 -> 120) must NOT raise the measured 20 Mbps target.
             g.set_policy(VideoPolicy {
                 game: true,
                 max_mbps: None,
+                max_fps: Some(120),
+                start_mbps: None,
+                office_chroma_444: false,
+            });
+            g.follow_fps(120);
+            assert_eq!(g.rate.effective(), 20_000_000);
+            assert_eq!(g.rate.ceiling(), 240_000_000);
+
+            // Switching Office 4:4:4 <-> Game must NOT raise the measured 20 Mbps target.
+            g.set_policy(VideoPolicy {
+                game: false,
+                max_mbps: None,
+                max_fps: Some(120),
+                start_mbps: None,
+                office_chroma_444: true,
+            });
+            assert_eq!(g.rate.effective(), 20_000_000);
+        }
+        // Chroma switch, resolution change, and codec fallback (HEVC -> H.264) must NOT raise 20 Mbps.
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv444,
+            reason: None,
+        }));
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::H264,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 3840,
+            height: 2160,
+            fps: 120,
+        }));
+        assert_eq!(gate.lock().unwrap().rate.effective(), 20_000_000);
+
+        // Simulate a fast link climbing to 160 Mbps: FPS, chroma, resolution, or codec
+        // changes must NOT drop it back down to the formula starting bitrate.
+        {
+            let mut g = gate.lock().unwrap();
+            g.rate.target = 160_000_000;
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                max_fps: Some(60),
+                start_mbps: None,
+                office_chroma_444: false,
+            });
+            g.follow_fps(60);
+            assert_eq!(g.rate.effective(), 160_000_000);
+        }
+        assert!(sink.push(StreamPipelineEvent::Chroma {
+            stream_id: 0,
+            chroma: VideoChroma::Yuv420,
+            reason: None,
+        }));
+        assert!(sink.push(StreamPipelineEvent::Started {
+            stream_id: 0,
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            tier: deskpane_media_win::EncoderTier::Nvenc,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        }));
+        assert_eq!(gate.lock().unwrap().rate.effective(), 160_000_000);
+
+        // An explicit user adjustment to start_mbps DOES apply immediately without capping.
+        {
+            let mut g = gate.lock().unwrap();
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                max_fps: Some(60),
                 start_mbps: Some(100),
-                ..Default::default()
+                office_chroma_444: false,
             });
             assert_eq!(g.rate.effective(), 100_000_000);
             g.rate.target = 140_000_000;
             assert_eq!(g.rate.effective(), 140_000_000);
 
-            // Switching to a manual cap still enforces that cap strictly.
-            g.set_policy(VideoPolicy {
-                game: true,
-                max_mbps: Some(30),
-                start_mbps: None,
-                ..Default::default()
-            });
-            assert_eq!(g.rate.effective(), 30 * 950_000);
-
-            // Returning to pure Auto restores the format's recommended starting point.
+            // Re-sending the same start_mbps alongside an FPS change keeps 140 Mbps.
             g.set_policy(VideoPolicy {
                 game: true,
                 max_mbps: None,
-                start_mbps: None,
-                ..Default::default()
+                max_fps: Some(120),
+                start_mbps: Some(100),
+                office_chroma_444: false,
             });
-            assert_eq!(g.rate.effective(), 80_000_000);
+            assert_eq!(g.rate.effective(), 140_000_000);
+
+            // Switching to a manual cap enforces that cap strictly.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: Some(30),
+                max_fps: Some(120),
+                start_mbps: None,
+                office_chroma_444: false,
+            });
+            assert_eq!(g.rate.effective(), 30 * 950_000);
+
+            // Clearing the manual cap resumes without imposing a cap or resetting target.
+            g.set_policy(VideoPolicy {
+                game: true,
+                max_mbps: None,
+                max_fps: Some(120),
+                start_mbps: None,
+                office_chroma_444: false,
+            });
+            assert_eq!(g.rate.effective(), 140_000_000);
         }
     }
 }
