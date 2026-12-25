@@ -9,6 +9,11 @@ publish = false
 name = "deskpane-gpui"
 path = "src/main.rs"
 
+# Runs its own AppKit event loop on the main thread.
+[[test]]
+name = "macos_finder_drag"
+harness = false
+
 [dependencies]
 deskpane-i18n = { path = "../host/crates/deskpane-i18n" }
 tempfile = "3"
@@ -78,6 +83,9 @@ gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
 # Opus decoding, as on Windows.
 mousiki = "0.2.1"
+# Native KDE / freedesktop StatusNotifierItem system tray (already in the Linux tree via ashpd).
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+futures-core = "0.3"
 
 [dev-dependencies]
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }

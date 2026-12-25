@@ -1012,6 +1012,10 @@ message!(tip_terminals,
     "DeskPane · Remote terminal in use",
     "DeskPane · 远程终端使用中",
     "DeskPane · 遠端終端機使用中");
+message!(tip_idle,
+    "DeskPane · Idle",
+    "DeskPane · 空闲",
+    "DeskPane · 閒置");
 message!(tip_waiting,
     "DeskPane · Waiting for connections",
     "DeskPane · 等待连接",
@@ -3029,9 +3033,9 @@ message!(foreground_host,
     "前台主机",
     "前景主機");
 message!(close_ends_sessions,
-    "Closing DeskPane ends all sessions and terminals.",
-    "关闭 DeskPane 将结束所有会话和终端。",
-    "關閉 DeskPane 將結束所有工作階段和終端機。");
+    "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
+    "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",
+    "結束 DeskPane 將結束所有工作階段和終端機。有系統匣時，關閉視窗後仍會繼續執行。");
 message!(stop_host,
     "Stop Host",
     "停止前台主机",
@@ -3942,3 +3946,27 @@ message!(ft_picker_select_dest,
     "Select download destination folder",
     "选择下载保存目录",
     "選擇下載儲存資料夾");
+message!(ft_drop_hint(host: Display),
+    "Drop to choose a folder on {host}",
+    "松开后选择「{host}」上的保存位置",
+    "放開後選擇「{host}」上的儲存位置");
+message!(ft_drop_no_host,
+    "Connect to a device before dropping files here.",
+    "请先连接设备，再将文件拖到这里。",
+    "請先連線裝置，再將檔案拖到這裡。");
+message!(ft_drop_choose(count: Display, dir: Display),
+    "Save {count} dropped item(s) to {dir}? To use another folder, open it below first.",
+    "将拖入的 {count} 个项目保存到 {dir}？如需更换位置，请先在下方打开目标文件夹。",
+    "將拖入的 {count} 個項目儲存到 {dir}？如需更換位置，請先在下方開啟目標資料夾。");
+message!(ft_drop_waiting(count: Display),
+    "{count} dropped item(s) are waiting. Nothing is sent until file transfer connects and you choose a folder.",
+    "拖入的 {count} 个项目正在等待。文件传输连接成功并由你选择文件夹后才会发送。",
+    "拖入的 {count} 個項目正在等待。檔案傳輸連線成功並由你選擇資料夾後才會傳送。");
+message!(ft_drop_send,
+    "Save here",
+    "保存到此处",
+    "儲存到此處");
+message!(ft_drop_list_hint,
+    "Drop files here to send them.",
+    "将文件拖到这里即可发送。",
+    "將檔案拖到這裡即可傳送。");
