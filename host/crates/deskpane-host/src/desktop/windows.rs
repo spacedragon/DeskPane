@@ -2222,8 +2222,12 @@ pub(crate) mod clipboard_image_private_station_tests {
     }
 
     /// Runs the ignored test `exact` in a child process, which enters its own
-    /// window station before touching any clipboard.
+    /// window station before touching any clipboard. One at a time: Windows
+    /// names such a station after the logon session, so children that run
+    /// together share it and its clipboard.
     pub(crate) fn run_in_child(exact: &str) {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let exe = std::env::current_exe().unwrap();
         let output = std::process::Command::new(exe)
             .args([exact, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
