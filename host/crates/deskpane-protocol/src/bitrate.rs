@@ -2,10 +2,12 @@
 //!
 //! Computes a starting/reference bitrate in decimal Mbps using DeskPane's own
 //! continuous bits-per-pixel-per-frame (`bppf`) model anchored at 1080p60 HEVC
-//! 8-bit 4:2:0 (`0.16 bppf`, roughly half of the `0.3–0.5 bpp` quality
-//! saturation ceiling documented in `deskpane-media-win::encode::EncoderConfig`),
-//! with continuous spatial and temporal efficiency exponents and codec/chroma
-//! multipliers chosen for real-time low-latency hardware encoders.
+//! 8-bit 4:2:0 (`0.16 bppf`), with continuous spatial and temporal exponents
+//! and codec, bit depth and chroma multipliers.
+//!
+//! Every constant here is a starting value picked by engineering judgment. None
+//! comes from a picture quality measurement. Congestion control adjusts the
+//! bitrate from there.
 //!
 //! In automatic mode this value is only the opening target and user-adjustable
 //! starting reference; congestion control remains free to adapt upward or
@@ -49,26 +51,22 @@ const REF_PIXELS: f64 = 1920.0 * 1080.0;
 const REF_FPS: f64 = 60.0;
 
 /// Starting bits per pixel per frame at the 1080p60 HEVC 8-bit 4:2:0 anchor
-/// (~19.9 Mbps). Chosen from DeskPane's hardware encoder quality curve
-/// (`encode/mod.rs` documents 0.3–0.5 bpp saturation; ~0.16 bpp gives clean
-/// low-latency motion without over-shooting mid-range links at startup).
+/// (~19.9 Mbps). Picked by engineering judgment, not measured: enough for a
+/// usable first picture without overshooting mid-range links at startup.
 const BASE_BPPF_1080P60: f64 = 0.16;
 
-/// Continuous spatial scaling exponent (`pixels ^ 0.96`). Higher resolutions
-/// compress slightly better per pixel because large features span more blocks,
+/// Continuous spatial scaling exponent (`pixels ^ 0.96`), picked by judgment.
+/// Higher resolutions are assumed to need slightly fewer bits per pixel,
 /// giving ~0.151 bpp at 4K60 (~75 Mbps) and slightly higher bpp below 1080p.
 const SPATIAL_EXPONENT: f64 = 0.96;
 
-/// Continuous temporal scaling exponent (`fps ^ 0.60`). Captures inter-frame
-/// redundancy across the full 1–480 fps range in a single smooth curve: lower
-/// frame rates retain more bits per frame for larger motion deltas, while high
-/// frame rates scale sub-linearly as consecutive frames become more similar.
+/// Continuous temporal scaling exponent (`fps ^ 0.60`), picked by judgment. One
+/// smooth curve covers 1–480 fps: consecutive frames are assumed to be more
+/// similar at high frame rates, so the bitrate grows more slowly than the rate.
 const TEMPORAL_EXPONENT: f64 = 0.60;
 
-/// Codec efficiency multipliers relative to hardware HEVC (`1.0`).
-/// H.264 uses `1.35x` (aligned with `encode/mod.rs`, where H.264 requires
-/// substantially more bits than HEVC for equal perceptual quality); AV1 uses
-/// `0.85x` for real-time low-latency presets.
+/// Codec multipliers relative to hardware HEVC (`1.0`), picked by judgment:
+/// H.264 is assumed to need more bits than HEVC, and AV1 fewer.
 fn codec_factor(codec: VideoCodec) -> f64 {
     match codec {
         VideoCodec::Hevc => 1.00,
@@ -77,8 +75,7 @@ fn codec_factor(codec: VideoCodec) -> f64 {
     }
 }
 
-/// 10-bit pipelines improve internal transform precision on gradients and add
-/// modest bitrate overhead (~5%) at matched perceptual quality.
+/// Small allowance (5%) for 10-bit samples, picked by judgment.
 fn bit_depth_factor(ten_bit: bool) -> f64 {
     if ten_bit {
         1.05
@@ -87,10 +84,9 @@ fn bit_depth_factor(ten_bit: bool) -> f64 {
     }
 }
 
-/// Full-resolution chroma (`4:4:4`) multiplier kept at `1.40x` (<= 1.5x):
-/// desktop/Office scenes combine sharp text edges with large flat regions, so
-/// HEVC 4:4:4 needs noticeably more bits than 4:2:0 without doubling startup
-/// bandwidth on typical links.
+/// Full-resolution chroma (`4:4:4`) multiplier, picked by judgment and kept at
+/// or below 1.5: more bits than 4:2:0 for sharp coloured text, without doubling
+/// the startup bandwidth on typical links.
 fn chroma_factor(chroma: VideoChroma) -> f64 {
     match chroma {
         VideoChroma::Yuv420 => 1.00,

@@ -4011,7 +4011,7 @@ mod tests {
             });
             assert_eq!(g.rate.effective(), 20_000_000);
         }
-        // Chroma switch, resolution change, and codec fallback (HEVC -> H.264) must NOT raise 20 Mbps.
+        // Chroma switch and codec fallback (HEVC -> H.264) must NOT raise 20 Mbps.
         assert!(sink.push(StreamPipelineEvent::Chroma {
             stream_id: 0,
             chroma: VideoChroma::Yuv444,
@@ -4027,8 +4027,8 @@ mod tests {
         }));
         assert_eq!(gate.lock().unwrap().rate.effective(), 20_000_000);
 
-        // Simulate a fast link climbing to 160 Mbps: FPS, chroma, resolution, or codec
-        // changes must NOT drop it back down to the formula starting bitrate.
+        // Simulate a fast link climbing to 160 Mbps: FPS, chroma, or codec changes
+        // must NOT drop it back down to the formula starting bitrate.
         {
             let mut g = gate.lock().unwrap();
             g.rate.target = 160_000_000;
@@ -4101,5 +4101,51 @@ mod tests {
             });
             assert_eq!(g.rate.effective(), 140_000_000);
         }
+    }
+
+    #[test]
+    fn resolution_changes_preserve_the_measured_rate_within_the_codec_ceiling() {
+        let open = |measured: u32| {
+            let gate = Arc::new(Mutex::new(Gate::new(60)));
+            let (frames, frames_rx) = mpsc::channel(4);
+            let (status, status_rx) = mpsc::unbounded_channel();
+            let token = {
+                let mut g = gate.lock().unwrap();
+                g.rate = rate::Rate::new(START_BPS, 2);
+                g.epoch
+            };
+            let sink = VideoSink { frames, gate: gate.clone(), status, token, release: None };
+            let resize = move |width, height| {
+                let _open = (&frames_rx, &status_rx);
+                assert!(sink.push(StreamPipelineEvent::Started {
+                    stream_id: 0,
+                    codec: deskpane_protocol::VideoCodec::Hevc,
+                    tier: deskpane_media_win::EncoderTier::Nvenc,
+                    width,
+                    height,
+                    fps: 60,
+                }));
+                let g = sink.gate.lock().unwrap();
+                (g.rate.effective(), g.rate.ceiling())
+            };
+            assert_eq!(resize(1920, 1080).0, 20_000_000);
+            gate.lock().unwrap().rate.target = measured;
+            resize
+        };
+
+        // A narrow link keeps its estimate at every size, up and down.
+        let resize = open(12_000_000);
+        for (width, height) in [(3840, 2160), (2560, 1440), (1920, 1080), (3840, 2160)] {
+            assert_eq!(resize(width, height).0, 12_000_000, "{width}x{height}");
+        }
+
+        // A fast link only gives up what the smaller format cannot use. It never
+        // falls back to the starting value or jumps up to the one of a larger size.
+        let resize = open(45_000_000);
+        assert_eq!(resize(3840, 2160).0, 45_000_000);
+        let (rate, ceiling) = resize(1280, 720);
+        assert_eq!(rate, ceiling.min(45_000_000));
+        assert!(rate > 9_000_000, "started over at {rate}");
+        assert_eq!(resize(3840, 2160).0, rate);
     }
 }
