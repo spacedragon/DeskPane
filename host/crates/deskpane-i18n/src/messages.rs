@@ -3008,10 +3008,18 @@ message!(sharing_storage,
     "The state folder cannot be used safely. It must belong to you, and only you may write to it.",
     "状态目录不安全，无法使用。它必须属于当前用户，并且只允许当前用户写入。",
     "狀態資料夾不安全，無法使用。它必須屬於目前使用者，且只允許目前使用者寫入。");
-message!(sharing_without_iroh,
-    "The iroh connection did not start, so the desktop cannot be shared. Check the log, then stop and start remote access.",
-    "iroh 连接没有启动，不能共享桌面。请检查日志，然后停止并重新开启本机被控。",
-    "iroh 連線沒有啟動，無法分享桌面。請檢查記錄檔，然後停止並重新開啟本機受控。");
+message!(sharing_without_network_video,
+    "Network video did not start, so the desktop cannot be shared. Stop remote access and turn it on again.",
+    "网络视频没有启动，不能共享桌面。请停止本机被控，然后重新开启。",
+    "網路視訊沒有啟動，無法分享桌面。請停止本機受控，然後重新開啟。");
+message!(sharing_state_unreadable,
+    "The saved consent for this device could not be read, so KDE was not asked. Check that the state folder belongs to you, then connect again.",
+    "无法读取此设备已保存的批准，因此没有询问 KDE。请确认状态目录属于当前用户，然后重新连接。",
+    "無法讀取此裝置已儲存的核准，因此沒有詢問 KDE。請確認狀態資料夾屬於目前使用者，然後重新連線。");
+message!(earlier_pairings(names: Display, dir: Display),
+    "Paired with an earlier version and not known here: {names}. Pair them again to use them. Their old records in {dir} were not changed.",
+    "以下设备是与旧版本配对的，这里没有它们的记录：{names}。需要重新配对才能使用。{dir} 中的旧记录没有改动。",
+    "以下裝置是與舊版本配對的，這裡沒有它們的記錄：{names}。需要重新配對才能使用。{dir} 中的舊記錄沒有變更。");
 message!(sharing_terminals_work,
     "Terminals and file transfer still work.",
     "终端和文件传输仍可使用。",
@@ -3024,10 +3032,10 @@ message!(can_control_desktop,
     "May view and control",
     "可看屏幕和使用键鼠",
     "可看螢幕和使用鍵鼠");
-message!(desktop_needs_iroh,
-    "Pair again over iroh to share the desktop",
-    "通过 iroh 重新配对后才能共享桌面",
-    "透過 iroh 重新配對後才能分享桌面");
+message!(desktop_needs_connection_code,
+    "Pair again with a connection code to share the desktop",
+    "用连接码重新配对后才能共享桌面",
+    "使用連線碼重新配對後才能分享桌面");
 message!(allow_desktop_view,
     "Allow screen",
     "允许看屏幕",

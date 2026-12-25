@@ -10,7 +10,7 @@
 use deskpane_i18n as tr;
 use std::io;
 
-use deskpane_host::local::{ForegroundHost, Request, Snapshot};
+use deskpane_host::local::{Device, ForegroundHost, Request, Snapshot};
 use parking_lot::Mutex;
 
 use crate::model::local_host::{HostOwner, Route, route};
@@ -50,11 +50,40 @@ pub struct Status {
     pub snapshot: Option<Snapshot>,
     /// The installed service runs another program than this one.
     pub upgrade: bool,
+    /// Linux only. Devices that have to pair again, see `Earlier`.
+    pub earlier: Option<Earlier>,
+}
+
+/// Devices that only the Host of an earlier version knows. Its pairings are in
+/// a directory of their own and belong to another identity. They are never
+/// merged or removed, so the user has to be told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    pub dir: std::path::PathBuf,
+    pub devices: Vec<Device>,
+}
+
+impl Earlier {
+    /// What is left once the devices known now are taken away.
+    fn unknown_to(&self, snapshot: &Snapshot) -> Option<Self> {
+        let known = |device: &&Device| !snapshot.devices.iter().any(|d| d.id == device.id);
+        let devices: Vec<_> = self.devices.iter().filter(known).cloned().collect();
+        (!devices.is_empty()).then(|| Self {
+            dir: self.dir.clone(),
+            devices,
+        })
+    }
+
+    pub fn names(&self) -> String {
+        let names: Vec<_> = self.devices.iter().map(|d| d.name.as_str()).collect();
+        names.join(", ")
+    }
 }
 
 pub struct LocalHostControl {
     application: Mutex<Option<ForegroundHost>>,
     closed: tokio::sync::watch::Sender<bool>,
+    earlier: Mutex<Option<Earlier>>,
 }
 
 impl Default for LocalHostControl {
@@ -62,6 +91,7 @@ impl Default for LocalHostControl {
         Self {
             application: Mutex::new(None),
             closed: tokio::sync::watch::channel(false).0,
+            earlier: Mutex::new(None),
         }
     }
 }
@@ -106,7 +136,11 @@ impl LocalHostControl {
             self.direct(owner, query).ok()
         })
         .flatten();
+        let earlier = snapshot
+            .as_ref()
+            .and_then(|snapshot| self.earlier.lock().as_ref()?.unknown_to(snapshot));
         Status {
+            earlier,
             owner,
             snapshot,
             upgrade,
@@ -228,12 +262,13 @@ impl LocalHostControl {
                 if *self.closed.borrow() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
-                let host = open(self.closed.subscribe())?;
+                let (host, earlier) = open(self.closed.subscribe())?;
                 let mut slot = self.application.lock();
                 if *self.closed.borrow() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 *slot = Some(host);
+                *self.earlier.lock() = earlier;
                 Ok(())
             }
             HostOwner::Application(true) => Ok(()),
@@ -318,7 +353,9 @@ fn elevate(_role: &str) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost> {
+fn open(
+    closed: tokio::sync::watch::Receiver<bool>,
+) -> io::Result<(ForegroundHost, Option<Earlier>)> {
     use deskpane_host::local::ForegroundOptions;
     let listen = if deskpane_iroh::loopback_only() {
         ([127, 0, 0, 1], 0).into()
@@ -326,13 +363,13 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
         ([0, 0, 0, 0], deskpane_iroh::DEFAULT_QUIC_PORT).into()
     };
     #[cfg(target_os = "linux")]
-    let dir = host_dir(
+    let (dir, earlier) = host_dir(
         LocalHostControl::isolated().then(super::profile_dir),
         std::env::var_os("DESKPANE_STATE_DIR").map(Into::into),
         deskpane_host::config::HostStore::default_state_dir(),
     )?;
     #[cfg(not(target_os = "linux"))]
-    let dir = super::profile_dir().join("Host");
+    let (dir, earlier) = (super::profile_dir().join("Host"), None);
     if mock() {
         return ForegroundHost::start(ForegroundOptions {
             dir,
@@ -346,7 +383,8 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
                 runtime.panel_closed = Some(closed);
                 super::mock_media::install(runtime);
             }),
-        });
+        })
+        .map(|host| (host, earlier));
     }
     #[cfg(windows)]
     {
@@ -361,6 +399,7 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
             ordinary: deskpane_host::local::windows::ordinary,
             configure: Box::new(|_| ()),
         })
+        .map(|host| (host, earlier))
     }
     #[cfg(target_os = "linux")]
     {
@@ -377,6 +416,7 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
                 runtime.enable_desktop_sharing();
             }),
         })
+        .map(|host| (host, earlier))
         .map_err(|error| {
             // The Host reports only text. Look again for the common reason.
             match std::net::TcpListener::bind(listen) {
@@ -399,25 +439,31 @@ fn host_dir(
     isolated: Option<std::path::PathBuf>,
     chosen: Option<std::path::PathBuf>,
     root: std::path::PathBuf,
-) -> io::Result<std::path::PathBuf> {
-    use deskpane_host::config::HostStore;
+) -> io::Result<(std::path::PathBuf, Option<Earlier>)> {
     if let Some(profile) = isolated {
-        return Ok(profile.join("Host"));
+        return Ok((profile.join("Host"), None));
     }
     if let Some(dir) = chosen {
-        return Ok(dir);
+        return Ok((dir, None));
     }
     // An unreadable state is an error, never a reason for a new identity.
     let paired = |dir: &std::path::Path| {
-        HostStore::has_pairings(dir)
+        deskpane_host::local::paired_devices(dir)
             .map_err(|e| io::Error::other(tr::host_state_unreadable(dir.display(), e)))
     };
     let earlier = root.join("Host");
-    Ok(if !paired(&root)? && paired(&earlier)? {
-        earlier
+    let (now, before) = (paired(&root)?, paired(&earlier)?);
+    if before.is_empty() {
+        Ok((root, None))
+    } else if now.is_empty() {
+        Ok((earlier, None))
     } else {
-        root
-    })
+        let left = Earlier {
+            dir: earlier,
+            devices: before,
+        };
+        Ok((root, Some(left)))
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -426,11 +472,15 @@ mod tests {
     use deskpane_host::config::{HostState, HostStore, PairedClient};
     use std::path::Path;
 
-    fn pair(dir: &Path) {
+    fn id(name: &str) -> String {
+        format!("iroh:{}", name.repeat(64))
+    }
+
+    fn pair(dir: &Path, name: &str) {
         let mut state = HostState::default();
         state.paired_clients.push(PairedClient {
-            client_id: "iroh:a".into(),
-            client_name: "fixture".into(),
+            client_id: id(name),
+            client_name: name.into(),
             auth_token: "test".into(),
             clipboard_enabled: false,
             gamepad_enabled: false,
@@ -454,14 +504,25 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let root = home.path().join(".deskpane");
             if at_root {
-                pair(&root);
+                pair(&root, "a");
             }
             if earlier {
-                pair(&root.join("Host"));
+                pair(&root.join("Host"), "b");
             }
-            let dir = host_dir(None, None, root.clone()).unwrap();
+            let (dir, left) = host_dir(None, None, root.clone()).unwrap();
             assert_eq!(dir, root.join(expected), "{at_root} {earlier}");
             assert_eq!(root.exists(), at_root || earlier, "looking creates nothing");
+            // Only with pairings in both places does anyone have to pair again,
+            // and only until that has happened.
+            assert_eq!(left.is_some(), at_root && earlier);
+            if let Some(left) = left {
+                assert_eq!(left.dir, root.join("Host"));
+                assert_eq!(left.names(), "b");
+                let mut snapshot = Snapshot::default();
+                assert_eq!(left.unknown_to(&snapshot), Some(left.clone()));
+                snapshot.devices = left.devices.clone();
+                assert_eq!(left.unknown_to(&snapshot), None);
+            }
         }
     }
 
@@ -476,11 +537,11 @@ mod tests {
             // Unless the directory was chosen, which leaves nothing to guess.
             let profile = Some("/profile".into());
             assert_eq!(
-                host_dir(profile, Some("/state".into()), root.path().into()).unwrap(),
+                host_dir(profile, Some("/state".into()), root.path().into()).unwrap().0,
                 Path::new("/profile/Host")
             );
             assert_eq!(
-                host_dir(None, Some("/state".into()), root.path().into()).unwrap(),
+                host_dir(None, Some("/state".into()), root.path().into()).unwrap().0,
                 Path::new("/state")
             );
         }

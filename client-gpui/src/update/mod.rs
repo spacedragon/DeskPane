@@ -282,7 +282,7 @@ pub async fn download(
     let client = source.client()?;
     let base = format!("{}/{}", source.files, release.tag);
     let wanted = expected(&fetch(&client, &format!("{base}/{SUMS}"), 1 << 16).await?, &name)?;
-    std::fs::create_dir_all(dir)?;
+    deskpane_iroh::private_dir(dir)?;
     // Leftovers of other versions.
     for entry in std::fs::read_dir(dir)?.flatten() {
         if !entry.file_name().to_string_lossy().starts_with(&name) {

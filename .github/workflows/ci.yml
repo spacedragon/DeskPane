@@ -235,6 +235,27 @@ jobs:
         working-directory: host
         run: cargo test --locked -p deskpane-host --lib
 
+      # Neither needs a desktop. The first talks to a mock portal on a private
+      # bus, the second sends test pictures and sound over loopback. Tests with
+      # the real portal of KDE are run by hand, see docs/linux-host.md.
+      - name: Install the components of the portal helper
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-bad ffmpeg
+
+      - name: Mock portal
+        working-directory: host
+        run: timeout 60 env -i PATH=/usr/bin:/bin /usr/bin/python3 -I crates/deskpane-host/tests/linux_portal.py
+
+      - name: Synthetic desktop sharing
+        working-directory: host
+        run: >-
+          cargo test --locked -p deskpane-host --lib --
+          --ignored --exact --test-threads=1
+          linux::tests::synthetic_portal_media_over_local_quic
+          linux::tests::on_demand_reconnects_show_a_first_picture_each_time
+          linux::tests::granted_devices_take_turns
+
   client:
     name: Shared client (${{ matrix.name }})
     runs-on: ${{ matrix.os }}

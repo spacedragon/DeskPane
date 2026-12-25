@@ -9,7 +9,7 @@ mod lan;
 use bytes::{BufMut, BytesMut};
 use deskpane_protocol::{MediaDatagramHeader, MAX_UNI_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN};
 pub use com::keep_com_alive;
-pub use identity::load_secret;
+pub use identity::{load_secret, private_dir};
 pub use in_flight::{DeliveryEvent, InFlightVideoTracker};
 use iroh::endpoint::SendDatagramError;
 pub use iroh::endpoint::{

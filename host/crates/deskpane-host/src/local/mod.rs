@@ -12,7 +12,7 @@ pub mod tray;
 pub mod windows;
 
 pub use foreground::{ForegroundHost, ForegroundOptions};
-pub use host::{lan_route, start_iroh, LocalHost};
+pub use host::{lan_route, paired_devices, start_iroh, LocalHost};
 
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,8 @@ pub enum SharingFailure {
     TimedOut,
     /// Python GI, GStreamer or FFmpeg is missing.
     Components,
+    /// The saved consent of the device could not be read or replaced.
+    Storage,
     Other,
 }
 

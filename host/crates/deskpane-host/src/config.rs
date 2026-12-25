@@ -125,6 +125,40 @@ impl std::ops::Deref for FileLock {
     }
 }
 
+/// Earlier versions created their directory with the umask of the user, which on
+/// some systems lets the group write to it. Takes that away again, but only from
+/// `.deskpane` in the home directory and `Host` below it. Any other place was
+/// chosen by the user. Neither may be a link or belong to somebody else.
+#[cfg(unix)]
+fn tighten(dir: &Path, home: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let own = home.join(".deskpane");
+    let earlier = own.join("Host");
+    let owned: &[&Path] = if dir == own {
+        &[&own]
+    } else if dir == earlier {
+        &[&own, &earlier]
+    } else {
+        return;
+    };
+    for path in owned {
+        let result = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .and_then(|dir| {
+                let meta = dir.metadata()?;
+                if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 == 0 {
+                    return Ok(());
+                }
+                dir.set_permissions(fs::Permissions::from_mode(0o700))
+            });
+        if let Err(e) = result {
+            tracing::warn!("cannot restrict {}: {e}", path.display());
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HostStore {
     dir: PathBuf,
@@ -133,7 +167,11 @@ pub struct HostStore {
 impl HostStore {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self, ConfigError> {
         let dir = dir.into();
-        fs::create_dir_all(&dir)?;
+        deskpane_iroh::private_dir(&dir)?;
+        #[cfg(unix)]
+        if let Some(home) = std::env::var_os("HOME") {
+            tighten(&dir, Path::new(&home));
+        }
         Ok(Self { dir })
     }
 
@@ -227,12 +265,12 @@ impl HostStore {
         fs::metadata(self.state_path()).ok()?.modified().ok()
     }
 
-    /// Whether a device has paired with the identity in `dir`. Creates nothing.
-    /// A state that cannot be read is an error, never a reason to start over.
-    pub fn has_pairings(dir: &Path) -> Result<bool, ConfigError> {
+    /// The devices paired with the identity in `dir`. Creates nothing. A state
+    /// that cannot be read is an error, never a reason to start over.
+    pub(crate) fn pairings(dir: &Path) -> Result<Vec<PairedClient>, ConfigError> {
         match (Self { dir: dir.into() }).read_state() {
-            Ok(state) => Ok(!state.paired_clients.is_empty()),
-            Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(state) => Ok(state.paired_clients),
+            Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }
     }
@@ -355,11 +393,11 @@ mod tests {
     fn earlier_pairings_load_without_the_desktop_and_are_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("host_state.json");
-        assert!(!HostStore::has_pairings(dir.path()).unwrap());
+        assert!(HostStore::pairings(dir.path()).unwrap().is_empty());
         assert!(!path.exists());
         let mut state = serde_json::to_value(HostState::default()).unwrap();
         fs::write(&path, state.to_string()).unwrap();
-        assert!(!HostStore::has_pairings(dir.path()).unwrap());
+        assert!(HostStore::pairings(dir.path()).unwrap().is_empty());
         state["paired_clients"] = serde_json::json!([{
             "client_id": "iroh:a",
             "client_name": "fixture",
@@ -368,12 +406,12 @@ mod tests {
             "paired_at_unix": 1,
         }]);
         fs::write(&path, state.to_string()).unwrap();
-        assert!(HostStore::has_pairings(dir.path()).unwrap());
+        assert!(!HostStore::pairings(dir.path()).unwrap().is_empty());
         let store = HostStore::new(dir.path()).unwrap();
         let saved = store.load_state().unwrap().paired_clients;
         assert_eq!(saved[0].desktop_share, DesktopShare::default());
         fs::write(&path, "{").unwrap();
-        assert!(HostStore::has_pairings(dir.path()).is_err());
+        assert!(HostStore::pairings(dir.path()).is_err());
     }
 
     #[test]

@@ -140,7 +140,7 @@ impl PairingStore {
 
     pub fn save(&self, data: &ClientStoreData) -> std::io::Result<()> {
         if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
+            deskpane_iroh::private_dir(parent)?;
         }
         let json = serde_json::to_string_pretty(data)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -223,7 +223,7 @@ impl SessionHistoryStore {
         list.insert(0, entry);
         list.truncate(50);
         if let Some(parent) = self.file_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = deskpane_iroh::private_dir(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(&list) {
             let _ = fs::write(&self.file_path, json);
@@ -696,7 +696,7 @@ impl ClientPrefsStore {
 
     pub fn save(&self, data: &ClientPrefsData) -> std::io::Result<()> {
         if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
+            deskpane_iroh::private_dir(parent)?;
         }
         let json = serde_json::to_string_pretty(data)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

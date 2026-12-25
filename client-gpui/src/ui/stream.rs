@@ -817,7 +817,7 @@ fn log_writer() -> Option<mpsc::SyncSender<String>> {
         .name("video-windows".into())
         .spawn(move || {
             let result = (|| -> std::io::Result<()> {
-                fs::create_dir_all(&dir)?;
+                deskpane_iroh::private_dir(&dir)?;
                 let mut files: Vec<_> = fs::read_dir(&dir)?
                     .flatten()
                     .map(|e| e.path())

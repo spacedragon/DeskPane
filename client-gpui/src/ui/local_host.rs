@@ -162,6 +162,7 @@ impl LocalHostPanel {
                 owner: HostOwner::Unsupported,
                 snapshot: None,
                 upgrade: false,
+                earlier: None,
             },
             router: RoleRouter::default(),
             busy: false,
@@ -703,12 +704,15 @@ impl LocalHostPanel {
             .when(s.devices.is_empty(), |card| {
                 card.child(muted(tr::no_paired_devices()))
             })
+            .children(self.status.earlier.as_ref().map(|earlier| {
+                muted(tr::earlier_pairings(earlier.names(), earlier.dir.display()))
+            }))
             .children(
                 s.devices
                     .iter()
                     .enumerate()
                     .map(|(index, device)| {
-                        self.render_device(index, device, s.desktop_sharing, cx)
+                        self.render_device(index, device, s, cx)
                     }),
             )
     }
@@ -718,10 +722,9 @@ impl LocalHostPanel {
         &self,
         index: usize,
         device: &Device,
-        sharing: DesktopSharing,
+        grantable: bool,
         cx: &mut Context<Self>,
     ) -> Vec<Button> {
-        let grantable = sharing.unavailable.is_none() && device.over_iroh();
         let mut buttons = Vec::new();
         for input in [false, true] {
             let allowed = if input { device.desktop_input } else { device.desktop_view };
@@ -779,12 +782,15 @@ impl LocalHostPanel {
         &self,
         index: usize,
         device: &Device,
-        sharing: Option<DesktopSharing>,
+        s: &Snapshot,
         cx: &mut Context<Self>,
     ) -> Div {
-        let desktop = sharing
-            .map(|sharing| self.desktop_buttons(index, device, sharing, cx))
-            .unwrap_or_default();
+        let sharing = s.desktop_sharing;
+        let desktop = if sharing.is_some() {
+            self.desktop_buttons(index, device, can_grant_desktop(s, device), cx)
+        } else {
+            Vec::new()
+        };
         let gamepad = device.clone();
         let (terminal, files, revoke) = (device.clone(), device.clone(), device.clone());
         div()
@@ -810,7 +816,7 @@ impl LocalHostPanel {
                     .child(div().truncate().child(device.name.clone()))
                     .child(muted(device.short_id()))
                     .when(sharing.is_some_and(|s| s.unavailable.is_none()) && !device.over_iroh(), |el| {
-                        el.child(muted(tr::desktop_needs_iroh()))
+                        el.child(muted(tr::desktop_needs_connection_code()))
                     })
                     .when(device.desktop_view, |el| {
                         el.child(muted(if device.desktop_input {
@@ -1005,11 +1011,11 @@ impl LocalHostPanel {
         if let HostOwner::Application(running) = self.status.owner {
             return card(tr::how_it_runs())
                 .child(muted(tr::close_ends_sessions()))
-                .when(running, |card| card.child(
+                .when(running, |card| card.child(div().flex().child(
                     self.button("local-close", tr::stop_local_host(), cx, |this, cx| {
                         this.run(Action::StopApplication, cx)
                     }).disabled(self.busy)
-                ))
+                )))
                 .into_any_element();
         }
         let service = |this: &Self, id: &'static str, label, task, cx: &mut Context<Self>| {
@@ -1485,6 +1491,13 @@ fn muted(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// Whether allowing this device the desktop would have any effect now.
+fn can_grant_desktop(s: &Snapshot, device: &Device) -> bool {
+    s.desktop_sharing.is_some_and(|sharing| sharing.unavailable.is_none())
+        && s.iroh.is_some()
+        && device.over_iroh()
+}
+
 /// Why the desktop cannot be shared, or what the local user has to do for it.
 fn sharing_card(s: &Snapshot, sharing: DesktopSharing) -> Div {
     let state = match (sharing.unavailable, sharing.failed) {
@@ -1497,7 +1510,7 @@ fn sharing_card(s: &Snapshot, sharing: DesktopSharing) -> Div {
             SharingUnavailable::Storage => tr::sharing_storage(),
         }
         .to_owned(),
-        _ if s.iroh.is_none() => tr::sharing_without_iroh().into(),
+        _ if s.iroh.is_none() => tr::sharing_without_network_video().into(),
         _ if sharing.waiting => {
             let name = s.controller.as_deref().filter(|name| !name.is_empty());
             tr::sharing_waiting(name.unwrap_or(tr::paired_device()))
@@ -1506,6 +1519,7 @@ fn sharing_card(s: &Snapshot, sharing: DesktopSharing) -> Div {
             SharingFailure::Denied => tr::sharing_denied(),
             SharingFailure::TimedOut => tr::sharing_timed_out(),
             SharingFailure::Components => tr::sharing_components(),
+            SharingFailure::Storage => tr::sharing_state_unreadable(),
             SharingFailure::Other => tr::sharing_failed(),
         }
         .into(),
@@ -1514,7 +1528,10 @@ fn sharing_card(s: &Snapshot, sharing: DesktopSharing) -> Div {
     card(tr::desktop_sharing())
         .child(muted(state))
         .when(
-            sharing.unavailable.is_some_and(|reason| reason != SharingUnavailable::Root),
+            match sharing.unavailable {
+                Some(reason) => reason != SharingUnavailable::Root,
+                None => s.iroh.is_none(),
+            },
             |card| card.child(muted(tr::sharing_terminals_work())),
         )
 }
@@ -1570,7 +1587,7 @@ fn banner(color: u32, text: String) -> Div {
 #[cfg(test)]
 mod tests {
     // `gpui_kit::*` would replace `#[test]`.
-    use super::{Action, DisconnectTarget, LocalHostPanel};
+    use super::{Action, Device, DisconnectTarget, LocalHostPanel, Snapshot, can_grant_desktop};
     use gpui_kit::{
         Context, IntoElement, Modifiers, MouseButton, Render, TestAppContext, Window, point, px,
     };
@@ -1588,6 +1605,35 @@ mod tests {
                 .label("Disconnect")
                 .on_click(cx.listener(move |this, _, _, _| this.ended.push(target.clone())))
         }
+    }
+
+    #[test]
+    fn the_desktop_is_only_offered_where_it_can_be_shown() {
+        let device = |id: &str| Device {
+            id: id.into(),
+            name: "fixture".into(),
+            gamepad: false,
+            terminal: false,
+            file_transfer: false,
+            desktop_view: false,
+            desktop_input: false,
+        };
+        let mut s = Snapshot {
+            desktop_sharing: Some(Default::default()),
+            ..Default::default()
+        };
+        // Without network video a grant would promise what cannot work.
+        assert!(!can_grant_desktop(&s, &device("iroh:a")));
+        s.iroh = Some(deskpane_host::iroh_server::IrohStatus {
+            endpoint_id: String::new(),
+            ticket: None,
+            relay_url: None,
+            mdns: false,
+        });
+        assert!(can_grant_desktop(&s, &device("iroh:a")));
+        assert!(!can_grant_desktop(&s, &device("tls")));
+        s.desktop_sharing = None;
+        assert!(!can_grant_desktop(&s, &device("iroh:a")));
     }
 
     #[test]

@@ -5,11 +5,22 @@ use std::{
     path::Path,
 };
 
+/// Creates a directory for state that only its owner may read or change. The
+/// umask of some systems would let the group write to it. An existing one stays
+/// as it is.
+pub fn private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 /// Never replace a corrupt or unreadable key. Race concurrent creators with an
 /// atomic no-clobber publish, then read the winner's key.
 pub fn load_secret(path: &Path) -> io::Result<SecretKey> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(parent)?;
+    private_dir(parent)?;
     if !path.try_exists()? {
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         let bytes = SecretKey::generate().to_bytes();
@@ -34,7 +45,7 @@ pub fn load_secret(path: &Path) -> io::Result<SecretKey> {
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "iroh key must be owner-only (0600)",
+                "the device key must be owner-only (0600)",
             ));
         }
     }

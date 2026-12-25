@@ -131,7 +131,7 @@ impl HostRuntime {
             || !state.paired_clients.iter().any(|p| p.client_id == client)
         {
             return Err(
-                "select an already paired iroh device and enable remote control first".into(),
+                "select a device paired with a connection code and enable remote control first".into(),
             );
         }
         if self.on_demand.is_some()

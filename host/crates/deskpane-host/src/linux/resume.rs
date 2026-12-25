@@ -431,6 +431,11 @@ impl OnDemand {
         hello: &Hello,
     ) -> Result<Arc<Portal>, String> {
         let mut cancelled = self.cancelled.subscribe();
+        let unreadable = |e: io::Error| {
+            tracing::warn!("cannot use the saved portal consent: {e}");
+            *self.failure.lock().unwrap() = Some(SharingFailure::Storage);
+            "portal storage unavailable"
+        };
         let (asking, options, vault, old) = {
             let mut state = runtime.state.lock().await;
             let options = self.permitted(&mut state, hello).ok_or(CLOSED)?;
@@ -444,9 +449,9 @@ impl OnDemand {
                     options.input,
                     options.audio,
                 )
-                .map_err(|_| "portal storage unavailable")?,
+                .map_err(unreadable)?,
             };
-            let old = vault.take().map_err(|_| "portal storage unavailable")?;
+            let old = vault.take().map_err(unreadable)?;
             *self.asking.lock().unwrap() = Some(hello.client_id.clone());
             *self.failure.lock().unwrap() = None;
             (Asking(self), options, vault, old)
@@ -1368,6 +1373,14 @@ mod tests {
             assert_eq!(policy.status().failed, Some(failed));
             assert!(!policy.status().waiting);
         }
+        // So does a record that cannot be used, without asking anybody.
+        rt.on_demand.as_mut().unwrap().helper = || panic!("asked");
+        let policy = rt.on_demand.as_ref().unwrap();
+        let record = filename(rt.store.dir(), "iroh:a");
+        symlink("other", &record).unwrap();
+        assert!(policy.request(&rt, &desktop("iroh:a")).await.is_err());
+        assert_eq!(policy.status().failed, Some(SharingFailure::Storage));
+        fs::remove_file(&record).unwrap();
         rt.on_demand.as_mut().unwrap().helper = consented;
         let policy = rt.on_demand.as_ref().unwrap();
         policy.request(&rt, &desktop("iroh:a")).await.unwrap();
@@ -1399,6 +1412,57 @@ mod tests {
         assert_eq!(a.take().unwrap().as_deref(), Some("next"));
         let b = vault(policy, "iroh:b");
         assert_eq!(b.take().unwrap().as_deref(), Some("iroh:b"));
+    }
+
+    /// The umask belongs to the process, so this runs in one of its own.
+    #[test]
+    fn a_shared_umask_does_not_prevent_sharing() {
+        const CHILD: &str = "DESKPANE_UMASK_TEST";
+        let mode = |path: &Path| path.metadata().unwrap().mode() & 0o777;
+        let shares = |dir: &Path| OnDemand::for_granted(&HostStore::new(dir).unwrap()).is_ok();
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "linux::resume::tests::a_shared_umask_does_not_prevent_sharing"])
+                .env(CHILD, "1")
+                .env("HOME", home.path());
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                    libc::umask(0o002);
+                    Ok(())
+                });
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let own = home.join(".deskpane");
+        let earlier = own.join("Host");
+        assert!(shares(&own) && shares(&earlier));
+        assert_eq!((mode(&own), mode(&earlier)), (0o700, 0o700));
+        let new = home.join("new/state");
+        assert!(shares(&new));
+        assert_eq!(mode(&new), 0o700);
+        // Directories of earlier versions, as this umask left them.
+        for dir in [&own, &earlier] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        assert!(shares(&earlier));
+        assert_eq!((mode(&own), mode(&earlier)), (0o700, 0o700));
+        // Nothing to repair, so nothing changes.
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(shares(&own));
+        assert_eq!(mode(&own), 0o755);
+        // Any other place was chosen by the user, also behind a link.
+        let chosen = home.join("chosen");
+        fs::create_dir(&chosen).unwrap();
+        assert_eq!(mode(&chosen), 0o775);
+        assert!(!shares(&chosen));
+        fs::remove_dir_all(&earlier).unwrap();
+        symlink(&chosen, &earlier).unwrap();
+        assert!(!shares(&earlier));
+        assert_eq!(mode(&chosen), 0o775);
     }
 
     #[test]

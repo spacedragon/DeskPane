@@ -101,7 +101,7 @@ The required desktop components were confirmed on SteamOS 3.9.5: KWin Wayland, P
 #### Sharing from the Application
 
 1. Start `./deskpane` from the KDE Wayland session, not from Gaming Mode or through Steam, and turn on **Allow remote control** under **Remote access**. Quit any other Host first. Both use TCP port 39450 and the same state directory.
-2. Pair the device over iroh. Pairing alone allows nothing. Choose **Allow screen** or **Allow keyboard and mouse** for it. The second includes the first.
+2. Pair the device with a connection code or from its list of computers on the local network. Pairing alone allows nothing. Choose **Allow screen** or **Allow keyboard and mouse** for it. The second includes the first.
 3. When the device opens the desktop, KDE asks which screen to share. Choose an existing one and, if you wish, allow restoring it later. Until then the device sees nothing. Without an answer the request ends after 90 seconds.
 
 Every device has its own grants and its own saved consent. Only one device uses the desktop at a time. Removing a grant, unpairing or pausing ends an open request and a running session of that device at once. After resuming, or with the grant that is left, it can connect again. A changed grant is another combination of permissions, so KDE asks again. Pairing a device again starts without grants.
@@ -109,6 +109,10 @@ Every device has its own grants and its own saved consent. Only one device uses 
 The page says why the desktop is not available, for example in Gaming Mode, on X11 or on another desktop. Terminals and file transfer do not need it. Clipboard sync, audio and choosing between several screens are not offered here yet.
 
 Someone has to be at the computer for the first consent, and the remote access switch has to be turned on after every start of the application. KDE decides whether it asks again. Behavior after locking the screen, after a restart of the system and when screens change has not been verified.
+
+The state directory has to belong to you, and nobody else may be able to write to it. New ones are created that way. If `~/.deskpane` or `~/.deskpane/Host` of an earlier version can be changed by others, the Host makes it private at the next start. It does not change a directory that you chose with `DESKPANE_STATE_DIR` or that is a link, and says that it is not safe instead.
+
+Earlier versions of the application kept their pairings in `~/.deskpane/Host`. They are used as long as `~/.deskpane` has none. If both have pairings, the application uses `~/.deskpane` and names the devices that have to pair again. It does not merge or remove anything.
 
 While the application's Host runs on a supported desktop, it holds the same exclusive lock as the on-demand mode below. A `revoke` from another process is refused. Use the application instead.
 
@@ -185,7 +189,7 @@ Set `DESKPANE_PORTAL_DIAGNOSTICS=1` for the Host process only in the next test t
 
 ### Verification Without Touching a Real Desktop
 
-Run the following tests in `host/`. The first uses only a new private D-Bus and a mock portal. The others explicitly select multimedia cases that are normally skipped. They use temporary identities, an isolated HOME, synthetic GStreamer data and loopback QUIC without a relay. Do not run the portal helper script directly.
+CI runs the following tests on Linux. To run them yourself, change to `host/`. The first uses only a new private D-Bus and a mock portal. The others explicitly select multimedia cases that are normally skipped. They use temporary identities, an isolated HOME, synthetic GStreamer data and loopback QUIC without a relay. Do not run the portal helper script directly.
 
 ```bash
 timeout 15 env -i PATH=/usr/bin:/bin /usr/bin/python3 -I crates/deskpane-host/tests/linux_portal.py
@@ -196,7 +200,7 @@ cargo test -p deskpane-host --lib --locked linux::tests::granted_devices_take_tu
 
 The mock portal covers consent, partial consent, cancellation, other endings, a missing optional size, an invalid size, passing file descriptors, a simulated pipeline startup failure and the method parameters for keyboard and mouse. The GStreamer and FFmpeg components listed above are required. The synthetic media test checks H.264 IDR frames, embedded parameter sets, Opus datagrams, revocation and stream states. The on-demand test checks that the first and the following frames of every reconnect belong to the same generation and that background requests do not start the helper. The last one checks that devices with a grant take turns and that one without is refused. None of these tests read a real screen, audio or clipboard or inject events into the user's desktop.
 
-From the repository root run `scripts/test-linux-clipboard.sh` for native text tests. It creates a private home, runtime directory, D-Bus session, virtual KWin compositor and nested Xwayland server. It also checks a headless environment and uses a synthetic portal with a temporary pairing and simulated input and lock grants to exercise the Host over loopback QUIC. The script requires KWin with virtual output support, Xwayland, xauth, xdotool, GTK 3 with Python GI, and the synthetic media dependencies above. The GTK entry uses the Ctrl+V binding on Wayland and receives X11 key events on Xwayland. These tests do not approve any real portal requests.
+From the repository root run `scripts/test-linux-clipboard.sh` for native text tests. It creates a private home, runtime directory, D-Bus session, virtual KWin compositor and nested Xwayland server. It also checks a headless environment and uses a synthetic portal with a temporary pairing and simulated input and lock grants to exercise the Host over loopback QUIC. The script requires KWin with virtual output support, Xwayland, xauth, xdotool, GTK 3 with Python GI, and the synthetic media dependencies above. The GTK entry uses the Ctrl+V binding on Wayland and receives X11 key events on Xwayland. These tests do not approve any real portal requests. They are not part of CI, because the runner has no KWin with virtual outputs.
 
 ## Test Scope and Remaining Risks
 

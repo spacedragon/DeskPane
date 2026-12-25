@@ -108,6 +108,10 @@ mod control_notice_tests {
 
     impl Visit {
         async fn start(capabilities: Capabilities) -> Self {
+            Self::at(Arc::new(MockDesktopBackend::default()), capabilities).await
+        }
+
+        async fn at(desktop: Arc<dyn DesktopBackend>, capabilities: Capabilities) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = HostStore::new(dir.path()).unwrap();
             let mut state = store.load_state().unwrap();
@@ -124,7 +128,6 @@ mod control_notice_tests {
                 paired_at_unix: 1,
             });
             store.save_state(&state).unwrap();
-            let desktop = Arc::new(MockDesktopBackend::default());
             let runtime = Arc::new(HostRuntime::new(store, state, desktop, false, None));
             let (stream, server) = tokio::io::duplex(64 * 1024);
             tokio::spawn(handle_connection(server, runtime.clone()));
@@ -263,6 +266,27 @@ mod control_notice_tests {
                 .send(MessageBody::InputEvent(InputEventMessage::display(1, key)))
                 .await;
             assert_eq!(visit.control().await, (true, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_visitor_without_input_never_counts_as_controlling() {
+        // Without a report, with a false one and with input that goes nowhere.
+        for capabilities in [Capabilities::default()].into_iter().chain(reporting()) {
+            let desktop = crate::desktop::unsupported::UnsupportedDesktopBackend::new("test");
+            let mut visit = Visit::at(Arc::new(desktop), capabilities).await;
+            assert_eq!(visit.control().await, (false, 0));
+            visit.mode(true).await;
+            assert_eq!(visit.control().await, (false, 0));
+            let key = InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                repeat: false,
+            };
+            visit
+                .send(MessageBody::InputEvent(InputEventMessage::display(1, key)))
+                .await;
+            assert_eq!(visit.control().await, (false, 0));
         }
     }
 
@@ -512,7 +536,7 @@ impl HostRuntime {
         input: bool,
     ) -> Result<bool, String> {
         if enabled && !client_id.starts_with(deskpane_iroh::PREFIX) {
-            return Err("the desktop needs a device that was paired over iroh".into());
+            return Err(deskpane_i18n::desktop_needs_connection_code().into());
         }
         let mut st = self.state.lock().await;
         let refreshed = self.refresh_state(&mut st);
@@ -1608,9 +1632,11 @@ async fn handle_control_session<S>(
     let virtual_requests = virtual_display
         .as_ref()
         .map(|vd| crate::virtual_display::SessionRequests::new(vd.clone(), hello.client_id.clone()));
+    // A visitor who may only watch never counts as controlling, whatever it
+    // reports or sends.
     let publish_control = |active| {
         if let Some(session) = runtime.desktop_session.lock().unwrap().as_mut() {
-            session.control(active, Instant::now());
+            session.control(active && supports_desktop_input, Instant::now());
         }
     };
     // The virtual display belongs to the visitor in control, also while input
