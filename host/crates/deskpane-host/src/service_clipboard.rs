@@ -63,9 +63,14 @@ pub struct ImageWrite {
     overtaken: Overtaken,
 }
 
-#[cfg(windows)]
 impl ImageWrite {
+    /// Neither withdrawn by the session nor older than a copy of the user.
+    fn wanted(&self) -> bool {
+        !self.result.is_closed() && !self.overtaken.0.load(Ordering::SeqCst)
+    }
+
     /// The user copied something newer, so this image was not written.
+    #[cfg(windows)]
     pub(crate) fn overtake(&self) {
         self.overtaken.0.store(true, Ordering::SeqCst);
     }
@@ -650,7 +655,7 @@ impl ServiceClipboard {
     pub(crate) fn take_image_write_with_generation(&self) -> (u64, Option<ImageWrite>) {
         let mut state = self.state.lock().unwrap();
         let id = self.active_images(&state);
-        let next = state.pending_image.take().filter(|w| id != 0 && !w.result.is_closed());
+        let next = state.pending_image.take().filter(|write| id != 0 && write.wanted());
         (id, next)
     }
 
@@ -659,8 +664,7 @@ impl ServiceClipboard {
     #[cfg(windows)]
     pub(crate) fn wants_image(&self, generation: u64, write: &ImageWrite) -> bool {
         let state = self.state.lock().unwrap();
-        generation != 0 && generation == self.active_images(&state)
-            && !write.result.is_closed() && !write.overtaken.0.load(Ordering::SeqCst)
+        generation != 0 && generation == self.active_images(&state) && write.wanted()
     }
 
     /// `generation` is the `image_generation` from before the image was read.
