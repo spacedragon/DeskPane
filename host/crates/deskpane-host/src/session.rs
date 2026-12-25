@@ -2195,7 +2195,10 @@ async fn handle_control_session<S>(
     let mut control_paused_for_display_change = false;
     let mut last_activity = Instant::now();
 
-    let mut clipboard_files_rx: Option<broadcast::Receiver<Vec<std::path::PathBuf>>> = None;
+    // Copied files replace an older image even where this client may not use
+    // files. It hears of them only with `file_generation`.
+    let mut clipboard_files_rx: Option<broadcast::Receiver<Vec<std::path::PathBuf>>> =
+        if image_state { desktop.subscribe_clipboard_file_changes() } else { None };
     let mut pending_copy = None;
     #[cfg(test)]
     let mut first = runtime.first_clipboard_event;
@@ -2400,7 +2403,8 @@ async fn handle_control_session<S>(
             if generation != file_generation || Some(file_revision) != confirmed_revision {
                 file_clipboard.clear();
                 runtime.file_clipboard_offers.clear_client(&hello.client_id);
-                clipboard_files_rx = if generation != 0 {
+                // Subscribed anew, so that files from before a grant stay here.
+                clipboard_files_rx = if generation != 0 || image_state {
                     desktop.subscribe_clipboard_file_changes()
                 } else {
                     None

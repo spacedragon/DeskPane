@@ -597,6 +597,50 @@ async fn anything_newer_replaces_an_image_on_its_way() {
     assert!(pixels(&fx, "mac", &offer.update_id, Download).await.is_none());
 }
 
+/// Most clients may not use files. What the user of the Host copied last still
+/// wins, and the client learns nothing about the files.
+#[tokio::test]
+async fn files_that_are_not_shared_replace_an_image_on_its_way() {
+    let fx = fixture(false);
+    let mut session = Desktop::connect(&fx).await;
+    let image = encoded(1);
+    let files = vec![std::path::PathBuf::from("synthetic")];
+
+    session.offer("up", &image).await;
+    assert_eq!(session.answer("up").await, (Accepted, None));
+    fx.desktop.simulate_local_clipboard_files_copy(files.clone());
+    assert_eq!(session.answer("up").await, rejected("superseded"));
+    assert!(pixels(&fx, "mac", "up", Upload).await.is_none());
+    assert_eq!(fx.desktop.get_clipboard_files().unwrap(), Some(files.clone()));
+
+    // The older image of the Host can no longer be fetched either. Nothing else
+    // is sent in between, since that would end it as well.
+    fx.desktop.simulate_local_clipboard_image_copy(picture(2));
+    let offer = session.offered().await;
+    fx.desktop.simulate_local_clipboard_files_copy(files);
+    within(async {
+        while pixels(&fx, "mac", &offer.update_id, Download).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    session.text("marker").await;
+    loop {
+        match within(read_message(&mut session.stream)).await.unwrap().unwrap().body {
+            MessageBody::FileClipboardUpdate(update) => panic!("{update:?}"),
+            MessageBody::ClipboardAck(ack) => break assert!(ack.applied),
+            _ => (),
+        }
+    }
+
+    // The next copy of the client counts again.
+    session.offer("next", &image).await;
+    assert_eq!(session.answer("next").await, (Accepted, None));
+    upload(&fx, "next", &image).await;
+    assert_eq!(session.answer("next").await, (Applied, None));
+}
+
 #[tokio::test]
 async fn text_copied_again_after_an_image_is_news() {
     let fx = fixture(false);
