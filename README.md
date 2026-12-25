@@ -1,6 +1,6 @@
 # DeskPane
 
-DeskPane brings another computer's display into a native macOS desktop window with low-latency keyboard/mouse control and bidirectional plain-text clipboard sync.
+DeskPane brings another computer's display into a native macOS desktop window with low-latency keyboard/mouse control and bidirectional clipboard sync for text. [Images](docs/windows-client.md#image-clipboard) sync with a Windows Host running as an app, not as the installed service. Text and PNG sync with a [Linux Host](docs/linux-host.md) on KDE Wayland is experimental.
 
 First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swift / AppKit / AVFoundation)** with HDMI UVC capture video (up to 4K60 8-bit NV12) and TCP + TLS IP control over LAN or Tailscale. See [protocol/schema.md](protocol/schema.md) for the wire protocol.
 

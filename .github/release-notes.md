@@ -10,6 +10,8 @@ Update both devices to get every change in this release.
 
 Copy on one computer and paste on the other, in both directions. Turn on **Clipboard sync** for the Host and take control. The Host must allow clipboard sync too.
 
+**The installed Windows service syncs text only.** To copy images to or from a Windows Host, run DeskPane there as an app without the service.
+
 | Host | Text | Images |
 | --- | --- | --- |
 | Windows, DeskPane running as an app without the service | Yes | Yes |
@@ -66,29 +68,20 @@ On desktops that support it, such as KDE Plasma, DeskPane now shows a tray icon 
 
 ## Known limitations
 
-- **Clipboard between computers.** We have not yet tested copying and pasting between two physical computers. Tests on a single Windows computer passed. They did not cover an installed service or the final change to the sync switch.
-- **Older copies.** Some apps supply copied text only when they exit. If that happens after you turn sync back on, text copied while it was off can be sent.
-- **Copying on both sides.** If you copy on both computers at almost the same time, either copy can win. Copy again if the wrong one did.
-- **Linux clipboard.** We tested with virtual desktops and simulated permissions, not on a physical desktop. Without a clipboard manager, received content may disappear when sharing ends.
-- **Finder drops.** We tested dropping on the remote desktop, in a window and in full screen, only in simulation. An automated drag from the real Finder to the remote file list passed.
-- **Game frame rate.** On one AMD Host, a 4K60 stream averaged 59.6 fps. At 1440p with a limit of 120 fps, a game ran at about 64 fps and DeskPane sent the same rate. We have not measured games running at 80 to 120 fps.
-- **Gamepad.** We have not retested the connection fix with a physical controller. ViGEmBus, the Windows driver, is no longer maintained, and we have not completed an installation on a PC that never had it.
-- **Recommended bitrate.** The values are estimates, not the result of picture quality measurements. So far, only automated tests cover this change.
-- **Performance stats.** We have not checked the new layout in a live session, on a display with a notch, or on Windows and Linux screens.
-- **Linux tray.** We have not tested it in Gaming Mode. On KDE Plasma we checked the icon, menu and quitting, but not hiding and reopening the window by clicking.
-- **Linux desktop sharing.** You cannot start it from the app window yet. Use the command line as described in `docs/linux-host.md`.
-- **Updating from rc.4.** We have not yet tried the in-app update from rc.4 to rc.5.
-- **Pauses on AMD Hosts.** We have not found the cause of two earlier pauses of about 0.5 and 1.7 seconds, so pauses can still occur.
+- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Tests on a single Windows computer passed, but did not cover the final change to the sync switch. On Linux we tested only with virtual desktops and simulated permissions.
+- **Older copies can be sent.** Some apps supply copied text only when they exit. If that happens after you turn sync back on, text copied while it was off can reach the other computer.
+- **Updating.** We have not yet tried the in-app update from rc.4 to rc.5, or upgrading an installed Windows service and rolling it back on a physical PC.
+- **AMD Hosts.** We tested one graphics card. A 120-second 4K60 stream averaged 59.6 fps, with no gap longer than 69 ms. We have not found the cause of two earlier pauses of about 0.5 and 1.7 seconds, so pauses can still occur.
 - **AMD decoding on Windows clients.** The picture may be visibly corrupted when a Windows client decodes video with AMD graphics. We saw this with AMD's own decoder and have not yet checked it on a Windows client.
-- **Encoder coverage.** We tested AMD encoding on one graphics card and driver. Since the video changes in rc.4, we have not retested NVIDIA or Media Foundation encoding or fully verified live bitrate changes on physical hardware.
-- **Mac game video.** We have not retested the rc.4 change for 60 Hz Macs on a physical screen. Some pictures can still be lost during fast scene changes. A 60 fps target does not guarantee 60 displayed frames every second.
-- **Low bandwidth.** If the available bandwidth drops sharply, some audio may be lost and video can take several seconds to recover.
-- **Virtual display.** We have not tested the controls introduced in rc.4 against a physical Windows display setup.
-- **Long streams.** We have not completed the planned 10-minute 4K60 streaming tests over Ethernet and Wi-Fi.
-- **Windows service.** We have not tested upgrading an installed service and rolling it back on a physical PC.
-- **Blurred previews.** We tested hiding previews with simulated Windows lock, sign-in and administrator prompts. We have not verified on a physical PC that previews disappear and no picture is saved when the screen locks or protected content is masked and unmasked.
-- **Steam Deck.** We tested the interface on a virtual display, not on the device’s physical desktop.
-- **Scene detection.** Automatic detection may select Game for a film or presentation. Choose Media or Office manually if needed.
+- **High frame rates.** On the same AMD Host at 1440p with a limit of 120 fps, a game ran at about 64 fps and DeskPane sent the same rate. We have not measured games running at 80 to 120 fps, and a fully loaded graphics card may not keep up.
+- **Bitrate.** On that Host, 4K60 started at 75 Mbps and reached 160 Mbps in about 5 seconds. 1440p at 120 fps started at 52 Mbps and took about 11 seconds. We have not measured picture quality at the recommended values.
+- **Unstable connections.** If the available bandwidth drops sharply, some audio may be lost and video can take several seconds to recover. In the 1440p test, one late delivery cut the bitrate from 160 to 31 Mbps, and it recovered in less than 3 seconds.
+- **Other video hardware.** Since the video changes in rc.4, we have not retested NVIDIA or Media Foundation encoding, or the change for 60 Hz Macs on a physical screen. The planned 10-minute 4K60 tests over Ethernet and Wi-Fi are also still open.
+- **Gamepad.** We have not retested the connection fix with a physical controller. ViGEmBus, the Windows driver, is no longer maintained, and we have not completed an installation on a PC that never had it.
+- **Finder drops.** We tested dropping on the remote desktop, in a window and in full screen, only in simulation. An automated drag from the real Finder to the remote file list passed.
+- **Blurred previews.** We have not verified on a physical PC that previews disappear and no picture is saved when Windows locks or shows protected content. Simulated tests passed.
+- **Linux app.** You cannot start desktop sharing from the app window yet. Use the command line as described in `docs/linux-host.md`. We have not tested the tray icon in Gaming Mode, or hiding and reopening the window by clicking it.
+- **New controls.** We have not checked the bitrate slider, **Manual cap** or the new performance stats in a live session, or the virtual display controls from rc.4 with a physical Windows display.
 
 ## Installation
 
