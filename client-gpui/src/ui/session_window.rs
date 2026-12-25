@@ -82,6 +82,7 @@ fn hud_layer<V: 'static>(
         .child(panel.absolute().occlude())
 }
 mod corner;
+mod stats_overlay;
 
 pub struct SessionWindowView {
     controller: Entity<AppController>,
@@ -90,6 +91,7 @@ pub struct SessionWindowView {
     audio_volume_slider: Entity<SliderState>,
     canvas_size: SizeF,
     corner: corner::Corner,
+    stats_cache: stats_overlay::StatsOverlayCache,
     saved_hud: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -281,6 +283,7 @@ impl SessionWindowView {
             audio_volume_slider,
             canvas_size,
             corner: Default::default(),
+            stats_cache: Default::default(),
             saved_hud,
             _subscriptions: vec![
                 language_sub,
@@ -1823,28 +1826,12 @@ impl SessionWindowView {
                     ),
             )
             .when(network_selected, |hud| {
-                hud.child(
-                    div()
-                        .h(px(30.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(tr::show_stats())
-                        .child(
-                            Switch::new("hud-stats")
-                                .accessibility_label(tr::show_stats())
-                                .checked(ctrl.show_stats)
-                                .color(rgb(0x3B82F6))
-                                .on_change(cx.listener(|this, checked, _, cx| {
-                                    this.controller.update(cx, |ctrl, cx| {
-                                        ctrl.edit_profile(Surface::Session, |p| {
-                                            p.show_stats = *checked
-                                        });
-                                        cx.notify();
-                                    });
-                                })),
-                        ),
-                )
+                let profile = ctrl.profile(Surface::Session);
+                hud.child(stats_overlay::render_controls(
+                    profile.stats_mode(),
+                    profile.stats_position(),
+                    cx,
+                ))
             })
             .when(
                 ctrl.effective_control_state() == ControlState::Controlling,
@@ -2023,10 +2010,27 @@ impl Render for SessionWindowView {
             .current_frame
             .as_ref()
             .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
+        let video_size = frame_pb.as_ref().map(|(_, w, h)| (*w, *h));
         let network_selected = ctrl.is_network_video_selected();
         let network_active = ctrl.network_video_active();
         let holding = network_active && ctrl.stream.holding;
-        let stats = (ctrl.show_stats && network_active).then(|| ctrl.stream.overlay.clone());
+        let stats_profile = ctrl.profile(Surface::Session);
+        let stats_state = network_active
+            .then(|| stats_profile.stats_mode().detail())
+            .flatten()
+            .map(|detail| {
+                let mut snapshot = ctrl.stream.stats;
+                if !snapshot.sampled {
+                    snapshot.av_sync = ctrl.sync_snapshot;
+                    snapshot.route =
+                        crate::model::stats_overlay::StatsRoute::from_path(ctrl.stream.metrics.path);
+                    snapshot.rtt_ms = match ctrl.host_link() {
+                        HostLink::Connected { quality, .. } => quality.rtt_ms,
+                        _ => None,
+                    };
+                }
+                (snapshot, detail, stats_profile.stats_position())
+            });
         if network_active && let Some(f) = &ctrl.current_frame {
             ctrl.stream.observe(
                 crate::bridge::display::frame_id(&f.pixel_buffer),
@@ -2348,20 +2352,28 @@ impl Render for SessionWindowView {
                                 ),
                         )
                     })
-                    .when_some(stats, |canvas, text| {
-                        canvas.child(
-                            div()
-                                .absolute()
-                                .left(px(14.))
-                                .top(px(14.))
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(px(8.))
-                                .bg(rgba(0x101014D9))
-                                .text_color(rgb(0xFAFAFA))
-                                .text_size(px(12.))
-                                .child(text),
-                        )
+                    .when_some(stats_state, |canvas, (snapshot, detail, position)| {
+                        let titlebar_offset = if titlebar_visible {
+                            TITLEBAR_HEIGHT
+                        } else {
+                            0.0
+                        };
+                        let obstacle = is_fs.then(|| self.corner.occupied_bounds());
+                        canvas.children(stats_overlay::render_overlay(
+                            stats_overlay::OverlayRenderArgs {
+                                snapshot: &snapshot,
+                                detail,
+                                position,
+                                canvas_size: self.canvas_size,
+                                video_size,
+                                scale_mode,
+                                titlebar_offset,
+                                is_fullscreen: is_fs,
+                                obstacle,
+                            },
+                            &mut self.stats_cache,
+                            window,
+                        ))
                     })
                     // 5. Release Hint Capsule (bottom: 64px, 3s after entering Controlling, spec §8)
                     .when(show_release_hint, |canvas| {

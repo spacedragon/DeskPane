@@ -251,6 +251,7 @@ pub struct DevicePreferences {
     pub original_scale: bool,
     pub brightness_percent: u8,
     pub show_stats: bool,
+    pub stats_overlay: crate::model::stats_overlay::StatsOverlayPreferences,
     /// Prefer HEVC 4:4:4 full-chroma streaming during Office scenes (default off).
     pub office_chroma_444: bool,
 }
@@ -271,6 +272,7 @@ impl Default for DevicePreferences {
             original_scale: false,
             brightness_percent: 100,
             show_stats: false,
+            stats_overlay: Default::default(),
             office_chroma_444: false,
         }
     }

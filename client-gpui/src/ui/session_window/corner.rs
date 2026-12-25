@@ -141,6 +141,26 @@ impl Corner {
         self.hovered = false;
     }
 
+    /// Full button bounds at its dragged or docked resting spot (ignoring idle slide),
+    /// so overlays stay clear of it without jumping as it slides in and out.
+    pub(super) fn occupied_bounds(&self) -> Bounds<Pixels> {
+        let span = self.travel();
+        let origin = if let Some(pos) = self.press.as_ref().and_then(|p| p.dragged) {
+            pos.clamp(&self.safe.origin, &(self.safe.origin + span))
+        } else {
+            let x = span.x * self.along.unwrap_or(0.);
+            let y = self.along.map_or(px(12.).min(span.y), |t| span.y * t);
+            self.safe.origin
+                + match self.edge {
+                    Edge::Right => point(span.x, y),
+                    Edge::Left => point(px(0.), y),
+                    Edge::Top => point(x, px(0.)),
+                    Edge::Bottom => point(x, span.y),
+                }
+        };
+        Bounds::new(origin, size(px(SIDE), px(SIDE)))
+    }
+
     pub(super) fn place_panel(&self, panel: Stateful<Div>) -> Stateful<Div> {
         let button = self.origin();
         let gap = px(8.);

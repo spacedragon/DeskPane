@@ -2844,6 +2844,58 @@ message!(show_stats,
     "Show performance stats",
     "显示性能统计",
     "顯示效能統計");
+message!(stats_mode_minimal,
+    "Minimal",
+    "极简",
+    "極簡");
+message!(stats_mode_normal,
+    "Normal",
+    "普通",
+    "普通");
+message!(stats_mode_detailed,
+    "Detailed",
+    "详细",
+    "詳細");
+message!(stats_position,
+    "Position",
+    "显示位置",
+    "顯示位置");
+message!(stats_pos_top_left,
+    "Top Left",
+    "左上",
+    "左上");
+message!(stats_pos_top_center,
+    "Top Center",
+    "顶部居中",
+    "頂部置中");
+message!(stats_pos_top_right,
+    "Top Right",
+    "右上",
+    "右上");
+message!(stats_pos_bottom_left,
+    "Bottom Left",
+    "左下",
+    "左下");
+message!(stats_pos_bottom_center,
+    "Bottom Center",
+    "底部居中",
+    "底部置中");
+message!(stats_pos_bottom_right,
+    "Bottom Right",
+    "右下",
+    "右下");
+message!(stats_latency(ms: Display),
+    "Latency {ms} ms",
+    "延迟 {ms} ms",
+    "延遲 {ms} ms");
+message!(stats_latency_pending,
+    "Latency —",
+    "延迟 —",
+    "延遲 —");
+message!(stats_mode_fps(mode: Display, fps: Display),
+    "{mode} · {fps} fps",
+    "{mode} · {fps} fps",
+    "{mode} · {fps} fps");
 message!(exit_desktop,
     "Exit desktop",
     "退出桌面",
