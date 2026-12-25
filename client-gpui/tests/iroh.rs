@@ -171,7 +171,18 @@ async fn ticket_pair_save_reconnect_and_control() {
         let active = input.set_user_control_enabled(true);
         drop(client.queue_control(active, &input, Some((session_id, welcome.capabilities.text_control_epoch.unwrap()))));
         let text = "test ".repeat(12000);
-        let grant = client.grant_clipboard_text().unwrap();
+        // A Linux Host shares with a new device only once it has asked. The
+        // grant then comes with the policy that answers the switch above.
+        let grant = loop {
+            if let Some(grant) = client.grant_clipboard_text() {
+                break grant;
+            }
+            match receive().await {
+                HostClientEvent::ClipboardPolicyChanged(_) | HostClientEvent::RttUpdated { .. }
+                    if cfg!(target_os = "linux") => {}
+                other => panic!("{other:?}"),
+            }
+        };
         assert!(client.send_clipboard_text(
             &grant,
             WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {

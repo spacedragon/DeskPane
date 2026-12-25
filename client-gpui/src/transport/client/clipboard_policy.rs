@@ -205,9 +205,18 @@ async fn exercise() {
     assert!(!restored.is_live());
     assert!(!send(&restored, "stale"));
     // A local explicit opt-in does not wait for another policy round trip.
+    // Only a Linux Host counts it as a new policy, which it has to announce.
+    #[cfg(target_os = "linux")]
+    let policy = || client.active.lock().as_ref().unwrap().outbound.lock().clipboard_policy;
+    #[cfg(target_os = "linux")]
+    let before = policy();
     toggle(false);
     assert!(client.grant_clipboard_text().is_none());
     toggle(true);
+    #[cfg(target_os = "linux")]
+    while policy() == before || policy() == Some(0) {
+        sleep(Duration::from_millis(1)).await;
+    }
     let fresh = client.grant_clipboard_text().unwrap();
     assert!(send(&fresh, "first after local opt-in"));
     receive("first after local opt-in").await;
