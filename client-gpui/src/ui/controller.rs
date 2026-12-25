@@ -3369,11 +3369,7 @@ impl AppController {
         {
             self.last_connect_error = None;
         }
-        self.prefs.video_limits_mbps.remove(host_id);
-        self.prefs.frame_rates.remove(host_id);
-        self.prefs.virtual_display_layouts.remove(host_id);
-        self.prefs.virtual_displays.remove(host_id);
-        self.prefs.host_profiles.remove(host_id);
+        self.prefs.forget_host(host_id);
         self.save_preferences();
         self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
         cx.notify();

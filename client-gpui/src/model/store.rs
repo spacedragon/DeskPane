@@ -872,6 +872,43 @@ fn office_chroma_444_is_per_device_defaults_off_and_loads_legacy_prefs() {
 }
 
 #[test]
+fn unpairing_forgets_every_setting_of_that_device_only() {
+    use crate::model::stats_overlay::{StatsMode, StatsPosition};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientPrefsStore::new(dir.path().join("prefs.json"));
+    let fill = |ids: &[&str]| {
+        let mut prefs = ClientPrefsData { language: "en".into(), ..Default::default() };
+        prefs.local_preview = Some(DevicePreferences::default());
+        for id in ids {
+            prefs.video_limits_mbps.insert(id.to_string(), 40);
+            prefs.frame_rates.insert(id.to_string(), crate::model::frame_rate::FrameRate::Double);
+            prefs.virtual_display_layouts.insert(id.to_string(), deskpane_protocol::VirtualDisplayLayout::Extend);
+            prefs.virtual_displays.insert(id.to_string(), VirtualDisplayPreference { enabled: true, ..Default::default() });
+            let mut profile = DevicePreferences { office_chroma_444: true, ..Default::default() };
+            profile.set_stats_mode(StatsMode::Detailed);
+            profile.set_stats_position(StatsPosition::TopLeft);
+            prefs.host_profiles.insert(id.to_string(), profile);
+        }
+        prefs
+    };
+    let mut prefs = fill(&["gone", "kept"]);
+    prefs.forget_host("gone");
+    store.save(&prefs).unwrap();
+    assert!(!fs::read_to_string(dir.path().join("prefs.json")).unwrap().contains("gone"));
+    assert_eq!(store.load(), fill(&["kept"]));
+
+    // Pairing it again starts with the defaults.
+    let host = PairedHostRecord {
+        host_id: "gone".into(), host_name: "Test".into(), address: "192.0.2.1".into(), port: 1,
+        cert_fingerprint: String::new(), auth_token: "fixture".into(),
+        clipboard_enabled: true, selected_display_id: None,
+    };
+    prefs.initialize_profiles(&[host], Default::default());
+    assert_eq!(prefs.profile(Some("gone")).stats_mode(), StatsMode::Off);
+    assert_eq!(prefs.profile(Some("gone")).stats_position(), StatsPosition::BottomRight);
+}
+
+#[test]
 fn virtual_display_prefs_migrate_legacy_layouts_without_overwriting_new_entries() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("prefs.json");
@@ -1065,6 +1102,31 @@ impl ClientPrefsData {
                 .as_ref()
                 .expect("initialized local preview"),
         }
+    }
+
+    /// Drops every choice saved for a device that is no longer paired. Names
+    /// each field without `..`, so that a new one does not compile until it
+    /// is decided here whether it belongs to a device.
+    pub fn forget_host(&mut self, host_id: &str) {
+        let Self {
+            language: _,
+            skip_last_picture: _,
+            skip_update_check: _,
+            video_source_preference: _,
+            sync_mode_policy: _,
+            local_preview: _,
+            video_limits_mbps,
+            frame_rates,
+            virtual_display_layouts,
+            virtual_displays,
+            host_profiles,
+        } = self;
+        video_limits_mbps.remove(host_id);
+        frame_rates.remove(host_id);
+        virtual_display_layouts.remove(host_id);
+        virtual_displays.remove(host_id);
+        // Also the level and position of the performance stats.
+        host_profiles.remove(host_id);
     }
 
     pub fn virtual_display_pref(&self, host_id: &str) -> VirtualDisplayPreference {

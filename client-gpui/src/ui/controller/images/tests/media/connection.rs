@@ -332,7 +332,9 @@ fn a_failed_unpair_reads_the_list_again() {
         // Nothing but the list changed. The user may now confirm once more.
         assert!(c.store_data == other.load() && c.is_session_open());
         assert_eq!(c.selected_host_id.as_deref(), Some("host"));
+        assert!(c.prefs.host_profiles.contains_key("host"));
         c.remove_host("host", cx).unwrap();
+        assert!(!c.prefs_store.load().host_profiles.contains_key("host"));
         assert_eq!(other.load().hosts.len(), 1);
         assert_eq!(c.selected_host_id.as_deref(), Some("other"));
         // The settings of a device that another client added have to exist.
