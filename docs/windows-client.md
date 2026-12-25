@@ -46,7 +46,7 @@ When you press ⌘V, Ctrl+V or Shift+Insert in the remote desktop, DeskPane can 
 - If DeskPane detects an oversized copy or the Host reports a failed write, the shortcut stays blocked for that copy while sync is active. Copy less or copy again to retry.
 - If the Host reports that text sync is off, the waiting paste is canceled. Pressing the shortcut again can paste what's already on the Host. The remote app's **Paste** menu command also uses the Host's current clipboard.
 
-A newer copy of text or an image can replace a pending image only if DeskPane can sync the new content. Text over 64 KiB in UTF-8 is skipped, so the earlier image may still arrive. DeskPane suppresses echoes, so an immediate repeat of the same image on the Host may be skipped.
+A newer copy of text or an image replaces a pending image if DeskPane can sync the new content. This sync skips copied files and text over 64 KiB in UTF-8. If the user makes such a copy on a Windows Host that runs as a system service, earlier images that are still pending are dropped too. Otherwise, they may still arrive. DeskPane suppresses echoes, so an immediate repeat of the same image on the Host may be skipped.
 
 When you disconnect, lose control or turn sync off, DeskPane cancels queued copies. Data already handed off for delivery can still arrive. On macOS, a simultaneous local copy can be overwritten.
 

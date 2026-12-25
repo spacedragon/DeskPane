@@ -179,7 +179,7 @@ async fn poll(
     let known = pipe.read_u8().await? == 1;
     if local.is_some() && known {
         helper.passed_on(baseline.1);
-    } else {
+    } else if !applied {
         helper.kept_back(baseline.1);
     }
     Ok(())
@@ -362,9 +362,12 @@ impl Helper {
         id: u64,
         image: EncodedImage,
     ) -> Result<()> {
-        let expected = match *self.images.lock().unwrap() {
-            (seen, sequence) if seen == id && sequence != 0 => sequence,
-            _ => clipboard_sequence(),
+        let expected = {
+            let mut seen = self.images.lock().unwrap();
+            if seen.0 != id || seen.1 == 0 {
+                *seen = (id, clipboard_sequence());
+            }
+            seen.1
         };
         let overtaken = || clipboard_sequence() != expected;
         if overtaken() {
@@ -413,8 +416,12 @@ impl Helper {
         };
         let written = written.ok().flatten();
         if let Some(sequence) = written {
-            // Our own write is not a copy to report back.
-            *self.images.lock().unwrap() = (id, sequence);
+            // Our own write is not a copy to report back. Text of the session
+            // may have replaced it by now and been accounted for, which stays.
+            let mut seen = self.images.lock().unwrap();
+            if seen.1 == expected {
+                seen.1 = sequence;
+            }
         }
         pipe.write_u8(match written {
             Some(_) => DONE,
@@ -732,6 +739,20 @@ mod tests {
         }
     }
 
+    /// Writes happen on runtime threads, which must stay in the station.
+    fn station_runtime(desktop: usize) -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .on_thread_start(move || {
+                if unsafe { SetThreadDesktop(desktop as _) } == 0 {
+                    std::process::abort();
+                }
+            })
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn helper_reads_a_copy_again_that_another_program_was_reading() {
         run_in_child("winsvc::clipboard::tests::busy_child");
@@ -776,6 +797,94 @@ mod tests {
     }
 
     #[test]
+    fn text_right_after_an_image_does_not_block_the_next_image() {
+        run_in_child("winsvc::clipboard::tests::text_after_image_child");
+    }
+
+    #[test]
+    #[ignore = "started by text_right_after_an_image_does_not_block_the_next_image"]
+    fn text_after_image_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let desktop = enter_private_station();
+        station_runtime(desktop).block_on(text_after_image());
+    }
+
+    /// The client sends an image, then text, then another image. The text loop
+    /// is done with the text before the image loop hears of its own write.
+    async fn text_after_image() {
+        let rig = Rig::new();
+        let window = ReaderWindow::new();
+        set_win32_clipboard_text("before").unwrap();
+        rig.settle().await;
+        let before = clipboard_sequence();
+        let id = rig.relay.image_generation();
+
+        // Up to the moment before the image replaces the clipboard.
+        let (mut system, mut user) = tokio::io::duplex(1 << 16);
+        let mut exchange = Box::pin(rig.helper.exchange(&mut user));
+        tokio::select! {
+            biased;
+            _ = &mut exchange => panic!("done already"),
+            () = async {
+                system.write_u64(id).await.unwrap();
+                send_image(&mut system, Some(sample(1).1.png())).await.unwrap();
+                assert_eq!(system.read_u8().await.unwrap(), DONE);
+                HOLD_ANSWER.store(true, Ordering::SeqCst);
+                let asks = ASKED.load(Ordering::SeqCst) + 1;
+                system.write_u8(1).await.unwrap();
+                while ASKED.load(Ordering::SeqCst) < asks {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } => (),
+        }
+        // From here on the image loop rests, and the image is written.
+        HOLD_ANSWER.store(false, Ordering::SeqCst);
+        while clipboard_sequence() == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (mut agent, tray) = tokio::io::duplex(1 << 10);
+        let mut baseline = (7, before);
+        let (polled, ()) = tokio::join!(
+            poll(window.handle(), &mut baseline, &rig.helper, tray),
+            async {
+                let length = agent.read_u16().await.unwrap();
+                agent.read_exact(&mut vec![0; length.into()]).await.unwrap();
+                agent.write_u64(7).await.unwrap();
+                send(&mut agent, Some("newer")).await.unwrap();
+                assert_eq!(agent.read_u8().await.unwrap(), 1);
+                assert_eq!(receive(&mut agent).await.unwrap(), None);
+                agent.write_u8(1).await.unwrap();
+            }
+        );
+        polled.unwrap();
+        assert_eq!(get_win32_clipboard_text().unwrap().as_deref(), Some("newer"));
+        assert_ne!(
+            rig.helper.kept_back.load(Ordering::SeqCst),
+            clipboard_sequence(),
+            "text of the session is not a copy that stays here"
+        );
+
+        // Now the image loop goes on. It has nothing to report.
+        let (exchanged, ()) = tokio::join!(exchange, async {
+            assert_eq!(system.read_u8().await.unwrap(), DONE);
+            assert_eq!(system.read_u32().await.unwrap(), NO_IMAGE);
+            system.write_u8(1).await.unwrap();
+        });
+        assert!(exchanged.unwrap());
+
+        // This thread handles no messages, and Windows would wait for the owner
+        // of the text before the clipboard is emptied.
+        drop(window);
+        let (image, png) = sample(2);
+        let write = rig.send(&png);
+        rig.settle().await;
+        assert_eq!(write.await.unwrap(), Ok(()));
+        assert_eq!(clipboard_image(), Some(image));
+    }
+
+    #[test]
     fn image_relay_in_private_window_station() {
         run_in_child("winsvc::clipboard::tests::child");
     }
@@ -787,18 +896,7 @@ mod tests {
             return;
         }
         let desktop = enter_private_station();
-        // Writes happen on runtime threads, which must stay in the station.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .on_thread_start(move || {
-                if unsafe { SetThreadDesktop(desktop as _) } == 0 {
-                    std::process::abort();
-                }
-            })
-            .build()
-            .unwrap();
-        runtime.block_on(relay_scenarios(desktop));
+        station_runtime(desktop).block_on(relay_scenarios(desktop));
     }
 
     async fn relay_scenarios(desktop: usize) {
