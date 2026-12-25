@@ -140,6 +140,18 @@ impl FileClipboardCoordinator {
         }
     }
 
+    /// False for the echo of a remote update and for repeated notifications,
+    /// as for text. A copy that may not be shared is news all the same.
+    pub(crate) fn is_news(&self, paths: &[PathBuf]) -> bool {
+        self.pending_echo_paths.as_deref() != Some(paths)
+            && self.last_broadcast_paths.as_deref() != Some(paths)
+    }
+
+    /// Something else replaced the last files, so copying them again counts.
+    pub(crate) fn forget_last(&mut self) {
+        self.last_broadcast_paths = None;
+    }
+
     /// Processes a local OS file-clipboard change (e.g. Windows Explorer `CF_HDROP`).
     /// Never exposes raw local paths in the broadcast; maps them privately under `update_id`.
     pub fn handle_local_change(

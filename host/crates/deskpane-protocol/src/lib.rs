@@ -1,4 +1,5 @@
 pub mod bitrate;
+pub mod clipboard_image;
 pub mod file_transfer;
 pub mod framing;
 pub mod input;
@@ -22,6 +23,11 @@ pub const TERMINAL_MAX_COLS: u16 = 500;
 pub const TERMINAL_MAX_ROWS: u16 = 200;
 
 pub use bitrate::{recommended_bitrate_bps, recommended_bitrate_mbps, RecommendedBitrateInput};
+pub use clipboard_image::{
+    validate_clipboard_image_size, ClipboardImageAck, ClipboardImageDirection, ClipboardImageOffer,
+    ClipboardImageStage, CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS,
+    CLIPBOARD_IMAGE_MAX_SIDE,
+};
 pub use file_transfer::{
     decode_file_chunk_bytes, encode_file_chunk_bytes, validate_relative_transfer_path,
     validate_sha256_hex, ConflictDecision, ConflictPolicy, ConflictResolution, FileClipboardAck,

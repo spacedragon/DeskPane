@@ -114,6 +114,9 @@ impl WireMessage {
             MessageBody::FileClipboardUpdate(update) => {
                 validate_file_clipboard_update(update)?;
             }
+            MessageBody::ClipboardImageOffer(offer) => {
+                crate::clipboard_image::validate_clipboard_image_offer(offer)?;
+            }
             _ => {}
         }
 
@@ -137,6 +140,9 @@ pub enum MessageBody {
     InputEvent(InputEventMessage),
     ReleaseAllInput(ReleaseAllInput),
     ClipboardToggle(ClipboardToggle),
+    /// Host-wide permission change. The client echoes the generation on this
+    /// stream before sending under the new permission. Only when negotiated.
+    ClipboardPolicy { generation: u64 },
     ClipboardUpdate(ClipboardUpdate),
     ClipboardAck(ClipboardAck),
     StartStream(StartStream),
@@ -181,6 +187,10 @@ pub enum MessageBody {
     FileClipboardUpdate(FileClipboardUpdate),
     FileClipboardAck(FileClipboardAck),
     FileClipboardFetch(FileClipboardFetch),
+    /// Like `FileClipboardState`, for images. Only sent when negotiated.
+    ClipboardImageState { revision: u64, enabled: bool },
+    ClipboardImageOffer(crate::ClipboardImageOffer),
+    ClipboardImageAck(crate::ClipboardImageAck),
     Error(ErrorMessage),
 }
 
@@ -235,6 +245,14 @@ pub struct Capabilities {
     pub mouse_absolute: bool,
     pub mouse_relative: bool,
     pub clipboard_text: bool,
+    /// Some(0) in Hello requests live Host policy. In Welcome zero denies
+    /// access and a positive generation allows it, independent of device sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_policy: Option<u64>,
+    /// Desktop Hello requests 0. Welcome returns the current control epoch
+    /// for text only (0 while paused). Absence means no negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_control_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_stream: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -295,6 +313,9 @@ pub struct Capabilities {
     /// Desktop file offers require explicit, live Host confirmation.
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_clipboard_state: bool,
+    /// Copied images over their own connection, after live Host confirmation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipboard_image: bool,
 }
 
 impl Default for Capabilities {
@@ -304,6 +325,8 @@ impl Default for Capabilities {
             mouse_absolute: true,
             mouse_relative: false,
             clipboard_text: true,
+            clipboard_policy: None,
+            text_control_epoch: None,
             video_stream: false,
             audio_stream: false,
             pcm_s16le: false,
@@ -327,6 +350,7 @@ impl Default for Capabilities {
             file_transfer: false,
             file_clipboard: false,
             file_clipboard_state: false,
+            clipboard_image: false,
         }
     }
 }
@@ -372,13 +396,19 @@ pub enum SessionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_hint: Option<String>,
     },
+    /// One image of the desktop session of the same client. After `welcome`
+    /// the sender writes exactly the offered number of PNG bytes.
+    ClipboardImage {
+        update_id: String,
+        direction: crate::ClipboardImageDirection,
+    },
 }
 
 impl SessionRequest {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         match self {
             Self::Terminal { cols, rows, .. } => Some((*cols, *rows)),
-            Self::Desktop | Self::FileTransfer { .. } => None,
+            Self::Desktop | Self::FileTransfer { .. } | Self::ClipboardImage { .. } => None,
         }
     }
 }
@@ -449,6 +479,10 @@ pub struct SelectDisplay {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlState {
+    /// Host permission, or the permission observed by the UI taking control.
+    /// This never changes the meaning of active or authorizes other formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_control_epoch: Option<u64>,
     pub active: bool,
     pub reason: String,
 }

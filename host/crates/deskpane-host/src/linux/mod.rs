@@ -22,6 +22,7 @@ use crate::session::HostRuntime;
 use crate::video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider};
 
 pub mod clipboard;
+pub(crate) mod image;
 mod resume;
 pub(crate) use resume::OnDemand;
 
@@ -376,6 +377,7 @@ impl Portal {
         &self,
         allowed: bool,
         rx: &mut broadcast::Receiver<String>,
+        initial: Option<&mut clipboard::InitialImages>,
     ) -> bool {
         let mut routes = self.routes.lock().unwrap();
         let active = allowed
@@ -383,26 +385,29 @@ impl Portal {
             && routes.ordinary == Some(true)
             && routes.video.is_some()
             && routes.pending_video.is_none();
-        if active {
-            if let Some(clipboard) = &routes.clipboard {
-                return clipboard.live();
-            }
-            if !routes.clipboard_failed {
-                routes.clipboard = clipboard::Clipboard::open();
-                if let Some(clipboard) = &routes.clipboard {
-                    *rx = clipboard.subscribe();
-                } else {
-                    routes.clipboard_failed = true;
-                    *rx = self.idle_clipboard.subscribe();
-                }
-            }
-        } else {
-            routes.clipboard_failed = false;
-            if routes.clipboard.take().is_some() || rx.is_closed() {
-                *rx = self.idle_clipboard.subscribe();
-            }
+        routes.update_reader(active, rx, &self.idle_clipboard, || {
+            clipboard::Clipboard::portal(self.closed.subscribe(), initial)
+        })
+    }
+
+    pub(crate) fn image_route(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let routes = self.routes.lock().unwrap();
+        routes
+            .clipboard
+            .as_ref()
+            .filter(|c| self.live() && c.live())
+            .map(|c| c.live.clone())
+    }
+
+    pub(crate) fn image_selection(&self) -> Option<clipboard::Selection> {
+        let routes = self.routes.lock().unwrap();
+        if !self.live() {
+            return None;
         }
-        false
+        routes
+            .clipboard
+            .as_ref()?
+            .selection(self.closed.subscribe())
     }
 
     pub(crate) fn clipboard_current(&self, rx: &broadcast::Receiver<String>) -> bool {
@@ -437,6 +442,38 @@ impl Portal {
 }
 
 impl Routes {
+    fn update_reader(
+        &mut self,
+        active: bool,
+        rx: &mut broadcast::Receiver<String>,
+        idle: &broadcast::Sender<String>,
+        open: impl FnOnce() -> Option<clipboard::Clipboard>,
+    ) -> bool {
+        if active {
+            if let Some(clipboard) = &self.clipboard {
+                if clipboard.live() {
+                    return true;
+                }
+                self.clipboard = None;
+            }
+            if !self.clipboard_failed {
+                self.clipboard = open();
+                if let Some(clipboard) = &mut self.clipboard {
+                    *rx = clipboard.take_initial_changes();
+                } else {
+                    self.clipboard_failed = true;
+                    *rx = idle.subscribe();
+                }
+            }
+        } else {
+            self.clipboard_failed = false;
+            if self.clipboard.take().is_some() || rx.is_closed() {
+                *rx = idle.subscribe();
+            }
+        }
+        false
+    }
+
     fn deliver(&mut self, kind: u8, generation: u32, bytes: Vec<u8>, size: (u32, u32), ts: u64) {
         // Replaced producers can still have packets buffered in the pipe.
         match kind {
@@ -622,6 +659,17 @@ impl DesktopBackend for Portal {
     fn clipboard_supported(&self) -> bool {
         self.clipboard_granted && self.desktop_control_supported()
     }
+    fn clipboard_image_supported(&self) -> bool {
+        self.clipboard_supported()
+    }
+    fn subscribe_clipboard_image_changes(&self) -> Option<broadcast::Receiver<()>> {
+        let routes = self.routes.lock().unwrap();
+        let clipboard = routes.clipboard.as_ref()?;
+        (self.live() && clipboard.live()).then(|| clipboard.subscribe_images())
+    }
+
+    // Reads and writes require the selection captured by SessionImages.
+    // The context-free DesktopBackend defaults intentionally deny both.
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
         if !self.live() {
             return Ok(Vec::new());

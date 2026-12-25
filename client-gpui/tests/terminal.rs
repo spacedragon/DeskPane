@@ -281,7 +281,7 @@ async fn stale_desktop_menu_preserves_an_independent_shell() {
         loop {
             match timeout(WAIT, events.recv()).await.unwrap().unwrap() {
                 HostClientEvent::Connected { .. } => return (desktop, events),
-                HostClientEvent::Disconnected { reason } => panic!("{reason}"),
+                HostClientEvent::Disconnected { reason, .. } => panic!("{reason}"),
                 _ => (),
             }
         }
@@ -558,7 +558,8 @@ async fn iroh_tabs_share_one_identity_and_close_separately() {
         return;
     }
     let transport = fixture.transport();
-    let server = IrohServer::start(fixture.runtime.clone())
+    // Any free port: an installed service uses the usual one.
+    let server = IrohServer::start_with_default_port(fixture.runtime.clone(), 0)
         .await
         .unwrap()
         .unwrap();

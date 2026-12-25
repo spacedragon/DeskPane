@@ -11,8 +11,41 @@ use deskpane_media_win::OpusAudioEncoder;
 use deskpane_protocol::{AudioCodec, MediaDatagramHeader};
 use std::{sync::Arc, time::Duration};
 
+// This binary links the normal library, without cfg(test) on the bridge.
+#[test]
+fn decoder_never_falls_back_to_local_devices() {
+    #[cfg(target_os = "macos")]
+    deskpane_gpui::bridge::NativeBridge::isolate_test_process();
+    #[cfg(target_os = "macos")]
+    assert!(!NativeBridge::supports_hevc_444_decode());
+    let (bridge, _, frames, _) = NativeBridge::decode_only();
+    assert!(bridge.list_video_devices().is_empty());
+    for id in [None, Some("missing")] {
+        assert!(bridge.select_video_device(id).is_err());
+    }
+    bridge.stop_video();
+    assert!(frames.try_recv().is_err());
+
+    bridge.start_network_audio(true, 2, 48000, 2, 5).unwrap();
+    bridge.set_audio_input_auto();
+    bridge.set_audio_output_default();
+    bridge.refresh_audio_devices();
+    bridge.set_window_active(true);
+    bridge
+        .push_network_audio_packet(true, 2, 0, 5000, &[0; 960])
+        .unwrap();
+    let snapshot = bridge.audio_snapshot();
+    assert_eq!(snapshot.network_audio.unwrap().decoded_packets, 1);
+    assert!(!snapshot.is_running && snapshot.telemetry.is_none());
+    assert!(snapshot.inputs.is_empty() && snapshot.outputs.is_empty());
+    assert!(snapshot.default_output_device_id.is_none());
+    bridge.stop_network_audio();
+}
+
 #[tokio::test]
 async fn pcm_quic_to_player_reorder_loss_and_stream_fence() {
+    #[cfg(target_os = "macos")]
+    deskpane_gpui::bridge::NativeBridge::isolate_test_process();
     let endpoint = || {
         let builder = Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
@@ -27,7 +60,7 @@ async fn pcm_quic_to_player_reorder_loss_and_stream_fence() {
     let tx = tx.unwrap();
     let received = rx.clone();
     assert!(deskpane_iroh::pcm::verified(&tx).await.is_none());
-    let (bridge, _, _, _) = NativeBridge::new();
+    let (bridge, _, _, _) = NativeBridge::decode_only();
     let bridge = Arc::new(bridge);
     bridge.start_network_audio(true, 2, 48000, 2, 5).unwrap();
     let mut enc = OpusAudioEncoder::for_codec(Default::default(), AudioCodec::PcmS16le).unwrap();

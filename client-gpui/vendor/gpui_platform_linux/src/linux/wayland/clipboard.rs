@@ -190,6 +190,14 @@ impl Clipboard {
         }
     }
 
+    pub fn read_local_text(&self) -> Option<String> {
+        let offer = self.current_offer.as_ref()?;
+        if offer.has_mime_type(&self.self_mime) {
+            return self.contents.as_ref()?.text();
+        }
+        offer.read_text(&self.connection)?.text()
+    }
+
     pub fn read(&mut self) -> Option<ClipboardItem> {
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {

@@ -391,7 +391,7 @@ impl LocalHostPanel {
                 #[cfg(target_os = "linux")]
                 _cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 #[cfg(not(target_os = "linux"))]
-                NativeBridge::clipboard_write_string(&text);
+                NativeBridge::local_clipboard_write_string(&text);
             })
     }
 

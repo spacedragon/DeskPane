@@ -138,17 +138,39 @@ impl IrohTransport {
         })
     }
 
+    /// Binds and checks the endpoint of a test without connecting anywhere.
+    #[cfg(all(test, target_os = "macos"))]
+    pub async fn rehearse(&self) -> Endpoint {
+        assert!(test_address().is_some());
+        self.bind(RelayMode::Disabled, true).await.unwrap()
+    }
+
     async fn bind(&self, mode: RelayMode, discover: bool) -> Result<Endpoint, String> {
         let secret =
             load_secret(&self.key_path).map_err(|e| tr::local_key_read_failed(&e))?;
         let builder = Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
             .secret_key(secret);
-        let endpoint = deskpane_iroh::confine(builder, mode, 0)
-            .map_err(|_| tr::network_error())?
+        let builder = deskpane_iroh::confine(builder, mode, 0).map_err(|_| tr::network_error())?;
+        #[cfg(test)]
+        let (builder, discover) = match test_address() {
+            Some(ip) => (
+                builder.relay_mode(RelayMode::Disabled).clear_ip_transports().bind_addr((ip, 0)).unwrap(),
+                false,
+            ),
+            None => (builder, discover),
+        };
+        let endpoint = builder
             .bind()
             .await
             .map_err(|_| tr::network_error())?;
+        #[cfg(test)]
+        if let Some(ip) = test_address() {
+            let sockets = endpoint.bound_sockets();
+            assert!(matches!(sockets[..], [socket] if socket.ip() == ip), "{sockets:?}");
+            assert!(endpoint.address_lookup().unwrap().is_empty() && !discover);
+            assert_eq!(endpoint.addr().relay_urls().count(), 0);
+        }
         // The endpoint sends initial packets to known paths immediately, while this resolver
         // contributes IP hints to the same remote state. Only one connection gets a Hello.
         if discover && let Ok(service) = mdns(endpoint.id(), false) {
@@ -159,6 +181,15 @@ impl IrohTransport {
         }
         Ok(endpoint)
     }
+}
+
+/// The only address that a test with another computer uses, without relays or
+/// discovery. Loopback stays the rule for all other tests.
+#[cfg(test)]
+fn test_address() -> Option<std::net::Ipv4Addr> {
+    let ip = std::env::var("DESKPANE_TEST_ADDRESS").ok()?.parse().unwrap();
+    assert!(std::net::Ipv4Addr::is_private(&ip) && !deskpane_iroh::loopback_only());
+    Some(ip)
 }
 
 /// A ticket may list VPN or routed addresses next to the LAN one, and the first to

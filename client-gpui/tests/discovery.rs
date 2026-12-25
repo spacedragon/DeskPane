@@ -169,7 +169,7 @@ impl Visitor {
             .connect(record.clone(), "legacy".into(), "Visitor".into());
         let routes = until("connected", 15, || match self.events.try_recv().ok()? {
             HostClientEvent::Connected { routes, .. } => Some(routes),
-            HostClientEvent::Disconnected { reason } => panic!("refused: {reason}"),
+            HostClientEvent::Disconnected { reason, .. } => panic!("refused: {reason}"),
             _ => None,
         });
         println!("connected after {:?}", start.elapsed());
@@ -201,6 +201,7 @@ impl Visitor {
     fn control(&self, active: bool) {
         self.client
             .send(WireMessage::v1(MessageBody::ControlState(ControlState {
+                text_control_epoch: None,
                 active,
                 reason: "test".into(),
             })));

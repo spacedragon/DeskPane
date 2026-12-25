@@ -3489,15 +3489,17 @@ mod tests {
         assert!(ctrl.target_bps.load(Ordering::Acquire) <= 12_000_000);
         cadence.set_game(!ctrl.media.load(Ordering::Acquire));
         cadence.request(ctrl.target_fps.load(Ordering::Acquire));
-        assert_eq!(cadence.fps(), 60);
+        let game_fps = u32::from(requested);
+        let game_ceiling = if game_fps > 60 { 240_000_000 } else { 160_000_000 };
+        assert_eq!(cadence.fps(), game_fps);
         push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().rate.ceiling(), 160_000_000);
+        assert_eq!(gate.lock().unwrap().rate.ceiling(), game_ceiling);
         for _ in 0..160 {
             now += Duration::from_millis(20);
             assert!(!cadence.observe(now, Duration::from_millis(20)));
         }
         push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().stats.target_fps, 60);
+        assert_eq!(gate.lock().unwrap().stats.target_fps, game_fps);
         assert!(gate.lock().unwrap().rate.effective() <= 12_000_000);
 
         // Switch back to Office/Media mode: ctrl.media = true, overload protection resumes.

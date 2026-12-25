@@ -2221,13 +2221,14 @@ impl MainWindowView {
                                 .ghost()
                                 .small()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    NativeBridge::clipboard_write_string(&addr_full);
+                                    let copied = NativeBridge::local_clipboard_write_string(&addr_full);
                                     this.popover = OpenPopover::None;
                                     this.controller.update(cx, |c, cx| {
-                                        c.push_notice(
-                                            NoticeLevel::Info,
-                                            tr::copy_success(copy_label),
-                                        );
+                                        if copied {
+                                            c.push_notice(NoticeLevel::Info, tr::copy_success(copy_label));
+                                        } else {
+                                            c.push_notice(NoticeLevel::Warning, tr::copy_failed().into());
+                                        }
                                         cx.notify();
                                     });
                                     cx.notify();

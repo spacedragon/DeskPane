@@ -9,9 +9,11 @@ use crate::{ColorMatrix, EncodedVideoFrame, EncoderTier};
 
 mod budget;
 mod cadence;
+mod pacing;
 pub mod quality;
 pub use budget::Budget as EncodeBudget;
 pub use cadence::{programmed_bps, rates, Cadence, Sampler, MAX_FPS, MIN_FPS};
+pub use pacing::FramePacer;
 
 /// Shared process-relative clock for capture, transport and log diagnostics.
 pub fn monotonic_us() -> u64 {
@@ -517,7 +519,14 @@ fn run_windows_display_pipeline<F>(
             };
             let preferred = config.codec_prefs.first().copied().unwrap_or(VideoCodec::Hevc);
             let refresh = capture.refresh_hz();
-            let opened = cadence::Cadence::new(requested(), preferred, width, height, refresh).fps();
+            let initial_game = config
+                .recovery
+                .as_ref()
+                .is_some_and(|c| !c.media.load(Ordering::Acquire));
+            let mut opened_cadence =
+                cadence::Cadence::new(requested(), preferred, width, height, refresh);
+            opened_cadence.set_game(initial_game);
+            let opened = opened_cadence.fps();
             let desired_444 = || {
                 config.recovery.as_ref().map_or(config.chroma_444, |ctrl| {
                     ctrl.want_chroma_444.load(Ordering::Acquire)
@@ -585,8 +594,14 @@ fn run_windows_display_pipeline<F>(
             );
             // `fps` divides the bitrate, `cadence.fps()` schedules samples.
             let mut fps = cadence.budget_fps();
-            let mut sampler = cadence::Sampler::new(cadence.fps());
-            let mut waiting = None;
+            let mut pacer = pacing::FramePacer::new(cadence.fps());
+            pacer.set_game(
+                config
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|c| !c.media.load(Ordering::Acquire)),
+            );
+            let due_timer = pacing::DueTimer::new();
             let mut local_cut = false;
             let mut picture = cadence::PictureMask::default();
             let (mut codec, mut tier) = (encoder.codec(), encoder.tier());
@@ -611,14 +626,14 @@ fn run_windows_display_pipeline<F>(
                     let before = std::time::Instant::now();
                     media_only = false;
                     capture.foreground = config.recovery.as_ref().and_then(|c| c.foreground());
-                    cadence.set_game(
-                        config
-                            .recovery
-                            .as_ref()
-                            .is_some_and(|c| !c.media.load(Ordering::Acquire)),
-                    );
+                    let game_mode = config
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|c| !c.media.load(Ordering::Acquire));
+                    cadence.set_game(game_mode);
                     cadence.request(requested());
-                    sampler.set_fps(cadence.fps());
+                    pacer.set_game(game_mode);
+                    pacer.set_fps(cadence.fps());
                     if cadence.budget_fps() != fps {
                         quality.set_fps(fps, cadence.budget_fps());
                         fps = cadence.budget_fps();
@@ -709,19 +724,27 @@ fn run_windows_display_pipeline<F>(
                         .is_some_and(|ctrl| ctrl.immediate_compact(&mut local_cut));
                     if immediate {
                         quality.local_cut(before);
+                    } else if pacer.has_waiting() && due_timer.is_high_resolution() {
+                        due_timer.sleep_until_due(
+                            || pacer.wait_until_due(std::time::Instant::now()),
+                            || stop.load(Ordering::Acquire),
+                        );
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
                     }
-                    let timeout = if immediate {
-                        0
-                    } else {
-                        sampler.wait(before).map_or(33, |w| w.as_micros().div_ceil(1000) as u32)
-                            .min((1000 / cadence.fps()).clamp(4, 33))
-                    };
+                    let timeout = pacer.next_acquire_timeout_ms(
+                        std::time::Instant::now(),
+                        immediate,
+                        cadence.fps(),
+                        due_timer.is_high_resolution(),
+                    );
                     let ticket = config.recovery.as_ref()
                         .filter(|_| capture.ordinary() && !masked)
                         .and_then(|ctrl| ctrl.preview.begin());
                     tracing::trace!(target: "video_timing", stream_id = config.stream_id,
                         mono_us = monotonic_us(), "capture_start");
-                    let mut fresh = capture.acquire_frame(timeout).map_err(|e| {
+                    let fresh = capture.acquire_frame(timeout).map_err(|e| {
                         media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
                         e.to_string()
                     })?;
@@ -741,6 +764,7 @@ fn run_windows_display_pipeline<F>(
                     if capture.sample.protected && !masked {
                         // Retire the converter and delayed encoder output, including
                         // any cached unmasked texture. Never bootstrap from it.
+                        pacer.clear_waiting();
                         last_bgra = None;
                         masked = true;
                         reported = false;
@@ -754,6 +778,7 @@ fn run_windows_display_pipeline<F>(
                         .as_ref()
                         .is_some_and(|f| (f.width, f.height) != (width, height))
                     {
+                        pacer.clear_waiting();
                         return Err("display resized".into());
                     }
                     // Surplus updates stop here, before any conversion. The
@@ -761,20 +786,18 @@ fn run_windows_display_pipeline<F>(
                     let mut acquire = capture.sample;
                     acquire.fps = cadence.fps();
                     let sampled = std::time::Instant::now();
-                    if immediate {
-                        fresh = sampler.repair(sampled, fresh, &mut waiting);
-                    } else if let Some(frame) = fresh.take() {
-                        if sampler.offer(sampled) || frame.force_idr {
-                            waiting = None;
-                            fresh = Some(frame);
-                        } else {
-                            acquire.surplus = true;
-                            waiting = Some(frame);
-                        }
-                    } else if sampler.due(sampled) {
-                        fresh = waiting.take();
-                        acquire.waited = fresh.is_some();
-                    }
+                    let present_at = fresh.as_ref().and_then(|f| f.present_at);
+                    let resolved = pacer.resolve(
+                        sampled,
+                        immediate,
+                        fresh,
+                        present_at,
+                        acquire.pointer_only,
+                        |f| f.force_idr,
+                    );
+                    acquire.surplus = resolved.surplus;
+                    acquire.waited = resolved.waited;
+                    let fresh = resolved.frame;
                     let idle = fresh.is_none();
                     if !idle {
                         cadence.sampled(sampled);

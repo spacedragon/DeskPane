@@ -1,4 +1,6 @@
 use deskpane_i18n as tr;
+use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -100,11 +102,14 @@ impl Default for ClientStoreData {
 
 pub struct PairingStore {
     file_path: PathBuf,
+    /// Devices whose clipboard was turned off while saving failed. The file
+    /// still says on until some later save, so no reload may believe it.
+    unsaved_off: Mutex<HashSet<String>>,
 }
 
 impl PairingStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path }
+        Self { file_path, unsaved_off: Mutex::default() }
     }
 
     pub fn default_path() -> PathBuf {
@@ -123,8 +128,10 @@ impl PairingStore {
         match fs::read_to_string(&self.file_path) {
             Ok(content) => match serde_json::from_str::<ClientStoreData>(&content) {
                 Ok(mut parsed) => {
+                    let unsaved_off = self.unsaved_off.lock();
                     for host in &mut parsed.hosts {
                         host.cert_fingerprint = normalize_fingerprint(&host.cert_fingerprint);
+                        host.clipboard_enabled &= !unsaved_off.contains(&host.host_id);
                     }
                     parsed
                 }
@@ -150,25 +157,38 @@ impl PairingStore {
         file.write_all(json.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(&self.file_path).map_err(|e| e.error)?;
+        // Only what this save wrote is settled.
+        self.unsaved_off.lock().retain(|id| {
+            !data.hosts.iter().any(|h| &h.host_id == id && !h.clipboard_enabled)
+        });
         Ok(())
     }
 
     pub fn upsert_host(&self, mut record: PairedHostRecord) -> std::io::Result<ClientStoreData> {
         record.cert_fingerprint = normalize_fingerprint(&record.cert_fingerprint);
         let mut data = self.load();
+        let (id, off) = (record.host_id.clone(), !record.clipboard_enabled);
         if let Some(existing) = data.hosts.iter_mut().find(|h| h.host_id == record.host_id) {
             *existing = record;
         } else {
             data.hosts.push(record);
         }
-        self.save(&data)?;
-        Ok(data)
+        let saved = self.save(&data);
+        let mut unsaved_off = self.unsaved_off.lock();
+        if saved.is_ok() {
+            // Turned on by the user, which `save` cannot tell from an old copy.
+            unsaved_off.remove(&id);
+        } else if off {
+            unsaved_off.insert(id);
+        }
+        saved.map(|()| data)
     }
 
     pub fn remove_host(&self, host_id: &str) -> std::io::Result<ClientStoreData> {
         let mut data = self.load();
         data.hosts.retain(|h| h.host_id != host_id);
         self.save(&data)?;
+        self.unsaved_off.lock().remove(host_id);
         Ok(data)
     }
 
@@ -231,18 +251,32 @@ impl SessionHistoryStore {
     }
 }
 
+/// Reads a value this version does not know, such as a choice added by a newer
+/// one, as the default of that field instead of failing the whole file.
+pub(super) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Only durable user choices belong here. Never restore a live connection,
 /// permissions, or input ownership from the previous session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DevicePreferences {
+    #[serde(deserialize_with = "or_default")]
     pub source: VideoSourcePreference,
     /// Keep the binding even if the user switches to network while unplugged.
     pub capture_id: Option<String>,
     pub capture_name: Option<String>,
+    #[serde(deserialize_with = "or_default")]
     pub sync_mode: SyncModePolicy,
     pub audio: DeviceAudio,
     /// Only used for audio sent by this Host over the network.
+    #[serde(deserialize_with = "or_default")]
     pub audio_quality: NetworkAudioQuality,
     pub hide_cursor: bool,
     pub forward_shortcuts: bool,
@@ -251,6 +285,8 @@ pub struct DevicePreferences {
     pub original_scale: bool,
     pub brightness_percent: u8,
     pub show_stats: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub stats_overlay: crate::model::stats_overlay::StatsOverlayPreferences,
     /// Prefer HEVC 4:4:4 full-chroma streaming during Office scenes (default off).
     pub office_chroma_444: bool,
 }
@@ -271,6 +307,7 @@ impl Default for DevicePreferences {
             original_scale: false,
             brightness_percent: 100,
             show_stats: false,
+            stats_overlay: Default::default(),
             office_chroma_444: false,
         }
     }
@@ -487,6 +524,7 @@ pub struct DeviceAudio {
     pub muted: bool,
     pub volume_percent: u8,
     pub mute_inactive: bool,
+    #[serde(deserialize_with = "or_default")]
     pub input: CaptureInput,
     pub output_uid: Option<String>,
 }
@@ -535,9 +573,9 @@ pub struct ClientPrefsData {
     /// Only look for new releases when asked.
     #[serde(default)]
     pub skip_update_check: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub video_source_preference: VideoSourcePreference,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub sync_mode_policy: SyncModePolicy,
     #[serde(default)]
     pub video_limits_mbps: std::collections::HashMap<String, u16>,
