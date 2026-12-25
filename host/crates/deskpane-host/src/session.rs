@@ -2073,6 +2073,7 @@ async fn handle_control_session<S>(
         video_policy,
         video_max_mbps: video_policy.then_some(deskpane_protocol::VideoPolicy::MAX),
         video_max_fps: video_policy.then_some(deskpane_media_win::pipeline::MAX_FPS as u16),
+        video_start_mbps: video_policy,
         keyboard: hello.capabilities.keyboard && supports_desktop_input,
         mouse_absolute: hello.capabilities.mouse_absolute && supports_desktop_input,
         mouse_relative: false,

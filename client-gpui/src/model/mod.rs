@@ -1,3 +1,4 @@
+pub mod bitrate;
 pub mod chroma;
 pub mod clipboard;
 pub mod clipboard_owner;

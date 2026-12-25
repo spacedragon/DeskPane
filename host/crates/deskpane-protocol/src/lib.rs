@@ -1,3 +1,4 @@
+pub mod bitrate;
 pub mod clipboard_image;
 pub mod file_transfer;
 pub mod framing;
@@ -21,6 +22,7 @@ pub const TERMINAL_RETENTION_MS: u64 = 30_000;
 pub const TERMINAL_MAX_COLS: u16 = 500;
 pub const TERMINAL_MAX_ROWS: u16 = 200;
 
+pub use bitrate::{recommended_bitrate_bps, recommended_bitrate_mbps, RecommendedBitrateInput};
 pub use clipboard_image::{
     validate_clipboard_image_size, ClipboardImageAck, ClipboardImageDirection, ClipboardImageOffer,
     ClipboardImageStage, CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS,

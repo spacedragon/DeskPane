@@ -1035,12 +1035,50 @@ impl AppController {
         }
     }
 
+    pub fn bitrate_state(&self) -> crate::model::bitrate::BitrateState {
+        let host_id = self.session_host_id();
+        let (width, height) = self
+            .current_frame
+            .as_ref()
+            .filter(|f| f.width > 0 && f.height > 0)
+            .map(|f| (f.width, f.height))
+            .or_else(|| {
+                let id = self.selected_display_id.as_deref();
+                self.remote_displays
+                    .iter()
+                    .find(|d| id.is_some_and(|want| d.id == want))
+                    .or_else(|| self.remote_displays.first())
+                    .filter(|d| d.width > 0 && d.height > 0)
+                    .map(|d| (d.width, d.height))
+            })
+            .unwrap_or((1920, 1080));
+        let codec = self.network_video_codec.unwrap_or(VideoCodec::Hevc);
+        let chroma = self.network_video_chroma.unwrap_or_else(|| {
+            if host_id.is_some_and(|id| self.chroma_display_state(id).policy_requests_444()) {
+                VideoChroma::Yuv444
+            } else {
+                VideoChroma::Yuv420
+            }
+        });
+        let ctx = crate::model::bitrate::BitrateContext {
+            width,
+            height,
+            fps: self.target_fps(),
+            codec,
+            ten_bit: false,
+            chroma,
+        };
+        let manual = host_id.and_then(|id| self.prefs.video_limits_mbps.get(id).copied());
+        let auto_start = host_id.and_then(|id| self.prefs.video_start_mbps.get(id).copied());
+        crate::model::bitrate::BitrateState::resolve(ctx, manual, auto_start, self.host_limits)
+    }
+
     pub fn video_policy(&self) -> VideoPolicy {
-        let max_mbps = self.session_host_id()
-            .and_then(|id| self.prefs.video_limits_mbps.get(id).copied());
-        let mut policy = self.host_limits.policy(
+        let bitrate = self.bitrate_state();
+        let mut policy = self.host_limits.policy_with_start(
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
-            max_mbps,
+            bitrate.manual_limit_mbps,
+            bitrate.wire_start_mbps(),
             self.decoder_limit.current(self.target_fps()),
         );
         policy.office_chroma_444 = self
@@ -1103,8 +1141,30 @@ impl AppController {
     pub fn set_video_limit(&mut self, limit: Option<u16>, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
         match limit {
-            Some(v) => { self.prefs.video_limits_mbps.insert(id, v.clamp(VideoPolicy::MIN, self.host_limits.max_mbps)); }
-            None => { self.prefs.video_limits_mbps.remove(&id); }
+            Some(v) => {
+                self.prefs
+                    .video_limits_mbps
+                    .insert(id, v.clamp(VideoPolicy::MIN, self.host_limits.max_mbps));
+            }
+            None => {
+                self.prefs.video_limits_mbps.remove(&id);
+                self.prefs.video_start_mbps.remove(&id);
+            }
+        }
+        self.save_preferences();
+        self.send_video_policy();
+        cx.notify();
+    }
+
+    /// Adjusts the Auto-mode starting reference when in Auto mode, or updates
+    /// the manual cap if the user explicitly enabled one.
+    pub fn set_video_bitrate_slider(&mut self, mbps: u16, cx: &mut Context<Self>) {
+        let Some(id) = self.session_host_id().map(str::to_owned) else { return };
+        let clamped = mbps.clamp(VideoPolicy::MIN, self.host_limits.max_mbps);
+        if let Some(limit) = self.prefs.video_limits_mbps.get_mut(&id) {
+            *limit = clamped;
+        } else {
+            self.prefs.video_start_mbps.insert(id, clamped);
         }
         self.save_preferences();
         self.send_video_policy();

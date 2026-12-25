@@ -516,7 +516,11 @@ fn negotiated_video_generation_roundtrip_does_not_change_legacy_headers() {
 fn limit_negotiation_and_validation() {
     use deskpane_protocol::{VideoPolicy, Capabilities};
     let legacy = serde_json::to_string(&Capabilities::default()).unwrap();
-    assert!(!legacy.contains("video_policy") && !legacy.contains("video_max_mbps"));
+    assert!(
+        !legacy.contains("video_policy")
+            && !legacy.contains("video_max_mbps")
+            && !legacy.contains("video_start_mbps")
+    );
     assert!(!serde_json::from_str::<Capabilities>(&legacy).unwrap().video_policy);
     for game in [true, false] {
         for max_mbps in [None, Some(2), Some(45), Some(0), Some(1), Some(46), Some(240), Some(u16::MAX)] {
@@ -528,6 +532,22 @@ fn limit_negotiation_and_validation() {
             }
         }
     }
+    let auto_start = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy {
+        game: true,
+        max_mbps: None,
+        start_mbps: Some(89),
+        ..Default::default()
+    }));
+    assert_eq!(decode_frame(&encode_frame(&auto_start).unwrap()).unwrap(), auto_start);
+    let invalid_start = WireMessage::v1(MessageBody::SetVideoPolicy(VideoPolicy {
+        game: true,
+        max_mbps: None,
+        start_mbps: Some(1),
+        ..Default::default()
+    }));
+    assert!(encode_frame(&invalid_start).is_err());
+    // Default VideoPolicy omits start_mbps on the wire for older Hosts.
+    assert!(!serde_json::to_string(&VideoPolicy::default()).unwrap().contains("start_mbps"));
 }
 
 #[test]
@@ -845,6 +865,7 @@ fn office_chroma_444_fields_are_optional_and_backward_compatible() {
         max_mbps: Some(50),
         max_fps: Some(60),
         office_chroma_444: true,
+        ..Default::default()
     }));
     assert_eq!(decode_frame(&encode_frame(&policy).unwrap()).unwrap(), policy);
 

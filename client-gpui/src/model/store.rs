@@ -846,6 +846,27 @@ fn audio_quality_is_per_host_and_old_files_still_load() {
     assert_eq!(loaded.profile(Some("b")).audio_quality, NetworkAudioQuality::Auto);
     assert!(loaded.profile(Some("a")).show_stats);
     assert_eq!(loaded.video_limits_mbps["a"], 12);
+    assert!(loaded.video_start_mbps.is_empty());
+}
+
+#[test]
+fn legacy_manual_video_limits_load_unchanged_alongside_auto_start_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    // Legacy prefs file saved before videoStartMbps existed.
+    std::fs::write(&file, r#"{"videoLimitsMbps":{"manual-host":35}}"#).unwrap();
+    let store = ClientPrefsStore::new(file);
+    let mut prefs = store.load();
+    assert_eq!(prefs.video_limits_mbps.get("manual-host"), Some(&35));
+    assert!(prefs.video_start_mbps.is_empty());
+
+    // Saving a custom Auto starting reference on another host never touches the legacy manual limit.
+    prefs.video_start_mbps.insert("auto-host".into(), 95);
+    store.save(&prefs).unwrap();
+    let reloaded = store.load();
+    assert_eq!(reloaded.video_limits_mbps.get("manual-host"), Some(&35));
+    assert_eq!(reloaded.video_start_mbps.get("auto-host"), Some(&95));
+    assert_eq!(reloaded.video_limits_mbps.get("auto-host"), None);
 }
 
 #[test]
@@ -881,6 +902,7 @@ fn unpairing_forgets_every_setting_of_that_device_only() {
         prefs.local_preview = Some(DevicePreferences::default());
         for id in ids {
             prefs.video_limits_mbps.insert(id.to_string(), 40);
+            prefs.video_start_mbps.insert(id.to_string(), 95);
             prefs.frame_rates.insert(id.to_string(), crate::model::frame_rate::FrameRate::Double);
             prefs.virtual_display_layouts.insert(id.to_string(), deskpane_protocol::VirtualDisplayLayout::Extend);
             prefs.virtual_displays.insert(id.to_string(), VirtualDisplayPreference { enabled: true, ..Default::default() });
@@ -1028,6 +1050,8 @@ pub struct ClientPrefsData {
     #[serde(default)]
     pub video_limits_mbps: std::collections::HashMap<String, u16>,
     #[serde(default)]
+    pub video_start_mbps: std::collections::HashMap<String, u16>,
+    #[serde(default)]
     pub frame_rates: std::collections::HashMap<String, super::frame_rate::FrameRate>,
     /// Legacy per-host layout map retained for backward-compatible migration.
     #[serde(default)]
@@ -1116,12 +1140,14 @@ impl ClientPrefsData {
             sync_mode_policy: _,
             local_preview: _,
             video_limits_mbps,
+            video_start_mbps,
             frame_rates,
             virtual_display_layouts,
             virtual_displays,
             host_profiles,
         } = self;
         video_limits_mbps.remove(host_id);
+        video_start_mbps.remove(host_id);
         frame_rates.remove(host_id);
         virtual_display_layouts.remove(host_id);
         virtual_displays.remove(host_id);

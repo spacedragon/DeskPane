@@ -2836,6 +2836,30 @@ message!(bitrate_hint(max: Display),
     "Per Host · 2–{max} Mbps · Adapts to bandwidth",
     "按主机保存 · 2–{max} Mbps · 随可用带宽自动调整",
     "依主機儲存 · 2–{max} Mbps · 隨可用頻寬自動調整");
+message!(bitrate_auto_value(mbps: Display),
+    "Auto · Start {mbps} Mbps",
+    "自动 · 起点 {mbps} Mbps",
+    "自動 · 起點 {mbps} Mbps");
+message!(bitrate_cap_value(mbps: Display),
+    "Cap · {mbps} Mbps",
+    "上限 · {mbps} Mbps",
+    "上限 · {mbps} Mbps");
+message!(bitrate_mode_auto,
+    "Auto (no cap)",
+    "自动（不设上限）",
+    "自動（不設上限）");
+message!(bitrate_mode_cap,
+    "Manual cap",
+    "手动上限",
+    "手動上限");
+message!(bitrate_recommended_hint(rec: Display, max: Display),
+    "Recommended {rec} Mbps · Slider adjusts Auto start only (no fixed cap); use Manual cap or a preset to limit bandwidth (2–{max} Mbps)",
+    "推荐 {rec} Mbps · 滑块仅调自动起点（不设死上限）；如需限流请点“手动上限”或下方档位（2–{max} Mbps）",
+    "建議 {rec} Mbps · 滑桿僅調自動起點（不設死上限）；如需限流請點「手動上限」或下方檔位（2–{max} Mbps）");
+message!(bitrate_manual_hint(rec: Display, cap: Display, max: Display),
+    "Recommended {rec} Mbps · Manual cap active (max {cap} Mbps) · Switch to Auto to remove cap (2–{max} Mbps)",
+    "推荐 {rec} Mbps · 已设手动上限（不超过 {cap} Mbps）· 切回自动可解除上限（2–{max} Mbps）",
+    "建議 {rec} Mbps · 已設手動上限（不超過 {cap} Mbps）· 切回自動可解除上限（2–{max} Mbps）");
 message!(frame_rate,
     "Frame rate",
     "帧率",
