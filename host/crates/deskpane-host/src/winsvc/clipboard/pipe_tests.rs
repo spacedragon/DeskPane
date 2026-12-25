@@ -117,6 +117,25 @@ async fn an_image_never_goes_out_under_the_number_of_an_earlier_round() {
     assert_eq!(write.await, Ok(()));
 }
 
+/// The helper may be waiting for a busy clipboard. The end of the pipe tells
+/// it to give up.
+#[tokio::test]
+async fn the_pipe_ends_with_the_session_while_the_helper_writes() {
+    let relay = relay();
+    let mut write = Box::pin(relay.write_image(picture(1)));
+    start(&mut write).await;
+    let (mut system, mut tray) = duplex(1 << 10);
+    let served = tokio::time::timeout(Duration::from_secs(5), exchange_image(&mut system, &relay));
+    let (served, ()) = tokio::join!(served, async {
+        tray.read_u64().await.unwrap();
+        assert_eq!(receive_image(&mut tray).await.unwrap(), Some(picture(1)));
+        tray.write_u8(DONE).await.unwrap();
+        assert_eq!(tray.read_u8().await.unwrap(), 1);
+        drop(write);
+    });
+    assert!(served.expect("waits for the helper").is_err());
+}
+
 /// Nothing but the first bytes is read of what is no PNG, or of a copy that
 /// belongs to an earlier round, whatever length it announces.
 #[tokio::test]
@@ -128,7 +147,8 @@ async fn a_copy_is_checked_before_it_is_read() {
         ("over", Vec::new(), true)] {
         let relay = relay();
         let (mut system, mut tray) = duplex(1 << 10);
-        let (served, ()) = tokio::join!(exchange_image(&mut system, &relay), async {
+        let served = tokio::time::timeout(Duration::from_secs(5), exchange_image(&mut system, &relay));
+        let (served, ()) = tokio::join!(served, async {
             tray.read_u64().await.unwrap();
             assert_eq!(receive_image(&mut tray).await.unwrap(), None);
             if over {
@@ -139,6 +159,7 @@ async fn a_copy_is_checked_before_it_is_read() {
             tray.write_all(&start).await.unwrap();
             // Without waiting for the rest, which never comes.
         });
+        let served = served.unwrap_or_else(|_| panic!("{what}: waits for the rest"));
         assert_eq!(served.unwrap_err().kind(), denied().kind(), "{what}");
     }
     for size in [0, 23, CLIPBOARD_IMAGE_MAX_BYTES + 1] {

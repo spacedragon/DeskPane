@@ -639,10 +639,14 @@ mod tests {
     }
 
     static ASKED: AtomicU32 = AtomicU32::new(0);
+    static HOLD_ANSWER: AtomicBool = AtomicBool::new(false);
 
     /// Always the ordinary desktop.
     fn asked() -> bool {
         ASKED.fetch_add(1, Ordering::SeqCst);
+        while HOLD_ANSWER.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         true
     }
 
@@ -995,28 +999,43 @@ mod tests {
             assert_eq!(sent.decode().unwrap(), theirs);
             rig.no_copy();
         }
-        // The session ends while the helper waits for another program to
-        // close the clipboard. It stops waiting, or it would write as soon as
-        // the other program is done.
+        // The SYSTEM side goes while the helper waits for another program to
+        // close the clipboard. The helper does not try again.
         set_win32_clipboard_text("theirs").unwrap();
         rig.helper.passed_on(clipboard_sequence());
         let before = clipboard_sequence();
         let (_, png) = sample(15);
         rig.drain();
-        rig.pause.hold();
-        let write = rig.send(&png);
-        let transaction = rig.transact();
-        rig.converting.recv().await.unwrap();
         let rival = Rival::open(desktop);
-        let start = ASKED.load(Ordering::SeqCst);
-        rig.pause.release();
-        while ASKED.load(Ordering::SeqCst) < start + 3 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        let (mut system, mut user) = tokio::io::duplex(1 << 16);
+        let mut exchange = Box::pin(rig.helper.exchange(&mut user));
+        let asks = tokio::select! {
+            biased;
+            _ = &mut exchange => panic!("done already"),
+            asks = async {
+                system.write_u64(id).await.unwrap();
+                send_image(&mut system, Some(png.png())).await.unwrap();
+                assert_eq!(system.read_u8().await.unwrap(), DONE);
+                HOLD_ANSWER.store(true, Ordering::SeqCst);
+                let asks = ASKED.load(Ordering::SeqCst) + 1;
+                system.write_u8(1).await.unwrap();
+                while ASKED.load(Ordering::SeqCst) < asks {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                asks
+            } => asks,
+        };
+        drop(system);
+        // Now it notices, before the writer has its answer.
+        tokio::select! {
+            biased;
+            _ = &mut exchange => panic!("the writer is still waiting"),
+            () = std::future::ready(()) => (),
         }
-        write.abort();
-        let _ = transaction.await.unwrap();
+        HOLD_ANSWER.store(false, Ordering::SeqCst);
+        assert!(exchange.await.is_err());
+        assert_eq!(ASKED.load(Ordering::SeqCst), asks, "tried again");
         assert!(rival.close());
-        assert!(rig.helper.writer.lock().await.finished().await.is_err());
         assert_eq!(clipboard_sequence(), before);
 
         // Text of the session itself is not such a copy.
