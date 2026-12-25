@@ -558,7 +558,8 @@ async fn iroh_tabs_share_one_identity_and_close_separately() {
         return;
     }
     let transport = fixture.transport();
-    let server = IrohServer::start(fixture.runtime.clone())
+    // Any free port: an installed service uses the usual one.
+    let server = IrohServer::start_with_default_port(fixture.runtime.clone(), 0)
         .await
         .unwrap()
         .unwrap();
