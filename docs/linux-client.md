@@ -2,7 +2,7 @@
 
 `client-gpui`, the application shared by macOS and Windows, also builds and runs on Linux. It uses GPUI's own Linux platform (`gpui_platform_linux` 0.3.0) with Wayland or X11 and draws through wgpu, normally on Vulkan.
 
-The main window, device list, pairing, connection management, independent terminals, remote video and audio work. The local Host panel starts an optional foreground Host for pairing and independent terminals. It keeps a separate identity under the client profile in Host/. Desktop sharing still requires explicit consent via the Host command line. When a StatusNotifierWatcher with an active tray host is available (for example KDE Plasma), DeskPane shows a system tray icon with open, status, disconnect (while a remote terminal is connected) and quit actions; closing the main window hides it to the tray while the icon is available, and restores or keeps it reachable if the tray disappears. Without a tray service, closing the main window quits the app and ends any terminals.
+The main window, device list, pairing, connection management, independent terminals, remote video and audio work. The **Remote access** page starts an optional Host for pairing, independent terminals and file transfer. On KDE Plasma with Wayland it can also share the desktop, keyboard and mouse with devices you allow, after KDE's own consent dialog. See [Sharing from the Application](linux-host.md#sharing-from-the-application). When a StatusNotifierWatcher with an active tray host is available (for example KDE Plasma), DeskPane shows a system tray icon with open, status, disconnect (while a remote terminal is connected) and quit actions; closing the main window hides it to the tray while the icon is available, and restores or keeps it reachable if the tray disappears. Without a tray service, closing the main window quits the app and ends any terminals.
 
 ## Video
 
@@ -60,7 +60,7 @@ GPUI is large. A debug build with its tests needs about 5 GB of disk. Point `CAR
 
 ## Running
 
-The Linux archive contains one executable. Use `./deskpane` for the GUI, `./deskpane --host --help` for Host options, or the compatible `./deskpane-host` symlink. Host selection happens before display initialization. The CLI uses the existing Host state directory by default, separate from the Host started in the GUI. Run only one Host on a given port and state directory.
+The Linux archive contains one executable. Use `./deskpane` for the GUI, `./deskpane --host --help` for Host options, or the compatible `./deskpane-host` symlink. Host selection happens before display initialization. The CLI and the Host started in the GUI use the same state directory by default. With `DESKPANE_PROFILE_DIR` the GUI uses `Host` in that profile instead. Run only one Host on a given port and state directory.
 
 Start it from the graphical session. To keep a trial apart from real pairings, give it its own profile:
 

@@ -199,6 +199,7 @@ async fn stale_ticket_recovers_through_discovery_and_refreshes_after_authenticat
         auth_token: "fixture".into(),
         gamepad_enabled: false,
         gamepad_revision: 0,
+        desktop_share: Default::default(),
         terminal_enabled: false,
         file_transfer_enabled: false,
         clipboard_enabled: false,

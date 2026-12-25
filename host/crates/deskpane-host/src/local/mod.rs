@@ -47,6 +47,42 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub file_transfers: usize,
     pub devices: Vec<Device>,
+    /// Only a Linux Host in the application reports this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_sharing: Option<DesktopSharing>,
+}
+
+/// Sharing the desktop through the consent of the Linux desktop portal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopSharing {
+    pub unavailable: Option<SharingUnavailable>,
+    /// A visitor waits for the local user to answer the desktop's own dialog.
+    /// Nothing is shared yet.
+    pub waiting: bool,
+    /// Why the last request ended without a desktop.
+    pub failed: Option<SharingFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SharingUnavailable {
+    GamingMode,
+    X11,
+    OtherDesktop,
+    Root,
+    /// Another Host shares on demand from the same state directory.
+    InUse,
+    /// Other users could change the state directory.
+    Storage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SharingFailure {
+    Denied,
+    TimedOut,
+    /// Python GI, GStreamer or FFmpeg is missing.
+    Components,
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +95,11 @@ pub struct Device {
     pub terminal: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_transfer: bool,
+    /// Linux only. Elsewhere pairing includes the desktop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_view: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_input: bool,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -66,6 +107,11 @@ fn is_zero(value: &usize) -> bool {
 }
 
 impl Device {
+    /// Video needs iroh. Devices paired over TLS alone have terminals only.
+    pub fn over_iroh(&self) -> bool {
+        self.id.starts_with(deskpane_iroh::PREFIX)
+    }
+
     /// Names come from the visitor and may repeat. This does not.
     pub fn short_id(&self) -> String {
         short_hex(self.id.trim_start_matches("iroh:"))
@@ -205,6 +251,20 @@ pub enum Request {
     DenyFileTransfer {
         id: String,
     },
+    AllowDesktopView {
+        id: String,
+    },
+    /// Also takes away keyboard and mouse.
+    DenyDesktopView {
+        id: String,
+    },
+    /// Also allows the view.
+    AllowDesktopInput {
+        id: String,
+    },
+    DenyDesktopInput {
+        id: String,
+    },
     /// Forgets a paired device and ends its sessions.
     Revoke {
         id: String,
@@ -226,12 +286,16 @@ impl Request {
             | Self::DenyGamepad { .. }
             | Self::DenyTerminal { .. }
             | Self::DenyFileTransfer { .. }
+            | Self::DenyDesktopView { .. }
+            | Self::DenyDesktopInput { .. }
             | Self::Revoke { .. } => Channel::Operator,
             Self::Approve { .. }
             | Self::Resume {}
             | Self::AllowGamepad { .. }
             | Self::AllowTerminal { .. }
-            | Self::AllowFileTransfer { .. } => Channel::Admin,
+            | Self::AllowFileTransfer { .. }
+            | Self::AllowDesktopView { .. }
+            | Self::AllowDesktopInput { .. } => Channel::Admin,
         }
     }
 }
@@ -347,6 +411,8 @@ mod tests {
                     gamepad: true,
                     terminal: true,
                     file_transfer: true,
+                    desktop_view: false,
+                    desktop_input: false,
                 };
                 MAX_DEVICES
             ],

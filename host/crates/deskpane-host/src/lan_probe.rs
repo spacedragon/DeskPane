@@ -95,6 +95,7 @@ async fn sender(conn: Connection) {
         paired_at_unix: 1,
         gamepad_enabled: false,
         gamepad_revision: 0,
+        desktop_share: Default::default(),
         terminal_enabled: false,
         file_transfer_enabled: false,
     });

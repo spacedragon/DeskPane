@@ -14,7 +14,9 @@ use std::time::Duration;
 use deskpane_host::display_driver::{Detection, Outcome, PINNED, fetch::Step};
 use parking_lot::Mutex;
 
-use deskpane_host::local::{Device, DisconnectTarget, Request, Snapshot};
+use deskpane_host::local::{
+    DesktopSharing, Device, DisconnectTarget, Request, SharingFailure, SharingUnavailable, Snapshot,
+};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
@@ -27,11 +29,16 @@ use gpui_kit::*;
 #[cfg(not(target_os = "linux"))]
 use crate::bridge::NativeBridge;
 use crate::model::display_driver::{self, Helper, Job};
-use crate::model::local_host::{HostOwner, Incoming, RoleRouter};
+use crate::model::local_host::{HostOwner, Incoming, RoleRouter, waiting};
 use crate::platform::local_host::{LocalHostControl, ServiceTask, Status};
 use crate::ui::theme::{format_duration_hms, status_dot, tokens};
 
 const POLL: Duration = Duration::from_millis(500);
+
+/// The system already tells the local user: Windows through the notice of the
+/// active tray, Linux through the indicator of its desktop portal. The banner
+/// stays, but no page or focus changes under their hands.
+const QUIET: bool = cfg!(any(windows, target_os = "linux"));
 
 /// Work that leaves the UI thread. UAC prompts can keep it waiting.
 #[derive(Clone)]
@@ -180,7 +187,7 @@ impl LocalHostPanel {
             HostOwner::Service(true) | HostOwner::Application(true)
         );
         let took_control = if running {
-            if cfg!(windows) {
+            if QUIET {
                 self.router.observe_quietly(status.snapshot.as_ref())
             } else {
                 self.router.observe(status.snapshot.as_ref())
@@ -189,8 +196,7 @@ impl LocalHostPanel {
             self.router = RoleRouter::default();
             false
         };
-        // Windows already has a single notice owned by the active tray.
-        if took_control && !cfg!(windows) {
+        if took_control && !QUIET {
             let name = status.snapshot.as_ref().and_then(|s| s.controller.clone());
             cx.emit(LocalHostEvent::Controlled(name.unwrap_or_default()));
         }
@@ -310,7 +316,7 @@ impl LocalHostPanel {
     // Capture what the user sees at render time. A refresh must never turn a
     // desktop button into a general disconnect, even on an older service.
     fn disconnect_action(snapshot: &Snapshot) -> Option<Action> {
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             snapshot.disconnect_target().map(Action::Disconnect)
         } else {
             Some(Action::plain(|_| Request::Disconnect {}))
@@ -412,7 +418,7 @@ impl LocalHostPanel {
                 tr::service_detail()
             }
             #[cfg(target_os = "linux")]
-            HostOwner::Application(_) => tr::terminal_only_host(),
+            HostOwner::Application(_) => tr::linux_host_detail(),
             #[cfg(not(target_os = "linux"))]
             HostOwner::Application(_) => {
                 tr::foreground_detail()
@@ -487,7 +493,8 @@ impl LocalHostPanel {
                     .gap(px(20.0))
                     .children(self.render_request(&s, cx))
                     .when(running, |page| {
-                        page.child(self.render_pairing(&s, cx))
+                        page.children(s.desktop_sharing.map(|sharing| sharing_card(&s, sharing)))
+                            .child(self.render_pairing(&s, cx))
                             .child(self.render_devices(&s, cx))
                     })
                     .children(self.render_gamepad_driver(cx))
@@ -700,11 +707,84 @@ impl LocalHostPanel {
                 s.devices
                     .iter()
                     .enumerate()
-                    .map(|(index, device)| self.render_device(index, device, cx)),
+                    .map(|(index, device)| {
+                        self.render_device(index, device, s.desktop_sharing, cx)
+                    }),
             )
     }
 
-    fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
+    /// Allowing asks first, taking away works at once and always.
+    fn desktop_buttons(
+        &self,
+        index: usize,
+        device: &Device,
+        sharing: DesktopSharing,
+        cx: &mut Context<Self>,
+    ) -> Vec<Button> {
+        let grantable = sharing.unavailable.is_none() && device.over_iroh();
+        let mut buttons = Vec::new();
+        for input in [false, true] {
+            let allowed = if input { device.desktop_input } else { device.desktop_view };
+            if !allowed && !grantable {
+                continue;
+            }
+            let (id, allow, deny): (_, _, fn(String) -> Request) = if input {
+                ("local-desktop-input", tr::allow_desktop_input(), |id| Request::DenyDesktopInput { id })
+            } else {
+                ("local-desktop-view", tr::allow_desktop_view(), |id| Request::DenyDesktopView { id })
+            };
+            let label = match (allowed, input) {
+                (false, _) => allow,
+                (true, false) => tr::deny_desktop_view(),
+                (true, true) => tr::deny_desktop_input(),
+            };
+            let device = device.clone();
+            buttons.push(
+                self.button((id, index), label, cx, move |this, cx| {
+                    let id = device.id.clone();
+                    if allowed {
+                        return this.run(Action::Request(deny, id), cx);
+                    }
+                    let (title, detail, request): (_, _, fn(String) -> Request) = if input {
+                        (
+                            tr::allow_desktop_input_question(&device.name, device.short_id()),
+                            tr::allow_desktop_input_detail(),
+                            |id| Request::AllowDesktopInput { id },
+                        )
+                    } else {
+                        (
+                            tr::allow_desktop_view_question(&device.name, device.short_id()),
+                            tr::allow_desktop_view_detail(),
+                            |id| Request::AllowDesktopView { id },
+                        )
+                    };
+                    this.ask(
+                        Confirm {
+                            title,
+                            detail: detail.into(),
+                            button: allow,
+                            danger: false,
+                            action: Action::Request(request, id),
+                        },
+                        cx,
+                    );
+                })
+                .disabled(self.busy),
+            );
+        }
+        buttons
+    }
+
+    fn render_device(
+        &self,
+        index: usize,
+        device: &Device,
+        sharing: Option<DesktopSharing>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let desktop = sharing
+            .map(|sharing| self.desktop_buttons(index, device, sharing, cx))
+            .unwrap_or_default();
         let gamepad = device.clone();
         let (terminal, files, revoke) = (device.clone(), device.clone(), device.clone());
         div()
@@ -729,6 +809,16 @@ impl LocalHostPanel {
                     )
                     .child(div().truncate().child(device.name.clone()))
                     .child(muted(device.short_id()))
+                    .when(sharing.is_some_and(|s| s.unavailable.is_none()) && !device.over_iroh(), |el| {
+                        el.child(muted(tr::desktop_needs_iroh()))
+                    })
+                    .when(device.desktop_view, |el| {
+                        el.child(muted(if device.desktop_input {
+                            tr::can_control_desktop()
+                        } else {
+                            tr::can_view_desktop()
+                        }))
+                    })
                     .when(device.terminal, |el| el.child(muted(tr::can_open_terminal())))
                     .when(device.file_transfer, |el| {
                         el.child(muted(tr::can_transfer_files()))
@@ -737,8 +827,10 @@ impl LocalHostPanel {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(8.0))
-                    .flex_shrink_0()
+                    .when(!cfg!(target_os = "linux"), |row| row.flex_shrink_0())
+                    .children(desktop)
                     .child(
                         self.button(
                             ("local-gamepad", index),
@@ -911,10 +1003,10 @@ impl LocalHostPanel {
     fn render_owner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "linux")]
         if let HostOwner::Application(running) = self.status.owner {
-            return card(tr::foreground_host())
+            return card(tr::how_it_runs())
                 .child(muted(tr::close_ends_sessions()))
                 .when(running, |card| card.child(
-                    self.button("local-close", tr::stop_host(), cx, |this, cx| {
+                    self.button("local-close", tr::stop_local_host(), cx, |this, cx| {
                         this.run(Action::StopApplication, cx)
                     }).disabled(self.busy)
                 ))
@@ -1254,7 +1346,9 @@ impl LocalHostPanel {
             return None;
         }
         let s = this.snapshot();
-        if incoming == Incoming::Idle {
+        let name = s.controller.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| tr::paired_device().into());
+        let waiting = waiting(&s);
+        if incoming == Incoming::Idle && !waiting {
             // A pending request expires. Show it wherever the user is.
             let (_, name) = s.pending.clone()?;
             return Some(
@@ -1265,8 +1359,8 @@ impl LocalHostPanel {
                 .into_any_element(),
             );
         }
-        let name = s.controller.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| tr::paired_device().into());
         let text = match incoming {
+            _ if waiting => tr::sharing_waiting(&name),
             Incoming::Controlled => {
                 tr::controlled_banner(&name, format_duration_hms(s.elapsed))
             }
@@ -1278,7 +1372,7 @@ impl LocalHostPanel {
         let (show, stop) = (panel.clone(), panel.clone());
         let disconnect = Self::disconnect_action(&s);
         Some(
-            banner(tokens::PRIMARY, text)
+            banner(if waiting { tokens::WARNING } else { tokens::PRIMARY }, text)
                 .when(incoming >= Incoming::Viewing, |bar| {
                     bar.child(Button::new("banner-show").label(tr::show()).xsmall().on_click(
                         move |_, _, cx| show.update(cx, |this, cx| this.show_visitor(cx)),
@@ -1389,6 +1483,40 @@ fn muted(text: impl Into<SharedString>) -> Div {
         .text_size(px(12.0))
         .text_color(rgb(tokens::MUTED_FG))
         .child(text.into())
+}
+
+/// Why the desktop cannot be shared, or what the local user has to do for it.
+fn sharing_card(s: &Snapshot, sharing: DesktopSharing) -> Div {
+    let state = match (sharing.unavailable, sharing.failed) {
+        (Some(reason), _) => match reason {
+            SharingUnavailable::GamingMode => tr::sharing_gaming_mode(),
+            SharingUnavailable::X11 => tr::sharing_x11(),
+            SharingUnavailable::OtherDesktop => tr::sharing_other_desktop(),
+            SharingUnavailable::Root => tr::sharing_root(),
+            SharingUnavailable::InUse => tr::sharing_in_use(),
+            SharingUnavailable::Storage => tr::sharing_storage(),
+        }
+        .to_owned(),
+        _ if s.iroh.is_none() => tr::sharing_without_iroh().into(),
+        _ if sharing.waiting => {
+            let name = s.controller.as_deref().filter(|name| !name.is_empty());
+            tr::sharing_waiting(name.unwrap_or(tr::paired_device()))
+        }
+        (_, Some(failure)) => match failure {
+            SharingFailure::Denied => tr::sharing_denied(),
+            SharingFailure::TimedOut => tr::sharing_timed_out(),
+            SharingFailure::Components => tr::sharing_components(),
+            SharingFailure::Other => tr::sharing_failed(),
+        }
+        .into(),
+        _ => tr::sharing_hint().into(),
+    };
+    card(tr::desktop_sharing())
+        .child(muted(state))
+        .when(
+            sharing.unavailable.is_some_and(|reason| reason != SharingUnavailable::Root),
+            |card| card.child(muted(tr::sharing_terminals_work())),
+        )
 }
 
 fn card(title: &'static str) -> Div {

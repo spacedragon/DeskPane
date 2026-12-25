@@ -56,6 +56,7 @@ impl Host {
             clipboard_enabled: false,
             gamepad_enabled: false,
             gamepad_revision: 0,
+            desktop_share: Default::default(),
             terminal_enabled: false,
             file_transfer_enabled: allowed,
             paired_at_unix: 1,

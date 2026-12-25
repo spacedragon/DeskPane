@@ -25,6 +25,9 @@ pub(crate) enum Withdrawal {
     Terminal(Credential),
     FileTransfer(Credential),
     DeviceClipboard(Credential),
+    /// Keyboard and mouse never outlast the view.
+    DesktopView(Credential),
+    DesktopInput(Credential),
     Control,
     Clipboard,
 }
@@ -80,6 +83,12 @@ impl Withdrawal {
             Self::DeviceClipboard(credential) => credential
                 .find(state)
                 .is_some_and(|c| std::mem::take(&mut c.clipboard_enabled)),
+            Self::DesktopView(credential) => credential.find(state).is_some_and(|c| {
+                std::mem::take(&mut c.desktop_share) != Default::default()
+            }),
+            Self::DesktopInput(credential) => credential
+                .find(state)
+                .is_some_and(|c| std::mem::take(&mut c.desktop_share.input)),
             Self::Control => std::mem::take(&mut state.control_enabled),
             Self::Clipboard => !std::mem::replace(&mut state.clipboard_blocked, true),
         }
@@ -91,7 +100,9 @@ impl Withdrawal {
             | Self::Gamepad(c)
             | Self::Terminal(c)
             | Self::FileTransfer(c)
-            | Self::DeviceClipboard(c) => Some(c),
+            | Self::DeviceClipboard(c)
+            | Self::DesktopView(c)
+            | Self::DesktopInput(c) => Some(c),
             Self::Control | Self::Clipboard => None,
         }
     }
@@ -269,6 +280,15 @@ impl HostRuntime {
                         .send(HostControlCommand::RevokeClient(old.client_id.clone()));
                 }
                 Some(new) => {
+                    // Less than this desktop session was granted. The device
+                    // can open it again with what is left.
+                    #[cfg(target_os = "linux")]
+                    if self.sharing_by_grant()
+                        && (old.desktop_share.view && !new.desktop_share.view
+                            || old.desktop_share.input && !new.desktop_share.input)
+                    {
+                        let _ = self.disable_linux_share(Some(&old.client_id), false);
+                    }
                     if new.terminal_enabled != old.terminal_enabled {
                         if !new.terminal_enabled {
                             self.terminals.close_client(&old.client_id);
@@ -396,6 +416,7 @@ mod tests {
                 clipboard_enabled: false,
                 gamepad_enabled: true,
                 gamepad_revision: 0,
+                desktop_share: Default::default(),
                 terminal_enabled: false,
                 file_transfer_enabled: false,
                 paired_at_unix: 1,

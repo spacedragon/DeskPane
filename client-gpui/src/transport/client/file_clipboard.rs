@@ -90,6 +90,7 @@ async fn exercise(managed: bool) {
         file_transfer_enabled: true,
         gamepad_enabled: false,
         gamepad_revision: 0,
+        desktop_share: Default::default(),
         terminal_enabled: false,
         paired_at_unix: 1,
     });

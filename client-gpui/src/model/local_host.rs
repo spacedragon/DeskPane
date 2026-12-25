@@ -21,7 +21,9 @@ pub enum Incoming {
 
 impl Incoming {
     pub fn of(snapshot: &Snapshot) -> Self {
-        match (&snapshot.controller, snapshot.viewing) {
+        // Whoever waits for the consent of the local user sees nothing yet.
+        let visitor = snapshot.controller.as_ref().filter(|_| !waiting(snapshot));
+        match (visitor, snapshot.viewing) {
             (Some(_), false) => Self::Controlled,
             (Some(_), true) => Self::Viewing,
             (None, _) if snapshot.terminals > 0 => Self::Terminals,
@@ -37,6 +39,11 @@ impl Incoming {
             Self::Controlled => Some(tr::being_controlled()),
         }
     }
+}
+
+/// A visitor waits for the local user to answer the portal's own dialog.
+pub fn waiting(snapshot: &Snapshot) -> bool {
+    snapshot.desktop_sharing.is_some_and(|s| s.waiting)
 }
 
 /// Missed samples tolerated before a session is considered over. One slow
@@ -249,6 +256,50 @@ mod tests {
         // Control given back: stay until the visitor leaves or the user does.
         r.observe(Some(&session("a", 4, true)));
         assert!(r.shows_host());
+    }
+
+    #[test]
+    fn waiting_for_consent_is_not_a_visit_yet() {
+        use deskpane_host::local::DesktopSharing;
+        let mut r = RoleRouter::default();
+        let asking = |terminals| Snapshot {
+            terminals,
+            desktop_sharing: Some(DesktopSharing {
+                waiting: true,
+                ..Default::default()
+            }),
+            ..session("a", 0, true)
+        };
+        r.observe_quietly(Some(&asking(0)));
+        assert_eq!(r.incoming(), Incoming::Idle);
+        r.observe_quietly(Some(&asking(1)));
+        assert_eq!(r.incoming(), Incoming::Terminals);
+        r.reopen();
+        assert!(!r.shows_host(), "there is nothing to show yet");
+        r.observe_quietly(Some(&session("a", 3, true)));
+        assert_eq!(r.incoming(), Incoming::Viewing);
+        r.observe_quietly(Some(&session("a", 4, false)));
+        assert_eq!(r.incoming(), Incoming::Controlled);
+    }
+
+    #[test]
+    fn desktop_grants_exist_only_for_the_host_in_the_application() {
+        let id = "iroh:a".to_string();
+        let grants = [
+            Request::AllowDesktopView { id: id.clone() },
+            Request::AllowDesktopInput { id: id.clone() },
+        ];
+        let reductions = [
+            Request::DenyDesktopView { id: id.clone() },
+            Request::DenyDesktopInput { id },
+        ];
+        for request in grants.iter().chain(&reductions) {
+            assert_eq!(route(HostOwner::Application(true), request), Route::Direct);
+            assert_eq!(route(HostOwner::Application(false), request), Route::Refuse);
+        }
+        for request in &grants {
+            assert_eq!(route(HostOwner::Service(true), request), Route::Refuse);
+        }
     }
 
     #[test]

@@ -176,6 +176,7 @@ impl Visit {
             clipboard_enabled: false,
             gamepad_enabled: true,
             gamepad_revision: 0,
+            desktop_share: Default::default(),
             terminal_enabled: false,
             file_transfer_enabled: false,
             paired_at_unix: 1,

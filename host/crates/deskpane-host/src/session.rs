@@ -118,6 +118,7 @@ mod control_notice_tests {
                 clipboard_enabled: false,
                 gamepad_enabled: false,
                 gamepad_revision: 0,
+                desktop_share: Default::default(),
                 terminal_enabled: false,
                 file_transfer_enabled: false,
                 paired_at_unix: 1,
@@ -311,6 +312,9 @@ pub struct HostRuntime {
     pub(crate) linux_share: Option<Arc<crate::linux::Portal>>,
     #[cfg(target_os = "linux")]
     pub(crate) on_demand: Option<crate::linux::OnDemand>,
+    /// Why the application's own Host offers no desktop here.
+    #[cfg(target_os = "linux")]
+    pub(crate) sharing_unavailable: Option<crate::local::SharingUnavailable>,
     #[cfg(target_os = "linux")]
     pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,
@@ -365,6 +369,8 @@ impl HostRuntime {
             linux_share: None,
             #[cfg(target_os = "linux")]
             on_demand: None,
+            #[cfg(target_os = "linux")]
+            sharing_unavailable: None,
             #[cfg(target_os = "linux")]
             pairing_lock: None,
             terminals: crate::terminal::TerminalRegistry::new(Duration::from_millis(
@@ -478,6 +484,61 @@ impl HostRuntime {
             });
         }
         self.withdraw(&mut st, withdrawal).map(|()| true)
+    }
+
+    /// Whether a device may see the desktop of a Linux Host. Taking this away
+    /// takes away control as well. Returns whether the device is paired.
+    pub async fn set_desktop_view_enabled(
+        &self,
+        client_id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        self.set_desktop_share(client_id, enabled, false).await
+    }
+
+    /// Whether a device may also use keyboard and mouse. Includes the view.
+    pub async fn set_desktop_input_enabled(
+        &self,
+        client_id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        self.set_desktop_share(client_id, enabled, true).await
+    }
+
+    async fn set_desktop_share(
+        &self,
+        client_id: &str,
+        enabled: bool,
+        input: bool,
+    ) -> Result<bool, String> {
+        if enabled && !client_id.starts_with(deskpane_iroh::PREFIX) {
+            return Err("the desktop needs a device that was paired over iroh".into());
+        }
+        let mut st = self.state.lock().await;
+        let refreshed = self.refresh_state(&mut st);
+        let Some(device) = Credential::of(&st, client_id) else {
+            return refreshed.map(|()| false);
+        };
+        if !enabled {
+            let withdrawal = if input {
+                Withdrawal::DesktopInput(device)
+            } else {
+                Withdrawal::DesktopView(device)
+            };
+            return self.withdraw(&mut st, withdrawal).map(|()| true);
+        }
+        let view = self.grant(&mut st, Withdrawal::DesktopView(device.clone()), |latest| {
+            device.find(latest).map(|c| c.desktop_share.view = true)
+        })?;
+        if !view || !input {
+            return Ok(view);
+        }
+        self.grant(&mut st, Withdrawal::DesktopInput(device.clone()), |latest| {
+            device
+                .find(latest)
+                .filter(|c| c.desktop_share.view)
+                .map(|c| c.desktop_share.input = true)
+        })
     }
 
     /// Clipboard sharing of one device, as chosen by the holder of this
@@ -659,7 +720,7 @@ impl HostRuntime {
 }
 
 /// Whether the credential of this connection is still the paired one.
-fn paired<'a>(
+pub(crate) fn paired<'a>(
     state: &'a mut HostState,
     hello: &deskpane_protocol::Hello,
 ) -> Option<&'a mut PairedClient> {
@@ -1049,6 +1110,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             clipboard_enabled: false,
             gamepad_enabled: false,
             gamepad_revision: 0,
+            desktop_share: Default::default(),
             terminal_enabled: false,
             file_transfer_enabled: false,
             paired_at_unix: now_unix_secs(),
@@ -1116,20 +1178,22 @@ async fn handle_control_session<S>(
         let mut st = runtime.state.lock().await;
         let refreshed = runtime.refresh_state(&mut st);
         let client_flags =
-            paired(&mut st, &hello).map(|c| (c.clipboard_enabled, c.file_transfer_enabled));
+            paired(&mut st, &hello)
+                .map(|c| (c.clipboard_enabled, c.file_transfer_enabled, c.desktop_share));
         match (refreshed, client_flags) {
             (Err(e), _) => {
                 tracing::warn!("cannot read the saved pairings: {e}");
                 Err("deskpane:pairing_verification_failed")
             }
             (Ok(()), None) => Err("deskpane:invalid_token"),
-            (Ok(()), Some((clipboard_enabled, file_transfer_enabled))) => Ok((
+            (Ok(()), Some((clipboard_enabled, file_transfer_enabled, desktop_share))) => Ok((
                 runtime.control_tx.subscribe(),
                 st.host_id.clone(),
                 st.host_name.clone(),
                 st.control_enabled,
                 clipboard_enabled,
                 file_transfer_enabled,
+                desktop_share,
                 st.selected_display_id.clone(),
             )),
         }
@@ -1141,6 +1205,7 @@ async fn handle_control_session<S>(
         mut host_control_enabled,
         mut clipboard_enabled,
         mut file_transfer_enabled,
+        _desktop_share,
         preferred_display_id,
     ) = match verified {
         Ok(verified) => verified,
@@ -1199,7 +1264,7 @@ async fn handle_control_session<S>(
         return;
     }
 
-    // Local portal policy is scoped to one paired iroh identity.
+    // Local portal policy is scoped to a paired iroh identity.
     // Independent PTYs have already branched off under their own policy.
     #[cfg(target_os = "linux")]
     if (runtime.linux_share.is_some() || runtime.on_demand.is_some())
@@ -1212,7 +1277,7 @@ async fn handle_control_session<S>(
             || runtime
                 .on_demand
                 .as_ref()
-                .is_some_and(|p| !p.allows(&hello)))
+                .is_some_and(|p| !p.allows(&hello, _desktop_share)))
     {
         let _ = write_message(
             stream,

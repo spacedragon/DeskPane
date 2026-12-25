@@ -77,6 +77,28 @@ fn sharing_is_restricted_to_kde_wayland_desktop_mode() {
     assert!(!desktop_mode("KDE", "wayland-0", "x11", false));
 }
 
+#[test]
+fn an_unsupported_session_is_named() {
+    use SharingUnavailable::*;
+    for (desktop, wayland, session, gamescope, expected) in [
+        ("KDE", "wayland-0", "wayland", false, Ok(())),
+        ("gamescope", "gamescope-0", "wayland", false, Err(GamingMode)),
+        ("KDE", "wayland-0", "wayland", true, Err(GamingMode)),
+        ("", ":0", "x11", true, Err(GamingMode)),
+        ("KDE", "", "x11", false, Err(X11)),
+        ("GNOME", "", "x11", false, Err(X11)),
+        ("GNOME", "wayland-0", "wayland", false, Err(OtherDesktop)),
+        ("", "", "", false, Err(OtherDesktop)),
+        ("", "", "tty", false, Err(OtherDesktop)),
+    ] {
+        assert_eq!(
+            session_support(desktop, wayland, session, gamescope),
+            expected,
+            "{desktop} {wayland} {session} {gamescope}"
+        );
+    }
+}
+
 fn fixture(id: &str) -> (tempfile::TempDir, HostRuntime) {
     let dir = tempfile::tempdir().unwrap();
     let store = HostStore::new(dir.path()).unwrap();
@@ -89,6 +111,7 @@ fn fixture(id: &str) -> (tempfile::TempDir, HostRuntime) {
         clipboard_enabled: false,
         gamepad_enabled: false,
         gamepad_revision: 0,
+        desktop_share: Default::default(),
         terminal_enabled: false,
         file_transfer_enabled: false,
     });
@@ -148,14 +171,32 @@ async fn synthetic_portal_media_over_local_quic() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Python GI, GStreamer test sources and FFmpeg libx264"]
 async fn on_demand_reconnects_show_a_first_picture_each_time() {
-    tokio::time::timeout(Duration::from_secs(40), on_demand_roundtrip())
+    // The second connection does not ask for the desktop.
+    let steps = [(0, true, true), (0, false, false), (0, true, true)];
+    tokio::time::timeout(Duration::from_secs(40), on_demand_roundtrip(false, &steps))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Python GI, GStreamer test sources and FFmpeg libx264"]
+async fn granted_devices_take_turns() {
+    // The second device is refused until it has a grant.
+    let steps = [
+        (0, true, true),
+        (1, true, false),
+        (1, true, true),
+        (0, true, true),
+    ];
+    tokio::time::timeout(Duration::from_secs(50), on_demand_roundtrip(true, &steps))
         .await
         .unwrap();
 }
 
 // One explicit request per connection, each with its own helper. The first
 // picture must arrive intact and the same chain must continue after it.
-async fn on_demand_roundtrip() {
+// Every step names the device, whether it asks for the desktop and gets it.
+async fn on_demand_roundtrip(by_grant: bool, steps: &[(usize, bool, bool)]) {
     let endpoint = || {
         Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
@@ -168,12 +209,24 @@ async fn on_demand_roundtrip() {
         .bind()
         .await
         .unwrap();
-    let client = endpoint().bind().await.unwrap();
-    let id = device_id(client.id());
-    let (_dir, mut rt) = fixture(&id);
+    let clients = [
+        endpoint().bind().await.unwrap(),
+        endpoint().bind().await.unwrap(),
+    ];
+    let ids = clients.each_ref().map(|client| device_id(client.id()));
+    let (_dir, mut rt) = fixture(&ids[0]);
+    let state = rt.state.get_mut();
+    state.paired_clients.push(PairedClient {
+        client_id: ids[1].clone(),
+        ..state.paired_clients[0].clone()
+    });
     rt.store.save_state(rt.state.get_mut()).unwrap();
     deskpane_iroh::load_secret(&rt.store.dir().join("host_iroh.key")).unwrap();
-    let mut policy = OnDemand::new(&rt.store, rt.state.get_mut(), &id, false, false).unwrap();
+    let mut policy = if by_grant {
+        OnDemand::for_granted(&rt.store).unwrap()
+    } else {
+        OnDemand::new(&rt.store, rt.state.get_mut(), &ids[0], false, false).unwrap()
+    };
     policy.helper = || {
         let mut cmd = helper();
         cmd.env_clear().env("PATH", "/usr/bin").arg("synthetic");
@@ -187,7 +240,11 @@ async fn on_demand_roundtrip() {
             .find(|a| a.ip().is_loopback())
             .unwrap(),
     );
-    for explicit in [true, false, true] {
+    for &(device, explicit, served) in steps {
+        let (client, id) = (&clients[device], &ids[device]);
+        if by_grant && served {
+            assert!(rt.set_desktop_view_enabled(id, true).await.unwrap());
+        }
         let (runtime, server) = (rt.clone(), host.clone());
         let task = tokio::spawn(async move {
             let connection = server.accept().await.unwrap().await.unwrap();
@@ -224,7 +281,7 @@ async fn on_demand_roundtrip() {
                 body => break body,
             }
         };
-        if !explicit {
+        if !served {
             assert!(matches!(reply, MessageBody::Error(e) if e.fatal));
             assert!(rt.on_demand.as_ref().unwrap().current().is_none());
             conn.close(0u32.into(), b"done");
@@ -274,7 +331,9 @@ async fn on_demand_roundtrip() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
-    client.close().await;
+    for client in clients {
+        client.close().await;
+    }
     host.close().await;
 }
 

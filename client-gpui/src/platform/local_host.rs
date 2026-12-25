@@ -325,6 +325,13 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
     } else {
         ([0, 0, 0, 0], deskpane_iroh::DEFAULT_QUIC_PORT).into()
     };
+    #[cfg(target_os = "linux")]
+    let dir = host_dir(
+        LocalHostControl::isolated().then(super::profile_dir),
+        std::env::var_os("DESKPANE_STATE_DIR").map(Into::into),
+        deskpane_host::config::HostStore::default_state_dir(),
+    )?;
+    #[cfg(not(target_os = "linux"))]
     let dir = super::profile_dir().join("Host");
     if mock() {
         return ForegroundHost::start(ForegroundOptions {
@@ -357,8 +364,8 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
     }
     #[cfg(target_os = "linux")]
     {
-        // Pairing and PTYs only. Desktop sharing still requires explicit
-        // per-device consent through the Host CLI and the desktop portal.
+        // Pairing alone never includes the desktop. It takes a local grant for
+        // the device and then the consent of the desktop portal.
         ForegroundHost::start(ForegroundOptions {
             dir,
             listen,
@@ -367,12 +374,117 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
             ordinary: || true,
             configure: Box::new(move |runtime| {
                 runtime.panel_closed = Some(closed);
-                runtime.terminal_only = true;
+                runtime.enable_desktop_sharing();
             }),
+        })
+        .map_err(|error| {
+            // The Host reports only text. Look again for the common reason.
+            match std::net::TcpListener::bind(listen) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    io::Error::new(e.kind(), tr::another_host_runs())
+                }
+                _ => error,
+            }
         })
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Where the identity and the pairings of this computer are. The Host started
+/// from a terminal uses `root`, earlier versions of the application used `Host`
+/// below it. Devices that are already paired must find the same Host again.
+#[cfg(target_os = "linux")]
+fn host_dir(
+    isolated: Option<std::path::PathBuf>,
+    chosen: Option<std::path::PathBuf>,
+    root: std::path::PathBuf,
+) -> io::Result<std::path::PathBuf> {
+    use deskpane_host::config::HostStore;
+    if let Some(profile) = isolated {
+        return Ok(profile.join("Host"));
+    }
+    if let Some(dir) = chosen {
+        return Ok(dir);
+    }
+    // An unreadable state is an error, never a reason for a new identity.
+    let paired = |dir: &std::path::Path| {
+        HostStore::has_pairings(dir)
+            .map_err(|e| io::Error::other(tr::host_state_unreadable(dir.display(), e)))
+    };
+    let earlier = root.join("Host");
+    Ok(if !paired(&root)? && paired(&earlier)? {
+        earlier
+    } else {
+        root
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use deskpane_host::config::{HostState, HostStore, PairedClient};
+    use std::path::Path;
+
+    fn pair(dir: &Path) {
+        let mut state = HostState::default();
+        state.paired_clients.push(PairedClient {
+            client_id: "iroh:a".into(),
+            client_name: "fixture".into(),
+            auth_token: "test".into(),
+            clipboard_enabled: false,
+            gamepad_enabled: false,
+            gamepad_revision: 0,
+            desktop_share: Default::default(),
+            terminal_enabled: false,
+            file_transfer_enabled: false,
+            paired_at_unix: 1,
+        });
+        HostStore::new(dir).unwrap().save_state(&state).unwrap();
+    }
+
+    #[test]
+    fn paired_devices_find_the_same_host_again() {
+        for (at_root, earlier, expected) in [
+            (true, false, ""),
+            (false, true, "Host"),
+            (true, true, ""),
+            (false, false, ""),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(".deskpane");
+            if at_root {
+                pair(&root);
+            }
+            if earlier {
+                pair(&root.join("Host"));
+            }
+            let dir = host_dir(None, None, root.clone()).unwrap();
+            assert_eq!(dir, root.join(expected), "{at_root} {earlier}");
+            assert_eq!(root.exists(), at_root || earlier, "looking creates nothing");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_state_never_starts_another_identity() {
+        for broken in ["", "Host"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(broken);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("host_state.json"), "{").unwrap();
+            assert!(host_dir(None, None, root.path().into()).is_err());
+            // Unless the directory was chosen, which leaves nothing to guess.
+            let profile = Some("/profile".into());
+            assert_eq!(
+                host_dir(profile, Some("/state".into()), root.path().into()).unwrap(),
+                Path::new("/profile/Host")
+            );
+            assert_eq!(
+                host_dir(None, Some("/state".into()), root.path().into()).unwrap(),
+                Path::new("/state")
+            );
+        }
+    }
 }
 
 #[cfg(all(test, windows))]

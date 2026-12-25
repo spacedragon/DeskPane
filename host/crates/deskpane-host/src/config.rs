@@ -37,7 +37,20 @@ pub struct PairedClient {
     /// by a running Host and ends the session that had the old one.
     #[serde(default)]
     pub gamepad_revision: u64,
+    /// Linux only. Pairing alone never includes the desktop there.
+    #[serde(default)]
+    pub desktop_share: DesktopShare,
     pub paired_at_unix: u64,
+}
+
+/// What a device may do with the desktop of a Linux Host. It belongs to the
+/// pairing, so pairing again starts without it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopShare {
+    pub view: bool,
+    /// Never set without `view`.
+    pub input: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +227,16 @@ impl HostStore {
         fs::metadata(self.state_path()).ok()?.modified().ok()
     }
 
+    /// Whether a device has paired with the identity in `dir`. Creates nothing.
+    /// A state that cannot be read is an error, never a reason to start over.
+    pub fn has_pairings(dir: &Path) -> Result<bool, ConfigError> {
+        match (Self { dir: dir.into() }).read_state() {
+            Ok(state) => Ok(!state.paired_clients.is_empty()),
+            Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Never creates the state, unlike `load_state`.
     #[cfg(target_os = "linux")]
     pub(crate) fn read_current(&self) -> Result<HostState, ConfigError> {
@@ -327,6 +350,31 @@ fn parse_single_cert_der(pem: &str) -> Result<Vec<u8>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_pairings_load_without_the_desktop_and_are_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host_state.json");
+        assert!(!HostStore::has_pairings(dir.path()).unwrap());
+        assert!(!path.exists());
+        let mut state = serde_json::to_value(HostState::default()).unwrap();
+        fs::write(&path, state.to_string()).unwrap();
+        assert!(!HostStore::has_pairings(dir.path()).unwrap());
+        state["paired_clients"] = serde_json::json!([{
+            "client_id": "iroh:a",
+            "client_name": "fixture",
+            "auth_token": "test",
+            "clipboard_enabled": false,
+            "paired_at_unix": 1,
+        }]);
+        fs::write(&path, state.to_string()).unwrap();
+        assert!(HostStore::has_pairings(dir.path()).unwrap());
+        let store = HostStore::new(dir.path()).unwrap();
+        let saved = store.load_state().unwrap().paired_clients;
+        assert_eq!(saved[0].desktop_share, DesktopShare::default());
+        fs::write(&path, "{").unwrap();
+        assert!(HostStore::has_pairings(dir.path()).is_err());
+    }
 
     #[test]
     fn a_released_lock_is_free_while_a_child_still_shares_the_file() {

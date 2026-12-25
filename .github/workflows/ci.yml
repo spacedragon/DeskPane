@@ -205,6 +205,36 @@ jobs:
           cargo build --locked --release --bins -p deskpane-host
           target/release/deskpane-host.exe --version
 
+  # The portal grants, their consent records and the state lock exist only here.
+  linux-host:
+    name: Linux (Rust Host)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Rust clippy
+        working-directory: host
+        run: cargo clippy --locked -p deskpane-host --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: host
+        run: cargo test --locked -p deskpane-host --lib
+
   client:
     name: Shared client (${{ matrix.name }})
     runs-on: ${{ matrix.os }}

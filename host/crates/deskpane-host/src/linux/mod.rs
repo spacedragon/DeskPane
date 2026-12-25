@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::audio_stream::{AudioStreamProducerHandle, AudioStreamProvider};
 use crate::desktop::DesktopBackend;
+use crate::local::{DesktopSharing, SharingUnavailable};
 use crate::session::HostRuntime;
 use crate::video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider};
 
@@ -90,9 +91,37 @@ impl HostRuntime {
     ) -> Result<(), String> {
         self.check_share(client)?;
         let mut policy = OnDemand::new(&self.store, self.state.get_mut(), client, input, audio)?;
-        policy.clipboard = clipboard;
+        policy.allow_clipboard(clipboard);
         self.on_demand = Some(policy);
         Ok(())
+    }
+
+    /// For the application's own Host. Every paired device needs a grant from
+    /// the local user and the portal's consent on top. Where the desktop cannot
+    /// be shared, terminals and files still work and the status says why.
+    pub fn enable_desktop_sharing(&mut self) {
+        match environment().and_then(|()| OnDemand::for_granted(&self.store)) {
+            Ok(policy) => self.on_demand = Some(policy),
+            Err(reason) => {
+                self.terminal_only = true;
+                self.sharing_unavailable = Some(reason);
+            }
+        }
+    }
+
+    /// The command line selects its device without these grants.
+    pub(crate) fn sharing_by_grant(&self) -> bool {
+        self.on_demand.as_ref().is_some_and(OnDemand::by_grant)
+    }
+
+    pub(crate) fn desktop_sharing(&self) -> Option<DesktopSharing> {
+        match &self.on_demand {
+            Some(policy) => Some(policy.status()),
+            None => self.sharing_unavailable.map(|reason| DesktopSharing {
+                unavailable: Some(reason),
+                ..Default::default()
+            }),
+        }
     }
 
     fn check_share(&mut self, client: &str) -> Result<(), String> {
@@ -108,21 +137,13 @@ impl HostRuntime {
         if self.on_demand.is_some()
             || self.desktop.simulated()
             || self.linux_share.is_some()
-            || unsafe { libc::geteuid() } == 0
         {
             return Err("portal sharing requires a fresh, non-simulated ordinary-user Host".into());
         }
-        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-        let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
-        if !desktop_mode(
-            &desktop,
-            &wayland,
-            &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
-            std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some(),
-        ) {
-            return Err("sharing requires a KDE Wayland Desktop Mode session. Gaming Mode and headless sessions are unsupported".into());
-        }
-        Ok(())
+        environment().map_err(|reason| match reason {
+            SharingUnavailable::Root => "portal sharing requires a fresh, non-simulated ordinary-user Host".into(),
+            _ => "sharing requires a KDE Wayland Desktop Mode session. Gaming Mode and headless sessions are unsupported".into(),
+        })
     }
 
     fn install_share(&mut self, portal: Arc<Portal>) {
@@ -143,6 +164,41 @@ impl HostRuntime {
                 share.close();
             }
         }
+    }
+}
+
+/// Whether this process runs where the portal backend is supported. The
+/// session of a process never changes.
+fn environment() -> Result<(), SharingUnavailable> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Err(SharingUnavailable::Root);
+    }
+    let var = |name| std::env::var(name).unwrap_or_default();
+    session_support(
+        &var("XDG_CURRENT_DESKTOP"),
+        &var("WAYLAND_DISPLAY"),
+        &var("XDG_SESSION_TYPE"),
+        std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some(),
+    )
+}
+
+fn session_support(
+    desktop: &str,
+    wayland: &str,
+    session: &str,
+    gamescope: bool,
+) -> Result<(), SharingUnavailable> {
+    if desktop_mode(desktop, wayland, session, gamescope) {
+        Ok(())
+    } else if gamescope
+        || desktop.to_ascii_lowercase().contains("gamescope")
+        || wayland.starts_with("gamescope")
+    {
+        Err(SharingUnavailable::GamingMode)
+    } else if session == "x11" {
+        Err(SharingUnavailable::X11)
+    } else {
+        Err(SharingUnavailable::OtherDesktop)
     }
 }
 

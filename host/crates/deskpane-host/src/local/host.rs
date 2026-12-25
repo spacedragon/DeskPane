@@ -226,6 +226,29 @@ impl LocalHost {
                     return Err(denied());
                 }
             }
+            // Elsewhere pairing includes the desktop, so there is no such grant.
+            #[cfg(target_os = "linux")]
+            Request::AllowDesktopView { ref id } | Request::DenyDesktopView { ref id } => {
+                let allow = matches!(req, Request::AllowDesktopView { .. });
+                if !rt
+                    .set_desktop_view_enabled(id, allow)
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    return Err(denied());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Request::AllowDesktopInput { ref id } | Request::DenyDesktopInput { ref id } => {
+                let allow = matches!(req, Request::AllowDesktopInput { .. });
+                if !rt
+                    .set_desktop_input_enabled(id, allow)
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    return Err(denied());
+                }
+            }
             Request::Revoke { ref id } => {
                 if !rt.revoke_client(id).await.map_err(io::Error::other)? {
                     return Err(denied());
@@ -268,6 +291,8 @@ impl LocalHost {
                     gamepad: c.gamepad_enabled,
                     terminal: c.terminal_enabled,
                     file_transfer: c.file_transfer_enabled,
+                    desktop_view: c.desktop_share.view,
+                    desktop_input: c.desktop_share.input,
                 })
                 .collect();
             (label(&st.host_name), controller, devices)
@@ -308,6 +333,10 @@ impl LocalHost {
             terminals: rt.terminals.running_count(),
             file_transfers: rt.file_transfers.active_count(),
             devices,
+            #[cfg(target_os = "linux")]
+            desktop_sharing: rt.desktop_sharing(),
+            #[cfg(not(target_os = "linux"))]
+            desktop_sharing: None,
         })
     }
 

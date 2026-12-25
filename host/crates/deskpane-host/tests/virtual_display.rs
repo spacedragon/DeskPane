@@ -42,6 +42,7 @@ fn host_with_grace(grace: Duration) -> Host {
         file_transfer_enabled: false,
         gamepad_enabled: false,
         gamepad_revision: 0,
+        desktop_share: Default::default(),
         paired_at_unix: 1,
     });
     store.save_state(&state).unwrap();

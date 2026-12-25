@@ -2952,22 +2952,126 @@ message!(language_save_failed,
     "Couldn’t save the language setting",
     "无法保存语言设置",
     "無法儲存語言設定");
-message!(terminal_only_host,
-    "Terminal access only. Desktop sharing requires the Host CLI.",
-    "仅提供终端。请通过主机的命令行界面共享桌面。",
-    "僅提供終端機。請透過主機的命令列介面分享桌面。");
-message!(foreground_host,
-    "Foreground Host",
-    "前台主机",
-    "前景主機");
+message!(desktop_sharing,
+    "Desktop sharing",
+    "共享桌面",
+    "分享桌面");
+message!(linux_host_detail,
+    "Runs with your user rights · Stops when you quit DeskPane",
+    "以当前用户权限运行 · 退出 DeskPane 即停止",
+    "以目前使用者權限執行 · 結束 DeskPane 即停止");
+message!(sharing_hint,
+    "Allow a device below to see the screen or use keyboard and mouse. When it first connects, KDE asks which screen to share.",
+    "在下方允许设备看屏幕或使用键鼠。设备第一次连接时，KDE 会询问共享哪个屏幕。",
+    "在下方允許裝置看螢幕或使用鍵盤和滑鼠。裝置第一次連線時，KDE 會詢問要分享哪個螢幕。");
+message!(sharing_waiting(name: Display),
+    "{name} is waiting to open the desktop. Answer the KDE window on this computer.",
+    "{name} 正在等待进入桌面，请在本机的 KDE 窗口中选择。",
+    "{name} 正在等待進入桌面，請在本機的 KDE 視窗中選擇。");
+message!(sharing_denied,
+    "The last request was declined or closed in KDE. Connect again to be asked once more.",
+    "上次请求已在 KDE 中被拒绝或关闭。重新连接会再次询问。",
+    "上次要求已在 KDE 中遭拒絕或關閉。重新連線會再次詢問。");
+message!(sharing_timed_out,
+    "Nobody answered the KDE window in time. Connect again to be asked once more.",
+    "KDE 窗口超时无人确认。重新连接会再次询问。",
+    "KDE 視窗逾時無人確認。重新連線會再次詢問。");
+message!(sharing_components,
+    "The screen could not be captured. Install Python GObject, the GStreamer PipeWire plugin and FFmpeg.",
+    "无法采集屏幕。请安装 Python GObject、GStreamer 的 PipeWire 插件和 FFmpeg。",
+    "無法擷取螢幕。請安裝 Python GObject、GStreamer 的 PipeWire 外掛程式和 FFmpeg。");
+message!(sharing_failed,
+    "The last attempt to share the desktop failed. Connect again to retry.",
+    "上次共享桌面失败，请重新连接重试。",
+    "上次分享桌面失敗，請重新連線再試。");
+message!(sharing_gaming_mode,
+    "The desktop cannot be shared in Gaming Mode. Switch to Desktop Mode and start DeskPane there.",
+    "游戏模式下不能共享桌面。请切换到桌面模式，并在那里启动 DeskPane。",
+    "遊戲模式下無法分享桌面。請切換到桌面模式，並在那裡啟動 DeskPane。");
+message!(sharing_x11,
+    "The desktop cannot be shared in an X11 session. Sign in to a KDE Plasma session on Wayland.",
+    "X11 会话不能共享桌面。请登录 KDE Plasma 的 Wayland 会话。",
+    "X11 工作階段無法分享桌面。請登入 KDE Plasma 的 Wayland 工作階段。");
+message!(sharing_other_desktop,
+    "The desktop can only be shared from a KDE Plasma session on Wayland.",
+    "只有 KDE Plasma 的 Wayland 会话可以共享桌面。",
+    "只有 KDE Plasma 的 Wayland 工作階段可以分享桌面。");
+message!(sharing_root,
+    "The desktop cannot be shared as root. Start DeskPane as an ordinary user.",
+    "不能以 root 身份共享桌面。请以普通用户启动 DeskPane。",
+    "無法以 root 身分分享桌面。請以一般使用者啟動 DeskPane。");
+message!(sharing_in_use,
+    "Another DeskPane Host already shares this desktop. Quit it, then stop and start remote access here.",
+    "另一个 DeskPane 主机正在共享此桌面。请先退出它，再在这里停止并重新开启本机被控。",
+    "另一個 DeskPane 主機正在分享此桌面。請先結束它，再於此處停止並重新開啟本機受控。");
+message!(sharing_storage,
+    "The state folder cannot be used safely. It must belong to you, and only you may write to it.",
+    "状态目录不安全，无法使用。它必须属于当前用户，并且只允许当前用户写入。",
+    "狀態資料夾不安全，無法使用。它必須屬於目前使用者，且只允許目前使用者寫入。");
+message!(sharing_without_iroh,
+    "The iroh connection did not start, so the desktop cannot be shared. Check the log, then stop and start remote access.",
+    "iroh 连接没有启动，不能共享桌面。请检查日志，然后停止并重新开启本机被控。",
+    "iroh 連線沒有啟動，無法分享桌面。請檢查記錄檔，然後停止並重新開啟本機受控。");
+message!(sharing_terminals_work,
+    "Terminals and file transfer still work.",
+    "终端和文件传输仍可使用。",
+    "終端機和檔案傳輸仍可使用。");
+message!(can_view_desktop,
+    "May view the screen",
+    "可看屏幕",
+    "可看螢幕");
+message!(can_control_desktop,
+    "May view and control",
+    "可看屏幕和使用键鼠",
+    "可看螢幕和使用鍵鼠");
+message!(desktop_needs_iroh,
+    "Pair again over iroh to share the desktop",
+    "通过 iroh 重新配对后才能共享桌面",
+    "透過 iroh 重新配對後才能分享桌面");
+message!(allow_desktop_view,
+    "Allow screen",
+    "允许看屏幕",
+    "允許看螢幕");
+message!(deny_desktop_view,
+    "Deny screen",
+    "关闭看屏幕",
+    "停用看螢幕");
+message!(allow_desktop_view_question(name: Display, id: Display),
+    "Allow “{name}” ({id}) to see this screen?",
+    "允许「{name}」（{id}）看本机屏幕？",
+    "允許「{name}」（{id}）看本機螢幕？");
+message!(allow_desktop_view_detail,
+    "The device can see the screen but not use keyboard and mouse. KDE asks for your consent when it connects and can remember it.",
+    "该设备可以看屏幕，但不能使用键鼠。它连接时 KDE 会请你确认，并可记住选择。",
+    "該裝置可以看螢幕，但無法使用鍵盤和滑鼠。它連線時 KDE 會請你確認，並可記住選擇。");
+message!(allow_desktop_input,
+    "Allow keyboard and mouse",
+    "允许键鼠",
+    "允許鍵鼠");
+message!(deny_desktop_input,
+    "Deny keyboard and mouse",
+    "关闭键鼠",
+    "停用鍵鼠");
+message!(allow_desktop_input_question(name: Display, id: Display),
+    "Allow “{name}” ({id}) to control this computer?",
+    "允许「{name}」（{id}）控制本机？",
+    "允許「{name}」（{id}）控制本機？");
+message!(allow_desktop_input_detail,
+    "This also lets the device see the screen. It applies the next time the device opens the desktop. KDE asks for your consent then and can remember it.",
+    "该设备同时可以看屏幕。权限在它下次打开桌面时生效，届时 KDE 会请你确认，并可记住选择。",
+    "該裝置同時可以看螢幕。權限在它下次開啟桌面時生效，屆時 KDE 會請你確認，並可記住選擇。");
+message!(another_host_runs,
+    "Another DeskPane Host is already running on this computer. Quit it first.",
+    "本机已有另一个 DeskPane 主机在运行，请先退出它。",
+    "本機已有另一個 DeskPane 主機在執行，請先結束它。");
+message!(host_state_unreadable(dir: Display, error: Display),
+    "The pairings in {dir} cannot be read, so remote access was not started: {error}",
+    "无法读取 {dir} 中的配对记录，因此没有开启本机被控：{error}",
+    "無法讀取 {dir} 中的配對記錄，因此沒有開啟本機受控：{error}");
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",
     "結束 DeskPane 將結束所有工作階段和終端機。有系統匣時，關閉視窗後仍會繼續執行。");
-message!(stop_host,
-    "Stop Host",
-    "停止前台主机",
-    "停止前景主機");
 message!(capture_audio_failed,
     "Cannot capture audio. Check your input device",
     "无法采集音频，请检查输入设备",

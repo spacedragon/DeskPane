@@ -94,6 +94,7 @@ fn device(client_id: &str, terminal_enabled: bool) -> PairedClient {
         clipboard_enabled: false,
         gamepad_enabled: false,
         gamepad_revision: 0,
+        desktop_share: Default::default(),
         terminal_enabled,
         file_transfer_enabled: false,
         paired_at_unix: 1,
