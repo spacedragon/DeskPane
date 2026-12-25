@@ -183,14 +183,22 @@ impl Tray {
     /// Starts the Linux StatusNotifierItem tray and acquires the per-profile
     /// single-instance D-Bus name when `instance_name` is provided.
     ///
-    /// If another instance already owns `instance_name`, forwards
+    /// When `queue_instance` is true (an updated launch waiting for the old
+    /// process to exit after the new window is ready), the bus name is
+    /// requested in the queue without `DoNotQueue` and without calling `Open`
+    /// on the old instance, so the new process continues immediately and
+    /// automatically inherits the name once the old process exits.
+    ///
+    /// Otherwise, if another instance already owns `instance_name`, forwards
     /// `activation_token` to it over D-Bus and returns `Instance::Running`.
     /// When D-Bus is unavailable or times out, starts normally with `shown()`
     /// staying false.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         address: Option<String>,
         instance_name: Option<String>,
         activation_token: Option<String>,
+        queue_instance: bool,
         item_id: String,
         initial: TrayState,
         notify: impl Fn(TrayEvent) + Send + Sync + 'static,
@@ -219,6 +227,7 @@ impl Tray {
                     address,
                     instance_name,
                     activation_token,
+                    queue_instance,
                     item_id,
                     worker_initial,
                     rx,
@@ -693,6 +702,7 @@ async fn connect_bus(
     address: Option<&str>,
     instance_name: Option<&str>,
     activation_token: Option<&str>,
+    queue_instance: bool,
     shared: Arc<Mutex<SharedState>>,
     notify: NotifyCallback,
 ) -> zbus::Result<Option<(Connection, String)>> {
@@ -720,13 +730,22 @@ async fn connect_bus(
     if let Some(name_str) = instance_name
         && let Ok(name) = WellKnownName::try_from(name_str)
     {
-        let taken = match conn
-            .request_name_with_flags(name, RequestNameFlags::DoNotQueue.into())
-            .await
-        {
+        // `BitFlags::<RequestNameFlags>::default()` in zbus 5 sets all flags
+        // including `DoNotQueue`. Use XOR to obtain an empty flag set so an
+        // updated launch actually queues for the name without adding a crate.
+        let flags = if queue_instance {
+            RequestNameFlags::DoNotQueue ^ RequestNameFlags::DoNotQueue
+        } else {
+            RequestNameFlags::DoNotQueue.into()
+        };
+        let reply = match DBusProxy::new(&conn).await {
+            Ok(dbus) => dbus.request_name(name, flags).await,
+            Err(error) => Err(error.into()),
+        };
+        let taken = match reply {
             Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => false,
-            Ok(RequestNameReply::Exists | RequestNameReply::InQueue)
-            | Err(zbus::Error::NameTaken) => true,
+            Ok(RequestNameReply::InQueue) if queue_instance => false,
+            Ok(RequestNameReply::Exists | RequestNameReply::InQueue) => true,
             Err(error) => {
                 tracing::debug!("single-instance name request failed: {error}");
                 false
@@ -795,6 +814,7 @@ async fn run_worker(
     address: Option<String>,
     instance_name: Option<String>,
     activation_token: Option<String>,
+    queue_instance: bool,
     item_id: String,
     initial: TrayState,
     mut commands: mpsc::UnboundedReceiver<Command>,
@@ -807,6 +827,7 @@ async fn run_worker(
         address.as_deref(),
         instance_name.as_deref(),
         activation_token.as_deref(),
+        queue_instance,
         shared.clone(),
         notify.clone(),
     )

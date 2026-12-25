@@ -2963,7 +2963,7 @@ message!(foreground_host,
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",
-    "退出 DeskPane 將結束所有工作階段和終端機。有系統匣時，關閉視窗後仍會繼續執行。");
+    "結束 DeskPane 將結束所有工作階段和終端機。有系統匣時，關閉視窗後仍會繼續執行。");
 message!(stop_host,
     "Stop Host",
     "停止前台主机",

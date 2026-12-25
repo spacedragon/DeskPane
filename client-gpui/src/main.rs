@@ -89,17 +89,10 @@ fn main() {
     #[cfg(target_os = "linux")]
     let (tray, tray_events) = if !chrome::hidden() {
         use deskpane_gpui::platform::tray::{self, Instance};
-        // After an update the previous version waits for this one and then quits.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let started = loop {
-            match tray::start() {
-                (Instance::Running, _) if updated && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                other => break other,
-            }
-        };
-        match started {
+        // On an updated launch the new process queues for the instance name
+        // and continues immediately so it can show its window and signal ready
+        // before the old process exits.
+        match tray::start(updated) {
             (Instance::First(tray), events) => (Some(std::rc::Rc::new(tray)), Some(events)),
             // The running instance was asked to show its window instead.
             (Instance::Running, _) => return,

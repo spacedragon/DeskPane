@@ -21,7 +21,7 @@ pub fn start() -> std::io::Result<(Instance, async_channel::Receiver<TrayEvent>)
 }
 
 #[cfg(target_os = "linux")]
-pub fn start() -> (Instance, async_channel::Receiver<TrayEvent>) {
+pub fn start(updated: bool) -> (Instance, async_channel::Receiver<TrayEvent>) {
     let (tx, rx) = async_channel::unbounded();
     let (item_id, instance_name) = match std::env::var_os(super::PROFILE_VAR) {
         Some(_) => {
@@ -38,6 +38,7 @@ pub fn start() -> (Instance, async_channel::Receiver<TrayEvent>) {
         None,
         Some(instance_name),
         activation_token,
+        updated,
         item_id,
         TrayState::default(),
         move |event| {

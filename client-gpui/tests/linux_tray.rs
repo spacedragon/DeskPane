@@ -172,6 +172,7 @@ fn private_dbus_watcher_lifecycle_and_menu_actions() {
         Some(bus.address.clone()),
         Some("io.deskpane.Instance.p_lifecycle".into()),
         None,
+        false,
         "deskpane-test".into(),
         initial,
         move |event| {
@@ -394,6 +395,7 @@ fn single_instance_per_profile_and_no_dbus_fallback() {
         Some(bus.address.clone()),
         Some("io.deskpane.Instance.p_alpha".into()),
         None,
+        false,
         "deskpane-alpha".into(),
         TrayState::default(),
         move |event| {
@@ -408,6 +410,7 @@ fn single_instance_per_profile_and_no_dbus_fallback() {
         Some(bus.address.clone()),
         Some("io.deskpane.Instance.p_alpha".into()),
         Some("launch-tok-99".into()),
+        false,
         "deskpane-alpha".into(),
         TrayState::default(),
         |_| {},
@@ -423,6 +426,7 @@ fn single_instance_per_profile_and_no_dbus_fallback() {
         Some(bus.address.clone()),
         Some("io.deskpane.Instance.p_beta".into()),
         None,
+        false,
         "deskpane-beta".into(),
         TrayState::default(),
         |_| {},
@@ -435,6 +439,7 @@ fn single_instance_per_profile_and_no_dbus_fallback() {
         Some("unix:path=/nonexistent/deskpane-tray-bus".into()),
         Some("io.deskpane.Instance.p_alpha".into()),
         None,
+        false,
         "deskpane-nobus".into(),
         TrayState::default(),
         |_| {},
@@ -446,4 +451,68 @@ fn single_instance_per_profile_and_no_dbus_fallback() {
     no_bus.close();
     other.close();
     first.close();
+}
+
+#[test]
+fn updated_launch_queues_and_inherits_instance_name() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("skipping private D-Bus test: dbus-daemon unavailable");
+        return;
+    };
+
+    let (old_tx, old_rx) = std::sync::mpsc::channel();
+    let Instance::First(old) = Tray::start(
+        Some(bus.address.clone()),
+        Some("io.deskpane.Instance.p_update".into()),
+        None,
+        false,
+        "deskpane-update-old".into(),
+        TrayState::default(),
+        move |event| {
+            let _ = old_tx.send(event);
+        },
+    ) else {
+        panic!("expected old instance to start as First");
+    };
+
+    // Updated launch queues for the bus name and continues immediately without
+    // calling Open on the old instance.
+    let (new_tx, new_rx) = std::sync::mpsc::channel();
+    let Instance::First(new) = Tray::start(
+        Some(bus.address.clone()),
+        Some("io.deskpane.Instance.p_update".into()),
+        Some("update-tok".into()),
+        true,
+        "deskpane-update-new".into(),
+        TrayState::default(),
+        move |event| {
+            let _ = new_tx.send(event);
+        },
+    ) else {
+        panic!("expected updated instance to continue as First");
+    };
+    assert!(
+        old_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "updated launch must not call Open on the old instance"
+    );
+
+    // Once the old instance exits, D-Bus hands ownership to the queued new one.
+    old.close();
+
+    let third = Tray::start(
+        Some(bus.address.clone()),
+        Some("io.deskpane.Instance.p_update".into()),
+        Some("after-update".into()),
+        false,
+        "deskpane-update-third".into(),
+        TrayState::default(),
+        |_| {},
+    );
+    assert!(matches!(third, Instance::Running));
+    assert_eq!(
+        new_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        TrayEvent::Open(Some("after-update".into()))
+    );
+
+    new.close();
 }
