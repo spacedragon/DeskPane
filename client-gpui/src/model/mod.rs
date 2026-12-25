@@ -8,6 +8,7 @@ pub(crate) mod last_picture;
 pub mod link;
 pub mod local_host;
 pub mod state;
+pub mod stats_overlay;
 pub mod store;
 pub mod terminal;
 pub mod viewport;

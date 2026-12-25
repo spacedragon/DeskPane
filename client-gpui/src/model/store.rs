@@ -231,18 +231,32 @@ impl SessionHistoryStore {
     }
 }
 
+/// Reads a value this version does not know, such as a choice added by a newer
+/// one, as the default of that field instead of failing the whole file.
+pub(super) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Only durable user choices belong here. Never restore a live connection,
 /// permissions, or input ownership from the previous session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DevicePreferences {
+    #[serde(deserialize_with = "or_default")]
     pub source: VideoSourcePreference,
     /// Keep the binding even if the user switches to network while unplugged.
     pub capture_id: Option<String>,
     pub capture_name: Option<String>,
+    #[serde(deserialize_with = "or_default")]
     pub sync_mode: SyncModePolicy,
     pub audio: DeviceAudio,
     /// Only used for audio sent by this Host over the network.
+    #[serde(deserialize_with = "or_default")]
     pub audio_quality: NetworkAudioQuality,
     pub hide_cursor: bool,
     pub forward_shortcuts: bool,
@@ -251,6 +265,8 @@ pub struct DevicePreferences {
     pub original_scale: bool,
     pub brightness_percent: u8,
     pub show_stats: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub stats_overlay: crate::model::stats_overlay::StatsOverlayPreferences,
     /// Prefer HEVC 4:4:4 full-chroma streaming during Office scenes (default off).
     pub office_chroma_444: bool,
 }
@@ -271,6 +287,7 @@ impl Default for DevicePreferences {
             original_scale: false,
             brightness_percent: 100,
             show_stats: false,
+            stats_overlay: Default::default(),
             office_chroma_444: false,
         }
     }
@@ -466,6 +483,7 @@ pub struct DeviceAudio {
     pub muted: bool,
     pub volume_percent: u8,
     pub mute_inactive: bool,
+    #[serde(deserialize_with = "or_default")]
     pub input: CaptureInput,
     pub output_uid: Option<String>,
 }
@@ -514,9 +532,9 @@ pub struct ClientPrefsData {
     /// Only look for new releases when asked.
     #[serde(default)]
     pub skip_update_check: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub video_source_preference: VideoSourcePreference,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub sync_mode_policy: SyncModePolicy,
     #[serde(default)]
     pub video_limits_mbps: std::collections::HashMap<String, u16>,

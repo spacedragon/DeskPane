@@ -215,7 +215,7 @@ pub(super) struct Stream {
     pub desktop_input: bool,
     pub hevc_recovery: bool,
     pub holding: bool,
-    pub overlay: String,
+    pub stats: crate::model::stats_overlay::StatsSnapshot,
     pub frame_rates: Option<FrameRates>,
     metrics_at: Option<Instant>,
     pub requests: u64,
@@ -260,7 +260,7 @@ impl Default for Stream {
             desktop_input: false,
             hevc_recovery: false,
             holding: false,
-            overlay: String::new(),
+            stats: Default::default(),
             frame_rates: None,
             metrics_at: None,
             requests: 0,
@@ -689,32 +689,31 @@ impl Stream {
         let slot_drops = overwritten.saturating_sub(slots);
         let vt_drops = vt.0.saturating_sub(drops);
         self.counters = (decoded, overwritten, vt.0);
-        let target = self
-            .target
-            .map(|(fps, bps)| tr::target_rate(fps, bps / 1_000_000))
-            .unwrap_or_else(|| tr::waiting_stats().into());
-        let ping = rtt
-            .map(|n| format!("{n} ms"))
-            .unwrap_or_else(|| tr::pending().into());
-        let tx = host
-            .zip(send)
-            .map(|(w, mbps)| {
-                tr::send_stats(mbps, w.peak_100ms_bytes as f64 * 0.00008, w.budget_skips + w.hold_skips + w.pressure_skips, w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed)
-            })
-            .unwrap_or_else(|| tr::waiting_sample().into());
-        let sync_line = av_sync.overlay_line();
-        let path = match rx.path {
-            "direct_ipv4" => tr::route_direct_v4(),
-            "direct_ipv6" => tr::route_direct_v6(),
-            "relay" => tr::route_relay(),
-            "other" => tr::route_other(),
-            _ => tr::unknown(),
+        let tx_snapshot = host.zip(send).map(|(w, mbps)| {
+            crate::model::stats_overlay::StatsTxSnapshot {
+                mbps,
+                peak_mbps: w.peak_100ms_bytes as f64 * 0.00008,
+                skips: w.budget_skips + w.hold_skips + w.pressure_skips,
+                drops: w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed,
+            }
+        });
+        self.stats = crate::model::stats_overlay::StatsSnapshot {
+            sampled: true,
+            has_presented: !self.legacy && d.first_presented.is_some(),
+            target: self.target,
+            route: crate::model::stats_overlay::StatsRoute::from_path(rx.path),
+            rtt_ms: rtt,
+            tx: tx_snapshot,
+            rx_mbps: rx.bitrate_mbps,
+            decoded_fps,
+            submitted_fps: submitted as f64 / seconds,
+            displayed_fps: fps,
+            max_gap_ms: d.max_ms,
+            long_gaps: d.long,
+            decoder_drops: vt_drops,
+            sequence_gaps: rx.sequence_gaps,
+            av_sync,
         };
-        self.overlay = tr::video_stats(
-            target, path, ping, tx, rx.bitrate_mbps, decoded_fps,
-            submitted as f64 / seconds, fps, d.max_ms, d.long, vt_drops,
-            rx.sequence_gaps, sync_line,
-        );
         if let Some(log) = &self.log {
             let since_request = |at: Option<Instant>| {
                 at.zip(self.request_at)
