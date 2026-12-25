@@ -107,6 +107,11 @@ async fn run(size: usize, plan: Recovery) {
             .unwrap();
         let ready = q.accept(f, Instant::now());
         ack(ready[0].0);
+        // Reading a frame does not mean that the sender knows it. Until it
+        // does, it may drop the next one, and nothing would arrive here.
+        while !video.settled(n as u16) {
+            sleep(Duration::from_millis(1)).await;
+        }
     }
     let start = Instant::now();
     if let Some(control) = &ctrl {
