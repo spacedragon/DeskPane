@@ -2389,6 +2389,11 @@ async fn handle_control_session<S>(
                         ).await;
                     }
                     LocalCopy::Text(_) => {}
+                    LocalCopy::Unshared => {
+                        for body in images.give_way(&mut clipboard).await {
+                            outbound.push(WireMessage::v1(body));
+                        }
+                    }
                 }
             }
         }

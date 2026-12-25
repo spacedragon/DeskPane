@@ -48,6 +48,9 @@ struct PendingWrite {
 pub enum LocalCopy {
     Text(String),
     Image(EncodedImage),
+    /// Something newer that does not go to the client from here, such as
+    /// files. It only ends an older image that is still on its way.
+    Unshared,
 }
 
 /// An image for the user's clipboard. Convert it on a worker, for example with
@@ -283,10 +286,12 @@ impl ServiceClipboard {
     fn ordinary_desktop(&self, _state: &State) -> bool {
         let ordinary = (self.ordinary)();
         #[cfg(windows)]
-        if !ordinary && self.foreground.is_some() {
-            if !_state.foreground_text_lost.replace(true) {
+        if !ordinary {
+            if self.foreground.is_some() && !_state.foreground_text_lost.replace(true) {
                 self.text_invalidated.notify_one();
             }
+            // Also in the service. The helper reads and writes under the
+            // epoch, which must not come back with the desktop.
             if _state.images {
                 if let Some((_, reader)) = &_state.reader {
                     reader.lose_desktop();
@@ -478,7 +483,7 @@ impl ServiceClipboard {
     pub(crate) fn copy_generation(&self, copy: &LocalCopy) -> u64 {
         match copy {
             LocalCopy::Text(_) => self.generation(),
-            LocalCopy::Image(_) => self.image_generation(),
+            LocalCopy::Image(_) | LocalCopy::Unshared => self.image_generation(),
         }
     }
 
@@ -597,6 +602,15 @@ impl ServiceClipboard {
             let _ = self.changes.send((generation, LocalCopy::Image(image)));
         }
     }
+
+    /// The user copied something newer than any image on its way, and the
+    /// session learns no more than that. `generation` as for `publish_image`.
+    pub fn publish_unshared(&self, generation: u64) {
+        let state = self.state.lock().unwrap();
+        if generation != 0 && generation == self.active_images(&state) {
+            let _ = self.changes.send((generation, LocalCopy::Unshared));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -670,6 +684,45 @@ mod tests {
         relay.requested(false);
         relay.renew_text();
         assert_eq!((relay.generation(), relay.image_generation()), (0, 0));
+    }
+
+    /// Even a lock that the session itself missed ends the images under way.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn images_of_the_service_do_not_survive_a_locked_screen() {
+        use crate::clipboard_image::ClipboardImage;
+        static UNLOCKED: AtomicBool = AtomicBool::new(true);
+        let image = ClipboardImage::new(1, 1, vec![1, 2, 3, 255]).unwrap();
+        let image = EncodedImage::encode(&image).unwrap();
+        let relay = ServiceClipboard::new(true, || UNLOCKED.load(Ordering::SeqCst));
+        let mut rx = relay.subscribe();
+        relay.requested(true);
+        let text = relay.generation();
+        let reader = ImageGrant::default();
+        let id = relay.bind_images("mac", text, &reader);
+        assert_ne!(id, 0);
+        assert_eq!(relay.image_generation(), id);
+
+        UNLOCKED.store(false, Ordering::SeqCst);
+        // The poll of the user's process.
+        assert_eq!(relay.image_generation(), 0);
+        UNLOCKED.store(true, Ordering::SeqCst);
+        assert_eq!(relay.image_generation(), 0);
+        assert!(reader.lost_desktop());
+        relay.publish_image(id, image.clone());
+        relay.publish_unshared(id);
+        assert!(relay.write_image_at(id, image.clone()).await.is_err());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(relay.generation(), text, "text starts over by its own rules");
+
+        // The session binds again, and only copies after that count.
+        assert!(relay.owns_image_source("mac", id, &reader));
+        let next = relay.bind_images("mac", text, &ImageGrant::default());
+        assert!(next != 0 && next != id);
+        relay.publish_image(id, image.clone());
+        relay.publish_image(next, image.clone());
+        assert_eq!(rx.try_recv().unwrap(), (next, LocalCopy::Image(image)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
