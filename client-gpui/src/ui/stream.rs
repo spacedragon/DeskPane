@@ -1442,15 +1442,15 @@ mod tests {
         assert_eq!(next["present_fps"], 0.);
         assert!(next["send_mbps"].is_null());
     }
-}
 
-#[test]
-fn reduced_pictures_keep_the_desktop_geometry_only_when_negotiated() {
-    let mut stream = Stream { desktop_size: Some((3840, 2160)), ..Default::default() };
-    assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
-    stream.adaptive_encoding = true;
-    assert_eq!(stream.display_size((1920, 1080)), (3840, 2160));
-    assert_eq!(stream.display_size((2560, 1440)), (2560, 1440));
-    stream.clear_source();
-    assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
+    #[test]
+    fn reduced_pictures_keep_the_desktop_geometry_only_when_negotiated() {
+        let mut stream = Stream { desktop_size: Some((3840, 2160)), ..Default::default() };
+        assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
+        stream.adaptive_encoding = true;
+        assert_eq!(stream.display_size((1920, 1080)), (3840, 2160));
+        assert_eq!(stream.display_size((2560, 1440)), (2560, 1440));
+        stream.clear_source();
+        assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
+    }
 }

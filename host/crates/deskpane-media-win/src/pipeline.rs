@@ -10,6 +10,8 @@ use crate::{ColorMatrix, EncodedVideoFrame, EncoderTier};
 mod budget;
 mod cadence;
 mod pacing;
+#[cfg(any(windows, test))]
+mod scale;
 pub mod quality;
 pub use budget::Budget as EncodeBudget;
 pub use cadence::{programmed_bps, rates, Cadence, Sampler, MAX_FPS, MIN_FPS};
@@ -373,6 +375,44 @@ fn run_windows_display_pipeline<F>(
         }
     }
 
+    // Prepare a complete pair before retiring the old encoder. A failed
+    // allocation or an unsupported driver size leaves live output intact.
+    fn resize(
+        capture: &DxgiCaptureBackend,
+        current: &dyn HardwareVideoEncoder,
+        size: (u32, u32),
+        half: bool,
+        bps: u32,
+        fps: u32,
+    ) -> Result<(SurfaceConverter, Box<dyn HardwareVideoEncoder>), String> {
+        let mut cfg = current.config().clone();
+        let (w, h) = if half { (size.0 / 2, size.1 / 2) } else { size };
+        cfg.width = w;
+        cfg.height = h;
+        let device = capture.device();
+        let context = capture.context();
+        let converter = match cfg.chroma {
+            VideoChroma::Yuv420 => {
+                let mut nv12 = D3d11Nv12Converter::new(device, context, w, h, cfg.color_matrix)?;
+                if half {
+                    nv12.enable_half_size()?;
+                }
+                SurfaceConverter::Nv12(nv12)
+            }
+            VideoChroma::Yuv444 => {
+                let mut ayuv = D3d11AyuvConverter::new(device, context, w, h, cfg.color_matrix)?;
+                ayuv.half_size = half;
+                SurfaceConverter::Ayuv(ayuv)
+            }
+        };
+        let limit = crate::EncoderConfig::for_display(cfg.codec, w, h, fps, cfg.color_matrix)
+            .max_bitrate_bps(current.tier());
+        cfg.bitrate_bps = cadence::programmed_bps(bps.min(limit), cfg.fps, fps);
+        let next = crate::encode::reopen_with_config(device, current.tier(), cfg)
+            .map_err(|e| e.to_string())?;
+        Ok((converter, next))
+    }
+
     let hevc_allowed = config.codec_prefs.is_empty()
         || config.codec_prefs.contains(&VideoCodec::Hevc);
 
@@ -523,6 +563,7 @@ fn run_windows_display_pipeline<F>(
             };
             let mut cadence = cadence::Cadence::new(requested());
             let opened = cadence.fps();
+            let mut resolution = scale::Resolution::new(config.adaptive_encoding, width, height);
             let mut format_rate = crate::encode::FormatRate::new(opened);
             let desired_444 = || {
                 config.recovery.as_ref().map_or(config.chroma_444, |ctrl| {
@@ -653,6 +694,7 @@ fn run_windows_display_pipeline<F>(
                                 failed_444 = want_444 && next_chroma != VideoChroma::Yuv444;
                                 if change_rate || next_chroma != active_chroma || next_enc.tier() != tier || next_enc.codec() != codec {
                                     active_chroma = next_chroma;
+                                    resolution = scale::Resolution::new(config.adaptive_encoding, width, height);
                                     converter = next_conv;
                                     encoder = next_enc;
                                     codec = encoder.codec();
@@ -834,16 +876,50 @@ fn run_windows_display_pipeline<F>(
                         pressure = ctrl.backpressure.load(Ordering::Acquire);
                         blocked = budget.blocked(now);
                         plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
-                        let mut desired = quality.target(target, ceiling, tier, now);
+                        let coded_ceiling = if resolution.half() {
+                            crate::EncoderConfig::for_display(codec, width / 2, height / 2, fps, config.color_matrix)
+                                .max_bitrate_bps(tier)
+                        } else {
+                            ceiling
+                        };
+                        let mut desired = quality.target(target, coded_ceiling, tier, now);
+                        let normal = started && !restarted && !request && !masked && capture.ordinary()
+                            && !held && plan == Recovery::Normal && !conversion.awaiting_nv12_key;
+                        if normal && resolution.observe(now, target, native, desired, (!idle).then_some(pressure || blocked))
+                            && !pressure && !blocked && (!idle || reuse_latest && last_bgra.is_some())
+                        {
+                            let half = !resolution.half();
+                            let initial = if half { desired } else { quality::initial_target(target, tier) };
+                            match resize(&capture, encoder.as_ref(), (width, height), half, initial, fps) {
+                                Ok((next_converter, next_encoder)) => {
+                                    converter = next_converter;
+                                    encoder = next_encoder;
+                                    resolution.applied(now, target);
+                                    intel_change = quality::IntelRateChange::default();
+                                    quality = quality::Quality::for_session(encoder.config(), fps, native, now);
+                                    acquire.encoder_restarted = true;
+                                    restarted = true;
+                                    opened_at = now;
+                                    healthy_recorded = false;
+                                    // The new IDR seeds the same desktop. Keep the
+                                    // transport estimate and input epoch unchanged.
+                                    tracing::info!(half, target, "changed coded picture size");
+                                }
+                                Err(error) => {
+                                    resolution.failed(now);
+                                    tracing::warn!(%error, "retaining current coded picture size");
+                                }
+                            }
+                        }
                         // Wait out a slow path. On a still picture the entire
                         // native sample budget is available without a burst.
-                        improve = reuse_latest && started && !restarted && !masked && capture.ordinary()
+                        improve = !resolution.half() && reuse_latest && started && !restarted && !masked && capture.ordinary()
                             && !held && !pressure && !blocked && plan == Recovery::Normal
                             && !budget.under_pressure(now) && target >= native && still.ready(now, native / fps);
                         if improve {
                             desired = desired.max(native);
                         }
-                        if quality.request(desired, now) {
+                        if !acquire.encoder_restarted && quality.request(desired, now) {
                             let result = encoder.reconfigure_bitrate(cadence::programmed_bps(
                                 desired,
                                 encoder.config().fps,
