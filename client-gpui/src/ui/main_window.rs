@@ -2486,14 +2486,29 @@ impl Render for MainWindowView {
             SidebarNav::AppSettings => self.render_app_settings(cx).into_any_element(),
         };
 
-        let content = if let Some(banner) = LocalHostPanel::render_banner(&self.local_host, cx) {
+        let notice = self.controller.read(cx).main_notice;
+        let banner = LocalHostPanel::render_banner(&self.local_host, cx);
+        let content = if banner.is_some() || notice.is_some() {
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(banner)
+                .when_some(notice, |col, text| col.child(
+                    div().flex().items_center().justify_between()
+                        .px(px(14.)).py(px(8.))
+                        .bg(rgb(tokens::WARNING_BG)).text_color(rgb(tokens::WARNING_FG))
+                        .child(text)
+                        .child(Button::new("dismiss-main-notice").small().ghost()
+                            .label(tr::close()).on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.main_notice = None;
+                                    cx.notify();
+                                });
+                            })))
+                ))
+                .children(banner)
                 .child(div().flex_1().min_h_0().flex().child(content))
                 .into_any_element()
         } else {

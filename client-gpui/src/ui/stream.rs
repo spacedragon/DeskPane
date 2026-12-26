@@ -229,6 +229,7 @@ pub(super) struct Stream {
     behind: Option<(u16, Instant)>,
     pub decoder_limit: DecoderLimit,
     pub waiting_for_display: bool,
+    pub pending_audio: bool,
     pub start_fps: Option<u32>,
     target: Option<(u32, u32)>,
     display: Arc<Mutex<Display>>,
@@ -277,6 +278,7 @@ impl Default for Stream {
             behind: None,
             decoder_limit: Default::default(),
             waiting_for_display: false,
+            pending_audio: false,
             start_fps: None,
             target: None,
             display: Default::default(),
@@ -297,8 +299,11 @@ impl Default for Stream {
 }
 
 impl Stream {
-    pub fn start(&mut self, received: u64, dropped: u64) {
+    pub fn start(&mut self, received: u64, dropped: u64, waiting_for_display: bool) {
+        // A new viewer must report its own refresh rate even if the last one
+        // was hidden and never sent another visibility event before closing.
         *self = Self {
+            waiting_for_display,
             legacy: self.legacy,
             desktop_input: self.desktop_input,
             hevc_recovery: self.hevc_recovery,
@@ -320,11 +325,15 @@ impl Stream {
         self.stats = Default::default();
     }
 
-    /// Welcome can arrive before the viewer exists. Legacy hosts cannot
-    /// correct a guessed refresh rate once StartStream has been sent.
-    pub fn prepare_start_fps(&mut self, display: Option<u32>, rate: FrameRate, limits: HostLimits) -> Option<u32> {
-        self.waiting_for_display = display.is_none();
-        let requested = rate.on(display?);
+    pub fn set_visible(&mut self, visible: bool, active: bool) -> Option<VideoAction> {
+        self.visibility.change(visible, active && !self.waiting_for_display)
+    }
+
+    pub fn prepare_start_fps(&mut self, hz: u32, rate: FrameRate, limits: HostLimits) -> Option<u32> {
+        if self.waiting_for_display || self.visibility.suspended() {
+            return None;
+        }
+        let requested = rate.on(hz);
         self.decoder_limit.target(requested);
         let fps = limits.start_fps(self.decoder_limit.current(requested));
         self.begin_video_request(fps);
@@ -933,22 +942,52 @@ mod tests {
     }
 
     #[test]
+    fn first_request_uses_the_new_viewer_after_any_previous_visibility() {
+        let old = HostLimits::default();
+        for previous_hidden in [false, true] {
+            for initially_hidden in [false, true] {
+                for (hz, expected) in [(60, 30), (120, 60), (165, 83)] {
+                    let mut s = Stream::default();
+                    s.set_visible(!previous_hidden, true);
+                    s.start(0, 0, true);
+                    assert_eq!(s.prepare_start_fps(60, FrameRate::Half, old), None);
+                    // SessionWindowView reports visibility first, then refresh rate.
+                    assert_eq!(s.set_visible(!initially_hidden, true), None);
+                    assert!(std::mem::take(&mut s.waiting_for_display));
+                    if initially_hidden {
+                        assert_eq!(s.prepare_start_fps(hz, FrameRate::Half, old), None);
+                        assert_eq!(s.set_visible(true, true), Some(VideoAction::Start));
+                    }
+                    assert_eq!(s.prepare_start_fps(hz, FrameRate::Half, old), Some(expected));
+                    assert_eq!(s.set_visible(true, true), None);
+                    assert_eq!(s.request_number, 1);
+                }
+            }
+        }
+        let mut headless = Stream::default();
+        headless.start(0, 0, false);
+        assert_eq!(headless.prepare_start_fps(60, FrameRate::Half, old), Some(30));
+    }
+
+    #[test]
     fn first_request_waits_for_the_viewer_and_reconnect_uses_current_display() {
         let mut s = Stream::default();
         let old = HostLimits::default();
         let new = HostLimits { max_fps: Some(90), ..old };
-        assert_eq!(s.prepare_start_fps(None, FrameRate::Half, old), None);
+        s.start(0, 0, true);
+        assert_eq!(s.prepare_start_fps(60, FrameRate::Half, old), None);
         assert!(s.waiting_for_display);
         assert_eq!(s.request_number, 0);
-        assert_eq!(s.prepare_start_fps(Some(120), FrameRate::Half, old), Some(60));
+        assert!(std::mem::take(&mut s.waiting_for_display));
+        assert_eq!(s.prepare_start_fps(120, FrameRate::Half, old), Some(60));
         assert!(!s.waiting_for_display);
         assert_eq!(s.request_number, 1);
         // Changing the preference cannot retroactively change the legacy request.
         assert_eq!(old.policy(false, None, 240).max_fps, None);
         assert_eq!(s.start_fps, Some(60));
         assert_eq!(s.target_fps(), None);
-        s.start(0, 0);
-        assert_eq!(s.prepare_start_fps(Some(165), FrameRate::Half, new), Some(83));
+        s.start(0, 0, false);
+        assert_eq!(s.prepare_start_fps(165, FrameRate::Half, new), Some(83));
         for (choice, hz, expected) in [
             (FrameRate::Half, 24, 15), (FrameRate::Half, 75, 38),
             (FrameRate::Higher, 120, 90), (FrameRate::Custom(75), 144, 75),
@@ -957,7 +996,7 @@ mod tests {
             s.decoder_limit.target(requested);
             let policy = new.policy(false, None, s.decoder_limit.current(requested));
             assert_eq!(policy.max_fps, Some(expected));
-            assert_eq!(s.prepare_start_fps(Some(hz), choice, new), Some(u32::from(expected)));
+            assert_eq!(s.prepare_start_fps(hz, choice, new), Some(u32::from(expected)));
         }
     }
 
@@ -986,9 +1025,14 @@ mod tests {
             s.decoder_limit.observe(120., 80.);
         }
         assert_eq!(s.decoder_limit.current(120), 60);
-        s.start(0, 0);
+        let limits = HostLimits { max_fps: Some(120), ..Default::default() };
+        // Resuming a hidden stream retains its decoder limit. Reselecting
+        // even the same display opens a new stream and probes again.
+        assert_eq!(s.prepare_start_fps(120, FrameRate::Auto, limits), Some(60));
+        s.start(0, 0, false);
         assert_eq!(s.decoder_limit.current(120), 120);
         assert_eq!(s.start_fps, None);
+        assert_eq!(s.prepare_start_fps(120, FrameRate::Auto, limits), Some(120));
     }
 
     #[test]
@@ -1085,7 +1129,7 @@ mod tests {
         input.set_window_focused(true);
         input.set_user_control_enabled(true);
         s.desktop_input = true;
-        s.start(0, 0);
+        s.start(0, 0, false);
         let mut h = health(7, 1);
         h.input_epoch = Some(81);
         s.update(h, Instant::now(), 0);

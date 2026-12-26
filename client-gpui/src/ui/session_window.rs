@@ -2354,6 +2354,7 @@ impl Render for SessionWindowView {
             .session_host()
             .map(|h| h.host_name.clone())
             .unwrap_or_else(|| "Host".to_string());
+        let connecting = (host_connecting && toast.is_none()).then(|| tr::connecting_name(&host_name));
         let drop_hint = if ctrl.session_host().is_some() {
             tr::ft_drop_hint(&host_name)
         } else {
@@ -2475,13 +2476,10 @@ impl Render for SessionWindowView {
                     window.focus(&this.focus_handle, cx);
                     return;
                 }
-                // Cmd+W cleanly exits desktop when not actively forwarding keys to Windows.
+                // The HUD owns the keyboard even if remote control is still enabled.
+                let ctrl = this.controller.read(cx);
                 if super::chrome::is_close_shortcut(&ev.keystroke)
-                    && !this
-                        .controller
-                        .read(cx)
-                        .input_controller
-                        .is_forwarding_active()
+                    && (ctrl.hud_visible || !ctrl.input_controller.is_forwarding_active())
                 {
                     this.finish_custom_fps(window, false, cx);
                     this.controller.update(cx, |ctrl, cx| {
@@ -2609,12 +2607,10 @@ impl Render for SessionWindowView {
                         } else {
                             0.0
                         };
-                        let top_banner_bottom = stats_overlay::banner_bottom(
-                            position,
-                            detail,
-                            toast.is_some() || host_connecting,
-                            holding,
-                        );
+                        let banner = match toast.as_ref() {
+                            Some(notice) => Some(stats_overlay::Banner::Toast(&notice.message, host_disconnected_error)),
+                            None => connecting.as_deref().map(stats_overlay::Banner::Connecting),
+                        };
                         let obstacle = is_fs.then(|| self.corner.occupied_bounds());
                         canvas.children(stats_overlay::render_overlay(
                             stats_overlay::OverlayRenderArgs {
@@ -2624,7 +2620,8 @@ impl Render for SessionWindowView {
                                 canvas_size: self.canvas_size,
                                 titlebar_offset,
                                 is_fullscreen: is_fs,
-                                top_banner_bottom,
+                                banner,
+                                stalled: holding,
                                 obstacle,
                             },
                             &mut self.stats_cache,
@@ -2648,11 +2645,11 @@ impl Render for SessionWindowView {
                         )
                     })
                     // 3a. Live connecting status banner (visible EVEN in fullscreen pure mode!)
-                    .when(host_connecting && toast.is_none(), |canvas| {
+                    .when_some(connecting, |canvas, message| {
                         canvas.child(top_banner(
                             div()
                                 .child(status_dot(tokens::WARNING_BRIGHT, 7.0))
-                                .child(tr::connecting_name(&host_name)),
+                                .child(message),
                         ))
                     })
                     // 3b. Lightweight disconnect / error toast with Retry (visible EVEN in fullscreen!)
