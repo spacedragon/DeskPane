@@ -33,20 +33,12 @@ struct Knee {
     hold: Duration,
 }
 
-/// The path only sees frames that were admitted. Feed missed admissions
-/// into the same controller so quick ACKs for the survivors cannot
-/// immediately undo the reduction.
-#[derive(Default)]
-struct Admissions {
-    since: Option<Instant>,
-    misses: u32,
-    last_miss: Option<Instant>,
-    backoff: Duration,
-    last_age: Option<u64>,
-}
-
 pub(super) struct Rate {
-    admissions: Admissions,
+    /// Windows capture reports local scheduling misses separately from
+    /// transport congestion. A miss pauses probing for one observation.
+    last_miss: Option<Instant>,
+    delivery_age: Option<u64>,
+    last_rtt_ms: u64,
     probe: probe::Probe,
     pub target: u32,
     ceiling: u32,
@@ -95,7 +87,9 @@ impl Rate {
             _ => u32::MAX,
         };
         Self {
-            admissions: Admissions::default(),
+            last_miss: None,
+            delivery_age: None,
+            last_rtt_ms: rtt_ms,
             probe: Default::default(),
             ceiling: start,
             limit: u32::MAX,
@@ -202,33 +196,20 @@ impl Rate {
     }
 
     pub fn admission(&mut self, now: Instant, missed: bool) {
-        let a = &mut self.admissions;
-        let since = a.since.get_or_insert(now);
-        let elapsed = now.saturating_duration_since(*since);
-        if elapsed > WINDOW * 4 {
-            *since = now;
-            a.misses = 0;
-            a.last_age = None;
-        }
+        self.delivery_age.get_or_insert(0);
         if missed {
-            a.misses += 1;
-            a.last_miss = Some(now);
+            self.last_miss = Some(now);
         }
-        if now.saturating_duration_since(*since) < WINDOW * 2 {
-            return;
-        }
-        *since = now;
-        if std::mem::take(&mut a.misses) < 2 {
-            return;
-        }
-        // A missed trial doubles the wait. A sustained shortage can
-        // still take another step down on the next observation.
-        a.backoff = (a.backoff * 2).clamp(HOLD, MAX_HOLD);
-        self.target = (self.effective() / 5 * 4).max(FLOOR);
-        self.before = None;
-        self.last_rise = now;
-        self.probe.cancel_return();
-        self.reset_window(now);
+    }
+
+    /// A lone receipt can be held by the peer's ACK timer. Keep the
+    /// measured sample for collapse(), but do not turn that delay into
+    /// another long write when delivery is otherwise healthy.
+    pub fn can_follow(&self, now: Instant, rtt: Duration) -> bool {
+        self.delivery_age.is_some() && !self.lossy && self.delayed == 0
+            && rtt < Duration::from_millis(12) && rtt.as_millis() <= u128::from(self.base_ms + 3)
+            && self.last_cut.is_none_or(|t| now.saturating_duration_since(t) >= WINDOW)
+            && (self.slow.is_none() || self.received_slow)
     }
 
     pub fn pressure(&mut self, now: Instant) {
@@ -348,6 +329,9 @@ impl Rate {
 
     /// Send the frame after a slow one no faster than the path may be now.
     pub fn pace_limit(&self, now: Instant) -> u32 {
+        if self.received_slow && self.can_follow(now, Duration::from_millis(self.last_rtt_ms)) {
+            return u32::MAX;
+        }
         self.slow
             .filter(|s| now.duration_since(s.1) < WINDOW)
             .map_or(u32::MAX, |s| s.0 / 2 * 3)
@@ -465,6 +449,7 @@ impl Rate {
         rtt_ms: u64,
         software: bool,
     ) {
+        self.last_rtt_ms = rtt_ms;
         self.base_ms = self.base_ms.min(rtt_ms.max(1));
         // At 8 Mbps a 278 KB P frame costs 279 ms. Four clean deliveries
         // cannot fit in 300 ms. Allow four byte budgets for software, bounded
@@ -549,10 +534,13 @@ impl Rate {
         // Compare complete delta delivery windows including pacing.
         // Ignore the millisecond quantization of the receipt clock.
         let age = self.transfer_ms / u64::from(self.samples.max(1));
-        let a = &mut self.admissions;
-        let growing = a.since.is_some() && a.last_age.replace(age).is_some_and(|last| age > last + 1);
-        if growing || a.last_miss.is_some_and(|t| now.saturating_duration_since(t) < a.backoff.max(WINDOW * 2)) {
-            return;
+        if let Some(last) = &mut self.delivery_age {
+            let previous = std::mem::replace(last, age);
+            if age > previous + 1
+                || self.last_miss.is_some_and(|t| now.saturating_duration_since(t) < WINDOW * 2)
+            {
+                return;
+            }
         }
         if !self.lossy && self.probe.sample.clean(self.base_ms) {
             self.interrupted = None;
@@ -624,20 +612,7 @@ impl Rate {
         if !filled && !room {
             return;
         }
-        let step = if self.admissions.backoff.is_zero() {
-            (self.target / 8).max(750_000).max(self.measured_step(now))
-        } else {
-            if now.duration_since(self.last_rise) < self.admissions.backoff {
-                return;
-            }
-            // Wait through a whole successful trial before shortening
-            // the interval. A failed trial should double the existing wait.
-            let a = &mut self.admissions;
-            if a.last_miss.is_some_and(|t| now.duration_since(t) >= a.backoff * 2) {
-                a.backoff = (a.backoff / 2).max(HOLD);
-            }
-            self.target / 20
-        };
+        let step = (self.target / 8).max(750_000).max(self.measured_step(now));
         self.target = match self.knee {
             Some(knee) if now.duration_since(knee.at) < knee.hold => {
                 (self.target + step).min(knee.bps / 20 * 19).max(self.target)
@@ -1314,34 +1289,100 @@ mod tests {
     }
 
     #[test]
-    fn repeated_admission_misses_lower_the_path_and_block_immediate_probes() {
+    fn local_misses_cannot_permanently_suppress_quality_or_pollute_auto() {
+        use deskpane_media_win::{pipeline::{quality::Quality, EncodeBudget}, EncoderTier};
+        for (windows, sporadic, manual) in [
+            (1, false, false), (3, false, false), (3, true, false),
+            (10, true, false), (1, false, true),
+        ] {
+            let mut r = Rate::new(75_000_000, 2);
+            r.set_format(75_000_000, 160_000_000);
+            if manual {
+                r.set_limit(9_500_000);
+            }
+            let t = r.since;
+            let mut quality = Quality::new(60_000_000, t);
+            let mut budget = EncodeBudget::new(t, 60, r.effective());
+            let mut frame = deskpane_media_win::EncodedVideoFrame {
+                recovery: Default::default(),
+                codec: deskpane_protocol::VideoCodec::Hevc,
+                is_idr: false,
+                capture_ts_us: 0,
+                width: 3840,
+                height: 2160,
+                annex_b: Vec::new(),
+            };
+            let mut sent = 0;
+            let mut tail = 0;
+            for slot in 0..36_000 {
+                if manual && slot == 40 {
+                    r.set_limit(u32::MAX);
+                    assert_eq!(r.effective(), 75_000_000);
+                }
+                let now = t + Duration::from_secs_f64(f64::from(slot) / 60.);
+                let missed = if slot < windows * 36 {
+                    matches!(slot % 36, 4 | 5)
+                } else {
+                    sporadic && slot % 360 == 4
+                };
+                if r.effective() != budget.target_bps() {
+                    budget.change(now, r.effective());
+                }
+                let bps = quality.target(r.effective(), 160_000_000, EncoderTier::Amf, now);
+                if quality.request(bps, now) {
+                    quality.accepted(true);
+                }
+                r.admission(now, missed);
+                r.set_asked(bps);
+                if !missed && !budget.blocked(now) {
+                    let bytes = (bps / 480) as usize;
+                    frame.annex_b.resize(bytes, 0);
+                    if let Some(normalized) = budget.record(now, &frame) {
+                        quality.observe(normalized);
+                    }
+                    r.ack(now + Duration::from_millis(4), bytes, (3, 1), 2, false);
+                    sent += 1;
+                    if slot >= 35_700 {
+                        tail += bytes * 8;
+                    }
+                }
+                if slot >= windows * 36 + 600 {
+                    assert!(bps >= 75_000_000, "window {windows} slot {slot} rate {bps}");
+                }
+            }
+            assert!(sent >= 35_850 && tail / 5 >= 75_000_000);
+        }
+    }
+
+    #[test]
+    fn local_misses_do_not_compound_a_congestion_cut() {
         let mut r = Rate::new(75_000_000, 2);
         r.set_format(75_000_000, 160_000_000);
         let t = r.since;
-        for frame in 0..=36 {
-            let now = t + Duration::from_secs_f64(f64::from(frame) / 60.);
-            r.admission(now, frame % 6 == 0);
-            if frame == 1 {
-                assert_eq!(r.effective(), 75_000_000);
-            }
+        r.admission(t, false);
+        assert!(r.packets(t + WINDOW, 1_000, 100));
+        r.pressure(t + WINDOW);
+        let reduced = r.target;
+        assert_eq!(reduced, 45_000_000);
+        for slot in 0..=36 {
+            r.admission(t + WINDOW + Duration::from_secs_f64(f64::from(slot) / 60.), true);
         }
-        let reduced = r.effective();
-        assert_eq!(reduced, 60_000_000);
-        for frame in 37..=540 {
-            let now = t + Duration::from_secs_f64(f64::from(frame) / 60.);
-            r.admission(now, false);
-            r.ack(now, (reduced / 8 / 60) as usize, (3, 1), 2, false);
-            if frame <= 480 {
-                assert_eq!(r.effective(), reduced);
-            }
+        assert_eq!(r.target, reduced);
+        assert!(!r.can_follow(t + WINDOW * 3, Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn an_isolated_delayed_ack_cannot_slow_the_next_ordinary_write() {
+        for rate in [75_000_000, 112_500_000, 150_000_000] {
+            let mut r = Rate::new(rate, 1);
+            let now = r.since + Duration::from_millis(46);
+            let bytes = (rate / 480) as usize;
+            r.admission(r.since, false);
+            r.ack(now, bytes, (42, 4), 1, false);
+            assert_eq!(r.pace_limit(now), u32::MAX);
+            r.ack(now + Duration::from_millis(46), bytes, (42, 4), 1, false);
+            assert!(r.effective() < rate / 2);
         }
-        assert_eq!(r.effective(), reduced + reduced / 20);
-        for frame in 541..=580 {
-            let now = t + Duration::from_secs_f64(f64::from(frame) / 60.);
-            r.admission(now, frame % 6 == 0);
-        }
-        assert!(r.effective() < reduced);
-        assert_eq!(r.admissions.backoff, HOLD * 2);
     }
 
     #[test]

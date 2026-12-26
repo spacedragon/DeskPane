@@ -729,9 +729,12 @@ fn run_windows_display_pipeline<F>(
                             return Ok(());
                         }
                     }
+                    let blocked = || config.recovery.as_ref().is_some_and(|ctrl|
+                        ctrl.backpressure.load(Ordering::Acquire) || ctrl.hold.load(Ordering::Acquire));
+                    let resume = pacer.release_pressure(blocked());
                     let timeout = pacer.next_acquire_timeout_ms(
                         std::time::Instant::now(),
-                        immediate,
+                        immediate || resume,
                         cadence.fps(),
                         due_timer.is_high_resolution(),
                     );
@@ -796,9 +799,10 @@ fn run_windows_display_pipeline<F>(
                         sampled, valid, acquire.missing_texture, &force_idr, config.recovery.as_deref(),
                     )?;
                     let present_at = fresh.as_ref().and_then(|f| f.present_at);
+                    let resume = !acquire.missing_texture && (resume || pacer.release_pressure(blocked()));
                     let resolved = pacer.resolve(
                         sampled,
-                        immediate || requested_key || plan != Recovery::Normal || restarted
+                        resume || immediate || requested_key || plan != Recovery::Normal || restarted
                             || conversion.awaiting_nv12_key || key.pending && pacer.has_waiting(),
                         fresh,
                         present_at,
@@ -958,6 +962,9 @@ fn run_windows_display_pipeline<F>(
                     if skip && !idle {
                         acquire.hold_skip = held;
                         acquire.pressure_skip = !held && pressure;
+                        if acquire.pressure_skip {
+                            pacer.pressure_skip();
+                        }
                         acquire.budget_skip = !held && !pressure && blocked;
                     }
                     if skip {

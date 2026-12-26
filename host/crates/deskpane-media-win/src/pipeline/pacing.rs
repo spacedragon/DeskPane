@@ -32,6 +32,7 @@ pub struct ResolvedFrame<T> {
 pub struct FramePacer<T> {
     sampler: Sampler,
     waiting: Option<T>,
+    retry: bool,
     game: bool,
     last_real_frame_at: Option<Instant>,
     /// Newest pointer-only update that no emitted frame has shown yet.
@@ -43,6 +44,7 @@ impl<T> FramePacer<T> {
         Self {
             sampler: Sampler::new(fps),
             waiting: None,
+            retry: false,
             game: false,
             last_real_frame_at: None,
             held_pointer: None,
@@ -64,13 +66,26 @@ impl<T> FramePacer<T> {
     /// Discards any parked frame when the desktop changes or becomes masked.
     pub fn clear_waiting(&mut self) {
         self.waiting = None;
+        self.retry = false;
         self.last_real_frame_at = None;
         self.held_pointer = None;
     }
 
+    /// This slot never reached the encoder. Keep polling DXGI for a newer
+    /// image, then consume just one replacement when the sender releases it.
+    #[cfg(any(windows, test))]
+    pub(super) fn pressure_skip(&mut self) {
+        self.retry = true;
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn release_pressure(&mut self, blocked: bool) -> bool {
+        !blocked && std::mem::take(&mut self.retry)
+    }
+
     /// Remaining time until the parked frame becomes due.
     pub fn wait_until_due(&self, now: Instant) -> Option<Duration> {
-        self.waiting.as_ref().and_then(|_| self.sampler.wait(now))
+        self.waiting.as_ref().filter(|_| !self.retry).and_then(|_| self.sampler.wait(now))
     }
 
     /// Timeout to pass to `CaptureBackend::acquire_frame`.
@@ -90,6 +105,9 @@ impl<T> FramePacer<T> {
     ) -> u32 {
         if immediate {
             return 0;
+        }
+        if self.retry {
+            return 2;
         }
         let idle_timeout = (1000 / target_fps.max(1)).clamp(4, 33);
         if self.waiting.is_some() {
@@ -1037,6 +1055,29 @@ mod tests {
         assert_eq!(fresher.frame, Some(6));
         assert!(!fresher.waited);
         assert!(!pacer.has_waiting());
+    }
+
+    #[test]
+    fn a_released_send_slot_consumes_the_latest_image_without_a_full_period_wait() {
+        let mut p = FramePacer::new(30);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let resolve = |p: &mut FramePacer<u32>, dt, image, immediate| {
+            p.resolve(t + ms(dt), immediate, image, None, false, |_| false).frame
+        };
+        assert_eq!(resolve(&mut p, 0, Some(1), false), Some(1));
+        p.pressure_skip();
+        assert!(!p.release_pressure(true));
+        assert_eq!(resolve(&mut p, 8, Some(2), false), None);
+        assert!(p.next_acquire_timeout_ms(t + ms(9), false, 30, true) <= 2);
+        let resume = p.release_pressure(false);
+        assert_eq!(resolve(&mut p, 10, Some(3), resume), Some(3));
+        assert!(!p.has_waiting());
+        assert!(!p.release_pressure(false));
+        assert_eq!(resolve(&mut p, 16, Some(4), false), None);
+        p.pressure_skip();
+        p.clear_waiting();
+        assert!(!p.release_pressure(false));
     }
 
     #[test]
