@@ -135,12 +135,13 @@ pub struct Cadence {
     window: Option<Instant>,
     samples: u32,
     needed: [u32; 4],
+    budget: u32,
 }
 
 impl Cadence {
     pub fn new(requested: u32) -> Self {
         let requested = requested.clamp(MIN_FPS, MAX_FPS);
-        Self { requested, window: None, samples: 0, needed: [requested; 4] }
+        Self { requested, window: None, samples: 0, needed: [requested; 4], budget: requested }
     }
 
     pub fn request(&mut self, fps: u32) {
@@ -158,8 +159,7 @@ impl Cadence {
     /// the bits of those slots, but never more than they would get at 60 fps,
     /// so that a nearly still desktop does not save up for one huge frame.
     pub fn budget_fps(&self) -> u32 {
-        let fps = self.fps();
-        self.needed.into_iter().max().unwrap_or(fps).clamp(fps.min(60), fps)
+        self.budget
     }
 
     /// Counts a sample. Demand rises at once and falls after two seconds.
@@ -173,6 +173,13 @@ impl Cadence {
         let demand = (f64::from(self.samples - 1) / elapsed).round() as u32;
         self.needed.rotate_right(1);
         self.needed[0] = demand;
+        let fps = self.fps();
+        let next = self.needed.into_iter().max().unwrap_or(fps).clamp(fps.min(60), fps);
+        // A single update on either side of a half-second boundary is
+        // measurement noise. Never reprogram the encoder just for that.
+        if next.abs_diff(self.budget) > 2 || next == fps {
+            self.budget = next;
+        }
         self.window = Some(now);
         self.samples = 1;
     }

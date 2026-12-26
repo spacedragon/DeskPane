@@ -297,7 +297,14 @@ impl Quality {
             };
         }
         let cold = u64::from(self.cold);
-        if u64::from(self.desired) * 100 > cold * 115 {
+        let desired = u64::from(self.desired);
+        if !self.failed && desired > cold && desired * 100 <= cold * 115
+            && normalized_bps >= desired && normalized_bps <= desired * 11 / 10
+        {
+            // A small live increase is already visible in the bitstream.
+            self.cold = self.desired;
+            self.capped_windows = 0;
+        } else if desired * 100 > cold * 115 {
             if normalized_bps * 100 > cold * 110 {
                 // The live increase took effect, or the last accepted one did.
                 self.cold = if self.failed {
@@ -876,4 +883,34 @@ mod tests {
         q.reopened();
         assert!(!q.should_reopen(t + Duration::from_secs(8)));
     }
+}
+
+#[test]
+fn budget_jitter_never_forces_a_cold_restore() {
+    use super::Cadence;
+    let mut c = Cadence::new(120);
+    let mut now = Instant::now();
+    let mut q = Quality::new(72_000_000, now);
+    let mut fps = 120;
+    let mut restarts = 0;
+    for sample in 0..4800 {
+        now += Duration::from_secs(1) / (80 - (sample / 320) % 2);
+        if c.budget_fps() != fps {
+            q.set_fps(fps, c.budget_fps());
+            fps = c.budget_fps();
+        }
+        c.sampled(now);
+        let desired = q.target(60_000_000, 160_000_000, EncoderTier::Nvenc, now);
+        if q.request(desired, now) {
+            q.accepted(true);
+        }
+        if sample % 40 == 39 {
+            q.observe(u64::from(desired));
+        }
+        if q.should_reopen(now) {
+            restarts += 1;
+            q.reopened();
+        }
+    }
+    assert_eq!(restarts, 0);
 }
