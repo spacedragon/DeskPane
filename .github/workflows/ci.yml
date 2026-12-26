@@ -238,6 +238,8 @@ jobs:
         include:
           - name: macOS
             os: macos-26
+            # These runners are too slow for the send and read limits of its large frames.
+            skip: --skip transport::media::held::stalled_reader_cannot_let_deltas_pass_the_repair
           - name: Windows
             os: windows-2025
             # Windows Server has no HEVC encoder to make the test picture with.
@@ -290,7 +292,6 @@ jobs:
           DESKPANE_PROFILE_DIR: ${{ runner.temp }}/deskpane-profile
         run: >-
           cargo test --locked --no-fail-fast --
-          --skip transport::media::held::stalled_reader_cannot_let_deltas_pass_the_repair
           --skip transport::media::held::live_gate_recovers_after_the_missing_delta_then_resumes_on_same_connection
           --skip transport::media::resume::a_hole_must_not_hide_recovery_progress
           --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix
