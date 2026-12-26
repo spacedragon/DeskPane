@@ -193,7 +193,8 @@ pub(super) enum Request {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrameRates {
-    pub captured: Option<f64>,
+    pub source: Option<f64>,
+    pub sent: Option<f64>,
     pub decoded: f64,
     pub presented: Option<f64>,
 }
@@ -687,10 +688,15 @@ impl Stream {
         let (prev, slots, drops) = self.counters;
         let delta = decoded.saturating_sub(prev);
         let decoded_fps = delta as f64 / seconds;
+        let host_source_fps = host
+            .filter(|w| w.duration_ms > 0)
+            .and_then(|w| Some(f64::from(w.source_updates?) * 1000. / w.duration_ms as f64));
+        let host_sent_fps = host
+            .filter(|w| w.duration_ms > 0)
+            .map(|w| f64::from(w.sent) * 1000. / w.duration_ms as f64);
         self.frame_rates = (!self.visibility.suspended()).then(|| FrameRates {
-            captured: host
-                .filter(|w| w.duration_ms > 0)
-                .map(|w| f64::from(w.captured) * 1000. / w.duration_ms as f64),
+            source: host_source_fps,
+            sent: host_sent_fps,
             decoded: decoded_fps,
             presented: (!self.legacy && d.first_presented.is_some()).then_some(fps),
         });
@@ -701,6 +707,8 @@ impl Stream {
             crate::model::stats_overlay::StatsTxSnapshot {
                 mbps,
                 peak_mbps: w.peak_100ms_bytes as f64 * 0.00008,
+                source_fps: host_source_fps,
+                sent_fps: host_sent_fps,
                 skips: w.budget_skips + w.hold_skips + w.pressure_skips,
                 drops: w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed,
             }
@@ -891,6 +899,23 @@ mod tests {
     }
 
     #[test]
+    fn absent_source_count_never_uses_sampled_capture() {
+        for (duration_ms, source_updates, expected) in [
+            (1000, None, None),
+            (0, Some(100), None),
+            (1000, Some(0), Some(0.)),
+            (500, Some(60), Some(120.)),
+        ] {
+            let mut s = Stream::default();
+            s.host = Some(HostWindow { source_updates, captured: 30, duration_ms, ..Default::default() });
+            s.window -= Duration::from_secs(1);
+            s.sample(0, 0, (0, 0), None, None, AvSyncSnapshot::default());
+            assert_eq!(s.frame_rates.unwrap().source, expected);
+            assert_eq!(s.stats.tx.unwrap().source_fps, expected);
+        }
+    }
+
+    #[test]
     fn sparse_desktop_and_repair_only_affect_video_details() {
         use crate::model::link::LinkQuality;
         use crate::model::state::{HostLink, TransportKind};
@@ -904,7 +929,7 @@ mod tests {
         assert!(s.received_mbps().is_none());
         // A quiet desktop can exceed 1 Mbps at just seven updates per second.
         s.update_metrics(NetworkVideoMetrics { bitrate_mbps: 1.8, ..Default::default() });
-        s.host = Some(HostWindow { captured: 9, duration_ms: 1250, ..Default::default() });
+        s.host = Some(HostWindow { source_updates: Some(9), captured: 8, sent: 5, duration_ms: 1250, ..Default::default() });
         for seq in 1..=7 {
             s.display.lock().presented(VideoPresented { epoch: 1, seq }, f64::from(seq));
         }
@@ -912,7 +937,8 @@ mod tests {
         s.sample(7, 0, (0, 0), Some(1), None, AvSyncSnapshot::default());
         let rates = s.frame_rates.unwrap();
         assert_eq!(s.received_mbps(), Some(1.8));
-        assert_eq!(rates.captured, Some(7.2));
+        assert_eq!(rates.source, Some(7.2));
+        assert_eq!(rates.sent, Some(4.0));
         assert_eq!(rates.presented, Some(rates.decoded));
         assert!(rates.decoded > 0. && rates.decoded < 15.);
         assert_eq!(signal_bars(&link, false).2, 3);
@@ -921,7 +947,7 @@ mod tests {
         s.window -= Duration::from_secs(1);
         s.sample(7, 0, (0, 0), Some(1), None, AvSyncSnapshot::default());
         let rates = s.frame_rates.unwrap();
-        assert_eq!(rates.captured, None);
+        assert_eq!(rates.source, None);
         assert_eq!(rates.presented, Some(0.));
         assert_eq!(signal_bars(&link, false).2, 3);
         s.invalidate();

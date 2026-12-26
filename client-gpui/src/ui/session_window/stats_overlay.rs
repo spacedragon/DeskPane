@@ -6,9 +6,10 @@ use gpui_kit::*;
 use super::{BANNER_HEIGHT, BANNER_TOP, SessionWindowView, Surface, hud_choice};
 use crate::model::state::ScaleMode;
 use crate::model::stats_overlay::{
-    HORIZONTAL_PAD_Y, SafeAreaInput, StatsDetail, StatsMode, StatsPosition, StatsSnapshot,
-    VERTICAL_GAP, VERTICAL_PAD_X, VERTICAL_PAD_Y, choose_horizontal_layout, estimate_vertical_size,
-    place_overlay, safe_overlay_bounds,
+    BORDER_WIDTH, FlushEdges, HORIZONTAL_PAD_Y, SafeAreaInput, StatsDetail, StatsMode,
+    StatsPosition, StatsSnapshot, VERTICAL_GAP, VERTICAL_PAD_X, VERTICAL_PAD_Y,
+    choose_horizontal_layout, estimate_vertical_size, minimal_visible_count, place_overlay,
+    safe_overlay_bounds, video_edge_bounds,
 };
 use crate::model::viewport::{RectF, SizeF};
 
@@ -18,13 +19,15 @@ const LINE_HEIGHT: f32 = 16.0;
 const DENSE_FONT_SIZE: f32 = 11.0;
 const DENSE_LINE_HEIGHT: f32 = 15.0;
 const SHADOW_PAD: f32 = 2.0;
+const CORNER_RADIUS: f32 = 7.0;
 
-// Translucent dark glass background so the desktop stays visible behind the overlay.
-const OVERLAY_BG: u32 = 0x0B0E1473;
-const OVERLAY_BORDER: u32 = 0xFFFFFF29;
+// Significantly lighter translucent dark backing so the video stays clearly visible;
+// crisp dark text stroke + drop shadow keep white text legible on pure white & black.
+const OVERLAY_BG: u32 = 0x06080D45;
+const OVERLAY_BORDER: u32 = 0xFFFFFF2E;
 const TEXT_FG: u32 = 0xFFFFFF;
-const TEXT_STROKE: u32 = 0x000000B3;
-const TEXT_SHADOW: u32 = 0x000000D9;
+const TEXT_STROKE: u32 = 0x000000D4;
+const TEXT_SHADOW: u32 = 0x000000F0;
 
 /// Shaped item widths, reused across video frames between the 1-second samples.
 ///
@@ -107,7 +110,7 @@ pub(super) struct OverlayRenderArgs<'a> {
     pub obstacle: Option<Bounds<Pixels>>,
 }
 
-/// Renders crisp white text with a subtle 1-physical-pixel dark outline and drop shadow
+/// Renders crisp white text with a subtle 4-way dark outline and drop shadow
 /// so it remains readable over both pure white and pure black video frames.
 fn shadowed_text(text: String, nowrap: bool) -> Div {
     let layer = |dx: f32, dy: f32, color: u32| {
@@ -124,9 +127,10 @@ fn shadowed_text(text: String, nowrap: bool) -> Div {
         .relative()
         .min_w_0()
         .max_w_full()
-        .child(layer(-0.5, 0.0, TEXT_STROKE))
-        .child(layer(0.5, 0.0, TEXT_STROKE))
-        .child(layer(0.0, -0.5, TEXT_STROKE))
+        .child(layer(-0.6, 0.0, TEXT_STROKE))
+        .child(layer(0.6, 0.0, TEXT_STROKE))
+        .child(layer(0.0, -0.6, TEXT_STROKE))
+        .child(layer(0.0, 0.6, TEXT_STROKE))
         .child(layer(0.0, 1.0, TEXT_SHADOW))
         .child(
             div()
@@ -146,6 +150,106 @@ fn bounds_to_rect(bounds: Bounds<Pixels>, y_offset: f64) -> RectF {
     }
 }
 
+/// Platform safe bounds in canvas coordinates, including macOS camera-notch
+/// screen safe-area insets when a fullscreen window extends behind the notch.
+fn window_safe_in_canvas(window: &Window, titlebar_offset: f64) -> RectF {
+    let base = bounds_to_rect(window.fully_visible_bounds(), titlebar_offset);
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        unsafe extern "C" {
+            fn dp_mac_window_safe_insets(
+                view: *mut std::ffi::c_void,
+                top: *mut f64,
+                left: *mut f64,
+                bottom: *mut f64,
+                right: *mut f64,
+            );
+        }
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            let (mut top, mut left, mut bottom, mut right) = (0.0, 0.0, 0.0, 0.0);
+            unsafe {
+                dp_mac_window_safe_insets(
+                    appkit.ns_view.as_ptr(),
+                    &mut top,
+                    &mut left,
+                    &mut bottom,
+                    &mut right,
+                );
+            }
+            if top > 0.0 || left > 0.0 || bottom > 0.0 || right > 0.0 {
+                let vp = window.viewport_size();
+                let notch_safe = RectF {
+                    x: left,
+                    y: top - titlebar_offset,
+                    width: (f64::from(vp.width) - left - right).max(0.0),
+                    height: (f64::from(vp.height) - top - bottom).max(0.0),
+                };
+                let l = base.x.max(notch_safe.x);
+                let t = base.y.max(notch_safe.y);
+                let r = (base.x + base.width).min(notch_safe.x + notch_safe.width);
+                let b = (base.y + base.height).min(notch_safe.y + notch_safe.height);
+                return RectF {
+                    x: l,
+                    y: t,
+                    width: (r - l).max(0.0),
+                    height: (b - t).max(0.0),
+                };
+            }
+        }
+    }
+    base
+}
+
+fn measure_single_width(line: &str, font_size: f32, window: &Window) -> f32 {
+    let mut font = window.text_style().font();
+    font.weight = FontWeight::MEDIUM;
+    let run = TextRun {
+        len: line.len(),
+        font,
+        ..Default::default()
+    };
+    let shaped = window.text_system().shape_line(
+        SharedString::from(line.to_owned()),
+        px(font_size),
+        &[run],
+        None,
+    );
+    f32::from(shaped.width).ceil() + SHADOW_PAD
+}
+
+/// Applies rounded corners and borders only on the inward-facing sides of the overlay.
+fn apply_flush_chrome(mut pill: Div, flush: FlushEdges) -> Div {
+    let r = px(CORNER_RADIUS);
+    if !flush.top && !flush.left {
+        pill = pill.rounded_tl(r);
+    }
+    if !flush.top && !flush.right {
+        pill = pill.rounded_tr(r);
+    }
+    if !flush.bottom && !flush.left {
+        pill = pill.rounded_bl(r);
+    }
+    if !flush.bottom && !flush.right {
+        pill = pill.rounded_br(r);
+    }
+    if !flush.top {
+        pill = pill.border_t_1();
+    }
+    if !flush.right {
+        pill = pill.border_r_1();
+    }
+    if !flush.bottom {
+        pill = pill.border_b_1();
+    }
+    if !flush.left {
+        pill = pill.border_l_1();
+    }
+    pill
+}
+
 /// Builds the non-occluding stats overlay element inside the visible video frame.
 /// Returns `None` when the usable video area is empty.
 pub(super) fn render_overlay(
@@ -153,15 +257,17 @@ pub(super) fn render_overlay(
     cache: &mut StatsOverlayCache,
     window: &Window,
 ) -> Option<Div> {
-    let safe_win = bounds_to_rect(window.fully_visible_bounds(), args.titlebar_offset);
-    let safe_rect = safe_overlay_bounds(SafeAreaInput {
+    let safe_win = window_safe_in_canvas(window, args.titlebar_offset);
+    let area_input = SafeAreaInput {
         canvas_size: args.canvas_size,
         video_size: args.video_size,
         scale_mode: args.scale_mode,
         window_safe_in_canvas: safe_win,
         is_fullscreen: args.is_fullscreen,
         top_banner_bottom: args.top_banner_bottom,
-    });
+    };
+    let edge_rect = video_edge_bounds(area_input);
+    let safe_rect = safe_overlay_bounds(area_input);
     if safe_rect.width < 16.0 || safe_rect.height < 16.0 {
         return None;
     }
@@ -172,9 +278,31 @@ pub(super) fn render_overlay(
     } else {
         (FONT_SIZE, LINE_HEIGHT)
     };
-    let items = args.snapshot.items(args.detail);
+    let mut items = args.snapshot.items(args.detail);
     cache.measure(args.detail, args.position, &items, font_size, window);
-    let widths = &cache.widths;
+
+    // In Minimal mode, drop secondary items when the available width is too narrow,
+    // keeping only the most important metric (displayed FPS).
+    let mut active_widths: Vec<f32> = cache.widths.clone();
+    if args.detail == StatsDetail::Minimal {
+        let keep = minimal_visible_count(&active_widths, safe_rect.width as f32, horizontal);
+        items.truncate(keep);
+        active_widths.truncate(keep);
+        if items.len() == 1 {
+            let pad = if horizontal {
+                crate::model::stats_overlay::HORIZONTAL_TIGHT_PAD_X * 2.0 + BORDER_WIDTH * 2.0
+            } else {
+                VERTICAL_PAD_X * 2.0 + BORDER_WIDTH * 2.0
+            };
+            if active_widths[0] + pad > safe_rect.width as f32 {
+                let compact = args.snapshot.minimal_compact_item();
+                active_widths[0] = measure_single_width(&compact, font_size, window);
+                items[0] = compact;
+            }
+        }
+    }
+
+    let widths = &active_widths;
     let initial_size = if horizontal {
         choose_horizontal_layout(widths, line_height, safe_rect.width as f32).estimated_size
     } else {
@@ -190,20 +318,19 @@ pub(super) fn render_overlay(
     }
 
     let slot_w = slot.width as f32;
-    let mut pill = div()
-        .flex_none()
-        .max_h_full()
-        .overflow_hidden()
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(rgba(OVERLAY_BORDER))
-        .bg(rgba(OVERLAY_BG))
-        .shadow(vec![
-            BoxShadow::new(px(0.0), px(1.0), rgba(0x00000048).into()).blur_radius(px(4.0)),
-        ])
-        .text_size(px(font_size))
-        .line_height(px(line_height))
-        .font_weight(FontWeight::MEDIUM);
+    let flush = FlushEdges::between(placement.rect, edge_rect);
+    let mut pill = apply_flush_chrome(
+        div()
+            .flex_none()
+            .max_h_full()
+            .overflow_hidden()
+            .border_color(rgba(OVERLAY_BORDER))
+            .bg(rgba(OVERLAY_BG))
+            .text_size(px(font_size))
+            .line_height(px(line_height))
+            .font_weight(FontWeight::MEDIUM),
+        flush,
+    );
     #[cfg(test)]
     {
         pill = pill.child(cache.pill.marker());
@@ -263,8 +390,10 @@ pub(super) fn render_overlay(
 
     container = if placement.anchor.is_top() {
         container.items_start()
-    } else {
+    } else if placement.anchor.is_bottom() {
         container.items_end()
+    } else {
+        container.items_center()
     };
 
     Some(container.child(pill))
@@ -316,21 +445,30 @@ fn build_controls<V: 'static>(
             .on_click(cx.listener(move |this, _, _, cx| on_mode(this, item, cx)))
         }));
 
+    let pos_choice = |id: (&'static str, usize), pos: StatsPosition| {
+        let label = pos.label();
+        hud_choice(
+            id,
+            format!("{} · {label}", tr::stats_position()),
+            label,
+            position == pos,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| on_position(this, pos, cx)))
+    };
+
     let pos_row = |row_id: &'static str, row: [StatsPosition; 3]| {
         div()
             .flex()
             .gap(px(4.0))
-            .children(row.into_iter().enumerate().map(move |(index, pos)| {
-                let label = pos.label();
-                hud_choice(
-                    (row_id, index),
-                    format!("{} · {label}", tr::stats_position()),
-                    label,
-                    position == pos,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| on_position(this, pos, cx)))
-            }))
+            .children(row.into_iter().enumerate().map(|(index, pos)| pos_choice((row_id, index), pos)))
     };
+
+    let mid_row = div()
+        .flex()
+        .gap(px(4.0))
+        .child(pos_choice(("hud-stats-pos-mid", 0), StatsPosition::LeftCenter))
+        .child(div().flex_1())
+        .child(pos_choice(("hud-stats-pos-mid", 1), StatsPosition::RightCenter));
 
     div()
         .flex()
@@ -353,6 +491,7 @@ fn build_controls<V: 'static>(
                     .child(tr::stats_position()),
             )
             .child(pos_row("hud-stats-pos-top", StatsPosition::TOP_ROW))
+            .child(mid_row)
             .child(pos_row("hud-stats-pos-bottom", StatsPosition::BOTTOM_ROW))
         })
 }
@@ -491,16 +630,15 @@ mod tests {
         let _language = lock_language();
         let mut app = TestAppContext::single();
         let mut probe = open(&mut app, StatsDetail::Normal, StatsPosition::BottomRight);
-        // 16:9 video in 1800x900 covers x 100..1700, so the safe area is
-        // x 112..1688 and y 12..888.
+        // 16:9 video in 1800x900 covers x 100..1700, y 0..900 -> flush against video edges.
         probe.1.simulate_resize(size(px(1800.0), px(900.0)));
         for position in StatsPosition::ALL {
             let pill = paint(&mut probe, |s| s.position = position);
             assert!(
                 if position.is_left() {
-                    near(pill.left(), 112.0)
+                    near(pill.left(), 100.0)
                 } else if position.is_right() {
-                    near(pill.right(), 1688.0)
+                    near(pill.right(), 1700.0)
                 } else {
                     near(pill.center().x, 900.0)
                 },
@@ -508,13 +646,15 @@ mod tests {
             );
             assert!(
                 if position.is_top() {
-                    near(pill.top(), 12.0)
+                    near(pill.top(), 0.0)
+                } else if position.is_bottom() {
+                    near(pill.bottom(), 900.0)
                 } else {
-                    near(pill.bottom(), 888.0)
+                    near(pill.center().y, 450.0)
                 },
                 "{position:?}: {pill:?}"
             );
-            // Three rows in a corner, one row in the center.
+            // Three rows on corners/side edges, one row on top/bottom center.
             assert_eq!(
                 pill.size.height > px(LINE_HEIGHT * 2.0),
                 !position.is_horizontal(),
@@ -574,7 +714,7 @@ mod tests {
                     s.detail = detail;
                     s.capsule = None;
                 });
-                assert!(near(alone.top(), 12.0), "{detail:?}: {alone:?}");
+                assert!(near(alone.top(), 0.0), "{detail:?}: {alone:?}");
                 let moved = paint(&mut probe, |s| s.capsule = Some(Default::default()));
                 let hint = probe
                     .0
@@ -599,6 +739,25 @@ mod tests {
         assert_eq!(banner_bottom(TopLeft, Normal, false, true), Some(52.0));
         assert_eq!(banner_bottom(TopCenter, Normal, false, true), None);
         assert_eq!(banner_bottom(TopCenter, Detailed, false, true), Some(52.0));
+    }
+
+    #[test]
+    fn minimal_mode_stays_single_row_by_dropping_latency_when_narrow() {
+        let _language = lock_language();
+        let mut app = TestAppContext::single();
+        let mut probe = open(&mut app, StatsDetail::Minimal, StatsPosition::TopCenter);
+        probe.1.simulate_resize(size(px(1280.0), px(720.0)));
+        let wide = paint(&mut probe, |_| {});
+        assert!(wide.size.height < px(LINE_HEIGHT * 2.0), "{wide:?}");
+
+        // Narrow window where both "Display 60 fps" and "Latency 18 ms" cannot fit on one row.
+        probe.1.simulate_resize(size(px(150.0), px(400.0)));
+        let narrow = paint(&mut probe, |_| {});
+        assert!(narrow.size.width < wide.size.width, "{narrow:?} vs {wide:?}");
+        assert!(
+            narrow.size.height < px(LINE_HEIGHT * 2.0),
+            "minimal mode should drop secondary items rather than wrap: {narrow:?}"
+        );
     }
 
     /// The other tests use a placeholder font. Only real glyph widths can show
@@ -746,7 +905,8 @@ mod tests {
             assert_eq!(s.prefs.profile(None).stats_mode(), StatsMode::Normal);
             s.cache.pill.bounds()
         });
-        assert!((f32::from(normal_br_pill.right()) - 1268.0).abs() < 1.5);
+        assert!((f32::from(normal_br_pill.right()) - 1280.0).abs() < 1.5);
+        assert!((f32::from(normal_br_pill.bottom()) - 720.0).abs() < 1.5);
         assert_eq!(store.load().profile(None).stats_mode(), StatsMode::Normal);
 
         // Position selector is now visible; click BottomCenter (row 2, middle column).

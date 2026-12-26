@@ -1428,6 +1428,11 @@ pub struct HostWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<VideoStartup>,
     pub duration_ms: u64,
+    /// Desktop picture updates before frame limiting in this window. Count
+    /// surplus updates once, excluding idle polls, pointer-only and reused frames.
+    /// Zero means measured inactivity. Omit when the source cannot report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_updates: Option<u32>,
     pub captured: u32,
     pub idle: u32,
     pub reused: u32,

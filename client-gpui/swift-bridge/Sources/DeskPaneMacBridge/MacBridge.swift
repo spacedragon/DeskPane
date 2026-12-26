@@ -2036,6 +2036,41 @@ public func dp_mac_session_window(_ view: UnsafeMutableRawPointer?, _ restore: U
     if restore != 0 && window.isMiniaturized { window.deminiaturize(nil) }
 }
 
+/// Reports how many points of `view` extend outside the screen's safe area
+/// (for example behind a MacBook camera notch in fullscreen).
+@_cdecl("dp_mac_window_safe_insets")
+public func dp_mac_window_safe_insets(
+    _ view: UnsafeMutableRawPointer?,
+    _ top: UnsafeMutablePointer<Double>?,
+    _ left: UnsafeMutablePointer<Double>?,
+    _ bottom: UnsafeMutablePointer<Double>?,
+    _ right: UnsafeMutablePointer<Double>?
+) {
+    top?.pointee = 0
+    left?.pointee = 0
+    bottom?.pointee = 0
+    right?.pointee = 0
+    guard let view,
+          let nsView = Unmanaged<NSView>.fromOpaque(view).takeUnretainedValue() as NSView?,
+          let window = nsView.window,
+          let screen = window.screen
+    else { return }
+    let screenFrame = screen.frame
+    let insets = screen.safeAreaInsets
+    let safeRect = NSRect(
+        x: screenFrame.minX + insets.left,
+        y: screenFrame.minY + insets.bottom,
+        width: max(0, screenFrame.width - insets.left - insets.right),
+        height: max(0, screenFrame.height - insets.top - insets.bottom)
+    )
+    let viewInWindow = nsView.convert(nsView.bounds, to: nil)
+    let viewOnScreen = window.convertToScreen(viewInWindow)
+    top?.pointee = max(0, Double(viewOnScreen.maxY - safeRect.maxY))
+    bottom?.pointee = max(0, Double(safeRect.minY - viewOnScreen.minY))
+    left?.pointee = max(0, Double(safeRect.minX - viewOnScreen.minX))
+    right?.pointee = max(0, Double(viewOnScreen.maxX - safeRect.maxX))
+}
+
 @_cdecl("dp_mac_window_menu")
 public func dp_mac_window_menu(
     _ title: UnsafePointer<CChar>, _ minimize: UnsafePointer<CChar>, _ zoom: UnsafePointer<CChar>
