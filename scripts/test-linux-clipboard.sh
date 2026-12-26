@@ -18,39 +18,6 @@ new_dir() {
 work=$(new_dir "${TMPDIR:-/tmp}/deskpane") || exit 1
 trap 'rm -rf -- "$work"' EXIT
 declare -f new_dir >"$work/fixture.sh"
-cat >>"$work/fixture.sh" <<'FIXTURE'
-cleanup() {
-    local status=$?
-    # Pin each direct child before checking ownership so PID reuse cannot redirect signals.
-    python3 -I - "$@" <<'PYTHON' || { (( status )) || status=1; }
-import os, select, signal, sys, time
-children = set()
-for pid in map(int, sys.argv[1:]):
-    try:
-        fd = os.pidfd_open(pid)
-        with open(f"/proc/{pid}/stat") as stat:
-            if int(stat.read().rsplit(")", 1)[1].split()[1]) == os.getppid():
-                children.add(fd)
-    except (ProcessLookupError, FileNotFoundError):
-        pass
-for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 1)):
-    for fd in children:
-        try:
-            signal.pidfd_send_signal(fd, sig)
-        except ProcessLookupError:
-            pass
-    deadline = time.monotonic() + grace
-    while children:
-        exited, _, _ = select.select(list(children), [], [], max(0, deadline - time.monotonic()))
-        if not exited:
-            break
-        children.difference_update(exited)
-if children:
-    sys.exit("Fixture children did not exit")
-PYTHON
-    exit "$status"
-}
-FIXTURE
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME="$work" XDG_RUNTIME_DIR="$work"
 unset DISPLAY XAUTHORITY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE \
@@ -100,7 +67,12 @@ export DESKPANE_TEST_OWNER="$1"
 if [[ $3 != --access-checks || $4 == images ]]; then "$1" --ignored isolated_no_display; fi
 kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --no-kactivities -s wayland-clip &
 kwin=$!
-trap 'cleanup "$kwin" ${xwayland:+"$xwayland"}' EXIT
+cleanup() {
+    if [[ -n ${xwayland:-} ]]; then kill "$xwayland" 2>/dev/null || true; fi
+    kill "$kwin" 2>/dev/null || true
+    wait || true
+}
+trap cleanup EXIT
 export WAYLAND_DISPLAY=wayland-clip
 for _ in {1..100}; do
     [[ -S "$HOME/wayland-clip" ]] && break
@@ -160,7 +132,7 @@ if [[ $3 == --access-checks ]]; then
 source "$HOME/fixture.sh"
 env -u DISPLAY -u WAYLAND_DISPLAY kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --no-kactivities -s wayland-host-test &
 host_display=$!
-trap 'cleanup "$host_display"' EXIT
+trap 'kill "$host_display" 2>/dev/null || true; wait || true' EXIT
 for _ in {1..100}; do
     [[ -S "$HOME/wayland-host-test" ]] && break
     sleep .05
@@ -219,11 +191,10 @@ if [[ -n $2 ]]; then
     # The virtual seat has no pointer. Put a second compositor on the private
     # X server so an actual input event supplies the focused window's serial.
     dbus-run-session -- bash -euo pipefail -s "$2" <<'NESTED'
-source "$HOME/fixture.sh"
 kwin_wayland --x11-display "$DISPLAY" --width 960 --height 600 --no-lockscreen \
     --no-global-shortcuts --no-kactivities -s nested &
 pid=$!
-trap 'cleanup "$pid" ${client:+"$client"}' EXIT
+trap 'kill "$pid" 2>/dev/null || true; wait || true' EXIT
 export WAYLAND_DISPLAY=nested
 for _ in {1..100}; do
     [[ -S "$HOME/nested" ]] && break
