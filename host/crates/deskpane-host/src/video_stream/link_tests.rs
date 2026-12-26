@@ -688,7 +688,7 @@ async fn run(case: &Case) -> Seen {
             true,
             tx.clone(),
             status,
-            (true, true),
+            (true, true, false),
         )
         .unwrap(),
     );

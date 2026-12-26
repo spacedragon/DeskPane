@@ -520,7 +520,12 @@ fn limit_negotiation_and_validation() {
         !legacy.contains("video_policy")
             && !legacy.contains("video_max_mbps")
             && !legacy.contains("video_start_mbps")
+            && !legacy.contains("adaptive_encoding")
     );
+    assert!(!serde_json::from_str::<Capabilities>(&legacy).unwrap().adaptive_encoding);
+    let adaptive = Capabilities { adaptive_encoding: true, ..Default::default() };
+    let json = serde_json::to_string(&adaptive).unwrap();
+    assert!(serde_json::from_str::<Capabilities>(&json).unwrap().adaptive_encoding);
     assert!(!serde_json::from_str::<Capabilities>(&legacy).unwrap().video_policy);
     for game in [true, false] {
         for max_mbps in [None, Some(2), Some(45), Some(0), Some(1), Some(46), Some(240), Some(u16::MAX)] {

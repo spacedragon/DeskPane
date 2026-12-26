@@ -1556,6 +1556,9 @@ impl VideoSink {
                 });
                 g.rate.set_asked(target_bps);
                 let w = &mut g.stats;
+                if let Some(updates) = acquire.source_updates {
+                    w.source_updates = Some(w.source_updates.unwrap_or(0).saturating_add(updates));
+                }
                 w.pointer_updates += u32::from(acquire.pointer_only && !idle);
                 w.hold_skips += u32::from(acquire.hold_skip);
                 w.pressure_skips += u32::from(acquire.pressure_skip);
@@ -1796,7 +1799,7 @@ impl ActiveVideoStream {
         gpui_bt601_surface: bool,
         conn: Connection,
         status_tx: StatusSender,
-        (visibility, recovery): (bool, bool),
+        (visibility, recovery, adaptive_encoding): (bool, bool, bool),
     ) -> Result<Self, String> {
         let display_id = match &req.target {
             CaptureTarget::Display { display_id } => {
@@ -1832,6 +1835,7 @@ impl ActiveVideoStream {
             max_fps,
             cursor_mode: req.cursor_mode,
             color_matrix,
+            adaptive_encoding: adaptive_encoding && recovery,
             chroma_444: initial_policy.office_chroma_444 && !initial_policy.game,
         };
 
@@ -3489,9 +3493,9 @@ mod tests {
         assert_eq!(gate.lock().unwrap().stats.target_fps, 60);
         gate.lock().unwrap().rate.target = 80_000_000;
         assert_eq!(gate.lock().unwrap().rate.effective(), 50_000_000);
-        capture(AcquireSample { fps: 120, ..Default::default() });
-        capture(AcquireSample { fps: 120, surplus: true, ..Default::default() });
-        capture(AcquireSample { fps: 120, waited: true, ..Default::default() });
+        capture(AcquireSample { fps: 120, source_updates: Some(1), ..Default::default() });
+        capture(AcquireSample { fps: 120, source_updates: Some(4), surplus: true, ..Default::default() });
+        capture(AcquireSample { fps: 120, source_updates: Some(0), waited: true, ..Default::default() });
         let mut g = gate.lock().unwrap();
         assert_eq!((g.stats.target_fps, g.stats.captured), (120, 3));
         assert_eq!(g.format.as_ref().unwrap().fps, Some(120));
@@ -3499,6 +3503,11 @@ mod tests {
         g.start -= LEASE;
         let w = g.window().unwrap();
         assert_eq!((w.target_fps, w.policy), (120, Some(asked)));
+        assert_eq!(w.source_updates, Some(5));
+        assert_eq!(g.stats.source_updates, None);
+        drop(g);
+        capture(AcquireSample { pointer_only: true, source_updates: Some(0), ..Default::default() });
+        assert_eq!(gate.lock().unwrap().stats.source_updates, Some(0));
     }
 
     #[test]

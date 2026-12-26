@@ -31,6 +31,8 @@ struct QualityTrial {
     rollback: bool,
 }
 
+const MIN_REQUEST: u32 = 1_000_000;
+
 impl AdaptiveRate {
     fn start(path: u32) -> u32 {
         (path / 5 * 4).max(2_000_000).min(path)
@@ -92,7 +94,7 @@ impl AdaptiveRate {
                 let scaled = (u64::from(self.bps) * path / normalized.max(path) * 96 / 100) as u32;
                 self.bps = scaled
                     .max(self.bps / 4 * 3)
-                    .max(1_000_000)
+                    .max(MIN_REQUEST)
                     .min(self.bps);
                 // Repeated failed probes need longer stable periods.
                 self.backoff = (self.backoff + 1).min(3);
@@ -434,9 +436,57 @@ impl IntelRateChange {
 }
 
 impl Quality {
+    /// A whole window of ordinary frames still over budget even if the
+    /// encoder scaled linearly to its minimum. Try that setting directly
+    /// before considering a smaller picture. Normal recovery still applies.
+    #[cfg(any(windows, test))]
+    pub(super) fn for_overrun(&mut self, request: u32, path: u32, actual: u64) -> u32 {
+        if request <= MIN_REQUEST || actual.saturating_mul(u64::from(MIN_REQUEST))
+            <= u64::from(request) * u64::from(path)
+        {
+            return request;
+        }
+        if let Some(g) = &mut self.adaptive {
+            g.bps = MIN_REQUEST;
+            g.stable = None;
+            g.rising = None;
+            g.clean = 0;
+        }
+        MIN_REQUEST
+    }
+
+    /// A driver stuck at its cold rate can also exhaust the available
+    /// compression controls. Output must still prove a sustained overrun.
+    #[cfg(any(windows, test))]
+    pub(super) fn exhausted(&self, request: u32) -> bool {
+        request == self.desired && (request <= MIN_REQUEST || (
+            self.reopen_attempts >= 2 && self.desired < self.cold && self.overshoot_windows >= 2
+        ))
+    }
+
     fn needs_replacement(&self) -> bool {
         self.desired < self.cold && self.overshoot_windows >= 2 || self.capped_windows >= 3
     }
+}
+
+#[test]
+fn exhaustion_needs_the_floor_or_a_persistently_ineffective_downshift() {
+    let t = Instant::now();
+    let mut quality = Quality::new(7_600_000, t);
+    assert!(!quality.exhausted(7_600_000));
+    assert!(!quality.exhausted(MIN_REQUEST));
+    assert!(quality.request(MIN_REQUEST, t));
+    assert!(quality.exhausted(MIN_REQUEST));
+    assert!(quality.request(3_000_000, t));
+    quality.observe(7_600_000);
+    quality.observe(7_600_000);
+    assert!(!quality.exhausted(3_000_000));
+    assert!(quality.should_reopen(t + Duration::from_secs(1)));
+    assert!(!quality.exhausted(3_000_000));
+    assert!(quality.should_reopen(t + Duration::from_secs(5)));
+    assert!(quality.exhausted(3_000_000));
+    quality.observe(3_000_000);
+    assert!(!quality.exhausted(3_000_000));
 }
 
 #[cfg(test)]

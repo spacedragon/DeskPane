@@ -515,7 +515,17 @@ pub fn reopen_at_rate(
 ) -> Result<Box<dyn HardwareVideoEncoder>, EncodeError> {
     let mut cfg = current.config().clone();
     cfg.bitrate_bps = bitrate_bps;
-    Ok(match current.tier() {
+    reopen_with_config(device, current.tier(), cfg)
+}
+
+/// Prepare a replacement on the same backend without retiring the live encoder.
+#[cfg(windows)]
+pub(crate) fn reopen_with_config(
+    device: &ID3D11Device,
+    tier: EncoderTier,
+    cfg: EncoderConfig,
+) -> Result<Box<dyn HardwareVideoEncoder>, EncodeError> {
+    Ok(match tier {
         EncoderTier::Nvenc => Box::new(nvenc::NvencEncoder::new(device, cfg)?),
         EncoderTier::Amf => Box::new(amf::AmfEncoder::new(device, cfg)?),
         EncoderTier::IntelQsv => return Err(intel::IntelQsvBackend::unavailable_error(cfg.codec).error),
