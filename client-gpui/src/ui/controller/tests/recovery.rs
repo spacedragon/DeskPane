@@ -306,6 +306,13 @@ fn isolate() {
 fn loopback_host(
     desktop: Arc<dyn DesktopBackend>,
 ) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServer, PairedHostRecord, IrohTransport) {
+    loopback_with_updater(desktop, None)
+}
+
+fn loopback_with_updater(
+    desktop: Arc<dyn DesktopBackend>,
+    updater: Option<deskpane_host::update::Prepare>,
+) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServer, PairedHostRecord, IrohTransport) {
     let rt = shared_runtime();
     let dir = tempfile::tempdir().unwrap();
     let key = crate::platform::profile_dir().join("client_iroh.key");
@@ -324,6 +331,7 @@ fn loopback_host(
     });
     store.save_state(&state).unwrap();
     let mut host = HostRuntime::new(store, state, desktop, false, None);
+    host.updater = updater;
     host.video_stream_provider = None;
     host.audio_stream_provider = None;
     host.scene_source = None;
@@ -353,6 +361,107 @@ fn loopback_host(
     };
 
     (dir, host, server, record, IrohTransport::new(key))
+}
+
+/// Simulate an installer that had to put the previous executable back.
+/// The same paired Host comes back on the same loopback address. The
+/// controller must redial once without changing its saved preference.
+#[test]
+fn host_update_reconnects_and_detects_rollback() {
+    use deskpane_host::update::{Outcome, Prepared};
+    use deskpane_protocol::HostUpdate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    isolate();
+    const TARGET: &str = "999.0.0";
+    static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+    let (dir, host, server, record, transport) = loopback_with_updater(
+        Arc::new(MockDesktopBackend::default()),
+        Some(|_, action| Box::pin(async move {
+            Ok(match action {
+                HostUpdate::Check => Outcome::Available(TARGET.into()),
+                HostUpdate::Install => Outcome::Ready(Prepared {
+                    version: TARGET.into(),
+                    install: Box::new(|| {
+                        INSTALLS.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                }),
+            })
+        })),
+    );
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let (client, events) = HostSessionClient::new(Arc::new(Limited(transport, trace.clone())));
+    client.set_local_clipboard(true);
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    ctrl.update(&mut app, |ctrl, cx| {
+        ctrl.host_client = Arc::new(client);
+        ctrl._host_task = AppController::spawn_host_events(events, cx);
+        ctrl.local_clipboard = Box::new(Board::default());
+    });
+    let mut s = Session { app: &mut app, ctrl, host: () };
+    let id = &record.host_id;
+    s.save(&record);
+    s.connect(id);
+    s.ctrl.update(s.app, |ctrl, cx| {
+        assert!(!ctrl.auto_reconnect);
+        assert_eq!(ctrl.host_software(id).2, Some(HostUpdate::Check));
+        assert_eq!(ctrl.host_software("other").2, None);
+        ctrl.request_host_update(id, HostUpdate::Check, cx);
+    });
+    s.until("update offered", |ctrl| ctrl.host_software(id).2 == Some(HostUpdate::Install));
+    s.ctrl.update(s.app, |ctrl, cx| {
+        ctrl.request_host_update(id, HostUpdate::Install, cx);
+        ctrl.request_host_update(id, HostUpdate::Install, cx);
+        assert_eq!(ctrl.host_software(id).2, None);
+    });
+    s.until("restart announced", |ctrl| {
+        ctrl.host_update.restarting(Some(id)) && INSTALLS.load(Ordering::SeqCst) == 1
+    });
+    let port = server.bound_sockets()[0].port();
+    let rt = shared_runtime();
+    rt.block_on(server.shutdown());
+    s.until("link lost", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
+    s.until("Host retired", |_| host.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
+    drop(host);
+    // An unrelated listener can now occupy the former Host port. Even a
+    // successful TCP connection and GUI frame must leave rollback available.
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let state_file = dir.path().join("host_state.json");
+    let before = std::fs::read(&state_file).unwrap();
+    let failed = deskpane_host::local::ForegroundHost::start(deskpane_host::local::ForegroundOptions {
+        dir: dir.path().to_owned(),
+        listen: occupied.local_addr().unwrap(),
+        desktop: Arc::new(MockDesktopBackend::default()),
+        input_error: Box::new(|| None),
+        ordinary: || true,
+        configure: Box::new(|_| {}),
+    });
+    assert!(failed.is_err());
+    crate::update::install::watchdog::exercise_replacement(false);
+    assert_eq!(std::fs::read(&state_file).unwrap(), before);
+    drop(occupied);
+    let store = HostStore::new(dir.path()).unwrap();
+    let saved = store.load_state().unwrap();
+    assert_eq!(saved.paired_clients[0].auth_token, record.auth_token);
+    let mut restored = HostRuntime::new(store, saved, Arc::new(MockDesktopBackend::default()), false, None);
+    restored.video_stream_provider = None;
+    restored.audio_stream_provider = None;
+    restored.scene_source = None;
+    restored.gamepad_source = None;
+    let server = rt.block_on(IrohServer::start_with_options(Arc::new(restored), port, true)).unwrap().unwrap();
+    assert_eq!(server.bound_sockets()[0].port(), port);
+    s.until("automatic reconnection", |ctrl| ctrl.is_host_connected_for(id));
+    s.ctrl.update(s.app, |ctrl, _| {
+        assert!(!ctrl.auto_reconnect);
+        assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_mismatch(TARGET)));
+        assert_eq!(trace.lock().dials.len(), 2);
+        assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+        ctrl.disconnect_host();
+    });
+    rt.block_on(server.shutdown());
 }
 
 #[test]

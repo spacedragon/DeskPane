@@ -1909,8 +1909,7 @@ impl AppController {
         self.host_update.expire(Instant::now());
         let restarting = self.host_update.restarting(self.session_host_id());
         if !self.manual_disconnect
-            && self.lifecycle.should_auto_reconnect(self.auto_reconnect || restarting)
-            && let Some(seconds) = self.lifecycle.retry_delay()
+            && let Some(seconds) = self.lifecycle.reconnect_delay(self.auto_reconnect, restarting)
             && self.last_disconnect_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(seconds))
         {
             self.last_disconnect_at = None;

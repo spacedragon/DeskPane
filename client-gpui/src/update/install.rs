@@ -1,8 +1,10 @@
 //! Replaces the running installation with a downloaded package.
 //!
 //! The new version is unpacked and checked beside the old one, takes its place
-//! in one step and is started. The old version only leaves after the new one
-//! reports that it runs. Otherwise it takes its place back.
+//! in one step and is started. For remote updates the old executable remains
+//! as a watchdog until the replacement Host can answer status requests.
+
+pub mod watchdog;
 
 use super::{Error, Release, archive};
 use std::{
@@ -320,7 +322,13 @@ impl Staged {
             return Ok(Started::HandedOver);
         }
         drop(downloads);
-        self.install()
+        let mut staged = self;
+        let name = staged.installation.target.file_name().ok_or(Error::NotInstalled)?;
+        let previous = staged.directory.path().join(name);
+        fs::rename(&staged.new, &previous)?;
+        staged.new = previous;
+        let lease = watchdog::prepare(staged.directory.path())?;
+        staged.replace(Some(lease))
     }
 
     /// Puts the new version in place and starts it. Blocks until it runs. On
@@ -333,6 +341,10 @@ impl Staged {
             let _ = self.directory.keep();
             return Ok(Started::HandedOver);
         }
+        self.replace(None)
+    }
+
+    fn replace(self, lease: Option<fs::File>) -> Result<Started, Error> {
         let target = self.installation.target.clone();
         exchange(&target, &self.new).map_err(|error| match error.kind() {
             io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
@@ -340,9 +352,13 @@ impl Staged {
             }
             _ => error.into(),
         })?;
-        if let Err(error) = start(&target, self.directory.path()) {
+        let result = if let Some(lease) = lease {
+            watchdog::handoff(&self.new, self.directory.path(), lease)
+        } else {
+            start(&target, self.directory.path()).inspect_err(|_| stop(self.directory.path()))
+        };
+        if let Err(error) = result {
             tracing::warn!(%error, "the new version did not start");
-            stop(self.directory.path());
             return match exchange(&target, &self.new) {
                 Ok(()) => Err(Error::RolledBack),
                 Err(error) => {
@@ -411,34 +427,54 @@ fn stop(directory: &Path) {
 }
 
 /// The new version's side of an update.
-pub struct Arrival(PathBuf);
+pub struct Arrival {
+    directory: PathBuf,
+    host: Option<super::remote::Exclusive>,
+}
 
 impl Arrival {
     /// Set if an update started this process. Call early.
     pub fn of_process() -> Option<Self> {
         let mut args = std::env::args_os().skip(1);
-        if args.next()? != UPDATED {
+        let arg = args.next()?;
+        let host = if arg == watchdog::UPDATED_HOST {
+            Some(super::remote::Exclusive::acquire()?)
+        } else if arg == UPDATED {
+            None
+        } else {
             return None;
-        }
+        };
         let directory = PathBuf::from(args.next()?);
         let ours = directory.file_name()?.to_string_lossy().starts_with(STAGING);
         if !ours || !directory.is_absolute() || !directory.is_dir() {
             return None;
         }
         let _ = fs::write(directory.join("started"), std::process::id().to_string());
-        Some(Self(directory))
+        Some(Self { directory, host })
     }
 
-    /// The old version quits now. Remove it once it has.
+    pub fn requires_host(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// A local update releases the old instance. A remote update needs
+    /// separate confirmation from the Host before removing the old image.
     pub fn ready(self) {
-        if let Err(error) = fs::write(self.0.join("ready"), b"") {
+        if !self.requires_host() && let Err(error) = fs::write(self.directory.join("ready"), b"") {
             tracing::warn!(%error, "could not confirm the update");
         }
         std::thread::spawn(move || {
-            let _ = fs::remove_dir_all(super::downloads());
+            if self.requires_host() {
+                if !watchdog::confirm(&self.directory) {
+                    return;
+                }
+                drop(self.host);
+            } else {
+                let _ = fs::remove_dir_all(super::downloads());
+            }
             for _ in 0..12 {
                 std::thread::sleep(Duration::from_secs(5));
-                if fs::remove_dir_all(&self.0).is_ok() {
+                if fs::remove_dir_all(&self.directory).is_ok() {
                     return;
                 }
             }

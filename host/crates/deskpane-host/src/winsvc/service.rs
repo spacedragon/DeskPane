@@ -257,12 +257,18 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        unsafe {
-            SetEvent(self.stop.0);
-            if WaitForSingleObject(self.process.0, 2500) != WAIT_OBJECT_0 {
-                TerminateJobObject(self._job.0, 1);
-                WaitForSingleObject(self.process.0, 500);
-            }
+        stop_agent(&self.stop, &self.process, || unsafe {
+            TerminateJobObject(self._job.0, 1);
+        });
+    }
+}
+
+pub(super) fn stop_agent(stop: &Handle, process: &Handle, force: impl FnOnce()) {
+    unsafe {
+        SetEvent(stop.0);
+        if WaitForSingleObject(process.0, 2500) != WAIT_OBJECT_0 {
+            force();
+            WaitForSingleObject(process.0, 500);
         }
     }
 }
