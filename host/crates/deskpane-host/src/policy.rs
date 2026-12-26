@@ -198,6 +198,25 @@ impl Withdrawal {
     }
 }
 
+/// Keep Linux's pairing lock through the synchronous nearby handoff.
+/// An on-demand or offline Host already owns it for its lifetime.
+pub(crate) struct SavedPairing {
+    _lock: Option<crate::config::FileLock>,
+}
+
+impl SavedPairing {
+    pub(crate) fn rollback(
+        self,
+        runtime: &HostRuntime,
+        current: &mut HostState,
+        grant: Credential,
+    ) -> Result<(), String> {
+        let withdrawal = Withdrawal::Pairing(grant);
+        runtime.stage_withdrawal(current, &withdrawal);
+        runtime.persist_locked(current, &withdrawal)
+    }
+}
+
 impl HostRuntime {
     /// The only way to save policy. Applies one change to the latest saved
     /// state, never to the copy in memory, and then adopts the result. `None`
@@ -208,12 +227,16 @@ impl HostRuntime {
         current: &mut HostState,
         change: impl FnOnce(&mut HostState) -> Option<T>,
     ) -> Result<Option<T>, String> {
-        let (mut latest, result) = self.store.update_state(change).map_err(|e| e.to_string())?;
+        let (latest, result) = self.store.update_state(change).map_err(|e| e.to_string())?;
+        self.adopt_latest(current, latest);
+        Ok(result)
+    }
+
+    fn adopt_latest(&self, current: &mut HostState, mut latest: HostState) {
         for withdrawal in self.unsaved.lock().unwrap().iter() {
             withdrawal.apply(&mut latest);
         }
         self.adopt(current, latest);
-        Ok(result)
     }
 
     /// Adopts what other processes saved.
@@ -228,16 +251,20 @@ impl HostRuntime {
         current: &mut HostState,
         withdrawal: Withdrawal,
     ) -> Result<(), String> {
+        self.stage_withdrawal(current, &withdrawal);
+        self.persist(current, &withdrawal)
+    }
+
+    fn stage_withdrawal(&self, current: &mut HostState, withdrawal: &Withdrawal) {
         let mut next = current.clone();
         withdrawal.apply(&mut next);
         {
             let mut unsaved = self.unsaved.lock().unwrap();
-            if !unsaved.contains(&withdrawal) {
+            if !unsaved.contains(withdrawal) {
                 unsaved.push(withdrawal.clone());
             }
         }
         self.adopt(current, next);
-        self.persist(current, &withdrawal)
     }
 
     /// Saves one withdrawal, at first and on every retry. A revocation needs
@@ -248,6 +275,10 @@ impl HostRuntime {
             Withdrawal::Pairing(_) => self.lock_pairings()?,
             _ => None,
         };
+        self.persist_locked(current, withdrawal)
+    }
+
+    fn persist_locked(&self, current: &mut HostState, withdrawal: &Withdrawal) -> Result<(), String> {
         self.change_state(current, |latest| withdrawal.apply(latest).then_some(()))?;
         #[cfg(target_os = "linux")]
         if let Withdrawal::Pairing(credential) = withdrawal {
@@ -300,20 +331,21 @@ impl HostRuntime {
     /// Saves a new pairing. One that replaces a saved credential needs the same
     /// lock as a revocation and removes the old portal consent first. If either
     /// fails, the old pairing stays as it was and pairing can be repeated.
-    /// `only_new` refuses a device that is still paired, with `false`.
+    /// Nearby requests require the lock even for a first pairing, for rollback.
     pub(crate) fn pair(
         &self,
         current: &mut HostState,
         client: PairedClient,
         only_new: bool,
-    ) -> Result<bool, String> {
+        commit: impl FnOnce() -> bool,
+    ) -> Result<Option<SavedPairing>, String> {
         #[cfg(target_os = "linux")]
-        let lock = self.lock_pairings();
+        let lock = if only_new { Ok(self.lock_pairings()?) } else { self.lock_pairings() };
         let id = client.client_id.clone();
         // A device whose revocation is not saved yet is no longer paired.
         let revoked = self.unsaved_revocations(&id);
         let failure = std::cell::OnceCell::<String>::new();
-        let saved = self.change_state(current, |latest| {
+        let (latest, saved) = self.store.update_state_if(|latest| {
             // Recheck under the store lock. A new service credential must
             // always fit in the panel and have an ID the pipe can revoke.
             if !latest.control_enabled {
@@ -340,7 +372,8 @@ impl HostRuntime {
             latest.device_clipboard_revisions.remove(&id);
             latest.paired_clients.push(client);
             Some(())
-        })?;
+        }, commit).map_err(|e| e.to_string())?;
+        self.adopt_latest(current, latest);
         if let Some(e) = failure.into_inner() {
             return Err(e);
         }
@@ -349,7 +382,12 @@ impl HostRuntime {
             let mut unsaved = self.unsaved.lock().unwrap();
             unsaved.retain(|w| w.credential().is_none_or(|c| c.client_id != id));
         }
-        Ok(saved.is_some())
+        Ok(saved.map(|()| SavedPairing {
+            #[cfg(target_os = "linux")]
+            _lock: lock.ok().flatten(),
+            #[cfg(not(target_os = "linux"))]
+            _lock: None,
+        }))
     }
 
     fn synchronize(&self, current: &mut HostState) -> Result<(), String> {

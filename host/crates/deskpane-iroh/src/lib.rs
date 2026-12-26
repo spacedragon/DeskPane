@@ -5,6 +5,8 @@ mod identity;
 pub mod in_flight;
 pub mod trace;
 use deskpane_protocol::messages::{TraceStage, VideoTrace};
+mod interfaces;
+pub use interfaces::lan_address;
 mod lan;
 use bytes::{BufMut, BytesMut};
 use deskpane_protocol::{MediaDatagramHeader, MAX_UNI_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN};

@@ -1936,21 +1936,17 @@ async fn pair_once(
             {
                 return Err(tr::lan_identity_changed().into());
             }
-            let sa =
-                deskpane_iroh::approval::direct(c).ok_or(tr::lan_direct_lost())?;
+            let sa = deskpane_iroh::approval::verified(c).ok_or(tr::lan_direct_lost())?;
             let addr = deskpane_iroh::parse_ticket(
                 target
                     .address
                     .strip_prefix(deskpane_iroh::PREFIX)
                     .ok_or(tr::rediscover_device())?,
             )?;
-            if addr.id != c.remote_id()
-                || !addr.ip_addrs().any(|a| *a == sa)
-                || !deskpane_iroh::approval::nearby(sa.ip())
-            {
+            if addr.id != c.remote_id() || !addr.ip_addrs().any(|a| *a == sa) {
                 return Err(tr::lan_address_mismatch().into());
             }
-            lan_path = Some((c, sa));
+            lan_path = Some(c);
             let tag = deskpane_iroh::approval::send(&mut connected.stream, c, client_name).await?;
             tx.send(HostClientEvent::PairWaiting(*generation, tag))
                 .await
@@ -1978,10 +1974,10 @@ async fn pair_once(
     }
     let response =
         tokio::time::timeout(Duration::from_secs(65), read_message(&mut connected.stream));
-    let msg = if let Some((conn, addr)) = lan_path {
+    let msg = if let Some(conn) = lan_path {
         tokio::select! {
             biased;
-            _ = deskpane_iroh::approval::path_lost(conn, addr) => return Err(tr::lan_path_lost().into()),
+            _ = deskpane_iroh::approval::path_lost(conn) => return Err(tr::lan_path_lost().into()),
             result = response => result,
         }
     } else if let PairMode::Code(_, Some((generation, tx))) = mode {
@@ -2000,7 +1996,11 @@ async fn pair_once(
         response.await
     }
     .map_err(|_| tr::pair_confirm_timeout().to_string())?
-    .map_err(|e| tr::pair_read_failed(&e))?
+    .map_err(|e| if target.lan_approval {
+        tr::lan_path_lost().to_string()
+    } else {
+        tr::pair_read_failed(&e)
+    })?
     .ok_or_else(|| if target.lan_approval {
         tr::lan_pair_closed_early().to_string()
     } else {
@@ -2008,6 +2008,11 @@ async fn pair_once(
     })?;
 
     match msg.body {
+        MessageBody::PairResponse(resp) if resp.approved
+            && lan_path.is_some_and(|conn| deskpane_iroh::approval::verified(conn).is_none()) =>
+        {
+            Err(tr::lan_path_lost().into())
+        }
         MessageBody::PairResponse(resp) => Ok(PairOutcome {
             approved: resp.approved,
             host_id: if connected.transport_kind == TransportKind::Iroh {

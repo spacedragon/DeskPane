@@ -602,7 +602,7 @@ mod control_notice_tests {
 }
 
 pub struct HostRuntime {
-    lan_prompts: std::sync::Mutex<std::collections::VecDeque<Instant>>,
+    lan_prompts: std::sync::Mutex<LanPrompts>,
     lan_slot: tokio::sync::Semaphore,
     pub store: HostStore,
     pub state: Mutex<HostState>,
@@ -1272,19 +1272,22 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
 
 enum Pairing<'a> {
     Code(String),
-    Nearby(
-        Decision,
-        &'a deskpane_iroh::Connection,
-        std::net::SocketAddr,
-    ),
+    Nearby(Option<&'static str>, &'a (dyn Fn() -> bool + Sync)),
 }
 
-async fn ask(runtime: &HostRuntime, id: &str, name: &str, comparison: Option<String>) -> Decision {
+async fn ask(
+    runtime: &HostRuntime,
+    id: &str,
+    name: &str,
+    comparison: Option<String>,
+    conn: deskpane_iroh::Connection,
+) -> Decision {
     let Some(tx) = runtime.approval_tx.as_ref() else {
         return Decision::Unavailable;
     };
     let (responder, answer) = tokio::sync::oneshot::channel();
     let request = PendingPairingApproval {
+        verify: Box::new(move || deskpane_iroh::approval::verified_path(&conn)),
         client_id: id.into(),
         client_name: name.into(),
         comparison,
@@ -1303,7 +1306,25 @@ async fn ask(runtime: &HostRuntime, id: &str, name: &str, comparison: Option<Str
     }
 }
 
-fn allow_prompt(history: &mut std::collections::VecDeque<Instant>, now: Instant) -> bool {
+#[derive(Default)]
+struct LanPrompts {
+    history: std::collections::VecDeque<Instant>,
+    retry: Option<String>,
+    reviewing: Option<(String, tokio::sync::oneshot::Sender<()>)>,
+}
+
+impl LanPrompts {
+    // A broken link may never carry the old stream's FIN. A fresh proof
+    // from the same authenticated peer can cancel only its own open prompt.
+    fn interrupt(&mut self, id: &str) -> bool {
+        self.reviewing
+            .take_if(|(peer, _)| peer == id)
+            .is_some_and(|(_, stop)| stop.send(()).is_ok())
+    }
+}
+
+fn allow_prompt(prompts: &mut LanPrompts, now: Instant, id: &str) -> bool {
+    let history = &mut prompts.history;
     while history
         .front()
         .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
@@ -1311,12 +1332,14 @@ fn allow_prompt(history: &mut std::collections::VecDeque<Instant>, now: Instant)
         history.pop_front();
     }
     if history.len() >= 3
-        || history
+        || prompts.retry.as_deref() != Some(id) && history
             .back()
             .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(8))
     {
         return false;
     }
+    // Only the same authenticated peer can skip the spacing after a disconnect.
+    prompts.retry = None;
     history.push_back(now);
     true
 }
@@ -1350,12 +1373,10 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     {
         return;
     }
-    let addr = match approval::wait_direct(conn).await {
-        Ok(addr) if approval::nearby(addr.ip()) => addr,
-        Ok(_) => return reject_lan(stream, approval::ROUTE_INVALID).await,
-        Err(reason) => return reject_lan(stream, reason).await,
-    };
-    let lost = approval::path_lost(conn, addr);
+    if let Err(reason) = approval::wait_lan(conn).await {
+        return reject_lan(stream, reason).await;
+    }
+    let lost = approval::path_lost(conn);
     tokio::pin!(lost);
     let (name, tag) = tokio::select! {
         biased;
@@ -1368,8 +1389,14 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     let id = deskpane_iroh::device_id(conn.remote_id());
-    let slot = rt.lan_slot.try_acquire();
-    let decision = if slot.is_err()
+    let interrupted = rt.lan_prompts.lock().unwrap().interrupt(&id);
+    let slot = if interrupted {
+        tokio::time::timeout(Duration::from_secs(1), rt.lan_slot.acquire())
+            .await.ok().and_then(Result::ok)
+    } else {
+        rt.lan_slot.try_acquire().ok()
+    };
+    let decision = if slot.is_none()
         || rt.active_session_client_id.lock().await.is_some()
         || rt.code_active()
         || rt
@@ -1379,24 +1406,33 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
             .paired_clients
             .iter()
             .any(|p| p.client_id == id)
-        || !allow_prompt(&mut rt.lan_prompts.lock().unwrap(), Instant::now())
+        || !allow_prompt(&mut rt.lan_prompts.lock().unwrap(), Instant::now(), &id)
     {
         Decision::Busy
     } else {
-        let pending = ask(rt, &id, &name, Some(tag));
+        let (stop, interrupted) = tokio::sync::oneshot::channel();
+        rt.lan_prompts.lock().unwrap().reviewing = Some((id.clone(), stop));
+        let pending = ask(rt, &id, &name, Some(tag), conn.clone());
         tokio::pin!(pending);
         tokio::select! {
             biased;
-            _ = conn.closed() => return,
-            _ = stream.read_u8() => return,
-            _ = &mut lost => return reject_lan(stream, approval::ROUTE_CHANGED).await,
+            _ = conn.closed() => Decision::RouteChanged,
+            _ = stream.read_u8() => Decision::RouteChanged,
+            _ = &mut lost => Decision::RouteChanged,
             result = &mut pending => result,
+            _ = interrupted => Decision::RouteChanged,
         }
     };
-    if approval::direct(conn) != Some(addr) || conn.close_reason().is_some() {
+    if decision == Decision::RouteChanged {
+        rt.lan_prompts.lock().unwrap().retry = Some(id);
+        drop(slot);
         return reject_lan(stream, approval::ROUTE_CHANGED).await;
     }
-    complete_pairing(stream, rt, id, name, Pairing::Nearby(decision, conn, addr)).await
+    let valid = || match decision {
+        Decision::Allow(path) => approval::verified_path(conn) == Some(path),
+        _ => approval::verified(conn).is_some(),
+    };
+    complete_pairing(stream, rt, id, name, Pairing::Nearby(decision.reason(), &valid)).await
 }
 
 async fn complete_pairing<S: AsyncWrite + Unpin>(
@@ -1412,17 +1448,24 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
     let host_id = current.host_id.clone();
     let host_name = current.host_name.clone();
     let full = runtime.device_limit_reached(&current, &client_id);
+    let valid = || match &method {
+        Pairing::Code(_) => true,
+        Pairing::Nearby(_, check) => runtime.service_gate.as_ref().is_none_or(|g| *g.borrow()) && check(),
+    };
+    let retry = || {
+        runtime.lan_prompts.lock().unwrap().retry = Some(client_id.clone());
+    };
     let reason = match &method {
         Pairing::Code(code) => runtime.pairing_codes.lock().unwrap().redeem(code, full).err(),
-        Pairing::Nearby(decision, conn, addr) => {
-            if conn.close_reason().is_some()
-                || deskpane_iroh::approval::direct(conn) != Some(*addr)
-                || !deskpane_iroh::approval::nearby(addr.ip())
-            {
+        Pairing::Nearby(reason, _) => {
+            if !valid() {
+                if reason.is_none() {
+                    retry();
+                }
                 drop(current);
                 return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
             }
-            decision.reason().or_else(|| full.then_some("pairing_device_limit"))
+            reason.or_else(|| full.then_some("pairing_device_limit"))
         }
     };
     if let Some(reason) = reason {
@@ -1445,6 +1488,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
         return;
     }
     let token = generate_auth_token();
+    let mut cancelled = false;
     let saved = {
         let client = PairedClient {
             client_id: client_id.clone(),
@@ -1459,24 +1503,35 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             paired_at_unix: now_unix_secs(),
         };
         // Replacing a credential ends the sessions that used the old one.
-        match runtime.pair(&mut current, client, matches!(method, Pairing::Nearby(..))) {
-            Ok(true) => {
-                if matches!(method, Pairing::Code(_)) {
+        match runtime.pair(&mut current, client, matches!(method, Pairing::Nearby(..)), || {
+            cancelled = !valid();
+            !cancelled
+        }) {
+            Ok(saved) => {
+                if saved.is_some() && matches!(method, Pairing::Code(_)) {
                     runtime
                         .last_pair
                         .send_replace(Some((Instant::now(), crate::local::label(&client_name))));
                 }
-                true
+                saved
             }
-            Ok(false) => false,
+            Err(_) if cancelled => {
+                retry();
+                drop(current);
+                return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
+            }
             Err(e) => {
                 tracing::error!("failed to save paired client: {e}");
-                false
+                None
             }
         }
     };
-    drop(current);
-    if !saved {
+    let Some(saved) = saved else {
+        drop(current);
+        if matches!(method, Pairing::Nearby(..)) {
+            retry();
+            return reject_lan(stream, "pairing_save_failed").await;
+        }
         let _ = write_message(
             stream,
             &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
@@ -1489,25 +1544,44 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
         )
         .await;
         return;
+    };
+
+    let response = WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+        approved: true,
+        host_id,
+        host_name,
+        auth_token: Some(token.clone()),
+        reason: None,
+    }));
+    if matches!(method, Pairing::Nearby(..)) {
+        // A small first response on a fresh QUIC stream. Never suspend between
+        // committing, checking the approved path and handing off the frame:
+        // cancellation of the session would otherwise skip rollback.
+        let frame = deskpane_protocol::encode_frame(&response);
+        let verified = valid();
+        let sent = verified && frame.is_ok_and(|bytes| {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            matches!(std::pin::Pin::new(&mut *stream).poll_write(&mut cx, &bytes),
+                std::task::Poll::Ready(Ok(n)) if n == bytes.len())
+        });
+        if !sent {
+            let grant = Credential { client_id: client_id.clone(), auth_token: token };
+            if let Err(e) = saved.rollback(runtime, &mut current, grant) {
+                tracing::error!("failed to persist pairing rollback: {e}");
+            }
+            retry();
+            drop(current);
+            if !verified {
+                reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
+            }
+            return;
+        }
+    } else {
+        drop(saved);
+        drop(current);
+        let _ = write_message(stream, &response).await;
     }
-
-    tracing::info!(
-        client_id = %client_id,
-        client_name = %client_name,
-        "approved pairing request"
-    );
-
-    let _ = write_message(
-        stream,
-        &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
-            approved: true,
-            host_id,
-            host_name,
-            auth_token: Some(token),
-            reason: None,
-        })),
-    )
-    .await;
+    tracing::info!(%client_id, %client_name, "approved pairing request");
 }
 
 fn next_text_epoch(epoch: u64) -> u64 {
@@ -3568,8 +3642,115 @@ fn resolve_selected_display_id(
 }
 
 #[test]
+fn interrupted_approval_can_retry_without_bypassing_the_global_limit() {
+    let mut prompts = LanPrompts::default();
+    let now = Instant::now();
+    for _ in 0..3 {
+        assert!(allow_prompt(&mut prompts, now, "peer"));
+        assert!(!allow_prompt(&mut prompts, now, "peer"));
+        let (stop, mut interrupted) = tokio::sync::oneshot::channel();
+        prompts.reviewing = Some(("peer".into(), stop));
+        assert!(!prompts.interrupt("other"));
+        assert!(prompts.interrupt("peer"));
+        assert!(interrupted.try_recv().is_ok());
+        prompts.retry = Some("peer".into());
+        assert!(!allow_prompt(&mut prompts, now, "other"));
+    }
+    assert!(!allow_prompt(&mut prompts, now, "peer"));
+}
+
+#[tokio::test]
+async fn approval_must_survive_store_commit_and_credential_handoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for pause in [2, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let rt = pairing_runtime(store);
+        let checks = AtomicUsize::new(0);
+        // Pause synchronously at the pre-rename or post-rename check. Inspect
+        // the published state there and disconnect before resuming the save.
+        let valid = || {
+            if checks.fetch_add(1, Ordering::Relaxed) + 1 == pause {
+                let file = std::fs::File::options().read(true).write(true)
+                    .open(dir.path().join("host_state.lock")).unwrap();
+                let locked = matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+                assert_eq!(locked, pause == 2);
+                assert_eq!(rt.store.read_state().unwrap().paired_clients.len(), pause - 2);
+                return false;
+            }
+            true
+        };
+        let mut out = Vec::new();
+        complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, &valid)).await;
+        let msg = read_message(&mut out.as_slice()).await.unwrap().unwrap();
+        let MessageBody::PairResponse(response) = msg.body else { panic!() };
+        assert!(!response.approved && response.auth_token.is_none() && response.host_id.is_empty());
+        assert_eq!(response.reason.as_deref(), Some(deskpane_iroh::approval::ROUTE_CHANGED));
+        assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+        assert!(rt.state.lock().await.paired_clients.is_empty());
+        assert_eq!(rt.lan_prompts.lock().unwrap().retry.as_deref(), Some("peer"));
+    }
+}
+
+#[cfg(test)]
+fn pairing_runtime(store: HostStore) -> HostRuntime {
+    let state = store.load_state().unwrap();
+    let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
+    HostRuntime::new(store, state, desktop, false, None)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn first_nearby_pairing_cannot_save_while_another_host_holds_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut other = pairing_runtime(store.clone());
+    other.lock_offline().unwrap();
+    let rt = pairing_runtime(store.clone());
+    let mut out = Vec::new();
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, &|| true)).await;
+    let msg = read_message(&mut out.as_slice()).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert_eq!(response.reason.as_deref(), Some("pairing_save_failed"));
+    assert!(!response.approved && response.auth_token.is_none());
+    assert!(store.read_state().unwrap().paired_clients.is_empty());
+    assert!(rt.state.lock().await.paired_clients.is_empty());
+
+    // A first code-based grant needs no rollback after the save.
+    let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Code(code)).await;
+    assert_eq!(store.read_state().unwrap().paired_clients.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_nearby_handoff_allows_the_same_device_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let rt = pairing_runtime(store.clone());
+    let (mut stalled, _peer) = tokio::io::duplex(1);
+    let check = || {
+        #[cfg(target_os = "linux")]
+        if !store.read_state().unwrap().paired_clients.is_empty() {
+            assert!(rt.lock_pairings().is_err(), "lock must cover the handoff");
+        }
+        true
+    };
+    complete_pairing(&mut stalled, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, &check)).await;
+    assert!(rt.state.lock().await.paired_clients.is_empty());
+    drop(rt);
+    let restarted = pairing_runtime(store.clone());
+    assert!(restarted.state.lock().await.paired_clients.is_empty());
+    let mut out = Vec::new();
+    complete_pairing(&mut out, &restarted, "peer".into(), "Peer".into(), Pairing::Nearby(None, &|| true)).await;
+    let msg = read_message(&mut out.as_slice()).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert!(response.approved && response.auth_token.is_some());
+    assert_eq!(store.read_state().unwrap().paired_clients.len(), 1);
+}
+
+#[test]
 fn approval_rate_is_global_across_names_and_clients() {
-    let mut attempts = std::collections::VecDeque::new();
+    let mut attempts = LanPrompts::default();
     let now = Instant::now();
     for (t, expected) in [
         (0, true),
@@ -3581,7 +3762,7 @@ fn approval_rate_is_global_across_names_and_clients() {
         (60, true),
     ] {
         assert_eq!(
-            allow_prompt(&mut attempts, now + Duration::from_secs(t)),
+            allow_prompt(&mut attempts, now + Duration::from_secs(t), "peer"),
             expected
         );
     }

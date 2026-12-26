@@ -58,7 +58,7 @@ mod pairing_tests {
             fingerprint: "ab".repeat(32),
             ..Default::default()
         };
-        s.addresses.lan = Some("192.0.2.7:39450".into());
+        s.addresses.lan = deskpane_iroh::lan_address("192.0.2.7:39450".parse().unwrap());
         let tls = pasted_pairing(&s.pairing_info().replace("\r\n", " ")).unwrap();
         assert_eq!(tls.address, "192.0.2.7");
         assert_eq!(tls.port, 39450);
