@@ -152,13 +152,15 @@ impl X11 {
     }
 
     fn retry(&mut self) -> Result<Change> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.target == self.atoms.PNG)
-        {
-            self.finish()?;
-            return Ok(Change::Unchanged);
+        if let Some(p) = &self.pending {
+            if p.target == self.atoms.PNG {
+                self.finish()?;
+                return Ok(Change::Unchanged);
+            }
+            if p.target != self.atoms.TARGETS && !self.access.text_allowed() {
+                self.finish()?;
+                return Ok(Change::Revoked);
+            }
         }
         self.deferred = self.pending.as_ref().map(|p| p.time);
         self.finish()?;
@@ -171,6 +173,10 @@ impl X11 {
         let p = self.pending.as_mut().unwrap();
         let used = p.chunks.as_ref().map_or(0, Vec::len);
         let image = p.target == a.PNG;
+        if !image && p.target != a.TARGETS && !self.access.text_allowed() {
+            self.finish()?;
+            return Ok(Change::Revoked);
+        }
         let limit = if image { PNG_LIMIT } else { LIMIT };
         // Deletion acknowledges an INCR chunk. Never request more than
         // the remaining budget rounded up to the X11 four-byte unit.
@@ -201,14 +207,19 @@ impl X11 {
                 .find(|t| !excluded && types.contains(t))
             {
                 p.target = target;
-                self.access.check()?;
-                self.conn.convert_selection(
-                    p.window,
-                    a.CLIPBOARD,
-                    target,
-                    a.DESKPANE_TEXT,
-                    p.time,
-                )?;
+                if !self.access.request_text(|| {
+                    self.conn.convert_selection(
+                        p.window,
+                        a.CLIPBOARD,
+                        target,
+                        a.DESKPANE_TEXT,
+                        p.time,
+                    )?;
+                    Ok(())
+                })? {
+                    self.finish()?;
+                    return Ok(Change::Revoked);
+                }
                 return Ok(Change::Busy);
             }
             let png = !excluded
@@ -229,7 +240,7 @@ impl X11 {
                 return Ok(if image {
                     Change::Unchanged
                 } else {
-                    Change::TooLarge
+                    Change::TooLarge(self.access.text.clone())
                 });
             }
             p.chunks = Some(Vec::new());
@@ -247,7 +258,7 @@ impl X11 {
             return Ok(if image {
                 Change::Unchanged
             } else {
-                Change::TooLarge
+                Change::TooLarge(self.access.text.clone())
             });
         }
         let text = match &mut p.chunks {
@@ -266,7 +277,7 @@ impl X11 {
         Ok(if image {
             Change::Png(text)
         } else {
-            Change::Text(text)
+            Change::Text(text, self.access.text.clone())
         })
     }
 
@@ -409,6 +420,7 @@ impl Backend for X11 {
             self.access.check()?;
             match event {
                 Event::XfixesSelectionNotify(ev) if ev.selection == a.CLIPBOARD => {
+                    self.access.new_selection();
                     self.selection = self.selection.wrapping_add(1);
                     self.png_offer = None;
                     self.outgoing.clear();
@@ -509,3 +521,30 @@ impl Backend for X11 {
 #[cfg(test)]
 #[path = "tests/incremental.rs"]
 mod incremental;
+
+#[cfg(test)]
+#[test]
+fn targets_reply_cannot_convert_text_under_a_replacement_grant() {
+    use tokio::sync::watch;
+
+    let (old, permission) = watch::channel(());
+    let (current, grants) = watch::channel(permission);
+    let mut access = super::Access {
+        grants: Some(grants),
+        ..Default::default()
+    };
+    let conversions = std::cell::Cell::new(0);
+    let convert = || {
+        conversions.set(conversions.get() + 1);
+        Ok(())
+    };
+    access.new_selection();
+    drop(old);
+    let (_fresh, permission) = watch::channel(());
+    current.send_replace(permission);
+    assert!(!access.request_text(convert).unwrap());
+    assert_eq!(conversions.get(), 0);
+    access.new_selection();
+    assert!(access.request_text(convert).unwrap());
+    assert_eq!(conversions.get(), 1);
+}

@@ -35,7 +35,7 @@ impl Reader {
                 let mut snapshot = clipboard.latest.lock().unwrap();
                 assert_eq!(snapshot.selection, 10);
                 assert_eq!(snapshot.text, TextRead::None);
-                for change in [Change::Busy, Change::Text(text.as_bytes().to_vec())] {
+                for change in [Change::Busy, Change::Text(text.as_bytes().to_vec(), None)] {
                     snapshot.apply(11, change, &clipboard.changes, &clipboard.images);
                 }
             }
@@ -63,7 +63,7 @@ impl Reader {
         move |text| {
             latest.lock().unwrap().apply(
                 selection,
-                Change::Text(text.as_bytes().to_vec()),
+                Change::Text(text.as_bytes().to_vec(), None),
                 &changes,
                 &images,
             );

@@ -216,6 +216,8 @@ pub(super) struct Stream {
     pub legacy: bool,
     pub desktop_input: bool,
     pub hevc_recovery: bool,
+    pub adaptive_encoding: bool,
+    pub desktop_size: Option<(u32, u32)>,
     pub holding: bool,
     pub stats: crate::model::stats_overlay::StatsSnapshot,
     pub frame_rates: Option<FrameRates>,
@@ -265,6 +267,8 @@ impl Default for Stream {
             legacy: false,
             desktop_input: false,
             hevc_recovery: false,
+            adaptive_encoding: false,
+            desktop_size: None,
             holding: false,
             stats: Default::default(),
             frame_rates: None,
@@ -307,6 +311,7 @@ impl Stream {
             legacy: self.legacy,
             desktop_input: self.desktop_input,
             hevc_recovery: self.hevc_recovery,
+            adaptive_encoding: self.adaptive_encoding,
             visibility: Visibility {
                 hidden: self.visibility.hidden,
                 stopping: false,
@@ -413,7 +418,17 @@ impl Stream {
         }
     }
 
+    /// Only a negotiated, exact half-size frame shares the desktop's
+    /// geometry. Never stretch an unrelated frame during a display change.
+    pub fn display_size(&self, decoded: (u32, u32)) -> (u32, u32) {
+        self.desktop_size.filter(|&(w, h)| {
+            self.adaptive_encoding && decoded.0.checked_mul(2) == Some(w)
+                && decoded.1.checked_mul(2) == Some(h)
+        }).unwrap_or(decoded)
+    }
+
     pub fn clear_source(&mut self) {
+        self.desktop_size = None;
         self.reset_rates();
         self.game_draw.clear();
         self.health = None;
@@ -1565,5 +1580,54 @@ mod tests {
         assert_eq!(next["decode_drops"], 0);
         assert_eq!(next["present_fps"], 0.);
         assert!(next["send_mbps"].is_null());
+    }
+
+    #[test]
+    fn reduced_pictures_keep_the_desktop_geometry_only_when_negotiated() {
+        let mut stream = Stream { desktop_size: Some((3840, 2160)), ..Default::default() };
+        assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
+        stream.adaptive_encoding = true;
+        assert_eq!(stream.display_size((1920, 1080)), (3840, 2160));
+        assert_eq!(stream.display_size((2560, 1440)), (2560, 1440));
+        stream.clear_source();
+        assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
+    }
+
+    #[test]
+    fn native_and_half_size_surfaces_share_clipping_and_pointer_coordinates() {
+        use crate::model::state::ScaleMode;
+        use crate::model::viewport::{PointF, RectF, SizeF, effective_video_rect, normalized_video_point};
+
+        let stream = Stream {
+            desktop_size: Some((3840, 2160)),
+            adaptive_encoding: true,
+            ..Default::default()
+        };
+        let canvas = SizeF { width: 1440., height: 900. };
+        for decoded in [(1920, 1080), (3840, 2160)] {
+            let (w, h) = stream.display_size(decoded);
+            for (mode, expected) in [
+                (ScaleMode::Original1to1, RectF { x: -1200., y: -630., width: 3840., height: 2160. }),
+                (ScaleMode::FitWindow, RectF { x: 0., y: 45., width: 1440., height: 810. }),
+            ] {
+                assert_eq!(effective_video_rect(canvas, w, h, mode), expected);
+                let map = |x, y, drag| normalized_video_point(PointF { x, y }, canvas, w, h, mode, drag);
+                for x in [0., 360., 720., 1439.] {
+                    for y in [0., 45., 450., 855., 899.] {
+                        let p = map(x, y, false);
+                        if !expected.contains(PointF { x, y }) {
+                            assert!(p.is_none());
+                            assert_eq!(map(x, y, true).unwrap().y, if y < 45. { 0. } else { 1. });
+                            continue;
+                        }
+                        let p = p.unwrap();
+                        assert!((expected.x + p.x * expected.width - x).abs() < 0.001);
+                        assert!((expected.y + p.y * expected.height - y).abs() < 0.001);
+                    }
+                }
+                let click = map(360., 450., false).unwrap();
+                assert_eq!(click.x * 3840., if mode == ScaleMode::Original1to1 { 1560. } else { 960. });
+            }
+        }
     }
 }

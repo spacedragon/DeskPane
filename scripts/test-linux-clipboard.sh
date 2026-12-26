@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
 # Run the Linux clipboard tests on private virtual displays and a private bus.
 # No inherited desktop, portal, pairing profile or user clipboard is used.
+# --renewal-checks runs the controller against both private displays with an in-memory peer.
 # --image-checks runs negotiated PNG and legacy text cases without input.
 # --access-checks runs the focused denial and reconnect checks, without input.
 set -euo pipefail
 cd "$(dirname "$0")/../host"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+new_dir() {
+    local dir
+    if ! dir=$(mktemp -d -- "$1.XXXXXXXX") ||
+        [[ $dir != "$1".???????? || ${dir#"$1".} == */* || ! -d $dir || -L $dir ]]; then
+        echo "Cannot create private directory for $1" >&2
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
+work=$(new_dir "${TMPDIR:-/tmp}/deskpane") || exit 1
+trap 'rm -rf -- "$work"' EXIT
+declare -f new_dir >"$work/fixture.sh"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME="$work" XDG_RUNTIME_DIR="$work"
 unset DISPLAY XAUTHORITY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE \
@@ -26,7 +37,10 @@ test -x "$test_bin"
 client_bin=
 mode=${1:-}
 backend=${2:-both}
-if [[ $mode == --image-checks ]]; then
+if [[ $mode == --renewal-checks ]]; then
+    backend=renewal
+    mode=--access-checks
+elif [[ $mode == --image-checks ]]; then
     backend=images
     mode=--access-checks
 elif [[ $mode == --access-checks ]]; then
@@ -48,6 +62,7 @@ fi
 env -i HOME="$work" XDG_RUNTIME_DIR="$work" PATH=/usr/bin LANG=C.UTF-8 \
     LIBGL_ALWAYS_SOFTWARE=1 KWIN_COMPOSE=Q DESKPANE_ISOLATED_CLIPBOARD=1 \
     dbus-run-session -- bash -euo pipefail -s "$test_bin" "$client_bin" "$mode" "$backend" <<'SESSION'
+source "$HOME/fixture.sh"
 export DESKPANE_TEST_OWNER="$1"
 if [[ $3 != --access-checks || $4 == images ]]; then "$1" --ignored isolated_no_display; fi
 kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --no-kactivities -s wayland-clip &
@@ -89,10 +104,32 @@ if [[ $4 != Wayland ]]; then
         WAYLAND_DISPLAY=wayland-not-granted "$1" --ignored isolated_wayland_denied
     fi
 fi
+if [[ $4 == renewal ]]; then
+    export DESKPANE_MOCK_DESKTOP=1 DESKPANE_LOOPBACK_ONLY=1
+    case_name=ui::controller::paste_tests::linux_device::renewal::isolated_cached_copy
+    "$2" --list --ignored --exact "$case_name" | grep -Fx "$case_name: test" >/dev/null
+    status=0
+    for backend in X11 Wayland; do
+        echo "Same-session text renewal on $backend"
+        if [[ $backend == X11 ]]; then
+            unset WAYLAND_DISPLAY
+        else
+            unset DISPLAY
+            export WAYLAND_DISPLAY=wayland-clip
+        fi
+        profile=$(new_dir "$HOME/profile") || exit "$((status ? status : 1))"
+        DESKPANE_PROFILE_DIR="$profile" timeout 30 "$2" --ignored --exact "$case_name" --nocapture || {
+            result=$?
+            (( status )) || status=$result
+        }
+    done
+    exit "$status"
+fi
 # Use a second private compositor so no native selection is shared between
 # the two endpoints. Even the no-display client pairs to a capable Host.
 if [[ $3 == --access-checks ]]; then
     DESKPANE_MOCK_DESKTOP=1 DESKPANE_LOOPBACK_ONLY=1 dbus-run-session -- bash -euo pipefail -s "$2" "$3" "$4" <<'QUIC'
+source "$HOME/fixture.sh"
 env -u DISPLAY -u WAYLAND_DISPLAY kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --no-kactivities -s wayland-host-test &
 host_display=$!
 trap 'kill "$host_display" 2>/dev/null || true; wait || true' EXIT
@@ -108,8 +145,8 @@ run_link() {
             local case_name=ui::controller::paste_tests::linux_device::$name
             "$1" --list --ignored --exact "$case_name" | grep -Fx "$case_name: test" >/dev/null
             if [[ $name == isolated_reconnect_access ]]; then export DESKPANE_TEST_TEXT_ONLY=1; fi
-            DESKPANE_PROFILE_DIR="$(mktemp -d "$HOME/profile.XXXXXXXX")" \
-                timeout 45 "$1" --ignored --exact "$case_name" --nocapture
+            profile=$(new_dir "$HOME/profile") || exit 1
+            DESKPANE_PROFILE_DIR="$profile" timeout 45 "$1" --ignored --exact "$case_name" --nocapture
             unset DESKPANE_TEST_TEXT_ONLY
         done
     elif [[ $4 == access || $4 == images ]]; then
@@ -117,13 +154,13 @@ run_link() {
         if [[ $2 == headless || $2 == denied ]]; then test_name=isolated_unavailable; fi
         local case_name=ui::controller::paste_tests::linux_device::$test_name
         "$1" --list --ignored --exact "$case_name" | grep -Fx "$case_name: test" >/dev/null
-        DESKPANE_PROFILE_DIR="$(mktemp -d "$HOME/profile.XXXXXXXX")" \
-            timeout 45 "$1" --ignored --exact "$case_name" --nocapture
+        profile=$(new_dir "$HOME/profile") || exit 1
+        DESKPANE_PROFILE_DIR="$profile" timeout 45 "$1" --ignored --exact "$case_name" --nocapture
         if [[ $test_name == isolated_reconnect_access ]]; then
             case_name=ui::controller::paste_tests::linux_device::isolated_session_png
             "$1" --list --ignored --exact "$case_name" | grep -Fx "$case_name: test" >/dev/null
-            DESKPANE_PROFILE_DIR="$(mktemp -d "$HOME/profile.XXXXXXXX")" \
-                timeout 25 "$1" --ignored --exact "$case_name" --nocapture
+            profile=$(new_dir "$HOME/profile") || exit 1
+            DESKPANE_PROFILE_DIR="$profile" timeout 25 "$1" --ignored --exact "$case_name" --nocapture
         fi
     else
         exit 2

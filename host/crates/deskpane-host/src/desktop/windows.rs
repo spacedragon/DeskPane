@@ -368,19 +368,19 @@ impl DesktopBackend for WindowsDesktopBackend {
         Some(self.clipboard_files_tx.subscribe())
     }
 
-    /// The tray has an image relay, but the SYSTEM agent does not advertise
-    /// image sync to clients.
+    /// The SYSTEM agent never touches images itself. Its session passes them
+    /// to the user's tray through the relay.
     fn clipboard_image_supported(&self) -> bool {
-        self.managed_session.is_none()
+        true
     }
 
     fn subscribe_clipboard_image_changes(&self) -> Option<broadcast::Receiver<()>> {
-        self.clipboard_image_supported()
+        self.managed_session.is_none()
             .then(|| self.clipboard_image_tx.subscribe())
     }
 
     fn read_clipboard_image(&self) -> Result<Option<ClipboardImage>, String> {
-        if !self.clipboard_image_supported() {
+        if self.managed_session.is_some() {
             return Ok(None);
         }
         // The clipboard is only open while bytes are copied.
@@ -397,7 +397,7 @@ impl DesktopBackend for WindowsDesktopBackend {
         image: &EncodedImage,
         current: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), String> {
-        if !self.clipboard_image_supported() {
+        if self.managed_session.is_some() {
             return Err("clipboard unavailable in service mode".into());
         }
         // A copy made while converting wins over this older image.
@@ -640,10 +640,29 @@ fn pairing_formats() -> [u32; 3] {
     })
 }
 
-/// Called with the clipboard open, before reading synchronized text.
+/// Called with the clipboard open, before reading synchronized text or images.
+/// Presence alone is enough, even if the marker data cannot be read.
 pub fn pairing_clipboard() -> bool {
     let marker = pairing_formats()[0];
-    marker == 0 || unsafe { IsClipboardFormatAvailable(marker) != 0 }
+    if marker == 0 {
+        return true;
+    }
+    // Distinguish a missing marker from a failed lookup. Only a complete
+    // enumeration without the marker permits sharing this copy.
+    unsafe {
+        use windows_sys::Win32::{Foundation::SetLastError, System::DataExchange::EnumClipboardFormats};
+        let mut format = 0;
+        loop {
+            SetLastError(0);
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                return GetLastError() != 0;
+            }
+            if format == marker {
+                return true;
+            }
+        }
+    }
 }
 
 pub(crate) unsafe fn mark_pairing_clipboard() -> Result<(), String> {
@@ -867,7 +886,7 @@ struct DropFilesHeader {
     f_wide: i32,
 }
 
-fn get_win32_clipboard_files() -> Result<Option<Vec<PathBuf>>, String> {
+pub(crate) fn get_win32_clipboard_files() -> Result<Option<Vec<PathBuf>>, String> {
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
     let _open = OpenClipboardGuard::try_read().ok_or("OpenClipboard failed")?;
     unsafe {
@@ -898,7 +917,7 @@ fn get_win32_clipboard_files() -> Result<Option<Vec<PathBuf>>, String> {
     }
 }
 
-fn set_win32_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
+pub(crate) fn set_win32_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("no files to place on clipboard".into());
     }
@@ -1002,12 +1021,12 @@ fn png_clipboard_formats() -> [u32; 2] {
     })
 }
 
-/// A window to open the clipboard with for reading.
+/// A window to open the clipboard with.
 ///
 /// Programs that open it without naming a window all share one open clipboard:
 /// each of them succeeds, and the first to close it closes it for the others,
 /// who then find no data although it is offered. With a window of its own a
-/// reader has the clipboard to itself, or learns that it is busy.
+/// program has the clipboard to itself, or learns that it is busy.
 pub struct ReaderWindow(HWND);
 
 impl ReaderWindow {
@@ -1066,14 +1085,28 @@ impl OpenClipboardGuard {
 
     #[cfg(test)]
     fn open() -> Result<Self, String> {
-        Self::open_as(null_mut())
+        Self::open_as(null_mut(), 5, 4, &|| true)
+    }
+
+    /// For writing without staying the owner.
+    fn write(attempts: u32, pause_ms: u32, wait: &dyn Fn() -> bool) -> Result<Self, String> {
+        let window = ReaderWindow::new();
+        let mut open = Self::open_as(window.handle(), attempts, pause_ms, wait)?;
+        open.0 = Some(window);
+        Ok(open)
     }
 
     /// `owner` becomes the clipboard owner if the clipboard is emptied.
-    fn open_as(owner: HWND) -> Result<Self, String> {
-        for attempt in 0..5 {
+    /// `wait` tells before each further attempt whether it is still worth it.
+    fn open_as(
+        owner: HWND, attempts: u32, pause_ms: u32, wait: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
+        for attempt in 0..attempts {
             if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(4));
+                std::thread::sleep(Duration::from_millis(pause_ms.into()));
+                if !wait() {
+                    return Err("the write is no longer wanted".into());
+                }
             }
             if unsafe { OpenClipboard(owner) } != 0 {
                 return Ok(Self(None));
@@ -1153,6 +1186,9 @@ fn read_image_within(
         return Ok(None);
     }
     let _open = OpenClipboardGuard::read(attempts, pause_ms)?;
+    if pairing_clipboard() {
+        return Ok(None);
+    }
     Ok(clipboard_image_win32::take_raw_image(
         &Win32ClipboardFormats,
         &png_clipboard_formats(),
@@ -1192,7 +1228,20 @@ pub fn write_win32_clipboard_image(
     expected: u32,
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<u32, String> {
-    place_clipboard_image(png, dibv5, expected, current, false)
+    place_clipboard_image(png, dibv5, expected, &|| true, current, false, (5, 4))
+}
+
+/// For the tray of the service, which writes on a worker and reports its own
+/// writes to nobody. Unlike `current`, `wait` may be asked again and again
+/// while another program has the clipboard.
+pub(crate) fn write_relayed_clipboard_image(
+    png: &[u8],
+    dibv5: &[u8],
+    expected: u32,
+    wait: &dyn Fn() -> bool,
+    current: &(dyn Fn() -> bool + Sync),
+) -> Result<u32, String> {
+    place_clipboard_image(png, dibv5, expected, wait, current, false, PATIENT)
 }
 
 /// The Host's own write, which its listener does not report back.
@@ -1202,19 +1251,35 @@ fn write_host_clipboard_image(
     expected: u32,
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<u32, String> {
-    place_clipboard_image(png, dibv5, expected, current, true)
+    // A Host without a relay can run where the desktop never counts as the
+    // ordinary one. Only losing it ends the wait.
+    let ordinary = crate::local::windows::ordinary;
+    let lasts = !ordinary();
+    place_clipboard_image(png, dibv5, expected, &|| lasts || ordinary(), current, true, PATIENT)
 }
+
+/// Attempts and the pause between them in milliseconds, for a worker. As long
+/// as a read waits for another program.
+const PATIENT: (u32, u32) = (COPY_RETRIES + 1, COPY_RETRY_MS);
 
 fn place_clipboard_image(
     png: &[u8],
     dibv5: &[u8],
     expected: u32,
+    wait: &dyn Fn() -> bool,
     current: &(dyn Fn() -> bool + Sync),
     own: bool,
+    (attempts, pause_ms): (u32, u32),
 ) -> Result<u32, String> {
     let png_format = png_clipboard_formats()[0];
     let owner = if own { LISTENER_WINDOW.load(Ordering::SeqCst) } else { 0 };
-    let open = OpenClipboardGuard::open_as(owner as HWND)?;
+    // `current` can only be asked once, right before the write.
+    let wait = || clipboard_sequence() == expected && wait();
+    let open = if own {
+        OpenClipboardGuard::open_as(owner as HWND, attempts, pause_ms, &wait)?
+    } else {
+        OpenClipboardGuard::write(attempts, pause_ms, &wait)?
+    };
     if !current() {
         return Err("clipboard image is no longer current".into());
     }
@@ -2179,6 +2244,20 @@ pub(crate) mod clipboard_image_private_station_tests {
         desktop
     }
 
+    pub(crate) fn copy_png(png: &[u8], private: bool) {
+        let _open = OpenClipboardGuard::write(5, 4, &|| true).unwrap();
+        unsafe {
+            assert_ne!(EmptyClipboard(), 0);
+            if private {
+                // Even an incomplete marker without the usual DWORD is private.
+                let marker = pairing_formats()[0];
+                assert_ne!(marker, 0);
+                set_clipboard_bytes(marker, &[1]).unwrap();
+            }
+            set_clipboard_bytes(png_clipboard_formats()[0], png).unwrap();
+        }
+    }
+
     fn structural_png(width: u32, height: u32) -> Vec<u8> {
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         for (kind, data) in [
@@ -2265,9 +2344,9 @@ pub(crate) mod clipboard_image_private_station_tests {
     }
 
     #[test]
-    fn service_mode_has_no_image_clipboard() {
+    fn service_mode_leaves_images_to_the_relay() {
         let desktop = WindowsDesktopBackend::for_console(1);
-        assert!(!desktop.clipboard_image_supported());
+        assert!(desktop.clipboard_image_supported());
         assert!(desktop.subscribe_clipboard_image_changes().is_none());
         assert_eq!(desktop.read_clipboard_image(), Ok(None));
         let image = crate::clipboard_image::ClipboardImage::new(1, 1, vec![1, 2, 3, 255]).unwrap();
@@ -2521,6 +2600,44 @@ pub(crate) mod busy_clipboard_station_tests {
         }
     }
 
+    /// How long a write waits for another program, and what ends that early.
+    fn write_while_busy(desktop: usize) {
+        use std::cell::{Cell, RefCell};
+        let place = |expected, wait: &dyn Fn() -> bool, asked: &AtomicU32| {
+            let current = || asked.fetch_add(1, Ordering::SeqCst) == 0;
+            write_relayed_clipboard_image(b"png", b"dib", expected, wait, &current)
+        };
+        set_win32_clipboard_text("theirs").unwrap();
+        let before = clipboard_sequence();
+        let rival = RefCell::new(Some(Rival::open(desktop)));
+        let (waited, asked) = (Cell::new(0), AtomicU32::new(0));
+        let count = |more: bool| {
+            waited.set(waited.get() + 1);
+            more
+        };
+
+        // For good, no longer wanted, and older than what is there.
+        assert!(place(before, &|| count(true), &asked).is_err());
+        assert_eq!(waited.take(), COPY_RETRIES);
+        assert!(place(before, &|| count(false), &asked).is_err());
+        assert_eq!(waited.take(), 1);
+        assert!(place(before - 1, &|| count(true), &asked).is_err());
+        assert_eq!(waited.take(), 0);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(clipboard_sequence(), before);
+
+        // The other program is done after a while. `current` is asked once.
+        let release = || {
+            if waited.get() == 2 {
+                assert!(rival.take().unwrap().close(), "closed under the other program");
+            }
+            count(true)
+        };
+        assert_eq!(place(before, &release, &asked), Ok(clipboard_sequence()));
+        assert_eq!((waited.get(), asked.load(Ordering::SeqCst)), (3, 1));
+        assert_ne!(clipboard_sequence(), before);
+    }
+
     #[test]
     fn a_copy_that_another_program_is_reading_is_not_lost() {
         run_in_child("desktop::windows::busy_clipboard_station_tests::child");
@@ -2533,6 +2650,7 @@ pub(crate) mod busy_clipboard_station_tests {
             return;
         }
         let desktop = enter_private_station();
+        write_while_busy(desktop);
         let window = ReaderWindow::new();
         let hwnd = window.handle();
         assert!(!hwnd.is_null());

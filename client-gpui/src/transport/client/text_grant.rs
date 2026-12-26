@@ -673,3 +673,25 @@ fn mixed_control_lock_preserves_other_formats_but_never_carries_text() {
         assert!(out.pop().is_none());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_native_text_permission_tracks_transport_before_ui_refresh() {
+    let mut out = DesktopOutbound {
+        host_control: true, clipboard_policy: Some(1), other_formats: true, ..Default::default()
+    };
+    let original = out.grant_text().unwrap();
+    let native = original.linux_text_permission(out.text_access(&original));
+    assert!(native.has_changed().is_ok());
+    assert!(out.host_policy(2));
+    assert!(native.has_changed().is_err());
+    let fresh = out.grant_text().unwrap();
+    assert!(fresh.linux_text_permission(out.text_access(&fresh)).has_changed().is_ok());
+    assert!(native.has_changed().is_err());
+
+    out.end_text();
+    out.text_control = TextControl::Locked;
+    let shared = out.grant_lease().unwrap();
+    assert!(shared.is_live());
+    assert!(shared.linux_text_permission(out.text_access(&shared)).has_changed().is_err());
+}

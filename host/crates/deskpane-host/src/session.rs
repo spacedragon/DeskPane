@@ -2127,6 +2127,7 @@ async fn handle_control_session<S>(
     let visibility = hello.capabilities.video_visibility && supports_video_stream;
     let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
     let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    let adaptive_encoding = cfg!(windows) && video_policy && hello.capabilities.adaptive_encoding;
     let office_chroma_444 = hello.capabilities.office_chroma_444
         && video_policy
         && runtime.supports_office_chroma_444();
@@ -2233,6 +2234,7 @@ async fn handle_control_session<S>(
         video_max_mbps: video_policy.then_some(deskpane_protocol::VideoPolicy::MAX),
         video_max_fps: video_policy.then_some(deskpane_media_win::pipeline::MAX_FPS as u16),
         video_start_mbps: video_policy,
+        adaptive_encoding,
         keyboard: hello.capabilities.keyboard && supports_desktop_input,
         mouse_absolute: hello.capabilities.mouse_absolute && supports_desktop_input,
         mouse_relative: false,
@@ -2550,7 +2552,13 @@ async fn handle_control_session<S>(
                             &mut clipboard, &mut images, &mut outbound, &host_id, text, allowed,
                         ).await;
                     }
-                    LocalCopy::Text(_) => {}
+                    // Not for this client, or not yet, but still newer than
+                    // its image.
+                    LocalCopy::Text(_) | LocalCopy::Unshared => {
+                        for body in images.give_way(&mut clipboard).await {
+                            outbound.push(WireMessage::v1(body));
+                        }
+                    }
                 }
             }
         }
@@ -3086,7 +3094,7 @@ async fn handle_control_session<S>(
                                         hello.capabilities.gpui_bt601_surface,
                                         conn.clone(),
                                         video_status_tx.clone(),
-                                        (visibility,independent && supports_hevc_recovery),
+                                        (visibility, independent && supports_hevc_recovery, adaptive_encoding),
                                     ) {
                                         Ok(active) => {
                                             if host_scene {

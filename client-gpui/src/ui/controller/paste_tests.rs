@@ -64,6 +64,16 @@ impl<'a> Session<'a> {
     }
 
     fn start(app: &'a mut TestAppContext, negotiated: bool) -> Self {
+        let mut session = Self::open(app, negotiated, false);
+        session.clipboard.copy(1, "A");
+        session.shortcut();
+        assert_eq!(session.pasted(), 0);
+        assert_eq!(session.texts(), ["A"]);
+        session
+    }
+
+    // Leave the controller's DesktopClipboard in place for private display tests.
+    fn open(app: &'a mut TestAppContext, negotiated: bool, native: bool) -> Self {
         let (tx, peers) = async_channel::unbounded();
         let (client, events) = HostSessionClient::new(Arc::new(Pipe(tx)));
         let rt = crate::transport::client::shared_runtime();
@@ -86,7 +96,9 @@ impl<'a> Session<'a> {
             assert!(ctrl.audio_snapshot.inputs.is_empty() && ctrl.audio_snapshot.outputs.is_empty());
             assert!(!ctrl.audio_snapshot.is_running);
             ctrl.host_client = Arc::new(client);
-            ctrl.local_clipboard = Box::new(clipboard.clone());
+            if !native {
+                ctrl.local_clipboard = Box::new(clipboard.clone());
+            }
             ctrl.input_since = Instant::now();
         });
         let mut session = Self {
@@ -113,10 +125,6 @@ impl<'a> Session<'a> {
                 assert!(ctrl.access.lease.permitted());
             });
         }
-        session.clipboard.copy(1, "A");
-        session.shortcut();
-        assert_eq!(session.pasted(), 0);
-        assert_eq!(session.texts(), ["A"]);
         session
     }
 
@@ -202,6 +210,10 @@ impl<'a> Session<'a> {
 
     /// Reads everything sent so far. Returns how often V was pressed.
     fn pasted(&mut self) -> usize {
+        self.observe_input(|_| {})
+    }
+
+    fn observe_input(&mut self, mut observe: impl FnMut(&InputEvent)) -> usize {
         // Lowest priority, so nothing sent earlier follows it.
         let marker = ClipboardAck {
             update_id: "marker".into(),
@@ -229,6 +241,7 @@ impl<'a> Session<'a> {
                     self.updates.push((update.update_id, update.text, self.session_id))
                 }
                 MessageBody::InputEvent(event) => {
+                    observe(&event.event);
                     let paste = InputEvent::Key {
                         key: KeyCode::KeyV,
                         pressed: true,

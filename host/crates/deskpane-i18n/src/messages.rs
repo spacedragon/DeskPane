@@ -1897,9 +1897,9 @@ message!(no_clipboard,
     "主机不支持剪贴板同步",
     "主機不支援剪貼簿同步");
 message!(sync_text,
-    "Sync text and, if supported, images. Service mode syncs text only.",
-    "同步文本，双方都支持时也同步图片。服务模式仅同步文本。",
-    "同步文字，雙方都支援時也同步圖片。服務模式僅同步文字。");
+    "Sync text and, if supported, images.",
+    "同步文本，双方都支持时也同步图片。",
+    "同步文字，雙方都支援時也同步圖片。");
 message!(next_connection,
     "Applies on next connection",
     "下次连接这台设备时生效",

@@ -11,6 +11,7 @@ use std::thread::sleep;
 mod host;
 #[path = "../../../../tests/linux_clipboard/observed.rs"]
 mod observed;
+mod renewal;
 use host::Host;
 use observed::{Observed, Updates};
 
@@ -576,6 +577,8 @@ fn isolated_session_png() {
     let png = sample_png();
     let pixels = png.decode().unwrap();
     let mut local = DesktopClipboard::default();
+    let (_grant, permission) = tokio::sync::watch::channel(());
+    local.set_linux_text_permission(permission.clone());
     let owner = Clipboard::open().unwrap();
     assert!(NativeBridge::clipboard_image_supported());
     assert_session_off();
@@ -641,6 +644,7 @@ fn isolated_session_png() {
     assert!(local.read_image().is_err());
     local.set_access(ClipboardAccess::Off);
     assert_session_off();
+    local.set_linux_text_permission(permission);
     local.set_access(ClipboardAccess::Active);
     assert_ne!(old, local.change_count());
     assert!(local.write_image(png, old).is_none());

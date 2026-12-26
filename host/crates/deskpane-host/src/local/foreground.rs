@@ -393,7 +393,7 @@ async fn relay_loop(
         // Writing text withdraws a waiting image, so if both wait here, the
         // image is the newer one.
         write_pending_text(relay, desktop.as_ref(), &mut writer, &mut writing).await;
-        if let Some(ImageWrite { image, result, grant }) = relay.take_image_write() {
+        if let Some(ImageWrite { image, result, grant, .. }) = relay.take_image_write() {
             if let Some(done) = writer.give_way().await {
                 reply(&mut writing, done.is_ok());
             }

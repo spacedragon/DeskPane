@@ -658,6 +658,18 @@ pub(crate) enum TextStop {
 pub struct TextGrant(tokio::sync::watch::Receiver<()>);
 
 impl TextGrant {
+    // The transport retires the channel when control changes. The worker
+    // must not take the outbound lock: a native write can already hold it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_text_permission(&self, access: TextAccess) -> tokio::sync::watch::Receiver<()> {
+        if access == TextAccess::Allowed {
+            self.0.clone()
+        } else {
+            // A live shared lease may only authorize other formats.
+            tokio::sync::watch::channel(()).1
+        }
+    }
+
     pub fn is_live(&self) -> bool {
         self.0.has_changed().is_ok()
     }
@@ -860,6 +872,7 @@ impl HostSessionClient {
                     desktop_input: true,
                     hevc_recovery: true,
                     video_policy: true,
+                    adaptive_encoding: cfg!(target_os = "macos"),
                     virtual_display: true,
                     // This asks the hardware decoder, which unit tests leave alone.
                     office_chroma_444: !cfg!(test) && NativeBridge::supports_hevc_444_decode(),

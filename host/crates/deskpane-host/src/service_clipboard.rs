@@ -48,6 +48,9 @@ struct PendingWrite {
 pub enum LocalCopy {
     Text(String),
     Image(EncodedImage),
+    /// Something newer that does not go to the client from here, such as
+    /// files. It only ends an older image that is still on its way.
+    Unshared,
 }
 
 /// An image for the user's clipboard. Convert it on a worker, for example with
@@ -57,7 +60,28 @@ pub struct ImageWrite {
     pub image: EncodedImage,
     pub result: oneshot::Sender<bool>,
     pub grant: ImageGrant,
+    overtaken: Overtaken,
 }
+
+impl ImageWrite {
+    /// Neither withdrawn by the session nor older than a copy of the user.
+    fn wanted(&self) -> bool {
+        !self.result.is_closed() && !self.overtaken.0.load(Ordering::SeqCst)
+    }
+
+    /// The user copied something newer, so this image was not written.
+    #[cfg(windows)]
+    pub(crate) fn overtake(&self) {
+        self.overtaken.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Set once the user has copied something newer than this image.
+#[derive(Clone, Default)]
+struct Overtaken(Arc<AtomicBool>);
+
+/// Why an image was not written if the user copied something newer.
+pub(crate) const SUPERSEDED: &str = "superseded";
 
 /// The permission an image arrived under. Unlike the generation, it can be
 /// asked from the worker that converts the image.
@@ -106,6 +130,10 @@ struct State {
     image_epoch: u64,
     reader: Option<(String, ImageGrant)>,
     pending_image: Option<ImageWrite>,
+    /// Of the last image, which the user's process may have taken by now.
+    last_image: Overtaken,
+    /// How often the user's process passed on a copy.
+    copies: u64,
     image_grant: ImageGrant,
     foreground_changes: Option<broadcast::Receiver<String>>,
     #[cfg(windows)]
@@ -283,10 +311,12 @@ impl ServiceClipboard {
     fn ordinary_desktop(&self, _state: &State) -> bool {
         let ordinary = (self.ordinary)();
         #[cfg(windows)]
-        if !ordinary && self.foreground.is_some() {
-            if !_state.foreground_text_lost.replace(true) {
+        if !ordinary {
+            if self.foreground.is_some() && !_state.foreground_text_lost.replace(true) {
                 self.text_invalidated.notify_one();
             }
+            // Also in the service. The helper reads and writes under the
+            // epoch, which must not come back with the desktop.
             if _state.images {
                 if let Some((_, reader)) = &_state.reader {
                     reader.lose_desktop();
@@ -441,10 +471,35 @@ impl ServiceClipboard {
         text.len() <= MAX_CLIPBOARD_TEXT_BYTES && !text.contains('\0')
     }
 
-    pub fn publish(&self, generation: u64, text: String) {
-        if generation != 0 && Self::valid_text(&text) && generation == self.generation() {
+    /// False if the text does not count, because it was read for an earlier
+    /// `generation`.
+    pub fn publish(&self, generation: u64, text: String) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let counts = generation != 0 && Self::valid_text(&text)
+            && generation == self.active_generation(&state);
+        if counts {
+            self.copied(&mut state);
             let _ = self.changes.send((generation, LocalCopy::Text(text)));
         }
+        counts
+    }
+
+    /// The user's process has a copy that is newer than every image on its
+    /// way. Those end here and now: once it has handed the copy over, it no
+    /// longer guards it, and the session may take a while to look at it. The
+    /// foreground relay reports the session's own writes as well, and orders
+    /// copies by their selection instead.
+    fn copied(&self, state: &mut State) {
+        if self.foreground.is_none() {
+            state.copies += 1;
+            state.last_image.0.store(true, Ordering::SeqCst);
+            state.pending_image = None;
+        }
+    }
+
+    /// Ask before looking whether a copy is queued, for `write_image_at`.
+    pub(crate) fn copies(&self) -> u64 {
+        self.state.lock().unwrap().copies
     }
 
     #[cfg(windows)]
@@ -478,7 +533,7 @@ impl ServiceClipboard {
     pub(crate) fn copy_generation(&self, copy: &LocalCopy) -> u64 {
         match copy {
             LocalCopy::Text(_) => self.generation(),
-            LocalCopy::Image(_) => self.image_generation(),
+            LocalCopy::Image(_) | LocalCopy::Unshared => self.image_generation(),
         }
     }
 
@@ -554,26 +609,35 @@ impl ServiceClipboard {
     }
 
     pub async fn write_image(&self, image: EncodedImage) -> Result<(), String> {
-        self.write_image_at(self.image_generation(), image).await
+        self.write_image_at(self.image_generation(), self.copies(), image).await
     }
 
     /// Resolves once the image is on the user's clipboard. Dropping the
     /// future withdraws the image. An image that arrived under an earlier
-    /// `generation` is refused.
-    pub(crate) async fn write_image_at(&self, generation: u64, image: EncodedImage) -> Result<(), String> {
+    /// `generation` is refused, and so is one that is older than a copy the
+    /// user made after the first `copies`.
+    pub(crate) async fn write_image_at(
+        &self, generation: u64, copies: u64, image: EncodedImage,
+    ) -> Result<(), String> {
         let (result, applied) = oneshot::channel();
+        let overtaken = Overtaken::default();
         {
             let mut state = self.state.lock().unwrap();
             if generation == 0 || generation != self.active_images(&state) {
                 return Err("clipboard unavailable on this desktop".into());
             }
+            if copies != state.copies {
+                return Err(SUPERSEDED.into());
+            }
             let grant = state.image_grant.clone();
-            state.pending_image = Some(ImageWrite { image, result, grant });
+            state.last_image = overtaken.clone();
+            state.pending_image = Some(ImageWrite { image, result, grant, overtaken: overtaken.clone() });
         }
         match tokio::time::timeout(IMAGE_WRITE_LIMIT, applied).await {
             Ok(Ok(true)) => Ok(()),
+            _ if overtaken.0.load(Ordering::SeqCst) => Err(SUPERSEDED.into()),
             Ok(Ok(false)) => Err("the user process could not write the image".into()),
-            Ok(Err(_)) => Err("superseded".into()),
+            Ok(Err(_)) => Err("the image was withdrawn".into()),
             Err(_) => Err("clipboard helper unavailable".into()),
         }
     }
@@ -584,17 +648,41 @@ impl ServiceClipboard {
     }
 
     pub fn take_image_write(&self) -> Option<ImageWrite> {
+        self.take_image_write_with_generation().1
+    }
+
+    /// The image and the generation it belongs to, as of one moment.
+    pub(crate) fn take_image_write_with_generation(&self) -> (u64, Option<ImageWrite>) {
         let mut state = self.state.lock().unwrap();
-        let next = state.pending_image.take()?;
-        let allowed = self.active_images(&state) != 0;
-        (allowed && !next.result.is_closed()).then_some(next)
+        let id = self.active_images(&state);
+        let next = state.pending_image.take().filter(|write| id != 0 && write.wanted());
+        (id, next)
+    }
+
+    /// Whether an image that was taken under `generation` may still replace
+    /// the clipboard. Every copy that arrived before says no.
+    #[cfg(windows)]
+    pub(crate) fn wants_image(&self, generation: u64, write: &ImageWrite) -> bool {
+        let state = self.state.lock().unwrap();
+        generation != 0 && generation == self.active_images(&state) && write.wanted()
     }
 
     /// `generation` is the `image_generation` from before the image was read.
     pub fn publish_image(&self, generation: u64, image: EncodedImage) {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if generation != 0 && generation == self.active_images(&state) {
+            self.copied(&mut state);
             let _ = self.changes.send((generation, LocalCopy::Image(image)));
+        }
+    }
+
+    /// The user copied something newer than any image on its way, and the
+    /// session learns no more than that. `generation` as for `publish_image`.
+    pub fn publish_unshared(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if generation != 0 && generation == self.active_images(&state) {
+            self.copied(&mut state);
+            let _ = self.changes.send((generation, LocalCopy::Unshared));
         }
     }
 }
@@ -656,20 +744,60 @@ mod tests {
         relay.renew_text();
         assert_ne!(relay.generation(), text);
         assert_eq!(relay.image_generation(), images);
+        // Text that does not count ends no image either.
         relay.publish(text, "read before".into());
+        let write = relay.take_image_write().unwrap();
+        assert!(write.grant.holds());
+        write.result.send(true).unwrap();
+        assert!(writing.await.is_ok());
         relay.publish_image(images, image.clone());
         relay.publish(relay.generation(), "copied after".into());
         assert_eq!(rx.try_recv().unwrap(), (images, LocalCopy::Image(image)));
         assert_eq!(rx.try_recv().unwrap(), (relay.generation(), LocalCopy::Text("copied after".into())));
         assert!(rx.try_recv().is_err());
-        let write = relay.take_image_write().unwrap();
-        assert!(write.grant.holds());
-        write.result.send(true).unwrap();
-        assert!(writing.await.is_ok());
         // Nothing opens by renewing alone.
         relay.requested(false);
         relay.renew_text();
         assert_eq!((relay.generation(), relay.image_generation()), (0, 0));
+    }
+
+    /// Even a lock that the session itself missed ends the images under way.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn images_of_the_service_do_not_survive_a_locked_screen() {
+        use crate::clipboard_image::ClipboardImage;
+        static UNLOCKED: AtomicBool = AtomicBool::new(true);
+        let image = ClipboardImage::new(1, 1, vec![1, 2, 3, 255]).unwrap();
+        let image = EncodedImage::encode(&image).unwrap();
+        let relay = ServiceClipboard::new(true, || UNLOCKED.load(Ordering::SeqCst));
+        let mut rx = relay.subscribe();
+        relay.requested(true);
+        let text = relay.generation();
+        let reader = ImageGrant::default();
+        let id = relay.bind_images("mac", text, &reader);
+        assert_ne!(id, 0);
+        assert_eq!(relay.image_generation(), id);
+
+        UNLOCKED.store(false, Ordering::SeqCst);
+        // The poll of the user's process.
+        assert_eq!(relay.image_generation(), 0);
+        UNLOCKED.store(true, Ordering::SeqCst);
+        assert_eq!(relay.image_generation(), 0);
+        assert!(reader.lost_desktop());
+        relay.publish_image(id, image.clone());
+        relay.publish_unshared(id);
+        assert!(relay.write_image_at(id, relay.copies(), image.clone()).await.is_err());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(relay.generation(), text, "text starts over by its own rules");
+
+        // The session binds again, and only copies after that count.
+        assert!(relay.owns_image_source("mac", id, &reader));
+        let next = relay.bind_images("mac", text, &ImageGrant::default());
+        assert!(next != 0 && next != id);
+        relay.publish_image(id, image.clone());
+        relay.publish_image(next, image.clone());
+        assert_eq!(rx.try_recv().unwrap(), (next, LocalCopy::Image(image)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

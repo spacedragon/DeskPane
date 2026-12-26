@@ -26,9 +26,11 @@ On Windows the application, the service, its agent and tray and the elevated hel
 
 ## Image clipboard
 
-A macOS or Windows client can sync still images both ways with a **Windows Host running in the foreground**. The installed Windows service does not negotiate image sync, even when a user is signed in and the tray is running. The tray can relay plain text if both sides allow clipboard sync. Stopping the service does not automatically start a foreground Host.
+A macOS or Windows client can sync still images both ways with a Windows Host, whether it runs in the foreground or as the installed service. **Both ends need a version with this support.** For a Host installed as a service, that is a version later than v0.2.3-rc.5. An older service syncs text only.
 
-Enable **Clipboard sync** for the paired device on the client. The same switch covers images. Control the ordinary, unlocked desktop. Both ends must support images and confirm the current clipboard permissions. Older versions without image support can still sync text. Pasting after copying an unsupported image may insert whatever is already on the destination clipboard.
+In service mode a user must be signed in at the physical console, and the tray must be running. The tray reads and writes the clipboard as that user. Nothing syncs while the screen is locked, a UAC prompt is on the secure desktop or nobody is signed in. If the tray has quit, an image from the client fails after about 15 seconds.
+
+Enable **Clipboard sync** for the paired device on the client. The same switch covers text and images. The Windows Host has no separate clipboard switch. Control the ordinary, unlocked desktop. Both ends must support images and agree that sync is enabled. Older versions without image support can still sync text. Pasting after copying an unsupported image may insert whatever is already on the destination clipboard.
 
 ### What to copy
 
@@ -44,11 +46,11 @@ When you press ⌘V, Ctrl+V or Shift+Insert in the remote desktop, DeskPane can 
 - If DeskPane detects an oversized copy or the Host reports a failed write, the shortcut stays blocked for that copy while sync is active. Copy less or copy again to retry.
 - If the Host reports that text sync is off, the waiting paste is canceled. Pressing the shortcut again can paste what's already on the Host. The remote app's **Paste** menu command also uses the Host's current clipboard.
 
-A newer copy of text or an image can replace a pending image only if DeskPane can sync the new content. Text over 64 KiB in UTF-8 is skipped, so the earlier image may still arrive. DeskPane suppresses echoes, so an immediate repeat of the same image on the Host may be skipped.
+A newer copy of text or an image replaces a pending image if DeskPane can sync the new content. This sync skips copied files and text over 64 KiB in UTF-8. If the user makes such a copy on a Windows Host that runs as a system service, earlier images that are still pending are dropped too. Otherwise, they may still arrive. DeskPane suppresses echoes, so an immediate repeat of the same image on the Host may be skipped.
 
 When you disconnect, lose control or turn sync off, DeskPane cancels queued copies. Data already handed off for delivery can still arrive. On macOS, a simultaneous local copy can be overwritten.
 
-The foreground Windows Host may skip a copy if it loses desktop access or cannot tell which clipboard contents are current. Image sync may need fresh permission even if text works again. **Copy again after switching Hosts, reconnecting or restoring access.**
+A Windows Host may skip a copy if it loses desktop access or cannot tell which clipboard contents are current. What is copied on it while the screen is locked is not sent after unlocking. Image sync may need fresh permission even if text works again. **Copy again after switching Hosts, reconnecting or restoring access.**
 
 ## Audio Quality and Scenes
 
