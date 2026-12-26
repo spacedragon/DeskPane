@@ -43,7 +43,7 @@ After more than 30 seconds the shell and its child processes are ended. Click �
 | --- | --- |
 | This Host still limits terminals (此主机仍限制终端使用) | Only Hosts of version 0.2.3-rc.5 or earlier show this. Update DeskPane on the Host |
 | The pairing is invalid or was revoked (配对已失效或已被撤销) | Pair again |
-| Windows has paused remote control (主机已暂停远程控制) | Resume remote control on Windows |
+| Remote access is turned off on the Host (主机已关闭本机被控) | Turn on remote access on the Host |
 | no active console session | Log in locally on Windows first |
 | refusing to run a terminal … | The current identity may not run a terminal, see the next section |
 | too many open terminals | Each device can run at most 16 at the same time. Close some first |

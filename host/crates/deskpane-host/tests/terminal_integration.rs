@@ -660,7 +660,7 @@ async fn revocation_ends_attached_detached_and_stalled_terminals() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn terminal_permission_is_separate_from_pairing() {
+async fn host_refuses_terminal_when_withheld_for_earlier_version_compat() {
     let fixture = fixture(LONG);
     assert_eq!(
         Client::refused(&fixture, "denied", open(80, 24)).await,
@@ -729,11 +729,21 @@ async fn storage_failure_still_disconnects_revoked_and_paused_terminals() {
 }
 
 #[test]
-fn pairings_saved_before_terminals_existed_are_not_granted_one() {
+fn paired_client_deserializes_missing_terminal_flag_as_false_before_migration() {
     let old = r#"{"client_id":"mac","client_name":"Mac","auth_token":"t",
                   "clipboard_enabled":true,"paired_at_unix":1}"#;
     let client: PairedClient = serde_json::from_str(old).unwrap();
     assert!(!client.terminal_enabled);
+
+    // Loading the full state file through HostStore migrates earlier pairings.
+    let dir = TempDir::new().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let old_state = format!(
+        r#"{{"host_id":"h","host_name":"PC","selected_display_id":null,"control_enabled":true,"paired_clients":[{old}]}}"#
+    );
+    std::fs::write(dir.path().join("host_state.json"), old_state).unwrap();
+    let migrated = store.load_state().unwrap();
+    assert!(migrated.paired_clients[0].terminal_enabled);
 }
 
 #[tokio::test(flavor = "multi_thread")]

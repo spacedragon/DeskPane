@@ -196,6 +196,6 @@ Not verified yet are public relays, long periods of high load, reclaiming orphan
 
 The Host user needs write access to `/dev/uinput`. Check with `test -w /dev/uinput` in that user's session. If access is missing, use your distribution's input device policy. Avoid granting everyone write access or running the Host as root.
 
-Pair the current macOS or Windows shared client. [Pairing](pairing.md) includes the gamepad. The client can turn it off with **Use gamepad**.
+Pair the current macOS or Windows shared client. [Pairing](pairing.md) includes the gamepad. The client can turn it off with **Use my gamepad**.
 
 Start a live desktop with control enabled and focus the session on the client. Check for **DeskPane Gamepad** in Steam's controller settings. Test buttons, sticks and triggers, then unplug the physical controller or switch to view-only and verify removal. The virtual device is system-wide. This preview supports one controller and does not forward rumble.

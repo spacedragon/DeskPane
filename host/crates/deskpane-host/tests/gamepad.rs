@@ -27,7 +27,7 @@ use deskpane_media_win::{
     EncodedVideoFrame, EncoderTier, StreamPipelineConfig, StreamPipelineEvent,
 };
 use deskpane_protocol::{
-    read_message, write_message, CaptureTarget, Capabilities, GamepadMessage, GamepadState, Hello,
+    read_message, write_message, Capabilities, CaptureTarget, GamepadMessage, GamepadState, Hello,
     InputEvent, InputEventMessage, KeyCode, MessageBody, ReleaseAllInput, SelectDisplay,
     StartStream, StreamCursorMode, VideoCodec, VideoPresented, VirtualDisplayLayout,
     VirtualDisplayRequest, WireMessage,
@@ -157,10 +157,13 @@ struct Visit {
 
 impl Visit {
     async fn start() -> Self {
+        Self::start_with_pairing(false).await
+    }
+
+    async fn start_with_pairing(upgrade_rc5: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("iroh.json"), r#"{"relay_url":"off"}"#).unwrap();
         let store = HostStore::new(dir.path()).unwrap();
-        let mut state = store.load_state().unwrap();
         let endpoint =
             deskpane_iroh::confine(Endpoint::builder(presets::Minimal), RelayMode::Disabled, 0)
                 .unwrap()
@@ -168,22 +171,57 @@ impl Visit {
                 .await
                 .unwrap();
         let client = device_id(endpoint.id());
-        state.control_enabled = true;
-        state.paired_clients.push(PairedClient {
-            client_id: client.clone(),
-            client_name: "Player".into(),
-            auth_token: "token".into(),
-            clipboard_enabled: false,
-            gamepad_enabled: true,
-            gamepad_revision: 0,
-            terminal_enabled: false,
-            file_transfer_enabled: false,
-            paired_at_unix: 1,
-        });
-        store.save_state(&state).unwrap();
+        let state = if upgrade_rc5 {
+            // Write a v0.2.3-rc.5 host_state.json where clipboard is blocked and every
+            // per-device permission is false (and `pairing_is_trust` does not exist).
+            let rc5_state = serde_json::json!({
+                "clipboard_blocked": true,
+                "clipboard_revision": 2,
+                "host_id": "rc5-host-id",
+                "host_name": "RC5-PC",
+                "selected_display_id": null,
+                "control_enabled": true,
+                "paired_clients": [{
+                    "client_id": client,
+                    "client_name": "Player",
+                    "auth_token": "token",
+                    "clipboard_enabled": true,
+                    "terminal_enabled": false,
+                    "file_transfer_enabled": false,
+                    "gamepad_enabled": false,
+                    "gamepad_revision": 3,
+                    "paired_at_unix": 1700000000
+                }]
+            });
+            std::fs::write(dir.path().join("host_state.json"), rc5_state.to_string()).unwrap();
+
+            store.load_state().unwrap()
+        } else {
+            let mut state = store.load_state().unwrap();
+            state.control_enabled = true;
+            state.paired_clients.push(PairedClient {
+                client_id: client.clone(),
+                client_name: "Player".into(),
+                auth_token: "token".into(),
+                clipboard_enabled: false,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                terminal_enabled: false,
+                file_transfer_enabled: false,
+                paired_at_unix: 1,
+            });
+            store.save_state(&state).unwrap();
+            state
+        };
         let desktop = Arc::new(MockDesktopBackend::default());
         let identity = store.load_or_generate_tls("test").unwrap();
         let mut runtime = HostRuntime::new(store, state, desktop.clone(), false, None);
+        if upgrade_rc5 {
+            let root = dir.path().join("files");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("upgraded.txt"), "hello").unwrap();
+            runtime.file_transfer_root = Some(root);
+        }
         let screen = Arc::new(AtomicU16::new(7));
         runtime.video_stream_provider = Some(Arc::new(Screen(screen.clone())));
         // The virtual display appears as the second display of the desktop.
@@ -239,6 +277,8 @@ impl Visit {
                 desktop_input: true,
                 virtual_display: true,
                 gamepad: true,
+                clipboard_text: upgrade_rc5,
+                clipboard_policy: upgrade_rc5.then_some(0),
                 ..Default::default()
             },
             session: None,
@@ -247,7 +287,13 @@ impl Visit {
             .await
             .unwrap();
         match read_message(&mut recv).await.unwrap().unwrap().body {
-            MessageBody::Welcome(w) => assert!(w.capabilities.gamepad),
+            MessageBody::Welcome(w) => {
+                assert!(w.capabilities.gamepad);
+                if upgrade_rc5 {
+                    assert!(w.clipboard_enabled);
+                    assert!(w.capabilities.clipboard_policy.is_some_and(|g| g > 0));
+                }
+            }
             other => panic!("expected Welcome, got {other:?}"),
         }
         let (token_tx, tokens) = tokio::sync::watch::channel(None);
@@ -432,6 +478,121 @@ impl Visit {
         self.server.shutdown().await;
         self.tls.shutdown().await;
     }
+}
+
+/// Reuse the rc.5 credential on all three QUIC connections. The shell is real,
+/// while the screen, gamepad and clipboard stay inside the fixture.
+#[tokio::test(flavor = "multi_thread")]
+async fn upgraded_rc5_pairing_can_use_gamepad_clipboard_files_and_terminal() {
+    use deskpane_host::desktop::DesktopBackend;
+    use deskpane_protocol::{
+        decode_terminal_bytes, encode_terminal_bytes, ClipboardUpdate, FileTransferListDirRequest,
+        SessionRequest, TerminalInput,
+    };
+
+    let mut visit = Visit::start_with_pairing(true).await;
+    let token = visit.token(None).await;
+    visit.hold(token, 0x1000).await;
+    visit
+        .send(MessageBody::ClipboardUpdate(ClipboardUpdate {
+            update_id: "rc5".into(),
+            source_device_id: visit.client.clone(),
+            host_seq: None,
+            text: "rc5-upgraded-clipboard".into(),
+        }))
+        .await;
+    timeout(SOON, async {
+        while visit.desktop.get_clipboard_text().unwrap().as_deref()
+            != Some("rc5-upgraded-clipboard")
+        {
+            visit.present().await;
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("clipboard write was not applied");
+
+    let ticket = visit.server.status().ticket.unwrap();
+    let connect = |session| async {
+        let conn = visit
+            .endpoint
+            .connect(parse_ticket(&ticket).unwrap(), ALPN_V2)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = Hello {
+            client_id: visit.client.clone(),
+            client_name: "Player".into(),
+            auth_token: "token".into(),
+            capabilities: Capabilities {
+                terminal: true,
+                file_transfer: true,
+                ..Default::default()
+            },
+            session: Some(session),
+        };
+        write_message(&mut send, &WireMessage::v1(MessageBody::Hello(hello)))
+            .await
+            .unwrap();
+        match read_message(&mut recv).await.unwrap().unwrap().body {
+            MessageBody::Welcome(w) => (conn, send, recv, w),
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+    };
+    timeout(SOON, async {
+        let (_conn, mut send, mut recv, welcome) =
+            connect(SessionRequest::FileTransfer { root_hint: None }).await;
+        let list = FileTransferListDirRequest {
+            request_id: "ls-rc5".into(),
+            path: Some(welcome.file_transfer.unwrap().default_dir),
+        };
+        write_message(
+            &mut send,
+            &WireMessage::v1(MessageBody::FileTransferListDir(list)),
+        )
+        .await
+        .unwrap();
+        match read_message(&mut recv).await.unwrap().unwrap().body {
+            MessageBody::FileTransferDirListing(listing) => {
+                assert!(listing.entries.iter().any(|e| e.name == "upgraded.txt"));
+            }
+            other => panic!("expected directory listing, got {other:?}"),
+        }
+    })
+    .await
+    .expect("file session timed out");
+    timeout(Duration::from_secs(30), async {
+        let (_conn, mut send, mut recv, welcome) = connect(SessionRequest::Terminal {
+            cols: 80,
+            rows: 24,
+            resume: None,
+        })
+        .await;
+        assert!(welcome.terminal.is_some());
+        // The echoed command does not contain the expected output.
+        let input = TerminalInput {
+            data: encode_terminal_bytes(b"printf 'RC5_%s\\n' OK\r"),
+        };
+        write_message(
+            &mut send,
+            &WireMessage::v1(MessageBody::TerminalInput(input)),
+        )
+        .await
+        .unwrap();
+        let mut output = String::new();
+        while !output.contains("RC5_OK") {
+            if let MessageBody::TerminalOutput(out) =
+                read_message(&mut recv).await.unwrap().unwrap().body
+            {
+                let bytes = decode_terminal_bytes(&out.data).unwrap();
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    })
+    .await
+    .expect("shell did not produce output");
+    visit.runtime.terminals.close_all();
+    visit.end().await;
 }
 
 #[tokio::test]

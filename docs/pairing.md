@@ -2,7 +2,7 @@
 
 **A paired device can view and control this computer, including its files and terminal.** This is the same on every operating system. Only pair devices you trust as much as someone sitting at the keyboard.
 
-There are no further switches for control, keyboard and mouse, gamepad, terminal, files or clipboard on the Host. The device that connects decides which of them it uses, for example with **Clipboard sync** and **Use gamepad** in its own settings.
+There are no further switches for control, keyboard and mouse, gamepad, terminal, files or clipboard on the Host. The device that connects decides which of them it uses, for example with **Clipboard sync** and **Use my gamepad** in its own settings.
 
 ## Pairing a Device
 
@@ -19,13 +19,13 @@ With the Windows system service, approving always needs an administrator.
 | --- | --- |
 | **Remote access** | One switch for the whole computer. It is on by default. Turning it off ends every connection and refuses new ones until it is turned on again. A choice to turn it off survives restarts and updates |
 | **Disconnect** | Ends the current visit of a device. It may connect again |
-| **Unpair** | Ends every connection of the device at once and removes its access. It has to be paired again |
+| **Unpair** | Ends every connection of the device at once and removes its access. It has to be paired again. In foreground mode you can still unpair devices with **Remote access** turned off |
 
 These limits do not depend on pairing and have not changed: terminals and file transfers run with the rights of the signed-in user, the lock screen and secure desktop stay as restricted as before, only one device controls the desktop at a time, and paths in file transfers are checked.
 
 Some features need more than pairing:
 
-- **Gamepad** needs a virtual gamepad driver on Windows, or write access to `/dev/uinput` on Linux. Once it is available, it works without any further setting. **Remote access** offers to install a missing Windows driver.
+- **Gamepad** needs a virtual gamepad driver on Windows, or write access to `/dev/uinput` on Linux. Forwarding requires network video. A capture card connection cannot forward a gamepad. **Remote access** offers to install a missing Windows driver.
 - **Virtual displays** need the Windows service and its [driver](virtual-display.md).
 - **A Linux desktop** needs the consent of its portal. See [Linux Host](linux-host.md).
 
