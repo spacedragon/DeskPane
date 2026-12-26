@@ -197,6 +197,9 @@ impl Snapshot {
         write_private: impl FnOnce(String) -> Result<(), E>,
     ) -> Result<(), &'static str> {
         self.code.as_ref().ok_or_else(deskpane_i18n::copy_failed)?;
+        if self.addresses.lan.iter().chain(&self.addresses.ticket).all(|s| s.trim().is_empty()) {
+            return Err(deskpane_i18n::pairing_no_address());
+        }
         write_private(self.pairing_info()).map_err(|_| deskpane_i18n::copy_failed())
     }
 
@@ -353,6 +356,8 @@ mod tests {
     #[test]
     fn pairing_copy_reports_a_busy_clipboard_and_never_retries_as_plain_text() {
         let mut s = Snapshot { code: Some("482913".into()), ..Default::default() };
+        assert_eq!(s.copy_pairing_info::<()>(|_| panic!("no route")), Err(deskpane_i18n::pairing_no_address()));
+        s.addresses.lan = Some("192.0.2.7:39450".into());
         let mut attempts = 0;
         let result = s.copy_pairing_info(|text| {
             attempts += 1;
@@ -361,6 +366,8 @@ mod tests {
         });
         assert_eq!(result, Err(deskpane_i18n::copy_failed()));
         assert_eq!(attempts, 1);
+        s.addresses.lan = None;
+        s.addresses.ticket = Some("ticket".into());
         assert_eq!(s.copy_pairing_info(|_| Ok::<_, ()>(())), Ok(()));
         s.code = None;
         assert_eq!(s.copy_pairing_info::<()>(|_| panic!("stale code")), Err(deskpane_i18n::copy_failed()));

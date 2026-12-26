@@ -88,12 +88,17 @@ impl Access<'_> {
         if !self.allowed || !self.granted() {
             self.end();
             self.grant();
+            // Permission may have ended and returned between owner checks.
+            if self.granted() {
+                self.owner.resume_expired();
+            }
         }
     }
 
     /// Tells the platform at once when the session gains or loses the right to
     /// use the local clipboard, so that nothing read earlier outlives it.
     pub fn sync(&mut self) {
+        self.owner.window_focus(self.focused);
         self.sync_grant();
         let barred = std::mem::take(&mut self.state.barred);
         // Only a session that both sides allow to use the clipboard takes it

@@ -736,7 +736,7 @@ mod control_notice_tests {
 }
 
 pub struct HostRuntime {
-    lan_prompts: std::sync::Mutex<std::collections::VecDeque<Instant>>,
+    lan_prompts: std::sync::Mutex<LanPrompts>,
     lan_slot: tokio::sync::Semaphore,
     pub store: HostStore,
     pub state: Mutex<HostState>,
@@ -794,6 +794,10 @@ pub struct HostRuntime {
 }
 
 impl HostRuntime {
+    pub(crate) fn retry_nearby(&self, id: &str) {
+        self.lan_prompts.lock().unwrap().retry = Some(id.to_owned());
+    }
+
     pub fn new(
         store: HostStore,
         state: HostState,
@@ -1406,21 +1410,24 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-enum Pairing<'a> {
+enum Pairing {
     Code(String),
-    Nearby(
-        Decision,
-        &'a deskpane_iroh::Connection,
-        std::net::SocketAddr,
-    ),
+    Nearby(Option<&'static str>, crate::policy::RouteCheck),
 }
 
-async fn ask(runtime: &HostRuntime, id: &str, name: &str, comparison: Option<String>) -> Decision {
+async fn ask(
+    runtime: &HostRuntime,
+    id: &str,
+    name: &str,
+    comparison: Option<String>,
+    conn: deskpane_iroh::Connection,
+) -> Decision {
     let Some(tx) = runtime.approval_tx.as_ref() else {
         return Decision::Unavailable;
     };
     let (responder, answer) = tokio::sync::oneshot::channel();
     let request = PendingPairingApproval {
+        verify: Box::new(move || deskpane_iroh::approval::verified_path(&conn)),
         client_id: id.into(),
         client_name: name.into(),
         comparison,
@@ -1439,7 +1446,25 @@ async fn ask(runtime: &HostRuntime, id: &str, name: &str, comparison: Option<Str
     }
 }
 
-fn allow_prompt(history: &mut std::collections::VecDeque<Instant>, now: Instant) -> bool {
+#[derive(Default)]
+struct LanPrompts {
+    history: std::collections::VecDeque<Instant>,
+    retry: Option<String>,
+    reviewing: Option<(String, tokio::sync::oneshot::Sender<()>)>,
+}
+
+impl LanPrompts {
+    // A broken link may never carry the old stream's FIN. A fresh proof
+    // from the same authenticated peer can cancel only its own open prompt.
+    fn interrupt(&mut self, id: &str) -> bool {
+        self.reviewing
+            .take_if(|(peer, _)| peer == id)
+            .is_some_and(|(_, stop)| stop.send(()).is_ok())
+    }
+}
+
+fn allow_prompt(prompts: &mut LanPrompts, now: Instant, id: &str) -> bool {
+    let history = &mut prompts.history;
     while history
         .front()
         .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
@@ -1447,12 +1472,14 @@ fn allow_prompt(history: &mut std::collections::VecDeque<Instant>, now: Instant)
         history.pop_front();
     }
     if history.len() >= 3
-        || history
+        || prompts.retry.as_deref() != Some(id) && history
             .back()
             .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(8))
     {
         return false;
     }
+    // Only the same authenticated peer can skip the spacing after a disconnect.
+    prompts.retry = None;
     history.push_back(now);
     true
 }
@@ -1486,12 +1513,10 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     {
         return;
     }
-    let addr = match approval::wait_direct(conn).await {
-        Ok(addr) if approval::nearby(addr.ip()) => addr,
-        Ok(_) => return reject_lan(stream, approval::ROUTE_INVALID).await,
-        Err(reason) => return reject_lan(stream, reason).await,
-    };
-    let lost = approval::path_lost(conn, addr);
+    if let Err(reason) = approval::wait_lan(conn).await {
+        return reject_lan(stream, reason).await;
+    }
+    let lost = approval::path_lost(conn);
     tokio::pin!(lost);
     let (name, tag) = tokio::select! {
         biased;
@@ -1504,8 +1529,14 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     let id = deskpane_iroh::device_id(conn.remote_id());
-    let slot = rt.lan_slot.try_acquire();
-    let decision = if slot.is_err()
+    let interrupted = rt.lan_prompts.lock().unwrap().interrupt(&id);
+    let slot = if interrupted {
+        tokio::time::timeout(Duration::from_secs(1), rt.lan_slot.acquire())
+            .await.ok().and_then(Result::ok)
+    } else {
+        rt.lan_slot.try_acquire().ok()
+    };
+    let decision = if slot.is_none()
         || rt.active_session_client_id.lock().await.is_some()
         || rt.code_active()
         || rt
@@ -1515,24 +1546,34 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
             .paired_clients
             .iter()
             .any(|p| p.client_id == id)
-        || !allow_prompt(&mut rt.lan_prompts.lock().unwrap(), Instant::now())
+        || !allow_prompt(&mut rt.lan_prompts.lock().unwrap(), Instant::now(), &id)
     {
         Decision::Busy
     } else {
-        let pending = ask(rt, &id, &name, Some(tag));
+        let (stop, interrupted) = tokio::sync::oneshot::channel();
+        rt.lan_prompts.lock().unwrap().reviewing = Some((id.clone(), stop));
+        let pending = ask(rt, &id, &name, Some(tag), conn.clone());
         tokio::pin!(pending);
         tokio::select! {
             biased;
-            _ = conn.closed() => return,
-            _ = stream.read_u8() => return,
-            _ = &mut lost => return reject_lan(stream, approval::ROUTE_CHANGED).await,
+            _ = conn.closed() => Decision::RouteChanged,
+            _ = stream.read_u8() => Decision::RouteChanged,
+            _ = &mut lost => Decision::RouteChanged,
             result = &mut pending => result,
+            _ = interrupted => Decision::RouteChanged,
         }
     };
-    if approval::direct(conn) != Some(addr) || conn.close_reason().is_some() {
+    if decision == Decision::RouteChanged {
+        rt.lan_prompts.lock().unwrap().retry = Some(id);
+        drop(slot);
         return reject_lan(stream, approval::ROUTE_CHANGED).await;
     }
-    complete_pairing(stream, rt, id, name, Pairing::Nearby(decision, conn, addr)).await
+    let conn = conn.clone();
+    let valid = move || match decision {
+        Decision::Allow(path) => approval::verified_path(&conn) == Some(path),
+        _ => approval::verified(&conn).is_some(),
+    };
+    complete_pairing(stream, rt, id, name, Pairing::Nearby(decision.reason(), Arc::new(valid))).await
 }
 
 async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1540,24 +1581,31 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     runtime: &Arc<HostRuntime>,
     client_id: String,
     client_name: String,
-    method: Pairing<'_>,
+    method: Pairing,
 ) {
     // Redeem under the policy lock. Saving and network writes can take time.
     let current = runtime.state.lock().await;
     let host_id = current.host_id.clone();
     let host_name = current.host_name.clone();
+    use crate::policy::{Nearby, PairOutcome};
+    use tokio::io::AsyncReadExt;
     let full = runtime.slots_reserved(&current, &client_id);
+    let valid = || match &method {
+        Pairing::Code(_) => true,
+        Pairing::Nearby(_, check) => runtime.service_gate.as_ref().is_none_or(|g| *g.borrow()) && check(),
+    };
+    let retry = || runtime.retry_nearby(&client_id);
     let reason = match &method {
         Pairing::Code(code) => runtime.pairing_codes.lock().unwrap().redeem(code, full).err(),
-        Pairing::Nearby(decision, conn, addr) => {
-            if conn.close_reason().is_some()
-                || deskpane_iroh::approval::direct(conn) != Some(*addr)
-                || !deskpane_iroh::approval::nearby(addr.ip())
-            {
+        Pairing::Nearby(reason, _) => {
+            if !valid() {
+                if reason.is_none() {
+                    retry();
+                }
                 drop(current);
                 return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
             }
-            decision.reason().or_else(|| full.then_some("pairing_device_limit"))
+            reason.or_else(|| full.then_some("pairing_device_limit"))
         }
     };
     if let Some(reason) = reason {
@@ -1595,79 +1643,98 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
             wait.await.unwrap();
         }
     }
-    let saved = {
-        let client = PairedClient {
-            client_id: client_id.clone(),
-            client_name: client_name.clone(),
-            auth_token: token.clone(),
-            // The client reports its own choice when it connects.
-            clipboard_enabled: false,
-            gamepad_enabled: true,
-            gamepad_revision: 0,
-            terminal_enabled: true,
-            file_transfer_enabled: true,
-            paired_at_unix: now_unix_secs(),
-        };
-        // Until commit the request owns the grant. Afterwards publication
-        // must finish even if the peer no longer awaits the response.
-        use tokio::io::AsyncReadExt;
-        let host = runtime.clone();
-        let nearby = matches!(method, Pairing::Nearby(..));
-        let saved = tokio::spawn(async move { host.pair(client, nearby, generation).await });
-        let result = tokio::select! {
-            biased;
-            _ = stream.read_u8() => return,
-            result = saved => result.unwrap_or_else(|e| Err(e.to_string())),
-        };
-        drop(request);
-        match result {
-            Ok(true) => {
-                if matches!(method, Pairing::Code(_)) {
-                    runtime
-                        .last_pair
-                        .send_replace(Some((Instant::now(), crate::local::label(&client_name))));
-                }
-                true
-            }
-            Ok(false) => false,
-            Err(e) => {
-                tracing::error!("failed to save paired client: {e}");
-                false
+    let client = PairedClient {
+        client_id: client_id.clone(),
+        client_name: client_name.clone(),
+        auth_token: token.clone(),
+        // The client reports its own choice when it connects.
+        clipboard_enabled: false,
+        gamepad_enabled: true,
+        gamepad_revision: 0,
+        terminal_enabled: true,
+        file_transfer_enabled: true,
+        paired_at_unix: now_unix_secs(),
+    };
+    let response = WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+        approved: true,
+        host_id: host_id.clone(),
+        host_name: host_name.clone(),
+        auth_token: Some(token),
+        reason: None,
+    }));
+    // The transaction outlives the request so a committed code grant is
+    // published, and an undelivered nearby grant is rolled back.
+    let (ready, handoff) = tokio::sync::oneshot::channel();
+    let nearby = match &method {
+        Pairing::Code(_) => None,
+        Pairing::Nearby(_, check) => Some(Nearby { check: check.clone(), ready }),
+    };
+    let host = runtime.clone();
+    let grant = generation.clone();
+    let mut saved = tokio::spawn(async move { host.pair(client, nearby, grant).await });
+    let result = tokio::select! {
+        biased;
+        _ = stream.read_u8() => return,
+        Some((offer, mut current)) = async {
+            let offer = handoff.await.ok()?;
+            Some((offer, runtime.state.lock().await))
+        } => {
+            // Publish with the immediate handoff so a reconnect sees the grant.
+            // Never hold the state lock across a disk or network wait.
+            let outcome = if generation.revoked() || !current.control_enabled || !valid() {
+                PairOutcome::RouteChanged
+            } else if deskpane_protocol::encode_frame(&response).is_ok_and(|bytes| {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                matches!(std::pin::Pin::new(&mut *stream).poll_write(&mut cx, &bytes),
+                    std::task::Poll::Ready(Ok(n)) if n == bytes.len())
+            }) {
+                runtime.publish_locked(&mut current, offer.latest, None);
+                PairOutcome::Saved
+            } else {
+                PairOutcome::Undelivered
+            };
+            let _ = offer.receipt.send(outcome);
+            drop(current);
+            saved.await
+        }
+        result = &mut saved => result,
+    };
+    drop(request);
+    drop(generation);
+    match result.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(PairOutcome::Saved) => {
+            if matches!(method, Pairing::Code(_)) {
+                runtime.last_pair.send_replace(Some((Instant::now(), crate::local::label(&client_name))));
+                let _ = write_message(stream, &response).await;
             }
         }
-    };
-    if !saved {
-        let _ = write_message(
-            stream,
-            &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
-                approved: false,
-                host_id,
-                host_name,
-                auth_token: None,
-                reason: Some("pairing_save_failed".into()),
-            })),
-        )
-        .await;
-        return;
+        Ok(PairOutcome::Undelivered) => return,
+        Ok(PairOutcome::RouteChanged) => {
+            retry();
+            return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
+        }
+        failure => {
+            if let Err(e) = failure {
+                tracing::error!("failed to save paired client: {e}");
+            }
+            if matches!(method, Pairing::Nearby(..)) {
+                retry();
+                return reject_lan(stream, "pairing_save_failed").await;
+            }
+            let _ = write_message(
+                stream,
+                &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+                    approved: false,
+                    host_id,
+                    host_name,
+                    auth_token: None,
+                    reason: Some("pairing_save_failed".into()),
+                })),
+            ).await;
+            return;
+        }
     }
-
-    tracing::info!(
-        client_id = %client_id,
-        client_name = %client_name,
-        "approved pairing request"
-    );
-
-    let _ = write_message(
-        stream,
-        &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
-            approved: true,
-            host_id,
-            host_name,
-            auth_token: Some(token),
-            reason: None,
-        })),
-    )
-    .await;
+    tracing::info!(%client_id, %client_name, "approved pairing request");
 }
 
 fn next_text_epoch(epoch: u64) -> u64 {
@@ -2164,6 +2231,10 @@ async fn handle_control_session<S>(
     let visibility = hello.capabilities.video_visibility && supports_video_stream;
     let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
     let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    // Portal H.264 has its own sampling control, including view-only sessions.
+    // It never advertises HEVC reference recovery or adaptive dimensions.
+    #[cfg(target_os = "linux")]
+    let video_policy = video_policy || (linux_share.is_some() && visibility && hello.capabilities.video_policy);
     let adaptive_encoding = cfg!(windows) && video_policy && hello.capabilities.adaptive_encoding;
     let office_chroma_444 = hello.capabilities.office_chroma_444
         && video_policy
@@ -2270,7 +2341,7 @@ async fn handle_control_session<S>(
         video_policy,
         video_max_mbps: video_policy.then_some(deskpane_protocol::VideoPolicy::MAX),
         video_max_fps: video_policy.then_some(deskpane_media_win::pipeline::MAX_FPS as u16),
-        video_start_mbps: video_policy,
+        video_start_mbps: video_policy && supports_hevc_recovery,
         adaptive_encoding,
         keyboard: hello.capabilities.keyboard && supports_desktop_input,
         mouse_absolute: hello.capabilities.mouse_absolute && supports_desktop_input,
@@ -3101,7 +3172,13 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::StartStream(mut req) => {
-                                if !video_policy { req.policy = None; }
+                                if !video_policy {
+                                    req.policy = None;
+                                    #[cfg(target_os = "linux")]
+                                    if linux_share.is_some() {
+                                        req.max_fps = if req.max_fps == 0 { 30 } else { req.max_fps.min(30) };
+                                    }
+                                }
                                 if !office_chroma_444 {
                                     if let Some(policy) = req.policy.as_mut() {
                                         policy.office_chroma_444 = false;
@@ -3837,8 +3914,177 @@ fn resolve_selected_display_id(
 }
 
 #[test]
+fn interrupted_approval_can_retry_without_bypassing_the_global_limit() {
+    let mut prompts = LanPrompts::default();
+    let now = Instant::now();
+    for _ in 0..3 {
+        assert!(allow_prompt(&mut prompts, now, "peer"));
+        assert!(!allow_prompt(&mut prompts, now, "peer"));
+        let (stop, mut interrupted) = tokio::sync::oneshot::channel();
+        prompts.reviewing = Some(("peer".into(), stop));
+        assert!(!prompts.interrupt("other"));
+        assert!(prompts.interrupt("peer"));
+        assert!(interrupted.try_recv().is_ok());
+        prompts.retry = Some("peer".into());
+        assert!(!allow_prompt(&mut prompts, now, "other"));
+    }
+    assert!(!allow_prompt(&mut prompts, now, "peer"));
+}
+
+#[tokio::test]
+async fn approval_must_survive_store_commit_and_credential_handoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for pause in [2, 3, 4] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let rt = Arc::new(pairing_runtime(store));
+        let checks = AtomicUsize::new(0);
+        // Pause before mutation, before rename or at handoff. Inspect
+        // the published state there and disconnect before resuming the save.
+        let runtime = rt.clone();
+        let path = dir.path().to_owned();
+        let valid = move || {
+            if checks.fetch_add(1, Ordering::Relaxed) + 1 == pause {
+                let file = std::fs::File::options().read(true).write(true)
+                    .open(path.join("host_state.lock")).unwrap();
+                let locked = matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+                assert_eq!(locked, pause < 4);
+                assert_eq!(runtime.store.read_state().unwrap().paired_clients.len(), usize::from(pause == 4));
+                return false;
+            }
+            true
+        };
+        let (mut out, mut peer) = tokio::io::duplex(4096);
+        complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(valid))).await;
+        let msg = read_message(&mut peer).await.unwrap().unwrap();
+        let MessageBody::PairResponse(response) = msg.body else { panic!() };
+        assert!(!response.approved && response.auth_token.is_none() && response.host_id.is_empty());
+        assert_eq!(response.reason.as_deref(), Some(deskpane_iroh::approval::ROUTE_CHANGED));
+        assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+        assert!(rt.state.lock().await.paired_clients.is_empty());
+        assert_eq!(rt.lan_prompts.lock().unwrap().retry.as_deref(), Some("peer"));
+    }
+}
+
+#[cfg(test)]
+fn pairing_runtime(store: HostStore) -> HostRuntime {
+    let state = store.load_state().unwrap();
+    let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
+    HostRuntime::new(store, state, desktop, false, None)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn first_nearby_pairing_cannot_save_while_another_host_holds_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut other = pairing_runtime(store.clone());
+    other.lock_offline().unwrap();
+    let rt = Arc::new(pairing_runtime(store.clone()));
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert_eq!(response.reason.as_deref(), Some("pairing_save_failed"));
+    assert!(!response.approved && response.auth_token.is_none());
+    assert!(store.read_state().unwrap().paired_clients.is_empty());
+    assert!(rt.state.lock().await.paired_clients.is_empty());
+
+    // A first code-based grant needs no rollback after the save.
+    let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Code(code)).await;
+    assert_eq!(store.read_state().unwrap().paired_clients.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_nearby_handoff_allows_the_same_device_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let rt = Arc::new(pairing_runtime(store.clone()));
+    let (mut stalled, _peer) = tokio::io::duplex(1);
+    #[cfg(target_os = "linux")]
+    let runtime = rt.clone();
+    let check = move || {
+        #[cfg(target_os = "linux")]
+        if !runtime.store.read_state().unwrap().paired_clients.is_empty() {
+            assert!(runtime.lock_pairings().is_err(), "lock must cover the handoff");
+        }
+        true
+    };
+    complete_pairing(&mut stalled, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(check))).await;
+    assert!(rt.state.lock().await.paired_clients.is_empty());
+    drop(rt);
+    let restarted = Arc::new(pairing_runtime(store.clone()));
+    assert!(restarted.state.lock().await.paired_clients.is_empty());
+    let (mut out, mut peer) = tokio::io::duplex(4096);
+    complete_pairing(&mut out, &restarted, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true))).await;
+    let msg = read_message(&mut peer).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert!(response.approved && response.auth_token.is_some());
+    assert_eq!(store.read_state().unwrap().paired_clients.len(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_nearby_before_handoff_releases_the_lock_and_reservation() {
+    for committed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = pairing_runtime(HostStore::new(dir.path()).unwrap());
+        host.system_service = true;
+        let rt = Arc::new(host);
+        let (mut out, _peer) = tokio::io::duplex(4096);
+        let stall = rt.store.stall_next_save();
+        let mut pair = Box::pin(complete_pairing(
+            &mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, Arc::new(|| true)),
+        ));
+        let resume = tokio::select! {
+            _ = &mut pair => panic!("ended before commit"),
+            resume = stall => resume.unwrap(),
+        };
+        assert_eq!(rt.pending_pairings().len(), 1);
+        #[cfg(target_os = "linux")]
+        assert!(rt.lock_pairings().is_err());
+        if committed {
+            // Stop polling the session until the disk worker has renamed the file.
+            drop(resume);
+            rt.saves.disk.run(|| ()).await.unwrap();
+            let mut disk = rt.store.read_state().unwrap();
+            assert_eq!(disk.paired_clients.len(), 1);
+            let candidate = disk.paired_clients.pop().unwrap();
+            for n in 1..crate::local::MAX_DEVICES {
+                disk.paired_clients.push(PairedClient {
+                    client_id: format!("visitor-{n}"), ..candidate.clone()
+                });
+            }
+            assert!(rt.state.lock().await.paired_clients.is_empty());
+            #[cfg(target_os = "linux")]
+            assert!(rt.lock_pairings().is_err());
+            let rollback = rt.store.stall_next_save();
+            drop(pair);
+            assert!(rt.slots_reserved(&disk, "next"));
+            let resume = tokio::time::timeout(Duration::from_secs(2), rollback).await.unwrap().unwrap();
+            #[cfg(target_os = "linux")]
+            assert!(rt.lock_pairings().is_err());
+            assert!(rt.slots_reserved(&disk, "next"));
+            drop(resume);
+            rt.finish_saves().await;
+            assert!(!rt.slots_reserved(&disk, "next"));
+        } else {
+            drop(pair);
+            drop(resume);
+            rt.finish_saves().await;
+        }
+        assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+        assert!(rt.state.lock().await.paired_clients.is_empty());
+        assert!(rt.pending_pairings().is_empty());
+        assert!(rt.unsaved.lock().unwrap().is_empty());
+        #[cfg(target_os = "linux")]
+        assert!(rt.lock_pairings().unwrap().is_some());
+    }
+}
+
+#[test]
 fn approval_rate_is_global_across_names_and_clients() {
-    let mut attempts = std::collections::VecDeque::new();
+    let mut attempts = LanPrompts::default();
     let now = Instant::now();
     for (t, expected) in [
         (0, true),
@@ -3850,7 +4096,7 @@ fn approval_rate_is_global_across_names_and_clients() {
         (60, true),
     ] {
         assert_eq!(
-            allow_prompt(&mut attempts, now + Duration::from_secs(t)),
+            allow_prompt(&mut attempts, now + Duration::from_secs(t), "peer"),
             expected
         );
     }

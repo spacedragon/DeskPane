@@ -286,6 +286,7 @@ struct Rig {
     focused: bool,
     too_large: usize,
     owner: ClipboardOwner,
+    context: String,
     host: String,
     _dir: Option<tempfile::TempDir>,
 }
@@ -330,6 +331,7 @@ impl Rig {
             focused,
             too_large: 0,
             owner: ClipboardOwner::new(Some(profile.join("clipboard-owner"))),
+            context: String::new(),
             host: String::new(),
             _dir: None,
         };
@@ -468,6 +470,15 @@ impl Rig {
         }
     }
 
+    fn diagnostics(&self) -> String {
+        format!(
+            "{} focused={} lease={:?} owner={} barred={} text_grant={} remote_images={}",
+            self.context, self.focused, self.access.lease, self.owner.diagnostics(),
+            self.access.barred, self.access.grant.as_ref().is_some_and(TextGrant::is_live),
+            self.client.image_diagnostics(),
+        )
+    }
+
     /// Runs the session until `done`.
     #[track_caller]
     fn until<'a>(&'a mut self, mut done: impl FnMut(&mut Self) -> bool + 'a) -> impl Future<Output = ()> + 'a {
@@ -475,7 +486,7 @@ impl Rig {
         async move {
             let began = Instant::now();
             while !done(self) {
-                assert!(began.elapsed() < Duration::from_secs(10), "line {from}");
+                assert!(began.elapsed() < Duration::from_secs(10), "line {from} {}", self.diagnostics());
                 self.tick();
                 if let Ok(event) = tokio::time::timeout(Duration::from_millis(5), self.events.recv()).await {
                     self.handle(event.unwrap());
@@ -493,7 +504,8 @@ impl Rig {
         async move {
             let began = Instant::now();
             while !done(self, other) {
-                assert!(began.elapsed() < Duration::from_secs(10), "line {from}");
+                assert!(began.elapsed() < Duration::from_secs(10), "line {from} {} / {}",
+                    self.diagnostics(), other.diagnostics());
                 for rig in [&mut *self, &mut *other] {
                     rig.tick();
                     while let Ok(event) = rig.events.try_recv() {
@@ -946,15 +958,64 @@ async fn a_copy_goes_only_to_the_session_that_was_used_last() {
     assert_eq!(a.paste(), Paste::Now);
 }
 
+#[tokio::test]
+async fn resuming_an_exhausted_handoff_shares_only_new_copies() {
+    #[cfg(target_os = "macos")]
+    crate::bridge::NativeBridge::isolate_test_process();
+    for new_grant in [false, true] {
+        resume_handoff(new_grant).await;
+    }
+}
+
+async fn resume_handoff(new_grant: bool) {
+    let (first, second) = (Host::new(), Host::new());
+    let profile = tempfile::tempdir().unwrap();
+    let mut a = Rig::sharing(profile.path(), Fake::default(), &first, true).await;
+    a.allowed().await;
+    a.focus(false);
+    let mut b = Rig::sharing_with_focus(profile.path(), a.local.clone(), &second, true, false).await;
+    b.until(|b| b.access.grant.as_ref().is_some_and(TextGrant::is_live)).await;
+    let busy = a.owner.claim().unwrap().hold().unwrap();
+    b.focus(true);
+    for _ in 0..3 {
+        b.owner.expire_request();
+        b.sync();
+        b.sync();
+    }
+    drop(busy);
+    b.copy_text("during the gap");
+    a.both_for(&mut b, Duration::from_millis(100)).await;
+    assert!(!a.access.lease.permitted() && !b.access.lease.permitted());
+    b.copy_image(1);
+    if new_grant {
+        // Permission ended and returned between UI polls.
+        let _replacement = b.client.grant_ui_clipboard_text().unwrap();
+        assert!(!b.access.grant.as_ref().unwrap().is_live());
+    } else {
+        b.owner.resume_expired();
+    }
+    b.allowed().await;
+    a.both_for(&mut b, Duration::from_millis(150)).await;
+    assert_eq!((first.text(), second.text()), (None, None));
+    assert_eq!((a.joined.pixels.load(SeqCst), b.joined.pixels.load(SeqCst)), (0, 0));
+    b.copy_text("fresh");
+    a.both(&mut b, |_, _| second.text().as_deref() == Some("fresh")).await;
+    b.copy_image(2);
+    a.both(&mut b, |_, _| second.desktop.clipboard_image() == Some(picture(2))).await;
+    assert_eq!((first.text(), first.desktop.clipboard_image()), (None, None));
+}
+
 /// An image that is on its way when the user turns to another session.
 #[tokio::test]
 async fn a_late_image_never_crosses_over_to_another_session() {
     #[cfg(target_os = "macos")]
     crate::bridge::NativeBridge::isolate_test_process();
     for outgoing in [true, false] {
+        let direction = if outgoing { "client -> host" } else { "host -> client" };
         let (first, second) = (Host::new(), Host::new());
         let profile = tempfile::tempdir().unwrap();
         let mut a = Rig::sharing(profile.path(), Fake::default(), &first, true).await;
+        a.context = format!("{direction} session A");
         a.allowed().await;
         a.joined.open.send_replace(false);
         if outgoing {
@@ -964,6 +1025,7 @@ async fn a_late_image_never_crosses_over_to_another_session() {
         }
         a.until(|a| a.joined.pixels.load(SeqCst) == 1).await;
         let mut b = Rig::sharing(profile.path(), a.local.clone(), &second, true).await;
+        b.context = format!("{direction} session B");
         b.allowed().await;
         // A has not looked again since when its image arrives.
         a.focused = false;

@@ -477,6 +477,7 @@ impl MainWindowView {
                 .and_then(|id| {
                     self.lan_hosts
                         .get(&id)
+                        .filter(|host| host.nearby)
                         .map(|host| (format!("iroh:{}", host.ticket), 0, Some(id.to_string())))
                 })
                 .ok_or(tr::choose_lan()),
@@ -2314,11 +2315,11 @@ impl MainWindowView {
                                 .max_h(px(135.0)).overflow_y_scroll()
                                 .text_size(px(12.0)).text_color(rgb(tokens::MUTED_FG))
                                 .child(tr::discover_hint())
-                                .when(self.lan_hosts.is_empty(), |list| {
+                                .when(!self.lan_hosts.values().any(|h| h.nearby), |list| {
                                     list.child(self.lan_error.clone().unwrap_or_else(||
                                         tr::discovering().into()))
                                 })
-                                .children(self.lan_hosts.iter().map(|(&id, host)| {
+                                .children(self.lan_hosts.iter().filter(|(_, h)| h.nearby).map(|(&id, host)| {
                                     let key = id.to_string();
                                     let label = format!("{}…{} · {}", &key[..10], &key[58..], host.name);
                                     Button::new(SharedString::from(id.to_string())).label(label).small()

@@ -541,6 +541,34 @@ async fn a_copy_that_waits_for_the_network_does_not_outlive_the_turn() {
     exit_during_copy().await;
 }
 
+#[tokio::test]
+async fn exit_keeps_only_started_input_and_cleanup() {
+    use deskpane_protocol::{InputEvent, InputEventMessage, KeyCode, ReleaseAllInput};
+    let key = WireMessage::v1(MessageBody::InputEvent(InputEventMessage::display(
+        7, InputEvent::Key { key: KeyCode::KeyA, pressed: true, repeat: false },
+    )));
+    let release = WireMessage::v1(MessageBody::ReleaseAllInput(ReleaseAllInput { reason: "exit".into() }));
+    for (first, cut) in [(&key, encode_frame(&key).unwrap().len() / 2), (&release, 0), (&key, 0)] {
+        let mut line = Line::new().await;
+        let before = line.valve.lock().taken.len();
+        line.room(cut);
+        line.client.send(first.clone());
+        assert_eq!(line.blocked_after(before).await, cut);
+        if first == &key {
+            line.client.send(release.clone());
+        }
+        let exit = super::shutdown::remove();
+        line.client.disconnect_after_sending(exit.clone());
+        line.opens();
+        if cut != 0 {
+            assert_eq!(read_message(&mut line.peer).await.unwrap(), Some(key.clone()));
+        }
+        assert_eq!(read_message(&mut line.peer).await.unwrap(), Some(release.clone()));
+        assert_eq!(read_message(&mut line.peer).await.unwrap(), Some(exit));
+        assert_eq!(read_message(&mut line.peer).await.unwrap(), None);
+    }
+}
+
 async fn exit_during_copy() {
     let mut line = Line::new().await;
     let frame = copy_frame("text");

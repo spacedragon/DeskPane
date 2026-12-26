@@ -486,11 +486,7 @@ async fn publish_route(host: &LocalHost, listen: SocketAddr) {
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_secs(10);
-            host.publish_addresses(if listen.ip().is_unspecified() {
-                lan_route(listen.port())
-            } else {
-                Some(listen.to_string())
-            });
+            host.publish_addresses(deskpane_iroh::lan_address(listen));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

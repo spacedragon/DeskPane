@@ -147,6 +147,6 @@ fn a_drop_on_the_desktop_asks_in_the_window_of_the_session_host() {
             app.run_until_parked();
         }
     }
-    ctrl.update(&mut app, |c, _| c.shutdown());
+    crate::transport::client::shared_runtime().block_on(ctrl.update(&mut app, |c, _| c.shutdown()));
     TEST_PROFILE.set(None);
 }

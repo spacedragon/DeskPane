@@ -24,6 +24,25 @@ pub(crate) struct Saves {
     pub(crate) disk: disk::Disk,
 }
 
+pub(crate) type RouteCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+pub(crate) struct Nearby {
+    pub check: RouteCheck,
+    pub ready: tokio::sync::oneshot::Sender<Handoff>,
+}
+
+pub(crate) struct Handoff {
+    pub latest: HostState,
+    pub receipt: tokio::sync::oneshot::Sender<PairOutcome>,
+}
+
+pub(crate) enum PairOutcome {
+    Saved,
+    Failed,
+    RouteChanged,
+    Undelivered,
+}
+
 /// Each authorization has its own generation. Invalidation is permanent,
 /// even after a withdrawal leaves the retry list or another grant succeeds.
 pub(crate) struct Grant {
@@ -250,8 +269,17 @@ impl HostRuntime {
     /// Publish only committed data. Even a save already in progress must
     /// respect withdrawals made while it was writing. A grant can supersede
     /// only the exact withdrawal that preceded it, never a newer one.
-    async fn publish(&self, mut latest: HostState, completed: Option<&Arc<Withdrawal>>) {
+    async fn publish(&self, latest: HostState, completed: Option<&Arc<Withdrawal>>) {
         let mut current = self.state.lock().await;
+        self.publish_locked(&mut current, latest, completed);
+    }
+
+    pub(crate) fn publish_locked(
+        &self,
+        current: &mut HostState,
+        mut latest: HostState,
+        completed: Option<&Arc<Withdrawal>>,
+    ) {
         {
             let mut pending = self.unsaved.lock().unwrap();
             if let Some(done) = completed {
@@ -261,7 +289,7 @@ impl HostRuntime {
                 withdrawal.apply(&mut latest);
             }
         }
-        self.adopt(&mut current, latest);
+        self.adopt(current, latest);
     }
 
     pub(crate) async fn change_state(
@@ -312,6 +340,16 @@ impl HostRuntime {
 
     pub(crate) async fn persist(&self, withdrawal: Arc<Withdrawal>) -> Result<(), String> {
         let turn = self.saves.turn.clone().lock_owned().await;
+        self.persist_in_turn(withdrawal, turn, None).await
+    }
+
+    // A nearby rollback still owns both locks. Never queue it behind itself.
+    async fn persist_in_turn(
+        &self,
+        withdrawal: Arc<Withdrawal>,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+        pairing_lock: Option<crate::config::FileLock>,
+    ) -> Result<(), String> {
         if !self.unsaved.lock().unwrap().contains(&withdrawal) {
             return Ok(());
         }
@@ -320,9 +358,10 @@ impl HostRuntime {
         #[cfg(target_os = "linux")]
         let locked = self.on_demand.is_some() || self.pairing_lock.is_some();
         let (_turn, latest) = self.saves.disk.run(move || {
+            let _held = pairing_lock;
             #[cfg(target_os = "linux")]
             let _lock = match &*save {
-                Withdrawal::Pairing(_) => store.lock_pairings(locked)?,
+                Withdrawal::Pairing(_) if _held.is_none() => store.lock_pairings(locked)?,
                 _ => None,
             };
             let (latest, _) = store.update_state(|st| save.apply(st).then_some(()))
@@ -378,7 +417,13 @@ impl HostRuntime {
         if !self.system_service { return false; }
         let mut ids: std::collections::HashSet<_> = state.paired_clients.iter()
             .map(|c| c.client_id.clone()).collect();
-        ids.extend(self.pending_pairings().into_iter().map(|c| c.client_id));
+        // Even a cancelled request can still own a committed slot until
+        // publication or rollback. Its transaction keeps the grant alive.
+        for grant in self.saves.grants.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            if let Withdrawal::Pairing(c) = &grant.permission {
+                ids.insert(c.client_id.clone());
+            }
+        }
         // Access ends immediately, but the slot is only free when the
         // removal reaches disk. Count replacements of the same ID once.
         ids.extend(self.unsaved.lock().unwrap().iter().filter_map(|w| match w.as_ref() {
@@ -403,23 +448,25 @@ impl HostRuntime {
     /// Saves a new pairing. One that replaces a saved credential needs the same
     /// lock as a revocation and removes the old portal consent first. If either
     /// fails, the old pairing stays as it was and pairing can be repeated.
-    /// `only_new` refuses a device that is still paired, with `false`.
+    /// Nearby only adds new devices and needs the lock even for a first save.
     pub(crate) async fn pair(
         self: &Arc<Self>,
         client: PairedClient,
-        only_new: bool,
+        nearby: Option<Nearby>,
         generation: Arc<Grant>,
-    ) -> Result<bool, String> {
+    ) -> Result<PairOutcome, String> {
         let Withdrawal::Pairing(candidate) = &generation.permission else { unreachable!() };
         let turn = self.saves.turn.clone().lock_owned().await;
         if !self.state.lock().await.control_enabled {
-            return Ok(false);
+            return Ok(PairOutcome::Failed);
         }
         let host = self.clone();
         let check = generation.clone();
-        let (_turn, latest, saved) = self.saves.disk.run(move || {
+        let route = nearby.as_ref().map(|lan| lan.check.clone());
+        let (turn, lock, latest, saved) = self.saves.disk.run(move || {
             #[cfg(target_os = "linux")]
-            let lock = host.lock_pairings();
+            let lock = if route.is_some() { Ok(host.lock_pairings()?) } else { host.lock_pairings() };
+            let changed = std::cell::Cell::new(false);
             let id = client.client_id.clone();
             // A device whose revocation is not saved yet is no longer paired.
             let revoked = host.unsaved_revocations(&id);
@@ -434,7 +481,7 @@ impl HostRuntime {
                     return None;
                 }
                 if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
-                    if only_new && !revoked.iter().any(|w| **w == old) {
+                    if route.is_some() && !revoked.iter().any(|w| **w == old) {
                         return None;
                     }
                     #[cfg(target_os = "linux")]
@@ -451,16 +498,52 @@ impl HostRuntime {
                 latest.device_clipboard_revisions.remove(&id);
                 latest.paired_clients.push(client);
                 Some(())
-            }, || check.valid()).map_err(|e| e.to_string())?;
+            }, || {
+                changed.set(route.as_ref().is_some_and(|valid| {
+                    host.service_gate.as_ref().is_some_and(|g| !*g.borrow()) || !valid()
+                }));
+                !changed.get() && check.valid()
+            }).map_err(|e| e.to_string())?;
             if let Some(e) = failure.into_inner() {
                 return Err(e);
             }
-            Ok::<_, String>((turn, latest, saved))
+            #[cfg(target_os = "linux")]
+            let lock = lock.ok().flatten();
+            #[cfg(not(target_os = "linux"))]
+            let lock = None;
+            let failure = if changed.get() { PairOutcome::RouteChanged } else { PairOutcome::Failed };
+            Ok::<_, String>((turn, lock, latest, saved.ok_or(failure)))
         }).await??;
+        if let Err(failure) = saved {
+            self.publish(latest, None).await;
+            return Ok(failure);
+        }
+        if let Some(lan) = nearby {
+            // The session borrows the stream. Its cancellation drops the
+            // receipt, leaving this task responsible for durable rollback.
+            let (receipt, delivered) = tokio::sync::oneshot::channel();
+            let _ = lan.ready.send(Handoff { latest, receipt });
+            let outcome = delivered.await.unwrap_or(PairOutcome::Undelivered);
+            if !matches!(outcome, PairOutcome::Saved) {
+                let withdrawal = {
+                    let mut state = self.state.lock().await;
+                    self.withdraw(&mut state, generation.permission.clone())
+                };
+                if let Err(e) = self.persist_in_turn(withdrawal, turn, lock).await {
+                    tracing::error!("failed to persist pairing rollback: {e}");
+                }
+                self.retry_nearby(&candidate.client_id);
+            }
+            return Ok(outcome);
+        }
         self.publish(latest, None).await;
         let current = self.state.lock().await;
-        Ok(saved.is_some() && generation.valid() && current.control_enabled
-            && current.paired_clients.iter().any(|c| candidate.matches(c)))
+        Ok(if generation.valid() && current.control_enabled
+            && current.paired_clients.iter().any(|c| candidate.matches(c)) {
+            PairOutcome::Saved
+        } else {
+            PairOutcome::Failed
+        })
     }
 
     async fn synchronize(&self) -> Result<(), String> {

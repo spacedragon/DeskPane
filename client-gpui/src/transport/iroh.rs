@@ -46,17 +46,8 @@ impl IrohTransport {
         ) if v.ip().is_unicast_link_local() && v.scope_id() == 0)
         });
         let host_id = addr.id;
-        if target.lan_approval {
-            if target.expected_fingerprint.is_none() {
-                return Err(tr::reselect_discovered().into());
-            }
-            addr.addrs.retain(|a| {
-                matches!(a, deskpane_iroh::iroh::TransportAddr::Ip(sa)
-                if deskpane_iroh::approval::nearby(sa.ip()))
-            });
-            if addr.addrs.is_empty() {
-                return Err(tr::lan_only().into());
-            }
+        if target.lan_approval && target.expected_fingerprint.is_none() {
+            return Err(tr::reselect_discovered().into());
         }
         if let Some(pin) = &target.expected_fingerprint
             && *pin != host_id.to_string()
@@ -66,7 +57,7 @@ impl IrohTransport {
         // LAN tickets contain only IP routes. Don't wait for WAN connectivity.
         let relays: Vec<String> = addr.relay_urls().map(ToString::to_string).collect();
         let endpoint = if target.lan_approval {
-            Arc::new(SharedEndpoint(self.bind(RelayMode::Disabled, false).await?))
+            Arc::new(SharedEndpoint(self.bind(RelayMode::Disabled, Some(&mut addr)).await?))
         } else {
             let mut shared = self.shared.lock().await;
             shared.retain(|(_, endpoint)| endpoint.strong_count() != 0);
@@ -82,7 +73,7 @@ impl IrohTransport {
                     } else {
                         RelayMode::custom(addr.relay_urls().cloned())
                     };
-                    let endpoint = Arc::new(SharedEndpoint(self.bind(mode, true).await?));
+                    let endpoint = Arc::new(SharedEndpoint(self.bind(mode, None).await?));
                     shared.push((relays, Arc::downgrade(&endpoint)));
                     endpoint
                 }
@@ -95,7 +86,7 @@ impl IrohTransport {
                 .connect(addr.clone(), deskpane_iroh::approval::ALPN)
                 .await
                 .map_err(|_| tr::direct_pairing_unavailable())?;
-            if !deskpane_iroh::approval::wait_direct(&c)
+            if !deskpane_iroh::approval::wait_lan(&c)
                 .await
                 .is_ok_and(|sa| addr.ip_addrs().any(|a| *a == sa))
             {
@@ -142,10 +133,14 @@ impl IrohTransport {
     #[cfg(all(test, target_os = "macos"))]
     pub async fn rehearse(&self) -> Endpoint {
         assert!(test_address().is_some());
-        self.bind(RelayMode::Disabled, true).await.unwrap()
+        self.bind(RelayMode::Disabled, None).await.unwrap()
     }
 
-    async fn bind(&self, mode: RelayMode, discover: bool) -> Result<Endpoint, String> {
+    async fn bind(
+        &self,
+        mode: RelayMode,
+        lan: Option<&mut deskpane_iroh::EndpointAddr>,
+    ) -> Result<Endpoint, String> {
         // First use can block in key protection and sync_all. Keep the shared
         // network workers available for cancellation and existing sessions.
         let path = self.key_path.clone();
@@ -157,6 +152,11 @@ impl IrohTransport {
             .transport_config(media_transport_config())
             .secret_key(secret);
         let builder = deskpane_iroh::confine(builder, mode, 0).map_err(|_| tr::network_error())?;
+        let discover = lan.is_none();
+        let builder = match lan {
+            Some(addr) => deskpane_iroh::approval::bind_lan(builder, addr).ok_or(tr::lan_only())?,
+            None => builder,
+        };
         #[cfg(test)]
         let (builder, discover) = match test_address() {
             Some(ip) => (
