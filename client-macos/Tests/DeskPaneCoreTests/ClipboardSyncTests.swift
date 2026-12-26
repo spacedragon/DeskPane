@@ -91,6 +91,33 @@ struct ClipboardSyncTests {
         #expect(manager.lastConfirmedHostSeq == 7)
     }
 
+    @Test("A refused copy cancels paste until the next successful copy")
+    func refusedCopy() throws {
+        let pb = MockPasteboardAdapter()
+        let manager = ClipboardSyncManager(localDeviceId: "client", adapter: pb)
+        manager.setSessionConnected(true, initialClipboardEnabled: true)
+        pb.simulateUserCopy("first")
+        let first = try #require(manager.pollLocalPasteboard())
+        var pastes = 0
+        var failures = 0
+        manager.onPasteFailed = { failures += 1 }
+        manager.syncBeforePaste { pastes += 1 }
+        manager.handleHostAck(ClipboardAck(
+            updateId: first.updateId, hostSeq: 0, applied: false, reason: "write_failed"
+        ))
+        manager.syncBeforePaste { pastes += 1 }
+        #expect(pastes == 0)
+        #expect(failures == 2)
+
+        pb.simulateUserCopy("second")
+        let second = try #require(manager.pollLocalPasteboard())
+        manager.syncBeforePaste { pastes += 1 }
+        manager.handleHostAck(ClipboardAck(
+            updateId: second.updateId, hostSeq: 1, applied: true, reason: nil
+        ))
+        #expect(pastes == 1)
+    }
+
     @Test("Oversized clipboard text (> 64 KiB) is ignored")
     func oversizedClipboardTextIsIgnored() {
         let pb = MockPasteboardAdapter()
