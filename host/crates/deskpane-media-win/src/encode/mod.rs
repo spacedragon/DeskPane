@@ -105,23 +105,37 @@ fn open_at_rate<T, E>(mut cfg: EncoderConfig, mut open: impl FnMut(EncoderConfig
 /// never enters this decision. Coalesce rapid changes and remember failures.
 #[cfg(any(windows, test))]
 pub(crate) struct FormatRate {
+    active: u32,
     attempted: u32,
+    attempts: u8,
     retry: Option<std::time::Instant>,
 }
 
 #[cfg(any(windows, test))]
 impl FormatRate {
     pub(crate) fn new(fps: u32) -> Self {
-        Self { attempted: fps, retry: None }
+        Self { active: fps, attempted: fps, attempts: 0, retry: None }
     }
 
     pub(crate) fn change(&mut self, fps: u32, now: std::time::Instant) -> bool {
-        if fps == self.attempted || self.retry.is_some_and(|at| now < at) {
+        if fps == self.active || self.retry.is_some_and(|at| now < at) {
             return false;
         }
-        self.attempted = fps;
+        if fps != self.attempted {
+            self.attempted = fps;
+            self.attempts = 0;
+        }
+        if self.attempts >= 2 {
+            return false;
+        }
+        self.attempts += 1;
         self.retry = Some(now + std::time::Duration::from_secs(1));
         true
+    }
+
+    pub(crate) fn confirm(&mut self, fps: u32) {
+        self.active = fps;
+        self.attempts = 0;
     }
 }
 
@@ -970,6 +984,7 @@ fn live_format_refresh_is_bounded_and_cold_open_can_fall_back() {
     let mut rate = FormatRate::new(30);
     assert!(!rate.change(30, t));
     assert!(rate.change(75, t));
+    rate.confirm(75);
     assert!(!rate.change(75, t + Duration::from_secs(1)));
     assert!(rate.change(90, t + Duration::from_secs(1)));
     assert!(!rate.change(120, t + Duration::from_millis(1110)));
@@ -982,4 +997,19 @@ fn live_format_refresh_is_bounded_and_cold_open_can_fall_back() {
     });
     assert!(result.is_ok());
     assert_eq!(attempts, [(120,120,45_000_000), (60,120,22_500_000)]);
+}
+
+#[test]
+fn failed_live_formats_are_retried_but_never_become_active_by_attempt() {
+    let t = std::time::Instant::now();
+    let mut rate = FormatRate::new(30);
+    assert!(rate.change(75,t));
+    assert!(!rate.change(30,t));
+    assert!(rate.change(75,t+std::time::Duration::from_secs(2)));
+    assert!(!rate.change(75,t+std::time::Duration::from_secs(5)));
+    assert_eq!(rate.active,30);
+    assert!(rate.change(90,t+std::time::Duration::from_secs(6)));
+    rate.confirm(90);
+    assert_eq!(rate.active,90);
+    assert!(!rate.change(90,t+std::time::Duration::from_secs(9)));
 }

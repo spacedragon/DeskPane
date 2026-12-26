@@ -591,7 +591,7 @@ fn run_windows_display_pipeline<F>(
             let (mut native, mut ceiling) = rates_for(codec, tier, fps);
             let mut budget = budget::Budget::new(created, fps, ceiling);
             let mut quality = quality::Quality::for_session(encoder.config(), fps, created);
-            let mut restarted = false;
+            let mut pending_format = None;
             let mut intel_change = quality::IntelRateChange::default();
             let mut refresh = false;
             let mut still = cadence::StillRefresh::default();
@@ -602,6 +602,15 @@ fn run_windows_display_pipeline<F>(
             let run = (|| -> Result<(), String> {
                 while !stop.load(Ordering::Acquire) {
                     let before = std::time::Instant::now();
+                    // A driver can return deltas forever despite a forced key.
+                    // Re-enter normal backend fallback on a missed deadline.
+                    if let Err(msg) = key.check(created.elapsed()) {
+                        media_only = true;
+                        let err = crate::EncodeError::Backend(msg.into());
+                        runtime_failure = Some(policy::classify_runtime_error(tier, codec, &err));
+                        return Err(err.to_string());
+                    }
+                    let restarted = key.replacement.is_some();
                     media_only = false;
                     capture.foreground = config.recovery.as_ref().and_then(|c| c.foreground());
                     let game_mode = config
@@ -631,7 +640,7 @@ fn run_windows_display_pipeline<F>(
                     // Cold opens and live cap changes use the same driver and
                     // codec fallback order. Never retire a working format on
                     // a failed rate-only replacement or interrupt a repair.
-                    let change_rate = started && !restarted
+                    let change_rate = started && key.replacement.is_none()
                         && !config.recovery.as_ref().is_some_and(|ctrl| ctrl.hold.load(Ordering::Acquire))
                         && format_rate.change(cadence.fps(), before);
                     if need_chroma_switch || change_rate {
@@ -657,7 +666,8 @@ fn run_windows_display_pipeline<F>(
                                         encoder.config(), fps, before,
                                     );
                                     intel_change = quality::IntelRateChange::default();
-                                    restarted = true;
+                                    pending_format = Some(cadence.fps());
+                                    key.replacing(created.elapsed());
                                     started = false;
                                     opened_at = before;
                                     healthy_recorded = false;
@@ -838,7 +848,7 @@ fn run_windows_display_pipeline<F>(
                         if improve {
                             desired = desired.max(native);
                         }
-                        if quality.request(desired, now) {
+                        if !restarted && quality.request(desired, now) {
                             let result = encoder.reconfigure_bitrate(cadence::programmed_bps(
                                 desired,
                                 encoder.config().fps,
@@ -877,9 +887,7 @@ fn run_windows_display_pipeline<F>(
                             };
                             if let Some(next) = next {
                                 encoder = next;
-                                restarted = true;
-                                acquire.encoder_restarted = true;
-                                quality.reopened();
+                                key.replacing(created.elapsed());
                             }
                         }
                         acquire.game_buffer = encoder.game_buffer(!media);
@@ -890,7 +898,7 @@ fn run_windows_display_pipeline<F>(
                     if explicit && !ltr && plan != Recovery::Full {
                         encoder.prepare(Recovery::Compact);
                     }
-                    let force = restarted || conversion.awaiting_nv12_key || (explicit && !ltr)
+                    let force = key.replacement.is_some() || conversion.awaiting_nv12_key || (explicit && !ltr)
                         || key.next(
                             created.elapsed(),
                             !idle || converter.last_output_texture().is_some(),
@@ -1007,6 +1015,7 @@ fn run_windows_display_pipeline<F>(
                         media_only = false;
                         return Err("desktop changed during encode".into());
                     }
+                    acquire.encoder_restarted = key.replacement.is_some() && frames.iter().any(|f| f.is_idr);
                     if !on_event(StreamPipelineEvent::Capture {
                         acquire,
                         polled_at: before,
@@ -1025,12 +1034,16 @@ fn run_windows_display_pipeline<F>(
                     for encoded in frames {
                         // A replacement must independently seed the decoder.
                         if !conversion.accept_output(active_chroma, encoded.is_idr)
-                            || (restarted && !encoded.is_idr)
+                            || !key.accept_output(encoded.is_idr)
                         {
                             continue;
                         }
-                        restarted = false;
                         if encoded.is_idr {
+                            if let Some(opened) = pending_format.take() {
+                                format_rate.confirm(opened);
+                            } else if acquire.encoder_restarted {
+                                quality.reopened();
+                            }
                             key.confirm();
                             if !started {
                                 started = true;
@@ -1124,6 +1137,7 @@ fn run_windows_display_pipeline<F>(
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct KeyRecovery {
+    replacement: Option<std::time::Duration>,
     first_seen: bool,
     pending: bool,
     last: Option<std::time::Duration>,
@@ -1132,6 +1146,24 @@ struct KeyRecovery {
 
 #[cfg(any(windows, test))]
 impl KeyRecovery {
+    fn replacing(&mut self, now: std::time::Duration) {
+        self.replacement = Some(now);
+    }
+
+    fn check(&self, now: std::time::Duration) -> Result<(), &'static str> {
+        if self.replacement.is_some_and(|start| now.saturating_sub(start).as_millis() >= 500) {
+            return Err("replacement encoder did not produce a key frame");
+        }
+        Ok(())
+    }
+
+    fn accept_output(&mut self, idr: bool) -> bool {
+        if idr {
+            self.replacement = None;
+        }
+        self.replacement.is_none()
+    }
+
     fn first_timeout(&mut self, now: std::time::Duration, received: bool) -> bool {
         self.first_seen |= received;
         !self.first_seen && now.as_secs() >= 2
@@ -1249,4 +1281,20 @@ fn runtime_ayuv_failure_keeps_fresh_and_cached_input_for_nv12_repair() {
             Err::<u32, _>("NV12 failed".into())
         }).is_err());
     }
+}
+
+#[test]
+fn replacement_needs_an_idr_by_its_deadline_even_with_continuous_deltas() {
+    use std::time::Duration;
+    let mut key = KeyRecovery::default();
+    key.replacing(Duration::ZERO);
+    for tick in 1..50 {
+        assert!(!key.accept_output(false));
+        assert!(key.check(Duration::from_millis(tick * 10)).is_ok());
+    }
+    assert!(key.check(Duration::from_millis(500)).is_err());
+    key.replacing(Duration::from_secs(2));
+    assert!(key.accept_output(true));
+    assert!(key.check(Duration::from_secs(5)).is_ok());
+    assert!(key.accept_output(false));
 }
