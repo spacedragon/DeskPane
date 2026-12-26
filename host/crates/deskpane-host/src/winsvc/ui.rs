@@ -448,7 +448,13 @@ unsafe fn menu(hwnd: HWND) {
     popup(hwnd, menu, &v);
 }
 
-pub(super) unsafe fn copy(hwnd: HWND, text: String, private: bool) -> Result<()> {
+unsafe fn copy(hwnd: HWND, text: String, private: bool) -> Result<()> {
+    copy_on(hwnd, text, private, ordinary)
+}
+
+pub(super) unsafe fn copy_on(
+    hwnd: HWND, text: String, private: bool, ordinary: fn() -> bool,
+) -> Result<()> {
     let data = wide(text);
     checked(OpenClipboard(hwnd))?;
     let result = (|| {
