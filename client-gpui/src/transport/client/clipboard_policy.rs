@@ -161,6 +161,8 @@ async fn exercise() {
     let first = client.grant_clipboard_text().unwrap();
     assert!(send(&first, "initial"));
     receive("initial").await;
+    // The notice can reach the client before the Host finishes saving.
+    assert!(!client.clipboard_off_on_host());
     switch(false).await;
     assert_eq!(relay.generation(), 0);
     let wait_policy = async |allowed| {
@@ -177,7 +179,6 @@ async fn exercise() {
             }
         }
     };
-    assert!(!client.clipboard_off_on_host());
     wait_policy(false).await;
     assert!(client.clipboard_off_on_host(), "the user hears why");
     assert!(!first.is_live());

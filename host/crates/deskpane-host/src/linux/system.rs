@@ -338,11 +338,11 @@ impl Sharing {
             }
         };
         let (portal, _turn, _lock) = portal?;
-        let mut state = runtime.state.lock().await;
         // Another process may have changed something meanwhile.
         let current = runtime
-            .refresh_state(&mut state)
+            .refresh_state().await
             .map_err(|_| "deskpane:revoked");
+        let mut state = runtime.state.lock().await;
         if let Err(reason) = current.and_then(|()| may(&mut state)) {
             portal.close();
             return Err(reason);

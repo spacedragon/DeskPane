@@ -132,12 +132,15 @@ pub fn revoke_offline(dir: &Path, client_id: &str) -> Result<bool> {
         runtime.lock_offline().map_err(io::Error::other)?;
         runtime
     };
-    // This private runtime has no tasks. Reuse the live policy path (including
-    // Linux portal cleanup) without running an executor or starting a server.
-    let state = runtime.state.try_lock().expect("unshared offline Host");
-    runtime
-        .revoke_locked(client_id, state)
-        .map_err(io::Error::other)
+    // No executor or live sessions. The offline pairing lock above also
+    // covers consent cleanup.
+    let (_, removed) = runtime.store.update_state(|state| {
+        let device = crate::policy::Credential::of(state, client_id)?;
+        crate::policy::Withdrawal::Pairing(device).apply(state).then_some(())
+    }).map_err(io::Error::other)?;
+    #[cfg(target_os = "linux")]
+    runtime.store.forget_consent(client_id).map_err(io::Error::other)?;
+    Ok(removed.is_some())
 }
 
 impl LocalHost {
@@ -487,6 +490,45 @@ mod tests {
         };
         assert_eq!(reply.approved, reply.auth_token.is_some());
         reply
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_never_returns_a_pairing_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        host.runtime.store.fail_next_write();
+        let reply = response(&host, "visitor", &code).await;
+        assert_eq!(reply.reason.as_deref(), Some("pairing_save_failed"));
+        assert!(!reply.approved && reply.auth_token.is_none());
+        assert!(host.runtime.state.lock().await.paired_clients.is_empty());
+        assert!(host.runtime.store.load_state().unwrap().paired_clients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revoking_a_device_also_stops_its_pending_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        assert!(submit(&host, "visitor", &code).await);
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        let started = host.runtime.store.stall_next_save();
+        let mut events = host.runtime.control_tx.subscribe();
+        let (paused, go) = tokio::sync::oneshot::channel();
+        let (paired, revoked, ()) = tokio::join!(
+            submit(&host, "visitor", &code),
+            async {
+                paused.send(started.await.unwrap()).unwrap();
+                host.runtime.revoke_client("visitor").await.unwrap()
+            },
+            async {
+                let resume = go.await.unwrap();
+                assert!(matches!(events.recv().await.unwrap(), crate::session::HostControlCommand::RevokeClient(_)));
+                drop(resume);
+            }
+        );
+        assert!(!paired && revoked);
+        assert!(host.runtime.store.load_state().unwrap().paired_clients.is_empty());
     }
 
     #[tokio::test]

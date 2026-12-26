@@ -162,9 +162,14 @@ impl std::ops::Deref for FileLock {
     }
 }
 
+#[cfg(test)]
+type SaveBarrier = tokio::sync::oneshot::Sender<std::sync::mpsc::Sender<()>>;
+
 #[derive(Debug, Clone)]
 pub struct HostStore {
     dir: PathBuf,
+    #[cfg(test)]
+    stall: std::sync::Arc<std::sync::Mutex<Option<SaveBarrier>>>,
     #[cfg(test)]
     fail_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -175,6 +180,8 @@ impl HostStore {
         fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
+            #[cfg(test)]
+            stall: Default::default(),
             #[cfg(test)]
             fail_write: Default::default(),
         })
@@ -187,6 +194,8 @@ impl HostStore {
     ) -> Result<Option<HostState>, ConfigError> {
         let store = Self {
             dir: dir.into(),
+            #[cfg(test)]
+            stall: Default::default(),
             #[cfg(test)]
             fail_write: Default::default(),
         };
@@ -322,6 +331,8 @@ impl HostStore {
         Self {
             dir: dir.into(),
             #[cfg(test)]
+            stall: Default::default(),
+            #[cfg(test)]
             fail_write: Default::default(),
         }
         .read_optional()
@@ -344,6 +355,13 @@ impl HostStore {
         Ok(state)
     }
 
+    #[cfg(test)]
+    pub(crate) fn stall_next_save(&self) -> tokio::sync::oneshot::Receiver<std::sync::mpsc::Sender<()>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.stall.lock().unwrap() = Some(tx);
+        rx
+    }
+
     fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
         #[cfg(test)]
         if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -352,6 +370,12 @@ impl HostStore {
         let json = serde_json::to_string_pretty(state)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp, json.as_bytes())?;
+        #[cfg(test)]
+        if let Some(started) = self.stall.lock().unwrap().take() {
+            let (resume, wait) = std::sync::mpsc::channel();
+            let _ = started.send(resume);
+            let _ = wait.recv_timeout(Duration::from_secs(15));
+        }
         tmp.as_file().sync_all()?;
         tmp.persist(self.state_path()).map_err(|e| e.error)?;
         Ok(())

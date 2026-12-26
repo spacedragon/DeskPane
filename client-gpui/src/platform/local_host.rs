@@ -713,7 +713,7 @@ fn open(
             desktop,
             input_error: Box::new(move || errors.input_error()),
             ordinary: deskpane_host::local::windows::ordinary,
-            configure: Box::new(|_| ()),
+            configure: Box::new(move |runtime| runtime.panel_closed = Some(closed)),
         })
     }
     #[cfg(target_os = "linux")]

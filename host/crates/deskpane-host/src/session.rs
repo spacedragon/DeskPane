@@ -307,6 +307,99 @@ mod control_notice_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_save_keeps_the_desktop_responsive() {
+        let desktop = Arc::new(MockDesktopBackend::default());
+        let (mut visit, _) = Visit::on_board(
+            Capabilities::default(), false, true, None, desktop.clone(),
+        ).await;
+        let started = visit.runtime.store.stall_next_save();
+        visit.send(MessageBody::ClipboardToggle(deskpane_protocol::ClipboardToggle {
+            enabled: false,
+        })).await;
+        let resume = started.await.unwrap();
+        let start = Instant::now();
+        visit.send(MessageBody::SelectDisplay(SelectDisplay {
+            display_id: "DISPLAY2".into(),
+        })).await;
+        for (seq, pressed) in [(1, true), (2, false)] {
+            visit.send(MessageBody::InputEvent(InputEventMessage::display(seq, InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed,
+                repeat: false,
+            }))).await;
+        }
+        while start.elapsed() < Duration::from_secs(8) {
+            tokio::time::timeout(Duration::from_secs(2), visit.control()).await.unwrap();
+            assert_eq!(desktop.recorded_inputs().len(), 2);
+            assert!(!visit.runtime.state.lock().await.paired_clients[0].clipboard_enabled);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        drop(resume);
+        visit.runtime.refresh_state().await.unwrap();
+        visit.control().await;
+        let saved = visit.runtime.store.load_state().unwrap();
+        assert!(!saved.paired_clients[0].clipboard_enabled);
+        assert_eq!(saved.selected_display_id.as_deref(), Some("DISPLAY2"));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_grant_never_overrides_a_later_withdrawal_or_holds_up_shutdown() {
+        let visit = Visit::start(Capabilities::default()).await;
+        let host = visit.runtime.clone();
+        host.select_display("DISPLAY2").await.unwrap();
+        let started = host.store.stall_next_save();
+        let writer = host.clone();
+        let grant = tokio::spawn(async move { writer.set_clipboard_allowed(true).await });
+        let resume = started.await.unwrap();
+        let writer = host.clone();
+        let mut events = host.control_tx.subscribe();
+        let withdraw = tokio::spawn(async move { writer.set_clipboard_allowed(false).await });
+        assert!(matches!(events.recv().await.unwrap(), HostControlCommand::ClipboardPolicyChanged));
+        assert_eq!(host.current_clipboard_policy("visitor").await, 0);
+        tokio::time::timeout(Duration::from_secs(3), host.finish_saves()).await.unwrap();
+        assert_eq!(host.store.read_state().unwrap().selected_display_id.as_deref(), Some("DISPLAY2"));
+        drop(resume);
+        grant.await.unwrap().unwrap();
+        withdraw.await.unwrap().unwrap();
+        assert!(events.is_empty(), "a stale grant briefly reopened the clipboard");
+        assert!(host.store.load_state().unwrap().clipboard_blocked);
+    }
+
+    #[tokio::test]
+    async fn revocation_during_pairing_is_immediate_and_survives_the_save() {
+        let visit = Visit::start(Capabilities::default()).await;
+        let host = visit.runtime.clone();
+        let code = host.start_pairing_window(None, Duration::from_secs(60)).await;
+        let started = host.store.stall_next_save();
+        let (mut client, server) = tokio::io::duplex(4096);
+        tokio::spawn(handle_connection(server, host.clone()));
+        write_message(&mut client, &WireMessage::v1(MessageBody::PairRequest(
+            deskpane_protocol::PairRequest {
+                client_id: "second".into(),
+                client_name: "Second".into(),
+                pairing_code: code,
+            },
+        ))).await.unwrap();
+        let resume = started.await.unwrap();
+        let mut events = host.control_tx.subscribe();
+        let revoke = tokio::spawn(async move { host.revoke_client("visitor").await });
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, HostControlCommand::RevokeClient(id) if id == "visitor"));
+        assert!(visit.runtime.state.lock().await.paired_clients.is_empty());
+        let response = read_message(&mut client);
+        tokio::pin!(response);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut response).await.is_err());
+        drop(resume);
+        let MessageBody::PairResponse(pair) = response.await.unwrap().unwrap().body else { panic!() };
+        assert!(pair.approved);
+        assert!(revoke.await.unwrap().unwrap());
+        let saved = visit.runtime.store.load_state().unwrap();
+        assert_eq!(saved.paired_clients.len(), 1);
+        assert_eq!(saved.paired_clients[0].auth_token, pair.auth_token.unwrap());
+        assert_eq!(visit.runtime.state.lock().await.paired_clients.len(), 1);
+    }
+
     #[tokio::test]
     async fn clipboard_relay_after_control_keeps_first_copy() {
         reopened_relay(First::Control).await;
@@ -324,18 +417,18 @@ mod control_notice_tests {
                 clipboard_policy: Some(0),
                 ..Default::default()
             }, blocked, true, Some(first)).await;
-            // Flush setup. On this current-thread runtime neither switch
-            // nor publish yields to the session between here and the read.
+            // Exercise two commits without yielding to the session. Real
+            // disk writes now yield even on a current-thread runtime.
             visit.control().await;
             let host = &visit.runtime;
             let relay = host.service_clipboard.as_ref().unwrap();
             let old = relay.generation();
             if !blocked {
                 relay.publish(old, "previous grant".into());
-                host.set_clipboard_allowed(false).await.unwrap();
+                host.adopt_for_test(|st| { Withdrawal::Clipboard.apply(st); }).await;
             }
             relay.publish(old, "blocked".into());
-            host.set_clipboard_allowed(true).await.unwrap();
+            host.adopt_for_test(|st| st.clipboard_blocked = false).await;
             let policy = host.current_clipboard_policy("visitor").await;
             assert_ne!(Some(policy), welcome.capabilities.clipboard_policy);
             let current = relay.generation();
@@ -380,8 +473,7 @@ mod control_notice_tests {
         }, false, true).await;
         let old = welcome.capabilities.clipboard_policy.unwrap();
         assert_ne!(old, 0);
-        // Current-thread runtime, no suspension between switches. The
-        // session can observe only the final state. No background retry.
+        // No background retry. The session may see both changes.
         let host = &visit.runtime;
         host.store.fail_next_write();
         assert!(host.set_clipboard_allowed(false).await.unwrap_err().contains("injected"));
@@ -416,7 +508,8 @@ mod control_notice_tests {
                 let msg = tokio::time::timeout(Duration::from_secs(3), read_message(&mut visit.stream))
                     .await.unwrap().unwrap().unwrap();
                 match msg.body {
-                    MessageBody::ClipboardPolicy { generation } => notice = Some(generation),
+                    MessageBody::ClipboardPolicy { generation } if generation != 0 => notice = Some(generation),
+                    MessageBody::ClipboardPolicy { generation: 0 } => (),
                     MessageBody::ClipboardAck(ack) => {
                         assert_eq!(ack.update_id, text);
                         assert_eq!(ack.applied, expected, "{text}, old={old} new={new}");
@@ -490,7 +583,7 @@ mod control_notice_tests {
             let other = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
             other.set_clipboard_allowed(false).await.unwrap();
             other.set_clipboard_allowed(true).await.unwrap();
-            visit.runtime.refresh_state(&mut *visit.runtime.state.lock().await).unwrap();
+            visit.runtime.refresh_state().await.unwrap();
             let MessageBody::ClipboardPolicy { generation: next } = read(&mut visit).await else { panic!() };
             assert_ne!(next, generation);
             visit.send(MessageBody::ClipboardPolicy { generation }).await;
@@ -606,7 +699,8 @@ pub struct HostRuntime {
     lan_slot: tokio::sync::Semaphore,
     pub store: HostStore,
     pub state: Mutex<HostState>,
-    pub(crate) unsaved: std::sync::Mutex<Vec<Withdrawal>>,
+    pub(crate) unsaved: std::sync::Mutex<Vec<Arc<Withdrawal>>>,
+    pub(crate) saves: crate::policy::Saves,
     pub desktop: Arc<dyn DesktopBackend>,
     pub(crate) pairing_codes: std::sync::Mutex<PairingCodes>,
     pub(crate) last_pair: tokio::sync::watch::Sender<Option<(Instant, String)>>,
@@ -671,6 +765,7 @@ impl HostRuntime {
             store,
             state: Mutex::new(state),
             unsaved: Default::default(),
+            saves: Default::default(),
             desktop,
             pairing_codes: Default::default(),
             last_pair: tokio::sync::watch::channel(None).0,
@@ -752,30 +847,69 @@ impl HostRuntime {
     /// Returns whether the device was paired. After an error the device stays
     /// locked out of this Host, and calling this again retries the save.
     pub async fn revoke_client(&self, client_id: &str) -> Result<bool, String> {
-        self.revoke_locked(client_id, self.state.lock().await)
-    }
-
-    pub(crate) fn revoke_locked(
-        &self,
-        client_id: &str,
-        mut st: tokio::sync::MutexGuard<'_, HostState>,
-    ) -> Result<bool, String> {
-        // The device may have been paired again by another process.
-        let refreshed = self.refresh_state(&mut st);
         let mut revocations = self.unsaved_revocations(client_id);
-        revocations.extend(Credential::of(&st, client_id).map(Withdrawal::Pairing));
+        {
+            let mut st = self.state.lock().await;
+            let mut devices = self.pending_pairings(client_id);
+            if let Some(device) = Credential::of(&st, client_id) {
+                if !devices.contains(&device) {
+                    devices.push(device);
+                }
+            }
+            for device in devices {
+                revocations.push(self.withdraw(&mut st, Withdrawal::Pairing(device)));
+            }
+        }
         if revocations.is_empty() {
-            refreshed?;
-            // Already revoked, but perhaps by a process that could not finish.
-            #[cfg(target_os = "linux")]
-            self.forget_unpaired(client_id)?;
-            return Ok(false);
+            // Another process may have added the device.
+            self.refresh_state().await?;
+            let mut st = self.state.lock().await;
+            if let Some(device) = Credential::of(&st, client_id) {
+                revocations.push(self.withdraw(&mut st, Withdrawal::Pairing(device)));
+            } else {
+                drop(st);
+                #[cfg(target_os = "linux")]
+                self.clean_unpaired(client_id.to_owned()).await?;
+                return Ok(false);
+            }
         }
         let mut result = Ok(true);
         for revocation in revocations {
-            result = result.and(self.withdraw(&mut st, revocation).map(|()| true));
+            result = result.and(self.persist(revocation).await.map(|()| true));
         }
         result
+    }
+
+    async fn device_permission(
+        &self,
+        id: &str,
+        token: Option<&str>,
+        enabled: bool,
+        permission: fn(Credential) -> Withdrawal,
+        grant: fn(&Credential, &mut HostState, u64) -> Option<()>,
+    ) -> Result<bool, String> {
+        let mut st = self.state.lock().await;
+        if Credential::of(&st, id).is_none() {
+            drop(st);
+            self.refresh_state().await?;
+            st = self.state.lock().await;
+        }
+        let Some(device) = Credential::of(&st, id).filter(|c| {
+            token.is_none_or(|t| constant_time_eq(c.auth_token.as_bytes(), t.as_bytes()))
+        }) else {
+            return Ok(false);
+        };
+        let withdrawal = permission(device.clone());
+        if enabled {
+            let revision = st.device_clipboard_revision(id);
+            drop(st);
+            return self.change_state(Some(withdrawal), move |latest| {
+                grant(&device, latest, revision)
+            }).await;
+        }
+        let pending = self.withdraw(&mut st, withdrawal);
+        drop(st);
+        self.persist(pending).await.map(|()| true)
     }
 
     /// Withholds terminals from a paired device, as earlier Hosts could. No
@@ -785,18 +919,9 @@ impl HostRuntime {
         client_id: &str,
         enabled: bool,
     ) -> Result<bool, String> {
-        let mut st = self.state.lock().await;
-        let refreshed = self.refresh_state(&mut st);
-        let Some(device) = Credential::of(&st, client_id) else {
-            return refreshed.map(|()| false);
-        };
-        let withdrawal = Withdrawal::Terminal(device.clone());
-        if enabled {
-            return self.grant(&mut st, withdrawal, |latest| {
-                device.find(latest).map(|c| c.terminal_enabled = true)
-            });
-        }
-        self.withdraw(&mut st, withdrawal).map(|()| true)
+        self.device_permission(client_id, None, enabled, Withdrawal::Terminal, |device, latest, _| {
+            device.find(latest).map(|c| c.terminal_enabled = true)
+        }).await
     }
 
     /// The same for file transfer.
@@ -805,18 +930,9 @@ impl HostRuntime {
         client_id: &str,
         enabled: bool,
     ) -> Result<bool, String> {
-        let mut st = self.state.lock().await;
-        let refreshed = self.refresh_state(&mut st);
-        let Some(device) = Credential::of(&st, client_id) else {
-            return refreshed.map(|()| false);
-        };
-        let withdrawal = Withdrawal::FileTransfer(device.clone());
-        if enabled {
-            return self.grant(&mut st, withdrawal, |latest| {
-                device.find(latest).map(|c| c.file_transfer_enabled = true)
-            });
-        }
-        self.withdraw(&mut st, withdrawal).map(|()| true)
+        self.device_permission(client_id, None, enabled, Withdrawal::FileTransfer, |device, latest, _| {
+            device.find(latest).map(|c| c.file_transfer_enabled = true)
+        }).await
     }
 
     /// The same for the gamepad.
@@ -825,18 +941,9 @@ impl HostRuntime {
         client_id: &str,
         enabled: bool,
     ) -> Result<bool, String> {
-        let mut st = self.state.lock().await;
-        let refreshed = self.refresh_state(&mut st);
-        let Some(device) = Credential::of(&st, client_id) else {
-            return refreshed.map(|()| false);
-        };
-        let withdrawal = Withdrawal::Gamepad(device.clone());
-        if enabled {
-            return self.grant(&mut st, withdrawal, |latest| {
-                device.find(latest).map(|c| c.gamepad_enabled = true)
-            });
-        }
-        self.withdraw(&mut st, withdrawal).map(|()| true)
+        self.device_permission(client_id, None, enabled, Withdrawal::Gamepad, |device, latest, _| {
+            device.find(latest).map(|c| c.gamepad_enabled = true)
+        }).await
     }
 
     /// Clipboard sharing of one device, as chosen by the holder of this
@@ -847,21 +954,8 @@ impl HostRuntime {
         auth_token: &str,
         enabled: bool,
     ) -> Result<bool, String> {
-        let mut st = self.state.lock().await;
-        let refreshed = self.refresh_state(&mut st);
-        let device = Credential::of(&st, client_id)
-            .filter(|c| constant_time_eq(c.auth_token.as_bytes(), auth_token.as_bytes()));
-        let Some(device) = device else {
-            return refreshed.map(|()| false);
-        };
-        let withdrawal = Withdrawal::DeviceClipboard(device.clone());
-        if enabled {
-            let revision = st.device_clipboard_revision(client_id);
-            return self.grant(&mut st, withdrawal, |latest| {
-                device.grant_clipboard(latest, revision)
-            });
-        }
-        self.withdraw(&mut st, withdrawal).map(|()| true)
+        self.device_permission(client_id, Some(auth_token), enabled,
+            Withdrawal::DeviceClipboard, Credential::grant_clipboard).await
     }
 
     /// Check both the saved pairing and any unsaved withdrawal. Never
@@ -1040,16 +1134,16 @@ impl HostRuntime {
     }
 
     pub async fn set_control_enabled(&self, enabled: bool) -> Result<(), String> {
-        let mut st = self.state.lock().await;
         if enabled {
             return self
-                .grant(&mut st, Withdrawal::Control, |latest| {
+                .change_state(Some(Withdrawal::Control), move |latest| {
                     latest.control_enabled = true;
                     Some(())
-                })
+                }).await
                 .map(|_| ());
         }
-        self.withdraw(&mut st, Withdrawal::Control)
+        let pending = self.withdraw(&mut *self.state.lock().await, Withdrawal::Control);
+        self.persist(pending).await
     }
 
     pub(crate) fn clipboard_policy(&self, state: &HostState, _client_id: &str) -> u64 {
@@ -1070,20 +1164,20 @@ impl HostRuntime {
 
     /// The same for the clipboard, for every device.
     pub async fn set_clipboard_allowed(&self, allowed: bool) -> Result<(), String> {
-        let mut st = self.state.lock().await;
         if allowed {
             // A withdrawal takes effect in memory even if its save failed.
             // Reopening before the retry must persist that boundary too.
-            let revision = st.clipboard_revision;
+            let revision = self.state.lock().await.clipboard_revision;
             return self
-                .grant(&mut st, Withdrawal::Clipboard, |latest| {
+                .change_state(Some(Withdrawal::Clipboard), move |latest| {
                     latest.clipboard_revision = latest.clipboard_revision.max(revision);
                     latest.clipboard_blocked = false;
                     Some(())
-                })
+                }).await
                 .map(|_| ());
         }
-        self.withdraw(&mut st, Withdrawal::Clipboard)
+        let pending = self.withdraw(&mut *self.state.lock().await, Withdrawal::Clipboard);
+        self.persist(pending).await
     }
 
     pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, String> {
@@ -1095,11 +1189,11 @@ impl HostRuntime {
             .into_iter()
             .find(|d| d.id == display_id)
             .ok_or_else(|| format!("display '{display_id}' not found"))?;
-        let mut st = self.state.lock().await;
-        self.change_state(&mut st, |latest| {
-            latest.selected_display_id = Some(found.id.clone());
+        let selected = found.id.clone();
+        self.change_state(None, move |latest| {
+            latest.selected_display_id = Some(selected);
             Some(())
-        })?;
+        }).await?;
         let _ = self
             .control_tx
             .send(HostControlCommand::SelectDisplay(found.id.clone()));
@@ -1339,7 +1433,7 @@ async fn reject_lan<S: AsyncWrite + Unpin>(stream: &mut S, reason: &'static str)
 
 async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    rt: &HostRuntime,
+    rt: &Arc<HostRuntime>,
     conn: &deskpane_iroh::Connection,
 ) {
     use deskpane_iroh::approval;
@@ -1401,14 +1495,13 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn complete_pairing<S: AsyncWrite + Unpin>(
     stream: &mut S,
-    runtime: &HostRuntime,
+    runtime: &Arc<HostRuntime>,
     client_id: String,
     client_name: String,
     method: Pairing<'_>,
 ) {
-    // Serialize redemption and persistence with pause and regeneration. Never
-    // hold the policy lock while waiting for a network write.
-    let mut current = runtime.state.lock().await;
+    // Redeem under the policy lock. Saving and network writes can take time.
+    let current = runtime.state.lock().await;
     let host_id = current.host_id.clone();
     let host_name = current.host_name.clone();
     let full = runtime.device_limit_reached(&current, &client_id);
@@ -1444,6 +1537,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
     if !current.control_enabled || runtime.service_gate.as_ref().is_some_and(|s| !*s.borrow()) {
         return;
     }
+    drop(current);
     let token = generate_auth_token();
     let saved = {
         let client = PairedClient {
@@ -1459,7 +1553,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             paired_at_unix: now_unix_secs(),
         };
         // Replacing a credential ends the sessions that used the old one.
-        match runtime.pair(&mut current, client, matches!(method, Pairing::Nearby(..))) {
+        match runtime.pair(client, matches!(method, Pairing::Nearby(..))).await {
             Ok(true) => {
                 if matches!(method, Pairing::Code(_)) {
                     runtime
@@ -1475,7 +1569,6 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             }
         }
     };
-    drop(current);
     if !saved {
         let _ = write_message(
             stream,
@@ -1650,6 +1743,29 @@ fn queued_text<'a>(
     }
 }
 
+/// Start each request in wire order so it queues on the FIFO policy locks
+/// before the next one. Let it finish even if this session disconnects.
+async fn start_save(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    save: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut work = Box::pin(async move {
+        let _permit = permit;
+        let result = save.await;
+        if let Err(e) = &result {
+            tracing::warn!("could not save session setting: {e}");
+        }
+        let _ = tx.send(matches!(result, Ok(true)));
+    });
+    tokio::select! {
+        biased;
+        () = &mut work => (),
+        () = std::future::ready(()) => { tokio::spawn(work); }
+    }
+    rx
+}
+
 async fn handle_control_session<S>(
     stream: &mut S,
     runtime: Arc<HostRuntime>,
@@ -1666,8 +1782,8 @@ async fn handle_control_session<S>(
     // another process may have changed. Subscribe under the same lock: every
     // later revocation is seen, and none that led to this pairing.
     let verified = {
+        let refreshed = runtime.refresh_state().await;
         let mut st = runtime.state.lock().await;
-        let refreshed = runtime.refresh_state(&mut st);
         let client_flags =
             paired(&mut st, &hello).map(|c| (c.clipboard_enabled, c.file_transfer_enabled));
         match (refreshed, client_flags) {
@@ -1988,13 +2104,22 @@ async fn handle_control_session<S>(
         .virtual_display
         .clone()
         .filter(|_| hello.capabilities.virtual_display && supports_desktop_input);
-    let mut preferences = (host_scene && hello.capabilities.app_scene)
-        .then(|| crate::scene::Preferences::load(&runtime.store, &hello.client_id))
-        .and_then(|loaded| {
-            loaded
-                .inspect_err(|e| tracing::warn!("scene preferences are unavailable: {e}"))
-                .ok()
-        });
+    let mut preferences = if host_scene && hello.capabilities.app_scene {
+        let store = runtime.store.clone();
+        let id = hello.client_id.clone();
+        runtime.saves.disk.run(move || crate::scene::Preferences::load(&store, &id))
+            .await.and_then(|loaded| loaded.map_err(|e| e.to_string()))
+            .inspect_err(|e| tracing::warn!("scene preferences are unavailable: {e}"))
+            .ok()
+    } else {
+        None
+    };
+    let mut scene_save: Option<tokio::sync::oneshot::Receiver<std::io::Result<crate::scene::Preferences>>> = None;
+    let scene_error = || WireMessage::v1(MessageBody::Error(ErrorMessage {
+        code: ErrorCode::InvalidMessage,
+        fatal: false,
+        message: diagnostic("deskpane:scene_failed"),
+    }));
     let mut last_app = None;
     slot_guard.gamepad = {
         let mut st = runtime.state.lock().await;
@@ -2255,6 +2380,9 @@ async fn handle_control_session<S>(
     let (reader, mut writer) = tokio::io::split(stream);
     let next = deskpane_protocol::framing::read_next(reader);
     tokio::pin!(next);
+    let saves = Arc::new(tokio::sync::Semaphore::new(32));
+    let mut toggling: Option<tokio::sync::oneshot::Receiver<bool>> = None;
+    let mut deferred = std::collections::VecDeque::new();
 
     loop {
         let mut check_clipboard = std::mem::take(&mut check_files);
@@ -2505,12 +2633,44 @@ async fn handle_control_session<S>(
             looking = Some(Box::pin(vd.without_display(hello.client_id.clone(), move || desktop.wake_displays())));
         }
 
+        let can_replay = toggling.is_none();
         tokio::select! {
-            (reader, incoming) = &mut next => {
+            result = async { scene_save.as_mut().unwrap().await }, if scene_save.is_some() => {
+                scene_save = None;
+                match result {
+                    Ok(Ok(saved)) => preferences.as_mut().unwrap().adopt(saved),
+                    _ => { outbound.push(scene_error()); }
+                }
+                last_app = None;
+            }
+            saved = async { toggling.as_mut().unwrap().await }, if toggling.is_some() => {
+                toggling = None;
+                clipboard_enabled = saved.unwrap_or(false)
+                    && paired(&mut *runtime.state.lock().await, &hello).is_some_and(|c| c.clipboard_enabled);
+                check_files = true;
+            }
+            incoming = async {
+                if can_replay {
+                    if let Some(msg) = deferred.pop_front() {
+                        return Ok(Some(msg));
+                    }
+                }
+                let (reader, incoming) = (&mut next).await;
                 next.set(deskpane_protocol::framing::read_next(reader));
+                incoming
+            } => {
                 match incoming {
                     Ok(Some(msg)) => {
                         last_activity = Instant::now();
+                        // A client may send its first copy immediately after the
+                        // switch. Only those messages depend on its commit.
+                        if toggling.is_some() && matches!(msg.body, MessageBody::ClipboardUpdate(_)
+                            | MessageBody::FileClipboardUpdate(_) | MessageBody::ClipboardImageOffer(_))
+                        {
+                            if deferred.len() == 16 { break; }
+                            deferred.push_back(msg);
+                            continue;
+                        }
                         #[cfg(target_os = "linux")]
                         if matches!(msg.body, MessageBody::ClipboardUpdate(_) | MessageBody::ClipboardImageOffer(_)) && !control_rx.clipboard_clear() {
                             if let Some(share) = &linux_share {
@@ -2533,14 +2693,20 @@ async fn handle_control_session<S>(
                                     check_files |= control_paused_for_display_change;
                                     control_paused_for_display_change = false;
                                     publish_control(host_control_enabled && client_control_active && control_confirmed);
-                                    {
-                                        let mut st = runtime.state.lock().await;
-                                        let _ = runtime.change_state(&mut st, |latest| {
-                                            paired(latest, &hello)?;
-                                            latest.selected_display_id = selected_display_id.clone();
+                                    let Ok(permit) = saves.clone().try_acquire_owned() else { break };
+                                    let host = runtime.clone();
+                                    let device = Credential {
+                                        client_id: hello.client_id.clone(),
+                                        auth_token: hello.auth_token.clone(),
+                                    };
+                                    let selected = selected_display_id.clone();
+                                    start_save(permit, async move {
+                                        host.change_state(None, move |latest| {
+                                            device.find(latest)?;
+                                            latest.selected_display_id = selected;
                                             Some(())
-                                        });
-                                    }
+                                        }).await
+                                    }).await;
                                     outbound.push(WireMessage::v1(MessageBody::DisplayState(DisplayState {
                                         displays: displays.clone(),
                                         selected_display_id: selected_display_id.clone(),
@@ -2720,14 +2886,17 @@ async fn handle_control_session<S>(
                             MessageBody::ClipboardToggle(toggle) if supports_clipboard => {
                                 check_files = true;
                                 if file_state || image_state { file_revision += 1; }
-                                let saved = runtime
-                                    .set_clipboard_enabled(&hello.client_id, &hello.auth_token, toggle.enabled)
-                                    .await;
-                                // Turning it on counts only once it is saved.
-                                clipboard_enabled = toggle.enabled && matches!(saved, Ok(true));
-                                if let Err(e) = saved {
-                                    tracing::warn!("clipboard permission could not be saved: {e}");
+                                let Ok(permit) = saves.clone().try_acquire_owned() else { break };
+                                let host = runtime.clone();
+                                let id = hello.client_id.clone();
+                                let token = hello.auth_token.clone();
+                                if !toggle.enabled {
+                                    clipboard_enabled = false;
+                                    deferred.clear();
                                 }
+                                toggling = Some(start_save(permit, async move {
+                                    host.set_clipboard_enabled(&id, &token, toggle.enabled).await
+                                }).await);
                             }
                             MessageBody::ClipboardPolicy { generation } if live_policy => {
                                 confirm_clipboard_policy(generation, policy, &mut confirmed_policy);
@@ -2783,16 +2952,18 @@ async fn handle_control_session<S>(
                                 let display = slot_guard.active_video.as_ref().and_then(|video| displays.iter().find(|d| d.id == video.display_id));
                                 let sample = scene_read.as_ref().map(|read| read()).unwrap_or_default();
                                 let sample = crate::scene::visible(sample,display);
-                                if let Some(prefs)=preferences.as_mut() {
-                                    if !host_control_enabled || !client_control_active || control_paused_for_display_change
-                                        || slot_guard.active_video.is_none() || prefs.update(request,sample).is_err() {
-                                        outbound.push(WireMessage::v1(MessageBody::Error(ErrorMessage{
-                                            code: ErrorCode::InvalidMessage, fatal:false,
-                                            message: diagnostic("deskpane:scene_failed")
-                                        })));
-                                    }
-                                    last_app=None;
+                                if host_control_enabled && client_control_active && !control_paused_for_display_change
+                                    && slot_guard.active_video.is_some() && scene_save.is_none()
+                                {
+                                    let mut prefs = preferences.clone().unwrap();
+                                    scene_save = runtime.saves.disk.submit(move || {
+                                        prefs.update(request, sample)?;
+                                        Ok(prefs)
+                                    }).ok();
+                                    if scene_save.is_some() { continue; }
                                 }
+                                outbound.push(scene_error());
+                                last_app = None;
                             }
                             MessageBody::SceneLock(mode) if host_scene => {
                                 detector.set_manual(mode);
@@ -3673,7 +3844,7 @@ mod policy_echo_tests {
         for enabled in [false, true] {
             assert!(writer.set_clipboard_enabled("one", "a", enabled).await.unwrap());
         }
-        reader.refresh_state(&mut *reader.state.lock().await).unwrap();
+        reader.refresh_state().await.unwrap();
         assert!(matches!(notices.try_recv().unwrap(),
             HostControlCommand::SetClipboardEnabled { client_id, enabled: true }
                 if client_id == "one"));

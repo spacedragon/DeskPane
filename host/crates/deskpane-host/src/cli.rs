@@ -164,8 +164,15 @@ fn retired_grant(access: DeviceAccess, client_id: &str) -> Result<String, String
     }
 }
 
-#[tokio::main]
-pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run_host(args));
+    // Signal shutdown may leave a blocking console read outstanding.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run_host(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
     let (writer, _log_guard) = crate::logging::start(std::io::stderr())?;
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -556,14 +563,22 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                         }
                                     }
                                     "select" if parts.len() >= 2 => {
-                                        match runtime.select_display(parts[1]).await {
+                                        let result = tokio::select! {
+                                            _ = &mut shutdown => break,
+                                            result = runtime.select_display(parts[1]) => result,
+                                        };
+                                        match result {
                                             Ok(d) => println!("Selected display {} ({}x{})", d.id, d.width, d.height),
                                             Err(e) => println!("Error: {e}"),
                                         }
                                     }
                                     "control" if parts.len() >= 2 => {
                                         let enabled = parts[1] == "on";
-                                        match runtime.set_control_enabled(enabled).await {
+                                        let result = tokio::select! {
+                                            _ = &mut shutdown => break,
+                                            result = runtime.set_control_enabled(enabled) => result,
+                                        };
+                                        match result {
                                             Ok(()) => println!("Remote control {}", if enabled { "ENABLED" } else { "PAUSED" }),
                                             Err(e) => println!("Failed to save control policy: {e}"),
                                         }
@@ -577,7 +592,11 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                             println!("Use the client_id JSON string from devices.");
                                             continue;
                                         };
-                                        match runtime.revoke_client(&id).await {
+                                        let result = tokio::select! {
+                                            _ = &mut shutdown => break,
+                                            result = runtime.revoke_client(&id) => result,
+                                        };
+                                        match result {
                                             Ok(true) => println!("Revoked {}", id.escape_default()),
                                             Ok(false) => println!("Client {} not found", id.escape_default()),
                                             Err(e) => println!("Error: {e}"),

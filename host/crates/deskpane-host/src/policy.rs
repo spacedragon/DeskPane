@@ -1,11 +1,26 @@
 //! Keeps the policy of a running Host in step with the state file, which other
 //! Host processes and one-shot commands change too.
+use std::sync::Arc;
 use std::time::Duration;
+
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
 use crate::config::{HostState, PairedClient};
 use crate::session::{HostControlCommand, HostRuntime};
+
+mod disk;
+
+/// Serialize each read/modify/write through publication, independently of the
+/// short lock that authorizes input and clipboard work.
+#[derive(Default)]
+pub(crate) struct Saves {
+    turn: tokio::sync::Mutex<()>,
+    // A revoke by device ID also covers a replacement already requested.
+    // Weak references expire if the pairing future is cancelled.
+    pairing: std::sync::Mutex<Vec<std::sync::Weak<Credential>>>,
+    pub(crate) disk: disk::Disk,
+}
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// How soon a change by another process is noticed while a session may use the
@@ -138,7 +153,7 @@ impl HostState {
 
 impl Withdrawal {
     /// Returns whether this changed anything.
-    fn apply(&self, state: &mut HostState) -> bool {
+    pub(crate) fn apply(&self, state: &mut HostState) -> bool {
         match self {
             Self::Pairing(credential) => {
                 let before = state.paired_clients.len();
@@ -185,104 +200,109 @@ impl Withdrawal {
             }
         }
     }
-
-    fn credential(&self) -> Option<&Credential> {
-        match self {
-            Self::Pairing(c)
-            | Self::Gamepad(c)
-            | Self::Terminal(c)
-            | Self::FileTransfer(c)
-            | Self::DeviceClipboard(c) => Some(c),
-            Self::Control | Self::Clipboard => None,
-        }
-    }
 }
 
 impl HostRuntime {
-    /// The only way to save policy. Applies one change to the latest saved
-    /// state, never to the copy in memory, and then adopts the result. `None`
-    /// from `change` saves nothing. On an error memory is left as it was.
-    /// Unsaved withdrawals stay in force but are not saved along with it.
-    pub(crate) fn change_state<T>(
-        &self,
-        current: &mut HostState,
-        change: impl FnOnce(&mut HostState) -> Option<T>,
-    ) -> Result<Option<T>, String> {
-        let (mut latest, result) = self.store.update_state(change).map_err(|e| e.to_string())?;
-        for withdrawal in self.unsaved.lock().unwrap().iter() {
-            withdrawal.apply(&mut latest);
+    /// Publish only committed data. Even a save already in progress must
+    /// respect withdrawals made while it was writing. A grant can supersede
+    /// only the exact withdrawal that preceded it, never a newer one.
+    async fn publish(&self, mut latest: HostState, completed: Option<&Arc<Withdrawal>>) {
+        let mut current = self.state.lock().await;
+        {
+            let mut pending = self.unsaved.lock().unwrap();
+            if let Some(done) = completed {
+                pending.retain(|w| !Arc::ptr_eq(w, done));
+            }
+            for withdrawal in pending.iter() {
+                withdrawal.apply(&mut latest);
+            }
         }
-        self.adopt(current, latest);
-        Ok(result)
+        self.adopt(&mut current, latest);
     }
 
-    /// Adopts what other processes saved.
-    pub(crate) fn refresh_state(&self, current: &mut HostState) -> Result<(), String> {
-        self.change_state(current, |_| None::<()>).map(|_| ())
-    }
-
-    /// Takes effect before anything is written. If saving fails it stays in
-    /// force, and `watch_state` tries again.
-    pub(crate) fn withdraw(
+    pub(crate) async fn change_state(
         &self,
-        current: &mut HostState,
-        withdrawal: Withdrawal,
-    ) -> Result<(), String> {
+        grant: Option<Withdrawal>,
+        change: impl FnOnce(&mut HostState) -> Option<()> + Send + 'static,
+    ) -> Result<bool, String> {
+        let previous = grant.and_then(|grant| {
+            self.unsaved.lock().unwrap().iter().find(|w| w.as_ref() == &grant).cloned()
+        });
+        let _turn = self.saves.turn.lock().await;
+        let store = self.store.clone();
+        let (latest, result) = self.saves.disk.run(move || store.update_state(change))
+            .await?.map_err(|e| e.to_string())?;
+        self.publish(latest, result.and(previous.as_ref())).await;
+        Ok(result.is_some())
+    }
+
+    pub(crate) async fn refresh_state(&self) -> Result<(), String> {
+        self.change_state(None, |_| None).await.map(|_| ())
+    }
+
+    /// Takes effect before waiting for any other transaction. Keep one
+    /// pending write per permission, including after a failure or cancellation.
+    pub(crate) fn withdraw(&self, current: &mut HostState, withdrawal: Withdrawal) -> Arc<Withdrawal> {
         let mut next = current.clone();
         withdrawal.apply(&mut next);
+        let withdrawal = Arc::new(withdrawal);
         {
-            let mut unsaved = self.unsaved.lock().unwrap();
-            if !unsaved.contains(&withdrawal) {
-                unsaved.push(withdrawal.clone());
-            }
+            let mut pending = self.unsaved.lock().unwrap();
+            pending.retain(|w| *w != withdrawal);
+            pending.push(withdrawal.clone());
         }
         self.adopt(current, next);
-        self.persist(current, &withdrawal)
+        withdrawal
     }
 
-    /// Saves one withdrawal, at first and on every retry. A revocation needs
-    /// the pairing lock and also removes the saved portal consent.
-    fn persist(&self, current: &mut HostState, withdrawal: &Withdrawal) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        let _lock = match withdrawal {
-            Withdrawal::Pairing(_) => self.lock_pairings()?,
-            _ => None,
-        };
-        self.change_state(current, |latest| withdrawal.apply(latest).then_some(()))?;
-        #[cfg(target_os = "linux")]
-        if let Withdrawal::Pairing(credential) = withdrawal {
-            // Consent given to a newer pairing is not ours to remove.
-            if Credential::of(current, &credential.client_id).is_none() {
-                self.disable_linux_share(Some(&credential.client_id), true)?;
-            }
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn clean_unpaired(&self, id: String) -> Result<(), String> {
+        let _turn = self.saves.turn.lock().await;
+        let store = self.store.clone();
+        let locked = self.on_demand.is_some() || self.pairing_lock.is_some();
+        self.saves.disk.run(move || store.forget_unpaired(&id, locked)).await?
+    }
+
+    pub(crate) async fn persist(&self, withdrawal: Arc<Withdrawal>) -> Result<(), String> {
+        let _turn = self.saves.turn.lock().await;
+        if !self.unsaved.lock().unwrap().contains(&withdrawal) {
+            return Ok(());
         }
-        self.unsaved.lock().unwrap().retain(|w| w != withdrawal);
+        let store = self.store.clone();
+        let save = withdrawal.clone();
+        #[cfg(target_os = "linux")]
+        let locked = self.on_demand.is_some() || self.pairing_lock.is_some();
+        let latest = self.saves.disk.run(move || {
+            #[cfg(target_os = "linux")]
+            let _lock = match &*save {
+                Withdrawal::Pairing(_) => store.lock_pairings(locked)?,
+                _ => None,
+            };
+            let (latest, _) = store.update_state(|st| save.apply(st).then_some(()))
+                .map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            if let Withdrawal::Pairing(c) = &*save {
+                if Credential::of(&latest, &c.client_id).is_none() {
+                    store.forget_consent(&c.client_id)?;
+                }
+            }
+            Ok::<_, String>(latest)
+        }).await??;
+        self.publish(latest, Some(&withdrawal)).await;
         Ok(())
     }
 
-    /// Gives back what `withdrawal` took. Takes effect only once it is saved.
-    pub(crate) fn grant(
-        &self,
-        current: &mut HostState,
-        withdrawal: Withdrawal,
-        change: impl FnOnce(&mut HostState) -> Option<()>,
-    ) -> Result<bool, String> {
-        let before = self.unsaved.lock().unwrap().clone();
-        self.unsaved.lock().unwrap().retain(|w| *w != withdrawal);
-        let result = self.change_state(current, change);
-        if result.is_err() {
-            *self.unsaved.lock().unwrap() = before;
-        }
-        result.map(|granted| granted.is_some())
+    pub(crate) fn unsaved_revocations(&self, client_id: &str) -> Vec<Arc<Withdrawal>> {
+        self.unsaved.lock().unwrap().iter()
+            .filter(|w| matches!(w.as_ref(), Withdrawal::Pairing(c) if c.client_id == client_id))
+            .cloned().collect()
     }
 
-    /// Revocations of this device that could not be saved yet.
-    pub(crate) fn unsaved_revocations(&self, client_id: &str) -> Vec<Withdrawal> {
-        let unsaved = self.unsaved.lock().unwrap();
-        unsaved
-            .iter()
-            .filter(|w| matches!(w, Withdrawal::Pairing(c) if c.client_id == client_id))
-            .cloned()
+    pub(crate) fn pending_pairings(&self, id: &str) -> Vec<Credential> {
+        self.saves.pairing.lock().unwrap().iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|c| c.client_id == id)
+            .map(|c| (*c).clone())
             .collect()
     }
 
@@ -301,64 +321,101 @@ impl HostRuntime {
     /// lock as a revocation and removes the old portal consent first. If either
     /// fails, the old pairing stays as it was and pairing can be repeated.
     /// `only_new` refuses a device that is still paired, with `false`.
-    pub(crate) fn pair(
-        &self,
-        current: &mut HostState,
+    pub(crate) async fn pair(
+        self: &Arc<Self>,
         client: PairedClient,
         only_new: bool,
     ) -> Result<bool, String> {
-        #[cfg(target_os = "linux")]
-        let lock = self.lock_pairings();
-        let id = client.client_id.clone();
-        // A device whose revocation is not saved yet is no longer paired.
-        let revoked = self.unsaved_revocations(&id);
-        let failure = std::cell::OnceCell::<String>::new();
-        let saved = self.change_state(current, |latest| {
-            // Recheck under the store lock. A new service credential must
-            // always fit in the panel and have an ID the pipe can revoke.
-            if !latest.control_enabled {
-                return None;
-            }
-            if !crate::local::valid_device_id(&id) || self.device_limit_reached(latest, &id) {
-                return None;
-            }
-            if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
-                if only_new && !revoked.contains(&old) {
-                    return None;
-                }
-                #[cfg(target_os = "linux")]
-                if let Err(e) = lock
-                    .as_ref()
-                    .map_or_else(|refused| Err(refused.clone()), |_| self.forget_consent(&id))
-                {
-                    let _ = failure.set(e);
-                    return None;
-                }
-            }
-            latest.paired_clients.retain(|c| c.client_id != id);
+        let candidate = Arc::new(Credential {
+            client_id: client.client_id.clone(),
+            auth_token: client.auth_token.clone(),
+        });
+        {
+            let mut pairing = self.saves.pairing.lock().unwrap();
+            pairing.retain(|w| w.strong_count() != 0);
+            pairing.push(Arc::downgrade(&candidate));
+        }
+        let _turn = self.saves.turn.lock().await;
+        if !self.state.lock().await.control_enabled {
+            return Ok(false);
+        }
+        let host = self.clone();
+        let (latest, saved) = self.saves.disk.run(move || {
             #[cfg(target_os = "linux")]
-            latest.device_clipboard_revisions.remove(&id);
-            latest.paired_clients.push(client);
-            Some(())
-        })?;
-        if let Some(e) = failure.into_inner() {
-            return Err(e);
-        }
-        if saved.is_some() {
-            // They named the credential that is now gone for good.
-            let mut unsaved = self.unsaved.lock().unwrap();
-            unsaved.retain(|w| w.credential().is_none_or(|c| c.client_id != id));
-        }
-        Ok(saved.is_some())
+            let lock = host.lock_pairings();
+            let id = client.client_id.clone();
+            // A device whose revocation is not saved yet is no longer paired.
+            let revoked = host.unsaved_revocations(&id);
+            let failure = std::cell::OnceCell::<String>::new();
+            let (latest, saved) = host.store.update_state(|latest| {
+                // Recheck under the store lock. A new service credential must
+                // always fit in the panel and have an ID the pipe can revoke.
+                if !latest.control_enabled {
+                    return None;
+                }
+                if !crate::local::valid_device_id(&id) || host.device_limit_reached(latest, &id) {
+                    return None;
+                }
+                if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
+                    if only_new && !revoked.iter().any(|w| **w == old) {
+                        return None;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Err(e) = lock
+                        .as_ref()
+                        .map_or_else(|refused| Err(refused.clone()), |_| host.store.forget_consent(&id))
+                    {
+                        let _ = failure.set(e);
+                        return None;
+                    }
+                }
+                latest.paired_clients.retain(|c| c.client_id != id);
+                #[cfg(target_os = "linux")]
+                latest.device_clipboard_revisions.remove(&id);
+                latest.paired_clients.push(client);
+                Some(())
+            }).map_err(|e| e.to_string())?;
+            if let Some(e) = failure.into_inner() {
+                return Err(e);
+            }
+            Ok::<_, String>((latest, saved))
+        }).await??;
+        self.publish(latest, None).await;
+        let current = self.state.lock().await;
+        Ok(saved.is_some() && current.control_enabled
+            && current.paired_clients.iter().any(|c| candidate.matches(c)))
     }
 
-    fn synchronize(&self, current: &mut HostState) -> Result<(), String> {
+    async fn synchronize(&self) -> Result<(), String> {
         let unsaved = self.unsaved.lock().unwrap().clone();
-        let mut result = self.refresh_state(current);
-        for withdrawal in &unsaved {
-            result = result.and(self.persist(current, withdrawal));
+        let mut result = self.refresh_state().await;
+        for withdrawal in unsaved {
+            result = result.and(self.persist(withdrawal).await);
         }
         result
+    }
+
+    /// Acknowledged changes are already durable. Give outstanding session
+    /// requests and any failed withdrawals one bounded chance to finish.
+    pub(crate) async fn finish_saves(&self) {
+        let drain = async {
+            let pending = self.unsaved.lock().unwrap().clone();
+            for w in pending {
+                self.persist(w).await?;
+            }
+            let _turn = self.saves.turn.lock().await;
+            self.saves.disk.run(|| ()).await
+        };
+        match tokio::time::timeout(Duration::from_secs(1), drain).await {
+            Ok(Ok(())) => (),
+            Ok(Err(e)) => tracing::warn!("could not finish saving Host settings: {e}"),
+            Err(_) => tracing::warn!("Host settings still pending at shutdown"),
+        }
+    }
+
+    async fn modified(&self) -> Option<std::time::SystemTime> {
+        let store = self.store.clone();
+        self.saves.disk.run(move || store.modified()).await.ok().flatten()
     }
 
     /// Exercise the policy commit point without a store or a watcher.
@@ -496,22 +553,22 @@ impl HostRuntime {
                 let step = if claimed { GAMEPAD_INTERVAL } else { WATCH_INTERVAL };
                 tokio::time::sleep(step).await;
                 waited += step;
-                if claimed && self.store.modified() != seen {
+                if claimed && self.modified().await != seen {
                     break;
                 }
             }
             // Before reading, so that a later change is noticed next time.
-            seen = self.store.modified();
-            let mut state = self.state.lock().await;
-            let result = self.synchronize(&mut state);
+            seen = self.modified().await;
+            let result = self.synchronize().await;
             #[cfg(target_os = "linux")]
             if result.is_ok() && sweep_at.is_some_and(|at| at <= Instant::now()) {
-                sweep_at = self.sweep_consent().err().map(|e| {
+                let store = self.store.clone();
+                let locked = self.on_demand.is_some() || self.pairing_lock.is_some();
+                sweep_at = self.saves.disk.run(move || store.sweep_consent(locked)).await.and_then(|r| r).err().map(|e| {
                     tracing::debug!("portal consent is not cleaned up yet: {e}");
                     Instant::now() + SWEEP_RETRY
                 });
             }
-            drop(state);
             if let (Err(e), false) = (&result, failing) {
                 tracing::warn!("cannot synchronize the saved policy: {e}");
             }
@@ -594,7 +651,7 @@ pub(crate) mod tests {
         async fn missed_withdrawal_reaches_only_its_device() {
             let (_dir, writer, reader) = hosts();
             let mut notices = reader.control_tx.subscribe();
-            let mut current = reader.state.lock().await;
+            let current = reader.state.lock().await;
             check(&current, true, 0);
             assert!(writer
                 .set_clipboard_enabled("one", "a", false)
@@ -607,19 +664,25 @@ pub(crate) mod tests {
                 .unwrap());
 
             // The reader only sees the reopened grant.
-            reader.refresh_state(&mut current).unwrap();
+            drop(current);
+            reader.refresh_state().await.unwrap();
+            let current = reader.state.lock().await;
             check(&current, true, 1);
             assert!(matches!(
                 notices.try_recv().unwrap(),
                 HostControlCommand::SetClipboardEnabled { client_id, enabled: true } if client_id == "one"
             ));
-            reader.synchronize(&mut current).unwrap();
+            drop(current);
+            reader.synchronize().await.unwrap();
+            let current = reader.state.lock().await;
             check(&current, true, 1);
             assert!(writer
                 .set_clipboard_enabled("one", "a", true)
                 .await
                 .unwrap());
-            reader.refresh_state(&mut current).unwrap();
+            drop(current);
+            reader.refresh_state().await.unwrap();
+            let current = reader.state.lock().await;
             check(&current, true, 1);
             writer
                 .store
@@ -628,7 +691,9 @@ pub(crate) mod tests {
                     Some(())
                 })
                 .unwrap();
-            reader.synchronize(&mut current).unwrap();
+            drop(current);
+            reader.synchronize().await.unwrap();
+            let current = reader.state.lock().await;
             assert_eq!(current.host_name, "renamed");
             check(&current, true, 1);
             check(&reader.store.read_current().unwrap(), true, 1);
@@ -657,7 +722,7 @@ pub(crate) mod tests {
             // The registered route belongs to B throughout the device change.
             let route = Arc::new(AtomicBool::new(true));
             *reader.image_transfers.route.lock().unwrap() = Some(("two".into(), route.clone()));
-            let mut state = reader.state.lock().await;
+            let state = reader.state.lock().await;
             check(&state, true, 0);
             let old_text = state.shared_clipboard_policy("one");
             let original = state.shared_clipboard_policy("two");
@@ -672,7 +737,9 @@ pub(crate) mod tests {
                     .unwrap());
                 check(&writer.store.read_current().unwrap(), enabled, 1);
             }
-            reader.refresh_state(&mut state).unwrap();
+            drop(state);
+            reader.refresh_state().await.unwrap();
+            let state = reader.state.lock().await;
             check(&state, true, 1);
             let fresh = state.shared_clipboard_policy("one");
             assert_ne!(fresh, old_text);
@@ -738,8 +805,8 @@ pub(crate) mod tests {
             assert!(matches!(notices.try_recv(), Err(TryRecvError::Empty)));
 
             {
-                let mut current = writer.state.lock().await;
-                writer.synchronize(&mut current).unwrap();
+                writer.synchronize().await.unwrap();
+                let current = writer.state.lock().await;
                 check(&current, false, 1);
                 assert!(writer.unsaved.lock().unwrap().is_empty());
             }
@@ -918,8 +985,8 @@ pub(crate) mod tests {
         for (id, claimed) in [("two", true), ("one", false)] {
             other.set_gamepad_enabled(id, false).await.unwrap();
             other.set_gamepad_enabled(id, true).await.unwrap();
-            let mut state = host.state.lock().await;
-            host.refresh_state(&mut state).unwrap();
+            host.refresh_state().await.unwrap();
+            let state = host.state.lock().await;
             assert!(state.paired_clients.iter().all(|c| c.gamepad_enabled));
             assert_eq!(host.gamepad.lock().unwrap().claimed(), claimed, "{id}");
         }

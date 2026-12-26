@@ -59,6 +59,20 @@ fn fixture(relay: bool) -> Fixture {
     Fixture { runtime: Arc::new(runtime), desktop, _dir: dir }
 }
 
+/// Model a busy session that observes both commits together. The current
+/// thread owns that session, so drive the two saves on another thread.
+fn reopen_before_session_runs(fx: &Fixture) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+                .block_on(within(async {
+                    fx.runtime.set_clipboard_allowed(false).await.unwrap();
+                    fx.runtime.set_clipboard_allowed(true).await.unwrap();
+                }));
+        }).join().unwrap();
+    });
+}
+
 async fn within<T>(work: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), work).await.expect("timed out")
 }
@@ -386,16 +400,18 @@ async fn closing_the_clipboard_of_the_host_ends_images_for_good() {
                 (offer.update_id, moving, Download)
             };
             let before = session.policies.len();
-            fx.runtime.set_clipboard_allowed(false).await.unwrap();
-            if !quickly {
+            if quickly {
+                reopen_before_session_runs(&fx);
+            } else {
+                fx.runtime.set_clipboard_allowed(false).await.unwrap();
                 session.enabled(false).await;
                 assert_eq!(session.policies.last(), Some(&0));
                 assert!(pixels(&fx, "mac", &id, direction).await.is_none());
                 copy(3);
                 session.offer("closed", &image).await;
                 assert_eq!(session.answer("closed").await, rejected("not_allowed"));
+                fx.runtime.set_clipboard_allowed(true).await.unwrap();
             }
-            fx.runtime.set_clipboard_allowed(true).await.unwrap();
             // What was already in the pipe may still arrive, but no more.
             let _ = within(moving.read_to_end(&mut Vec::new())).await;
             assert!(pixels(&fx, "mac", &id, direction).await.is_none());
@@ -433,8 +449,7 @@ async fn an_image_read_before_closing_is_not_offered_after_reopening() {
         let began = std::time::Instant::now();
         EncodedImage::encode(&large).unwrap();
         std::thread::sleep(began.elapsed() * 2);
-        fx.runtime.set_clipboard_allowed(false).await.unwrap();
-        fx.runtime.set_clipboard_allowed(true).await.unwrap();
+        reopen_before_session_runs(&fx);
         session.enabled(true).await;
         session.silent().await;
     }
@@ -447,8 +462,7 @@ async fn an_image_copied_right_after_reopening_follows_the_new_policy() {
     let relay = fx.runtime.service_clipboard.as_ref().unwrap();
     let mut session = Desktop::connect(&fx).await;
     let old = relay.image_generation();
-    fx.runtime.set_clipboard_allowed(false).await.unwrap();
-    fx.runtime.set_clipboard_allowed(true).await.unwrap();
+    reopen_before_session_runs(&fx);
     relay.publish_image(old, encoded(1));
     relay.publish_image(relay.image_generation(), encoded(2));
     relay.publish(relay.generation(), "then text".into());
