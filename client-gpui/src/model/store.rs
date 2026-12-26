@@ -694,6 +694,26 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// Reads a JSON object entry-by-entry, dropping individual entries whose values
+/// are unknown to this version instead of failing the whole preferences file.
+pub(super) fn lossy_map<'de, D, T>(deserializer: D) -> Result<HashMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let Some(map) = value.as_object() else {
+        return Ok(HashMap::new());
+    };
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        if let Ok(parsed) = serde_json::from_value::<T>(v.clone()) {
+            out.insert(k.clone(), parsed);
+        }
+    }
+    Ok(out)
+}
+
 /// Only durable user choices belong here. Never restore a live connection,
 /// permissions, or input ownership from the previous session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -903,7 +923,8 @@ fn unpairing_forgets_every_setting_of_that_device_only() {
         for id in ids {
             prefs.video_limits_mbps.insert(id.to_string(), 40);
             prefs.video_start_mbps.insert(id.to_string(), 95);
-            prefs.frame_rates.insert(id.to_string(), crate::model::frame_rate::FrameRate::Double);
+            prefs.set_frame_rate(id, crate::model::frame_rate::FrameRate::Custom(75));
+            prefs.frame_rates.insert(id.to_string(), crate::model::frame_rate::LegacyFrameRate::Double);
             prefs.virtual_display_layouts.insert(id.to_string(), deskpane_protocol::VirtualDisplayLayout::Extend);
             prefs.virtual_displays.insert(id.to_string(), VirtualDisplayPreference { enabled: true, ..Default::default() });
             let mut profile = DevicePreferences { office_chroma_444: true, ..Default::default() };
@@ -979,6 +1000,85 @@ fn retired_auto_replace_never_disables_a_monitor_by_default() {
     assert_eq!(prefs.virtual_display_pref("off").layout, ReplaceOnly);
 }
 
+#[test]
+fn frame_rate_caps_stay_safe_for_rc5_downgrade_and_inherit_legacy_settings() {
+    use crate::model::frame_rate::{FrameRate, LegacyFrameRate};
+
+    /// Exact replica of v0.2.3-rc.5 `ClientPrefsData` (strict `frameRates`, no `frameRateCaps`).
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Rc5Prefs {
+        #[serde(default)]
+        language: String,
+        #[serde(default)]
+        video_limits_mbps: HashMap<String, u16>,
+        #[serde(default)]
+        frame_rates: HashMap<String, LegacyFrameRate>,
+        #[serde(default)]
+        host_profiles: HashMap<String, DevicePreferences>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    // 1. Existing rc.5 preferences automatically carry over.
+    std::fs::write(
+        &file,
+        r#"{
+            "language": "zh-Hans",
+            "videoLimitsMbps": { "host-legacy": 30 },
+            "frameRates": { "host-legacy": "higher", "host-double": "double" },
+            "hostProfiles": { "host-legacy": { "showStats": true, "brightnessPercent": 80 } }
+        }"#,
+    )
+    .unwrap();
+    let store = ClientPrefsStore::new(file.clone());
+    let mut prefs = store.load();
+    assert_eq!(prefs.frame_rate("host-legacy"), FrameRate::Higher);
+    assert_eq!(prefs.frame_rate("host-double"), FrameRate::Double);
+    assert_eq!(prefs.frame_rate("host-new"), FrameRate::Auto);
+
+    // 2. Saving 0.5x and Custom writes them only to frameRateCaps, never frameRates.
+    prefs.set_frame_rate("host-half", FrameRate::Half);
+    prefs.set_frame_rate("host-custom", FrameRate::Custom(75));
+    // Switching a previously legacy host to Custom removes its legacy frameRates entry.
+    prefs.set_frame_rate("host-double", FrameRate::Custom(90));
+    store.save(&prefs).unwrap();
+
+    // 3. Reloading in the new client preserves every host setting.
+    let reloaded = store.load();
+    assert_eq!(reloaded.frame_rate("host-legacy"), FrameRate::Higher);
+    assert_eq!(reloaded.frame_rate("host-half"), FrameRate::Half);
+    assert_eq!(reloaded.frame_rate("host-custom"), FrameRate::Custom(75));
+    assert_eq!(reloaded.frame_rate("host-double"), FrameRate::Custom(90));
+    assert!(!reloaded.frame_rates.contains_key("host-half"));
+    assert!(!reloaded.frame_rates.contains_key("host-custom"));
+    assert!(!reloaded.frame_rates.contains_key("host-double"));
+
+    // 4. Downgrading to v0.2.3-rc.5 still parses cleanly without losing ANY other preference.
+    let raw = std::fs::read_to_string(&file).unwrap();
+    let rc5: Rc5Prefs = serde_json::from_str(&raw).expect("rc.5 must parse saved prefs");
+    assert_eq!(rc5.language, "zh-Hans");
+    assert_eq!(rc5.video_limits_mbps.get("host-legacy"), Some(&30));
+    assert_eq!(rc5.frame_rates.get("host-legacy"), Some(&LegacyFrameRate::Higher));
+    assert_eq!(rc5.host_profiles["host-legacy"].brightness_percent, 80);
+
+    // 5. Unknown future values inside frameRateCaps or frameRates never reset the file.
+    std::fs::write(
+        &file,
+        r#"{
+            "language": "zh-Hant",
+            "frameRates": { "bad": "future_variant", "ok": "double" },
+            "frameRateCaps": { "bad": "future_variant", "ok_custom": { "custom": 75 } }
+        }"#,
+    )
+    .unwrap();
+    let future = store.load();
+    assert_eq!(future.language, "zh-Hant");
+    assert_eq!(future.frame_rate("bad"), FrameRate::Auto);
+    assert_eq!(future.frame_rate("ok"), FrameRate::Double);
+    assert_eq!(future.frame_rate("ok_custom"), FrameRate::Custom(75));
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CaptureInput {
@@ -1051,8 +1151,13 @@ pub struct ClientPrefsData {
     pub video_limits_mbps: std::collections::HashMap<String, u16>,
     #[serde(default)]
     pub video_start_mbps: std::collections::HashMap<String, u16>,
-    #[serde(default)]
-    pub frame_rates: std::collections::HashMap<String, super::frame_rate::FrameRate>,
+    #[serde(default, deserialize_with = "lossy_map")]
+    pub frame_rates: std::collections::HashMap<String, super::frame_rate::LegacyFrameRate>,
+    /// Per-host frame rate cap supporting 0.5x, 1x, 1.5x, 2x, and custom fps.
+    /// Kept separate from legacy `frameRates` so older clients (v0.2.3-rc.5)
+    /// ignore unknown fields instead of resetting all preferences on downgrade.
+    #[serde(default, deserialize_with = "lossy_map")]
+    pub frame_rate_caps: std::collections::HashMap<String, super::frame_rate::FrameRate>,
     /// Legacy per-host layout map retained for backward-compatible migration.
     #[serde(default)]
     pub virtual_display_layouts: std::collections::HashMap<String, deskpane_protocol::VirtualDisplayLayout>,
@@ -1142,6 +1247,7 @@ impl ClientPrefsData {
             video_limits_mbps,
             video_start_mbps,
             frame_rates,
+            frame_rate_caps,
             virtual_display_layouts,
             virtual_displays,
             host_profiles,
@@ -1149,10 +1255,45 @@ impl ClientPrefsData {
         video_limits_mbps.remove(host_id);
         video_start_mbps.remove(host_id);
         frame_rates.remove(host_id);
+        frame_rate_caps.remove(host_id);
         virtual_display_layouts.remove(host_id);
         virtual_displays.remove(host_id);
         // Also the level and position of the performance stats.
         host_profiles.remove(host_id);
+    }
+
+    /// Reads the saved per-host frame rate cap, migrating legacy `frameRates`
+    /// automatically when no newer `frameRateCaps` entry is present.
+    pub fn frame_rate(&self, host_id: &str) -> super::frame_rate::FrameRate {
+        if let Some(&rate) = self.frame_rate_caps.get(host_id) {
+            return rate.normalized();
+        }
+        self.frame_rates
+            .get(host_id)
+            .copied()
+            .map(super::frame_rate::FrameRate::from)
+            .unwrap_or_default()
+    }
+
+    /// Saves a per-host frame rate cap safely without writing unknown variants
+    /// into legacy `frameRates` (which would cause v0.2.3-rc.5 to reset all prefs).
+    pub fn set_frame_rate(&mut self, host_id: &str, rate: super::frame_rate::FrameRate) {
+        let rate = rate.normalized();
+        if rate == super::frame_rate::FrameRate::Auto {
+            self.frame_rate_caps.remove(host_id);
+            self.frame_rates.remove(host_id);
+            return;
+        }
+        self.frame_rate_caps.insert(host_id.to_owned(), rate);
+        match rate.to_legacy() {
+            Some(legacy) => {
+                self.frame_rates.insert(host_id.to_owned(), legacy);
+            }
+            None => {
+                // Never leave or write a value that v0.2.3-rc.5 cannot parse.
+                self.frame_rates.remove(host_id);
+            }
+        }
     }
 
     pub fn virtual_display_pref(&self, host_id: &str) -> VirtualDisplayPreference {

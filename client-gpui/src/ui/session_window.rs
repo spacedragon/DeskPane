@@ -5,6 +5,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
     kbd::Kbd,
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
@@ -13,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::bridge::display::video_surface;
-use crate::model::frame_rate::{FrameRate, display_hz, step_mbps};
+use crate::model::frame_rate::{CUSTOM_MAX_FPS, CUSTOM_MIN_FPS, FrameRate, display_hz, step_mbps};
 use crate::model::state::{ControlState, HostLink, NetworkVideoAvailability, ScaleMode};
 use crate::model::virtual_display;
 use crate::model::viewport::{PointF, SizeF, effective_video_rect, normalized_video_point};
@@ -164,6 +165,10 @@ pub struct SessionWindowView {
     brightness_slider: Entity<SliderState>,
     audio_volume_slider: Entity<SliderState>,
     bitrate_slider: Entity<SliderState>,
+    custom_fps_input: Entity<InputState>,
+    custom_fps_editing: bool,
+    custom_fps_error: Option<String>,
+    custom_fps_host: Option<String>,
     canvas_size: SizeF,
     corner: corner::Corner,
     stats_cache: stats_overlay::StatsOverlayCache,
@@ -265,6 +270,43 @@ impl SessionWindowView {
             preferences::bind_volume(&controller, Surface::Session, window, cx);
         let (bitrate_slider, bitrate_obs, bitrate_sub) =
             super::bitrate::bind_bitrate_slider(&controller, window, cx);
+        let (init_custom_host, init_custom_text) = {
+            let ctrl = controller.read(cx);
+            let host = ctrl.session_host().map(|h| h.host_id.clone());
+            let text = ctrl
+                .frame_rate()
+                .custom_value()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            (host, text)
+        };
+        let custom_fps_input = cx.new(|cx| {
+            let state = InputState::new(window, cx)
+                .placeholder(format!("{CUSTOM_MIN_FPS}–{CUSTOM_MAX_FPS}"));
+            if init_custom_text.is_empty() {
+                state
+            } else {
+                state.default_value(init_custom_text)
+            }
+        });
+        let custom_fps_sub = cx.subscribe_in(
+            &custom_fps_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if this.custom_fps_error.is_some() {
+                        this.custom_fps_error = None;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    if this.custom_fps_editing || this.controller.read(cx).frame_rate().is_custom() {
+                        this.commit_custom_fps(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
 
         let bright_sub = cx.subscribe_in(
             &brightness_slider,
@@ -359,6 +401,10 @@ impl SessionWindowView {
             brightness_slider,
             audio_volume_slider,
             bitrate_slider,
+            custom_fps_input,
+            custom_fps_editing: false,
+            custom_fps_error: None,
+            custom_fps_host: init_custom_host,
             canvas_size,
             corner: Default::default(),
             stats_cache: Default::default(),
@@ -370,6 +416,7 @@ impl SessionWindowView {
                 vol_sub,
                 bitrate_obs,
                 bitrate_sub,
+                custom_fps_sub,
                 act_sub,
                 visibility_sub,
                 bounds_sub,
@@ -382,11 +429,56 @@ impl SessionWindowView {
     }
 
     fn dismiss_hud(&mut self, cx: &mut Context<Self>) {
+        self.custom_fps_editing = false;
+        self.custom_fps_error = None;
         self.controller.update(cx, |ctrl, cx| {
             ctrl.hud_visible = false;
             ctrl.sync_native_control_hooks();
             cx.notify();
         });
+    }
+
+    fn sync_custom_fps_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self
+            .controller
+            .read(cx)
+            .session_host()
+            .map(|h| h.host_id.clone());
+        if self.custom_fps_host != host {
+            self.custom_fps_host = host;
+            self.custom_fps_editing = false;
+            self.custom_fps_error = None;
+            let text = self
+                .controller
+                .read(cx)
+                .frame_rate()
+                .custom_value()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            self.custom_fps_input
+                .update(cx, |state, cx| state.set_value(text, window, cx));
+        }
+    }
+
+    fn commit_custom_fps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.custom_fps_input.read(cx).value().to_string();
+        match FrameRate::parse_custom(&raw) {
+            Ok(fps) => {
+                self.custom_fps_error = None;
+                self.custom_fps_editing = false;
+                self.custom_fps_input
+                    .update(cx, |state, cx| state.set_value(fps.to_string(), window, cx));
+                self.controller
+                    .update(cx, |ctrl, cx| ctrl.set_frame_rate(FrameRate::Custom(fps), cx));
+            }
+            Err(()) => {
+                self.custom_fps_error = Some(tr::frame_rate_custom_range_error(
+                    CUSTOM_MIN_FPS,
+                    CUSTOM_MAX_FPS,
+                ));
+                cx.notify();
+            }
+        }
     }
 
     fn window_point_to_canvas(&self, pos: Point<Pixels>, titlebar_visible: bool) -> PointF {
@@ -1177,15 +1269,22 @@ impl SessionWindowView {
         let host_limits = ctrl.host_limits;
         let frame_rate = ctrl.frame_rate();
         let hz = ctrl.display_hz();
-        let fps_label = match ctrl.effective_fps() {
-            Some(fps) => tr::effective_fps(fps),
-            None => tr::fps_value(frame_rate.on(hz)),
+        let requested_fps = ctrl.requested_fps();
+        let applied_fps = ctrl.applied_fps();
+        let fps_label = if applied_fps != requested_fps || ctrl.effective_fps().is_some() {
+            tr::effective_fps(applied_fps)
+        } else {
+            tr::fps_value(requested_fps)
         };
         let fps_hint = if network_active && host_limits.max_fps.is_none() {
             tr::frame_rate_unsupported().to_owned()
+        } else if applied_fps < requested_fps {
+            tr::frame_rate_host_cap_hint(applied_fps, requested_fps)
         } else {
             tr::frame_rate_hint(hz)
         };
+        let custom_selected = frame_rate.is_custom() || self.custom_fps_editing;
+        let custom_error = self.custom_fps_error.clone();
         let app_scene = ctrl
             .app_scene
             .filter(|_| ctrl.effective_control_state() == ControlState::Controlling);
@@ -1879,26 +1978,148 @@ impl SessionWindowView {
                                 .child(tr::frame_rate())
                                 .child(div().text_size(px(12.0)).child(fps_label)),
                         )
-                        .child(div().flex().gap(px(4.0)).children(
-                            FrameRate::ALL.into_iter().enumerate().map(|(index, rate)| {
-                                let value = tr::fps_value(rate.on(hz));
-                                let label = if rate == FrameRate::Auto {
-                                    format!("{} · {value}", tr::auto())
-                                } else {
-                                    value
-                                };
-                                hud_choice(
-                                    ("frame-rate", index),
-                                    tr::frame_rate_label(&label),
-                                    label,
-                                    rate == frame_rate,
+                        .child({
+                            let half_label = tr::fps_value(FrameRate::Half.on(hz));
+                            let follow_label = format!(
+                                "{} · {}",
+                                tr::fps_value(FrameRate::Auto.on(hz)),
+                                tr::follow_display()
+                            );
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .child(
+                                    hud_choice(
+                                        ("frame-rate", 0usize),
+                                        tr::frame_rate_label(&half_label),
+                                        half_label,
+                                        !self.custom_fps_editing && frame_rate == FrameRate::Half,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.custom_fps_editing = false;
+                                        this.custom_fps_error = None;
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.set_frame_rate(FrameRate::Half, cx)
+                                        });
+                                    })),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.controller
-                                        .update(cx, |ctrl, cx| ctrl.set_frame_rate(rate, cx));
-                                }))
-                            }),
-                        ))
+                                .child(
+                                    hud_choice(
+                                        ("frame-rate", 1usize),
+                                        tr::frame_rate_label(&follow_label),
+                                        follow_label,
+                                        !self.custom_fps_editing && frame_rate == FrameRate::Auto,
+                                    )
+                                    .flex_grow(2.0)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.custom_fps_editing = false;
+                                        this.custom_fps_error = None;
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.set_frame_rate(FrameRate::Auto, cx)
+                                        });
+                                    })),
+                                )
+                        })
+                        .child({
+                            let higher_label = tr::fps_value(FrameRate::Higher.on(hz));
+                            let double_label = tr::fps_value(FrameRate::Double.on(hz));
+                            let custom_label = tr::frame_rate_custom();
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .child(
+                                    hud_choice(
+                                        ("frame-rate", 2usize),
+                                        tr::frame_rate_label(&higher_label),
+                                        higher_label,
+                                        !self.custom_fps_editing && frame_rate == FrameRate::Higher,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.custom_fps_editing = false;
+                                        this.custom_fps_error = None;
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.set_frame_rate(FrameRate::Higher, cx)
+                                        });
+                                    })),
+                                )
+                                .child(
+                                    hud_choice(
+                                        ("frame-rate", 3usize),
+                                        tr::frame_rate_label(&double_label),
+                                        double_label,
+                                        !self.custom_fps_editing && frame_rate == FrameRate::Double,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.custom_fps_editing = false;
+                                        this.custom_fps_error = None;
+                                        this.controller.update(cx, |ctrl, cx| {
+                                            ctrl.set_frame_rate(FrameRate::Double, cx)
+                                        });
+                                    })),
+                                )
+                                .child(
+                                    hud_choice(
+                                        ("frame-rate", 4usize),
+                                        tr::frame_rate_label(custom_label),
+                                        custom_label,
+                                        custom_selected,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.custom_fps_editing = true;
+                                        this.custom_fps_error = None;
+                                        let seed = {
+                                            let ctrl = this.controller.read(cx);
+                                            ctrl.frame_rate()
+                                                .custom_value()
+                                                .unwrap_or_else(|| {
+                                                    ctrl.requested_fps().clamp(
+                                                        u32::from(CUSTOM_MIN_FPS),
+                                                        u32::from(CUSTOM_MAX_FPS),
+                                                    ) as u16
+                                                })
+                                                .to_string()
+                                        };
+                                        this.custom_fps_input.update(cx, |state, cx| {
+                                            if state.value().trim().is_empty()
+                                                || !this.controller.read(cx).frame_rate().is_custom()
+                                            {
+                                                state.set_value(seed, window, cx);
+                                            }
+                                            state.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                                )
+                        })
+                        .when(custom_selected, |col| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .pt(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.custom_fps_input).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0xA1A1AA))
+                                            .child(format!("fps ({CUSTOM_MIN_FPS}–{CUSTOM_MAX_FPS})")),
+                                    ),
+                            )
+                            .when_some(custom_error, |col, err| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(0xF87171))
+                                        .child(err),
+                                )
+                            })
+                        })
                         .child(
                             div()
                                 .text_size(px(11.0))
@@ -2123,7 +2344,12 @@ impl SessionWindowView {
 
 fn frame_rate_line(rates: super::stream::FrameRates) -> String {
     let fps = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
-    tr::stream_frame_rates(fps(rates.captured), rates.decoded, fps(rates.presented))
+    tr::stream_frame_rates(
+        fps(rates.captured),
+        fps(rates.sent),
+        rates.decoded,
+        fps(rates.presented),
+    )
 }
 
 fn link_summary(c: &AppController) -> (&'static str, u32, usize) {
@@ -2160,6 +2386,7 @@ impl Focusable for SessionWindowView {
 impl Render for SessionWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_fullscreen(window, cx);
+        self.sync_custom_fps_host(window, cx);
         self.controller
             .update(cx, |ctrl, _| ctrl.draw_paced_frame(window));
         let ctrl = self.controller.read(cx);

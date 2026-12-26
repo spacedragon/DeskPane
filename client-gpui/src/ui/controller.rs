@@ -1089,7 +1089,7 @@ impl AppController {
 
     pub fn frame_rate(&self) -> FrameRate {
         self.session_host_id()
-            .and_then(|id| self.prefs.frame_rates.get(id).copied())
+            .map(|id| self.prefs.frame_rate(id))
             .unwrap_or_default()
     }
 
@@ -1097,8 +1097,12 @@ impl AppController {
         self.display_hz
     }
 
-    fn target_fps(&self) -> u32 {
+    pub fn requested_fps(&self) -> u32 {
         self.frame_rate().on(self.display_hz)
+    }
+
+    fn target_fps(&self) -> u32 {
+        self.requested_fps()
     }
 
     /// The rate the Host reports for the running stream.
@@ -1106,13 +1110,21 @@ impl AppController {
         self.stream.target_fps().filter(|_| self.network_video_active())
     }
 
+    /// The actual cap currently taking effect (Host ceiling or reported rate if lower).
+    pub fn applied_fps(&self) -> u32 {
+        self.effective_fps().unwrap_or_else(|| {
+            let requested = self.requested_fps();
+            if self.network_video_active() {
+                self.host_limits.start_fps(requested)
+            } else {
+                requested
+            }
+        })
+    }
+
     pub fn set_frame_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
-        if rate == FrameRate::Auto {
-            self.prefs.frame_rates.remove(&id);
-        } else {
-            self.prefs.frame_rates.insert(id, rate);
-        }
+        self.prefs.set_frame_rate(&id, rate);
         self.save_preferences();
         self.follow_frame_rate();
         cx.notify();

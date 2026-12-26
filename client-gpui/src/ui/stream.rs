@@ -194,6 +194,7 @@ pub(super) enum Request {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrameRates {
     pub captured: Option<f64>,
+    pub sent: Option<f64>,
     pub decoded: f64,
     pub presented: Option<f64>,
 }
@@ -687,10 +688,15 @@ impl Stream {
         let (prev, slots, drops) = self.counters;
         let delta = decoded.saturating_sub(prev);
         let decoded_fps = delta as f64 / seconds;
+        let host_captured_fps = host
+            .filter(|w| w.duration_ms > 0)
+            .map(|w| f64::from(w.captured) * 1000. / w.duration_ms as f64);
+        let host_sent_fps = host
+            .filter(|w| w.duration_ms > 0)
+            .map(|w| f64::from(w.sent) * 1000. / w.duration_ms as f64);
         self.frame_rates = (!self.visibility.suspended()).then(|| FrameRates {
-            captured: host
-                .filter(|w| w.duration_ms > 0)
-                .map(|w| f64::from(w.captured) * 1000. / w.duration_ms as f64),
+            captured: host_captured_fps,
+            sent: host_sent_fps,
             decoded: decoded_fps,
             presented: (!self.legacy && d.first_presented.is_some()).then_some(fps),
         });
@@ -701,6 +707,8 @@ impl Stream {
             crate::model::stats_overlay::StatsTxSnapshot {
                 mbps,
                 peak_mbps: w.peak_100ms_bytes as f64 * 0.00008,
+                captured_fps: host_captured_fps,
+                sent_fps: host_sent_fps,
                 skips: w.budget_skips + w.hold_skips + w.pressure_skips,
                 drops: w.skipped + w.queue_full + w.expired + w.timeouts + w.send_failed,
             }
