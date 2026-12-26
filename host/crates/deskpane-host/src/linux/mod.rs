@@ -788,7 +788,7 @@ impl Routes {
                 let now = Instant::now();
                 let slow = self.encode_load.record(now, fps, encode_us, convert_us, kind != b'V');
                 if let Some(controller) = self.scale.as_mut() {
-                    controller.output(now, bytes.len(), kind != b'V', slow);
+                    controller.output(now, bytes.len(), kind != b'V', slow, self.encode_load.sample);
                 }
                 if slow {
                     tracing::trace!(fps, encode_us, "sustained portal encoder overload");

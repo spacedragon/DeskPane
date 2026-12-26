@@ -17,7 +17,8 @@ pub(super) struct Scale {
     quality: Quality,
     resolution: Resolution,
     pending: Option<(Size, bool)>,
-    timeout_fps: Option<u32>,
+    timeout_size: Option<Size>,
+    spare_since: Option<Instant>,
     overloaded: bool,
     last_update: Instant,
     retry: Option<Instant>,
@@ -57,14 +58,38 @@ impl Scale {
             quality: Quality::new(bps, now),
             resolution,
             pending: None,
-            timeout_fps: None,
+            timeout_size: None,
+            spare_since: None,
             overloaded: false,
             last_update: now,
             retry: None,
         })
     }
 
-    pub fn output(&mut self, now: Instant, bytes: usize, key: bool, overloaded: bool) {
+    pub fn output(
+        &mut self,
+        now: Instant,
+        bytes: usize,
+        key: bool,
+        overloaded: bool,
+        sample: Option<(u64, u64)>,
+    ) {
+        // Estimate native work from the selected picture's pixel count.
+        // A slower source lengthens the period even without a cap change.
+        let spare = self
+            .timeout_size
+            .zip(sample)
+            .is_some_and(|((w, h), (work, period))| {
+                let pixels = |(x, y): Size| u128::from(x) * u128::from(y);
+                work > 0
+                    && u128::from(work) * pixels(self.desktop) * 5
+                        <= u128::from(period) * pixels((w, h)) * 4
+            });
+        if !key && !overloaded && spare {
+            self.spare_since.get_or_insert(now);
+        } else {
+            self.spare_since = None;
+        }
         self.overloaded = overloaded;
         if key {
             self.resolution.reset_samples();
@@ -77,6 +102,12 @@ impl Scale {
     }
 
     pub fn poll(&mut self, now: Instant, path: u32, fps: u32, update: bool) -> (u32, Option<Size>) {
+        // Polling happens before the next encode. Discard stale work even
+        // if the first poll after silence already carries a new sample.
+        if now.duration_since(self.last_update) >= Duration::from_secs(1) {
+            self.overloaded = false;
+            self.spare_since = None;
+        }
         if update {
             self.last_update = now;
         }
@@ -85,6 +116,7 @@ impl Scale {
             self.quality.set_fps(self.fps, fps);
             self.resolution.set_fps(fps);
             self.fps = fps;
+            self.spare_since = None;
             self.overloaded = false;
         }
         if path != self.budget.target_bps() {
@@ -114,10 +146,14 @@ impl Scale {
         }
         let (w, h) = self.desktop;
         let request = if self.resolution.half() {
-            // More bandwidth cannot make a slow encoder faster. Give it a
-            // native trial on idle or a lower cap, with the same relapse backoff.
+            // Bandwidth alone cannot clear a compute bottleneck. Require
+            // sustained native headroom in addition to shared trial backoff.
             let idle = !update && now.duration_since(self.last_update) >= Duration::from_secs(1);
-            let eligible = self.timeout_fps.is_none_or(|old| fps < old || idle);
+            let eligible = self.timeout_size.is_none()
+                || idle
+                || self
+                    .spare_since
+                    .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(4));
             (switch && eligible).then_some((self.desktop, false))
         } else if switch {
             Some(((w / 2, h / 2), false))
@@ -144,7 +180,8 @@ impl Scale {
             return false;
         }
         self.pending = None;
-        self.timeout_fps = timeout.then_some(self.fps);
+        self.timeout_size = timeout.then_some(size);
+        self.spare_since = None;
         self.overloaded = false;
         let path = self.budget.target_bps();
         self.resolution.applied(now, path);
@@ -183,13 +220,13 @@ mod tests {
             ((2560, 1440), 120, (1920, 1080)),
         ] {
             let mut s = scale(size, fps, t);
-            s.output(t, 100, false, true);
+            s.output(t, 100, false, true, None);
             assert_eq!(s.poll(t, 16_000_000, fps, true).1, Some(step));
             assert!(s.applied(t, step));
             for i in 1..=120 {
                 let now = t + Duration::from_millis(i * 100);
                 assert_eq!(s.poll(now, 45_000_000, fps, true).1, None);
-                s.output(now, 100, false, false);
+                s.output(now, 100, false, false, None);
             }
             let mut restored = None;
             for i in 121..=135 {
@@ -207,7 +244,7 @@ mod tests {
         let now = Instant::now();
         let mut s = scale((3840, 2160), 60, now);
         s.steps = false;
-        s.output(now, 100, false, true);
+        s.output(now, 100, false, true, None);
         let half = (1920, 1080);
         assert_eq!(s.poll(now, 16_000_000, 60, true).1, Some(half));
         assert!(!s.applied(now, (2560, 1440)));
@@ -217,9 +254,90 @@ mod tests {
         assert!(!s.resolution.half());
         for i in 1..60 {
             let t = now + Duration::from_secs(i);
-            s.output(t, 100, false, true);
+            s.output(t, 100, false, true, None);
             assert_eq!(s.poll(t, 16_000_000, 60, true).1, None);
         }
+    }
+
+    #[test]
+    fn active_recovery_needs_sustained_projected_native_headroom() {
+        let desktop = (2560, 1440);
+        for (period, work) in [(100_000, 7_000), (8_333, 3_000)] {
+            let mut t = Instant::now();
+            let mut s = scale(desktop, 120, t);
+            s.output(t, 100, false, true, None);
+            assert_eq!(s.poll(t, 16_000_000, 120, true).1, Some((1920, 1080)));
+            assert!(s.applied(t, (1920, 1080)));
+            // Seven ms fits 1080p at 120 fps but not the native area.
+            for _ in 0..1200 {
+                t += Duration::from_micros(8333);
+                assert_eq!(s.poll(t, 100_000_000, 120, true).1, None);
+                s.output(t, 100, false, false, Some((7000, 8333)));
+            }
+            let start = t;
+            let mut changes = Vec::new();
+            while t.duration_since(start) < Duration::from_secs(20) {
+                t += Duration::from_micros(period);
+                if let Some(size) = s.poll(t, 100_000_000, 120, true).1 {
+                    assert!(t.duration_since(start) >= Duration::from_secs(4));
+                    assert!(s.applied(t, size));
+                    changes.push(size);
+                }
+                s.output(t, 100, false, false, Some((work, period)));
+            }
+            assert_eq!(changes, [desktop]);
+        }
+    }
+
+    #[test]
+    fn idle_discards_the_last_overload_before_the_next_selection() {
+        let t = Instant::now();
+        for keepalive in [false, true] {
+            let mut s = scale((2560, 1440), 120, t);
+            s.output(t, 100, false, true, None);
+            if keepalive {
+                for i in 1..100 {
+                    assert_eq!(
+                        s.poll(t + Duration::from_millis(100 * i), 16_000_000, 120, false)
+                            .1,
+                        None
+                    );
+                }
+            }
+            let now = t + Duration::from_secs(10);
+            assert_eq!(s.poll(now, 16_000_000, 120, true).1, None);
+            s.output(now, 100, false, true, None);
+            assert_eq!(
+                s.poll(now + Duration::from_millis(10), 16_000_000, 120, true)
+                    .1,
+                Some((1920, 1080))
+            );
+        }
+    }
+
+    #[test]
+    fn sustained_debt_cannot_skip_available_quality_cuts() {
+        let mut t = Instant::now();
+        let mut s = Scale::new(
+            true,
+            true,
+            EncoderTier::Vaapi,
+            (1920, 1080),
+            60,
+            10_000_000,
+            t,
+        )
+        .unwrap();
+        let mut blocked = 0;
+        for _ in 0..110 {
+            t += Duration::from_micros(16667);
+            let (bps, change) = s.poll(t, 10_000_000, 60, true);
+            assert!(bps > 1_000_000 && !s.quality.exhausted(bps));
+            assert_eq!(change, None);
+            blocked += u32::from(s.budget.blocked(t));
+            s.output(t, 25_000, false, false, None);
+        }
+        assert!(blocked >= 80);
     }
 
     #[test]
@@ -248,7 +366,7 @@ mod tests {
                         } else {
                             2000
                         };
-                        s.output(now, bytes, false, false);
+                        s.output(now, bytes, false, false, None);
                     }
                 }
                 if noisy {

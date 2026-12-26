@@ -11,10 +11,19 @@ pub(super) struct EncodeLoad {
     work_us: u64,
     budget_us: u64,
     slow_windows: u32,
+    /// Slower parallel stage and the actual capped arrival period, in us.
+    pub sample: Option<(u64, u64)>,
 }
 
 impl EncodeLoad {
     pub fn arrival(&mut self, now: Instant) {
+        if self
+            .arrivals
+            .back()
+            .is_some_and(|last| now.duration_since(*last) >= Duration::from_secs(1))
+        {
+            *self = Self::default();
+        }
         self.arrivals.push_back(now);
         while self.arrivals.len() > 2
             && now.duration_since(self.arrivals[0]) > Duration::from_millis(500)
@@ -31,6 +40,7 @@ impl EncodeLoad {
         convert_us: u64,
         key: bool,
     ) -> bool {
+        self.sample = None;
         let us = encode_us.max(convert_us);
         if key
             || fps != self.fps
@@ -53,7 +63,9 @@ impl EncodeLoad {
         }
         let interval = self.arrivals[n - 1].duration_since(self.arrivals[0]);
         let period = interval.as_micros() as u64 / (n - 1) as u64;
-        self.budget_us += period.max(1_000_000 / u64::from(fps));
+        let period = period.max(1_000_000 / u64::from(fps));
+        self.sample = Some((us, period));
+        self.budget_us += period;
         self.work_us += us;
         if self.work_us >= 1_000_000 {
             if self.work_us > self.budget_us {
