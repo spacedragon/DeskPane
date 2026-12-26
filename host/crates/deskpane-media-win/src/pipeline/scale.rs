@@ -8,6 +8,8 @@ struct Window {
     samples: u32,
     blocked: u32,
     last_blocked: Duration,
+    tail_frames: u32,
+    tail_total: u64,
     frames: u32,
     total: u64,
     largest: u64,
@@ -27,6 +29,7 @@ pub(super) struct Resolution {
     path: u32,
     window_path: u32,
     light_since: Option<Instant>,
+    moderate_since: Option<Instant>,
     window: Window,
     consecutive: u32,
     native_since: Option<Instant>,
@@ -67,7 +70,7 @@ impl Resolution {
         let stalled = pressure || budget.under_pressure(now);
         // Even a poll with no desktop change can observe congestion.
         if stalled {
-            self.light_since = None;
+            self.reset_headroom();
         }
         stalled
     }
@@ -89,10 +92,15 @@ impl Resolution {
         self.overrun_bps
     }
 
+    fn reset_headroom(&mut self) {
+        self.light_since = None;
+        self.moderate_since = None;
+    }
+
     pub(super) fn interrupt(&mut self) {
         self.reset_samples();
         self.last_poll = None;
-        self.light_since = None;
+        self.reset_headroom();
         self.last_sample = None;
         self.recovered_since = None;
         self.last_stall = None;
@@ -105,15 +113,23 @@ impl Resolution {
         let rate = bytes as u64 * 8 * u64::from(fps);
         // Compare each actual delta at the requested cadence. A quiet
         // desktop alone must not make expensive updates look cheap.
-        if self.half() && rate * 2 < u64::from(self.path) {
-            self.light_since = self.light_since.or(self.last_poll);
+        let budget = u64::from(self.path);
+        if self.half() && rate * 10 <= budget * 9 {
+            self.moderate_since = self.moderate_since.or(self.last_poll);
+            self.light_since = if rate * 2 < budget {
+                self.light_since.or(self.last_poll)
+            } else {
+                None
+            };
         } else {
-            self.light_since = None;
+            self.reset_headroom();
         }
         let w = &mut self.window;
         if w.start.is_some() {
             w.frames += 1;
             w.total += rate;
+            w.tail_frames += 1;
+            w.tail_total += rate;
             w.largest = w.largest.max(rate);
         }
     }
@@ -160,7 +176,7 @@ impl Resolution {
         }
         self.last_poll = Some(now);
         if debt == Some(true) {
-            self.light_since = None;
+            self.reset_headroom();
         }
         // Even during construction cooldown, crossing below the threshold
         // invalidates the time earned on a better path.
@@ -187,13 +203,17 @@ impl Resolution {
             self.recovered_since = recovered.then_some(now);
             return self.half();
         }
-        if !early_retry
-            && debt == Some(false)
-            && self.light_since.is_some_and(|since| {
-                now.duration_since(since).as_secs() >= self.restore_seconds(30)
-            })
-        {
-            return true;
+        // A stale native estimate must not veto a safe trial forever.
+        // Both headroom bands use the same failed-trial history.
+        if !early_retry && debt == Some(false) {
+            let stable = |since: Option<Instant>, wait| {
+                since.is_some_and(|t| now.duration_since(t).as_secs() >= wait)
+            };
+            if stable(self.light_since, self.restore_seconds(30))
+                || stable(self.moderate_since, self.restore_seconds(300))
+            {
+                return true;
+            }
         }
         // A larger budget can still be saturated. Two stalls within a
         // second cancel the trial, even across a window boundary. A single
@@ -238,10 +258,19 @@ impl Resolution {
         w.blocked += u32::from(blocked);
         if blocked {
             w.last_blocked = elapsed;
+            w.tail_frames = 0;
+            w.tail_total = 0;
         }
         // Slow links and sparse updates may yield only one or two deltas
         // per period. Collect enough to trim one outlier, but bound age.
-        if elapsed < period || (w.frames < 3 && elapsed < period * 4) {
+        // Confirm against actual output since the last byte stall. Give
+        // sparse clean tails the same bounded extension as small windows.
+        let tail = !half
+            && self.consecutive > 0
+            && w.blocked > 0
+            && elapsed - w.last_blocked >= Duration::from_millis(200);
+        let incomplete = w.frames < 3 || tail && w.tail_frames < 6;
+        if elapsed < period || (elapsed < period * 4 && incomplete) {
             return self.ready();
         }
         let w = std::mem::replace(
@@ -252,7 +281,7 @@ impl Resolution {
             },
         );
         let rate = u64::from(path);
-        if elapsed > period * 4 || w.frames < 3 {
+        if elapsed > period * 4 || incomplete {
             self.reset_samples();
             return false;
         }
@@ -276,11 +305,13 @@ impl Resolution {
             });
             w.blocked == 0 && spare && (fits || simpler)
         } else {
-            // A cut straddling two periods must still be causing byte
-            // debt in the latter half of the confirmation window.
+            // A scene cut may have filled both periods, but already
+            // cleared. Never learn a native floor from that transition.
+            let cleared = tail && w.tail_total <= rate * u64::from(w.tail_frames);
             let over = w.blocked >= 2
                 && w.blocked * 20 >= w.samples
                 && mean > rate
+                && !cleared
                 && (self.consecutive == 0 || w.last_blocked >= elapsed / 2);
             self.overrun_bps = if over && !trial && !exhausted {
                 mean
@@ -288,7 +319,9 @@ impl Resolution {
                 0
             };
             if over && (exhausted || trial) {
-                self.native_bits = bits;
+                if self.consecutive > 0 {
+                    self.native_bits = bits;
+                }
                 true
             } else {
                 false
@@ -301,10 +334,10 @@ impl Resolution {
     // All routes back to native share one backoff. A budget jump changes
     // the evidence required, never the history of failed native trials.
     fn restore_seconds(&self, base: u64) -> u64 {
-        if base == 30 {
-            [30, 60, 120, 300][self.relapses.min(3) as usize]
-        } else {
-            (base << self.relapses).min(60)
+        match base {
+            30 => [30, 60, 120, 300][self.relapses.min(3) as usize],
+            300 => [300, 600, 900][self.relapses.min(2) as usize],
+            _ => (base << self.relapses).min(60),
         }
     }
 
@@ -934,19 +967,30 @@ mod tests {
         let start = Instant::now();
         let mut failures = Vec::new();
         for (path, bytes, duration) in [
+            (12_000_000, 47_000, 21),
+            (12_000_000, 52_000, 21),
+            (12_000_000, 50_000, 24),
             (12_000_000, 50_000, 21),
+            (12_000_000, 47_000, 600),
+            (12_000_000, 52_000, 600),
             (12_000_000, 50_000, 600),
             (2_000_000, 60_000, 600),
             (2_000_000, 80_000, 600),
         ] {
-            for phase in 30..60 {
+            for phase in 1..=60 {
                 let mut c = Resolution::new(true, 3840, 2160);
                 c.applied(start, 2_000_000);
-                c.applied(start, path);
-                let mut budget = Budget::new(start, 60, path);
+                let trial = start + Duration::from_secs(14);
+                c.applied(trial, path);
+                c.native_bits = 19_000 * 8;
+                let mut budget = Budget::new(trial, 60, path);
+                // Slot zero is the new encoder's IDR, not an ordinary frame.
+                if bytes == 52_000 {
+                    budget.charge_bytes(trial, 150_000);
+                }
                 let mut reduced = None;
-                for slot in 0..600 {
-                    let at = start + Duration::from_secs_f64(slot as f64 / 60.);
+                for slot in 1..600 {
+                    let at = trial + Duration::from_secs_f64(slot as f64 / 60.);
                     let blocked = budget.blocked(at);
                     if c.observe(at, path, NATIVE, path == 2_000_000, Some(blocked)) && !blocked {
                         reduced = Some(slot - phase);
@@ -959,6 +1003,12 @@ mod tests {
                             } else {
                                 bytes
                             }
+                        } else if matches!(bytes, 47_000 | 52_000) {
+                            if slot < 69 {
+                                22_000
+                            } else {
+                                19_000
+                            }
                         } else {
                             (path / 600) as usize
                         };
@@ -966,8 +1016,8 @@ mod tests {
                         c.delta(size, 60);
                     }
                 }
-                let ok = if duration == 21 {
-                    reduced.is_none()
+                let ok = if duration < 600 {
+                    reduced.is_none() && c.native_bits == 19_000 * 8
                 } else {
                     reduced.is_some_and(|delay| delay <= if path == 2_000_000 { 180 } else { 120 })
                 };
@@ -1068,7 +1118,7 @@ mod tests {
         // A sparse but expensive desktop is not light. Nor is one with
         // even a single intervening stall in each 30-second interval.
         let budget = super::super::budget::Budget::new(start, 60, 4_000_000);
-        for bytes in [3975, 5833] {
+        for bytes in [3975, 7501] {
             let mut c = Resolution::new(true, 3840, 2160);
             c.native_bits = 19_000 * 8;
             c.applied(start, 2_000_000);
@@ -1086,6 +1136,9 @@ mod tests {
         let mut c = Resolution::new(true, 3840, 2160);
         c.native_bits = 19_000 * 8;
         c.applied(start, 2_000_000);
+        // Starting at half size, with only light-load restores that
+        // immediately fail, at most four trials fit in any ten minutes.
+        // This excludes the initial reduction and other restore routes.
         let mut trials = Vec::new();
         for i in 0..60 * 1800 {
             let at = start + Duration::from_secs_f64(i as f64 / 60.);
@@ -1114,6 +1167,92 @@ mod tests {
                 "{trials:?}"
             );
         }
+    }
+
+    #[test]
+    fn moderate_load_restores_share_history_and_require_continuous_headroom() {
+        let start = Instant::now();
+        for (bytes, history, stall, wait) in [
+            (4167, 0, false, 300),
+            (5833, 0, false, 300),
+            (7500, 0, false, 300),
+            (7501, 0, false, 0),
+            (5833, 1, false, 600),
+            (5833, 2, false, 900),
+            (5833, 6, false, 900),
+            (5833, 0, true, 600),
+        ] {
+            let mut c = Resolution::new(true, 3840, 2160);
+            c.native_bits = 19_000 * 8;
+            c.applied(start, 2_000_000);
+            c.relapses = history;
+            let mut trial = None;
+            for i in 0..=2000 {
+                let at = start + Duration::from_millis(i * 500);
+                let blocked = stall && i == 599;
+                if c.observe(at, 4_000_000, NATIVE, false, Some(blocked)) {
+                    trial = Some(i);
+                    break;
+                }
+                if !blocked {
+                    c.delta(bytes, 60);
+                }
+            }
+            assert_eq!(
+                trial,
+                (wait != 0).then_some(wait * 2),
+                "{bytes}, {history}, {stall}"
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_switch_count_includes_initial_reduction_and_mixed_trials() {
+        // Alternate idle, recovered bandwidth, same-path detail, another
+        // long-lived recovered session and the moderate-load fallback.
+        let start = Instant::now();
+        let mut c = Resolution::new(true, 3840, 2160);
+        c.applied(start, 2_000_000);
+        let mut switches = vec![0];
+        let mut trial = 0;
+        for slot in 1..3600 * 60 {
+            let now = start + Duration::from_secs_f64(slot as f64 / 60.);
+            let mode = trial % 5;
+            let stable = !c.half() && mode == 3 && slot - switches.last().unwrap() < 65 * 60;
+            let path = if stable || c.half() && matches!(mode, 1 | 3) {
+                NATIVE
+            } else {
+                4_000_000
+            };
+            let blocked = !stable && !c.half() && slot % 2 == 1;
+            let sample = (!c.half() || mode != 0).then_some(blocked);
+            if c.observe(now, path, NATIVE, true, sample) && !blocked {
+                c.applied(now, path);
+                switches.push(slot);
+                if c.half() {
+                    trial += 1;
+                }
+            } else if sample == Some(false) {
+                let bytes = if !c.half() {
+                    19_000
+                } else if mode == 2 && slot - switches.last().unwrap() >= 180 {
+                    1000
+                } else {
+                    5833
+                };
+                c.delta(bytes, 60);
+            }
+        }
+        assert!(trial >= 30, "{trial}");
+        let mut peak = 0;
+        for (i, &at) in switches.iter().enumerate() {
+            let count = switches[i..]
+                .iter()
+                .take_while(|&&t| t < at + 60 * 600)
+                .count();
+            peak = peak.max(count);
+        }
+        assert!(peak <= 18, "{peak} switches in ten minutes for this trace");
     }
 
     #[test]
