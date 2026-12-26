@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn revoked_text_is_not_an_empty_selection_after_same_session_regrant() {
+    let (changes, mut received) = broadcast::channel(2);
+    let (images, _) = broadcast::channel(1);
+    for cached in [true, false] {
+        let mut snapshot = Snapshot::default();
+        let (old, grant) = watch::channel(());
+        let (current, grants) = watch::channel(grant);
+        let mut access = Access {
+            grants: Some(grants),
+            ..Default::default()
+        };
+        access.new_selection();
+        snapshot.apply(1, Change::Busy, &changes, &images);
+        let (_, count) = snapshot.pending.unwrap();
+        let copy = || Change::Text(b"B".to_vec(), access.text.clone());
+        if cached {
+            snapshot.apply(1, copy(), &changes, &images);
+            assert_eq!(received.try_recv().unwrap(), "B");
+        }
+
+        // Cancelling A replaces the text grant without closing this session.
+        drop(old);
+        let (_fresh, permission) = watch::channel(());
+        current.send_replace(permission);
+        if !cached {
+            snapshot.apply(1, copy(), &changes, &images);
+        }
+        assert_eq!(snapshot.count, count);
+        assert!(snapshot.pending.is_none());
+        assert!(received.try_recv().is_err());
+        assert_eq!(snapshot.read_text(), TextRead::Revoked);
+
+        snapshot.apply(2, Change::Other, &changes, &images);
+        assert_eq!(snapshot.read_text(), TextRead::None);
+        access.new_selection();
+        let fresh = Change::Text(b"C".to_vec(), access.text.clone());
+        snapshot.apply(3, fresh, &changes, &images);
+        assert_eq!(snapshot.read_text(), TextRead::Text("C".into()));
+        assert_eq!(received.try_recv().unwrap(), "C");
+    }
+}
+
+#[test]
 fn text_limits() {
     assert!(valid(""));
     assert!(valid(&"😀".repeat(LIMIT / 4)));

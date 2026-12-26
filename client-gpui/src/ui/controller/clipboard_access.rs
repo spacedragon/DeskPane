@@ -213,6 +213,8 @@ impl Access<'_> {
         }
         if let Some(grant) = replacement {
             self.state.grant = Some(grant);
+            #[cfg(target_os = "linux")]
+            self.bind_linux_text();
             return true;
         }
         false
@@ -233,9 +235,21 @@ impl Access<'_> {
         self.state.grant = self.allowed.then(|| self.client.grant_ui_clipboard_text()).flatten();
     }
 
+    #[cfg(target_os = "linux")]
+    fn bind_linux_text(&mut self) {
+        if let Some(grant) = &self.state.grant {
+            let access = self.client.text_access(Some(grant));
+            self.local.set_linux_text_permission(grant.linux_text_permission(access));
+        }
+    }
+
     fn begin(&mut self) {
         self.state.verifying = false;
         let before = self.state.lease.permitted();
+        #[cfg(target_os = "linux")]
+        if !before {
+            self.bind_linux_text();
+        }
         if let Some(access) = self.state.lease.update(true, self.focused) {
             self.local.set_access(access);
         }
