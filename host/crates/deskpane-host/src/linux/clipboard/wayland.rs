@@ -18,6 +18,9 @@ use wayland_client::{
 const PNG: &str = "image/png";
 const TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
+/// Where a selection goes, what is left of it and when it last moved.
+type Outgoing = (File, std::io::Cursor<std::sync::Arc<[u8]>>, Instant);
+
 #[derive(Default)]
 struct State {
     access: super::Access,
@@ -38,7 +41,7 @@ struct State {
     deferred: Option<Deferred>,
     incoming: Option<(UnixStream, Vec<u8>, Instant)>,
     retry_after: Option<Instant>,
-    outgoing: Vec<(File, std::io::Cursor<std::sync::Arc<[u8]>>, Instant)>,
+    outgoing: Vec<Outgoing>,
 }
 
 delegate_noop!(State: ignore WlSeat);

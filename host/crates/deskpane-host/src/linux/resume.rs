@@ -371,9 +371,10 @@ impl HostRuntime {
         Ok(())
     }
 
-    /// The desktop that local commands refer to, including an on-demand share.
+    /// The desktop that local commands refer to, including an on-demand or
+    /// system share.
     pub fn current_desktop(&self) -> Arc<dyn DesktopBackend> {
-        match self.on_demand.as_ref().and_then(OnDemand::current) {
+        match self.open_share() {
             Some(portal) => portal,
             None => self.desktop.clone(),
         }
@@ -390,6 +391,9 @@ impl HostRuntime {
         forget: bool,
     ) -> Result<(), String> {
         self.end_linux_share(client);
+        if let Some(sharing) = &self.system_sharing {
+            sharing.withdraw(client);
+        }
         if let Some(policy) = &self.on_demand {
             if client.is_none_or(|id| policy.client == id) {
                 policy.disabled.send_replace(true);

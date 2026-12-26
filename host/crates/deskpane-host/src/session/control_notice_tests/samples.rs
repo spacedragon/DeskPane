@@ -54,6 +54,10 @@ impl Visit {
     // adopted this policy, and with it a new boundary for text.
     async fn share_board(&mut self, allowed: bool) {
         self.runtime.set_clipboard_allowed(allowed).await.unwrap();
+        self.policy_notice(allowed).await;
+    }
+
+    async fn policy_notice(&mut self, allowed: bool) {
         match read_message(&mut self.stream).await.unwrap().unwrap().body {
             MessageBody::ClipboardPolicy { generation } => assert_eq!(generation != 0, allowed),
             other => panic!("expected a policy: {other:?}"),
@@ -242,6 +246,9 @@ async fn a_read_from_while_sharing_was_off_stays_private_after_reopening() {
                 if device {
                     let toggle = deskpane_protocol::ClipboardToggle { enabled };
                     visit.send(MessageBody::ClipboardToggle(toggle)).await;
+                    // There the number also covers the switch of the device.
+                    #[cfg(target_os = "linux")]
+                    visit.policy_notice(enabled).await;
                     visit.barrier(2, &[]).await;
                 } else {
                     visit.share_board(enabled).await;

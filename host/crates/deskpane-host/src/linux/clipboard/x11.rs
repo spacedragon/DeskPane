@@ -350,13 +350,13 @@ impl X11 {
                     last: Instant::now(),
                 });
             }
-        } else if types.contains(&ev.target) {
+        } else if let Some(owned) = self.owned.as_ref().filter(|_| types.contains(&ev.target)) {
             self.conn.change_property8(
                 PropMode::REPLACE,
                 ev.requestor,
                 property,
                 ev.target,
-                self.owned.as_ref().unwrap().bytes(),
+                owned.bytes(),
             )?;
         } else {
             property = NONE;

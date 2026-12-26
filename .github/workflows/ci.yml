@@ -50,8 +50,8 @@ jobs:
           PATH="$RUNNER_TEMP/about:$PATH" python3 scripts/third-party-notices.py
           git diff --exit-code --stat
 
-  # Granting a permission and saving it work differently on Linux. These tests
-  # use a mock desktop, so they need no display or portal.
+  # Linux Host unit tests, integration tests, mock portal and synthetic sharing.
+  # None of these need a real display or desktop portal.
   linux-host-integration:
     name: Linux (Host integration)
     runs-on: ubuntu-24.04
@@ -67,9 +67,40 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Rust clippy
+        working-directory: host
+        run: cargo clippy --locked -p deskpane-host --all-targets -- -D warnings
+
       - name: Rust tests
         working-directory: host
-        run: cargo test --locked -p deskpane-host --test host_integration
+        run: cargo test --locked -p deskpane-host --lib --test host_integration
+
+      # Neither needs a desktop. The first talks to a mock portal on a private
+      # bus, the second sends test pictures and sound over loopback. Tests with
+      # the real portal of KDE are run by hand, see docs/linux-host.md.
+      - name: Install the components of the portal helper
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad ffmpeg
+
+      - name: Mock portal
+        working-directory: host
+        run: timeout 60 env -i PATH=/usr/bin:/bin /usr/bin/python3 -I crates/deskpane-host/tests/linux_portal.py
+
+      - name: Synthetic desktop sharing
+        working-directory: host
+        run: >-
+          cargo test --locked -p deskpane-host --lib --
+          --ignored --exact --test-threads=1
+          linux::tests::synthetic_portal_media_over_local_quic
+          linux::tests::on_demand_reconnects_show_a_first_picture_each_time
+          linux::tests::system_sharing_serves_multiple_paired_devices_in_turn
 
   macos:
     name: macOS (Rust + Swift + Smoke)

@@ -64,6 +64,25 @@ pub struct HostState {
     pub paired_clients: Vec<PairedClient>,
 }
 
+/// What earlier versions called a computer whose name they did not find, which
+/// was every Linux desktop.
+pub const UNNAMED: &str = "DeskPane-Host";
+
+pub fn computer_name() -> String {
+    let var = |name| std::env::var(name).ok();
+    let name = var("COMPUTERNAME").or_else(|| var("HOSTNAME"));
+    // Desktops do not export it.
+    #[cfg(target_os = "linux")]
+    let name = name.or_else(|| {
+        let mut name = [0; 256];
+        let failed = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) } != 0;
+        let end = name.iter().position(|&b| b == 0)?;
+        (!failed).then(|| String::from_utf8_lossy(&name[..end]).into_owned())
+    });
+    name.filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| UNNAMED.into())
+}
+
 impl HostState {
     /// Turns the permissions of earlier versions into plain pairings. The
     /// main switch stays as the user left it, and each client keeps its own
@@ -83,9 +102,6 @@ impl HostState {
 
 impl Default for HostState {
     fn default() -> Self {
-        let host_name = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "DeskPane-Host".to_string());
         Self {
             pairing_is_trust: true,
             clipboard_blocked: false,
@@ -93,7 +109,7 @@ impl Default for HostState {
             #[cfg(target_os = "linux")]
             device_clipboard_revisions: Default::default(),
             host_id: Uuid::new_v4().to_string(),
-            host_name,
+            host_name: computer_name(),
             selected_display_id: None,
             control_enabled: true,
             paired_clients: Vec::new(),
@@ -300,6 +316,17 @@ impl HostStore {
         fs::metadata(self.state_path()).ok()?.modified().ok()
     }
 
+    /// Read-only inspection of the old CLI directory, which may not be ours.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect(dir: impl Into<PathBuf>) -> Result<Option<HostState>, ConfigError> {
+        Self {
+            dir: dir.into(),
+            #[cfg(test)]
+            fail_write: Default::default(),
+        }
+        .read_optional()
+    }
+
     /// Never creates the state, unlike `load_state`.
     #[cfg(target_os = "linux")]
     pub(crate) fn read_current(&self) -> Result<HostState, ConfigError> {
@@ -310,6 +337,10 @@ impl HostStore {
     pub(crate) fn read_state(&self) -> Result<HostState, ConfigError> {
         let mut state: HostState = serde_json::from_str(&fs::read_to_string(self.state_path())?)?;
         state.trust_pairings();
+        #[cfg(target_os = "linux")]
+        if state.host_name == UNNAMED {
+            state.host_name = computer_name();
+        }
         Ok(state)
     }
 
@@ -531,5 +562,21 @@ mod tests {
         old.clipboard_blocked = true;
         fs::write(store.state_path(), serde_json::to_string(&old).unwrap()).unwrap();
         assert!(trusted(&store.load_state().unwrap()));
+    }
+
+    #[test]
+    fn unnamed_host_name_is_replaced_with_computer_name_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = HostState {
+            host_name: UNNAMED.into(),
+            ..Default::default()
+        };
+        store.save_state(&state).unwrap();
+        assert_eq!(store.load_state().unwrap().host_name, if cfg!(target_os = "linux") { computer_name() } else { UNNAMED.into() });
+
+        state.host_name = "Custom-Name".into();
+        store.save_state(&state).unwrap();
+        assert_eq!(store.load_state().unwrap().host_name, "Custom-Name");
     }
 }

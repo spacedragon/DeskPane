@@ -27,7 +27,7 @@ Some features need more than pairing:
 
 - **Gamepad** needs a virtual gamepad driver on Windows, or write access to `/dev/uinput` on Linux. Forwarding requires network video. A capture card connection cannot forward a gamepad. **Remote access** offers to install a missing Windows driver.
 - **Virtual displays** need the Windows service and its [driver](virtual-display.md).
-- **A Linux desktop** needs the consent of its portal. See [Linux Host](linux-host.md).
+- **A Linux desktop** needs one-time setup under **Remote access → System sharing** on KDE Plasma (Wayland). Once set up, paired devices connect without further prompts. See [Linux Host](linux-host.md).
 
 ## Updating From Version 0.2.3-rc.5 or Earlier
 
