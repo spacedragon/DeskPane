@@ -190,6 +190,16 @@ impl Snapshot {
         .join("\r\n")
     }
 
+    /// Use only the private writer. A failed or stale copy must never look
+    /// successful or fall back to publishing an unmarked secret.
+    pub fn copy_pairing_info<E>(
+        &self,
+        write_private: impl FnOnce(String) -> Result<(), E>,
+    ) -> Result<(), &'static str> {
+        self.code.as_ref().ok_or_else(deskpane_i18n::copy_failed)?;
+        write_private(self.pairing_info()).map_err(|_| deskpane_i18n::copy_failed())
+    }
+
     /// Whether the Host is an earlier version that still withholds something
     /// from a paired device.
     pub fn withholds(&self) -> bool {
@@ -339,6 +349,22 @@ pub fn authorize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_copy_reports_a_busy_clipboard_and_never_retries_as_plain_text() {
+        let mut s = Snapshot { code: Some("482913".into()), ..Default::default() };
+        let mut attempts = 0;
+        let result = s.copy_pairing_info(|text| {
+            attempts += 1;
+            assert_eq!(text, s.pairing_info());
+            Err("clipboard busy")
+        });
+        assert_eq!(result, Err(deskpane_i18n::copy_failed()));
+        assert_eq!(attempts, 1);
+        assert_eq!(s.copy_pairing_info(|_| Ok::<_, ()>(())), Ok(()));
+        s.code = None;
+        assert_eq!(s.copy_pairing_info::<()>(|_| panic!("stale code")), Err(deskpane_i18n::copy_failed()));
+    }
 
     #[test]
     fn deny_cross_session_cross_channel_and_malformed() {

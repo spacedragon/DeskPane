@@ -24,7 +24,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-#[cfg(not(target_os = "linux"))]
 use crate::bridge::NativeBridge;
 use crate::model::display_driver::{self, Helper, Job};
 use crate::model::local_host::{HostOwner, Incoming, RoleRouter};
@@ -412,22 +411,16 @@ impl LocalHostPanel {
             .on_click(cx.listener(move |this, _, _, cx| click(this, cx)))
     }
 
-    fn copy_button(&self, id: &'static str, label: &'static str, text: String, _private: bool) -> Button {
-        Button::new(id)
-            .label(label)
-            .outline()
-            .small()
-            .on_click(move |_, _, _cx| {
-                #[cfg(windows)]
-                if _private && !crate::platform::local_host::mock() {
-                    let _ = deskpane_host::desktop::windows::copy_pairing_text(&text);
-                    return;
-                }
-                #[cfg(target_os = "linux")]
-                _cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                #[cfg(not(target_os = "linux"))]
-                NativeBridge::local_clipboard_write_string(&text);
-            })
+    fn copy_pairing(&mut self, cx: &mut Context<Self>) {
+        let result = self.snapshot().copy_pairing_info(|text| {
+            #[cfg(windows)]
+            if !crate::platform::local_host::mock() {
+                return deskpane_host::desktop::windows::copy_pairing_text(&text).map_err(|_| ());
+            }
+            NativeBridge::local_clipboard_write_string(&text).then_some(()).ok_or(())
+        });
+        self.error = result.err().map(String::from);
+        cx.notify();
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -816,7 +809,6 @@ impl LocalHostPanel {
     }
 
     fn render_pairing(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {
-        let everything = s.pairing_info();
         let generate = if s.seconds > 0 {
             tr::generate_again()
         } else {
@@ -865,7 +857,7 @@ impl LocalHostPanel {
                         .disabled(!s.enabled || self.busy || s.retry_seconds.is_some()),
                     )
                     .when(s.code.is_some(), |row| {
-                        row.child(self.copy_button("local-copy", tr::copy_pairing_info(), everything, true))
+                        row.child(self.button("local-copy", tr::copy_pairing_info(), cx, Self::copy_pairing))
                     })
                     .when(s.seconds > 0, |row| {
                         row.child(self.button("local-cancel-code", tr::cancel_code(), cx, |this, cx| {
@@ -876,7 +868,11 @@ impl LocalHostPanel {
                         s.addresses
                             .ticket
                             .clone()
-                            .map(|t| self.copy_button("local-copy-ticket", tr::copy_ticket(), t, false)),
+                            .map(|t| self.button("local-copy-ticket", tr::copy_ticket(), cx, move |this, cx| {
+                                this.error = (!NativeBridge::local_clipboard_write_string(&t))
+                                    .then(|| tr::copy_failed().into());
+                                cx.notify();
+                            })),
                     ),
             )
             .children(s.addresses.lan.clone().map(|lan| row(tr::lan_address(), lan)))

@@ -287,8 +287,13 @@ impl HostRuntime {
     }
 
     pub(crate) fn device_limit_reached(&self, state: &HostState, id: &str) -> bool {
-        self.system_service
-            && state.paired_clients.iter().filter(|c| c.client_id != id).count()
+        if !self.system_service || state.paired_clients.len() < crate::local::MAX_DEVICES {
+            return false;
+        }
+        // matches_peer reserves this namespace for authenticated QUIC peers.
+        // Never look up a self-reported TLS ID to decide whether there is room.
+        !id.starts_with(deskpane_iroh::PREFIX)
+            || state.paired_clients.iter().filter(|c| c.client_id != id).count()
                 >= crate::local::MAX_DEVICES
     }
 

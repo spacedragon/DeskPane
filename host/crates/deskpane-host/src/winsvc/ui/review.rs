@@ -445,10 +445,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     if let Some(code) = code {
                         if let Ok(s) = call(Request::CodeStatus {}) {
                             if s.code.as_ref() == Some(&code) {
-                                let _ = copy(hwnd, s.pairing_info(), true);
+                                if let Err(message) = s.copy_pairing_info(|text| copy(hwnd, text, true)) {
+                                    error(message);
+                                }
                                 return 0;
                             }
                         }
+                        error(tr::copy_failed());
                     } else if let Ok(s) = call(Request::Generate {}) {
                         if let Some(seconds) = s.retry_seconds {
                             error(&tr::code_retry(seconds));

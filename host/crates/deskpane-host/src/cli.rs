@@ -657,6 +657,18 @@ mod tests {
     }
 
     #[test]
+    fn elevated_launcher_and_logon_task_require_explicit_pairing() {
+        // Inspect the argument builder without launching a Host or installing a task.
+        let script = include_str!("../../../../scripts/start-host-elevated.ps1");
+        let body = script.split_once("#>").unwrap().1;
+        assert!(body.lines().any(|line| line.trim() == "[switch]$OpenPairing"));
+        assert_eq!(body.matches("--open-pairing").count(), 1);
+        let (guard, _) = body.split_once(r#"$serveArgs.Add("--open-pairing")"#).unwrap();
+        assert!(guard.trim_end().ends_with("if ($OpenPairing -and -not $NoOpenPairing) {"));
+        assert!(body.contains("New-ScheduledTaskAction -Execute $exePath -Argument $argLine"));
+    }
+
+    #[test]
     fn pairing_revocation_never_uses_just_a_prefix_of_a_legacy_id() {
         assert_eq!(revoke_id("revoke abc def").as_deref(), Some("abc def"));
         for id in ["abc", "abc def", " abc ", "a\nb", "", "\"quoted\""] {

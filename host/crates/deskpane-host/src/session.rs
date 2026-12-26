@@ -1411,13 +1411,9 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
     let mut current = runtime.state.lock().await;
     let host_id = current.host_id.clone();
     let host_name = current.host_name.clone();
-    // At capacity, never test a code for a new device. The response reveals
-    // nothing about its validity, and existing devices may still rotate keys.
     let full = runtime.device_limit_reached(&current, &client_id);
     let reason = match &method {
-        Pairing::Code(_) if full => Some("pairing_device_limit"),
-        Pairing::Code(code) => (!runtime.pairing_codes.lock().unwrap().redeem(code))
-            .then_some("pairing_code_invalid_or_expired"),
+        Pairing::Code(code) => runtime.pairing_codes.lock().unwrap().redeem(code, full).err(),
         Pairing::Nearby(decision, conn, addr) => {
             if conn.close_reason().is_some()
                 || deskpane_iroh::approval::direct(conn) != Some(*addr)

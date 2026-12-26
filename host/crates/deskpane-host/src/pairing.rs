@@ -59,12 +59,19 @@ impl PairingCodes {
         self.last.clone()
     }
 
-    pub fn redeem(&mut self, code: &str) -> bool {
+    pub fn redeem(&mut self, code: &str, full: bool) -> Result<(), &'static str> {
+        const INVALID: &str = "pairing_code_invalid_or_expired";
         let Some(mut window) = self.active.take() else {
-            return false;
+            return Err(INVALID);
         };
         if window.is_valid(code) {
-            return true;
+            // Disclose capacity only after verification. Keep the original
+            // deadline and remaining guesses while the Host frees a slot.
+            if full {
+                self.active = Some(window);
+                return Err("pairing_device_limit");
+            }
+            return Ok(());
         }
         if window.remaining_secs() > 0 {
             let now = Instant::now();
@@ -75,7 +82,7 @@ impl PairingCodes {
                 self.active = Some(window);
             }
         }
-        false
+        Err(INVALID)
     }
 }
 

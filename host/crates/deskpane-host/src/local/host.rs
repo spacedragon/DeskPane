@@ -558,6 +558,10 @@ mod tests {
             .unwrap();
         assert!(!submit(&host, "bad/id", &code).await);
         assert!(!submit(&host, "a", &code).await);
+    }
+
+    async fn full_service(dir: &Path) -> LocalHost {
+        let host = managed(dir);
         for n in 0..MAX_DEVICES {
             let code = host
                 .apply(Request::Generate {})
@@ -567,23 +571,56 @@ mod tests {
                 .unwrap();
             assert!(submit(&host, &format!("visitor-{n}"), &code).await);
         }
+        host
+    }
+
+    #[tokio::test]
+    async fn full_service_hides_tls_registration_and_counts_all_wrong_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = full_service(dir.path()).await;
+        let ids = ["visitor-0", "extra"];
+        let invalid = response(&host, ids[0], "000000").await;
+        assert_eq!(invalid.reason.as_deref(), Some("pairing_code_invalid_or_expired"));
+        assert_eq!(response(&host, ids[1], "000000").await, invalid);
+        for id in ids {
+            let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+            for n in 1..=5 {
+                assert_eq!(response(&host, id, "000000").await, invalid);
+                if n == 4 {
+                    // A valid submission at capacity cannot reset the budget.
+                    let full = response(&host, id, &code).await;
+                    assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
+                }
+                let status = host.apply(Request::CodeStatus {}).await.unwrap();
+                assert_eq!(status.code.is_some(), n < 5);
+            }
+            assert_eq!(response(&host, id, &code).await, invalid);
+        }
+        let cooldown = host.apply(Request::Generate {}).await.unwrap();
+        assert!(cooldown.retry_seconds.is_some() && cooldown.code.is_none());
+        for id in ids {
+            assert_eq!(response(&host, id, "000000").await, invalid);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_service_only_discloses_capacity_for_a_valid_code_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = full_service(dir.path()).await;
         let code = host
             .apply(Request::Generate {})
             .await
             .unwrap()
             .code
             .unwrap();
-        // Even a wrong code has the same result: no guesses are tested
-        // against the secret when there is no space for this device.
-        for _ in 0..5 {
-            let reason = response(&host, "extra", "000000").await.reason;
-            assert_eq!(reason.as_deref(), Some("pairing_device_limit"));
-        }
         let full = response(&host, "extra", &code).await;
         assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
         assert!(!full.approved);
+        assert_eq!(response(&host, "visitor-0", &code).await, full);
         assert_eq!(host.apply(Request::CodeStatus {}).await.unwrap().code.as_ref(), Some(&code));
-        assert!(submit(&host, "visitor-0", &code).await);
+        host.apply(Request::Revoke { id: "visitor-1".into() }).await.unwrap();
+        assert!(submit(&host, "extra", &code).await);
+        assert!(!submit(&host, "visitor-0", &code).await);
         assert_eq!(
             host.apply(Request::PanelStatus {})
                 .await

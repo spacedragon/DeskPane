@@ -13,7 +13,7 @@ Choose one of two ways to pair.
 
 With the Windows system service, an administrator authorizes **creating** a code or **approving** a nearby request. After Windows elevation, review the warning in the installed program. A full administrator token, including when UAC is disabled, can create the code directly. Pairing gives access across users, including the lock screen and administrator windows where system policy allows.
 
-Closing the administrator window leaves the code valid. The ordinary panel shows the time remaining and lets you **Invalidate code** without revealing it. The service can store 32 devices. At the limit, unpair one on the Host before adding another. The same code can still be used before it expires. An existing device can replace its own credential.
+Closing the administrator window leaves the code valid. The ordinary panel shows the time remaining and lets you **Invalidate code** without revealing it. The service can store 32 devices. At the limit, a correct code prompts you to unpair one on the Host. Retry with the same code before it expires. Wrong guesses still count. A manual TLS connection needs a free slot even when re-pairing. A verified iroh peer can replace its own credential.
 
 ### Protect the code
 
@@ -40,6 +40,8 @@ Some features need more than pairing:
 - **A Linux desktop** needs one-time setup under **Remote access → System sharing** on KDE Plasma (Wayland). Once set up, paired devices connect without further prompts. See [Linux Host](linux-host.md).
 
 ## Updating From Version 0.2.3-rc.5 or Earlier
+
+**Windows console Host**. If you used `scripts/start-host-elevated.ps1 -InstallTask`, check the saved action in Task Scheduler (default task name `DeskPaneHost`). Remove `--open-pairing` and any fixed `--pairing-code` argument and its value to prevent issuing a code at every logon. Updating the script does not change existing tasks. New launches and tasks leave pairing closed by default. Type `pair` in the console when needed, or use `-OpenPairing` for an explicit launch.
 
 A client running 0.2.3-rc.5 can enter a code on an updated Host. An older Host may still require approval after entry. If its response takes more than two seconds, the updated client asks you to approve only if a request appears on the Host. It keeps waiting for the same reply. A slow connection can also trigger this hint. Update the installed Windows service and its tray together to use the new code flow.
 

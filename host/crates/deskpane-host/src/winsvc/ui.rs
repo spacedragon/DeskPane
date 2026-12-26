@@ -508,12 +508,12 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
         CANCEL_CODE => return call(Request::CancelCode {}).map(drop),
-        COPY_CODE => return copy(hwnd, s.code.ok_or_else(denied)?, true),
+        COPY_CODE => {
+            return copy(hwnd, s.code.ok_or_else(denied)?, true)
+                .map_err(|_| io::Error::other(tr::copy_failed()));
+        }
         COPY => {
-            if s.code.is_none() {
-                return Err(denied());
-            }
-            return copy(hwnd, s.pairing_info(), true);
+            return s.copy_pairing_info(|text| copy(hwnd, text, true)).map_err(io::Error::other);
         }
         ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?, false),
         TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?, false),
@@ -710,7 +710,6 @@ unsafe fn paint(hwnd: HWND) {
     } else {
         tr::start_to_pair().into()
     };
-    let detail = s.paired.as_deref().map(tr::paired_with).unwrap_or(detail);
     label(44, 132, 585, 34, &detail, 14, secondary, 0);
     block(22, 208, 452, 316, WHITE, BORDER, 24);
     label(44, 221, 184, 34, tr::pair_new_device(), 16, INK, 1);
@@ -727,15 +726,7 @@ unsafe fn paint(hwnd: HWND) {
         );
     }
     block(44, 256, 408, 38, 0xf4f4f5, 0xf4f4f5, 12);
-    let hint = s.retry_seconds.map(tr::code_retry).unwrap_or_else(|| {
-        if s.seconds > 0 {
-            tr::code_still_valid().into()
-        } else if s.devices.len() >= crate::local::MAX_DEVICES {
-            tr::pairing_device_limit().into()
-        } else {
-            "------".into()
-        }
-    });
+    let hint = pairing_hint(&s);
     label(
         44,
         256,
