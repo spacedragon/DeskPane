@@ -581,6 +581,15 @@ impl Routes {
                     self.clipboard = None;
                 }
             }
+            b'S' if bytes.len() == 8 => {
+                if let Some((id, sink)) = &self.video {
+                    if *id == generation {
+                        let updates = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+                        let fps = u32::from_be_bytes(bytes[4..].try_into().unwrap());
+                        sink.portal_updates(updates, fps);
+                    }
+                }
+            }
             b'I' | b'V' => {
                 let Some((id, sink)) = &self.video else {
                     return;
@@ -644,6 +653,9 @@ impl Routes {
 
 struct Producer(Portal, u32);
 impl VideoStreamProducerHandle for Producer {
+    fn set_fps(&self, fps: Option<u16>) {
+        let _ = self.0.send(json!(["fps", self.1, fps]));
+    }
     fn request_idr(&self) {
         let _ = self.0.send(json!(["idr"]));
     }
@@ -679,7 +691,7 @@ impl VideoStreamProvider for Portal {
         {
             return Err("Linux portal supports H.264 on the selected monitor only".into());
         }
-        let fps = config.max_fps.clamp(15, 30);
+        let fps = sink.portal_fps(config.max_fps);
         let matrix = match config.color_matrix {
             ColorMatrix::Bt601FullRange => "smpte170m",
             ColorMatrix::Bt709FullRange => "bt709",
@@ -687,7 +699,7 @@ impl VideoStreamProvider for Portal {
         let mut routes = self.routes.lock().unwrap();
         routes.generation = routes.generation.wrapping_add(1);
         let id = routes.generation;
-        // Return capture credit as frames leave the send queue. At most three
+        // Return capture credit as frames leave the send queue. At most two
         // are outstanding, so this cannot fill the command channel by itself.
         let (commands, closed) = (self.commands.clone(), self.closed.clone());
         let sent = format!("{}\n", json!(["sent", id]));
@@ -696,7 +708,7 @@ impl VideoStreamProvider for Portal {
                 closed.send_replace(true);
             }
         });
-        self.send(json!(["video", id, fps, matrix]))?;
+        self.send(json!(["video", id, fps, matrix, config.max_fps]))?;
         // Only report Running once the encoder delivers a packet.
         routes.clipboard = None;
         routes.pending_video = Some(StreamPipelineEvent::Started {
