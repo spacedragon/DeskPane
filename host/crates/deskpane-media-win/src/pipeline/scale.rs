@@ -106,6 +106,28 @@ impl Resolution {
         self.last_stall = None;
     }
 
+    pub(super) fn output(
+        &mut self,
+        frame: &crate::EncodedVideoFrame,
+        fps: u32,
+        requested_idr: bool,
+    ) {
+        use crate::encode::Recovery;
+        if frame.is_idr && !requested_idr && frame.recovery == Recovery::Normal {
+            // Start a fresh sample window without losing earned headroom.
+            // Budget still charges its bytes and reports any actual stall.
+            if self.half() && self.window.blocked == 0 {
+                self.window = Window::default();
+            } else {
+                self.reset_samples();
+            }
+        } else if frame.is_idr || !matches!(frame.recovery, Recovery::Normal | Recovery::Mark) {
+            self.interrupt();
+        } else {
+            self.delta(frame.annex_b.len(), fps);
+        }
+    }
+
     /// Only ordinary deltas enter the size estimate. Discard the largest
     /// sample per window so a single scene cut cannot justify a resize.
     pub(super) fn delta(&mut self, bytes: usize, fps: u32) {
@@ -1203,6 +1225,110 @@ mod tests {
                 (wait != 0).then_some(wait * 2),
                 "{bytes}, {history}, {stall}"
             );
+        }
+    }
+
+    #[test]
+    fn periodic_idrs_do_not_starve_native_trials_across_gops() {
+        use super::super::{
+            budget::Budget, quality::Quality, RecoveryControl, StreamPipelineEvent,
+        };
+        use crate::encode::Recovery;
+
+        let start = Instant::now();
+        let path = 4_000_000;
+        let ctrl = RecoveryControl::default();
+        ctrl.game_delta_limit
+            .store(100_000, std::sync::atomic::Ordering::Release);
+        let mut missed = Vec::new();
+        for (fps, updates, relapses, gop, wait) in [
+            (30, 30, 3, 300, 900),
+            (60, 59, 2, 36_000, 900),
+            (120, 118, 1, 60_000, 600),
+            (120, 120, 2, 1200, 900),
+            (60, 60, 1, 36_000, 600),
+            (60, 59, 0, 600, 300),
+        ] {
+            let mut c = Resolution::new(true, 3840, 2160);
+            c.native_bits = 19_000 * 8;
+            c.applied(start, 2_000_000);
+            c.relapses = relapses;
+            let mut budget = Budget::new(start, fps, path);
+            let mut quality = Quality::new(path, start);
+            let mut trial = None;
+            for i in 1..=wait * updates + 2 {
+                let at = start + Duration::from_secs_f64(i as f64 / updates as f64);
+                let stalled = c.constrained(&budget, at, false);
+                assert!(!stalled);
+                if c.observe(at, path, NATIVE, false, Some(stalled)) {
+                    trial = Some(i);
+                    break;
+                }
+                if i % gop == 0 {
+                    let idr = crate::EncodedVideoFrame {
+                        recovery: Recovery::Normal,
+                        codec: deskpane_protocol::VideoCodec::Hevc,
+                        is_idr: true,
+                        capture_ts_us: i,
+                        width: 1920,
+                        height: 1080,
+                        annex_b: vec![0; 720_000 / fps as usize],
+                    };
+                    let StreamPipelineEvent::Frame(frame) =
+                        budget.stream_event(at, idr, &ctrl, &mut quality)
+                    else {
+                        panic!("missing periodic IDR");
+                    };
+                    c.output(&frame, fps, false);
+                    assert_eq!(c.window.frames, 0);
+                } else {
+                    let bytes = 5833 * 60 / fps as usize * (85 + i as usize % 31) / 100;
+                    budget.charge(at, bytes);
+                    c.delta(bytes, fps);
+                }
+            }
+            if trial != Some(wait * updates + 1) {
+                missed.push((fps, relapses, gop, trial));
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    fn only_an_unrequested_key_without_debt_preserves_headroom() {
+        use crate::encode::Recovery;
+        let start = Instant::now();
+        for (recovery, forced, bytes) in [
+            (Recovery::Normal, false, 12_000),
+            (Recovery::Normal, true, 12_000),
+            (Recovery::Compact, false, 12_000),
+            (Recovery::Normal, false, 100_000),
+        ] {
+            let mut c = Resolution::new(true, 3840, 2160);
+            c.applied(start, 2_000_000);
+            let at = start + Duration::from_secs(2);
+            let mut budget = super::super::budget::Budget::new(at, 60, NATIVE);
+            assert!(!c.observe(at, NATIVE, NATIVE, false, Some(false)));
+            c.delta(1000, 60);
+            let frame = crate::EncodedVideoFrame {
+                recovery,
+                codec: deskpane_protocol::VideoCodec::Hevc,
+                is_idr: true,
+                capture_ts_us: 0,
+                width: 1920,
+                height: 1080,
+                annex_b: vec![0; bytes],
+            };
+            c.output(&frame, 60, forced);
+            let ordinary = !forced && recovery == Recovery::Normal;
+            assert_eq!(c.recovered_since, ordinary.then_some(at));
+            budget.change(at, 4_000_000);
+            budget.charge_bytes(at, bytes);
+            let stalled = c.constrained(&budget, at + Duration::from_millis(17), false);
+            assert_eq!(stalled, bytes == 100_000);
+            let expected = (ordinary && !stalled).then_some(at);
+            assert_eq!(c.light_since, expected);
+            assert_eq!(c.moderate_since, expected);
         }
     }
 

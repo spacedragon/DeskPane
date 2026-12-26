@@ -1133,6 +1133,8 @@ fn run_windows_display_pipeline<F>(
                     }) {
                         return Ok(());
                     }
+                    // Save the request before confirm() clears pending on delayed output.
+                    let requested_idr = force || key.pending || explicit;
                     for encoded in frames {
                         // A replacement must independently seed the decoder.
                         if !conversion.accept_output(active_chroma, encoded.is_idr)
@@ -1169,11 +1171,7 @@ fn run_windows_display_pipeline<F>(
                                 None => StreamPipelineEvent::Frame(encoded),
                             };
                             if let StreamPipelineEvent::Frame(frame) = &event {
-                                if frame.is_idr || !matches!(frame.recovery, Recovery::Normal | Recovery::Mark) {
-                                    resolution.interrupt();
-                                } else {
-                                    resolution.delta(frame.annex_b.len(), fps);
-                                }
+                                resolution.output(frame, fps, requested_idr);
                                 still.output(frame.capture_ts_us);
                             }
                             local_cut |= matches!(event, StreamPipelineEvent::OversizeDelta { .. });
