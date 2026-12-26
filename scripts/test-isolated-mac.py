@@ -198,6 +198,8 @@ CASES = {
         "a_refused_click_can_be_repeated",
     )},
     **{name: ("deskpane_gpui", IMAGES + "media::connection::" + name, 1) for name in (
+        "desktop_exit_stops_media_and_releases_input_before_display_removal",
+        "immediate_reentry_waits_for_the_same_host_slot",
         "reconnecting_repeats_a_local_close_before_control",
         "automatic_redial_stops_after_one_refusal_in_an_open_window",
         "automatic_redial_backs_off_and_stops_after_four_link_failures",

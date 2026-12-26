@@ -1,4 +1,5 @@
 use deskpane_i18n as tr;
+actions!(deskpane, [QuitApp]);
 mod device;
 mod gamepad;
 mod clipboard_access;
@@ -797,8 +798,7 @@ impl AppController {
                             ctrl.picture_cleanup.retry();
                         }
                         if should_exit {
-                            ctrl.shutdown();
-                            cx.quit();
+                            ctrl.quit(cx);
                         }
                         ctrl.notify_ui(pruned || ctrl.presented_frames != shown, cx);
                     })
@@ -810,7 +810,31 @@ impl AppController {
         })
     }
 
-    pub fn shutdown(&mut self) {
+    /// GPUI notifies observers after removing the window, just before
+    /// checking whether to quit. Take over only while a desktop is draining.
+    pub fn watch_last_window(
+        cx: &App, client: Arc<HostSessionClient>,
+        quit_on_close: impl Fn() -> bool + 'static, quit: impl Fn(&mut App) + Clone + 'static,
+    ) {
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() && quit_on_close() && client.has_pending_shutdown() {
+                cx.set_quit_mode(QuitMode::Explicit);
+                cx.defer(quit.clone());
+            }
+        }).detach();
+    }
+
+    /// GPUI allows only 200 ms in on_app_quit. Let the event loop run
+    /// while the connection finishes, before requesting platform shutdown.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        let finished = self.shutdown();
+        cx.spawn(async move |_, cx| {
+            finished.await;
+            cx.update(|cx| cx.quit());
+        }).detach();
+    }
+
+    pub fn shutdown(&mut self) -> impl Future<Output = ()> + use<> {
         self.preview.clear();
         self.picture_cleanup.retry();
         self.record_active_session_history();
@@ -820,6 +844,7 @@ impl AppController {
         self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
+        self.host_client.wait_for_shutdown()
     }
 
     // MARK: - Queries
@@ -1297,6 +1322,9 @@ impl AppController {
     }
 
     pub fn note_pointer_button(&mut self, pressed: bool) {
+        if pressed {
+            self.clipboard_owner.on_input();
+        }
         if !self.network_video_active() {
             return;
         }
@@ -1315,6 +1343,9 @@ impl AppController {
     }
 
     fn note_key_activity(&mut self, pressed: bool, is_repeat: bool) {
+        if pressed && !is_repeat {
+            self.clipboard_owner.on_input();
+        }
         if !self.network_video_active() {
             return;
         }
@@ -2945,13 +2976,20 @@ impl AppController {
     fn finish_desktop_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
         self.manual_disconnect = true;
         let layout = self.virtual_display_layout();
+        // Media stops need a live link. on_exit clears it, and the gamepad
+        // relay will not get another poll to send its unplug snapshot.
+        self.stop_network_video_stream(reason);
+        if self.host_gamepad {
+            self.host_client.send(WireMessage::v1(MessageBody::Gamepad(
+                deskpane_protocol::GamepadMessage { state: None, video_epoch: None },
+            )));
+        }
         let (cmd, remove) = crate::model::virtual_display::on_exit(
             &mut self.lifecycle,
             reason,
             self.host_virtual_display && self.host_control_enabled,
             self.virtual_display.as_ref(),
         );
-        self.stop_network_video_stream(reason);
         self.host_client.send_batch(self.input_controller.release_all(reason));
         if remove {
             self.host_client.disconnect_after_sending(WireMessage::v1(
@@ -4118,6 +4156,7 @@ impl AppController {
     }
 
     pub fn set_session_window_focused(&mut self, focused: bool) {
+        self.clipboard_owner.window_focus(focused);
         if focused { self.desktop_used = Instant::now(); }
         let msgs = self.input_controller.set_window_focused(focused);
         self.host_client.send_batch(msgs);
