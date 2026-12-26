@@ -830,7 +830,7 @@ fn run_windows_display_pipeline<F>(
                         blocked = budget.blocked(now);
                         plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
                         if !idle && !held && !pressure && !blocked && plan == Recovery::Normal && !restarted {
-                            let next = if encoder.intel_hevc() && quality.rejected() {
+                            let next = if encoder.intel_hevc() {
                                 intel_change.poll(capture.device(), encoder.as_ref(), &mut quality, fps, now)
                                     .map(|next| {
                                         budget.charge_next_key();

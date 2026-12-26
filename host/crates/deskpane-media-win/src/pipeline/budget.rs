@@ -67,7 +67,7 @@ impl Budget {
     }
 
     pub fn blocked(&self, now: Instant) -> bool {
-        self.due > now + (self.period * 3).min(Duration::from_millis(50))
+        self.due > now + (self.period * 3).min(Duration::from_millis(50)).max(self.period)
     }
 
     pub fn record(&mut self, now: Instant, frame: &EncodedVideoFrame) -> Option<u64> {
