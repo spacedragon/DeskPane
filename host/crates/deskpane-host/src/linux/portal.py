@@ -102,12 +102,64 @@ class Portal:
             self.bus.call_sync(BUS, ROOT, REGISTRY, 'Register', V('(sa{sv})', (APP, {})),
                                None, Gio.DBusCallFlags.NONE, 3000, None)
             trace('identity', 'registered')
+            return True
         except GLib.Error:
             trace('identity', 'unavailable')
+            return False
 
-    def __init__(self, allow_input, resume=False, token=None):
+    def require_permission(self):
+        kde = self.bus.call_sync(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+            'NameHasOwner', V('(s)', ('org.freedesktop.impl.portal.desktop.kde',)),
+            None, Gio.DBusCallFlags.NONE, 2000, None)
+        if not kde.unpack()[0]:
+            raise PermissionError('KDE portal unavailable')
+        store = 'org.freedesktop.impl.portal.PermissionStore'
+        reply = self.bus.call_sync(
+            store, '/' + store.replace('.', '/'), store, 'Lookup',
+            V('(ss)', ('kde-authorized', 'remote-desktop')),
+            GLib.VariantType.new('(a{sas}v)'), Gio.DBusCallFlags.NONE, 2000, None)
+        if reply.unpack()[0].get(APP) != ['yes']:
+            raise PermissionError('sharing permission missing')
+
+    def permission_changed(self, bus, sender, path, interface, signal, params):
+        table, entry, deleted, _, permissions = params.unpack()
+        if table == 'kde-authorized' and entry == 'remote-desktop':
+            if deleted or permissions.get(APP) != ['yes']:
+                self.closed()
+
+    def watch_layout(self):
+        # KWin can keep streaming a rectangle at the old coordinates. Stop
+        # before accepting input against a different monitor arrangement.
+        try:
+            gi.require_version('Gdk', '3.0')
+            from gi.repository import Gdk
+            self.display = Gdk.Display.get_default()
+            if not self.display:
+                return
+            self.display.connect('monitor-added', self.closed)
+            self.display.connect('monitor-removed', self.closed)
+            self.monitors = [self.display.get_monitor(i)
+                             for i in range(self.display.get_n_monitors())]
+            for monitor in self.monitors:
+                monitor.connect('notify::geometry', self.closed)
+                monitor.connect('notify::scale-factor', self.closed)
+        except (ImportError, ValueError, AttributeError):
+            trace('layout', 'unavailable')
+
+    def __init__(self, allow_input, resume=False, token=None, system=False):
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        self.identify()
+        registered = self.identify()
+        if system:
+            if not registered:
+                raise PermissionError('unregistered application')
+            self.ready = False
+            store = 'org.freedesktop.impl.portal.PermissionStore'
+            self.bus.signal_subscribe(store, store, 'Changed', '/' + store.replace('.', '/'),
+                                      'kde-authorized', Gio.DBusSignalFlags.NONE,
+                                      self.permission_changed)
+            self.require_permission()
+            self.watch_layout()
         self.interface = REMOTE if allow_input else CAST
         self.path = self.request(self.interface, 'CreateSession', '', (), {
             'session_handle_token': V('s', 'dp' + secrets.token_hex(12)),
@@ -130,6 +182,8 @@ class Portal:
             'types': V('u', 1), 'multiple': V('b', False), 'cursor_mode': V('u', 2),
             **({} if allow_input else options),
         })
+        if system:
+            self.require_permission()
         result = self.request(self.interface, 'Start', 'os', (self.path, ''), {})
         streams = result.lookup_value('streams', None)
         if streams is None:
@@ -577,7 +631,7 @@ def startup():
         failure = 'request'
         resume = 'resume' in sys.argv
         token = json.loads(sys.stdin.buffer.readline(32768)) if resume else None
-        portal = None if synthetic else Portal('input' in sys.argv, resume, token)
+        portal = None if synthetic else Portal('input' in sys.argv, resume, token, system='system' in sys.argv)
         failure = 'stream'
         return Media(portal, audio)
     except (RequestEnded, InvalidStream) as exc:

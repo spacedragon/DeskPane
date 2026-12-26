@@ -7,6 +7,13 @@ use crate::local::{SharingSetup, SystemSharing};
 use crate::session::paired;
 use deskpane_i18n as tr;
 use deskpane_protocol::{Hello, SessionRequest};
+use std::fs::{self, File};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+const FAILED: &str = "deskpane:system_sharing_failed";
+const REQUIRED: &str = "deskpane:system_sharing_required";
+const INTERRUPTED: &str = "deskpane:sharing_incomplete";
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// No dialog is expected any more, so the desktop is there soon or never.
@@ -14,9 +21,13 @@ const LIMIT: Duration = Duration::from_secs(12);
 
 pub(crate) struct Sharing {
     unavailable: Option<SharingSetup>,
-    kde: Arc<Mutex<Option<always::Answer>>>,
+    kde: Mutex<Option<Result<always::Answer, &'static str>>>,
+    // All profiles under a login use the same KDE application permission.
+    pub(super) directory: Option<PathBuf>,
+    #[cfg(test)]
+    _sandbox: tempfile::TempDir,
     /// One question to KDE at a time, so that no answer is outdated.
-    turn: Arc<tokio::sync::Mutex<()>>,
+    turn: tokio::sync::Mutex<()>,
     /// A device asked for the desktop before it was set up.
     wanted: AtomicBool,
     /// KDE allows it, but the last attempt did not work.
@@ -38,10 +49,21 @@ pub(crate) struct Sharing {
 
 impl Sharing {
     pub(super) fn new(unavailable: Option<SharingSetup>) -> Self {
+        #[cfg(test)]
+        let sandbox = tempfile::tempdir().unwrap();
         Self {
+            #[cfg(not(test))]
+            directory: std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".local/state/deskpane")),
+            #[cfg(test)]
+            directory: Some(sandbox.path().to_path_buf()),
+            #[cfg(test)]
+            _sandbox: sandbox,
             unavailable,
-            kde: Arc::default(),
-            turn: Arc::default(),
+            kde: Mutex::default(),
+            turn: Default::default(),
             wanted: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             busy: AtomicBool::new(false),
@@ -64,41 +86,114 @@ impl Sharing {
         (self.ask)(action)
     }
 
-    /// Reads or changes KDE's permission and remembers the answer. The caller
-    /// holds the turn.
-    async fn ask_kde(&self, action: &str) -> Result<always::Answer, String> {
-        let answer = always::run(self.command(action)).await?;
-        *self.kde.lock().unwrap() = Some(answer);
-        Ok(answer)
+    pub(super) fn lock(&self, write: bool) -> Result<File, &'static str> {
+        let dir = self.directory.as_ref().ok_or(INTERRUPTED)?;
+        fs::create_dir_all(dir).map_err(|_| INTERRUPTED)?;
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join("sharing.lock"))
+            .map_err(|_| INTERRUPTED)?;
+        if write {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }
+        .map_err(|_| "deskpane:sharing_busy_elsewhere")?;
+        Ok(file)
     }
 
-    /// Finds out whether it was set up before.
-    pub(super) fn look(&self) {
+    fn marker(&self) -> Result<PathBuf, &'static str> {
+        Ok(self
+            .directory
+            .as_ref()
+            .ok_or(INTERRUPTED)?
+            .join("sharing.incomplete"))
+    }
+
+    async fn ask_kde(&self, action: &str) -> Result<always::Answer, &'static str> {
+        let answer = always::run(self.command(action)).await;
+        *self.kde.lock().unwrap() = Some(answer);
+        answer
+    }
+
+    async fn permission(&self) -> Result<(), &'static str> {
+        let answer = self.ask_kde("status").await?;
+        match answer.identity {
+            always::Identity::Unsupported => return Err("deskpane:sharing_old_portal"),
+            always::Identity::Refused => return Err("deskpane:sharing_identity_error"),
+            always::Identity::Unknown => return Err("deskpane:sharing_portal_error"),
+            always::Identity::Registered => (),
+        }
+        if self.marker()?.try_exists().map_err(|_| INTERRUPTED)? {
+            return Err(INTERRUPTED);
+        }
+        if !answer.allowed {
+            return Err(REQUIRED);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn refresh(&self) {
+        let _turn = self.turn.lock().await;
+        let result = self.permission().await;
+        if let Err(reason) = result {
+            self.stop(None);
+            if reason != REQUIRED {
+                *self.kde.lock().unwrap() = Some(Err(reason));
+            }
+        }
+    }
+
+    pub(super) fn look(self: &Arc<Self>) {
         if self.unavailable.is_some() {
             return;
         }
-        let (command, kde, turn) = (self.command("status"), self.kde.clone(), self.turn.clone());
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let _turn = turn.lock().await;
-            if let Ok(answer) = always::run(command).await {
-                *kde.lock().unwrap() = Some(answer);
+            while let Some(sharing) = weak.upgrade() {
+                sharing.refresh().await;
+                drop(sharing);
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
         });
     }
 
     pub(super) fn status(&self) -> SystemSharing {
-        let setup = self.unavailable.unwrap_or_else(|| match *self.kde.lock().unwrap() {
-            None => SharingSetup::Unknown,
-            Some(answer) if answer.allowed => SharingSetup::Done,
-            Some(always::Answer { identity: always::Identity::Unsupported, .. }) => SharingSetup::OldPortal,
-            Some(_) => SharingSetup::Missing,
-        });
+        let mut problem = self.problem.lock().unwrap().clone();
+        let failed = self.failed.load(Relaxed);
+        let setup = self
+            .unavailable
+            .unwrap_or_else(|| match *self.kde.lock().unwrap() {
+                None => SharingSetup::Unknown,
+                Some(Err("deskpane:sharing_old_portal"))
+                | Some(Ok(always::Answer {
+                    identity: always::Identity::Unsupported,
+                    ..
+                })) => SharingSetup::OldPortal,
+                Some(Err(reason)) => {
+                    problem.get_or_insert_with(|| tr::peer_message(reason).into());
+                    SharingSetup::Missing
+                }
+                Some(Ok(answer))
+                    if answer.allowed
+                        && answer.identity == always::Identity::Registered
+                        && !failed
+                        && !self.busy.load(Relaxed) =>
+                {
+                    SharingSetup::Done
+                }
+                Some(_) => SharingSetup::Missing,
+            });
         SystemSharing {
             setup,
             wanted: self.wanted.load(Relaxed),
-            failed: self.failed.load(Relaxed),
+            failed,
             busy: self.busy.load(Relaxed),
-            problem: self.problem.lock().unwrap().clone(),
+            problem,
         }
     }
 
@@ -108,7 +203,10 @@ impl Sharing {
 
     pub(super) fn stop(&self, client: Option<&str>) {
         let mut active = self.active.lock().unwrap();
-        if active.as_ref().is_some_and(|p| client.is_none_or(|id| p.client == id)) {
+        if active
+            .as_ref()
+            .is_some_and(|p| client.is_none_or(|id| p.client == id))
+        {
             active.take().unwrap().close();
         }
     }
@@ -125,15 +223,18 @@ impl Sharing {
         let mut command = helper();
         #[cfg(test)]
         let mut command = (self.helper)();
-        command.arg("input");
-        #[cfg(not(test))]
-        let portal = tokio::time::timeout(LIMIT, Portal::start(command, client, true, false))
-            .await
-            .map_err(|_| "portal_handshake_timeout")??;
+        command.args(["input", "system"]);
+        let consent = if client == "setup" {
+            Consent::Probe
+        } else {
+            Consent::Once
+        };
+        let (portal, _) =
+            tokio::time::timeout(LIMIT, Portal::launch(command, client, true, false, consent))
+                .await
+                .map_err(|_| "portal_handshake_timeout")??;
         #[cfg(test)]
-        let mut portal = tokio::time::timeout(LIMIT, Portal::start(command, client, true, false))
-            .await
-            .map_err(|_| "portal_handshake_timeout")??;
+        let mut portal = portal;
         #[cfg(test)]
         if self.accept_synthetic_input {
             portal.input = true;
@@ -153,7 +254,9 @@ impl Sharing {
             Some("deskpane:system_sharing_unsupported")
         } else if !over_iroh {
             Some("deskpane:system_sharing_connection_code")
-        } else if hello.session != Some(SessionRequest::Desktop) || !hello.capabilities.video_stream {
+        } else if !matches!(hello.session, None | Some(SessionRequest::Desktop))
+            || !hello.capabilities.video_stream
+        {
             Some("deskpane:network_video_required")
         } else {
             None
@@ -161,13 +264,13 @@ impl Sharing {
     }
 
     /// Opens the desktop for a paired device. The caller holds the desktop
-    /// slot. Never causes a dialog: KDE is asked first whether it needs one.
+    /// slot. Automatic reconnects have no explicit session, so both paths
+    /// must verify permission before asking the portal to start.
     pub(crate) async fn request(
         &self,
         runtime: &HostRuntime,
         hello: &Hello,
     ) -> Result<Arc<Portal>, &'static str> {
-        const FAILED: &str = "deskpane:system_sharing_failed";
         let may = |state: &mut HostState| {
             if !state.control_enabled {
                 Err("host_paused")
@@ -178,19 +281,31 @@ impl Sharing {
         let mut changed = self.changed.subscribe();
         may(&mut *runtime.state.lock().await)?;
         let opened = async {
-            let _turn = self.turn.lock().await;
-            match self.ask_kde("status").await {
-                Ok(answer) if answer.allowed => (),
-                Ok(_) => {
-                    self.wanted.store(true, Relaxed);
-                    return Err("deskpane:system_sharing_required");
-                }
-                Err(_) => return Err(FAILED),
+            let turn = self.turn.lock().await;
+            let lock = self.lock(false)?;
+            if self.failed.load(Relaxed) {
+                return Err(FAILED);
             }
-            self.open(&hello.client_id).await.map_err(|e| {
+            if let Err(reason) = self.permission().await {
+                if reason == REQUIRED {
+                    self.wanted.store(true, Relaxed);
+                } else {
+                    *self.kde.lock().unwrap() = Some(Err(reason));
+                }
+                return Err(reason);
+            }
+            let portal = self.open(&hello.client_id).await.map_err(|e| {
                 tracing::warn!("the desktop could not be shared: {e}");
-                FAILED
-            })
+                let why = open_error(&e);
+                self.failed.store(true, Relaxed);
+                *self.problem.lock().unwrap() = Some(tr::peer_message(why).into());
+                why
+            })?;
+            if let Err(reason) = self.permission().await {
+                portal.close();
+                return Err(reason);
+            }
+            Ok((portal, turn, lock))
         };
         tokio::pin!(opened);
         let portal = loop {
@@ -200,13 +315,12 @@ impl Sharing {
                 result = &mut opened => break result,
             }
         };
-        if matches!(portal, Err(FAILED)) {
-            self.failed.store(true, Relaxed);
-        }
-        let portal = portal?;
+        let (portal, _turn, _lock) = portal?;
         let mut state = runtime.state.lock().await;
         // Another process may have changed something meanwhile.
-        let current = runtime.refresh_state(&mut state).map_err(|_| "deskpane:revoked");
+        let current = runtime
+            .refresh_state(&mut state)
+            .map_err(|_| "deskpane:revoked");
         if let Err(reason) = current.and_then(|()| may(&mut state)) {
             portal.close();
             return Err(reason);
@@ -218,58 +332,111 @@ impl Sharing {
         Ok(portal)
     }
 
-    pub(super) async fn set_up(&self) -> Result<(), String> {
+    async fn change(&self, grant: bool) -> Result<(), String> {
         let _turn = self.turn.lock().await;
+        let message = |id: &'static str| tr::peer_message(id).to_owned();
+        let _lock = self.lock(true).map_err(message)?;
+        let marker = self.marker().map_err(message)?;
+        // The marker must outlive the process if it exits during any write or probe.
+        let directory = File::open(marker.parent().unwrap()).map_err(|_| message(INTERRUPTED))?;
+        File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&marker)
+            .and_then(|f| f.sync_all())
+            .and_then(|()| directory.sync_all())
+            .map_err(|_| message(INTERRUPTED))?;
+        self.stop(None);
         #[cfg(not(test))]
         always::provide_identity();
-        // Again from the start, in case something about it was wrong.
-        self.ask_kde("deny").await?;
-        let answer = self.ask_kde("allow").await?;
-        if !answer.allowed {
-            return Err(match answer.identity {
-                always::Identity::Refused => always::entry_problem(),
-                always::Identity::Unsupported => tr::sharing_old_portal().into(),
-                _ => tr::kde_permission_failed().into(),
-            });
-        }
-        // Only a desktop that really opens counts as set up. This must not wait
-        // until somebody needs it from far away.
-        if let Err(e) = self.open("setup").await.map(|portal| portal.close()) {
-            tracing::warn!("system sharing does not work: {e}");
-            let _ = self.ask_kde("deny").await;
-            return Err(match e.as_str() {
-                // Python ends without a packet if it cannot import GI.
-                "portal_media_preflight_failed"
-                | "portal_helper_spawn_failed"
-                | "portal_helper_no_packet" => tr::sharing_components(),
-                _ => tr::sharing_setup_failed(),
+        let result = async {
+            self.ask_kde("deny").await.map_err(message)?;
+            if !grant {
+                return Ok(());
             }
-            .into());
+            let answer = self.ask_kde("allow").await.map_err(message)?;
+            match answer.identity {
+                always::Identity::Registered if answer.allowed => (),
+                always::Identity::Refused => return Err(always::entry_problem()),
+                always::Identity::Unsupported => return Err(tr::sharing_old_portal().into()),
+                _ => return Err(tr::kde_permission_failed().into()),
+            }
+            self.open("setup")
+                .await
+                .map_err(|e| message(open_error(&e)))?
+                .close();
+            Ok(())
         }
+        .await;
+        if let Err(reason) = result {
+            if grant && self.ask_kde("deny").await.is_err() {
+                return Err(message(INTERRUPTED));
+            }
+            return Err(reason);
+        }
+        fs::remove_file(marker)
+            .and_then(|()| directory.sync_all())
+            .map_err(|_| message(INTERRUPTED))?;
         self.failed.store(false, Relaxed);
         self.wanted.store(false, Relaxed);
         Ok(())
     }
+
+    pub(super) async fn set_up(&self) -> Result<(), String> {
+        self.change(true).await
+    }
+}
+
+fn open_error(e: &str) -> &'static str {
+    match e {
+        "portal_media_preflight_failed"
+        | "portal_helper_spawn_failed"
+        | "portal_helper_no_packet" => "deskpane:sharing_components",
+        "portal_handshake_timeout" | "portal_no_frame" => "deskpane:sharing_no_frame",
+        "portal_input_missing" => "deskpane:sharing_setup_failed",
+        _ => FAILED,
+    }
 }
 
 impl HostRuntime {
-    /// Local user only. Lets KDE share this desktop with paired devices without
-    /// asking, now and after a restart. Doing it again starts over. Returns at
-    /// once, the status tells how it goes.
     pub(crate) async fn set_up_system_sharing(self: Arc<Self>) -> Result<(), String> {
-        let sharing = self.system_sharing.as_ref().filter(|s| s.unavailable.is_none());
+        self.change_sharing(true).await
+    }
+
+    pub(crate) async fn change_sharing(self: Arc<Self>, grant: bool) -> Result<(), String> {
+        let sharing = self
+            .system_sharing
+            .as_ref()
+            .filter(|s| s.unavailable.is_none());
         let sharing = sharing.ok_or(tr::sharing_setup_failed())?;
         if sharing.busy.swap(true, Relaxed) {
             return Ok(());
         }
         *sharing.problem.lock().unwrap() = None;
-        {
+        let mut changed = {
             let _state = self.state.lock().await;
             sharing.withdraw(None);
-        }
+            sharing.changed.subscribe()
+        };
         tokio::spawn(async move {
             let sharing = self.system_sharing.as_ref().unwrap();
-            let problem = sharing.set_up().await.err();
+            let change = async {
+                if grant {
+                    sharing.set_up().await
+                } else {
+                    sharing.change(false).await
+                }
+            };
+            let problem = tokio::select! {
+                biased;
+                _ = changed.changed(), if grant => Some(tr::sharing_incomplete().into()),
+                result = change => result.err(),
+            };
+            if problem.is_some() {
+                sharing.failed.store(true, Relaxed);
+            }
             *sharing.problem.lock().unwrap() = problem;
             sharing.busy.store(false, Relaxed);
         });

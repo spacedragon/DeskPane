@@ -607,6 +607,22 @@ fn desktop_hello(id: &str) -> Hello {
 
 fn fake_portal_with_input() -> Command {
     let mut cmd = Command::new("/usr/bin/python3");
+    cmd.args(["-I", "-c", r#"
+import json, struct, sys
+def send(kind, generation, data):
+    sys.stdout.buffer.write(struct.pack('!cII', kind, generation, len(data)) + data)
+    sys.stdout.buffer.flush()
+send(b'H', 0, b'[320,200,320,200,true]')
+for line in sys.stdin.buffer:
+    action = json.loads(line)
+    if action[0] == 'video':
+        send(b'I', action[1], b'frame')
+"#]);
+    cmd
+}
+
+fn fake_portal_no_frames() -> Command {
+    let mut cmd = Command::new("/usr/bin/python3");
     cmd.args([
         "-I",
         "-c",
@@ -645,6 +661,87 @@ fn fake_kde_json(json: &'static str) -> Command {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", &format!("printf '%s' '{json}'")]);
     cmd
+}
+
+#[tokio::test]
+async fn stale_permission_and_missing_portal_never_start_a_desktop() {
+    let id = "iroh:system-unit";
+    let (_dir, rt) = fixture(id);
+    let mut hello = desktop_hello(id);
+    hello.session = None;
+    let mut sharing = Sharing::new(None);
+    sharing.helper = || panic!("must not open a session");
+    sharing.ask = |_| fake_kde_json(r#"{"identity":"refused","allowed":true}"#);
+    assert!(sharing.request(&rt, &hello).await.is_err());
+    assert_ne!(sharing.status().setup, SharingSetup::Done);
+    sharing.ask = |_| fake_kde_json(r#"{"identity":"unsupported","allowed":true}"#);
+    assert_eq!(sharing.request(&rt, &hello).await.err(), Some("deskpane:sharing_old_portal"));
+    sharing.ask = |_| Command::new("/nonexistent");
+    sharing.refresh().await;
+    assert_ne!(sharing.status().setup, SharingSetup::Unknown);
+    assert!(sharing.status().problem.is_some());
+    assert_eq!(sharing.request(&rt, &hello).await.err(), Some("deskpane:sharing_components"));
+}
+
+#[tokio::test]
+async fn a_missing_service_and_a_timeout_leave_retryable_statuses() {
+    let mut sharing = Sharing::new(None);
+    for (exit, message) in [
+        (1, deskpane_i18n::sharing_components()),
+        (2, deskpane_i18n::sharing_portal_error()),
+        (3, deskpane_i18n::sharing_timeout()),
+    ] {
+        sharing.ask = match exit {
+            1 => |_| { let mut c = Command::new("/bin/sh"); c.args(["-c", "exit 1"]); c },
+            2 => |_| { let mut c = Command::new("/bin/sh"); c.args(["-c", "exit 2"]); c },
+            _ => |_| { let mut c = Command::new("/bin/sh"); c.args(["-c", "exit 3"]); c },
+        };
+        sharing.refresh().await;
+        let status = sharing.status();
+        assert_eq!(status.setup, SharingSetup::Missing);
+        assert_eq!(status.problem.as_deref(), Some(message));
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_setup_cannot_reuse_permission_or_race_a_second_setup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let mut sharing = Sharing::new(None);
+    sharing.ask = |action| {
+        let n = CALLS.fetch_add(1, Ordering::SeqCst);
+        match (n, action) {
+            (0, "deny") => fake_kde_json(r#"{"identity":"registered","allowed":false}"#),
+            (1, "allow") | (2, "deny") => Command::new("/nonexistent"),
+            _ => panic!("unexpected call"),
+        }
+    };
+    assert!(sharing.set_up().await.is_err());
+    assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+    let mut other = Sharing::new(None);
+    other.directory = sharing.directory.clone();
+    other.ask = |_| fake_kde_json(r#"{"identity":"registered","allowed":true}"#);
+    other.helper = || panic!("must not reuse the old permission");
+    other.refresh().await;
+    assert_ne!(other.status().setup, SharingSetup::Done);
+    let (_dir, rt) = fixture("iroh:system-unit");
+    assert!(other.request(&rt, &desktop_hello("iroh:system-unit")).await.is_err());
+    let _guard = sharing.lock(true).unwrap();
+    other.ask = |_| panic!("concurrent writes");
+    assert!(other.set_up().await.is_err());
+}
+
+#[tokio::test]
+async fn a_handshake_without_frames_does_not_complete_setup() {
+    let mut sharing = Sharing::new(None);
+    sharing.ask = |action| fake_kde_json(if action == "deny" {
+        r#"{"identity":"registered","allowed":false}"#
+    } else {
+        r#"{"identity":"registered","allowed":true}"#
+    });
+    sharing.helper = fake_portal_no_frames;
+    assert_eq!(sharing.set_up().await.unwrap_err(), deskpane_i18n::sharing_no_frame());
+    assert_ne!(sharing.status().setup, SharingSetup::Done);
 }
 
 #[tokio::test]
@@ -689,10 +786,8 @@ async fn system_sharing_lifecycle_refusals_and_setup() {
     );
     let mut no_desktop = hello.clone();
     no_desktop.session = None;
-    assert_eq!(
-        sharing.refusal(&no_desktop, true),
-        Some("deskpane:network_video_required")
-    );
+    // Automatic reconnects have video but deliberately omit explicit consent.
+    assert_eq!(sharing.refusal(&no_desktop, true), None);
     assert_eq!(sharing.refusal(&hello, true), None);
 
     // Missing KDE permission sets `wanted` and never spawns the portal helper.
@@ -701,7 +796,7 @@ async fn system_sharing_lifecycle_refusals_and_setup() {
     let (_dir, mut rt) = fixture(id);
     sharing.ask = kde_stateful;
     sharing.helper = || Command::new("/nonexistent");
-    rt.system_sharing = Some(sharing);
+    rt.system_sharing = Some(sharing.into());
     let rt = Arc::new(rt);
     assert_eq!(
         rt.system_sharing
@@ -749,7 +844,7 @@ async fn system_sharing_lifecycle_refusals_and_setup() {
     let mut sharing = Sharing::new(None);
     sharing.ask = kde_stateful;
     sharing.helper = fake_portal_with_input;
-    rt.system_sharing = Some(sharing);
+    rt.system_sharing = Some(sharing.into());
     let rt = Arc::new(rt);
     KDE_ALLOWED.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -808,7 +903,7 @@ async fn system_sharing_lifecycle_refusals_and_setup() {
 
     // Unavailable desktop rejects set_up_system_sharing immediately.
     let (_dir, mut rt_x11) = fixture(id);
-    rt_x11.system_sharing = Some(Sharing::new(Some(SharingSetup::X11)));
+    rt_x11.system_sharing = Some(Arc::new(Sharing::new(Some(SharingSetup::X11))));
     assert!(Arc::new(rt_x11).set_up_system_sharing().await.is_err());
 
     // Helper failure when KDE allows it marks `failed`.
@@ -816,7 +911,7 @@ async fn system_sharing_lifecycle_refusals_and_setup() {
     let mut sharing = Sharing::new(None);
     sharing.ask = |_| fake_kde_json(r#"{"identity":"registered","allowed":true}"#);
     sharing.helper = fake_portal_preflight_failed;
-    rt_fail.system_sharing = Some(sharing);
+    rt_fail.system_sharing = Some(sharing.into());
     let rt_fail = Arc::new(rt_fail);
     assert_eq!(
         rt_fail
@@ -826,9 +921,11 @@ async fn system_sharing_lifecycle_refusals_and_setup() {
             .request(&rt_fail, &hello)
             .await
             .err(),
-        Some("deskpane:system_sharing_failed")
+        Some("deskpane:sharing_components")
     );
     assert!(rt_fail.sharing_status().unwrap().failed);
+    assert_eq!(rt_fail.system_sharing.as_ref().unwrap().request(&rt_fail, &hello).await.err(),
+               Some("deskpane:system_sharing_failed"));
 }
 
 #[tokio::test]
@@ -858,7 +955,7 @@ async fn system_sharing_refusal_messages_are_plain_english_for_older_clients() {
     let (_dir, mut rt) = fixture(&id);
     let mut sharing = Sharing::new(None);
     sharing.ask = |_| fake_kde_json(r#"{"identity":"registered","allowed":false}"#);
-    rt.system_sharing = Some(sharing);
+    rt.system_sharing = Some(sharing.into());
     let rt = Arc::new(rt);
     let server = host.clone();
     let runtime = rt.clone();
@@ -902,7 +999,7 @@ async fn system_sharing_refusal_messages_are_plain_english_for_older_clients() {
 
     // 2. Over plain TLS (address-paired) -> connection code required message.
     let (_dir, mut rt_tls) = fixture("tls-device");
-    rt_tls.system_sharing = Some(Sharing::new(None));
+    rt_tls.system_sharing = Some(Arc::new(Sharing::new(None)));
     let (a, b) = tokio::io::duplex(4096);
     let runtime = Arc::new(rt_tls);
     let tls_task = tokio::spawn(async move {
@@ -927,7 +1024,7 @@ async fn system_sharing_refusal_messages_are_plain_english_for_older_clients() {
 
     // 3. Unsupported desktop -> plain English unsupported message.
     let (_dir, mut rt_unsup) = fixture("tls-device");
-    rt_unsup.system_sharing = Some(Sharing::new(Some(SharingSetup::GamingMode)));
+    rt_unsup.system_sharing = Some(Arc::new(Sharing::new(Some(SharingSetup::GamingMode))));
     let (a, b) = tokio::io::duplex(4096);
     let runtime = Arc::new(rt_unsup);
     let unsup_task = tokio::spawn(async move {
@@ -999,7 +1096,7 @@ async fn system_sharing_turns() {
         cmd
     };
     sharing.accept_synthetic_input = true;
-    rt.system_sharing = Some(sharing);
+    rt.system_sharing = Some(sharing.into());
     let rt = Arc::new(rt);
     let addr = deskpane_iroh::EndpointAddr::new(host.id()).with_ip_addr(
         host.bound_sockets()
@@ -1116,11 +1213,13 @@ async fn isolated_kde_consent() {
     let host = || {
         let state = store().load_state().unwrap();
         let mut rt = HostRuntime::new(store(), state, create_default_backend(false), false, None);
-        rt.enable_system_sharing();
-        let sharing = rt.system_sharing.as_mut().unwrap();
+        let mut sharing = Sharing::new(None);
+        sharing.directory = Some(home.join(".local/state/deskpane"));
         sharing.helper = helper;
         sharing.ask = always::command;
+        let sharing = Arc::new(sharing);
         sharing.look();
+        rt.system_sharing = Some(sharing);
         Arc::new(rt)
     };
     let wait_known = |rt: Arc<HostRuntime>| async move {
@@ -1190,10 +1289,19 @@ async fn isolated_kde_consent() {
         .await
         .expect("second device after restart failed");
 
-    // Revoking KDE's permission stops sharing until the user sets it up again.
+    // Revoke while sharing. No reconnect or new Host is needed to notice.
+    let live = host();
+    let active = live.system_sharing.as_ref().unwrap()
+        .request(&live, &desktop_hello(id1)).await.unwrap();
+    assert!(active.live());
     let denied = always::run(always::command("deny")).await.unwrap();
     assert!(!denied.allowed);
-    let after_revoke = host();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while active.live() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("revocation did not end the active share");
+    let after_revoke = live;
     assert_eq!(
         wait_known(after_revoke.clone()).await.setup,
         SharingSetup::Missing

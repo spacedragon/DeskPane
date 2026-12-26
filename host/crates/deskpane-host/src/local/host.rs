@@ -260,6 +260,10 @@ impl LocalHost {
             Request::SetUpSharing {} => {
                 rt.clone().set_up_system_sharing().await.map_err(io::Error::other)?
             }
+            #[cfg(target_os = "linux")]
+            Request::RevokeSharing {} => {
+                rt.clone().change_sharing(false).await.map_err(io::Error::other)?
+            }
             Request::Status {} | Request::TrayStatus {} => (),
             _ => return Err(denied()),
         }

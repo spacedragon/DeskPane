@@ -683,9 +683,13 @@ impl LocalHostPanel {
             .as_ref()
             .filter(|msg| setup != SharingSetup::OldPortal || msg.as_str() != tr::sharing_old_portal())
             .cloned();
-        let button = setup.supported().then(|| {
+        let retry = setup == SharingSetup::OldPortal || problem.is_some();
+        let revoke = setup == SharingSetup::Done || sharing.failed || retry;
+        let button = (setup.supported() || retry).then(|| {
             let mut btn = Button::new("local-setup-sharing")
-                .label(if setup == SharingSetup::Done {
+                .label(if retry {
+                    tr::retry()
+                } else if setup == SharingSetup::Done {
                     tr::system_sharing_set_up_again()
                 } else {
                     tr::system_sharing_set_up()
@@ -786,7 +790,18 @@ impl LocalHostPanel {
                     .text_color(rgb(tokens::DANGER_FG))
                     .child(text)
             }))
-            .children(button.map(|btn| div().flex().child(btn)))
+            .children(button.map(|btn| {
+                div().flex().gap(px(8.)).child(btn).when(revoke, |row| {
+                    row.child(Button::new("local-revoke-sharing")
+                        .label(tr::sharing_revoke())
+                        .small()
+                        .outline()
+                        .disabled(self.busy || sharing.busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run(Action::plain(|_| Request::RevokeSharing {}), cx)
+                        })))
+                })
+            }))
     }
 
     fn render_pairing(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {

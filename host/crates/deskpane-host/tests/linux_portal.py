@@ -144,7 +144,7 @@ def check_always(permissions, offer):
                           ('org.freedesktop.DBus.Error.UnknownMethod', 'unsupported')]:
         permissions[entry][APP] = ['yes']
         offer(error)
-        assert run('status') == {'identity': reason, 'allowed': True}
+        assert run('status') == {'identity': reason, 'allowed': False}
         assert run('deny') == {'identity': reason, 'allowed': False}
         assert run('allow') == {'identity': reason, 'allowed': False}
         assert permissions == {entry: others}
@@ -268,7 +268,38 @@ def check(home):
             assert all('restore_token' not in args[-1] and 'persist_mode' not in args[-1]
                        for name, args in calls if name.startswith('Select'))
             versions[interface] += 1
-        # Portals without the registry or the desktop entry still share.
+        # An application request must fail closed even if the status lookup
+        # on another connection previously succeeded.
+        entry = ('kde-authorized', 'remote-desktop')
+        permissions[entry] = {APP: ['yes']}
+        def blocked():
+            calls.clear()
+            try:
+                Portal(True, system=True)
+                raise AssertionError('started without a registered and authorized identity')
+            except PermissionError:
+                assert not any(name == 'Start' for name, _ in calls)
+
+        blocked()  # No KDE backend owns the bus name.
+        assert not calls
+        assert bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                             'RequestName', V('(su)', ('org.freedesktop.impl.portal.desktop.kde', 4)),
+                             None, Gio.DBusCallFlags.NONE, 2000, None).unpack() == (1,)
+        registry = 'org.freedesktop.portal.Error.InvalidArgument'
+        blocked()
+        assert not calls
+        registry = None
+        select = Portal.request
+        def revoke(self, interface, method, *args):
+            result = select(self, interface, method, *args)
+            if method == 'SelectSources':
+                permissions[entry].clear()
+            return result
+        with patch.object(Portal, 'request', revoke):
+            blocked()
+            assert calls[-1][0] == 'SelectSources'
+        permissions.clear()
+        # CLI sessions may still use an interactive portal without a registry.
         registry = 'org.freedesktop.DBus.Error.UnknownMethod'
         assert Portal(True).input
         registry = None

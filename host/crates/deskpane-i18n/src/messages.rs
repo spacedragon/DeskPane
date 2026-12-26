@@ -3089,13 +3089,41 @@ message!(system_sharing_unsupported_status,
     "不支持",
     "不支援");
 message!(system_sharing_missing_detail,
-    "Allow KDE to share this desktop with paired devices without asking again. Set it up once for this computer.",
-    "允许 KDE 向已配对设备共享此桌面，不再每次弹窗确认。本机只需设置一次。",
-    "允許 KDE 向已配對裝置分享此桌面，不再每次彈出視窗確認。本機只需設定一次。");
+    "Allow paired devices to see and control all screens without another prompt. This applies to all DeskPane profiles in this KDE account.",
+    "允许已配对设备直接查看和控制所有屏幕，不再弹窗确认。此 KDE 账户的所有 DeskPane 配置共用授权。",
+    "允許已配對裝置直接檢視和控制所有螢幕，不再彈出視窗確認。此 KDE 帳號的所有 DeskPane 設定共用授權。");
 message!(system_sharing_done_detail,
-    "Paired devices can view and control this desktop without a prompt. You can revoke this permission in KDE System Settings.",
-    "已配对设备可直接查看和控制此桌面，不再弹窗确认。你随时可以在 KDE 系统设置中撤销此权限。",
-    "已配對裝置可直接檢視和控制此桌面，不再彈出視窗確認。你隨時可以在 KDE 系統設定中撤銷此權限。");
+    "Paired devices can see and control this desktop, including all screens. Reconnect if the display layout changes.",
+    "已配对设备可直接查看和控制桌面，包括所有屏幕。显示布局变化后请重新连接。",
+    "已配對裝置可直接檢視和控制桌面，包括所有螢幕。顯示配置變更後請重新連線。");
+message!(sharing_revoke,
+    "Revoke access",
+    "撤销授权",
+    "撤銷授權");
+message!(sharing_incomplete,
+    "Sharing setup was interrupted or KDE could not confirm revocation. Revoke access or set up System sharing again on the Linux computer.",
+    "设置中断或 KDE 未确认撤销。请在 Linux 电脑上撤销授权或重新设置系统共享。",
+    "設定中斷或 KDE 未確認撤銷。請在 Linux 電腦上撤銷授權或重新設定系統分享。");
+message!(sharing_busy_elsewhere,
+    "Another DeskPane instance is using the sharing settings. Try again shortly.",
+    "另一个 DeskPane 正在使用共享设置，请稍后重试。",
+    "另一個 DeskPane 正在使用分享設定，請稍後再試。");
+message!(sharing_identity_error,
+    "KDE could not identify DeskPane. Set up System sharing again on the Linux computer.",
+    "KDE 无法识别 DeskPane，请在 Linux 电脑上重新设置系统共享。",
+    "KDE 無法識別 DeskPane，請在 Linux 電腦上重新設定系統分享。");
+message!(sharing_portal_error,
+    "The KDE portal is unavailable. Check xdg-desktop-portal and its KDE backend on the Linux computer, then retry setup.",
+    "KDE 门户不可用，请在 Linux 电脑上检查 xdg-desktop-portal 和 KDE 后端，然后重试设置。",
+    "KDE 入口無法使用，請在 Linux 電腦上檢查 xdg-desktop-portal 和 KDE 後端，然後重試設定。");
+message!(sharing_timeout,
+    "The KDE portal timed out. Retry System sharing setup on the Linux computer.",
+    "KDE 门户响应超时，请在 Linux 电脑上重试系统共享设置。",
+    "KDE 入口回應逾時，請在 Linux 電腦上重試系統分享設定。");
+message!(sharing_no_frame,
+    "No desktop frame arrived. Check PipeWire on the Linux computer and set up System sharing again.",
+    "没有收到桌面画面。请在 Linux 电脑上检查 PipeWire 并重新设置系统共享。",
+    "沒有收到桌面畫面。請在 Linux 電腦上檢查 PipeWire 並重新設定系統分享。");
 message!(system_sharing_wanted,
     "A paired device tried to open this desktop. Set up system sharing so it can connect.",
     "有已配对设备尝试打开此桌面，请先设置系统共享。",

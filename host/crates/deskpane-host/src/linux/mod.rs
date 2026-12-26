@@ -108,13 +108,13 @@ impl HostRuntime {
         if unavailable.is_none() {
             always::provide_identity();
         }
-        let sharing = Sharing::new(unavailable);
+        let sharing = Arc::new(Sharing::new(unavailable));
         sharing.look();
         self.system_sharing = Some(sharing);
     }
 
     pub(crate) fn sharing_status(&self) -> Option<SystemSharing> {
-        self.system_sharing.as_ref().map(Sharing::status)
+        self.system_sharing.as_deref().map(Sharing::status)
     }
 
     /// Whether visitors get the desktop through the portal of this system.
@@ -294,6 +294,7 @@ async fn handshake(
 
 enum Consent<'a> {
     Once,
+    Probe,
     Remember(Option<&'a str>),
 }
 
@@ -344,6 +345,18 @@ impl Portal {
                     .map_err(|_| "portal_pipe_failed")?;
             }
             let geometry = handshake(&mut reader).await?;
+            if matches!(consent, Consent::Probe) && geometry.4 {
+                // A successful Start does not mean PipeWire can deliver video.
+                writer.write_all(b"[\"video\",1,15,\"bt709\"]\n").await
+                    .map_err(|_| "portal_no_frame")?;
+                loop {
+                    let (kind, generation, bytes) = packet(&mut reader).await
+                        .map_err(|_| "portal_no_frame")?;
+                    if kind == b'I' && generation == 1 && !bytes.is_empty() {
+                        break;
+                    }
+                }
+            }
             let token = if matches!(consent, Consent::Remember(_)) {
                 let (b'R', 0, bytes) = packet(&mut reader)
                     .await

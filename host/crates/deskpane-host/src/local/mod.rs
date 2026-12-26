@@ -250,6 +250,7 @@ pub enum Request {
     Resume {},
     /// Lets the Linux desktop be shared without asking each time.
     SetUpSharing {},
+    RevokeSharing {},
     /// Forgets a paired device and ends its sessions.
     Revoke {
         id: String,
@@ -270,7 +271,7 @@ impl Request {
             | Self::Deny { .. }
             | Self::Revoke { .. } => Channel::Operator,
             // Whatever opens this computer to others.
-            Self::Approve { .. } | Self::Resume {} | Self::SetUpSharing {} => Channel::Admin,
+            Self::Approve { .. } | Self::Resume {} | Self::SetUpSharing {} | Self::RevokeSharing {} => Channel::Admin,
         }
     }
 }
@@ -369,6 +370,7 @@ mod tests {
             Request::Approve { id },
             Request::Resume {},
             Request::SetUpSharing {},
+            Request::RevokeSharing {},
         ] {
             let open = serde_json::to_vec(&open).unwrap();
             assert!(authorize(&open, Channel::Admin, Some(3), 3, true).is_some());

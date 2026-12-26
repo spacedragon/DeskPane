@@ -98,18 +98,22 @@ pub(super) struct Answer {
     pub allowed: bool,
 }
 
-pub(super) async fn run(mut cmd: Command) -> Result<Answer, String> {
+pub(super) async fn run(mut cmd: Command) -> Result<Answer, &'static str> {
     let output = cmd
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
-    let failed = || deskpane_i18n::kde_permission_failed().to_owned();
     let output = tokio::time::timeout(Duration::from_secs(8), output)
         .await
-        .map_err(|_| failed())?
-        .map_err(|_| failed())?;
-    serde_json::from_slice(&output.stdout).map_err(|_| failed())
+        .map_err(|_| "deskpane:sharing_timeout")?
+        .map_err(|_| "deskpane:sharing_components")?;
+    match output.status.code() {
+        Some(0) => serde_json::from_slice(&output.stdout).map_err(|_| "deskpane:sharing_portal_error"),
+        Some(1) => Err("deskpane:sharing_components"),
+        Some(3) => Err("deskpane:sharing_timeout"),
+        _ => Err("deskpane:sharing_portal_error"),
+    }
 }
 
 /// What the user can do about an entry that the portal does not accept.

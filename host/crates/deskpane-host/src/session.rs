@@ -644,7 +644,7 @@ pub struct HostRuntime {
     pub(crate) on_demand: Option<crate::linux::OnDemand>,
     /// Only in the application.
     #[cfg(target_os = "linux")]
-    pub(crate) system_sharing: Option<crate::linux::Sharing>,
+    pub(crate) system_sharing: Option<Arc<crate::linux::Sharing>>,
     #[cfg(target_os = "linux")]
     pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,

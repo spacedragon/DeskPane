@@ -184,6 +184,15 @@ impl Language {
         match message {
             "deskpane:sharing_required" => self.sharing_required(),
             "deskpane:kde_denied" => self.kde_denied(),
+            "deskpane:sharing_timeout" => self.sharing_timeout(),
+            "deskpane:sharing_portal_error" => self.sharing_portal_error(),
+            "deskpane:sharing_identity_error" => self.sharing_identity_error(),
+            "deskpane:sharing_incomplete" => self.sharing_incomplete(),
+            "deskpane:sharing_busy_elsewhere" => self.sharing_busy_elsewhere(),
+            "deskpane:sharing_no_frame" => self.sharing_no_frame(),
+            "deskpane:sharing_components" => self.sharing_components(),
+            "deskpane:sharing_old_portal" => self.sharing_old_portal(),
+            "deskpane:sharing_setup_failed" => self.sharing_setup_failed(),
             "deskpane:system_sharing_required" => self.system_sharing_required(),
             "deskpane:system_sharing_failed" => self.system_sharing_failed(),
             "deskpane:system_sharing_unsupported" => self.system_sharing_unsupported(),
@@ -265,7 +274,16 @@ impl Language {
 
 /// Newer than `diagnostic_ids`, so an earlier client would show the bare ID.
 /// Hosts send their English text instead, which current clients translate.
-const PLAIN: [&str; 4] = [
+const PLAIN: [&str; 13] = [
+    "deskpane:sharing_timeout",
+    "deskpane:sharing_portal_error",
+    "deskpane:sharing_identity_error",
+    "deskpane:sharing_incomplete",
+    "deskpane:sharing_busy_elsewhere",
+    "deskpane:sharing_no_frame",
+    "deskpane:sharing_components",
+    "deskpane:sharing_old_portal",
+    "deskpane:sharing_setup_failed",
     "deskpane:system_sharing_required",
     "deskpane:system_sharing_failed",
     "deskpane:system_sharing_unsupported",
