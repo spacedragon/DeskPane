@@ -167,6 +167,7 @@ impl LocalHostPanel {
             status: Status {
                 owner: HostOwner::Unsupported,
                 snapshot: None,
+                starting: false,
                 saved_devices: Vec::new(),
                 state_error: None,
                 upgrade: false,
@@ -415,6 +416,9 @@ impl LocalHostPanel {
         let (tag, color) = match self.status.owner {
             HostOwner::Unsupported => (tr::unsupported_here(), tokens::MUTED_FG),
             HostOwner::Service(false) => (tr::service_stopped(), tokens::WARNING),
+            HostOwner::Application(false) if self.status.starting => {
+                (tr::remote_access_starting(), tokens::WARNING)
+            }
             HostOwner::Application(false) => (tr::turned_off(), tokens::MUTED_FG),
             _ if self.status.snapshot.is_none() => (tr::connecting_dots(), tokens::WARNING),
             _ if !s.enabled => (tr::turned_off(), tokens::MUTED_FG),
@@ -476,7 +480,7 @@ impl LocalHostPanel {
                             )
                             .child(muted(detail)),
                     )
-                    .child(self.render_main_switch(&s, running, cx)),
+                    .child(self.render_main_switch(cx)),
             )
             .children(error.map(|text| {
                 div()
@@ -506,6 +510,7 @@ impl LocalHostPanel {
                     .when(
                         running
                             || (self.status.owner == HostOwner::Application(false)
+                                && !self.status.starting
                                 && self.status.state_error.is_none()),
                         |page| {
                             let devices = if running {
@@ -522,14 +527,29 @@ impl LocalHostPanel {
             )
     }
 
-    fn render_main_switch(
-        &self,
-        s: &Snapshot,
-        running: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let on = running && s.enabled;
-        let usable = running || self.status.owner == HostOwner::Application(false);
+    fn switch_on(&self) -> bool {
+        self.status.starting || self.status.snapshot.as_ref().is_some_and(|s| s.enabled)
+    }
+
+    fn change_switch(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if checked {
+            self.run(Action::TurnOn, cx);
+        } else {
+            self.ask(
+                Confirm {
+                    title: tr::pause_question().into(),
+                    detail: tr::pause_detail().into(),
+                    button: tr::disconnect_and_pause(),
+                    danger: true,
+                    action: Action::TurnOff,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn render_main_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let usable = self.status.snapshot.is_some() || self.status.owner == HostOwner::Application(false);
         div()
             .flex()
             .items_center()
@@ -538,23 +558,10 @@ impl LocalHostPanel {
             .child(
                 Switch::new("local-host-enabled")
                     .accessibility_label(tr::remote_access())
-                    .checked(on)
+                    .checked(self.switch_on())
                     .disabled(self.busy || !usable)
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        if *checked {
-                            this.run(Action::TurnOn, cx)
-                        } else {
-                            this.ask(
-                                Confirm {
-                                    title: tr::pause_question().into(),
-                                    detail: tr::pause_detail().into(),
-                                    button: tr::disconnect_and_pause(),
-                                    danger: true,
-                                    action: Action::TurnOff,
-                                },
-                                cx,
-                            )
-                        }
+                        this.change_switch(*checked, cx)
                     })),
             )
     }
@@ -1337,6 +1344,30 @@ mod tests {
                 .label("Disconnect")
                 .on_click(cx.listener(move |this, _, _, _| this.ended.push(target.clone())))
         }
+    }
+
+    #[test]
+    fn the_panel_can_turn_off_a_host_waiting_for_its_port() {
+        use gpui_kit::AppContext as _;
+        crate::platform::local_host::tests::with_busy_port(|control| {
+            let mut app = TestAppContext::single();
+            app.update(gpui_kit::init);
+            let panel = app.new(|cx| LocalHostPanel::new(control.clone(), cx));
+            app.run_until_parked();
+            panel.update(&mut app, |panel, cx| {
+                assert!(panel.status.starting && panel.switch_on());
+                assert!(panel.status.snapshot.is_none());
+                panel.change_switch(!panel.switch_on(), cx);
+                let confirm = panel.confirm.take().expect("turning off needs confirmation");
+                assert!(matches!(confirm.action, Action::TurnOff));
+                panel.run(confirm.action, cx);
+            });
+            app.run_until_parked();
+            panel.read_with(&app, |panel, _| {
+                assert!(panel.error.is_none());
+                assert!(!panel.switch_on());
+            });
+        });
     }
 
     #[test]

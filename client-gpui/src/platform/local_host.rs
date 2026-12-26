@@ -48,6 +48,8 @@ impl ServiceTask {
 pub struct Status {
     pub owner: HostOwner,
     pub snapshot: Option<Snapshot>,
+    /// The foreground switch stays on while waiting to bind.
+    pub starting: bool,
     /// Paired devices read from disk while the foreground Host is turned off.
     pub saved_devices: Vec<Device>,
     /// Error reading the saved foreground Host state while it is turned off.
@@ -63,6 +65,7 @@ struct AutoStart {
     generation: u64,
     /// Active operations during which background auto-start is forbidden.
     suppressed: usize,
+    pending: bool,
 }
 
 impl AutoStart {
@@ -81,6 +84,8 @@ impl Drop for AutoStartGuard<'_> {
 
 pub struct LocalHostControl {
     application: Mutex<Option<ForegroundHost>>,
+    #[cfg(test)]
+    opens: std::sync::atomic::AtomicUsize,
     /// Held while the application starts its Host, which happens on its own
     /// and on the user's request.
     starting: Mutex<()>,
@@ -93,6 +98,8 @@ impl Default for LocalHostControl {
     fn default() -> Self {
         Self {
             application: Mutex::new(None),
+            #[cfg(test)]
+            opens: Default::default(),
             starting: Mutex::new(()),
             auto_start: Mutex::new(AutoStart::default()),
             auto_wake: Condvar::new(),
@@ -141,7 +148,8 @@ impl LocalHostControl {
             self.direct(owner, query).ok()
         })
         .flatten();
-        let (saved_devices, state_error) = if owner == HostOwner::Application(false) {
+        let starting = owner == HostOwner::Application(false) && self.auto_start.lock().pending;
+        let (saved_devices, state_error) = if owner == HostOwner::Application(false) && !starting {
             match deskpane_host::local::saved_devices(&Self::host_dir()) {
                 Ok(devices) => (devices, None),
                 Err(err) => (Vec::new(), Some(tr::host_state_unreadable(err))),
@@ -152,6 +160,7 @@ impl LocalHostControl {
         Status {
             owner,
             snapshot,
+            starting,
             saved_devices,
             state_error,
             upgrade,
@@ -219,10 +228,16 @@ impl LocalHostControl {
         // Both would answer for this computer under different identities.
         // Drain any start already in progress, but keep urgent actions available
         // during UAC. The guard blocks even a newly scheduled default start.
-        let _guard = matches!(task, ServiceTask::Install | ServiceTask::Start).then(|| {
+        let _guard = matches!(
+            task,
+            ServiceTask::Install | ServiceTask::Start | ServiceTask::Stop
+        )
+        .then(|| {
             let guard = self.suppress_auto_start();
             let _starting = self.starting.lock();
-            self.stop_application();
+            if task != ServiceTask::Stop {
+                self.stop_application();
+            }
             guard
         });
         run(&task.role().argument())
@@ -301,6 +316,7 @@ impl LocalHostControl {
         let mut state = self.auto_start.lock();
         state.generation = state.generation.wrapping_add(1);
         state.suppressed += 1;
+        state.pending = false;
         self.auto_wake.notify_all();
         AutoStartGuard(self)
     }
@@ -314,15 +330,30 @@ impl LocalHostControl {
     fn retry_default_start(
         &self,
         delay: std::time::Duration,
-        mut start: impl FnMut() -> io::Result<()>,
+        start: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         let generation = {
-            let state = self.auto_start.lock();
-            if state.suppressed > 0 {
+            let mut state = self.auto_start.lock();
+            if state.suppressed > 0 || state.pending {
                 return Ok(());
             }
+            state.pending = true;
             state.generation
         };
+        let result = self.try_default_start(generation, delay, start);
+        let mut state = self.auto_start.lock();
+        if state.generation == generation {
+            state.pending = false;
+        }
+        result
+    }
+
+    fn try_default_start(
+        &self,
+        generation: u64,
+        delay: std::time::Duration,
+        mut start: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut retries = 10;
         loop {
             let starting = self.starting.lock();
@@ -399,6 +430,9 @@ impl LocalHostControl {
                 if *self.closed.borrow() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
+                #[cfg(test)]
+                self.opens
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let host = open(self.closed.subscribe())?;
                 let mut slot = self.application.lock();
                 if *self.closed.borrow() {
@@ -548,7 +582,7 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -575,10 +609,47 @@ mod tests {
         assert!(status.success());
     }
 
+    pub(crate) fn with_busy_port(turn_off: impl FnOnce(std::sync::Arc<LocalHostControl>)) {
+        isolated_test(|| {
+            let control = std::sync::Arc::new(LocalHostControl::default());
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (attempted, first) = mpsc::channel();
+            let retry = control.clone();
+            let worker = std::thread::spawn(move || {
+                retry
+                    .retry_default_start(Duration::from_secs(30), || {
+                        let result = std::net::TcpListener::bind(address);
+                        assert_eq!(
+                            result.as_ref().unwrap_err().kind(),
+                            io::ErrorKind::AddrInUse
+                        );
+                        attempted.send(()).unwrap();
+                        result.map(drop)
+                    })
+                    .unwrap();
+            });
+            first.recv_timeout(Duration::from_secs(5)).unwrap();
+            turn_off(control.clone());
+            drop(listener);
+            worker.join().unwrap();
+            assert!(first.try_recv().is_err());
+            assert!(!control.status().starting);
+            let restarted = LocalHostControl::default();
+            restarted.start_by_default().unwrap();
+            assert_eq!(restarted.owner(), HostOwner::Application(false));
+        });
+    }
+
     #[test]
     fn service_and_turn_off_cancel_default_retries() {
         isolated_test(|| {
-            for task in [Some(ServiceTask::Install), Some(ServiceTask::Start), None] {
+            for task in [
+                Some(ServiceTask::Install),
+                Some(ServiceTask::Start),
+                Some(ServiceTask::Stop),
+                None,
+            ] {
                 let control = LocalHostControl::default();
                 std::thread::scope(|scope| {
                     let (attempted, first) = mpsc::channel();
@@ -605,9 +676,19 @@ mod tests {
                                 control
                                     .retry_default_start(delay, || panic!("started during UAC"))?;
                                 finished.recv_timeout(Duration::from_secs(5)).unwrap();
+                                Err(io::Error::from_raw_os_error(
+                                    if task == ServiceTask::Start { 5 } else { 1223 },
+                                ))
+                            })
+                            .unwrap_err();
+                        let mut recovered = false;
+                        control
+                            .retry_default_start(delay, || {
+                                recovered = true;
                                 Ok(())
                             })
                             .unwrap();
+                        assert!(recovered);
                     } else {
                         control.turn_off().unwrap();
                         finished.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -650,7 +731,7 @@ mod tests {
             state
                 .paired_clients
                 .push(deskpane_host::config::PairedClient {
-                    client_id: "offline".into(),
+                    client_id: "legacy visitor/old".into(),
                     client_name: "Visitor".into(),
                     auth_token: "tok".into(),
                     clipboard_enabled: true,
@@ -660,6 +741,19 @@ mod tests {
                     gamepad_revision: 0,
                     paired_at_unix: 1,
                 });
+            let mut other = state.paired_clients[0].clone();
+            other.client_id = "other".into();
+            other.auth_token = "other-token".into();
+            state.paired_clients.push(other.clone());
+            for n in 2..=33 {
+                state
+                    .paired_clients
+                    .push(deskpane_host::config::PairedClient {
+                        client_id: format!("visitor-{n}"),
+                        auth_token: format!("token-{n}"),
+                        ..other.clone()
+                    });
+            }
             store.save_state(&state).unwrap();
 
             let control = LocalHostControl::default();
@@ -668,13 +762,62 @@ mod tests {
             assert_eq!(before.owner, HostOwner::Application(false));
             assert!(before.snapshot.is_none());
             assert!(before.state_error.is_none());
-            assert_eq!(before.saved_devices[0].id, "offline");
-            control.revoke("offline".into()).unwrap();
+            assert_eq!(before.saved_devices[0].id, "legacy visitor/old");
+            control.revoke(before.saved_devices[0].id.clone()).unwrap();
             let after = control.status();
             assert_eq!(after.owner, HostOwner::Application(false));
             assert!(after.snapshot.is_none());
-            assert!(after.saved_devices.is_empty());
+            assert_eq!(after.saved_devices.len(), 33);
+            assert_eq!(after.saved_devices[0].id, "other");
             assert!(!store.load_state().unwrap().control_enabled);
+            assert_eq!(control.opens.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+            control.turn_on().unwrap();
+            assert_eq!(control.opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+            let address = control.application.lock().as_ref().unwrap().address;
+            let online = control.status().snapshot.unwrap();
+            assert_eq!(online.devices[32].id, "visitor-33");
+            control.revoke(online.devices[32].id.clone()).unwrap();
+            assert_eq!(control.status().snapshot.unwrap().devices.len(), 32);
+            let fingerprint = online.fingerprint;
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                use crate::transport::{HostTransport, TlsTcpTransport, TransportTarget};
+                use deskpane_protocol::{
+                    ErrorCode, Hello, MessageBody, WireMessage, read_message, write_message,
+                };
+                let target = TransportTarget::new(
+                    address.ip().to_string(),
+                    address.port(),
+                    Some(fingerprint),
+                );
+                for client in state.paired_clients.into_iter().take(2) {
+                    let mut stream = TlsTcpTransport.connect(&target).await.unwrap().stream;
+                    let keep = client.client_id == "other";
+                    let hello = Hello {
+                        client_id: client.client_id,
+                        client_name: client.client_name,
+                        auth_token: client.auth_token,
+                        capabilities: Default::default(),
+                        session: None,
+                    };
+                    write_message(&mut stream, &WireMessage::v1(MessageBody::Hello(hello)))
+                        .await
+                        .unwrap();
+                    let reply =
+                        tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream))
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                    match reply.body {
+                        MessageBody::Welcome(w) if keep => assert!(w.control_enabled),
+                        MessageBody::Error(e) if !keep => {
+                            assert_eq!(e.code, ErrorCode::Unauthorized)
+                        }
+                        other => panic!("unexpected reply {other:?}"),
+                    }
+                }
+            });
         });
     }
 
