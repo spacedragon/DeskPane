@@ -79,19 +79,19 @@ pub async fn start_iroh(runtime: &Arc<HostRuntime>, port: u16) -> Option<IrohSer
     }
 }
 
-fn label(name: &str) -> String {
+pub(super) fn label(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(48)
         .collect()
 }
 
-fn devices_from_state(state: &HostState) -> Vec<Device> {
-    state
-        .paired_clients
-        .iter()
-        .filter(|c| valid_device_id(&c.client_id))
-        .take(MAX_DEVICES)
+fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
+    // Only service replies cross a bounded pipe. In-process callers must be
+    // able to revoke every saved credential, including legacy TLS identities.
+    state.paired_clients.iter()
+        .filter(|c| !pipe || valid_device_id(&c.client_id))
+        .take(if pipe { MAX_DEVICES } else { usize::MAX })
         .map(|c| Device {
             id: c.client_id.clone(),
             name: label(&c.client_name),
@@ -106,7 +106,7 @@ fn devices_from_state(state: &HostState) -> Vec<Device> {
 /// listening socket. Missing state returns an empty list without creating an identity.
 pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
     let state = HostStore::read_if_present(dir).map_err(io::Error::other)?;
-    Ok(state.map(|s| devices_from_state(&s)).unwrap_or_default())
+    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
 }
 
 /// Inspect a second identity without writing a lock or creating files there.
@@ -114,15 +114,12 @@ pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
 #[cfg(target_os = "linux")]
 pub fn earlier_devices(dir: &Path) -> Result<Vec<Device>> {
     let state = HostStore::inspect(dir).map_err(io::Error::other)?;
-    Ok(state.map(|s| devices_from_state(&s)).unwrap_or_default())
+    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
 }
 
 /// Revokes a paired device directly in `dir` while no foreground Host is
 /// running, without opening any listening socket.
 pub fn revoke_offline(dir: &Path, client_id: &str) -> Result<bool> {
-    if !valid_device_id(client_id) {
-        return Err(denied());
-    }
     let Some(state) = HostStore::read_if_present(dir).map_err(io::Error::other)? else {
         return Ok(false);
     };
@@ -184,6 +181,10 @@ impl LocalHost {
     }
 
     pub async fn apply(&self, req: Request) -> Result<Snapshot> {
+        self.apply_request(req, true).await
+    }
+
+    pub(super) async fn apply_request(&self, req: Request, pipe: bool) -> Result<Snapshot> {
         let rt = &self.runtime;
         let gate = rt.service_gate.as_ref().expect("managed agent");
         let clipboard = rt.service_clipboard.as_ref().expect("managed clipboard");
@@ -285,7 +286,7 @@ impl LocalHost {
                     .map(|c| label(&c.client_name))
                     .unwrap_or_default()
             });
-            let devices = devices_from_state(&st);
+            let devices = devices_from_state(&st, pipe);
             (label(&st.host_name), controller, devices)
         };
         let pairing = rt.active_pairing.lock().await;
@@ -453,11 +454,48 @@ mod tests {
         assert_eq!(devices[0].id, "mac-a");
         assert!(revoke_offline(dir.path(), "mac-a").unwrap());
         assert!(!revoke_offline(dir.path(), "mac-a").unwrap());
-        assert!(revoke_offline(dir.path(), "bad id").is_err());
+        assert!(!revoke_offline(dir.path(), "unknown id").unwrap());
 
         let after = store.load_state().unwrap();
         assert!(!after.control_enabled, "offline revoke keeps remote access off");
         assert_eq!(after.paired_clients.len(), 1);
         assert_eq!(after.paired_clients[0].client_id, "mac-b");
+    }
+
+    #[test]
+    fn only_pipe_replies_limit_the_list_and_filter_legacy_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.control_enabled = false;
+        let legacy = "older client/é\n\u{202e}";
+        state.paired_clients = std::iter::once(legacy.to_owned())
+            .chain((1..=33).map(|n| format!("client-{n}")))
+            .map(|client_id| crate::config::PairedClient {
+                client_id,
+                client_name: "Visitor".into(),
+                auth_token: "token".into(),
+                clipboard_enabled: false,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 1,
+            })
+            .collect();
+        store.save_state(&state).unwrap();
+
+        let pipe = devices_from_state(&state, true);
+        assert_eq!(pipe.len(), MAX_DEVICES);
+        assert_eq!(pipe[0].id, "client-1");
+        let local = saved_devices(dir.path()).unwrap();
+        assert_eq!(local.len(), 34);
+        assert_eq!(local[0].id, legacy);
+        assert!(!local[0].short_id().contains(['\n', '\u{202e}']));
+        assert_eq!(local[33].id, "client-33");
+        assert!(revoke_offline(dir.path(), &local[33].id).unwrap());
+        assert!(revoke_offline(dir.path(), &local[0].id).unwrap());
+        assert_eq!(saved_devices(dir.path()).unwrap(), pipe);
+        assert!(!store.load_state().unwrap().control_enabled);
     }
 }

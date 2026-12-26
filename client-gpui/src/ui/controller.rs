@@ -2582,7 +2582,6 @@ impl AppController {
             }
             HostClientEvent::Disconnected { reason, .. } => {
                 self.preview.clear();
-                self.gamepad_task = None;
                 self.app_scene = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
@@ -2842,6 +2841,7 @@ impl AppController {
     fn clear_desktop_access(&mut self) {
         self.desktop_access = DesktopAccess::default();
         self.host_control_enabled = false;
+        self.gamepad_task = None;
         self.host_gamepad = false;
         let _ = self.input_controller.set_host_state(false, false);
         self.clipboard_controller.set_session_connected(false, false, 0);
@@ -2851,7 +2851,6 @@ impl AppController {
     }
 
     pub fn disconnect_host(&mut self) {
-        self.gamepad_task = None;
         self.manual_disconnect = true;
         self.stop_network_video_stream("disconnect");
         let msgs = self.input_controller.release_all("disconnect");

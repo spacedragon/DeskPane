@@ -118,7 +118,7 @@ impl Device {
 
     /// Names come from the visitor and may repeat. This does not.
     pub fn short_id(&self) -> String {
-        short_hex(self.id.trim_start_matches("iroh:"))
+        host::label(&short_hex(self.id.trim_start_matches("iroh:")))
     }
 }
 

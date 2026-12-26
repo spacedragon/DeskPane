@@ -1032,6 +1032,10 @@ message!(service_stopped,
     "Service stopped",
     "服务已停止",
     "服務已停止");
+message!(remote_access_starting,
+    "Starting…",
+    "正在启动…",
+    "正在啟動…");
 message!(turned_off,
     "Off",
     "已关闭",
