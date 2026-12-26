@@ -148,12 +148,12 @@ impl Sharing {
     pub(super) async fn refresh(&self) {
         let _turn = self.turn.lock().await;
         let mut result = self.permission().await;
-        if matches!(
-            result,
+        if let (
             Err("deskpane:sharing_timeout"
                 | "deskpane:sharing_portal_error"
-                | "deskpane:sharing_components")
-        ) && let Some(portal) = self.current()
+                | "deskpane:sharing_components"),
+            Some(portal),
+        ) = (result, self.current())
         {
             // Ignore a single failed lookup, but never inject while unsure.
             portal.routes.lock().unwrap().input_paused = true;
