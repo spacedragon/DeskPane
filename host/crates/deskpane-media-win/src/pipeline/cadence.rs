@@ -471,7 +471,7 @@ mod tests {
             let mut now = Instant::now();
             let native = 45_000_000;
             let mut budget = Budget::new(now, fps, native);
-            let mut quality = Quality::new(native, now).with_native(native);
+            let mut quality = Quality::new(native, now);
             for path in [native / 2, native / 4, native / 10, native] {
                 budget.change(now, path);
                 for _ in 0..fps * 30 {

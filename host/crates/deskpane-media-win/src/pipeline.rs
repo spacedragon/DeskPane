@@ -590,7 +590,7 @@ fn run_windows_display_pipeline<F>(
             };
             let (mut native, mut ceiling) = rates_for(codec, tier, fps);
             let mut budget = budget::Budget::new(created, fps, ceiling);
-            let mut quality = quality::Quality::for_session(encoder.config(), fps, native, created);
+            let mut quality = quality::Quality::for_session(encoder.config(), fps, created);
             let mut restarted = false;
             let mut intel_change = quality::IntelRateChange::default();
             let mut refresh = false;
@@ -616,7 +616,6 @@ fn run_windows_display_pipeline<F>(
                         fps = cadence.budget_fps();
                         budget.set_fps(before, fps);
                         (native, ceiling) = rates_for(codec, tier, fps);
-                        quality.set_native(native);
                         tracing::debug!(fps, target = cadence.fps(), "effective video frame rate");
                     }
                     // Live Office 4:4:4 <-> 4:2:0 switching (e.g. Game mode transition or user toggle).
@@ -655,7 +654,7 @@ fn run_windows_display_pipeline<F>(
                                     tier = encoder.tier();
                                     (native, ceiling) = rates_for(codec, tier, fps);
                                     quality = quality::Quality::for_session(
-                                        encoder.config(), fps, native, before,
+                                        encoder.config(), fps, before,
                                     );
                                     intel_change = quality::IntelRateChange::default();
                                     restarted = true;
@@ -859,6 +858,7 @@ fn run_windows_display_pipeline<F>(
                         }
                         if !idle && !held && budget.under_pressure(now) {
                             quality.budget_pressure();
+                            if blocked && !pressure { quality.budget_skip(); }
                         }
                         if !idle && !held && !pressure && !blocked && plan == Recovery::Normal && !restarted {
                             let next = if encoder.intel_hevc() {

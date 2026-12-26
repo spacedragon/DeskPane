@@ -261,8 +261,7 @@ impl VideoStreamProvider for Encoder {
                 if budget.target_bps() != target {
                     budget.change(now, target);
                 }
-                let (native, ceiling) = rates(&format(fps), tier);
-                quality.set_native(native);
+                let (_, ceiling) = rates(&format(fps), tier);
                 let bps = quality.target(target, ceiling, tier, now);
                 if quality.request(bps, now) {
                     quality.accepted(true);
