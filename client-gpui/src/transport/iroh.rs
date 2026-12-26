@@ -146,8 +146,13 @@ impl IrohTransport {
     }
 
     async fn bind(&self, mode: RelayMode, discover: bool) -> Result<Endpoint, String> {
-        let secret =
-            load_secret(&self.key_path).map_err(|e| tr::local_key_read_failed(&e))?;
+        // First use can block in key protection and sync_all. Keep the shared
+        // network workers available for cancellation and existing sessions.
+        let path = self.key_path.clone();
+        let secret = tokio::task::spawn_blocking(move || load_secret(&path))
+            .await
+            .map_err(|_| tr::network_error())?
+            .map_err(|e| tr::local_key_read_failed(&e))?;
         let builder = Endpoint::builder(presets::Minimal)
             .transport_config(media_transport_config())
             .secret_key(secret);
