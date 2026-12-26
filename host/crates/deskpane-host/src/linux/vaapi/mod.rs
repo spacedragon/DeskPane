@@ -18,6 +18,7 @@ struct Format {
 #[derive(Clone, Copy)]
 struct Request {
     format: Format,
+    source: (u32, u32),
     offset: u32,
     pitch: u32,
     fps: u32,
@@ -27,6 +28,36 @@ struct Request {
 }
 
 impl Request {
+    fn level(self) -> u8 {
+        // Annex A frame and macroblock-rate limits. Level 4.1 adds
+        // bitrate but no more macroblocks than our 4.0 minimum.
+        let blocks = self.format.width.div_ceil(16) * self.format.height.div_ceil(16);
+        match (blocks, blocks * self.fps) {
+            (..=8192, ..=245_760) => 40,
+            (..=8704, ..=522_240) => 42,
+            (..=22080, ..=589_824) => 50,
+            (_, ..=983_040) => 51,
+            _ => 52,
+        }
+    }
+
+    fn surface(words: [u32; 10]) -> Option<Self> {
+        let mut r = Self::parse(words[..8].try_into().ok()?)?;
+        let (w, h) = (words[8], words[9]);
+        if r.pitch == 0 {
+            return (r.source == (w, h)).then_some(r);
+        }
+        if !(r.format.width..=4096).contains(&w)
+            || !(r.format.height..=4096).contains(&h)
+            || r.pitch < w * 4
+        {
+            return None;
+        }
+        r.offset.checked_add((h - 1) * r.pitch + w * 4)?;
+        r.source = (w, h);
+        Some(r)
+    }
+
     fn parse(words: [u32; 8]) -> Option<Self> {
         let [width, height, offset, pitch, fps, bps, matrix, key] = words;
         if ![width, height]
@@ -45,6 +76,7 @@ impl Request {
         }
         offset.checked_add((height - 1) * pitch + width * 4)?;
         Some(Self {
+            source: (width, height),
             format: Format {
                 width,
                 height,
@@ -68,7 +100,10 @@ struct Sequence {
 
 impl Sequence {
     fn advance(&mut self, request: Request) -> (u32, bool) {
-        let index = if request.key || self.next >= 1024 {
+        let upgrade = self
+            .rate
+            .is_some_and(|(fps, _)| request.level() > (Request { fps, ..request }).level());
+        let index = if request.key || upgrade || self.next >= 1024 {
             0
         } else {
             self.next
@@ -125,7 +160,10 @@ fn run(first: Request, dma: OwnedFd, software: bool) -> Option<()> {
     let mut sequence = Sequence::default();
     let mut current = Some((first, dma));
     while let Some((request, fd)) = current {
-        if request.format != first.format || (request.pitch == 0) != software {
+        if request.format != first.format
+            || request.source != first.source
+            || (request.pitch == 0) != software
+        {
             return None;
         }
         let file = std::fs::File::from(fd);
@@ -183,6 +221,22 @@ mod tests {
     }
 
     #[test]
+    fn levels_cover_real_macroblock_rates() {
+        for (w, h, fps, level) in [
+            (1280, 800, 60, 40),
+            (1920, 1080, 60, 42),
+            (1920, 1080, 120, 51),
+            (2560, 1440, 60, 51),
+            (2560, 1440, 120, 52),
+            (3840, 2160, 60, 52),
+        ] {
+            let r = Request::parse([w, h, 0, w * 4, fps, 16_000_000, 1, 0]).unwrap();
+            let sps = h264::sequence(w, h, true, r.level());
+            assert_eq!(sps.bytes[7], level);
+        }
+    }
+
+    #[test]
     fn limits_and_key_requests() {
         let mut input = [1920, 1080, 0, 7680, 60, 16_000_000, 1, 0];
         let mut req = Request::parse(input).unwrap();
@@ -192,7 +246,7 @@ mod tests {
         assert_eq!(seq.advance(req), (1, true));
         req.fps = 120;
         req.bps = 16_000_000;
-        assert_eq!(seq.advance(req), (2, true));
+        assert_eq!(seq.advance(req), (0, true));
         req.key = true;
         assert_eq!(seq.advance(req), (0, false));
         assert!(Request::parse([3840, 2160, 0, 15360, 60, 16_000_000, 1, 0]).is_some());

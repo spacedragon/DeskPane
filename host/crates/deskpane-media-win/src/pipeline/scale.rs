@@ -16,7 +16,7 @@ struct Window {
 }
 
 #[derive(Default)]
-pub(super) struct Resolution {
+pub struct Resolution {
     enabled: bool,
     reduced_at_bps: Option<u32>,
     fps: u32,
@@ -41,7 +41,7 @@ pub(super) struct Resolution {
 }
 
 impl Resolution {
-    pub(super) fn new(negotiated: bool, width: u32, height: u32) -> Self {
+    pub fn new(negotiated: bool, width: u32, height: u32) -> Self {
         let enabled = negotiated
             && width.min(height) >= 720
             && width.is_multiple_of(4)
@@ -52,13 +52,13 @@ impl Resolution {
         }
     }
 
-    pub(super) fn half(&self) -> bool {
+    pub fn half(&self) -> bool {
         self.reduced_at_bps.is_some()
     }
 
     /// One frame of byte debt already rules out a safe restore. Only hard
     /// budget admission failures count toward a reduction.
-    pub(super) fn constrained(
+    pub fn constrained(
         &mut self,
         budget: &super::budget::Budget,
         now: Instant,
@@ -77,18 +77,18 @@ impl Resolution {
 
     /// A different sample rate invalidates the byte estimate, but the
     /// observed link and its recent stalls are still the same.
-    pub(super) fn reset_samples(&mut self) {
+    pub fn reset_samples(&mut self) {
         self.window = Window::default();
         self.consecutive = 0;
         self.overrun_bps = 0;
     }
 
-    pub(super) fn set_fps(&mut self, fps: u32) {
+    pub fn set_fps(&mut self, fps: u32) {
         self.fps = fps;
         self.reset_samples();
     }
 
-    pub(super) fn overrun_bps(&self) -> u64 {
+    pub fn overrun_bps(&self) -> u64 {
         self.overrun_bps
     }
 
@@ -97,7 +97,7 @@ impl Resolution {
         self.moderate_since = None;
     }
 
-    pub(super) fn interrupt(&mut self) {
+    pub fn interrupt(&mut self) {
         self.reset_samples();
         self.last_poll = None;
         self.reset_headroom();
@@ -106,7 +106,7 @@ impl Resolution {
         self.last_stall = None;
     }
 
-    pub(super) fn output(
+    pub fn output(
         &mut self,
         frame: &crate::EncodedVideoFrame,
         fps: u32,
@@ -130,7 +130,7 @@ impl Resolution {
 
     /// Only ordinary deltas enter the size estimate. Discard the largest
     /// sample per window so a single scene cut cannot justify a resize.
-    pub(super) fn delta(&mut self, bytes: usize, fps: u32) {
+    pub fn delta(&mut self, bytes: usize, fps: u32) {
         self.fps = fps;
         let rate = bytes as u64 * 8 * u64::from(fps);
         // Compare each actual delta at the requested cadence. A quiet
@@ -158,7 +158,7 @@ impl Resolution {
 
     /// Some denotes a new desktop sample. Only byte debt can prove
     /// that the encoder cannot fit, never a local scheduling delay.
-    pub(super) fn observe(
+    pub fn observe(
         &mut self,
         now: Instant,
         path: u32,
@@ -372,7 +372,7 @@ impl Resolution {
         self.consecutive >= seconds
     }
 
-    pub(super) fn applied(&mut self, now: Instant, path: u32) {
+    pub fn applied(&mut self, now: Instant, path: u32) {
         let reduce = !self.half();
         if reduce {
             self.relapses = match self.native_since {
@@ -397,7 +397,7 @@ impl Resolution {
         };
     }
 
-    pub(super) fn failed(&mut self, now: Instant) {
+    pub fn failed(&mut self, now: Instant) {
         self.native_retry_used |= self.recovered_since.is_some();
         self.interrupt();
         self.failures += 1;

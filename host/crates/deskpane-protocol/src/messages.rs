@@ -293,6 +293,9 @@ pub struct Capabilities {
     /// Running status retains desktop dimensions when an IDR changes coding size.
     #[serde(default, skip_serializing_if = "is_false")]
     pub adaptive_encoding: bool,
+    /// Both peers understand the intermediate 1080p and 1440p coding sizes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adaptive_encoding_steps: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
     /// The client resolves stable diagnostic IDs in session errors and status reasons.
@@ -346,6 +349,7 @@ impl Default for Capabilities {
             video_max_fps: None,
             video_start_mbps: false,
             adaptive_encoding: false,
+            adaptive_encoding_steps: false,
             terminal: false,
             diagnostic_ids: false,
             control_state: false,
@@ -1507,4 +1511,19 @@ pub struct GamepadState {
     pub buttons: u16,
     pub sticks: [i16; 4],
     pub triggers: [u8; 2],
+}
+
+/// Preserve aspect ratio to even-pixel rounding, including portrait outputs.
+/// Both ends must agree exactly before mapping a picture to desktop coordinates.
+pub fn coding_step((w, h): (u32, u32), short: u32) -> Option<(u32, u32)> {
+    if !matches!(short, 1080 | 1440) {
+        return None;
+    }
+    let (x, y) = if w >= h { (short * 16 / 9, short) } else { (short, short * 16 / 9) };
+    if w == 0 || h == 0 || (w <= x && h <= y) {
+        return None;
+    }
+    let (w, h, x, y) = (u64::from(w), u64::from(h), u64::from(x), u64::from(y));
+    let size = ((x.min(w * y / h) as u32) & !1, (y.min(h * x / w) as u32) & !1);
+    (size.0.min(size.1) >= 16).then_some(size)
 }

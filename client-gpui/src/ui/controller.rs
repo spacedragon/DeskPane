@@ -2134,6 +2134,7 @@ impl AppController {
                 self.stream.desktop_input = welcome.capabilities.desktop_input;
                 self.stream.hevc_recovery = welcome.capabilities.hevc_recovery;
                 self.stream.adaptive_encoding = welcome.capabilities.adaptive_encoding;
+                self.stream.adaptive_encoding_steps = welcome.capabilities.adaptive_encoding_steps;
                 self.local_pcm = false;
                 self.remote_pcm = false;
                 self.host_scene = welcome.capabilities.host_scene;

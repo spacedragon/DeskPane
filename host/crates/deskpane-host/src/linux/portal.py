@@ -480,7 +480,9 @@ def i420(sample):
 
 
 class Native:
-    def __init__(self, backend):
+    def __init__(self, backend, coded=None):
+        self.coded = coded
+        self.scaler = None
         self.raw = None
         self.backend = backend
         self.socket, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -499,8 +501,30 @@ class Native:
         self.process.wait()
         self.process.stdout.close()
         self.socket.close()
+        if self.scaler:
+            self.scaler.set_state(Gst.State.NULL)
         if self.raw is not None:
             os.close(self.raw)
+
+    def scaled(self, sample):
+        # Process only the selected sample. There is one synchronous request
+        # at a time, so the scaler cannot accumulate a queue of old pictures.
+        if self.scaler is None:
+            w, h = self.coded
+            self.scaler = Gst.parse_launch(
+                'appsrc name=source format=time ! videoscale add-borders=false ! '
+                f'video/x-raw,format=I420,width={w},height={h} ! '
+                'appsink name=result sync=false enable-last-sample=false')
+            self.source = self.scaler.get_by_name('source')
+            self.source.set_property('caps', sample.get_caps())
+            self.result = self.scaler.get_by_name('result')
+            self.scaler.set_state(Gst.State.PLAYING)
+        if self.source.emit('push-buffer', sample.get_buffer()) != Gst.FlowReturn.OK:
+            raise RuntimeError('scale input')
+        scaled = self.result.emit('try-pull-sample', Gst.SECOND)
+        if scaled is None or sample_format(scaled)[:2] != self.coded:
+            raise RuntimeError('scale output')
+        return scaled
 
     def surface(self, sample):
         if self.backend == 'openh264':
@@ -521,10 +545,13 @@ class Native:
         return fd, mem.offset + meta.offset[0], meta.stride[0]
 
     def encode(self, sample, fps, bps, matrix, key):
-        w, h, _ = sample_format(sample)
+        if self.coded and self.backend == 'openh264':
+            sample = self.scaled(sample)
+        source = sample_format(sample)[:2]
+        w, h = self.coded or source
         fd, offset, pitch = self.surface(sample)
-        args = struct.pack('<8I', w, h, offset, pitch,
-                           fps, bps, matrix == 'bt709', key)
+        args = struct.pack('<10I', w, h, offset, pitch,
+                           fps, bps, matrix == 'bt709', key, *source)
         deadline = time.monotonic() + (START_TIMEOUT if self.fresh else PACKET_TIMEOUT)
         socket.send_fds(self.socket, [args], [fd])
 
@@ -551,6 +578,17 @@ class Native:
         return (b'I' if b'\x00\x00\x01\x65' in data else b'V'), data
 
 
+def software_level(size, fps):
+    w, h = size
+    blocks = ((w + 15) // 16) * ((h + 15) // 16)
+    for level, picture, rate in [(40, 8192, 245760), (42, 8704, 522240),
+                                 (50, 22080, 589824), (51, 36864, 983040),
+                                 (52, 36864, 2073600)]:
+        if blocks <= picture and blocks * fps <= rate:
+            return level
+    raise InvalidStream('level')
+
+
 class Media:
     def __init__(self, portal, audio):
         self.portal = portal
@@ -558,6 +596,8 @@ class Media:
         self.output = threading.Lock()
         self.pipelines = {}
         self.encoder = None
+        self.trial = None
+        self.scale_to = None
         self.native = None
         self.try_native = 'vaapi' if portal and 'vaapi' in sys.argv and not portal.canvas_only else None
         self.bps = 0
@@ -699,7 +739,7 @@ class Media:
             '-s', f'{w}x{h}', '-r', str(fps), '-i', 'pipe:0', '-map', '0:v',
             '-vf', f'scale=out_range=full:out_color_matrix={matrix},format=yuv420p',
             '-colorspace', matrix, '-color_range', 'pc', '-c:v', 'libx264', '-threads', '3',
-            '-level:v', '5.2', '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
+            '-level:v', str(software_level(self.size, fps)), '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
             '-bufsize', '1M', '-g', str(fps), '-x264-params', 'repeat-headers=1:aud=1',
             '-f', 'tee', '[f=framecrc:flush_packets=1]pipe:2|[f=h264:flush_packets=1]pipe:1'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -741,7 +781,10 @@ class Media:
                             revision = self.revision
                         key, self.key = self.key, False
                         bps = self.bps
-                    elif active is None or (active != fps and now >= self.reconfigure_at):
+                        target, self.scale_to = self.scale_to, None
+                    elif active is None or (active != fps and (
+                            now >= self.reconfigure_at or
+                            software_level(self.size, fps) > software_level(self.size, active))):
                         self.close_encoder()
                         self.encoder = self.open_encoder(fps, matrix)
                         self.fresh_encoder = True
@@ -752,15 +795,20 @@ class Media:
                     self.pending_picture = False
                 began = time.monotonic_ns()
                 if self.native:
-                    # The sample (not just its FD) must outlive VPP synchronization.
-                    try:
-                        kind, data = self.encoder.encode(picture, fps, bps, matrix, key)
-                    except Exception:
-                        # Never let PipeWire recycle a surface while a hung
-                        # driver may still be reading from it.
-                        self.encoder.kill()
-                        self.encoder.process.wait()
-                        raise
+                    if target:
+                        result = self.replace_encoder(target, picture, fps, bps, matrix)
+                        if result is None:
+                            del picture
+                            continue
+                        kind, data = result
+                    else:
+                        # Retain the sample until the driver is finished.
+                        try:
+                            kind, data = self.encoder.encode(picture, fps, bps, matrix, key)
+                        except Exception:
+                            self.encoder.kill()
+                            self.encoder.process.wait()
+                            raise
                 else:
                     kind, data = self.encode(self.encoder, picture)
                 elapsed = (time.monotonic_ns() - began) // 1000
@@ -781,6 +829,32 @@ class Media:
                     GLib.idle_add(self.video_error, self.worker)
                 else:
                     self.failed_stream()
+
+    def replace_encoder(self, target, picture, fps, bps, matrix):
+        # Keep the old chain usable while testing a new IDR. A driver error
+        # during a trial must not revoke the grant or release a live DMA-BUF.
+        try:
+            with self.credit:
+                if not self.running:
+                    return None
+                coded = None if target == self.mode[:2] else target
+                self.trial = Native(self.native, coded)
+            _, data = self.trial.encode(picture, fps, bps, matrix, True)
+        except Exception:
+            if self.trial:
+                self.trial.close()
+                self.trial = None
+            if self.running:
+                self.emit(b'F', self.generation, struct.pack('!I', self.open_id))
+                with self.credit:
+                    self.key = True
+                    self.pending_picture = self.latest is not None
+            return None
+        with self.credit:
+            previous, self.encoder = self.encoder, self.trial
+            self.trial = None
+        previous.close()
+        return b'Z', data
 
     def unmapped(self, worker, layout):
         if self.worker is worker and self.layout == layout and self.running:
@@ -897,6 +971,7 @@ class Media:
                 self.bps = bps or 8_000_000
             self.resizing = False
             self.native = self.try_native
+            self.scale_to = None
             self.mode = None
             self.key = False
             self.running = True
@@ -989,6 +1064,8 @@ class Media:
                 self.latest = None
                 self.pending_picture = False
                 self.credit.notify()
+                if self.trial:
+                    self.trial.kill()
                 if self.encoder:
                     self.encoder.kill()
             if self.worker:
@@ -1012,6 +1089,15 @@ class Media:
             op, *args = json.loads(line)
             if op == 'video':
                 self.video(*args)
+            elif op == 'scale':
+                generation, opened, width, height = args
+                with self.credit:
+                    if (self.running and self.native and not self.resizing
+                            and (self.generation, self.open_id) == (generation, opened)
+                            and self.latest is not None):
+                        self.scale_to = (width, height)
+                        self.pending_picture = True
+                        self.credit.notify()
             elif op == 'bps':
                 with self.credit:
                     if self.generation == args[0]:

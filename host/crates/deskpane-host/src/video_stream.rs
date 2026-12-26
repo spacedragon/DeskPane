@@ -1424,6 +1424,12 @@ impl VideoSink {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn portal_coding_boundary(&self) {
+        // Only the coded surface changed. Keep the confirmed input desktop.
+        self.gate.lock().unwrap().invalidate();
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn portal_boundary(&self) {
         let mut g = self.gate.lock().unwrap();
         g.retire_input();
@@ -1843,7 +1849,7 @@ impl ActiveVideoStream {
         gpui_bt601_surface: bool,
         conn: Connection,
         status_tx: StatusSender,
-        (visibility, recovery, adaptive_encoding): (bool, bool, bool),
+        (visibility, recovery, adaptive_encoding, adaptive_encoding_steps): (bool, bool, bool, bool),
     ) -> Result<Self, String> {
         let display_id = match &req.target {
             CaptureTarget::Display { display_id } => {
@@ -1879,7 +1885,8 @@ impl ActiveVideoStream {
             max_fps,
             cursor_mode: req.cursor_mode,
             color_matrix,
-            adaptive_encoding: adaptive_encoding && recovery,
+            adaptive_encoding: adaptive_encoding && (recovery || cfg!(target_os = "linux")),
+            adaptive_encoding_steps,
             chroma_444: initial_policy.office_chroma_444 && !initial_policy.game,
         };
 

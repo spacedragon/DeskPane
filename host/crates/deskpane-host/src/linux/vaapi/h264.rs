@@ -41,11 +41,11 @@ impl Header {
     }
 }
 
-pub(super) fn sequence(width: u32, height: u32, bt709: bool) -> Header {
+pub(super) fn sequence(width: u32, height: u32, bt709: bool, level: u8) -> Header {
     let mut h = Header::nal(0x67);
     h.write(100, 8);
     h.write(0, 8);
-    h.write(52, 8);
+    h.write(u32::from(level), 8);
     h.ue(0);
     h.ue(1); // 4:2:0
     h.ue(0);
@@ -141,18 +141,18 @@ mod tests {
     #[test]
     fn packed_headers_match_reference_and_signal_cropping() {
         assert_eq!(picture().bytes, [0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80]);
-        let s = sequence(1280, 800, false);
+        let s = sequence(1280, 800, false, 40);
         assert_eq!(
             &s.bytes[..13],
-            &[0, 0, 0, 1, 0x67, 100, 0, 52, 0xac, 0x13, 0x12, 0x80, 0x50]
+            &[0, 0, 0, 1, 0x67, 100, 0, 40, 0xac, 0x13, 0x12, 0x80, 0x50]
         );
         assert_ne!(
-            sequence(1920, 1080, true).bytes,
-            sequence(1920, 1088, true).bytes
+            sequence(1920, 1080, true, 42).bytes,
+            sequence(1920, 1088, true, 42).bytes
         );
         assert_ne!(
-            sequence(1918, 1080, true).bytes,
-            sequence(1920, 1080, true).bytes
+            sequence(1918, 1080, true, 42).bytes,
+            sequence(1920, 1080, true, 42).bytes
         );
         assert_eq!(slice(0).bytes[4], 0x65);
         assert_eq!(slice(1).bytes[4], 0x41);
@@ -185,9 +185,9 @@ mod vui_tests {
     #[test]
     fn progressive_full_range_no_reordering() {
         for (bt709, color) in [(true, 1), (false, 6)] {
-            let s = super::sequence(1920, 1080, bt709);
+            let s = super::sequence(1920, 1080, bt709, 42);
             let mut r = Reader(&s.bytes, 40);
-            assert_eq!(r.bits(24), 100 << 16 | 52);
+            assert_eq!(r.bits(24), 100 << 16 | 42);
             assert_eq!(std::array::from_fn(|_| r.ue()), [0, 1, 0, 0]);
             assert_eq!(r.bits(2), 0);
             assert_eq!(std::array::from_fn(|_| r.ue()), [8, 0, 8, 1]);

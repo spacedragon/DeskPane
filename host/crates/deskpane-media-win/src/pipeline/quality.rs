@@ -439,8 +439,8 @@ impl Quality {
     /// A whole window of ordinary frames still over budget even if the
     /// encoder scaled linearly to its minimum. Try that setting directly
     /// before considering a smaller picture. Normal recovery still applies.
-    #[cfg(any(windows, test))]
-    pub(super) fn for_overrun(&mut self, request: u32, path: u32, actual: u64) -> u32 {
+    #[cfg(any(windows, target_os = "linux", test))]
+    pub fn for_overrun(&mut self, request: u32, path: u32, actual: u64) -> u32 {
         if request <= MIN_REQUEST || actual.saturating_mul(u64::from(MIN_REQUEST))
             <= u64::from(request) * u64::from(path)
         {
@@ -457,8 +457,8 @@ impl Quality {
 
     /// A driver stuck at its cold rate can also exhaust the available
     /// compression controls. Output must still prove a sustained overrun.
-    #[cfg(any(windows, test))]
-    pub(super) fn exhausted(&self, request: u32) -> bool {
+    #[cfg(any(windows, target_os = "linux", test))]
+    pub fn exhausted(&self, request: u32) -> bool {
         request == self.desired && (request <= MIN_REQUEST || (
             self.reopen_attempts >= 2 && self.desired < self.cold && self.overshoot_windows >= 2
         ))

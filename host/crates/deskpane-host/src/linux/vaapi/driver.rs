@@ -26,7 +26,7 @@ pub(super) fn bind_parent() -> Option<()> {
 }
 
 pub(super) fn receive() -> Option<(Request, OwnedFd)> {
-    let mut words = [0u32; 8];
+    let mut words = [0u32; 10];
     let mut io = libc::iovec {
         iov_base: words.as_mut_ptr().cast(),
         iov_len: size_of_val(&words),
@@ -56,7 +56,7 @@ pub(super) fn receive() -> Option<(Request, OwnedFd)> {
             return None;
         }
         let fd = OwnedFd::from_raw_fd(libc::CMSG_DATA(c).cast::<i32>().read_unaligned());
-        Some((Request::parse(words)?, fd))
+        Some((Request::surface(words)?, fd))
     }
 }
 
@@ -207,7 +207,7 @@ impl Device {
     }
 
     fn import(&self, fd: BorrowedFd<'_>, request: Request) -> Option<u32> {
-        let (w, h) = (request.format.width, request.format.height);
+        let (w, h) = request.source;
         // SAFETY: DMA-BUF implements SEEK_END for the backing object size.
         let size = u32::try_from(unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) }).ok()?;
         if size < request.offset + request.pitch * (h - 1) + w * 4 {
@@ -378,7 +378,7 @@ impl Device {
         let (cols, rows) = (width.div_ceil(16), height.div_ceil(16));
         if key || changed {
             let mut q = VAEncSequenceParameterBufferH264 {
-                level_idc: 52,
+                level_idc: r.level(),
                 intra_period: 1024,
                 intra_idr_period: 1024,
                 ip_period: 1,
@@ -472,7 +472,7 @@ impl Device {
         if key {
             self.packed(
                 VAEncPackedHeaderSequence,
-                h264::sequence(width, height, bt709),
+                h264::sequence(width, height, bt709, r.level()),
             )?;
             self.packed(VAEncPackedHeaderPicture, h264::picture())?;
         }
