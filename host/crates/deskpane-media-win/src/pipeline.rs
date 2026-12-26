@@ -519,6 +519,7 @@ fn run_windows_display_pipeline<F>(
             };
             let mut cadence = cadence::Cadence::new(requested());
             let opened = cadence.fps();
+            let mut format_rate = crate::encode::FormatRate::new(opened);
             let desired_444 = || {
                 config.recovery.as_ref().map_or(config.chroma_444, |ctrl| {
                     ctrl.want_chroma_444.load(Ordering::Acquire)
@@ -628,7 +629,13 @@ fn run_windows_display_pipeline<F>(
                         && !failed_444
                         && active_chroma != VideoChroma::Yuv444)
                         || (!want_444 && active_chroma == VideoChroma::Yuv444);
-                    if need_chroma_switch {
+                    // Cold opens and live cap changes use the same driver and
+                    // codec fallback order. Never retire a working format on
+                    // a failed rate-only replacement or interrupt a repair.
+                    let change_rate = started && !restarted
+                        && !config.recovery.as_ref().is_some_and(|ctrl| ctrl.hold.load(Ordering::Acquire))
+                        && format_rate.change(cadence.fps(), before);
+                    if need_chroma_switch || change_rate {
                         match open_chroma_pipeline(
                             &capture,
                             width,
@@ -640,7 +647,7 @@ fn run_windows_display_pipeline<F>(
                         ) {
                             Ok((next_conv, next_enc, next_chroma, next_reason, next_diag)) => {
                                 failed_444 = want_444 && next_chroma != VideoChroma::Yuv444;
-                                if next_chroma != active_chroma || next_enc.tier() != tier || next_enc.codec() != codec {
+                                if change_rate || next_chroma != active_chroma || next_enc.tier() != tier || next_enc.codec() != codec {
                                     active_chroma = next_chroma;
                                     converter = next_conv;
                                     encoder = next_enc;
@@ -672,6 +679,9 @@ fn run_windows_display_pipeline<F>(
                                 }) {
                                     return Ok(());
                                 }
+                            }
+                            Err((err, _)) if !need_chroma_switch => {
+                                tracing::warn!("retaining live encoder after frame rate change: {}", policy::sanitize_diagnostic(&err));
                             }
                             Err((err, failure)) => {
                                 if !want_444 {
