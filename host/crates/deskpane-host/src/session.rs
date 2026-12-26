@@ -1674,7 +1674,13 @@ async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     let mut saved = tokio::spawn(async move { host.pair(client, nearby, grant).await });
     let result = tokio::select! {
         biased;
-        _ = stream.read_u8() => return,
+        _ = stream.read_u8() => {
+            // Before commit there is no rollback to restore the retry.
+            if matches!(method, Pairing::Nearby(..)) {
+                retry();
+            }
+            return;
+        }
         Some((offer, mut current)) = async {
             let offer = handoff.await.ok()?;
             Some((offer, runtime.state.lock().await))
@@ -4022,6 +4028,42 @@ async fn failed_nearby_handoff_allows_the_same_device_after_restart() {
     let MessageBody::PairResponse(response) = msg.body else { panic!() };
     assert!(response.approved && response.auth_token.is_some());
     assert_eq!(store.read_state().unwrap().paired_clients.len(), 1);
+}
+
+#[tokio::test]
+async fn nearby_disconnect_before_commit_allows_only_the_same_peer_to_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(pairing_runtime(HostStore::new(dir.path()).unwrap()));
+    let start = Instant::now();
+    for attempt in 0..3 {
+        let now = start + Duration::from_secs(2 * attempt);
+        assert!(allow_prompt(&mut rt.lan_prompts.lock().unwrap(), now, "peer"));
+        let (mut stream, peer) = tokio::io::duplex(4096);
+        let open = Arc::new(AtomicBool::new(true));
+        let check = open.clone();
+        let pause = rt.store.stall_next_save();
+        let mut pair = Box::pin(complete_pairing(
+            &mut stream, &rt, "peer".into(), "Peer".into(),
+            Pairing::Nearby(None, Arc::new(move || check.load(Ordering::Acquire))),
+        ));
+        let resume = tokio::select! {
+            _ = &mut pair => panic!("ended before commit"),
+            resume = pause => resume.unwrap(),
+        };
+        open.store(false, Ordering::Release);
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2), pair).await.unwrap();
+        drop(resume);
+        rt.finish_saves().await;
+        assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
+        assert!(rt.pending_pairings().is_empty());
+        assert!(!allow_prompt(&mut rt.lan_prompts.lock().unwrap(), now, "other"));
+    }
+    let mut prompts = rt.lan_prompts.lock().unwrap();
+    assert!(!allow_prompt(&mut prompts, start + Duration::from_secs(6), "peer"));
+    assert!(allow_prompt(&mut prompts, start + Duration::from_secs(60), "peer"));
 }
 
 #[tokio::test]
