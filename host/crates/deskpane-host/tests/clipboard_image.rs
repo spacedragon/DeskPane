@@ -435,20 +435,20 @@ async fn closing_the_clipboard_of_the_host_ends_images_for_good() {
 /// The Host has read the image, but not offered it when permission ends.
 #[tokio::test]
 async fn an_image_read_before_closing_is_not_offered_after_reopening() {
-    // Takes longer to encode than the session needs to start with it.
-    let large = ClipboardImage::new(1000, 1000, vec![7; 4_000_000]).unwrap();
     // The session picks either of two waiting events first.
     for _ in 0..8 {
         let fx = fixture(false);
         let mut session = Desktop::connect(&fx).await;
-        fx.desktop.simulate_local_clipboard_image_copy(large.clone());
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        // Blocks the session as well, but not the worker that reads.
-        let began = std::time::Instant::now();
-        EncodedImage::encode(&large).unwrap();
-        std::thread::sleep(began.elapsed() * 2);
+        let (read, pixels) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        *fx.desktop.after_image_read.lock().unwrap() = Some(Box::new(move || {
+            read.send(()).unwrap();
+            let _ = wait.recv();
+        }));
+        fx.desktop.simulate_local_clipboard_image_copy(ClipboardImage::new(1, 1, vec![7; 4]).unwrap());
+        within(pixels).await.unwrap();
+        // Let the encoder run, but do not poll the session until both commits.
+        resume.send(()).unwrap();
         reopen_before_session_runs(&fx);
         session.enabled(true).await;
         session.silent().await;

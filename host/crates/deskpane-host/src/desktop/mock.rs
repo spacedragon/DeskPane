@@ -42,8 +42,8 @@ pub struct MockDesktopBackend {
     pub(crate) refuse_text_open: bool,
     #[cfg(test)]
     pub(crate) image_reads: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    pub(crate) after_image_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot checkpoint after the mock has copied pixels, before encoding.
+    pub after_image_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Fails image writes, as when another program holds the clipboard.
     pub clipboard_busy: std::sync::atomic::AtomicBool,
     wakes: std::sync::atomic::AtomicUsize,
@@ -89,7 +89,6 @@ impl Default for MockDesktopBackend {
             refuse_text_open: false,
             #[cfg(test)]
             image_reads: Default::default(),
-            #[cfg(test)]
             after_image_read: Default::default(),
             clipboard_busy: Default::default(),
             wakes: Default::default(),
@@ -246,12 +245,10 @@ impl DesktopBackend for MockDesktopBackend {
     fn read_clipboard_image(&self) -> Result<Option<ClipboardImage>, String> {
         let image = self.clipboard_image();
         #[cfg(test)]
-        {
-            self.image_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let pause = self.after_image_read.lock().unwrap().take();
-            if let Some(pause) = pause {
-                pause();
-            }
+        self.image_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pause = self.after_image_read.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause();
         }
         Ok(image)
     }
