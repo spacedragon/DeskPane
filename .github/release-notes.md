@@ -60,7 +60,7 @@ The slider appears only if the Host has this update too.
 
 ## Manage saved devices
 
-- **Remove a device that is offline.** Every saved device in the sidebar now has its own **Unpair** button. It also works when the device is offline or its status is unknown.
+- **Remove a device that is offline.** Select any saved device and choose **Unpair…** from the **…** menu next to the device title. It works even when the device is not found, a connection failed, or its status is unknown.
 - **What is removed.** Unpairing deletes the pairing and all settings for that device from this computer. It does not change the Host, where you can remove this computer separately.
 - **Safer removal.** Devices with the same name are numbered. If the change cannot be saved, DeskPane tells you and leaves your sessions open.
 
