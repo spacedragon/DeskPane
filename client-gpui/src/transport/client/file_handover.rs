@@ -451,8 +451,10 @@ async fn transfer(upload: bool, ready: bool, picked: bool, event: &str) {
     if !ready {
         files.line.pass.send_replace(1);
         assert!(conn.send(command.take().unwrap()));
-        // This much went through, and stays.
-        while files.passed().0 < 1 {
+        // The wire counter can advance before the receiver writes to disk.
+        // Wait for both observations within the existing transfer timeout.
+        let destination = if upload { &files.there } else { &files.here };
+        while files.passed().0 < 1 || stored(destination) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
