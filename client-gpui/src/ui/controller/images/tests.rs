@@ -53,7 +53,7 @@ impl HostTransport for Joined {
                 self.open.subscribe().wait_for(|open| *open).await.unwrap();
             }
             let (client, server) = tokio::io::duplex(64 * 1024);
-            let session = tokio::spawn(handle_connection(server, host));
+            let session = crate::transport::client::host_runtime().spawn(handle_connection(server, host));
             if target.stream_priority.is_none() {
                 *self.cut.lock().unwrap() = Some(session.abort_handle());
             }

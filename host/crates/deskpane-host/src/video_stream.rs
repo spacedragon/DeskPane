@@ -2422,6 +2422,13 @@ impl ActiveVideoStream {
         self.gate.lock().unwrap().trace.take()
     }
 
+    /// Whether everything up to this frame was sent and acknowledged. The
+    /// sender drops a delta that would wait too long for earlier ones.
+    pub fn settled(&self, seq: u16) -> bool {
+        let g = lock_gate(&self.gate, "settled");
+        g.sent.back() == Some(&seq) && self.tracker.in_flight_frames() == 0
+    }
+
     pub fn health(&self, independent: bool) -> VideoHealth {
         let g = lock_gate(&self.gate, "health");
         let (mut g, current) = refresh_desktop(&self.gate, g, "health", DESKTOP_MATCHES);

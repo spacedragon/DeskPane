@@ -33,7 +33,7 @@ impl HostTransport for Loopback {
             let (mut forward, server) = duplex(256 * 1024);
             let runtime = self.1.clone();
             let tx = self.0.clone();
-            tokio::spawn(async move { handle_connection(server, runtime).await });
+            crate::transport::client::host_runtime().spawn(async move { handle_connection(server, runtime).await });
             tokio::spawn(async move {
                 let (mut reader, mut writer) = tokio::io::split(&mut tap);
                 let (mut back, mut host) = tokio::io::split(&mut forward);

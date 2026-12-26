@@ -108,10 +108,10 @@ impl HostTransport for Line {
         Box::pin(async move {
             let (client, tap) = duplex(1024 * 1024);
             if target.stream_priority.is_none() {
-                tokio::spawn(handle_connection(tap, self.host.clone()));
+                host_runtime().spawn(handle_connection(tap, self.host.clone()));
             } else {
                 let (server, host) = duplex(1024 * 1024);
-                tokio::spawn(handle_connection(host, self.host.clone()));
+                host_runtime().spawn(handle_connection(host, self.host.clone()));
                 let (mut from_client, mut to_client) = tokio::io::split(tap);
                 let (mut from_host, mut to_host) = tokio::io::split(server);
                 let (passed, mut pass) = (self.passed.clone(), self.pass.subscribe());

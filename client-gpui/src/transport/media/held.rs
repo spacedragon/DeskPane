@@ -10,7 +10,7 @@ use deskpane_media_win::{
     pipeline::RecoveryControl,
 };
 use deskpane_protocol::{CaptureTarget, RequestIdr, StartStream, StreamCursorMode, VideoPresented};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
@@ -107,6 +107,11 @@ async fn run(size: usize, plan: Recovery) {
             .unwrap();
         let ready = q.accept(f, Instant::now());
         ack(ready[0].0);
+        // Reading a frame does not mean that the sender knows it. Until it
+        // does, it may drop the next one, and nothing would arrive here.
+        while !video.settled(n as u16) {
+            sleep(Duration::from_millis(1)).await;
+        }
     }
     let start = Instant::now();
     if let Some(control) = &ctrl {
@@ -146,9 +151,15 @@ async fn run(size: usize, plan: Recovery) {
         }
         max
     };
+    // The gate opens when the repair arrives, however late that is on a busy
+    // computer. Keep offering frames until one of them has followed it.
+    let resumed = AtomicBool::new(!guarded);
     let produce = async {
         let mut held = 0;
-        for n in 6..18 {
+        for n in 6.. {
+            if n >= 18 && resumed.load(Ordering::Acquire) {
+                break;
+            }
             tokio::time::sleep_until((start + Duration::from_micros((n - 5) * 16667)).into()).await;
             if ctrl
                 .as_ref()
@@ -169,8 +180,11 @@ async fn run(size: usize, plan: Recovery) {
         let mut failed = 0;
         let end = tokio::time::Instant::now() + Duration::from_millis(260);
         loop {
+            if q.last > Some(5) {
+                resumed.store(true, Ordering::Release);
+            }
             tokio::select! {
-                _=tokio::time::sleep_until(end)=>break,
+                _=tokio::time::sleep_until(end),if resumed.load(Ordering::Acquire)=>break,
                 Ok(stream)=rx.accept_uni(),if reads.len()<6 =>{reads.spawn(async move{reader::quic(stream,healthy,&mut VideoTrace::default()).await});}
                 Some(Ok(frame))=reads.join_next(),if !reads.is_empty()=>{
                     if let Ok(frame)=frame {
