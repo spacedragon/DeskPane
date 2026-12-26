@@ -208,8 +208,7 @@ impl VideoStreamProvider for Encoder {
             let desktop = 1;
             // An encoder that insists on its ten second GOP.
             let periodic = std::env::var_os("LINK_KEYS").is_some();
-            let hz = Some(source.round() as u32);
-            let mut cadence = Cadence::new(config.max_fps, VideoCodec::Hevc, 3840, 2160, hz);
+            let mut cadence = Cadence::new(config.max_fps);
             let mut fps = cadence.budget_fps();
             let mut sampler = Sampler::new(cadence.fps());
             let mut update = 0u64;
@@ -225,7 +224,6 @@ impl VideoStreamProvider for Encoder {
             let initial = quality::initial_target(
                 ctrl.target_bps.load(Ordering::Acquire),
                 tier,
-                ctrl.media.load(Ordering::Acquire),
             );
             let mut quality = Quality::new(initial, start);
             let mut since_key = u64::MAX;
@@ -263,10 +261,9 @@ impl VideoStreamProvider for Encoder {
                 if budget.target_bps() != target {
                     budget.change(now, target);
                 }
-                let media = ctrl.media.load(Ordering::Acquire);
                 let (native, ceiling) = rates(&format(fps), tier);
                 quality.set_native(native);
-                let bps = quality.target(target, ceiling, tier, media, now);
+                let bps = quality.target(target, ceiling, tier, now);
                 if quality.request(bps, now) {
                     quality.accepted(true);
                 }
@@ -276,9 +273,9 @@ impl VideoStreamProvider for Encoder {
                     || ctrl.backpressure.load(Ordering::Acquire)
                     || budget.blocked(now);
                 if !explicit && !ctrl.hold.load(Ordering::Acquire)
-                    && !ctrl.backpressure.load(Ordering::Acquire) && budget.blocked(now)
+                    && budget.under_pressure(now)
                 {
-                    quality.budget_skip();
+                    quality.budget_pressure();
                 }
                 let demand = content(start.elapsed());
                 if sink.frames.is_closed() {

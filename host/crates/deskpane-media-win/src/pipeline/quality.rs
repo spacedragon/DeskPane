@@ -2,49 +2,22 @@ use std::time::{Duration, Instant};
 
 use crate::EncoderTier;
 
-/// Game changes bytes per frame. Media keeps the native sample quality and
-/// spends fewer samples per second via the same measured-byte input gate.
-/// Close below the native rate media gives up at most a quarter of the bits
-/// per sample first, because a path just short of it would otherwise cost
-/// frames all the time. From half the native rate down the quality is full.
-/// Beyond the native rate both use what the path offers, up to the ceiling,
-/// because more quality per sample would not be worth a lower frame rate.
-pub fn encoder_target(path_bps: u32, native_bps: u32, ceiling_bps: u32, media: bool) -> u32 {
-    // Spend up to five frame periods on a media sample. Below the
-    // corresponding ~12 fps, large P frames risk the delivery deadline.
-    if media {
-        let sample = if path_bps >= native_bps / 4 * 3 {
-            path_bps
-        } else {
-            native_bps - path_bps.saturating_sub(native_bps / 2)
-        };
-        path_bps.saturating_mul(5).min(sample).min(ceiling_bps)
+/// Leave headroom for hardware rate-control bursts in every mode. The
+/// byte budget still charges the full bitstream against the path rate.
+pub fn initial_target(path: u32, tier: EncoderTier) -> u32 {
+    if matches!(tier, EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf) {
+        AdaptiveRate::start(path)
     } else {
-        path_bps.min(ceiling_bps)
-    }
-}
-
-/// Leave room for hardware rate-control bursts at startup. The byte gate
-/// still charges the complete bitstream against the original path budget.
-pub fn initial_target(path: u32, tier: EncoderTier, media: bool) -> u32 {
-    if !media
-        && matches!(
-            tier,
-            EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf
-        )
-    {
-        GameRate::start(path)
-    } else {
-        encoder_target(path, u32::MAX, u32::MAX, media)
+        path
     }
 }
 
 #[derive(Default)]
-struct GameRate {
+struct AdaptiveRate {
     path: u32,
     bps: u32,
     rising: Option<Instant>,
-    skips: u32,
+    pressure: u32,
     hot: u8,
     clean: u8,
     backoff: u8,
@@ -60,7 +33,7 @@ struct QualityTrial {
     rollback: bool,
 }
 
-impl GameRate {
+impl AdaptiveRate {
     fn start(path: u32) -> u32 {
         (path / 5 * 4).max(2_000_000).min(path)
     }
@@ -69,7 +42,7 @@ impl GameRate {
         if self.path != path {
             self.clean = 0;
             self.hot = 0;
-            self.skips = 0;
+            self.pressure = 0;
             self.backoff = 0;
             self.stable = None;
             self.trial = None;
@@ -77,7 +50,7 @@ impl GameRate {
             if self.path == 0 {
                 self.bps = Self::start(path);
             } else if path < self.path {
-                self.bps = self.bps.min(path);
+                self.bps = self.bps.min(Self::start(path));
                 self.rising = None;
             } else if self.bps < Self::start(path) {
                 self.rising.get_or_insert(now);
@@ -93,7 +66,7 @@ impl GameRate {
             self.rising = None;
             self.clean = 0;
             self.hot = 0;
-            self.skips = 0;
+            self.pressure = 0;
         }
         self.bps
     }
@@ -101,12 +74,12 @@ impl GameRate {
     // One measured window of deltas, normalized to the sample rate. Neither
     // a single scene cut nor a low capture rate alone calls for a reduction.
     fn observe(&mut self, normalized: u64) {
-        let skips = std::mem::take(&mut self.skips);
+        let pressure = std::mem::take(&mut self.pressure);
         if self.rising.is_some() {
             return;
         }
         let path = u64::from(self.path);
-        if skips >= 2 && normalized > path * 105 / 100 {
+        if pressure >= 2 && normalized > path * 105 / 100 {
             self.trial = None;
             self.clean = 0;
             // A live increase can disturb an otherwise healthy encoder.
@@ -151,7 +124,7 @@ impl GameRate {
             // next step, leaving a little slack until the final step.
             let next = (self.bps + self.path / 20).min(self.path);
             let allowance = if next == self.path { path } else { path * 97 / 100 };
-            if skips == 0 && self.bps < self.path
+            if pressure == 0 && self.bps < self.path
                 && normalized.saturating_mul(u64::from(next)) <= allowance * u64::from(self.bps)
             {
                 self.clean += 1;
@@ -181,7 +154,7 @@ pub struct Quality {
     oversized_windows: u8,
     /// Windows in which the output filled the old rate but not more.
     capped_windows: u8,
-    game: Option<GameRate>,
+    adaptive: Option<AdaptiveRate>,
 }
 
 impl Quality {
@@ -208,7 +181,7 @@ impl Quality {
             overshoot_windows: 0,
             oversized_windows: 0,
             capped_windows: 0,
-            game: None,
+            adaptive: None,
         }
     }
 
@@ -224,40 +197,26 @@ impl Quality {
         self.native = native;
     }
 
-    /// Encoder target for this tick. Only the hardware game path uses
-    /// temporary headroom. Pass the result to request before writing it.
-    pub fn target(
-        &mut self,
-        path: u32,
-        ceiling: u32,
-        tier: EncoderTier,
-        media: bool,
-        now: Instant,
-    ) -> u32 {
-        if media
-            || !matches!(
-                tier,
-                EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf
-            )
-        {
-            self.game = None;
-            encoder_target(path, self.native, ceiling, media)
-        } else {
-            let path = path.min(ceiling);
-            // A scene change alone should not disturb a working full-rate encoder.
-            let game = self.game.get_or_insert_with(GameRate::default);
-            if game.path == 0 && self.desired == path && !self.failed {
-                game.path = path;
-                game.bps = path;
-            }
-            game.target(path, now)
+    /// Give each sample its share of the available bitrate, independently
+    /// of the scene policy. Hardware can probe for extra headroom.
+    pub fn target(&mut self, path: u32, ceiling: u32, tier: EncoderTier, now: Instant) -> u32 {
+        let path = path.min(ceiling);
+        if !matches!(tier, EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf) {
+            self.adaptive = None;
+            return path;
         }
+        let adaptive = self.adaptive.get_or_insert_with(AdaptiveRate::default);
+        if adaptive.path == 0 && self.desired == path && !self.failed {
+            adaptive.path = path;
+            adaptive.bps = path;
+        }
+        adaptive.target(path, now)
     }
 
-    /// A fresh capture was skipped solely for byte debt.
-    pub fn budget_skip(&mut self) {
-        if let Some(game) = &mut self.game {
-            game.skips = game.skips.saturating_add(1);
+    /// Count pressure before the last-resort input gate starts dropping.
+    pub fn budget_pressure(&mut self) {
+        if let Some(rate) = &mut self.adaptive {
+            rate.pressure = rate.pressure.saturating_add(1);
         }
     }
 
@@ -265,7 +224,7 @@ impl Quality {
     /// Only undo an actual quality increase, never reduce the baseline
     /// because two unrelated pictures were too large.
     pub fn local_cut(&mut self, now: Instant) {
-        let Some(g) = &mut self.game else { return };
+        let Some(g) = &mut self.adaptive else { return };
         g.clean = 0;
         let Some(trial) = &mut g.trial else { return };
         if now.saturating_duration_since(self.since) > Duration::from_secs(8) {
@@ -283,7 +242,7 @@ impl Quality {
         if desired == self.desired {
             return false;
         }
-        if let Some(g) = &mut self.game {
+        if let Some(g) = &mut self.adaptive {
             g.trial = g.stable.and_then(|(previous, _)| {
                 (previous == self.desired && desired > previous && !self.failed)
                     .then_some(QualityTrial { previous, first_cut: None, rollback: false })
@@ -298,8 +257,8 @@ impl Quality {
     /// The encoder gives each sample the same bits as before, which is another
     /// bitrate at the new frame rate. The next `request` corrects it.
     pub fn set_fps(&mut self, old: u32, new: u32) {
-        if let Some(g) = &mut self.game {
-            g.skips = 0;
+        if let Some(g) = &mut self.adaptive {
+            g.pressure = 0;
             g.hot = 0;
             g.clean = 0;
             g.tuning = false;
@@ -318,19 +277,15 @@ impl Quality {
     pub fn accepted(&mut self, ok: bool) {
         self.failed = !ok;
         if !ok {
-            if let Some(g) = &mut self.game {
+            if let Some(g) = &mut self.adaptive {
                 g.trial = None;
             }
         }
     }
 
     pub fn observe(&mut self, normalized_bps: u64) {
-        self.observe_sample(normalized_bps, false);
-    }
-
-    pub(super) fn observe_sample(&mut self, normalized_bps: u64, media: bool) {
-        if let Some(game) = &mut self.game {
-            game.observe(normalized_bps);
+        if let Some(adaptive) = &mut self.adaptive {
+            adaptive.observe(normalized_bps);
         }
         // Only use observations made before the cut. Sparse samples after
         // throttling can inflate deltas even on otherwise compressible motion.
@@ -357,15 +312,15 @@ impl Quality {
                 self.capped_windows = 0;
             }
         }
-        // A live game cut can include a short burst at the previous rate.
+        // A live rate cut can include a short burst at the previous rate.
         // Require a second measured window before blocking capture to reopen.
         // A gross miss (under half cadence at budget) still acts immediately.
         // This changes only the retry decision, never the measured byte debt.
         // A driver may miss a soft quality target but still respect the path.
-        let desired = u64::from(self.game.as_ref().map_or(self.desired, |g| g.path));
+        let desired = u64::from(self.adaptive.as_ref().map_or(self.desired, |g| g.path));
         self.overshoot_windows = if normalized_bps <= desired * 11 / 10 {
             0
-        } else if media || normalized_bps > desired * 2 {
+        } else if normalized_bps > desired * 2 {
             2
         } else {
             self.overshoot_windows.saturating_add(1)
@@ -377,7 +332,7 @@ impl Quality {
     }
 
     pub fn should_reopen_with_policy(&mut self, now: Instant, keep_on_rejection: bool) -> bool {
-        if self.game.as_ref().is_some_and(|g| g.tuning && self.cold <= g.path) {
+        if self.adaptive.as_ref().is_some_and(|g| g.tuning && self.cold <= g.path) {
             return false;
         }
         if self.failed && keep_on_rejection {
@@ -401,7 +356,7 @@ impl Quality {
     }
 
     pub fn reopened(&mut self) {
-        if let Some(g) = &mut self.game {
+        if let Some(g) = &mut self.adaptive {
             g.trial = None;
         }
         self.cold = self.desired;
@@ -429,7 +384,6 @@ impl IntelRateChange {
         current: &dyn crate::HardwareVideoEncoder,
         quality: &mut Quality,
         fps: u32,
-        media: bool,
         now: Instant,
     ) -> Option<crate::MftHardwareEncoder> {
         use crate::{HardwareVideoEncoder, MftHardwareEncoder};
@@ -440,7 +394,7 @@ impl IntelRateChange {
         // `Quality` counts in bits per second at the effective frame rate.
         let current = super::programmed_bps(cfg.bitrate_bps, fps, cfg.fps);
         let desired = super::programmed_bps(quality.desired, cfg.fps, fps);
-        let eligible = quality.needs_background_rate(current, media);
+        let eligible = quality.needs_background_rate(current);
         if let Some(task) = &self.pending {
             if !task.is_finished() {
                 return None;
@@ -491,11 +445,10 @@ impl Quality {
     }
 
     #[cfg(any(windows, test))]
-    fn needs_background_rate(&self, current: u32, media: bool) -> bool {
+    fn needs_background_rate(&self, current: u32) -> bool {
         self.failed
             && (self.desired > current
-                || (!media
-                    && self.oversized_windows < 2
+                || (self.oversized_windows < 2
                     && current >= 30_000_000
                     && self.desired <= current / 2))
     }
@@ -517,9 +470,9 @@ mod tests {
             );
             config.bitrate_bps = native;
             let mut quality = Quality::for_session(&config, 60, native, now);
-            let desired = quality.target(path, ceiling, EncoderTier::Nvenc, true, now);
+            let desired = quality.target(path, ceiling, EncoderTier::Nvenc, now);
             assert!(quality.request(desired, now));
-            assert_eq!(super::super::programmed_bps(desired, config.fps, 60), path);
+            assert_eq!(super::super::programmed_bps(desired, config.fps, 60), path / 5 * 4);
             quality.accepted(true);
             assert!(!quality.request(desired, now));
         }
@@ -539,11 +492,11 @@ mod tests {
         config.bitrate_bps = native / 2;
         for tier in [Amf, MediaFoundationHw, Amf] {
             let mut quality = Quality::for_session(&config, 120, native, now);
-            let desired = quality.target(path, ceiling, tier, true, now);
+            let desired = quality.target(path, ceiling, tier, now);
             assert!(quality.request(desired, now));
             assert_eq!(
                 super::super::programmed_bps(desired, config.fps, 120),
-                path / 2
+                path / 5 * 2
             );
             quality.accepted(true);
             assert!(!quality.request(desired, now));
@@ -551,26 +504,26 @@ mod tests {
     }
 
     #[test]
-    fn game_reserves_room_only_on_hardware_and_coalesces_rises() {
+    fn adaptive_reserves_room_only_on_hardware_and_coalesces_rises() {
         let t = Instant::now();
         let mut q = Quality::new(36_000_000, t).with_native(45_000_000);
         let cap = 160_000_000;
         for tier in [MediaFoundationHw, Nvenc, Amf] {
-            assert_eq!(initial_target(45_000_000, tier, false), 36_000_000);
+            assert_eq!(initial_target(45_000_000, tier), 36_000_000);
         }
-        assert_eq!(initial_target(45_000_000, MediaFoundationSw, false), 45_000_000);
+        assert_eq!(initial_target(45_000_000, MediaFoundationSw), 45_000_000);
         let mut rate = |path, ms| {
-            q.target(path, cap, MediaFoundationHw, false, t + Duration::from_millis(ms))
+            q.target(path, cap, MediaFoundationHw, t + Duration::from_millis(ms))
         };
         assert_eq!(rate(45_000_000, 0), 36_000_000);
         assert_eq!(rate(50_625_000, 600), 36_000_000);
         assert_eq!(rate(56_953_125, 1200), 36_000_000);
         assert_eq!(rate(56_953_125, 1500), 45_562_500);
         assert_eq!(rate(200_000_000, 1600), 128_000_000);
-        assert_eq!(rate(18_000_000, 1700), 18_000_000);
+        assert_eq!(rate(18_000_000, 1700), 14_400_000);
         assert_eq!(rate(2_000_000, 1800), 2_000_000);
-        assert_eq!(q.target(12_000_000, cap, MediaFoundationHw, true, t), 45_000_000);
-        assert_eq!(q.target(12_000_000, cap, MediaFoundationSw, false, t), 12_000_000);
+        assert_eq!(q.target(12_000_000, cap, MediaFoundationHw, t), 9_600_000);
+        assert_eq!(q.target(12_000_000, cap, MediaFoundationSw, t), 12_000_000);
     }
 
     #[test]
@@ -580,7 +533,7 @@ mod tests {
             let mut q = Quality::new(start, t);
             for n in 0..90 {
                 let now = t + Duration::from_millis(n * 500);
-                assert_eq!(q.target(path, path, MediaFoundationHw, false, now), start);
+                assert_eq!(q.target(path, path, MediaFoundationHw, now), start);
                 if n % 5 == 0 {
                     q.local_cut(now);
                 }
@@ -596,12 +549,12 @@ mod tests {
         let path = 160_000_000;
         let trial = || {
             let mut q = Quality::new(128_000_000, t);
-            q.target(path, path, MediaFoundationHw, false, t);
+            q.target(path, path, MediaFoundationHw, t);
             for expected in [136_000_000, 144_000_000] {
                 for _ in 0..30 {
                     q.observe(u64::from(q.desired));
                 }
-                assert_eq!(q.target(path, path, MediaFoundationHw, false, t), expected);
+                assert_eq!(q.target(path, path, MediaFoundationHw, t), expected);
                 assert!(q.request(expected, t));
                 q.accepted(true);
             }
@@ -620,42 +573,42 @@ mod tests {
             q.observe(144_000_000);
             let now = t + Duration::from_millis(second);
             q.local_cut(now);
-            assert_eq!(q.target(path, path, MediaFoundationHw, false, now), 144_000_000);
+            assert_eq!(q.target(path, path, MediaFoundationHw, now), 144_000_000);
             q.observe(144_000_000);
-            assert_eq!(q.target(path, path, MediaFoundationHw, false, now), expected);
+            assert_eq!(q.target(path, path, MediaFoundationHw, now), expected);
             if q.request(expected, now) {
                 q.accepted(true);
                 for _ in 0..59 {
                     q.observe(136_000_000);
                 }
-                assert_eq!(q.target(path, path, MediaFoundationHw, false, now), expected);
+                assert_eq!(q.target(path, path, MediaFoundationHw, now), expected);
                 assert!(!q.should_reopen(now + Duration::from_secs(5)));
                 q.observe(136_000_000);
-                assert_eq!(q.target(path, path, MediaFoundationHw, false, now), 144_000_000);
+                assert_eq!(q.target(path, path, MediaFoundationHw, now), 144_000_000);
             }
         }
         let mut q = trial();
         q.local_cut(t);
-        q.target(90_000_000, path, MediaFoundationHw, false, t);
+        q.target(90_000_000, path, MediaFoundationHw, t);
         q.local_cut(t + Duration::from_secs(1));
-        q.observe(90_000_000);
-        assert_eq!(q.target(90_000_000, path, MediaFoundationHw, false, t), 90_000_000);
+        q.observe(72_000_000);
+        assert_eq!(q.target(90_000_000, path, MediaFoundationHw, t), 72_000_000);
     }
 
     #[test]
-    fn working_game_rate_is_not_cut_until_repeated_budget_pressure() {
+    fn working_adaptive_rate_is_not_cut_until_repeated_budget_pressure() {
         let t = Instant::now();
         let path = 120_000_000;
         let mut q = Quality::new(path, t);
-        let target = |q: &mut Quality| q.target(path, path, MediaFoundationHw, false, t);
+        let target = |q: &mut Quality| q.target(path, path, MediaFoundationHw, t);
         assert_eq!(target(&mut q), path);
         for _ in 0..4 {
             q.observe(145_000_000);
         }
         assert_eq!(target(&mut q), path);
         for expected in [path, 96_000_000] {
-            q.budget_skip();
-            q.budget_skip();
+            q.budget_pressure();
+            q.budget_pressure();
             q.observe(144_000_000);
             assert_eq!(target(&mut q), expected);
         }
@@ -667,49 +620,49 @@ mod tests {
             assert_eq!(target(&mut q), 96_000_000 + n / 60 * 6_000_000);
         }
         // A real path cut retains the ordinary rejection/recovery behavior.
-        let next = q.target(20_000_000, path, MediaFoundationHw, false, t);
+        let next = q.target(20_000_000, path, MediaFoundationHw, t);
         assert!(q.request(next, t));
         q.accepted(false);
         assert!(q.should_reopen(t + Duration::from_secs(1)));
     }
 
     #[test]
-    fn game_recovery_prices_the_next_step_and_requires_unbroken_slack() {
-        let mut game = GameRate::default();
+    fn adaptive_recovery_prices_the_next_step_and_requires_unbroken_slack() {
+        let mut adaptive = AdaptiveRate::default();
         let t = Instant::now();
-        assert_eq!(game.target(160_000_000, t), 128_000_000);
+        assert_eq!(adaptive.target(160_000_000, t), 128_000_000);
         for _ in 0..24 {
-            game.observe(154_000_000);
+            adaptive.observe(154_000_000);
         }
         for _ in 0..29 {
-            game.observe(128_000_000);
+            adaptive.observe(128_000_000);
         }
-        game.skips = 1;
-        game.observe(128_000_000);
+        adaptive.pressure = 1;
+        adaptive.observe(128_000_000);
         for _ in 0..29 {
-            game.observe(128_000_000);
+            adaptive.observe(128_000_000);
         }
-        assert_eq!(game.bps, 128_000_000);
-        game.observe(128_000_000);
-        assert_eq!(game.bps, 136_000_000);
-        game.skips = 4;
-        game.observe(204_000_000);
-        assert_eq!(game.bps, 128_000_000);
+        assert_eq!(adaptive.bps, 128_000_000);
+        adaptive.observe(128_000_000);
+        assert_eq!(adaptive.bps, 136_000_000);
+        adaptive.pressure = 4;
+        adaptive.observe(204_000_000);
+        assert_eq!(adaptive.bps, 128_000_000);
         for _ in 0..240 {
-            game.observe(u64::from(game.bps));
+            adaptive.observe(u64::from(adaptive.bps));
         }
-        assert_eq!(game.bps, 160_000_000);
+        assert_eq!(adaptive.bps, 160_000_000);
     }
 
     #[test]
-    fn game_burst_after_a_gap_reduces_encoder_rate_without_refunding_bytes() {
+    fn adaptive_burst_after_a_gap_reduces_encoder_rate_without_refunding_bytes() {
         use crate::pipeline::{EncodeBudget, RecoveryControl};
         use crate::{encode::Recovery, EncodedVideoFrame};
         let run = |adaptive: bool| {
             let t = Instant::now();
             let path = 160_000_000;
             let mut budget = EncodeBudget::new(t, 60, path);
-            let initial = if adaptive { initial_target(path, MediaFoundationHw, false) } else { path };
+            let initial = if adaptive { initial_target(path, MediaFoundationHw) } else { path };
             let mut q = Quality::new(initial, t);
             let ctrl = RecoveryControl::default();
             let (mut frames, mut bytes) = (0, 0u64);
@@ -717,7 +670,7 @@ mod tests {
                 let gap = if tick > 0 { 133_333 } else { 0 };
                 let now = t + Duration::from_micros(tick * 1_000_000 / 60 + gap);
                 let bps = if adaptive {
-                    q.target(path, path, MediaFoundationHw, false, now)
+                    q.target(path, path, MediaFoundationHw, now)
                 } else {
                     path
                 };
@@ -725,8 +678,10 @@ mod tests {
                     q.accepted(true);
                 }
                 assert!(!q.should_reopen(now), "adaptive={adaptive}, tick={tick}");
+                if budget.under_pressure(now) {
+                    q.budget_pressure();
+                }
                 if budget.blocked(now) {
-                    q.budget_skip();
                     continue;
                 }
                 // Synthetic encoder consumes 18% more than requested per delta.
@@ -753,20 +708,13 @@ mod tests {
     }
 
     #[test]
-    fn media_keeps_native_quality_below_the_native_rate_and_uses_spare_capacity() {
-        let target = |path, media| encoder_target(path, 45_000_000, 160_000_000, media);
-        for (path, game, media) in [
-            (6_000_000, 6_000_000, 30_000_000),
-            (12_000_000, 12_000_000, 45_000_000),
-            (22_500_000, 22_500_000, 45_000_000),
-            (28_000_000, 28_000_000, 39_500_000),
-            (33_750_000, 33_750_000, 33_750_000),
-            (40_000_000, 40_000_000, 40_000_000),
-            (45_000_000, 45_000_000, 45_000_000),
-            (90_000_000, 90_000_000, 90_000_000),
-            (200_000_000, 160_000_000, 160_000_000),
-        ] {
-            assert_eq!((target(path, false), target(path, true)), (game, media));
+    fn path_cuts_lower_bits_before_admission_even_with_a_high_native_rate() {
+        let now = Instant::now();
+        for tier in [Amf, Nvenc, MediaFoundationHw, MediaFoundationSw] {
+            let mut q = Quality::new(45_000_000, now).with_native(45_000_000);
+            for path in [45_000_000, 22_500_000, 11_250_000, 4_500_000] {
+                assert!(q.target(path, 160_000_000, tier, now) <= path);
+            }
         }
     }
 
@@ -819,7 +767,7 @@ mod tests {
         let mut q = Quality::new(45_000_000, t);
         assert!(q.request(11_400_000, t));
         q.accepted(true);
-        // Replay two game windows as normalized samples, not as device timings.
+        // Replay two observation windows as normalized samples, not as device timings.
         q.observe(1_426_031 * 8 * 60 / 54);
         assert!(!q.should_reopen(t + Duration::from_millis(510)));
         q.observe(1_163_628 * 8 * 60 / 53);
@@ -846,12 +794,6 @@ mod tests {
         assert!(q.should_reopen(t + Duration::from_secs(2)));
         q.reopened();
         assert!(!q.should_reopen(t + Duration::from_secs(6)));
-
-        let mut media = Quality::new(45_000_000, t);
-        media.request(11_400_000, t);
-        media.accepted(true);
-        media.observe_sample(14_100_000, true);
-        assert!(media.should_reopen(t + Duration::from_millis(510)));
     }
 
     #[test]
@@ -865,29 +807,28 @@ mod tests {
             assert!(q.request(12_000_000, t));
             q.accepted(false);
             q.observe(139_000_000);
-            assert_eq!(q.needs_background_rate(45_000_000, false), allow);
+            assert_eq!(q.needs_background_rate(45_000_000), allow);
             assert!(q.request(45_000_000, t));
             q.observe(42_000_000);
             assert!(q.request(12_000_000, t));
             q.accepted(false);
-            assert!(q.needs_background_rate(45_000_000, false));
+            assert!(q.needs_background_rate(45_000_000));
         }
     }
 
     #[test]
-    fn prepare_only_rejected_deep_game_cuts_and_restore() {
+    fn prepare_only_rejected_deep_cuts_and_restore() {
         let mut q = Quality::new(45_000_000, Instant::now());
         assert!(q.request(11_400_000, Instant::now()));
         q.accepted(true);
-        assert!(!q.needs_background_rate(45_000_000, false));
+        assert!(!q.needs_background_rate(45_000_000));
         q.accepted(false);
-        assert!(q.needs_background_rate(45_000_000, false));
-        assert!(!q.needs_background_rate(45_000_000, true));
-        assert!(!q.needs_background_rate(15_000_000, false));
+        assert!(q.needs_background_rate(45_000_000));
+        assert!(!q.needs_background_rate(15_000_000));
         assert!(q.request(45_000_000, Instant::now()));
         q.accepted(false);
-        assert!(!q.needs_background_rate(45_000_000, false));
-        assert!(q.needs_background_rate(11_400_000, true));
+        assert!(!q.needs_background_rate(45_000_000));
+        assert!(q.needs_background_rate(11_400_000));
     }
 
     #[test]

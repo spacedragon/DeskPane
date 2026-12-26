@@ -66,7 +66,7 @@ impl EncoderTier {
     }
 }
 
-/// HEVC level 5.2 High tier: 4K at 120 fps, the largest format the Host offers.
+/// Keep the path ceiling at the HEVC level 5.2 High tier bitrate.
 pub const MAX_BITRATE_BPS: u32 = 240_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +85,30 @@ pub struct EncoderConfig {
     pub bitrate_bps: u32,
     pub color_matrix: ColorMatrix,
     pub chroma: VideoChroma,
+}
+
+/// Prefer HEVC when H.264 would exceed level 5.2. Keep every negotiated
+/// fallback, including H.264 alone for clients without HEVC.
+#[cfg(any(windows, test))]
+fn codecs_for_rate(prefs: &[VideoCodec], width: u32, height: u32, fps: u32) -> Vec<VideoCodec> {
+    let mut codecs = prefs.to_vec();
+    let blocks = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    if blocks.saturating_mul(u64::from(fps)) > 2_073_600 {
+        if let Some(index) = codecs.iter().position(|c| *c == VideoCodec::Hevc) {
+            codecs[..=index].rotate_right(1);
+        }
+    }
+    codecs
+}
+
+#[test]
+fn high_rates_prefer_a_negotiated_format_without_removing_fallbacks() {
+    use VideoCodec::{H264, Hevc};
+    let codecs = |prefs: &[VideoCodec], fps| codecs_for_rate(prefs, 3840, 2160, fps);
+    assert_eq!(codecs(&[H264, Hevc], 60), [H264, Hevc]);
+    assert_eq!(codecs(&[H264, Hevc], 90), [Hevc, H264]);
+    assert_eq!(codecs(&[H264], 120), [H264]);
+    assert!(codecs(&[], 120).is_empty());
 }
 
 impl EncoderConfig {
@@ -346,7 +370,7 @@ pub(crate) fn create_encoder_with_diagnostics(
     let result = policy::with_global_state(pixel_format, |tracker, limiter| {
         policy::select_encoder_with(
             &adapter,
-            codec_prefs,
+            &codecs_for_rate(codec_prefs, width, height, fps),
             preference,
             pixel_format,
             last_runtime_failure,

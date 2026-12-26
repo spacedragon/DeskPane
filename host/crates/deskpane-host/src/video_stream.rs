@@ -3414,13 +3414,13 @@ mod tests {
     }
 
     #[test]
-    fn manual_and_auto_game_policy_preserve_target_fps_under_low_bandwidth_and_mode_switches() {
-        for (requested, reduced, ceiling) in [(60, 30, 100_000_000), (120, 40, 160_000_000)] {
-            check_game_policy_on_sixty_hz_display(requested, reduced, ceiling);
+    fn all_modes_preserve_client_fps_under_low_bandwidth_and_slow_encoding() {
+        for (requested, ceiling) in [(60, 160_000_000), (75, 240_000_000), (120, 240_000_000)] {
+            check_mode_switch(requested, ceiling);
         }
     }
 
-    fn check_game_policy_on_sixty_hz_display(requested: u16, reduced: u32, ceiling: u32) {
+    fn check_mode_switch(requested: u16, ceiling: u32) {
         use deskpane_media_win::pipeline::{AcquireSample, Cadence};
         let ctrl = Arc::new(RecoveryControl::default());
         let (frames, _rx) = mpsc::channel(8);
@@ -3442,90 +3442,36 @@ mod tests {
             height: 2160,
             fps: 60,
         });
-        let mut cadence =
-            Cadence::new(60, deskpane_protocol::VideoCodec::Hevc, 3840, 2160, Some(60));
-        let mut now = Instant::now();
-        let push_capture = |fps: u32| {
+        let mut cadence = Cadence::new(60);
+        for game in [false, true, false] {
+            gate.lock().unwrap().set_policy(VideoPolicy {
+                game,
+                max_mbps: Some(12),
+                max_fps: Some(requested),
+                ..Default::default()
+            });
+            assert_eq!(ctrl.media.load(Ordering::Acquire), !game);
+            assert!(ctrl.target_bps.load(Ordering::Acquire) <= 12_000_000);
+            cadence.request(ctrl.target_fps.load(Ordering::Acquire));
+            assert_eq!(cadence.fps(), u32::from(requested));
             sink.push(StreamPipelineEvent::Capture {
-                acquire: AcquireSample { fps, ..Default::default() },
+                acquire: AcquireSample { fps: cadence.fps(), ..Default::default() },
                 polled_at: Instant::now(),
                 desktop_id: 1,
                 idle: false,
                 reused: false,
                 wait_us: 0,
                 convert_us: 0,
-                encode_us: 0,
-                target_bps: 45_000_000,
+                encode_us: 20_000,
+                target_bps: 12_000_000,
                 rate: (true, Some(0)),
             });
-        };
-
-        // The client can change the request while the source stays at 60 Hz.
-        gate.lock().unwrap().set_policy(VideoPolicy {
-            game: false,
-            max_mbps: None,
-            max_fps: Some(requested),
-            ..Default::default()
-        });
-        assert!(ctrl.media.load(Ordering::Acquire));
-        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
-        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
-        assert_eq!(cadence.fps(), 60);
-        for _ in 0..160 {
-            now += frame_period(cadence.fps()).max(Duration::from_millis(20));
-            cadence.observe(now, Duration::from_millis(20));
-        }
-        assert_eq!(cadence.fps(), reduced);
-        push_capture(cadence.fps());
-        {
             let g = gate.lock().unwrap();
-            assert_eq!(g.stats.target_fps, reduced);
+            assert_eq!(g.stats.target_fps, u32::from(requested));
             assert_eq!(g.rate.ceiling(), ceiling);
+            assert!(g.rate.effective() <= 12_000_000);
             assert_eq!(g.stats.budget_skips, 0);
         }
-
-        // Auto-detected game (or manual SceneLock) flips policy.game = true -> ctrl.media = false.
-        {
-            let mut g = gate.lock().unwrap();
-            let mut p = g.policy;
-            p.game = true;
-            p.max_mbps = Some(12);
-            g.set_policy(p);
-        }
-        assert!(!ctrl.media.load(Ordering::Acquire));
-        assert!(ctrl.target_bps.load(Ordering::Acquire) <= 12_000_000);
-        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
-        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
-        let game_fps = u32::from(requested);
-        let game_ceiling = if game_fps > 60 { 240_000_000 } else { 160_000_000 };
-        assert_eq!(cadence.fps(), game_fps);
-        push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().rate.ceiling(), game_ceiling);
-        for _ in 0..160 {
-            now += Duration::from_millis(20);
-            assert!(!cadence.observe(now, Duration::from_millis(20)));
-        }
-        push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().stats.target_fps, game_fps);
-        assert!(gate.lock().unwrap().rate.effective() <= 12_000_000);
-
-        // Switch back to Office/Media mode: ctrl.media = true, overload protection resumes.
-        {
-            let mut g = gate.lock().unwrap();
-            let mut p = g.policy;
-            p.game = false;
-            g.set_policy(p);
-        }
-        assert!(ctrl.media.load(Ordering::Acquire));
-        cadence.set_game(!ctrl.media.load(Ordering::Acquire));
-        cadence.request(ctrl.target_fps.load(Ordering::Acquire));
-        for _ in 0..160 {
-            now += frame_period(cadence.fps()).max(Duration::from_millis(20));
-            cadence.observe(now, Duration::from_millis(20));
-        }
-        assert_eq!(cadence.fps(), reduced);
-        push_capture(cadence.fps());
-        assert_eq!(gate.lock().unwrap().stats.target_fps, reduced);
     }
 
     #[test]

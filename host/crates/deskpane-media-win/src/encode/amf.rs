@@ -164,11 +164,25 @@ impl Plan {
         if config.chroma != deskpane_protocol::VideoChroma::Yuv420 {
             return Err(EncodeError::InvalidConfig("AMF requires NV12 input".into()));
         }
-        match config.codec {
-            VideoCodec::Hevc => Ok(Self::hevc(config, usage)),
-            VideoCodec::H264 => Ok(Self::h264(config, usage)),
-            VideoCodec::Av1 => Err(EncodeError::UnsupportedCodec(config.codec)),
+        let mut plan = match config.codec {
+            VideoCodec::Hevc => Self::hevc(config, usage),
+            VideoCodec::H264 => Self::h264(config, usage),
+            VideoCodec::Av1 => return Err(EncodeError::UnsupportedCodec(config.codec)),
+        };
+        // Beyond our explicit level table let the driver negotiate the
+        // profile level. A rejected format goes through normal codec fallback.
+        let fps = u64::from(config.delivered_fps.max(config.fps));
+        let exceeds_table = if config.codec == VideoCodec::Hevc {
+            let pixels = u64::from(config.width) * u64::from(config.height);
+            pixels > 8_912_896 || pixels * fps > 1_069_547_520
+        } else {
+            let blocks = u64::from(config.width.div_ceil(16)) * u64::from(config.height.div_ceil(16));
+            blocks > 36_864 || blocks * fps > 2_073_600
+        };
+        if exceeds_table {
+            plan.before.retain(|(name, _)| !name.ends_with("ProfileLevel"));
         }
+        Ok(plan)
     }
 
     fn hevc(config: &EncoderConfig, usage: Usage) -> Self {
@@ -639,6 +653,18 @@ mod tests {
             all.sort_unstable();
             all.dedup();
             assert_eq!(all.len(), count);
+        }
+    }
+
+    #[test]
+    fn drivers_choose_levels_beyond_the_explicit_table() {
+        for (codec, fps) in [(VideoCodec::Hevc, 144), (VideoCodec::H264, 90)] {
+            let mut cfg = config(codec, false);
+            cfg.width = 3840;
+            cfg.height = 2160;
+            cfg.delivered_fps = fps;
+            let plan = Plan::new(&cfg, Usage::UltraLowLatency).unwrap();
+            assert!(!plan.before.iter().any(|(name, _)| name.ends_with("ProfileLevel")));
         }
     }
 

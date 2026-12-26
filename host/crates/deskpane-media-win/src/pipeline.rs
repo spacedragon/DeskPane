@@ -517,24 +517,15 @@ fn run_windows_display_pipeline<F>(
                 config.recovery.as_ref().map(|c| c.target_fps.load(Ordering::Acquire))
                     .filter(|fps| *fps != 0).unwrap_or(config.max_fps)
             };
-            let preferred = config.codec_prefs.first().copied().unwrap_or(VideoCodec::Hevc);
-            let refresh = capture.refresh_hz();
-            let initial_game = config
-                .recovery
-                .as_ref()
-                .is_some_and(|c| !c.media.load(Ordering::Acquire));
-            let mut opened_cadence =
-                cadence::Cadence::new(requested(), preferred, width, height, refresh);
-            opened_cadence.set_game(initial_game);
-            let opened = opened_cadence.fps();
+            let mut cadence = cadence::Cadence::new(requested());
+            let opened = cadence.fps();
             let desired_444 = || {
                 config.recovery.as_ref().map_or(config.chroma_444, |ctrl| {
                     ctrl.want_chroma_444.load(Ordering::Acquire)
                 })
             };
             let initial = |tier| config.recovery.as_ref().map_or(u32::MAX, |ctrl| {
-                quality::initial_target(ctrl.target_bps.load(Ordering::Acquire),
-                    tier, ctrl.media.load(Ordering::Acquire))
+                quality::initial_target(ctrl.target_bps.load(Ordering::Acquire), tier)
             });
             let initial_request = conversion.request(desired_444(), std::time::Instant::now());
             let (mut converter, mut encoder, mut active_chroma, chroma_reason, diag) =
@@ -583,24 +574,9 @@ fn run_windows_display_pipeline<F>(
             let mut started = false;
             let mut key = KeyRecovery::default();
             let created = std::time::Instant::now();
-            // The codec is known now, and can lower the rate further.
-            let mut cadence =
-                cadence::Cadence::new(requested(), encoder.codec(), width, height, refresh);
-            cadence.set_game(
-                config
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|c| !c.media.load(Ordering::Acquire)),
-            );
             // `fps` divides the bitrate, `cadence.fps()` schedules samples.
             let mut fps = cadence.budget_fps();
             let mut pacer = pacing::FramePacer::new(cadence.fps());
-            pacer.set_game(
-                config
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|c| !c.media.load(Ordering::Acquire)),
-            );
             let due_timer = pacing::DueTimer::new();
             let mut local_cut = false;
             let mut picture = cadence::PictureMask::default();
@@ -617,6 +593,7 @@ fn run_windows_display_pipeline<F>(
             let mut restarted = false;
             let mut intel_change = quality::IntelRateChange::default();
             let mut refresh = false;
+            let mut still = cadence::StillRefresh::default();
             let mut last_compact = None::<std::time::Instant>;
             let mut stalled_since = None;
             let mut media_only = false;
@@ -630,7 +607,6 @@ fn run_windows_display_pipeline<F>(
                         .recovery
                         .as_ref()
                         .is_some_and(|c| !c.media.load(Ordering::Acquire));
-                    cadence.set_game(game_mode);
                     cadence.request(requested());
                     pacer.set_game(game_mode);
                     pacer.set_fps(cadence.fps());
@@ -830,7 +806,7 @@ fn run_windows_display_pipeline<F>(
                         if budget.target != target {
                             budget.change(now, target);
                         }
-                        let desired = quality.target(target, ceiling, tier, media, now);
+                        let desired = quality.target(target, ceiling, tier, now);
                         if quality.request(desired, now) {
                             let result = encoder.reconfigure_bitrate(cadence::programmed_bps(
                                 desired,
@@ -848,11 +824,14 @@ fn run_windows_display_pipeline<F>(
                         }
                         held = ctrl.hold.load(Ordering::Acquire);
                         pressure = ctrl.backpressure.load(Ordering::Acquire);
+                        if !idle && !held && budget.under_pressure(now) {
+                            quality.budget_pressure();
+                        }
                         blocked = budget.blocked(now);
                         plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
                         if !idle && !held && !pressure && !blocked && plan == Recovery::Normal && !restarted {
                             let next = if encoder.intel_hevc() && quality.rejected() {
-                                intel_change.poll(capture.device(), encoder.as_ref(), &mut quality, fps, media, now)
+                                intel_change.poll(capture.device(), encoder.as_ref(), &mut quality, fps, now)
                                     .map(|next| {
                                         budget.charge_next_key();
                                         Box::new(next) as Box<dyn crate::HardwareVideoEncoder>
@@ -904,7 +883,13 @@ fn run_windows_display_pipeline<F>(
                         last_compact = Some(std::time::Instant::now());
                     }
                     let convert = std::time::Instant::now();
-                    let reuse = force || ltr || (refresh && !hold);
+                    let refine = still.update(
+                        now,
+                        !idle,
+                        budget.target < native,
+                        started && !hold && !masked && !pacer.has_waiting() && !budget.under_pressure(now),
+                    );
+                    let reuse = force || ltr || refine || (refresh && !hold);
                     let sample = if fresh.is_none() && !reuse {
                         None
                     } else if fresh.is_none() && converter.last_output_texture().is_some() {
@@ -937,9 +922,6 @@ fn run_windows_display_pipeline<F>(
                         acquire.hold_skip = held;
                         acquire.pressure_skip = !held && pressure;
                         acquire.budget_skip = !held && !pressure && blocked;
-                        if acquire.budget_skip {
-                            quality.budget_skip();
-                        }
                     }
                     if !skip {
                         refresh =
@@ -951,7 +933,6 @@ fn run_windows_display_pipeline<F>(
                         picture.encoded();
                     }
                     acquire.ordinary = Some(capture.ordinary() && picture.clear(masked));
-                    let encoded_sample = sample.is_some() && !skip;
                     let frames = match sample {
                         Some(_) if skip => encoder.drain_ready().map_err(|e| {
                             runtime_failure = Some(policy::classify_runtime_error(tier, codec, &e));
@@ -979,20 +960,6 @@ fn run_windows_display_pipeline<F>(
                         consecutive_encoder_failures = 0;
                         healthy_recorded = true;
                     }
-                    // The software fallback takes the newest image when it is
-                    // done and thereby already runs at the rate it can reach.
-                    // Forced keys (startup, restarts, recovery) are naturally
-                    // slower than steady-state deltas; include refresh encodes
-                    // so budget pacing does not blind cadence recovery.
-                    if encoded_sample
-                        && !force
-                        && tier != EncoderTier::MediaFoundationSw
-                    {
-                        cadence.observe(
-                            std::time::Instant::now(),
-                            Duration::from_micros(convert_us + encode_us),
-                        );
-                    }
                     if !skip && !idle && frames.is_empty() {
                         stalled_since.get_or_insert(before);
                     }
@@ -1015,7 +982,7 @@ fn run_windows_display_pipeline<F>(
                         polled_at: before,
                         desktop_id: capture.desktop_id(),
                         idle,
-                        reused: idle && force,
+                        reused: idle && (force || refine),
                         wait_us,
                         convert_us,
                         encode_us,

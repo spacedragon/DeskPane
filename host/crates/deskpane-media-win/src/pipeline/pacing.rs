@@ -354,7 +354,6 @@ impl Drop for DueTimer {
 mod tests {
     use super::*;
     use crate::pipeline::cadence::Cadence;
-    use deskpane_protocol::VideoCodec;
 
     struct SimStats {
         encoded: u32,
@@ -547,8 +546,7 @@ mod tests {
     #[test]
     fn game_below_requested_fps_follows_source_without_dropping_or_duplicating() {
         for (source_hz, requested) in [(80.0, 120), (81.0, 120), (50.0, 60), (91.0, 120)] {
-            let mut cadence = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, Some(60));
-            cadence.set_game(true);
+            let cadence = Cadence::new(requested);
             assert_eq!(cadence.fps(), requested);
             let stats = replay(
                 source_hz,
