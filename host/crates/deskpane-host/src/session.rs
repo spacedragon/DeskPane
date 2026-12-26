@@ -344,6 +344,44 @@ mod control_notice_tests {
     }
 
     #[tokio::test]
+    async fn a_copy_sent_while_disabled_cannot_wait_for_a_future_grant() {
+        let (mut visit, _) = Visit::open(Capabilities::default(), false, true).await;
+        let started = visit.runtime.store.stall_next_save();
+        visit.send(MessageBody::ClipboardToggle(deskpane_protocol::ClipboardToggle {
+            enabled: false,
+        })).await;
+        let resume = started.await.unwrap();
+        visit.send(MessageBody::ClipboardUpdate(deskpane_protocol::ClipboardUpdate {
+            source_device_id: "visitor".into(),
+            update_id: "disabled".into(),
+            host_seq: None,
+            text: "private".into(),
+        })).await;
+        let ack = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let MessageBody::ClipboardAck(ack) = read_message(&mut visit.stream).await.unwrap().unwrap().body {
+                    break ack;
+                }
+            }
+        }).await.unwrap();
+        assert!(!ack.applied);
+        drop(resume);
+        visit.runtime.finish_saves().await;
+    }
+
+    #[tokio::test]
+    async fn revoke_by_id_covers_a_replacement_saved_by_another_process() {
+        let visit = Visit::start(Capabilities::default()).await;
+        let host = &visit.runtime;
+        let mut other = host.store.read_state().unwrap();
+        other.paired_clients[0].auth_token = "replacement".into();
+        host.store.save_state(&other).unwrap();
+        assert!(host.revoke_client("visitor").await.unwrap());
+        assert!(host.state.lock().await.paired_clients.is_empty());
+        assert!(host.store.read_state().unwrap().paired_clients.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_stalled_grant_never_overrides_a_later_withdrawal_or_holds_up_shutdown() {
         let visit = Visit::start(Capabilities::default()).await;
         let host = visit.runtime.clone();
@@ -860,18 +898,14 @@ impl HostRuntime {
                 revocations.push(self.withdraw(&mut st, Withdrawal::Pairing(device)));
             }
         }
+        // Another process might already have replaced the credential. Take
+        // it away before publishing the disk snapshot. Retries still name
+        // only those credentials observed at the time of this request.
+        self.include_saved_pairing(client_id, &mut revocations).await?;
         if revocations.is_empty() {
-            // Another process may have added the device.
-            self.refresh_state().await?;
-            let mut st = self.state.lock().await;
-            if let Some(device) = Credential::of(&st, client_id) {
-                revocations.push(self.withdraw(&mut st, Withdrawal::Pairing(device)));
-            } else {
-                drop(st);
-                #[cfg(target_os = "linux")]
-                self.clean_unpaired(client_id.to_owned()).await?;
-                return Ok(false);
-            }
+            #[cfg(target_os = "linux")]
+            self.clean_unpaired(client_id.to_owned()).await?;
+            return Ok(false);
         }
         let mut result = Ok(true);
         for revocation in revocations {
@@ -2894,9 +2928,12 @@ async fn handle_control_session<S>(
                                     clipboard_enabled = false;
                                     deferred.clear();
                                 }
-                                toggling = Some(start_save(permit, async move {
+                                let saved = start_save(permit, async move {
                                     host.set_clipboard_enabled(&id, &token, toggle.enabled).await
-                                }).await);
+                                }).await;
+                                // A copy sent while disabled must be refused now,
+                                // even if another grant arrives before the flush.
+                                toggling = toggle.enabled.then_some(saved);
                             }
                             MessageBody::ClipboardPolicy { generation } if live_policy => {
                                 confirm_clipboard_policy(generation, policy, &mut confirmed_policy);

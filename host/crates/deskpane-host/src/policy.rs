@@ -298,6 +298,26 @@ impl HostRuntime {
             .cloned().collect()
     }
 
+    pub(crate) async fn include_saved_pairing(
+        &self,
+        id: &str,
+        revocations: &mut Vec<Arc<Withdrawal>>,
+    ) -> Result<(), String> {
+        let _turn = self.saves.turn.lock().await;
+        let store = self.store.clone();
+        let latest = self.saves.disk.run(move || store.read_current()).await?
+            .map_err(|e| e.to_string())?;
+        if let Some(device) = Credential::of(&latest, id) {
+            let revoke = Withdrawal::Pairing(device);
+            if !revocations.iter().any(|w| **w == revoke) {
+                let mut current = self.state.lock().await;
+                revocations.push(self.withdraw(&mut current, revoke));
+            }
+        }
+        self.publish(latest, None).await;
+        Ok(())
+    }
+
     pub(crate) fn pending_pairings(&self, id: &str) -> Vec<Credential> {
         self.saves.pairing.lock().unwrap().iter()
             .filter_map(std::sync::Weak::upgrade)

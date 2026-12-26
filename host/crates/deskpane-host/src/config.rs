@@ -339,7 +339,6 @@ impl HostStore {
     }
 
     /// Never creates the state, unlike `load_state`.
-    #[cfg(target_os = "linux")]
     pub(crate) fn read_current(&self) -> Result<HostState, ConfigError> {
         let _lock = self.lock_state()?;
         self.read_state()
