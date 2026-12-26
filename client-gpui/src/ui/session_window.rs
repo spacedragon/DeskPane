@@ -110,6 +110,7 @@ fn hud_layer<V: 'static>(
         .child(panel.absolute().occlude())
 }
 mod corner;
+mod fps;
 mod stats_overlay;
 
 const FILE_DROP_GROUP: &str = "session-canvas";
@@ -165,10 +166,7 @@ pub struct SessionWindowView {
     brightness_slider: Entity<SliderState>,
     audio_volume_slider: Entity<SliderState>,
     bitrate_slider: Entity<SliderState>,
-    custom_fps_input: Entity<InputState>,
-    custom_fps_editing: bool,
-    custom_fps_error: Option<String>,
-    custom_fps_host: Option<String>,
+    fps: fps::Editor,
     canvas_size: SizeF,
     corner: corner::Corner,
     stats_cache: stats_overlay::StatsOverlayCache,
@@ -270,41 +268,21 @@ impl SessionWindowView {
             preferences::bind_volume(&controller, Surface::Session, window, cx);
         let (bitrate_slider, bitrate_obs, bitrate_sub) =
             super::bitrate::bind_bitrate_slider(&controller, window, cx);
-        let (init_custom_host, init_custom_text) = {
-            let ctrl = controller.read(cx);
-            let host = ctrl.session_host().map(|h| h.host_id.clone());
-            let text = ctrl
-                .frame_rate()
-                .custom_value()
-                .map(|v| v.to_string())
-                .unwrap_or_default();
-            (host, text)
-        };
-        let custom_fps_input = cx.new(|cx| {
-            let state = InputState::new(window, cx)
-                .placeholder(format!("{CUSTOM_MIN_FPS}–{CUSTOM_MAX_FPS}"));
-            if init_custom_text.is_empty() {
-                state
-            } else {
-                state.default_value(init_custom_text)
-            }
-        });
+        let fps = fps::Editor::new(window, cx);
         let custom_fps_sub = cx.subscribe_in(
-            &custom_fps_input,
+            &fps.input,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    if this.custom_fps_error.is_some() {
-                        this.custom_fps_error = None;
-                        cx.notify();
-                    }
+            |this, _, event: &InputEvent, window, cx| {
+                let ctrl = this.controller.read(cx);
+                if !ctrl.hud_visible {
+                    return;
                 }
-                InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                    if this.custom_fps_editing || this.controller.read(cx).frame_rate().is_custom() {
-                        this.commit_custom_fps(window, cx);
-                    }
+                let host = ctrl.session_host_id().map(str::to_owned);
+                let result = this.fps.event(event, host.as_deref(), ctrl.frame_rate(), window, cx);
+                if let Some(rate) = result {
+                    this.controller.update(cx, |ctrl, cx| ctrl.set_frame_rate(rate, cx));
                 }
-                _ => {}
+                cx.notify();
             },
         );
 
@@ -336,6 +314,13 @@ impl SessionWindowView {
             ctrl.set_session_visible(window.is_visible());
         });
 
+        #[cfg(target_os = "macos")]
+        let screen_sub = {
+            let view = cx.weak_entity();
+            window.observe_window_display(move |_, cx| {
+                let _ = view.update(cx, |this, _| this.stats_cache.invalidate_screen());
+            })
+        };
         let display_controller = controller.downgrade();
         let display_sub = follow_display(window, cx, move |hz, cx| {
             let _ = display_controller.update(cx, |ctrl, cx| {
@@ -363,6 +348,7 @@ impl SessionWindowView {
         });
 
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.stats_cache.invalidate_screen();
             this.sync_fullscreen(window, cx);
             if corner::fullscreen(window) && this.controller.read(cx).status_open {
                 this.dismiss_status(cx);
@@ -371,7 +357,9 @@ impl SessionWindowView {
         });
 
         let ctrl_close = controller.clone();
-        window.on_window_should_close(cx, move |_window, cx| {
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = view.update(cx, |this, cx| this.finish_custom_fps(window, false, cx));
             ctrl_close.update(cx, |ctrl, cx| {
                 ctrl.exit_desktop_session("session_window_closed", cx);
                 ctrl.focus_main_window(cx);
@@ -401,10 +389,7 @@ impl SessionWindowView {
             brightness_slider,
             audio_volume_slider,
             bitrate_slider,
-            custom_fps_input,
-            custom_fps_editing: false,
-            custom_fps_error: None,
-            custom_fps_host: init_custom_host,
+            fps,
             canvas_size,
             corner: Default::default(),
             stats_cache: Default::default(),
@@ -421,6 +406,8 @@ impl SessionWindowView {
                 visibility_sub,
                 bounds_sub,
                 display_sub,
+                #[cfg(target_os = "macos")]
+                screen_sub,
                 release_sub,
                 #[cfg(target_os = "linux")]
                 blur,
@@ -429,8 +416,6 @@ impl SessionWindowView {
     }
 
     fn dismiss_hud(&mut self, cx: &mut Context<Self>) {
-        self.custom_fps_editing = false;
-        self.custom_fps_error = None;
         self.controller.update(cx, |ctrl, cx| {
             ctrl.hud_visible = false;
             ctrl.sync_native_control_hooks();
@@ -438,46 +423,17 @@ impl SessionWindowView {
         });
     }
 
-    fn sync_custom_fps_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let host = self
-            .controller
-            .read(cx)
-            .session_host()
-            .map(|h| h.host_id.clone());
-        if self.custom_fps_host != host {
-            self.custom_fps_host = host;
-            self.custom_fps_editing = false;
-            self.custom_fps_error = None;
-            let text = self
-                .controller
-                .read(cx)
-                .frame_rate()
-                .custom_value()
-                .map(|v| v.to_string())
-                .unwrap_or_default();
-            self.custom_fps_input
-                .update(cx, |state, cx| state.set_value(text, window, cx));
-        }
-    }
-
-    fn commit_custom_fps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.custom_fps_input.read(cx).value().to_string();
-        match FrameRate::parse_custom(&raw) {
-            Ok(fps) => {
-                self.custom_fps_error = None;
-                self.custom_fps_editing = false;
-                self.custom_fps_input
-                    .update(cx, |state, cx| state.set_value(fps.to_string(), window, cx));
-                self.controller
-                    .update(cx, |ctrl, cx| ctrl.set_frame_rate(FrameRate::Custom(fps), cx));
-            }
-            Err(()) => {
-                self.custom_fps_error = Some(tr::frame_rate_custom_range_error(
-                    CUSTOM_MIN_FPS,
-                    CUSTOM_MAX_FPS,
-                ));
-                cx.notify();
-            }
+    fn finish_custom_fps(&mut self, window: &mut Window, return_focus: bool, cx: &mut Context<Self>) {
+        let ctrl = self.controller.read(cx);
+        let focus = return_focus.then_some(&self.focus_handle);
+        let host = ctrl.session_host_id().map(str::to_owned);
+        match self.fps.finish(host.as_deref(), ctrl.frame_rate(), focus, window, cx) {
+            Ok(Some(rate)) => self.controller.update(cx, |ctrl, cx| ctrl.set_frame_rate(rate, cx)),
+            Err(()) if return_focus => self.controller.update(cx, |ctrl, _| ctrl.push_session_toast(
+                NoticeLevel::Warning,
+                tr::frame_rate_custom_range_error(CUSTOM_MIN_FPS, CUSTOM_MAX_FPS),
+            )),
+            _ => {}
         }
     }
 
@@ -719,6 +675,7 @@ impl SessionWindowView {
                     .small()
                     .tooltip(tr::exit_disconnect())
                     .on_click(cx.listener(|this, _, window, cx| {
+                        this.finish_custom_fps(window, false, cx);
                         this.controller.update(cx, |ctrl, cx| {
                             ctrl.exit_desktop_session("return_to_main", cx);
                             ctrl.focus_main_window(cx);
@@ -1270,21 +1227,29 @@ impl SessionWindowView {
         let frame_rate = ctrl.frame_rate();
         let hz = ctrl.display_hz();
         let requested_fps = ctrl.requested_fps();
-        let applied_fps = ctrl.applied_fps();
-        let fps_label = if applied_fps != requested_fps || ctrl.effective_fps().is_some() {
-            tr::effective_fps(applied_fps)
-        } else {
-            tr::fps_value(requested_fps)
+        let legacy = network_active && (!ctrl.host_video_policy || host_limits.max_fps.is_none());
+        let fps_label = match (ctrl.effective_fps(), ctrl.stream.start_fps) {
+            (Some(actual), _) => tr::effective_fps(actual),
+            (None, Some(start)) if legacy => tr::frame_rate_start_request(start),
+            (None, Some(_)) => tr::frame_rate_requested(
+                host_limits.start_fps(ctrl.stream.decoder_limit.current(requested_fps)),
+            ),
+            (None, None) => tr::fps_value(requested_fps),
         };
-        let fps_hint = if network_active && host_limits.max_fps.is_none() {
-            tr::frame_rate_unsupported().to_owned()
-        } else if applied_fps < requested_fps {
-            tr::frame_rate_host_cap_hint(applied_fps, requested_fps)
-        } else {
-            tr::frame_rate_hint(hz)
+        let mut fps_hint = match frame_rate {
+            FrameRate::Custom(fps) => tr::frame_rate_fixed(fps),
+            FrameRate::Half if hz.div_ceil(2) < u32::from(CUSTOM_MIN_FPS) => {
+                tr::frame_rate_minimum(CUSTOM_MIN_FPS)
+            }
+            _ => tr::frame_rate_hint(hz),
         };
-        let custom_selected = frame_rate.is_custom() || self.custom_fps_editing;
-        let custom_error = self.custom_fps_error.clone();
+        if legacy {
+            fps_hint.push_str(" · ");
+            fps_hint.push_str(tr::frame_rate_restart());
+        }
+        let custom_selected = frame_rate.is_custom() || self.fps.editing;
+        let custom_error = self.fps.rejected.as_ref()
+            .map(|_| tr::frame_rate_custom_range_error(CUSTOM_MIN_FPS, CUSTOM_MAX_FPS));
         let app_scene = ctrl
             .app_scene
             .filter(|_| ctrl.effective_control_state() == ControlState::Controlling);
@@ -1993,11 +1958,10 @@ impl SessionWindowView {
                                         ("frame-rate", 0usize),
                                         tr::frame_rate_label(&half_label),
                                         half_label,
-                                        !self.custom_fps_editing && frame_rate == FrameRate::Half,
+                                        !self.fps.editing && frame_rate == FrameRate::Half,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.custom_fps_editing = false;
-                                        this.custom_fps_error = None;
+                                        this.fps.cancel();
                                         this.controller.update(cx, |ctrl, cx| {
                                             ctrl.set_frame_rate(FrameRate::Half, cx)
                                         });
@@ -2008,12 +1972,11 @@ impl SessionWindowView {
                                         ("frame-rate", 1usize),
                                         tr::frame_rate_label(&follow_label),
                                         follow_label,
-                                        !self.custom_fps_editing && frame_rate == FrameRate::Auto,
+                                        !self.fps.editing && frame_rate == FrameRate::Auto,
                                     )
                                     .flex_grow(2.0)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.custom_fps_editing = false;
-                                        this.custom_fps_error = None;
+                                        this.fps.cancel();
                                         this.controller.update(cx, |ctrl, cx| {
                                             ctrl.set_frame_rate(FrameRate::Auto, cx)
                                         });
@@ -2032,11 +1995,10 @@ impl SessionWindowView {
                                         ("frame-rate", 2usize),
                                         tr::frame_rate_label(&higher_label),
                                         higher_label,
-                                        !self.custom_fps_editing && frame_rate == FrameRate::Higher,
+                                        !self.fps.editing && frame_rate == FrameRate::Higher,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.custom_fps_editing = false;
-                                        this.custom_fps_error = None;
+                                        this.fps.cancel();
                                         this.controller.update(cx, |ctrl, cx| {
                                             ctrl.set_frame_rate(FrameRate::Higher, cx)
                                         });
@@ -2047,11 +2009,10 @@ impl SessionWindowView {
                                         ("frame-rate", 3usize),
                                         tr::frame_rate_label(&double_label),
                                         double_label,
-                                        !self.custom_fps_editing && frame_rate == FrameRate::Double,
+                                        !self.fps.editing && frame_rate == FrameRate::Double,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.custom_fps_editing = false;
-                                        this.custom_fps_error = None;
+                                        this.fps.cancel();
                                         this.controller.update(cx, |ctrl, cx| {
                                             ctrl.set_frame_rate(FrameRate::Double, cx)
                                         });
@@ -2065,28 +2026,8 @@ impl SessionWindowView {
                                         custom_selected,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.custom_fps_editing = true;
-                                        this.custom_fps_error = None;
-                                        let seed = {
-                                            let ctrl = this.controller.read(cx);
-                                            ctrl.frame_rate()
-                                                .custom_value()
-                                                .unwrap_or_else(|| {
-                                                    ctrl.requested_fps().clamp(
-                                                        u32::from(CUSTOM_MIN_FPS),
-                                                        u32::from(CUSTOM_MAX_FPS),
-                                                    ) as u16
-                                                })
-                                                .to_string()
-                                        };
-                                        this.custom_fps_input.update(cx, |state, cx| {
-                                            if state.value().trim().is_empty()
-                                                || !this.controller.read(cx).frame_rate().is_custom()
-                                            {
-                                                state.set_value(seed, window, cx);
-                                            }
-                                            state.focus(window, cx);
-                                        });
+                                        let requested = this.controller.read(cx).requested_fps();
+                                        this.fps.edit(requested, window, cx);
                                         cx.notify();
                                     })),
                                 )
@@ -2102,7 +2043,7 @@ impl SessionWindowView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(&self.custom_fps_input).small()),
+                                            .child(Input::new(&self.fps.input).small()),
                                     )
                                     .child(
                                         div()
@@ -2332,6 +2273,7 @@ impl SessionWindowView {
                         tr::exit_desktop()
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
+                        this.finish_custom_fps(window, false, cx);
                         this.controller.update(cx, |ctrl, cx| {
                             ctrl.exit_desktop_session("hud_exit_desktop", cx);
                             ctrl.focus_main_window(cx);
@@ -2386,7 +2328,15 @@ impl Focusable for SessionWindowView {
 impl Render for SessionWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_fullscreen(window, cx);
-        self.sync_custom_fps_host(window, cx);
+        let ctrl = self.controller.read(cx);
+        if ctrl.hud_visible {
+            if !self.fps.visible || self.fps.host.as_deref() != ctrl.session_host_id() {
+                let host = ctrl.session_host_id().map(str::to_owned);
+                self.fps.show(host, ctrl.frame_rate(), window, cx);
+            }
+        } else if self.fps.visible {
+            self.finish_custom_fps(window, true, cx);
+        }
         self.controller
             .update(cx, |ctrl, _| ctrl.draw_paced_frame(window));
         let ctrl = self.controller.read(cx);
@@ -2413,7 +2363,6 @@ impl Render for SessionWindowView {
             .current_frame
             .as_ref()
             .map(|f| (f.pixel_buffer.clone(), f.width, f.height));
-        let video_size = frame_pb.as_ref().map(|(_, w, h)| (*w, *h));
         let network_selected = ctrl.is_network_video_selected();
         let network_active = ctrl.network_video_active();
         let holding = network_active && ctrl.stream.holding;
@@ -2534,6 +2483,7 @@ impl Render for SessionWindowView {
                         .input_controller
                         .is_forwarding_active()
                 {
+                    this.finish_custom_fps(window, false, cx);
                     this.controller.update(cx, |ctrl, cx| {
                         ctrl.exit_desktop_session("cmd_w_close", cx);
                         ctrl.focus_main_window(cx);
@@ -2672,8 +2622,6 @@ impl Render for SessionWindowView {
                                 detail,
                                 position,
                                 canvas_size: self.canvas_size,
-                                video_size,
-                                scale_mode,
                                 titlebar_offset,
                                 is_fullscreen: is_fs,
                                 top_banner_bottom,

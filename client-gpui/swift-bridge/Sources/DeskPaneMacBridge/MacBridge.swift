@@ -2050,13 +2050,14 @@ public func dp_mac_window_safe_insets(
     left?.pointee = 0
     bottom?.pointee = 0
     right?.pointee = 0
-    guard let view,
+    guard Thread.isMainThread, let view,
           let nsView = Unmanaged<NSView>.fromOpaque(view).takeUnretainedValue() as NSView?,
           let window = nsView.window,
           let screen = window.screen
     else { return }
     let screenFrame = screen.frame
     let insets = screen.safeAreaInsets
+    guard insets.top > 0 || insets.bottom > 0 || insets.left > 0 || insets.right > 0 else { return }
     let safeRect = NSRect(
         x: screenFrame.minX + insets.left,
         y: screenFrame.minY + insets.bottom,

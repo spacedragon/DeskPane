@@ -2888,14 +2888,26 @@ message!(frame_rate_hint(hz: Display),
     "Per Host · Follow display ({hz} Hz)",
     "按主机保存 · 跟随当前屏幕（{hz} Hz）",
     "依主機儲存 · 跟隨目前螢幕（{hz} Hz）");
-message!(frame_rate_host_cap_hint(effective: Display, requested: Display),
-    "Host ceiling is {effective} fps (requested {requested} fps)",
-    "主机上限为 {effective} fps（请求 {requested} fps）",
-    "主機上限為 {effective} fps（請求 {requested} fps）");
-message!(frame_rate_unsupported,
-    "Host version cannot change its frame rate",
-    "主机版本不支持调整帧率",
-    "主機版本不支援調整影格速率");
+message!(frame_rate_fixed(fps: Display),
+    "Per Host · Fixed at {fps} fps",
+    "按主机保存 · 固定 {fps} fps",
+    "依主機儲存 · 固定 {fps} fps");
+message!(frame_rate_minimum(fps: Display),
+    "Follow display · Minimum {fps} fps",
+    "跟随屏幕 · 最低 {fps} fps",
+    "跟隨螢幕 · 最低 {fps} fps");
+message!(frame_rate_requested(fps: Display),
+    "Requested {fps} fps",
+    "请求 {fps} fps",
+    "請求 {fps} fps");
+message!(frame_rate_start_request(fps: Display),
+    "Start request {fps} fps",
+    "开流请求 {fps} fps",
+    "啟動串流時請求 {fps} fps");
+message!(frame_rate_restart,
+    "Changes apply at the next stream start",
+    "更改将在下次开流时应用",
+    "變更將於下次啟動串流時套用");
 message!(input,
     "Input",
     "输入",
@@ -2989,9 +3001,9 @@ message!(stats_normal_rates(host: Display, sent: Display, displayed: Display),
     "主机画面 {host} · 发送 {sent} · 显示 {displayed} fps",
     "主機畫面 {host} · 傳送 {sent} · 顯示 {displayed} fps");
 message!(stats_detail_cap(fps: Display, rate: Display),
-    "Cap {fps} fps · {rate} Mbps",
-    "上限 {fps} fps · {rate} Mbps",
-    "上限 {fps} fps · {rate} Mbps");
+    "Cap {fps} fps · Enc {rate} Mbps",
+    "上限 {fps} fps · 当前编码 {rate} Mbps",
+    "上限 {fps} fps · 目前編碼 {rate} Mbps");
 message!(stats_detail_cap_unknown,
     "Cap —",
     "上限 —",
@@ -3001,7 +3013,7 @@ message!(stats_detail_host_sent(host: Display, sent: Display),
     "主机画面 {host} · 发送 {sent} fps",
     "主機畫面 {host} · 傳送 {sent} fps");
 message!(stats_detail_bitrate(send: Display, peak: Display, recv: Display),
-    "Tx {send} ({peak}) · Rx {recv} Mbps",
+    "Tx {send} (Peak {peak}) · Rx {recv} Mbps",
     "发 {send}（峰 {peak}）· 收 {recv} Mbps",
     "傳 {send}（峰 {peak}）· 收 {recv} Mbps");
 message!(stats_detail_bitrate_recv_only(recv: Display),

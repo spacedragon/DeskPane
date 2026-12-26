@@ -59,17 +59,15 @@ impl FrameRate {
     }
 
     /// Parses and validates user text for the custom frame rate input.
-    pub fn parse_custom(raw: &str) -> Result<u16, ()> {
+    pub fn parse_custom(raw: &str) -> Option<u16> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(());
+        if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        let value = trimmed.parse::<u16>().map_err(|_| ())?;
-        if (CUSTOM_MIN_FPS..=CUSTOM_MAX_FPS).contains(&value) {
-            Ok(value)
-        } else {
-            Err(())
-        }
+        trimmed
+            .parse::<u16>()
+            .ok()
+            .filter(|value| (CUSTOM_MIN_FPS..=CUSTOM_MAX_FPS).contains(value))
     }
 
     pub fn is_custom(self) -> bool {
@@ -98,7 +96,7 @@ impl FrameRate {
     pub fn on(self, hz: u32) -> u32 {
         match self {
             // 0.5x rounds half up (e.g. 75 Hz -> 38, 165 Hz -> 83).
-            Self::Half => hz.div_ceil(2),
+            Self::Half => hz.div_ceil(2).max(u32::from(CUSTOM_MIN_FPS)),
             Self::Auto => hz,
             Self::Higher => (hz * 3).div_ceil(2),
             Self::Double => hz * 2,
@@ -251,20 +249,24 @@ mod tests {
     #[test]
     fn choices_follow_the_display() {
         let on = |hz| FrameRate::MULTIPLIERS.map(|r| r.on(hz));
+        for hz in 24..=29 {
+            assert_eq!(on(hz)[0], 15);
+        }
+        assert_eq!(on(90), [45, 90, 135, 180]);
         assert_eq!(on(60), [30, 60, 90, 120]);
         assert_eq!(on(75), [38, 75, 113, 150]);
         assert_eq!(on(120), [60, 120, 180, 240]);
         assert_eq!(on(144), [72, 144, 216, 288]);
         assert_eq!(on(165), [83, 165, 248, 330]);
         // Custom value stays fixed regardless of which display the window moves to.
-        for hz in [60, 120, 144, 165, 240] {
+        for hz in [24, 60, 75, 90, 120, 144, 165, 240] {
             assert_eq!(FrameRate::Custom(75).on(hz), 75);
         }
-        assert_eq!(FrameRate::parse_custom("15"), Ok(15));
-        assert_eq!(FrameRate::parse_custom(" 75 "), Ok(75));
-        assert_eq!(FrameRate::parse_custom("480"), Ok(480));
+        assert_eq!(FrameRate::parse_custom("15"), Some(15));
+        assert_eq!(FrameRate::parse_custom(" 75 "), Some(75));
+        assert_eq!(FrameRate::parse_custom("480"), Some(480));
         for bad in ["", " ", "0", "14", "481", "9999", "-30", "60.5", "abc"] {
-            assert!(FrameRate::parse_custom(bad).is_err(), "{bad:?}");
+            assert!(FrameRate::parse_custom(bad).is_none(), "{bad:?}");
         }
         for (interval, hz) in [
             (Some(Duration::from_nanos(16_666_666)), 60),

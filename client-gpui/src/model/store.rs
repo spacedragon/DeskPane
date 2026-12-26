@@ -1001,10 +1001,59 @@ fn retired_auto_replace_never_disables_a_monitor_by_default() {
 }
 
 #[test]
-fn frame_rate_caps_stay_safe_for_rc5_downgrade_and_inherit_legacy_settings() {
-    use crate::model::frame_rate::{FrameRate, LegacyFrameRate};
+fn malformed_preferences_survive_automatic_saves() {
+    use crate::model::frame_rate::FrameRate;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    let store = ClientPrefsStore::new(file.clone());
+    for raw in [r#"{"language":"en","frameRateCaps":{"h":{"custom":1e400}}}"#, "{"] {
+        fs::write(&file, raw).unwrap();
+        let prefs = store.load();
+        assert!(store.save(&prefs).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+    }
+    for (number, expected) in [("14", FrameRate::Custom(15)), ("481", FrameRate::Custom(480)),
+        ("75", FrameRate::Custom(75)), ("-1", FrameRate::Double), ("65536", FrameRate::Double),
+        ("true", FrameRate::Double), ("1.4", FrameRate::Double)] {
+        let raw = r#"{"language":"en","frameRates":{"h":"double"},"frameRateCaps":{"h":{"custom":N},"k":"half"}}"#;
+        fs::write(&file, raw.replace('N', number)).unwrap();
+        let prefs = store.load();
+        assert_eq!(prefs.language, "en");
+        assert_eq!(prefs.frame_rate("h"), expected);
+        assert_eq!(prefs.frame_rate("k"), FrameRate::Half);
+        store.save(&prefs).unwrap();
+    }
+}
 
-    /// Exact replica of v0.2.3-rc.5 `ClientPrefsData` (strict `frameRates`, no `frameRateCaps`).
+#[test]
+fn frame_rate_caps_stay_safe_for_rc5_downgrade_and_inherit_legacy_settings() {
+    use crate::model::frame_rate::FrameRate;
+    use crate::model::stats_overlay::{StatsPosition, StatsMode};
+
+    // Independent subset of the rc.5 reader, including the strict frameRates enum.
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyFrameRate { Auto, Higher, Double }
+
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum OldPosition { TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, #[default] BottomRight }
+
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(default)]
+    struct OldOverlay {
+        #[serde(deserialize_with = "or_default")]
+        position: OldPosition,
+        level: String,
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct OldProfile {
+        brightness_percent: u8,
+        stats_overlay: OldOverlay,
+    }
+
     #[derive(Debug, PartialEq, Eq, Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Rc5Prefs {
@@ -1015,7 +1064,7 @@ fn frame_rate_caps_stay_safe_for_rc5_downgrade_and_inherit_legacy_settings() {
         #[serde(default)]
         frame_rates: HashMap<String, LegacyFrameRate>,
         #[serde(default)]
-        host_profiles: HashMap<String, DevicePreferences>,
+        host_profiles: HashMap<String, OldProfile>,
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -1038,6 +1087,11 @@ fn frame_rate_caps_stay_safe_for_rc5_downgrade_and_inherit_legacy_settings() {
     assert_eq!(prefs.frame_rate("host-new"), FrameRate::Auto);
 
     // 2. Saving 0.5x and Custom writes them only to frameRateCaps, never frameRates.
+    for (id, position) in [("host-half", StatsPosition::LeftCenter), ("host-custom", StatsPosition::RightCenter)] {
+        let profile = prefs.host_profiles.entry(id.to_owned()).or_default();
+        profile.set_stats_position(position);
+        profile.set_stats_mode(StatsMode::Detailed);
+    }
     prefs.set_frame_rate("host-half", FrameRate::Half);
     prefs.set_frame_rate("host-custom", FrameRate::Custom(75));
     // Switching a previously legacy host to Custom removes its legacy frameRates entry.
@@ -1061,6 +1115,11 @@ fn frame_rate_caps_stay_safe_for_rc5_downgrade_and_inherit_legacy_settings() {
     assert_eq!(rc5.video_limits_mbps.get("host-legacy"), Some(&30));
     assert_eq!(rc5.frame_rates.get("host-legacy"), Some(&LegacyFrameRate::Higher));
     assert_eq!(rc5.host_profiles["host-legacy"].brightness_percent, 80);
+
+    for id in ["host-half", "host-custom"] {
+        assert_eq!(rc5.host_profiles[id].stats_overlay.position, OldPosition::BottomRight);
+        assert_eq!(rc5.host_profiles[id].stats_overlay.level, "detailed");
+    }
 
     // 5. Unknown future values inside frameRateCaps or frameRates never reset the file.
     std::fs::write(
@@ -1352,11 +1411,12 @@ impl ClientPrefsData {
 
 pub struct ClientPrefsStore {
     file_path: PathBuf,
+    read_failed: std::sync::atomic::AtomicBool,
 }
 
 impl ClientPrefsStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path }
+        Self { file_path, read_failed: false.into() }
     }
 
     pub fn default_path() -> PathBuf {
@@ -1368,10 +1428,19 @@ impl ClientPrefsStore {
     }
 
     pub fn load(&self) -> ClientPrefsData {
-        let mut data = fs::read_to_string(&self.file_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<ClientPrefsData>(&s).ok())
-            .unwrap_or_default();
+        use std::io::{Error, ErrorKind};
+        let result = match fs::read(&self.file_path) {
+            Ok(bytes) => serde_json::from_slice::<ClientPrefsData>(&bytes)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(ClientPrefsData::default()),
+            Err(e) => Err(e),
+        };
+        // Startup also saves migrated profiles. Never replace unreadable data with defaults.
+        self.read_failed.store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
+        let mut data = result.unwrap_or_else(|error| {
+            tracing::warn!(%error, "client preferences unreadable, disabling saves");
+            ClientPrefsData::default()
+        });
         data.migrate_virtual_displays();
         data
     }
@@ -1394,6 +1463,10 @@ impl ClientPrefsStore {
     }
 
     pub fn save(&self, data: &ClientPrefsData) -> std::io::Result<()> {
+        if self.read_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                "refusing to overwrite unreadable client preferences"));
+        }
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }

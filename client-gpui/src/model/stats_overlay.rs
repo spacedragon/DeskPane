@@ -2,9 +2,8 @@
 use deskpane_i18n as tr;
 use serde::{Deserialize, Serialize};
 
-use crate::model::state::ScaleMode;
 use crate::model::store::{DevicePreferences, or_default};
-use crate::model::viewport::{PointF, RectF, SizeF, effective_video_rect};
+use crate::model::viewport::{PointF, RectF, SizeF};
 use crate::sync::AvSyncSnapshot;
 
 pub const EDGE_MARGIN: f64 = 0.0;
@@ -73,7 +72,7 @@ impl StatsMode {
     }
 }
 
-/// Anchor position of the stats overlay inside the visible video frame.
+/// Anchor position of the stats overlay inside the usable canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StatsPosition {
@@ -236,7 +235,7 @@ pub struct StatsTxSnapshot {
 
 /// Structured performance stats sampled on the existing 1-second `Stream::sample` rhythm.
 /// Formatting happens only when the overlay is enabled and rendered.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StatsSnapshot {
     pub sampled: bool,
     pub has_presented: bool,
@@ -257,19 +256,12 @@ pub struct StatsSnapshot {
 
 impl StatsSnapshot {
     pub fn primary_fps(&self) -> Option<f64> {
-        if !self.sampled {
-            return None;
-        }
-        Some(if self.has_presented {
-            self.displayed_fps
-        } else {
-            self.decoded_fps
-        })
+        (self.sampled && self.has_presented).then_some(self.displayed_fps)
     }
 
     /// Compact fallback for Minimal mode when even `"Display 60 fps"` is too wide.
     pub fn minimal_compact_item(&self) -> String {
-        let fps_str = self.primary_fps().map(format_fps);
+        let fps_str = self.primary_fps().map(format_rate);
         tr::fps_value(fps_str.as_deref().unwrap_or("—"))
     }
 
@@ -292,14 +284,15 @@ impl StatsSnapshot {
             .unwrap_or_else(|| "—".to_owned());
         vec![
             match self.target {
-                Some((fps, bps)) => tr::stats_detail_cap(fps, bps / 1_000_000),
+                Some((fps, 0)) => tr::stats_detail_cap(fps, "—"),
+                Some((fps, bps)) => tr::stats_detail_cap(fps, format_rate(f64::from(bps) / 1_000_000.)),
                 None => tr::stats_detail_cap_unknown().to_owned(),
             },
             tr::stats_detail_host_sent(host_fps, sent_fps),
             tr::stats_detail_fps(
                 short(self.decoded_fps),
                 short(self.submitted_fps),
-                short(self.displayed_fps),
+                self.primary_fps().map(short).unwrap_or_else(|| "—".to_owned()),
             ),
             format!("{} · {latency}", self.route.label()),
             match self.tx {
@@ -332,7 +325,7 @@ impl StatsSnapshot {
     }
 
     pub fn items(&self, detail: StatsDetail) -> Vec<String> {
-        let fps_str = self.primary_fps().map(format_fps);
+        let fps_str = self.primary_fps().map(format_rate);
         let display_fps = fps_str.as_deref().unwrap_or("—");
         let latency = self
             .rtt_ms
@@ -349,12 +342,12 @@ impl StatsSnapshot {
                 let host = self
                     .tx
                     .and_then(|tx| tx.source_fps)
-                    .map(format_fps)
+                    .map(format_rate)
                     .unwrap_or_else(|| "—".to_owned());
                 let sent = self
                     .tx
                     .and_then(|tx| tx.sent_fps)
-                    .map(format_fps)
+                    .map(format_rate)
                     .unwrap_or_else(|| "—".to_owned());
                 vec![
                     tr::stats_normal_cap(self.av_sync.effective_mode.label(), cap),
@@ -398,7 +391,7 @@ fn short(value: f64) -> String {
     format!("{value:.*}", usize::from(value < 99.95))
 }
 
-fn format_fps(fps: f64) -> String {
+fn format_rate(fps: f64) -> String {
     let clamped = if fps.is_finite() { fps.max(0.0) } else { 0.0 };
     if clamped > 0.0 && clamped < 10.0 {
         format!("{clamped:.1}")
@@ -529,20 +522,17 @@ pub fn estimate_vertical_size(item_widths: &[f32], line_height: f32, max_width: 
     }
 }
 
-/// Inputs for computing the safe rectangle inside the actual displayed video frame.
+/// Inputs for computing the safe rectangle inside the session canvas.
 #[derive(Debug, Clone, Copy)]
 pub struct SafeAreaInput {
     pub canvas_size: SizeF,
-    pub video_size: Option<(u32, u32)>,
-    pub scale_mode: ScaleMode,
     /// Platform safe bounds (`window.fully_visible_bounds()`) already shifted into canvas coordinates.
     pub window_safe_in_canvas: RectF,
-    pub is_fullscreen: bool,
     /// Bottom edge (in canvas coordinates) of a visible top banner/toast/pill in the same zone.
     pub top_banner_bottom: Option<f64>,
 }
 
-fn intersect_rect(a: RectF, b: RectF) -> RectF {
+pub(crate) fn intersect_rect(a: RectF, b: RectF) -> RectF {
     let left = a.x.max(b.x);
     let top = a.y.max(b.y);
     let right = (a.x + a.width).min(b.x + b.width);
@@ -606,52 +596,29 @@ impl FlushEdges {
     }
 }
 
-/// Exact flush boundary of the displayed video inside platform safe insets
-/// (excluding letterbox/pillarbox bars and notch/safe-area cutouts).
-pub fn video_edge_bounds(input: SafeAreaInput) -> RectF {
+/// The canvas includes any letterbox or pillarbox bars. Only real obstructions
+/// move the overlay inward. Return the flush boundary and the banner-free slot.
+pub fn safe_overlay_bounds(input: SafeAreaInput) -> (RectF, RectF) {
     let canvas_rect = RectF {
         x: 0.0,
         y: 0.0,
         width: input.canvas_size.width.max(0.0),
         height: input.canvas_size.height.max(0.0),
     };
-    let visible_canvas =
-        if input.window_safe_in_canvas.width > 0.0 && input.window_safe_in_canvas.height > 0.0 {
-            intersect_rect(canvas_rect, input.window_safe_in_canvas)
-        } else {
-            canvas_rect
-        };
-
-    match input.video_size {
-        Some((vw, vh)) if vw > 0 && vh > 0 => {
-            let effective = effective_video_rect(input.canvas_size, vw, vh, input.scale_mode);
-            intersect_rect(effective, visible_canvas)
-        }
-        _ => visible_canvas,
-    }
-}
-
-/// Computes the usable rectangle inside the actual displayed video frame,
-/// flush against the video edges while avoiding letterbox/pillarbox black bars,
-/// platform safe-area insets (notch/menu), and any active top session banner.
-pub fn safe_overlay_bounds(input: SafeAreaInput) -> RectF {
-    let video_rect = video_edge_bounds(input);
-    if video_rect.width <= 0.0 || video_rect.height <= 0.0 {
-        return RectF::ZERO;
-    }
-
-    let bottom = video_rect.y + video_rect.height;
-    let mut top = video_rect.y;
+    let edge = intersect_rect(canvas_rect, input.window_safe_in_canvas);
+    let bottom = edge.y + edge.height;
+    let mut top = edge.y;
     if let Some(banner_bottom) = input.top_banner_bottom {
         top = top.max(banner_bottom + AVOID_GAP).min(bottom);
     }
 
-    RectF {
-        x: video_rect.x,
+    let slot = RectF {
+        x: edge.x,
         y: top,
-        width: video_rect.width,
+        width: edge.width,
         height: (bottom - top).max(0.0),
-    }
+    };
+    (edge, slot)
 }
 
 /// Result of placing the overlay in `safe_rect` while avoiding any obstacle (such as
@@ -1071,6 +1038,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn presentation_is_distinct_from_decode_and_idle_in_every_mode() {
+        let _language = lock_language();
+        let mut snap = sample_snapshot();
+        snap.has_presented = false;
+        snap.displayed_fps = 0.;
+        snap.decoded_fps = 71.;
+        assert_eq!(snap.primary_fps(), None);
+        for detail in [StatsDetail::Minimal, StatsDetail::Normal, StatsDetail::Detailed] {
+            let rows = snap.items(detail).join(" ");
+            assert!(rows.contains("Display — fps"), "{rows}");
+        }
+        assert_eq!(snap.minimal_compact_item(), tr::fps_value("—"));
+        snap.has_presented = true;
+        assert_eq!(snap.primary_fps(), Some(0.));
+        assert!(snap.items(StatsDetail::Detailed)[2].contains("Display 0.0 fps"));
+    }
+
+    #[test]
     fn all_levels_share_units_and_wording_in_every_language() {
         let _language = lock_language();
         for lang in ["en", "zh-Hans", "zh-Hant"] {
@@ -1183,86 +1168,72 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn safe_bounds_stay_inside_letterboxed_pillarboxed_and_clear_top_banners() {
+    fn safe_bounds_include_black_bars_but_exclude_banners_and_notches() {
         // 16:9 video inside a wider 2000x900 canvas -> pillarbox bars on left & right.
-        let pillar = safe_overlay_bounds(SafeAreaInput {
+        let (_, pillar) = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
                 width: 2000.0,
                 height: 900.0,
             },
-            video_size: Some((1920, 1080)),
-            scale_mode: ScaleMode::FitWindow,
             window_safe_in_canvas: RectF {
                 x: 0.0,
                 y: 0.0,
                 width: 2000.0,
                 height: 900.0,
             },
-            is_fullscreen: false,
             top_banner_bottom: None,
         });
-        // Video occupies x: 200..1800, y: 0..900 -> flush against video edges (0 margin).
-        assert!((pillar.x - 200.0).abs() < 0.01);
-        assert!((pillar.x + pillar.width - 1800.0).abs() < 0.01);
+        assert!((pillar.x - 0.0).abs() < 0.01);
+        assert!((pillar.x + pillar.width - 2000.0).abs() < 0.01);
         assert!((pillar.y - 0.0).abs() < 0.01);
         assert!((pillar.y + pillar.height - 900.0).abs() < 0.01);
 
         // 16:9 video inside a taller 1200x1000 canvas -> letterbox bars top & bottom.
-        let letter = safe_overlay_bounds(SafeAreaInput {
+        let (_, letter) = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
                 width: 1200.0,
                 height: 1000.0,
             },
-            video_size: Some((1920, 1080)),
-            scale_mode: ScaleMode::FitWindow,
             window_safe_in_canvas: RectF {
                 x: 0.0,
                 y: 0.0,
                 width: 1200.0,
                 height: 1000.0,
             },
-            is_fullscreen: false,
             top_banner_bottom: Some(52.0),
         });
-        // Video occupies y: 162.5..837.5, already below banner (52 + 8 = 60).
-        assert!((letter.y - 162.5).abs() < 0.01);
-        assert!((letter.y + letter.height - 837.5).abs() < 0.01);
+        assert!((letter.y - (52.0 + AVOID_GAP)).abs() < 0.01);
+        assert!((letter.y + letter.height - 1000.0).abs() < 0.01);
 
         // Fullscreen notch safe area at top (y >= 38) + active top toast (bottom 52).
-        let with_toast = safe_overlay_bounds(SafeAreaInput {
+        let (_, with_toast) = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
                 width: 1512.0,
                 height: 982.0,
             },
-            video_size: Some((1512, 982)),
-            scale_mode: ScaleMode::FitWindow,
             window_safe_in_canvas: RectF {
                 x: 0.0,
                 y: 38.0,
                 width: 1512.0,
                 height: 944.0,
             },
-            is_fullscreen: true,
             top_banner_bottom: Some(52.0),
         });
         assert!((with_toast.y - (52.0 + AVOID_GAP)).abs() < 0.01);
         assert!((with_toast.x - 0.0).abs() < 0.01);
 
         // Fullscreen notch without toast sits flush right below the notch (y = 38), never under it.
-        let notch_only = safe_overlay_bounds(SafeAreaInput {
+        let (_, notch_only) = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
                 width: 1512.0,
                 height: 982.0,
             },
-            video_size: Some((1512, 982)),
-            scale_mode: ScaleMode::FitWindow,
             window_safe_in_canvas: RectF {
                 x: 0.0,
                 y: 38.0,
                 width: 1512.0,
                 height: 944.0,
             },
-            is_fullscreen: true,
             top_banner_bottom: None,
         });
         assert!((notch_only.y - 38.0).abs() < 0.01);
