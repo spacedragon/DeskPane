@@ -33,7 +33,20 @@ struct Knee {
     hold: Duration,
 }
 
+/// The path only sees frames that were admitted. Feed missed admissions
+/// into the same controller so quick ACKs for the survivors cannot
+/// immediately undo the reduction.
+#[derive(Default)]
+struct Admissions {
+    since: Option<Instant>,
+    misses: u32,
+    last_miss: Option<Instant>,
+    backoff: Duration,
+    last_age: Option<u64>,
+}
+
 pub(super) struct Rate {
+    admissions: Admissions,
     probe: probe::Probe,
     pub target: u32,
     ceiling: u32,
@@ -82,6 +95,7 @@ impl Rate {
             _ => u32::MAX,
         };
         Self {
+            admissions: Admissions::default(),
             probe: Default::default(),
             ceiling: start,
             limit: u32::MAX,
@@ -185,6 +199,36 @@ impl Rate {
         self.delayed = 0;
         self.samples = 0;
         self.transfer_ms = 0;
+    }
+
+    pub fn admission(&mut self, now: Instant, missed: bool) {
+        let a = &mut self.admissions;
+        let since = a.since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(*since);
+        if elapsed > WINDOW * 4 {
+            *since = now;
+            a.misses = 0;
+            a.last_age = None;
+        }
+        if missed {
+            a.misses += 1;
+            a.last_miss = Some(now);
+        }
+        if now.saturating_duration_since(*since) < WINDOW * 2 {
+            return;
+        }
+        *since = now;
+        if std::mem::take(&mut a.misses) < 2 {
+            return;
+        }
+        // A missed trial doubles the wait. A sustained shortage can
+        // still take another step down on the next observation.
+        a.backoff = (a.backoff * 2).clamp(HOLD, MAX_HOLD);
+        self.target = (self.effective() / 5 * 4).max(FLOOR);
+        self.before = None;
+        self.last_rise = now;
+        self.probe.cancel_return();
+        self.reset_window(now);
     }
 
     pub fn pressure(&mut self, now: Instant) {
@@ -502,6 +546,14 @@ impl Rate {
     }
 
     fn rise(&mut self, now: Instant) {
+        // Compare complete delta delivery windows including pacing.
+        // Ignore the millisecond quantization of the receipt clock.
+        let age = self.transfer_ms / u64::from(self.samples.max(1));
+        let a = &mut self.admissions;
+        let growing = a.since.is_some() && a.last_age.replace(age).is_some_and(|last| age > last + 1);
+        if growing || a.last_miss.is_some_and(|t| now.saturating_duration_since(t) < a.backoff.max(WINDOW * 2)) {
+            return;
+        }
         if !self.lossy && self.probe.sample.clean(self.base_ms) {
             self.interrupted = None;
             self.schedule_return(now);
@@ -572,7 +624,20 @@ impl Rate {
         if !filled && !room {
             return;
         }
-        let step = (self.target / 8).max(750_000).max(self.measured_step(now));
+        let step = if self.admissions.backoff.is_zero() {
+            (self.target / 8).max(750_000).max(self.measured_step(now))
+        } else {
+            if now.duration_since(self.last_rise) < self.admissions.backoff {
+                return;
+            }
+            // Wait through a whole successful trial before shortening
+            // the interval. A failed trial should double the existing wait.
+            let a = &mut self.admissions;
+            if a.last_miss.is_some_and(|t| now.duration_since(t) >= a.backoff * 2) {
+                a.backoff = (a.backoff / 2).max(HOLD);
+            }
+            self.target / 20
+        };
         self.target = match self.knee {
             Some(knee) if now.duration_since(knee.at) < knee.hold => {
                 (self.target + step).min(knee.bps / 20 * 19).max(self.target)
@@ -1246,5 +1311,57 @@ mod tests {
             r.pressure(t + Duration::from_secs(i));
         }
         assert_eq!(r.target, FLOOR);
+    }
+
+    #[test]
+    fn repeated_admission_misses_lower_the_path_and_block_immediate_probes() {
+        let mut r = Rate::new(75_000_000, 2);
+        r.set_format(75_000_000, 160_000_000);
+        let t = r.since;
+        for frame in 0..=36 {
+            let now = t + Duration::from_secs_f64(f64::from(frame) / 60.);
+            r.admission(now, frame % 6 == 0);
+            if frame == 1 {
+                assert_eq!(r.effective(), 75_000_000);
+            }
+        }
+        let reduced = r.effective();
+        assert_eq!(reduced, 60_000_000);
+        for frame in 37..=540 {
+            let now = t + Duration::from_secs_f64(f64::from(frame) / 60.);
+            r.admission(now, false);
+            r.ack(now, (reduced / 8 / 60) as usize, (3, 1), 2, false);
+            if frame <= 480 {
+                assert_eq!(r.effective(), reduced);
+            }
+        }
+        assert_eq!(r.effective(), reduced + reduced / 20);
+        for frame in 541..=580 {
+            let now = t + Duration::from_secs_f64(f64::from(frame) / 60.);
+            r.admission(now, frame % 6 == 0);
+        }
+        assert!(r.effective() < reduced);
+        assert_eq!(r.admissions.backoff, HOLD * 2);
+    }
+
+    #[test]
+    fn rising_frame_age_and_a_recent_miss_each_prevent_a_raise() {
+        let mut r = Rate::new(75_000_000, 2);
+        r.set_format(75_000_000, 160_000_000);
+        let t = r.since;
+        r.admission(t, false);
+        for frame in 1..=54 {
+            let now = t + Duration::from_secs_f64(f64::from(frame) / 60.);
+            r.admission(now, frame == 37);
+            let age = if frame > 18 { 9 } else { 3 };
+            r.ack(now, 156_250, (age, 1), 2, false);
+        }
+        assert_eq!(r.effective(), 75_000_000);
+        for frame in 55..=108 {
+            let now = t + Duration::from_secs_f64(f64::from(frame) / 60.);
+            r.admission(now, false);
+            r.ack(now, 156_250, (9, 1), 2, false);
+        }
+        assert!(r.effective() > 75_000_000);
     }
 }

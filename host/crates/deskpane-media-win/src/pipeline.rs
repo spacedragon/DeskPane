@@ -867,9 +867,6 @@ fn run_windows_display_pipeline<F>(
                             }
                             quality.accepted(result.is_ok());
                         }
-                        if !idle && !held && plan == Recovery::Normal {
-                            quality.sender_sample(now, pressure);
-                        }
                         if !idle && !held && budget.under_pressure(now) {
                             quality.budget_pressure();
                             if blocked && !pressure { quality.budget_skip(); }

@@ -18,19 +18,11 @@ struct AdaptiveRate {
     bps: u32,
     rising: Option<Instant>,
     pressure: u32,
-    sender: SenderWindow,
     hot: u8,
     clean: u8,
     backoff: u8,
     stable: Option<(u32, u8)>,
     trial: Option<QualityTrial>,
-}
-
-#[derive(Default)]
-struct SenderWindow {
-    since: Option<Instant>,
-    samples: u32,
-    skipped: u32,
 }
 
 struct QualityTrial {
@@ -49,7 +41,6 @@ impl AdaptiveRate {
             self.clean = 0;
             self.hot = 0;
             self.pressure = 0;
-            self.sender = SenderWindow::default();
             self.backoff = 0;
             self.stable = None;
             self.trial = None;
@@ -79,13 +70,13 @@ impl AdaptiveRate {
 
     // One measured window of deltas, normalized to the sample rate. Neither
     // a single scene cut nor a low capture rate alone calls for a reduction.
-    fn observe(&mut self, normalized: u64) {
+    fn observe(&mut self, normalized: u64, over: bool) {
         let pressure = std::mem::take(&mut self.pressure);
         if self.rising.is_some() {
             return;
         }
         let path = u64::from(self.path);
-        if pressure >= 2 && normalized > path {
+        if over {
             self.trial = None;
             self.clean = 0;
             // A live increase can disturb an otherwise healthy encoder.
@@ -98,7 +89,7 @@ impl AdaptiveRate {
             }
             self.hot += 1;
             if self.hot == 2 {
-                let scaled = (u64::from(self.bps) * path / normalized * 96 / 100) as u32;
+                let scaled = (u64::from(self.bps) * path / normalized.max(path) * 96 / 100) as u32;
                 self.bps = scaled
                     .max(self.bps / 4 * 3)
                     .max(1_000_000)
@@ -213,31 +204,6 @@ impl Quality {
         adaptive.target(path, now)
     }
 
-    /// Timely transport receipts can still occupy all the in-flight slots
-    /// even when the encoder meets the byte budget. Leave more headroom
-    /// after sustained missed slots, without repricing the link or its debt.
-    pub fn sender_sample(&mut self, now: Instant, blocked: bool) {
-        let Some(rate) = &mut self.adaptive else { return };
-        let window = &mut rate.sender;
-        let start = *window.since.get_or_insert(now);
-        window.samples += 1;
-        window.skipped += u32::from(blocked);
-        let elapsed = now.duration_since(start);
-        if elapsed < Duration::from_secs(1) {
-            return;
-        }
-        let missed = std::mem::take(window);
-        if elapsed < Duration::from_secs(2) && missed.samples >= 10
-            && missed.skipped >= 2 && missed.skipped * 20 >= missed.samples
-        {
-            let floor = (rate.path / 4).max(1_000_000);
-            rate.bps = (rate.bps / 5 * 4).max(floor).min(rate.bps);
-            rate.clean = 0;
-            rate.trial = None;
-            rate.stable = None;
-        }
-    }
-
     /// Count pressure before the last-resort input gate starts dropping.
     pub fn budget_pressure(&mut self) {
         if let Some(rate) = &mut self.adaptive {
@@ -327,7 +293,8 @@ impl Quality {
         let desired = u64::from(self.desired);
         let path = u64::from(self.adaptive.as_ref().map_or(self.desired, |g| g.path));
         let skips = std::mem::take(&mut self.skipped);
-        let over = normalized_bps > path || skips >= 2 && normalized_bps >= path * 95 / 100;
+        let rounding = u64::from(super::MAX_FPS) * 8;
+        let over = normalized_bps > path + rounding || skips >= 2;
         let working = u64::from(self.observed.max(self.cold));
         let at_old_rate = normalized_bps * 100 >= cold * 85;
         let cut_pending = desired < cold && over && at_old_rate;
@@ -336,7 +303,7 @@ impl Quality {
                 rate.pressure = 0;
                 rate.clean = 0;
             } else {
-                rate.observe(normalized_bps);
+                rate.observe(normalized_bps, over);
             }
         }
         self.overshoot_windows = if over { self.overshoot_windows.saturating_add(1) } else { 0 };
@@ -352,7 +319,6 @@ impl Quality {
         };
         // One byte of truncation per sample is normal. Leave the baseline
         // alone when there is too little content to verify any change.
-        let rounding = u64::from(super::MAX_FPS) * 8;
         if !over && (normalized_bps.abs_diff(desired) <= rounding
             || desired < cold && !at_old_rate
             || desired > cold && normalized_bps * 100 > working * 110)
@@ -616,19 +582,13 @@ mod tests {
     }
 
     #[test]
-    fn working_adaptive_rate_is_not_cut_until_repeated_budget_pressure() {
+    fn sustained_excess_delta_bytes_reduce_quality_before_budget_skips() {
         let t = Instant::now();
         let path = 120_000_000;
         let mut q = Quality::new(path, t);
         let target = |q: &mut Quality| q.target(path, path, MediaFoundationHw, t);
         assert_eq!(target(&mut q), path);
-        for _ in 0..4 {
-            q.observe(145_000_000);
-        }
-        assert_eq!(target(&mut q), path);
         for expected in [path, 96_000_000] {
-            q.budget_pressure();
-            q.budget_pressure();
             q.observe(144_000_000);
             assert_eq!(target(&mut q), expected);
         }
@@ -655,24 +615,24 @@ mod tests {
         let t = Instant::now();
         assert_eq!(adaptive.target(160_000_000, t), 128_000_000);
         for _ in 0..24 {
-            adaptive.observe(154_000_000);
+            adaptive.observe(154_000_000, false);
         }
         for _ in 0..29 {
-            adaptive.observe(128_000_000);
+            adaptive.observe(128_000_000, false);
         }
         adaptive.pressure = 1;
-        adaptive.observe(128_000_000);
+        adaptive.observe(128_000_000, false);
         for _ in 0..29 {
-            adaptive.observe(128_000_000);
+            adaptive.observe(128_000_000, false);
         }
         assert_eq!(adaptive.bps, 128_000_000);
-        adaptive.observe(128_000_000);
+        adaptive.observe(128_000_000, false);
         assert_eq!(adaptive.bps, 136_000_000);
         adaptive.pressure = 4;
-        adaptive.observe(204_000_000);
+        adaptive.observe(204_000_000, true);
         assert_eq!(adaptive.bps, 128_000_000);
         for _ in 0..240 {
-            adaptive.observe(u64::from(adaptive.bps));
+            adaptive.observe(u64::from(adaptive.bps), false);
         }
         assert_eq!(adaptive.bps, 160_000_000);
     }
@@ -948,34 +908,6 @@ fn necessary_cuts_can_reduce_software_and_replace_rejected_tuning() {
 }
 
 #[test]
-fn persistent_sender_backpressure_trims_payload_without_changing_the_path() {
-    let start = Instant::now();
-    let path = 100_000_000;
-    let mut q = Quality::new(80_000_000, start);
-    let mut current = q.target(path, path, EncoderTier::Amf, start);
-    for i in 0..=500 {
-        let now = start + Duration::from_millis(i * 20);
-        q.sender_sample(now, i == 1 || i >= 51 && i % 5 == 0);
-        current = q.target(path, path, EncoderTier::Amf, now);
-        if q.request(current, now) {
-            q.accepted(true);
-        }
-        if i == 50 {
-            assert_eq!(current, 80_000_000);
-        }
-        if i % 25 == 0 {
-            q.observe(u64::from(current));
-        }
-        assert!(!q.should_reopen(now));
-    }
-    assert!((25_000_000..60_000_000).contains(&current));
-    for _ in 0..100 {
-        q.observe(u64::from(current));
-    }
-    assert!(q.target(path, path, EncoderTier::Amf, start + Duration::from_secs(60)) > current);
-}
-
-#[test]
 fn a_driver_ignoring_live_changes_cannot_permanently_throttle_delivery() {
     use crate::pipeline::budget::Budget;
     for (tier, intel, accepts) in [
@@ -1051,6 +983,7 @@ mod response_tests {
                 }
                 if budget.under_pressure(now) { q.budget_pressure(); }
                 if budget.blocked(now) {
+                    q.budget_skip();
                     gap += 1;
                     worst = worst.max(gap);
                     continue;
@@ -1077,6 +1010,20 @@ mod response_tests {
                 && tail / 5 >= u64::from(path) * 7 / 10,
                 "{tier:?} {mode:?} {scale}% intel={intel} delay={delay_ms}ms path={path} frames={delivered} attempts={issued} installed={installed} worst={worst} tail={}", tail/5);
         }
+    }
+
+    #[test]
+    fn repeated_budget_skips_alone_trigger_a_cut_even_if_the_average_fits() {
+        let t = Instant::now();
+        let path = 45_000_000;
+        let mut q = Quality::new(path, t);
+        q.target(path, path, EncoderTier::MediaFoundationSw, t);
+        for _ in 0..2 {
+            q.budget_skip();
+            q.budget_skip();
+            q.observe(40_000_000);
+        }
+        assert!(q.target(path, path, EncoderTier::MediaFoundationSw, t) < path);
     }
 
     #[test]

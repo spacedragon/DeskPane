@@ -1496,6 +1496,10 @@ impl VideoSink {
                 }
                 g.bind(Some(desktop_id));
                 g.follow_fps(acquire.fps);
+                // Windows reports admission decisions with its capture cadence.
+                if acquire.fps != 0 && !idle && !acquire.hold_skip && !acquire.budget_skip {
+                    g.rate.admission(Instant::now(), acquire.pressure_skip);
+                }
                 // Do not authorize previews on older clients. Windows can show
                 // the lock cover on Default. Linux reports screensaver state
                 // separately from video. Neither proves this frame is safe.
