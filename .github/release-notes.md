@@ -38,7 +38,8 @@ When even the lowest quality takes too much bandwidth, a Windows Host streaming 
 ## Pair and manage devices
 
 - **With a code.** Choose **Remote access → Create pairing code** on the Host and enter the six digits on the client. That completes pairing. Keep the code private. The first device to use it gets access. It works once for up to five minutes.
-- **Nearby.** Select the Host on the client. Compare both groups of digits on the two screens and approve on the Host only if they match. Pairing needs a direct connection on the same private IPv4 network. Brief network changes can now leave the request open with the same digits. If the connection breaks, start again and compare the new digits.
+- **Nearby.** Select the Host on the client. You need a direct connection on the same private IPv4 network. Compare both groups of digits on the two screens. If they match, approve the request on the Host within 30 seconds. A brief network change can leave the request open with the same digits. The client no longer reports an interruption if the Host closes the connection just after sending its approval.
+- **Pairing again.** The Host refuses nearby requests from devices already on its paired devices list. Choose **Unpair** on the Host first, or use a pairing code.
 - **Windows service.** An administrator must authorize creating a code or approving a nearby request.
 - **Remove a saved device.** We removed the **Unpair** icon from each row in the device list. Select the device and choose **… → Unpair…** next to its name, even if it is offline. This removes it from the client only. To stop a device from connecting, unpair it on the Host.
 
@@ -51,15 +52,17 @@ The Linux app now has the same device list, pairing screens and session controls
 
 ## Leaving a virtual display
 
-When you have control and leave the desktop, close its window or quit DeskPane, the Windows Host starts removing the virtual display right away. If the connection drops unexpectedly, the Host keeps the display for 60 seconds so you can reconnect.
+When you have control and leave the desktop, close its window or quit DeskPane, the Windows Host starts removing the virtual display right away. If the Host detects an unexpected disconnect, it waits 60 seconds before starting removal so you can reconnect.
 
 ## Known limitations
 
-- **Video.** DeskPane does not support HDR. Hardware checks of the new Windows frame rate and picture quality changes are still in progress.
-- **Linux Hosts.** Video is still limited to 1280 × 800 with software H.264 encoding and a fixed target of 3.5 Mbps. The app shares video, keyboard and mouse only. For audio or clipboard sync, see the [Linux Host command line options](https://github.com/spacedragon/DeskPane/blob/main/docs/linux-host.md). We tested sharing and frame rates with virtual displays. A physical display, sleep and a hardware reboot remain untested.
-- **Quitting on a Mac.** On a slow connection, quitting directly from the Dock can leave the virtual display active for 60 seconds. Use **⌘Q** or quit from the app menu. We tested the exit fix with local connections and simulated desktops.
-- **Clipboard.** We tested Windows image sync with a separate tray process and a private clipboard. We have not tried it through an installed service between computers, at a real lock screen or across a switch between users. Window switching used simulated clipboards and Linux paste tests used virtual desktops.
-- **Pairing and stats.** We have not tested the final nearby pairing changes between physical devices or the new Windows administrator prompts. We checked the stats on simulated screens. Moving between physical screens and fitting around a Mac camera cutout still need testing.
+- **Video.** We tested frame rate limits, lower picture quality and temporary resolution changes on slow connections between one Windows Host with AMD graphics and a Mac. Sustained 4K tests used limits up to 60 fps. We have not retested NVIDIA or Intel graphics. DeskPane does not support HDR.
+- **Virtual display.** On that Windows Host, the display turned off about 5 seconds after leaving the desktop or quitting the app and about 70 seconds after an unexpected disconnect. If you reopen the desktop immediately after leaving, the picture can take about 12 seconds to return.
+- **Quitting on a Mac.** On a slow connection, quitting directly from the Dock can leave the virtual display active for 60 seconds. Use **⌘Q** or quit from the app menu.
+- **Clipboard.** A test program on the Mac copied text and images both ways through the installed Windows service. The text matched exactly and the images matched pixel for pixel. We have not tested the lock screen, switching users or copying and pasting in a Mac app window.
+- **Nearby pairing.** We tested pairing more than 30 times between the Mac and Windows Host using a test program. We did not check each step in the approval window or the Windows administrator prompts by hand.
+- **Linux Hosts.** Video is still limited to 1280 × 800 with software H.264 encoding and a fixed target of 3.5 Mbps. The app shares video, keyboard and mouse only. For audio or clipboard sync, see the [Linux Host command line options](https://github.com/spacedragon/DeskPane/blob/main/docs/linux-host.md). We tested setup, reconnecting and restarting the app on a Steam Deck in Desktop Mode. Sleep and a full reboot remain untested. Frame rate tests used a virtual display.
+- **Performance stats.** We checked the stats on simulated screens. Moving between physical screens and fitting around a Mac camera cutout still need testing.
 
 ## Installation
 
