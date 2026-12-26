@@ -1,7 +1,9 @@
 """One local portal session. Only inherited pipes speak to Host."""
+from contextlib import contextmanager
 import json
 import os
 import secrets
+import select
 import struct
 import subprocess
 import sys
@@ -11,7 +13,8 @@ import time
 import gi
 
 gi.require_version('Gst', '1.0')
-from gi.repository import Gio, GLib, Gst
+gi.require_version('GstVideo', '1.0')
+from gi.repository import Gio, GLib, Gst, GstVideo
 
 ROOT = '/org/freedesktop/portal/desktop'
 BUS = 'org.freedesktop.portal.Desktop'
@@ -348,15 +351,82 @@ KEYS.update(escape=1, minus=12, equal=13, backspace=14, tab=15, bracket_left=26,
             insert=110, delete=111, meta_left=125, meta_right=126)
 
 
-# Raw pictures between capture and the end of a Host send. The parser holds
-# one access unit until the next begins, so the Host's two-slot queue sees at
-# most the other two. Excess pictures are dropped before encoding, which never
-# leaves a hole in the reference chain.
-WINDOW = 3
-# Repeats of an unchanged picture that flush the encoder and let its quality
-# settle. After that only keep the Host's 1 s capture lease alive.
-FLUSH = 10
-IDLE = 0.4
+# One picture being encoded and one in transport can fill both slots.
+# Only an unencoded picture may be replaced without breaking the chain.
+WINDOW = 2
+PACKET_TIMEOUT = 2.0
+START_TIMEOUT = 5.0
+
+
+def write_picture(encoder, data, deadline):
+    # A stopped reader must not pin the capture worker. Killing the child
+    # during stop also wakes select on the pipe's closed read end.
+    fd = encoder.stdin.fileno()
+    os.set_blocking(fd, False)
+    remaining = memoryview(data)
+    while remaining:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([], [fd], [], left)[1]:
+            raise TimeoutError('encoder input')
+        remaining = remaining[os.write(fd, remaining):]
+
+
+def read_packet(encoder, deadline):
+    def read(pipe, count):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([pipe], [], [], left)[0]:
+            raise TimeoutError('encoder packet')
+        part = os.read(pipe.fileno(), count)
+        if not part:
+            raise EOFError('encoder packet')
+        return part
+
+    # Only one picture is submitted at a time. There can be no following
+    # packet header in this pipe until the worker writes another picture.
+    header = bytearray()
+    while True:
+        header.extend(read(encoder.stderr, 1024))
+        if len(header) > 4096:
+            raise RuntimeError('invalid packet header')
+        if header.endswith(b'\n') and not header.splitlines()[-1].startswith(b'#'):
+            break
+    size = int(header.splitlines()[-1].split(b',')[4])
+    if not 0 < size <= 2_000_000:
+        raise RuntimeError('invalid packet size')
+    data = bytearray()
+    while len(data) < size:
+        data.extend(read(encoder.stdout, size - len(data)))
+    return bytes(data)
+
+
+@contextmanager
+def picture_data(buf, size):
+    width, height = size
+    row = width * 4
+    meta = GstVideo.buffer_get_video_meta(buf)
+    offset, stride = (meta.offset[0], meta.stride[0]) if meta else (0, row)
+    end = offset + (height - 1) * stride
+    if abs(stride) < row or min(offset, end) < 0 or max(offset, end) + row > buf.get_size():
+        raise RuntimeError('invalid raw stride')
+    ok, mapped = buf.map(Gst.MapFlags.READ)
+    if not ok:
+        raise RuntimeError('unreadable picture')
+    try:
+        data = memoryview(mapped.data)
+        if stride == row:
+            yield data[offset:offset + row * height]
+        else:
+            yield b''.join(data[start:start + row]
+                           for start in range(offset, end + stride, stride))
+    finally:
+        buf.unmap(mapped)
+
+
+def same_picture(previous, current, size):
+    # The fourth byte of packed BGRx is padding, not a color channel.
+    with picture_data(previous, size) as first, picture_data(current, size) as second:
+        a, b = bytes(first), bytes(second)
+        return a == b or all(a[i::4] == b[i::4] for i in range(3))
 
 
 class Media:
@@ -366,6 +436,7 @@ class Media:
         self.output = threading.Lock()
         self.pipelines = {}
         self.encoder = None
+        self.fresh_encoder = True
         self.remote_fd = None
         self.first_video = True
         self.loop = GLib.MainLoop()
@@ -373,20 +444,21 @@ class Media:
         self.pending = threading.BoundedSemaphore(64)
         self.video_args = None
         self.last_start = 0
-        self.credit = threading.Lock()
+        self.credit = threading.Condition()
         self.generation = None
-        self.encoding = 0
         self.unsent = 0
-        self.due = 0
-        self.shown = None
-        self.repeats = 0
-        self.last = 0
+        self.worker = None
+        self.latest = None
+        self.pending_picture = False
+        self.running = False
         w, h = portal.size if portal else (320, 200)
         # Keep the original logical bounds for input. Only the encoder needs
         # even dimensions. Reject ultrathin streams instead of distorting them.
         self.size = (min(w, 1280, 800 * w // h) & ~1,
                      min(h, 800, 1280 * h // w) & ~1)
-        if min(self.size) < 2:
+        # Require at least one macroblock in each direction. Tiny raw
+        # inputs can leave FFmpeg probing until a second frame arrives.
+        if min(self.size) < 16:
             raise InvalidStream('geometry')
 
     def emit(self, kind, generation, payload):
@@ -396,50 +468,137 @@ class Media:
                 self.first_video = False
                 trace('video', 'first_packet')
 
-    def admit(self, _pad, info, fps):
-        # Pace by arrival. Compositor timestamps can be arbitrarily old.
-        now = time.monotonic()
-        buf = info.get_buffer()
-        picture = buf.offset
+    def offer(self, sample, generation):
+        buf = sample.get_buffer()
         with self.credit:
-            # pipewiresrc repeats keep the compositor's sequence number but
-            # lose the timestamp. Without both signs, assume a new picture.
-            repeat = (picture == self.shown and picture != Gst.BUFFER_OFFSET_NONE
-                      and buf.pts == Gst.CLOCK_TIME_NONE)
-            if (now < self.due - 0.005 or self.encoding + self.unsent >= WINDOW
-                    or repeat and self.repeats >= FLUSH and now < self.last + IDLE):
-                return Gst.PadProbeReturn.DROP
-            self.encoding += 1
-            # Make up for at most one late picture. KWin's grid alternates
-            # long and short gaps. Counting from each late arrival would drop
-            # every picture after a short one and settle at half the rate.
-            self.due = max(self.due + 1 / fps, now)
-            self.repeats = self.repeats + 1 if repeat else 0
-            self.shown, self.last = picture, now
-        return Gst.PadProbeReturn.OK
+            if not self.running or generation != self.generation:
+                return
+            # A new sequence counts even when the pixels happen to match.
+            # Only compare pixels when neither sequence nor PTS is known.
+            repeat = False
+            if self.latest is not None and buf.pts == Gst.CLOCK_TIME_NONE:
+                if buf.offset == Gst.BUFFER_OFFSET_NONE:
+                    repeat = same_picture(self.latest.get_buffer(), buf, self.size)
+                else:
+                    repeat = self.offset == buf.offset
+            if not repeat:
+                self.offset = buf.offset
+                self.latest = sample
+                self.pending_picture = True
+                self.credit.notify()
+            report = struct.pack('!II', int(not repeat), self.fps)
+        self.emit(b'S', generation, report)
+
+    def rate(self, generation, fps):
+        with self.credit:
+            if generation == self.generation and self.running:
+                requested = self.start_fps if fps is None else min(480, max(15, fps))
+                if requested == self.fps:
+                    return
+                self.fps = requested
+                # Sampling follows immediately. Let a rapid series of caps
+                # settle before replacing the running FFmpeg process.
+                self.reconfigure_at = time.monotonic() + 0.12
+                self.credit.notify()
 
     def sent(self, generation):
         with self.credit:
             if generation == self.generation:
                 self.unsent = max(0, self.unsent - 1)
+                self.credit.notify()
 
     def sample(self, sink, kind, generation):
         sample = sink.emit('pull-sample')
         if not sample:
             return Gst.FlowReturn.EOS
-        buf = sample.get_buffer()
-        if kind == b'V' and not buf.has_flags(Gst.BufferFlags.DELTA_UNIT):
-            kind = b'I'
-        if kind != b'A':
-            with self.credit:
-                self.encoding = max(0, self.encoding - 1)
-                self.unsent += 1
         try:
-            self.emit(kind, generation, buf.extract_dup(0, buf.get_size()))
+            if kind == b'R':
+                self.offer(sample, generation)
+            else:
+                buf = sample.get_buffer()
+                self.emit(kind, generation, buf.extract_dup(0, buf.get_size()))
         except BrokenPipeError:
             self.loop.quit()
             return Gst.FlowReturn.ERROR
         return Gst.FlowReturn.OK
+
+    def open_encoder(self, fps, matrix):
+        w, h = self.size
+        # Give x264 the actual sampling period for its 3.5 Mbps frame budget.
+        # The first tee output describes each packet before its Annex B bytes.
+        # A stream parser would wait for the next AU, losing a static tail.
+        return subprocess.Popen([
+            '/usr/bin/ffmpeg', '-nostdin', '-loglevel', 'quiet', '-probesize', '32',
+            '-filter_threads', '4', '-analyzeduration', '1', '-f', 'rawvideo', '-pix_fmt', 'bgr0',
+            '-s', f'{w}x{h}', '-r', str(fps), '-i', 'pipe:0', '-map', '0:v',
+            '-vf', f'scale=out_range=full:out_color_matrix={matrix},format=yuv420p',
+            '-colorspace', matrix, '-color_range', 'pc', '-c:v', 'libx264', '-threads', '3',
+            '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
+            '-bufsize', '1M', '-g', str(fps), '-x264-params', 'repeat-headers=1:aud=1',
+            '-f', 'tee', '[f=framecrc:flush_packets=1]pipe:2|[f=h264:flush_packets=1]pipe:1'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def encode(self, encoder, sample):
+        # One budget covers writing the raw frame and reading both pipes.
+        deadline = time.monotonic() + (START_TIMEOUT if self.fresh_encoder else PACKET_TIMEOUT)
+        with picture_data(sample.get_buffer(), self.size) as data:
+            write_picture(encoder, data, deadline)
+        data = read_packet(encoder, deadline)
+        self.fresh_encoder = False
+        # libx264 emits IDR slices with nal_ref_idc=3. Three-byte start
+        # codes also match the suffix of four-byte Annex B start codes.
+        key = b'\x00\x00\x01\x65' in data
+        return (b'I' if key else b'V'), data
+
+    def encode_loop(self, generation, matrix):
+        active = None
+        slot = None
+        try:
+            while True:
+                with self.credit:
+                    if not self.running:
+                        return
+                    if not self.pending_picture or self.unsent >= WINDOW:
+                        self.credit.wait()
+                        continue
+                    fps = self.fps
+                    now = time.monotonic()
+                    due = now if slot is None else slot + 1 / fps
+                    if now < due:
+                        self.credit.wait(due - now)
+                        continue
+                    if active is None or (active != fps and now >= self.reconfigure_at):
+                        self.close_encoder()
+                        self.encoder = self.open_encoder(fps, matrix)
+                        self.fresh_encoder = True
+                        active = fps
+                    # Keep the phase through jitter without banking idle time.
+                    slot = due if now < due + 1 / fps else now
+                    picture = self.latest
+                    self.pending_picture = False
+                kind, data = self.encode(self.encoder, picture)
+                del picture
+                with self.credit:
+                    if not self.running:
+                        return
+                    self.unsent += 1
+                self.emit(kind, generation, data)
+        except Exception:
+            if self.running:
+                self.failed_stream()
+
+    def close_encoder(self):
+        if self.encoder:
+            self.encoder.kill()
+            self.encoder.wait()
+            try:
+                self.encoder.stdin.close()
+            except BrokenPipeError:
+                # A stop may interrupt a partially buffered raw picture.
+                pass
+            self.encoder.stdout.close()
+            self.encoder.stderr.close()
+            self.encoder = None
 
     def failed_stream(self, *_):
         trace('media', 'failed')
@@ -458,15 +617,17 @@ class Media:
         if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             raise RuntimeError('media pipeline could not start')
 
-    def video(self, generation, fps, matrix):
+    def video(self, generation, fps, matrix, start_fps=None):
         self.stop(b'V')
         with self.credit:
-            self.encoding = self.due = 0
-            self.shown = None
-            # After an IDR restart the Host still returns earlier credit.
             if generation != self.generation:
                 self.generation = generation
                 self.unsent = 0
+            self.running = True
+            self.offset = None
+            self.reconfigure_at = 0
+            self.fps = fps
+            self.start_fps = start_fps or fps
         self.first_video = True
         source = 'videotestsrc is-live=true'
         pad = 'false'
@@ -478,40 +639,24 @@ class Media:
                 trace('pipewire', 'failed')
                 raise
             trace('pipewire', 'received')
-            # KWin sends nothing while the screen is static. Offer the last
-            # picture again. admit() decides how often it is encoded.
             source = (f'pipewiresrc fd={self.remote_fd} path={self.portal.node} '
-                      f'keepalive-time={1500 // fps}')
+                      'keepalive-time=200')
             if self.portal.canvas_only:
                 pad = 'true'
         trace('pipeline', 'starting')
         self.last_start = time.monotonic()
-        self.video_args = (generation, fps, matrix)
+        self.video_args = (generation, matrix)
         w, h = self.size
-        self.encoder = subprocess.Popen([
-            '/usr/bin/ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'rawvideo',
-            '-pix_fmt', 'bgr0', '-s', f'{w}x{h}', '-r', str(fps), '-i', 'pipe:0',
-            '-vf', f'scale=out_range=full:out_color_matrix={matrix},format=yuv420p',
-            '-colorspace', matrix, '-color_range', 'pc', '-c:v', 'libx264', '-threads', '2',
-            '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
-            '-bufsize', '1M', '-g', str(fps), '-x264-params', 'repeat-headers=1:aud=1',
-            '-f', 'h264', 'pipe:1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
-        parser = Gst.parse_launch(
-            f'fdsrc fd={self.encoder.stdout.fileno()} ! h264parse config-interval=-1 ! '
-            'video/x-h264,stream-format=byte-stream,alignment=au ! '
-            'appsink name=out emit-signals=true sync=false')
-        self.play(b'V', parser, generation)
         pipeline = Gst.parse_launch(
-            f'{source} ! queue name=paced leaky=downstream max-size-buffers=2 ! '
-            f'videoscale add-borders={pad} ! videoconvert ! video/x-raw,format=BGRx,'
-            f'width={w},height={h} ! fdsink fd={self.encoder.stdin.fileno()} sync=false')
-        pipeline.get_by_name('paced').get_static_pad('src').add_probe(
-            Gst.PadProbeType.BUFFER, self.admit, fps)
+            f'{source} ! videoscale add-borders={pad} ! videoconvert ! '
+            f'video/x-raw,format=BGRx,width={w},height={h} ! '
+            'appsink name=out emit-signals=true sync=false enable-last-sample=false')
         if self.portal:
             # The first picture carries its last repaint time. A clock would
             # delay every later one by however long the screen was static.
             pipeline.use_clock(None)
+        self.worker = threading.Thread(target=self.encode_loop, args=(generation, matrix), daemon=True)
+        self.worker.start()
         self.play(b'R', pipeline, generation)
         trace('pipeline', 'play_requested')
 
@@ -531,6 +676,20 @@ class Media:
         self.play(b'A', pipeline, generation)
 
     def stop(self, kind):
+        # Release mapped samples before shutting down the PipeWire pool.
+        if kind == b'V':
+            with self.credit:
+                self.running = False
+                self.latest = None
+                self.pending_picture = False
+                self.credit.notify()
+                if self.encoder:
+                    self.encoder.kill()
+            if self.worker:
+                self.worker.join()
+                self.worker = None
+            self.close_encoder()
+            self.video_args = None
         for name in ([b'R', b'V'] if kind == b'V' else [b'A']):
             pipeline = self.pipelines.pop(name, None)
             if pipeline:
@@ -539,13 +698,6 @@ class Media:
         if kind == b'V' and self.remote_fd is not None:
             os.close(self.remote_fd)
             self.remote_fd = None
-        if kind == b'V' and self.encoder:
-            self.encoder.stdin.close()
-            self.encoder.stdout.close()
-            self.encoder.kill()
-            self.encoder.wait()
-            self.encoder = None
-            self.video_args = None
 
     def command(self, line):
         self.pending.release()
@@ -553,6 +705,8 @@ class Media:
             op, *args = json.loads(line)
             if op == 'video':
                 self.video(*args)
+            elif op == 'fps':
+                self.rate(*args)
             elif op == 'audio':
                 self.sound(*args)
             elif op == 'stop_video':
@@ -564,7 +718,8 @@ class Media:
                 # first packet is the requested IDR.
                 wait = 3 if self.first_video else 0.5
                 if self.video_args and time.monotonic() - self.last_start >= wait:
-                    self.video(*self.video_args)
+                    generation, matrix = self.video_args
+                    self.video(generation, self.fps, matrix, self.start_fps)
             elif self.portal and self.video_args:
                 if op == 'key':
                     args[0] = KEYS[args[0]]
@@ -612,7 +767,7 @@ def prepare():
     Gst.init(None)
     synthetic = 'synthetic' in sys.argv
     audio = 'audio' in sys.argv
-    for name in ['h264parse', 'videoscale', 'videoconvert', 'appsink'] + (
+    for name in ['videoscale', 'videoconvert', 'appsink'] + (
             [] if synthetic else ['pipewiresrc']) + (['opusenc', 'pulsesrc'] if audio else []):
         if not Gst.ElementFactory.find(name):
             raise RuntimeError('missing media element')

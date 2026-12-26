@@ -1977,6 +1977,10 @@ async fn handle_control_session<S>(
     let visibility = hello.capabilities.video_visibility && supports_video_stream;
     let independent = visibility && hello.capabilities.desktop_input && supports_desktop_input;
     let video_policy = hello.capabilities.video_policy && independent && supports_hevc_recovery;
+    // Portal H.264 has its own sampling control, including view-only sessions.
+    // It never advertises HEVC reference recovery or adaptive dimensions.
+    #[cfg(target_os = "linux")]
+    let video_policy = video_policy || (linux_share.is_some() && visibility && hello.capabilities.video_policy);
     let adaptive_encoding = cfg!(windows) && video_policy && hello.capabilities.adaptive_encoding;
     let office_chroma_444 = hello.capabilities.office_chroma_444
         && video_policy
@@ -2074,7 +2078,7 @@ async fn handle_control_session<S>(
         video_policy,
         video_max_mbps: video_policy.then_some(deskpane_protocol::VideoPolicy::MAX),
         video_max_fps: video_policy.then_some(deskpane_media_win::pipeline::MAX_FPS as u16),
-        video_start_mbps: video_policy,
+        video_start_mbps: video_policy && supports_hevc_recovery,
         adaptive_encoding,
         keyboard: hello.capabilities.keyboard && supports_desktop_input,
         mouse_absolute: hello.capabilities.mouse_absolute && supports_desktop_input,
@@ -2823,7 +2827,13 @@ async fn handle_control_session<S>(
                                 }
                             }
                             MessageBody::StartStream(mut req) => {
-                                if !video_policy { req.policy = None; }
+                                if !video_policy {
+                                    req.policy = None;
+                                    #[cfg(target_os = "linux")]
+                                    if linux_share.is_some() {
+                                        req.max_fps = if req.max_fps == 0 { 30 } else { req.max_fps.min(30) };
+                                    }
+                                }
                                 if !office_chroma_444 {
                                     if let Some(policy) = req.policy.as_mut() {
                                         policy.office_chroma_444 = false;

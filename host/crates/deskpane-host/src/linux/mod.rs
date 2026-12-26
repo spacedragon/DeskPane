@@ -12,7 +12,7 @@ use deskpane_protocol::{
     VirtualPoint,
 };
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdout, Command};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -41,6 +41,7 @@ pub(crate) struct Portal {
     size: (u32, u32),
     logical: (u32, u32),
     commands: mpsc::Sender<String>,
+    frame_cap: watch::Sender<(u32, Option<u16>)>,
     closed: watch::Sender<bool>,
     routes: Arc<Mutex<Routes>>,
     clipboard_granted: bool,
@@ -281,8 +282,8 @@ async fn handshake(
     }
     let (w, h, x, y, granted): (u32, u32, u32, u32, bool) =
         serde_json::from_slice(data).map_err(|_| "portal_payload_invalid")?;
-    if !(2..=1280).contains(&w)
-        || !(2..=800).contains(&h)
+    if !(16..=1280).contains(&w)
+        || !(16..=800).contains(&h)
         || w & 1 != 0
         || h & 1 != 0
         || !(w..=16384).contains(&x)
@@ -297,6 +298,40 @@ enum Consent<'a> {
     Once,
     System { probe: bool },
     Remember(Option<&'a str>),
+}
+
+// Frame caps supersede each other. Keep them out of the bounded command
+// queue, where losing even one input release must revoke the entire share.
+async fn write_commands(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut commands: mpsc::Receiver<String>,
+    mut caps: watch::Receiver<(u32, Option<u16>)>,
+) {
+    let mut next = tokio::time::Instant::now();
+    loop {
+        let line = tokio::select! {
+            biased;
+            // Drain the start command before a cap for the new generation.
+            line = commands.recv() => match line {
+                Some(line) => line,
+                None => return,
+            },
+            changed = async {
+                tokio::time::sleep_until(next).await;
+                caps.changed().await
+            } => {
+                if changed.is_err() {
+                    return;
+                }
+                let (id, fps) = *caps.borrow_and_update();
+                next = tokio::time::Instant::now() + Duration::from_millis(40);
+                format!("{}\n", json!(["fps", id, fps]))
+            }
+        };
+        if writer.write_all(line.as_bytes()).await.is_err() {
+            return;
+        }
+    }
 }
 
 impl Portal {
@@ -396,7 +431,8 @@ impl Portal {
                         eprintln!("deskpane-portal handshake {category}");
                     }
                 })?;
-        let (commands, mut rx) = mpsc::channel::<String>(128);
+        let (commands, rx) = mpsc::channel::<String>(128);
+        let (frame_cap, caps) = watch::channel((0, None));
         let (closed, mut stop) = watch::channel(false);
         let routes = Arc::new(Mutex::new(Routes::default()));
         let share = Self {
@@ -406,6 +442,7 @@ impl Portal {
             size: (w, h),
             logical: (x, y),
             commands,
+            frame_cap,
             closed: closed.clone(),
             routes: routes.clone(),
             clipboard_granted: false,
@@ -422,13 +459,7 @@ impl Portal {
                         .deliver(kind, generation, bytes, (w, h), ts);
                 }
             };
-            let send = async {
-                while let Some(line) = rx.recv().await {
-                    if writer.write_all(line.as_bytes()).await.is_err() {
-                        break;
-                    }
-                }
-            };
+            let send = write_commands(&mut writer, rx, caps);
             tokio::select! {
                 biased;
                 _ = stop.changed() => (),
@@ -581,6 +612,15 @@ impl Routes {
                     self.clipboard = None;
                 }
             }
+            b'S' if bytes.len() == 8 => {
+                if let Some((id, sink)) = &self.video {
+                    if *id == generation {
+                        let updates = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+                        let fps = u32::from_be_bytes(bytes[4..].try_into().unwrap());
+                        sink.portal_updates(updates, fps);
+                    }
+                }
+            }
             b'I' | b'V' => {
                 let Some((id, sink)) = &self.video else {
                     return;
@@ -644,6 +684,9 @@ impl Routes {
 
 struct Producer(Portal, u32);
 impl VideoStreamProducerHandle for Producer {
+    fn set_fps(&self, fps: Option<u16>) {
+        self.0.frame_cap.send_replace((self.1, fps));
+    }
     fn request_idr(&self) {
         let _ = self.0.send(json!(["idr"]));
     }
@@ -679,7 +722,7 @@ impl VideoStreamProvider for Portal {
         {
             return Err("Linux portal supports H.264 on the selected monitor only".into());
         }
-        let fps = config.max_fps.clamp(15, 30);
+        let fps = sink.portal_fps(config.max_fps);
         let matrix = match config.color_matrix {
             ColorMatrix::Bt601FullRange => "smpte170m",
             ColorMatrix::Bt709FullRange => "bt709",
@@ -687,7 +730,7 @@ impl VideoStreamProvider for Portal {
         let mut routes = self.routes.lock().unwrap();
         routes.generation = routes.generation.wrapping_add(1);
         let id = routes.generation;
-        // Return capture credit as frames leave the send queue. At most three
+        // Return capture credit as frames leave the send queue. At most two
         // are outstanding, so this cannot fill the command channel by itself.
         let (commands, closed) = (self.commands.clone(), self.closed.clone());
         let sent = format!("{}\n", json!(["sent", id]));
@@ -696,7 +739,7 @@ impl VideoStreamProvider for Portal {
                 closed.send_replace(true);
             }
         });
-        self.send(json!(["video", id, fps, matrix]))?;
+        self.send(json!(["video", id, fps, matrix, config.max_fps]))?;
         // Only report Running once the encoder delivers a packet.
         routes.clipboard = None;
         routes.pending_video = Some(StreamPipelineEvent::Started {

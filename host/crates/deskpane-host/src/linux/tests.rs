@@ -11,6 +11,27 @@ use deskpane_protocol::{
 };
 
 #[tokio::test]
+async fn rapid_caps_leave_room_for_input_and_follow_start() {
+    let (commands, rx) = mpsc::channel(2);
+    let (caps, changes) = watch::channel((0, None));
+    let (mut input, mut output) = tokio::io::duplex(64);
+    let writer = tokio::spawn(async move { write_commands(&mut output, rx, changes).await });
+    commands.try_send("start\n".into()).unwrap();
+    for i in 0..1000 {
+        caps.send_replace((7, Some(15 + i % 120)));
+    }
+    caps.send_replace((7, Some(120)));
+    commands.try_send("release\n".into()).unwrap();
+    let expected = b"start\nrelease\n[\"fps\",7,120]\n";
+    let mut bytes = vec![0; expected.len()];
+    tokio::time::timeout(Duration::from_secs(2), input.read_exact(&mut bytes))
+        .await.unwrap().unwrap();
+    assert_eq!(bytes, expected);
+    drop(commands);
+    writer.await.unwrap();
+}
+
+#[tokio::test]
 async fn startup_packet_classifies_failures_without_echoing_payloads() {
     fn frame(kind: u8, bytes: &[u8]) -> Vec<u8> {
         let mut data = vec![kind, 0, 0, 0, 0];
@@ -397,7 +418,8 @@ async fn media_roundtrip(clipboard: bool) {
     assert_eq!(w.capabilities.desktop_input, clipboard);
     assert_eq!(w.capabilities.clipboard_text, clipboard);
     assert!(!w.capabilities.file_clipboard);
-    assert!(!w.capabilities.hevc_recovery && !w.capabilities.video_policy);
+    assert!(!w.capabilities.hevc_recovery && w.capabilities.video_policy);
+    assert_eq!(w.capabilities.video_max_fps, Some(480));
     assert_eq!(w.displays.len(), 1);
     let start = StartStream {
         policy: None,
@@ -433,9 +455,47 @@ async fn media_roundtrip(clipboard: bool) {
     assert!(frame
         .windows(5)
         .any(|p| p[..4] == [0, 0, 0, 1] && p[4] & 31 == 7));
-    assert!(frame
-        .windows(5)
-        .any(|p| p[..4] == [0, 0, 0, 1] && p[4] & 31 == 5));
+    // Annex B allows either start code length for a slice.
+    assert!(frame.windows(4).any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5));
+    if !clipboard {
+        // Keep the QUIC session, portal generation and epoch across live
+        // policy updates. The synthetic source runs at 30 Hz.
+        // Dropping a partially read stream signals STOP_SENDING, which
+        // correctly triggers a new epoch. Keep draining across confirmations.
+        let drain = async {
+            loop {
+                let mut stream = conn.accept_uni().await.unwrap();
+                let (next, _) = read_media_uni_frame(&mut stream).await.unwrap();
+                assert_eq!(next.video_epoch(), header.video_epoch());
+            }
+        };
+        tokio::pin!(drain);
+        for (game, fps) in [(true, 120), (false, 30), (false, 120)] {
+            let policy = deskpane_protocol::VideoPolicy {
+                game,
+                max_fps: Some(fps),
+                ..Default::default()
+            };
+            write_message(&mut tx, &WireMessage::v1(MessageBody::SetVideoPolicy(policy)))
+                .await.unwrap();
+            let confirmation = async {
+                loop {
+                    let MessageBody::VideoHealth(health) = read_message(&mut rx).await.unwrap().unwrap().body else {
+                        continue;
+                    };
+                    let Some(window) = health.window else { continue };
+                    if window.policy == Some(policy) && window.target_fps == u32::from(fps) {
+                        assert!(window.source_updates.is_some_and(|count| count > 0));
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = confirmation => (),
+                _ = &mut drain => unreachable!(),
+            }
+        }
+    }
     let status = rt.status().await;
     assert!(status.portal_video_active && status.portal_audio_active);
     if clipboard {

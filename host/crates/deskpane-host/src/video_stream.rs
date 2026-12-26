@@ -49,6 +49,7 @@ use tokio::sync::mpsc;
 /// Control handle for a running capture/encode producer (real Windows DXGI+NVENC/MFT or test provider).
 pub trait VideoStreamProducerHandle: Send + Sync {
     fn request_idr(&self);
+    fn set_fps(&self, _fps: Option<u16>) {}
     fn stop(&self);
 }
 
@@ -1193,8 +1194,10 @@ impl Gate {
             ..Default::default()
         };
         self.stats.duration_ms = elapsed.as_millis() as u64;
-        if self.recovery.is_some() {
+        if self.recovery.is_some() || self.chain {
             self.stats.policy = Some(self.policy);
+        }
+        if self.recovery.is_some() {
             self.stats.target_bps = self.rate.effective();
         }
         self.stats.startup = Some(self.startup);
@@ -1401,6 +1404,23 @@ fn status(stream_id: u16, state: VideoStreamState, reason: Option<String>) -> Vi
 }
 
 impl VideoSink {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_fps(&self, start: u32) -> u32 {
+        let fps = self.gate.lock().unwrap().policy.max_fps;
+        fps.map_or(start, u32::from).clamp(MIN_FPS, MAX_FPS)
+    }
+
+    // PipeWire can be alive without producing an encoded picture. Do not
+    // turn a capture heartbeat into a frame or a scene change.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_updates(&self, updates: u32, fps: u32) {
+        let mut g = self.gate.lock().unwrap();
+        g.capture_alive = Instant::now();
+        g.follow_fps(fps);
+        let count = g.stats.source_updates.get_or_insert(0);
+        *count = count.saturating_add(updates);
+    }
+
     /// Called exactly once per pushed frame. It may run under the stream
     /// lock, so it must neither block nor push.
     pub fn on_release(&mut self, f: impl Fn() + Send + Sync + 'static) {
@@ -2400,7 +2420,14 @@ impl ActiveVideoStream {
     }
 
     pub fn set_policy(&self, policy: VideoPolicy) {
-        self.gate.lock().unwrap().set_policy(policy);
+        let mut gate = self.gate.lock().unwrap();
+        let previous = gate.policy.max_fps;
+        gate.set_policy(policy);
+        if gate.policy.max_fps != previous {
+            let fps = gate.policy.max_fps;
+            drop(gate);
+            self.producer.set_fps(fps);
+        }
     }
 
     pub fn ack(&self, ack: VideoPresented) {
