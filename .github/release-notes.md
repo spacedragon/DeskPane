@@ -2,90 +2,64 @@ Update both devices to get every change in this release.
 
 ## Before you update
 
-- **Pairing now covers everything.** A paired device can view and control this computer, including its files and terminal. The separate switches for terminal, files, gamepad and clipboard on the Host are gone, also for devices you paired earlier. Unpair devices that should not have this access. See [what pairing allows](https://github.com/spacedragon/DeskPane/blob/main/docs/pairing.md).
-- **Remote access is on by default.** DeskPane now accepts paired devices as soon as it runs. If you turned remote access off before, it stays off. Windows may ask once whether DeskPane may use the network.
-- **Performance stats.** If you had them on, they now appear as **Normal** at **Bottom Right**. Choose **Detailed** in the control center to see all values again.
-- **Clipboard sync now includes images.** The client’s **Clipboard sync** switch covers text and images. On a Linux Host, so does `--share-clipboard`.
-- **Closing the window on Linux.** Where the new tray icon is available, closing the main window keeps DeskPane running. Choose **Quit DeskPane** in the tray menu to end it.
-- **Linux one-time system sharing.** On KDE Plasma (Wayland), open **Remote access → System sharing** in DeskPane and click **Set up** once for this computer. Paired devices can then view and control the desktop without prompts across reconnects, app restarts and reboots. Application-mode sharing does not yet include audio or clipboard sync.
-- **Linux computer name.** Linux Hosts now use the computer's hostname by default instead of `DeskPane-Host`, and clients update saved `DeskPane-Host` entries on the next connection.
+- **Review paired devices before updating the Host.** A paired device can view and control this computer and use everything the Host offers, including files and the terminal. This also applies to devices you paired earlier, even if you turned off individual features. **On the Host, unpair any device that should not have this access.** See [what pairing allows](https://github.com/spacedragon/DeskPane/blob/main/docs/pairing.md).
+- **Remote access is on by default.** If you turned it off, it stays off. The Host still lets you disconnect or unpair a device, or turn off remote access for everyone. The separate switches for files, terminal, gamepad and clipboard are gone. On the client you can still choose **Clipboard sync** and **Use my gamepad** for each device.
+- **Update both ends** to see the Host's frame rate before the limit and to get the new nearby pairing checks on both devices. Temporary resolution changes on slow connections need an updated Windows Host and an updated Mac client.
+- **Frame rate.** Update the client for the new choices and the Host to apply the limit in all modes. An rc.5 client can still use its existing choices with an updated Host.
+- **Windows service.** Update the installed service and its tray together. An rc.5 client can already use pairing codes and sync images with the new service. An older service still syncs text only and may ask you to approve a code after entry.
+- **Command line.** The Host no longer issues a code at startup by default. Type `pair` when you need one. Check existing Windows logon tasks for `--open-pairing` or a fixed `--pairing-code` and remove those options to stop issuing codes at every sign-in.
 
-## Copy text and images between computers
+## Choose a frame rate for each computer
 
-Copy on one computer and paste on the other, in both directions. On the client, turn on **Clipboard sync** for the paired device and take control. The Windows Host has no separate clipboard switch.
+A Windows Host sends the picture at the resolution of the display you select on the Host. The frame rate limit follows the screen you use to view it on the client.
 
-**The installed Windows service now syncs images too.** Update the service on the Host and keep its tray icon running. A user must be signed in and the screen unlocked. A service from rc.5 or earlier still syncs text only.
+- **Follow your screen.** In the control center, set **Frame rate** to **0.5×**, **1×** (the default), **1.5×** or **2×** the refresh rate of the client screen. Move the session to another screen and the limit follows it. Choose **Custom** for a fixed limit from 15 to 480 fps.
+- **Send the latest picture.** In Office, Media and Game modes, the Host sends new pictures as it renders them up to that limit. With a 60 fps limit, a game running at 45 fps sends 45 pictures a second. At 90 fps, DeskPane takes the latest picture for each of the 60 frames. The Host display's refresh rate no longer imposes a separate limit.
+- **Older Hosts.** If the Host cannot change the limit while connected, the new setting takes effect the next time you open the desktop.
 
-| Host | Text | Images |
-| --- | --- | --- |
-| Windows, DeskPane running as an app without the service | Yes | Yes |
-| Windows, installed service | Yes | Yes |
-| Linux with KDE Wayland, started with `--share-input --share-clipboard` | Experimental | Experimental, PNG only |
+## When the connection slows down
 
-Mac and Windows clients support text and images. Linux clients support text and PNG images, which is experimental. Copied files are handled separately, as before.
+A Windows Host now lowers picture quality first to keep motion smooth. The frame rate can still drop if the connection or the computer cannot keep up.
 
-- **Paste what you just copied.** The paste shortcut in the remote desktop now waits up to 20 seconds for the new content. If it does not arrive, DeskPane pastes nothing and tells you why.
-- **Fewer lost copies on Windows.** A copy could disappear while another program was reading the clipboard. DeskPane now tries again.
-- **Off means off.** After either side turns sync off, DeskPane drops waiting copies and sends no new ones. Content already on its way can still arrive. To share something you copied while sync was off, copy it again.
-- **Know what you share.** While sync is active, text and images copied in any application can reach the other computer, including passwords.
-- **Limits.** Text can hold up to 64 KiB. Images can have up to 33,177,600 pixels (such as 7680 × 4320), 16,384 pixels per side and 32 MiB as PNG. Rich text is not synced.
-
-## Drop files from Finder
-
-On a Mac, you can now drag files and folders from Finder to a Host. The device must be paired with the Host.
-
-- **On the remote desktop.** The file transfer window opens. Choose a remote folder and click **Save here**. Nothing is sent before that, because DeskPane cannot tell which remote folder is under the pointer.
-- **In the file transfer window.** Drop on a folder in the remote list to send files there, or elsewhere in the list to use the open folder.
-- **Interrupted transfers.** Transfers cut off by a reconnect no longer stay at "running" and can be resumed. Resuming a large upload is also less likely to break its connection.
-
-Dragging remote files to your computer is not available yet. Use **Download** instead.
-
-## Games
-
-- **Frame rate follows the game.** In Game mode, a Windows Host now sends frames as the game produces them, up to the **Frame rate** set on the client. DeskPane no longer lowers this limit to the refresh rate of the Host display. Office and Media modes work as before.
-- **The gamepad stays connected.** Opening the control center during a game no longer disconnects the virtual gamepad on the Host. It still disconnects when you leave the session window or switch to view only.
-
-## Choose the starting bitrate
-
-DeskPane now recommends a bitrate based on resolution, frame rate and video format, for example 20 Mbps for 1080p60 and 75 Mbps for 4K60 with HEVC. In automatic mode, the stream starts there and then adapts to your connection. Connections with high latency still start lower.
-
-- **Change the start.** In **Auto (no cap)**, move the bitrate slider in the control center. This sets only the starting point, so the bitrate can still rise or fall.
-- **Set a limit.** Choose **Manual cap** or one of the presets. Limits you saved earlier stay in place.
-
-The slider appears only if the Host has this update too.
+When even the lowest quality takes too much bandwidth, a Windows Host streaming to a Mac can temporarily send half the width and height. The desktop stays the same size, windows stay in place and clicks still land in the same spot. DeskPane returns to full detail when the connection recovers or the picture stays still. Other clients keep the original resolution.
 
 ## Clearer performance stats
 
-- **Three levels.** **Minimal** shows frame rate and latency. **Normal** adds the mode and connection route. **Detailed** shows everything.
-- **Six positions.** Place the stats in any corner, or at the top or bottom center in a single row where space allows.
-- **Easier to see through.** A translucent background replaces the nearly black box. Changing numbers no longer move the layout.
+- **Compare the rates.** In **Normal** and **Detailed**, **Host** counts picture updates before the limit, **Sent** counts frames sent and **Display** counts frames shown on the client. A dash means the measurement is unavailable. A still desktop can show zero.
+- **See more of the desktop.** The background is more transparent and the white text has a black outline. The stats sit against the edge of the window in any of eight positions, including over black bars.
+- **Office High-Clarity (4:4:4).** The control center now wraps long messages so you can read the whole reason when 4:4:4 is unavailable.
 
-## Manage saved devices
+## Copy and paste
 
-- **Remove a device that is offline.** Select any saved device and choose **Unpair…** from the **…** menu next to the device title. It works even when the device is not found, a connection failed, or its status is unknown.
-- **What is removed.** Unpairing deletes the pairing and all settings for that device from this computer. It does not change the Host, where you can remove this computer separately.
-- **Safer removal.** Devices with the same name are numbered. If the change cannot be saved, DeskPane tells you and leaves your sessions open.
+- **Images with the Windows service.** Copy a picture or screenshot on either computer and paste on the other. Turn on **Clipboard sync** on the client and take control. Keep the tray running on the Host with a user signed in and the desktop unlocked. Copy again after unlocking.
+- **Switching windows.** If the new session takes too long to start syncing, DeskPane retries automatically while the window stays in front. After a long delay, click or press a key in the remote desktop and copy again. A view-only window or one with sync off leaves the previous session syncing in the background.
+- **Linux.** On X11 and Wayland, DeskPane stops reading new text when it loses clipboard access. If access returns, pressing Paste again for a canceled copy no longer pastes older text from the Host. Make a fresh copy.
 
-## Linux tray icon
+## Pair and manage devices
 
-On desktops that support it, such as KDE Plasma, DeskPane now shows a tray icon with its status. Use the menu to open DeskPane, disconnect a remote terminal or quit. If the tray disappears while the window is hidden, the window comes back. Without a tray, closing the main window still quits DeskPane.
+- **With a code.** Choose **Remote access → Create pairing code** on the Host and enter the six digits on the client. That completes pairing. Keep the code private. The first device to use it gets access. It works once for up to five minutes.
+- **Nearby.** Select the Host on the client. Compare both groups of digits on the two screens and approve on the Host only if they match. Pairing needs a direct connection on the same private IPv4 network. Brief network changes can now leave the request open with the same digits. If the connection breaks, start again and compare the new digits.
+- **Windows service.** An administrator must authorize creating a code or approving a nearby request.
+- **Remove a saved device.** We removed the **Unpair** icon from each row in the device list. Select the device and choose **… → Unpair…** next to its name, even if it is offline. This removes it from the client only. To stop a device from connecting, unpair it on the Host.
+
+## Linux
+
+The Linux app now has the same device list, pairing screens and session controls as the Mac and Windows apps. A Linux Host now uses the computer's name by default.
+
+- **Set up sharing once.** On KDE Plasma (Wayland), open **Remote access → System sharing** on the Host and click **Set up**. Devices paired nearby or with a connection code can then view and control the desktop without another prompt on reconnect or app restart. Choose **Revoke access** to stop sharing.
+- **Change the frame rate while connected.** Linux Hosts now follow the client's limit, even in view-only sessions. Older clients that cannot adjust the frame rate are still limited to 30 fps.
+
+## Leaving a virtual display
+
+When you have control and leave the desktop, close its window or quit DeskPane, the Windows Host starts removing the virtual display right away. If the connection drops unexpectedly, the Host keeps the display for 60 seconds so you can reconnect.
 
 ## Known limitations
 
-- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Images in service mode passed tests with a separate tray process on a private clipboard, but not yet with the installed service, a real lock screen or a switch between users. Earlier single-PC tests on Windows did not cover the current clipboard controls. On Linux we tested only with virtual desktops and simulated permissions.
-- **Older copies can be sent.** Some apps supply copied text only when they exit. If that happens after you turn sync back on, text copied while it was off can reach the other computer.
-- **Updating.** We have not yet tried the in-app update from rc.4 to rc.5, or upgrading an installed Windows service and rolling it back on a physical PC.
-- **AMD Hosts.** We tested one graphics card. A 120-second 4K60 stream averaged 59.6 fps, with no gap longer than 69 ms. We have not found the cause of two earlier pauses of about 0.5 and 1.7 seconds, so pauses can still occur.
-- **AMD decoding on Windows clients.** The picture may be visibly corrupted when a Windows client decodes video with AMD graphics. We saw this with AMD's own decoder and have not yet checked it on a Windows client.
-- **High frame rates.** On the same AMD Host at 1440p with a limit of 120 fps, a game ran at about 64 fps and DeskPane sent the same rate. We have not measured games running at 80 to 120 fps, and a fully loaded graphics card may not keep up.
-- **Bitrate.** On that Host, 4K60 started at 75 Mbps and reached 160 Mbps in about 5 seconds. 1440p at 120 fps started at 52 Mbps and took about 11 seconds. We have not measured picture quality at the recommended values.
-- **Unstable connections.** If the available bandwidth drops sharply, some audio may be lost and video can take several seconds to recover. In the 1440p test, one late delivery cut the bitrate from 160 to 31 Mbps, and it recovered in less than 3 seconds.
-- **Other video hardware.** Since the video changes in rc.4, we have not retested NVIDIA or Media Foundation encoding, or the change for 60 Hz Macs on a physical screen. The planned 10-minute 4K60 tests over Ethernet and Wi-Fi are also still open.
-- **Gamepad.** We have not retested the connection fix with a physical controller. ViGEmBus, the Windows driver, is no longer maintained, and we have not completed an installation on a PC that never had it.
-- **Finder drops.** We tested dropping on the remote desktop, in a window and in full screen, only in simulation. An automated drag from the real Finder to the remote file list passed.
-- **Blurred previews.** We have not verified on a physical PC that previews disappear and no picture is saved when Windows locks or shows protected content. Simulated tests passed.
-- **Linux app.** Application-mode **System sharing** currently shares desktop video and keyboard/mouse input on KDE Plasma (Wayland); audio and clipboard sync are not yet enabled in app mode (use the Host CLI flags in `docs/linux-host.md` if needed). We have not tested the tray icon in Gaming Mode, or hiding and reopening the window by clicking it.
-- **New controls.** We have not checked the bitrate slider, **Manual cap** or the new performance stats in a live session, or the virtual display controls from rc.4 with a physical Windows display.
+- **Video.** DeskPane does not support HDR. Hardware checks of the new Windows frame rate and picture quality changes are still in progress.
+- **Linux Hosts.** Video is still limited to 1280 × 800 with software H.264 encoding and a fixed target of 3.5 Mbps. The app shares video, keyboard and mouse only. For audio or clipboard sync, see the [Linux Host command line options](https://github.com/spacedragon/DeskPane/blob/main/docs/linux-host.md). We tested sharing and frame rates with virtual displays. A physical display, sleep and a hardware reboot remain untested.
+- **Quitting on a Mac.** On a slow connection, quitting directly from the Dock can leave the virtual display active for 60 seconds. Use **⌘Q** or quit from the app menu. We tested the exit fix with local connections and simulated desktops.
+- **Clipboard.** We tested Windows image sync with a separate tray process and a private clipboard. We have not tried it through an installed service between computers, at a real lock screen or across a switch between users. Window switching used simulated clipboards and Linux paste tests used virtual desktops.
+- **Pairing and stats.** We have not tested the final nearby pairing changes between physical devices or the new Windows administrator prompts. We checked the stats on simulated screens. Moving between physical screens and fitting around a Mac camera cutout still need testing.
 
 ## Installation
 
