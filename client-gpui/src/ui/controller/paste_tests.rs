@@ -1030,6 +1030,7 @@ fn negative_answers_with_live_access(app: &mut TestAppContext) {
     let refused = Some(Paste::Refuse(Undelivered::Failed));
     for (reason, seq, outcome) in [
         ("OpenClipboard failed", 1, refused),
+        ("write_failed", 0, refused),
         ("clipboard_sync_disabled", 0, None),
     ] {
         let mut s = Session::waiting(app);

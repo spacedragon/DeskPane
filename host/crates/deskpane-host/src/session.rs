@@ -1535,7 +1535,7 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     complete_pairing(stream, rt, id, name, Pairing::Nearby(decision, conn, addr)).await
 }
 
-async fn complete_pairing<S: AsyncWrite + Unpin>(
+async fn complete_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &Arc<HostRuntime>,
     client_id: String,
@@ -1581,9 +1581,10 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
     }
     // Reserve the slot and make the candidate revocable before unlocking.
     let token = generate_auth_token();
+    let request = Arc::new(());
     let generation = runtime.saves.register(Withdrawal::Pairing(Credential {
         client_id: client_id.clone(), auth_token: token.clone(),
-    }), None);
+    }), Some(Arc::downgrade(&request)));
     drop(current);
     #[cfg(test)]
     {
@@ -1607,8 +1608,19 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             file_transfer_enabled: true,
             paired_at_unix: now_unix_secs(),
         };
-        // Replacing a credential ends the sessions that used the old one.
-        match runtime.pair(client, matches!(method, Pairing::Nearby(..)), generation).await {
+        // Until commit the request owns the grant. Afterwards publication
+        // must finish even if the peer no longer awaits the response.
+        use tokio::io::AsyncReadExt;
+        let host = runtime.clone();
+        let nearby = matches!(method, Pairing::Nearby(..));
+        let saved = tokio::spawn(async move { host.pair(client, nearby, generation).await });
+        let result = tokio::select! {
+            biased;
+            _ = stream.read_u8() => return,
+            result = saved => result.unwrap_or_else(|e| Err(e.to_string())),
+        };
+        drop(request);
+        match result {
             Ok(true) => {
                 if matches!(method, Pairing::Code(_)) {
                     runtime
@@ -2739,14 +2751,29 @@ async fn handle_control_session<S>(
                         // A client may send its first copy immediately after the
                         // switch. Only those messages depend on its commit.
                         let refuse_copy = discard_copies || toggling.is_some();
-                        if toggling.is_some() && !discard_copies && deferred.len() < 16
+                        if toggling.is_some() && !discard_copies
                             && text_allowed && host_control_enabled && !control_paused_for_display_change
                             && confirmed_policy != 0 && confirmed_policy == policy
                             && matches!(msg.body, MessageBody::ClipboardUpdate(_)
                                 | MessageBody::FileClipboardUpdate(_) | MessageBody::ClipboardImageOffer(_))
                         {
-                            deferred.push_back(msg);
-                            continue;
+                            if deferred.len() < 16 {
+                                deferred.push_back(msg);
+                                continue;
+                            }
+                            // Sync is still on. A failed delivery must block a
+                            // later paste of the previous remote clipboard.
+                            if let MessageBody::ClipboardUpdate(update) = &msg.body {
+                                outbound.push(WireMessage::v1(MessageBody::ClipboardAck(
+                                    deskpane_protocol::ClipboardAck {
+                                        update_id: update.update_id.clone(),
+                                        host_seq: clipboard.current_seq(),
+                                        applied: false,
+                                        reason: Some("write_failed".into()),
+                                    },
+                                )));
+                                continue;
+                            }
                         }
                         #[cfg(target_os = "linux")]
                         if matches!(msg.body, MessageBody::ClipboardUpdate(_) | MessageBody::ClipboardImageOffer(_)) && !control_rx.clipboard_clear() {

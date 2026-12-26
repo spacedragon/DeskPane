@@ -202,7 +202,15 @@ impl LocalHost {
         } else if matches!(req, Request::Disconnect {}) {
             // Cancel every stream from the current generation. Do not turn
             // the global permission on when a stale button is clicked.
-            gate.send_modify(|_| {});
+            {
+                // Fence pending saves before waking their connections. The
+                // disk worker may run first after the gate changes.
+                let _state = rt.state.lock().await;
+                for candidate in rt.pending_pairings() {
+                    rt.saves.invalidate(&crate::policy::Withdrawal::Pairing(candidate));
+                }
+                gate.send_modify(|_| {});
+            }
             // Otherwise a client could resume its shell right after the local
             // user ended the connection.
             rt.terminals.close_all();

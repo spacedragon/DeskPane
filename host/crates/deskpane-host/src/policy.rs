@@ -379,6 +379,12 @@ impl HostRuntime {
         let mut ids: std::collections::HashSet<_> = state.paired_clients.iter()
             .map(|c| c.client_id.clone()).collect();
         ids.extend(self.pending_pairings().into_iter().map(|c| c.client_id));
+        // Access ends immediately, but the slot is only free when the
+        // removal reaches disk. Count replacements of the same ID once.
+        ids.extend(self.unsaved.lock().unwrap().iter().filter_map(|w| match w.as_ref() {
+            Withdrawal::Pairing(c) => Some(c.client_id.clone()),
+            _ => None,
+        }));
         if id.starts_with(deskpane_iroh::PREFIX) { ids.remove(id); }
         ids.len() >= crate::local::MAX_DEVICES
     }

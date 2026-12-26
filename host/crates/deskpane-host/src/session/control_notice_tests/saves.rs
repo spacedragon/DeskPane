@@ -43,8 +43,18 @@ async fn seventeen_copies_do_not_disconnect_a_busy_session() {
     visit.send(MessageBody::InputEvent(InputEventMessage::display(1, InputEvent::Key {
         key: KeyCode::KeyA, pressed: true, repeat: false,
     }))).await;
-    let mut answers = visit.through_pong().await;
-    assert!(answers.iter().any(|(_, applied)| !applied));
+    let overflow = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let MessageBody::ClipboardAck(a) = read_message(&mut visit.stream).await.unwrap().unwrap().body {
+                break a;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(overflow.update_id, "16");
+    assert!(!overflow.applied);
+    assert_eq!(overflow.reason.as_deref(), Some("write_failed"));
+    let mut answers = vec![(overflow.update_id, overflow.applied)];
+    answers.extend(visit.through_pong().await);
     assert_eq!(desktop.recorded_inputs().len(), 1);
     visit.toggle(false).await;
     answers.extend(visit.through_pong().await);
