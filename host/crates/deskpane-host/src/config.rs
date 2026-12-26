@@ -311,11 +311,22 @@ impl HostStore {
         &self,
         change: impl FnOnce(&mut HostState) -> Option<T>,
     ) -> Result<(HostState, Option<T>), ConfigError> {
+        self.update_if(change, || true)
+    }
+
+    pub(crate) fn update_if<T>(
+        &self,
+        change: impl FnOnce(&mut HostState) -> Option<T>,
+        current: impl Fn() -> bool,
+    ) -> Result<(HostState, Option<T>), ConfigError> {
         let _lock = self.lock_state()?;
         let mut state = self.read_state()?;
+        if !current() {
+            return Ok((state, None));
+        }
         let result = change(&mut state);
-        if result.is_some() {
-            self.write_state(&state)?;
+        if result.is_some() && !self.write_if(&state, current)? {
+            return Ok((self.read_state()?, None));
         }
         Ok((state, result))
     }
@@ -362,6 +373,10 @@ impl HostStore {
     }
 
     fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
+        self.write_if(state, || true).map(|_| ())
+    }
+
+    fn write_if(&self, state: &HostState, current: impl Fn() -> bool) -> Result<bool, ConfigError> {
         #[cfg(test)]
         if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::other("injected state write failure").into());
@@ -376,8 +391,12 @@ impl HostStore {
             let _ = wait.recv_timeout(Duration::from_secs(15));
         }
         tmp.as_file().sync_all()?;
+        // A withdrawal or a cancelled request can arrive during the flush.
+        if !current() {
+            return Ok(false);
+        }
         tmp.persist(self.state_path()).map_err(|e| e.error)?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn load_or_generate_tls(&self, host_name: &str) -> Result<TlsIdentity, ConfigError> {

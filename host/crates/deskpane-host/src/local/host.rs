@@ -164,6 +164,8 @@ impl LocalHost {
     /// Cancels every session and shell, then closes the QUIC endpoint.
     pub async fn stop(&mut self) {
         if let Some(gate) = &self.runtime.service_gate {
+            let _state = self.runtime.state.lock().await;
+            self.runtime.saves.invalidate(&crate::policy::Withdrawal::Control);
             gate.send_replace(false);
         }
         clear(&mut *self.pending.lock().await, Decision::Cancelled);
@@ -221,10 +223,26 @@ impl LocalHost {
                     .map_err(io::Error::other)?;
             }
             Request::Resume {} => {
-                rt.set_control_enabled(true)
-                    .await
-                    .map_err(io::Error::other)?;
-                gate.send_replace(true);
+                // A pipe timeout before commit cancels the grant. Once the
+                // rename starts, finish publication even if the caller leaves.
+                let request = Arc::new(());
+                let generation = rt.saves.register(
+                    crate::policy::Withdrawal::Control, Some(Arc::downgrade(&request)),
+                );
+                let host = rt.clone();
+                tokio::spawn(async move {
+                    let saved = host.change_state(Some(generation.clone()), |state| {
+                        state.control_enabled = true;
+                        Some(())
+                    }).await.map_err(io::Error::other)?;
+                    let state = host.state.lock().await;
+                    if !saved || generation.revoked() || !state.control_enabled {
+                        return Err(denied());
+                    }
+                    host.service_gate.as_ref().unwrap().send_replace(true);
+                    Ok(())
+                }).await.map_err(io::Error::other)??;
+                drop(request);
             }
             Request::Generate {} if *gate.borrow() => {
                 if !rt
@@ -419,6 +437,7 @@ impl LocalHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod slow_saves;
     fn managed(dir: &Path) -> LocalHost {
         let store = HostStore::new(dir).unwrap();
         let state = store.load_state().unwrap();
