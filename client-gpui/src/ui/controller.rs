@@ -331,6 +331,8 @@ pub struct AppController {
     _bridge_task: Task<()>,
     _host_task: Task<()>,
     gamepad_task: Option<Task<()>>,
+    /// The Host of this session takes a gamepad from this device.
+    pub(super) host_gamepad: bool,
     _tick_task: Task<()>,
 }
 
@@ -659,6 +661,7 @@ impl AppController {
             _bridge_task: bridge_task,
             _host_task: host_task,
             gamepad_task: None,
+            host_gamepad: false,
             _tick_task: tick_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
@@ -2029,6 +2032,7 @@ impl AppController {
                 self.local_pcm = false;
                 self.remote_pcm = false;
                 self.host_scene = welcome.capabilities.host_scene;
+                self.host_gamepad = welcome.capabilities.gamepad;
                 self.gamepad_task = welcome.capabilities.gamepad.then(|| Self::gamepad_task(cx));
                 self.mode_classifier.use_host(self.host_scene);
                 self.app_scene = None;
@@ -2572,7 +2576,6 @@ impl AppController {
             }
             HostClientEvent::Disconnected { reason, .. } => {
                 self.preview.clear();
-                self.gamepad_task = None;
                 self.app_scene = None;
                 self.virtual_display = None;
                 self.followed_virtual_id = None;
@@ -2779,6 +2782,7 @@ impl AppController {
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
         self.gamepad_task = None;
+        self.host_gamepad = false;
         self.manual_disconnect = false;
         self.session_toast = None;
         self.last_connect_error = None;
@@ -2831,6 +2835,8 @@ impl AppController {
     fn clear_desktop_access(&mut self) {
         self.desktop_access = DesktopAccess::default();
         self.host_control_enabled = false;
+        self.gamepad_task = None;
+        self.host_gamepad = false;
         let _ = self.input_controller.set_host_state(false, false);
         self.clipboard_controller.set_session_connected(false, false, 0);
         self.file_clipboard_controller.reset();
@@ -2839,7 +2845,6 @@ impl AppController {
     }
 
     pub fn disconnect_host(&mut self) {
-        self.gamepad_task = None;
         self.manual_disconnect = true;
         self.stop_network_video_stream("disconnect");
         let msgs = self.input_controller.release_all("disconnect");
@@ -3916,6 +3921,10 @@ impl AppController {
     pub fn clipboard_off_unsaved(&self, host_id: &str) -> bool {
         self.pairing_store.has_unsaved_off(host_id)
             && !(self.is_host_connected_for(host_id) && self.clipboard_state.is_on())
+    }
+
+    pub(super) fn clipboard_off_on_host(&self) -> bool {
+        self.host_client.clipboard_off_on_host()
     }
 
     pub fn set_clipboard_sync(&mut self, host_id: &str, mut enabled: bool) {

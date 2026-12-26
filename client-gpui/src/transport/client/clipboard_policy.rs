@@ -111,8 +111,10 @@ async fn exercise() {
         let ready = input.set_video_signal_active(true);
         drop(client.queue_control(ready, &input, Some((session, welcome.capabilities.text_control_epoch.unwrap()))));
     };
+    // As a Host of an earlier version, which had a switch for every device.
     let switch = async |allowed| {
-        let snapshot = host.apply(Request::SetClipboard { allowed }).await.unwrap();
+        runtime.set_clipboard_allowed(allowed).await.unwrap();
+        let snapshot = host.apply(Request::Status {}).await.unwrap();
         assert_eq!(snapshot.clipboard_allowed, allowed);
         let saved = runtime.store.load_state().unwrap();
         assert_eq!(saved.clipboard_blocked, !allowed);
@@ -175,7 +177,9 @@ async fn exercise() {
             }
         }
     };
+    assert!(!client.clipboard_off_on_host());
     wait_policy(false).await;
+    assert!(client.clipboard_off_on_host(), "the user hears why");
     assert!(!first.is_live());
     assert!(!send(&first, "closed A"));
     toggle(true);
@@ -191,8 +195,10 @@ async fn exercise() {
     control(session, &welcome);
     toggle(true); // Restore the saved preference as the controller would.
     assert!(client.grant_clipboard_text().is_none());
+    assert!(client.clipboard_off_on_host());
     switch(true).await;
     wait_policy(true).await;
+    assert!(!client.clipboard_off_on_host());
     let restored = client.grant_clipboard_text().unwrap();
     assert!(!send(&first, "copied while closed"));
     assert!(send(&restored, "restored"));

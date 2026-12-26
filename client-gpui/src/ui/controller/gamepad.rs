@@ -64,10 +64,12 @@ impl AppController {
             let mut relay = GamepadRelay::new(Instant::now());
             loop {
                 let Ok(active) = this.update(cx, |ctrl, _| {
-                    let active = should_forward_gamepad(
-                        &ctrl.input_controller,
-                        ctrl.network_video_active(),
-                    );
+                    // Turning it off unplugs the one on the Host.
+                    let active = ctrl.prefs.profile(ctrl.media_host_id.as_deref()).gamepad
+                        && should_forward_gamepad(
+                            &ctrl.input_controller,
+                            ctrl.network_video_active(),
+                        );
                     let msg = relay.step(
                         active,
                         ctrl.input_controller.video_epoch,

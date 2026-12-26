@@ -308,7 +308,8 @@ fn watch_reconnect_and_revoke(
     port: u16,
 ) {
     let id = host.id();
-    assert!(!host.status().devices[0].terminal);
+    // Pairing includes the terminal and everything else.
+    assert!(!host.status().withholds());
 
     // 3. Watching releases what is held and injects nothing more.
     visitor.connect(&record);
