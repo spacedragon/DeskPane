@@ -1507,15 +1507,14 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             cancelled = !valid();
             !cancelled
         }) {
-            Ok(true) => {
-                if matches!(method, Pairing::Code(_)) {
+            Ok(saved) => {
+                if saved.is_some() && matches!(method, Pairing::Code(_)) {
                     runtime
                         .last_pair
                         .send_replace(Some((Instant::now(), crate::local::label(&client_name))));
                 }
-                true
+                saved
             }
-            Ok(false) => false,
             Err(_) if cancelled => {
                 retry();
                 drop(current);
@@ -1523,12 +1522,16 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             }
             Err(e) => {
                 tracing::error!("failed to save paired client: {e}");
-                false
+                None
             }
         }
     };
-    if !saved {
+    let Some(saved) = saved else {
         drop(current);
+        if matches!(method, Pairing::Nearby(..)) {
+            retry();
+            return reject_lan(stream, "pairing_save_failed").await;
+        }
         let _ = write_message(
             stream,
             &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
@@ -1541,7 +1544,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
         )
         .await;
         return;
-    }
+    };
 
     let response = WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
         approved: true,
@@ -1563,7 +1566,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
         });
         if !sent {
             let grant = Credential { client_id: client_id.clone(), auth_token: token };
-            if let Err(e) = runtime.withdraw(&mut current, Withdrawal::Pairing(grant)) {
+            if let Err(e) = saved.rollback(runtime, &mut current, grant) {
                 tracing::error!("failed to persist pairing rollback: {e}");
             }
             retry();
@@ -1574,6 +1577,7 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             return;
         }
     } else {
+        drop(saved);
         drop(current);
         let _ = write_message(stream, &response).await;
     }
@@ -3651,9 +3655,7 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
     for pause in [2, 3] {
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::new(dir.path()).unwrap();
-        let state = store.load_state().unwrap();
-        let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
-        let rt = HostRuntime::new(store, state, desktop, false, None);
+        let rt = pairing_runtime(store);
         let checks = AtomicUsize::new(0);
         // Pause synchronously at the pre-rename or post-rename check. Inspect
         // the published state there and disconnect before resuming the save.
@@ -3677,19 +3679,63 @@ async fn approval_must_survive_store_commit_and_credential_handoff() {
         assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
         assert!(rt.state.lock().await.paired_clients.is_empty());
         assert_eq!(rt.lan_prompts.lock().unwrap().retry.as_deref(), Some("peer"));
-
-        // A stalled transport must roll back as well.
-        let (mut stalled, _peer) = tokio::io::duplex(1);
-        complete_pairing(&mut stalled, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, &|| true)).await;
-        assert!(rt.store.read_state().unwrap().paired_clients.is_empty());
-        assert!(rt.state.lock().await.paired_clients.is_empty());
-        out.clear();
-        complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, &|| true)).await;
-        let msg = read_message(&mut out.as_slice()).await.unwrap().unwrap();
-        let MessageBody::PairResponse(response) = msg.body else { panic!() };
-        assert!(response.approved && response.auth_token.is_some());
-        assert_eq!(rt.store.read_state().unwrap().paired_clients.len(), 1);
     }
+}
+
+#[cfg(test)]
+fn pairing_runtime(store: HostStore) -> HostRuntime {
+    let state = store.load_state().unwrap();
+    let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
+    HostRuntime::new(store, state, desktop, false, None)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn first_nearby_pairing_cannot_save_while_another_host_holds_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut other = pairing_runtime(store.clone());
+    other.lock_offline().unwrap();
+    let rt = pairing_runtime(store.clone());
+    let mut out = Vec::new();
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, &|| true)).await;
+    let msg = read_message(&mut out.as_slice()).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert_eq!(response.reason.as_deref(), Some("pairing_save_failed"));
+    assert!(!response.approved && response.auth_token.is_none());
+    assert!(store.read_state().unwrap().paired_clients.is_empty());
+    assert!(rt.state.lock().await.paired_clients.is_empty());
+
+    // A first code-based grant needs no rollback after the save.
+    let code = rt.start_pairing_window(None, Duration::from_secs(60)).await;
+    complete_pairing(&mut out, &rt, "peer".into(), "Peer".into(), Pairing::Code(code)).await;
+    assert_eq!(store.read_state().unwrap().paired_clients.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_nearby_handoff_allows_the_same_device_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let rt = pairing_runtime(store.clone());
+    let (mut stalled, _peer) = tokio::io::duplex(1);
+    let check = || {
+        #[cfg(target_os = "linux")]
+        if !store.read_state().unwrap().paired_clients.is_empty() {
+            assert!(rt.lock_pairings().is_err(), "lock must cover the handoff");
+        }
+        true
+    };
+    complete_pairing(&mut stalled, &rt, "peer".into(), "Peer".into(), Pairing::Nearby(None, &check)).await;
+    assert!(rt.state.lock().await.paired_clients.is_empty());
+    drop(rt);
+    let restarted = pairing_runtime(store.clone());
+    assert!(restarted.state.lock().await.paired_clients.is_empty());
+    let mut out = Vec::new();
+    complete_pairing(&mut out, &restarted, "peer".into(), "Peer".into(), Pairing::Nearby(None, &|| true)).await;
+    let msg = read_message(&mut out.as_slice()).await.unwrap().unwrap();
+    let MessageBody::PairResponse(response) = msg.body else { panic!() };
+    assert!(response.approved && response.auth_token.is_some());
+    assert_eq!(store.read_state().unwrap().paired_clients.len(), 1);
 }
 
 #[test]

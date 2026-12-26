@@ -68,24 +68,51 @@ pub(crate) fn networks() -> impl Iterator<Item = Network> {
         })
 }
 
-fn choose(listen: SocketAddr, addresses: impl Iterator<Item = IpAddr>) -> Option<SocketAddr> {
+fn choose(listen: SocketAddr, addresses: impl Iterator<Item = (u8, IpAddr)>) -> Option<SocketAddr> {
     if !listen.ip().is_unspecified() {
         return crate::lan::usable(listen.ip()).then_some(listen);
     }
     addresses
-        .filter(|ip| crate::lan::usable(*ip) && ip.is_ipv4() == listen.is_ipv4())
-        .filter(|ip| !matches!(ip, IpAddr::V4(v) if matches!(v.octets(),[100,64..=127,_,_])))
-        .filter(|ip| !matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local()))
-        .min_by_key(|ip| match ip {
-            IpAddr::V4(v) if v.is_private() => (0, *ip),
-            IpAddr::V4(v) if v.is_link_local() => (2, *ip),
-            _ => (1, *ip),
+        .filter(|(_, ip)| crate::lan::usable(*ip) && ip.is_ipv4() == listen.is_ipv4())
+        .filter(|(_, ip)| !matches!(ip, IpAddr::V4(v) if matches!(v.octets(),[100,64..=127,_,_])))
+        .filter(|(_, ip)| !matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local()))
+        .min_by_key(|(rank, ip)| {
+            (
+                *rank,
+                match ip {
+                    IpAddr::V4(v) if v.is_private() => (0, *ip),
+                    IpAddr::V4(v) if v.is_link_local() => (2, *ip),
+                    _ => (1, *ip),
+                },
+            )
         })
-        .map(|ip| SocketAddr::new(ip, listen.port()))
+        .map(|(_, ip)| SocketAddr::new(ip, listen.port()))
 }
 
-pub fn lan_address(listen: SocketAddr) -> Option<String> {
-    let adapters = netdev::get_interfaces();
+// A bridge can own the only usable listener address. Prefer an uplink to
+// an isolated virtual switch even when the latter has a lower address.
+fn uplink(i: &Interface) -> bool {
+    if i.default || i.gateway.is_some() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let net = std::path::Path::new("/sys/class/net");
+        if let Ok(ports) = net.join(&i.name).join("brif").read_dir() {
+            return ports
+                .flatten()
+                .any(|p| net.join(p.file_name()).join("device").exists());
+        }
+    }
+    false
+}
+
+fn display(
+    listen: SocketAddr,
+    adapters: &[Interface],
+    is_physical: impl Fn(&Interface) -> bool,
+) -> Option<SocketAddr> {
+    use InterfaceType::*;
     if adapters
         .iter()
         .any(|i| tunnel(i) && i.ip_addrs().contains(&listen.ip()))
@@ -96,10 +123,32 @@ pub fn lan_address(listen: SocketAddr) -> Option<String> {
         listen,
         adapters
             .iter()
-            .filter(|i| physical(i))
-            .flat_map(|i| i.ip_addrs()),
+            .filter(|i| {
+                i.is_up()
+                    && i.is_running()
+                    && !i.is_loopback()
+                    && !i.is_point_to_point()
+                    && !tunnel(i)
+                    && matches!(
+                        i.if_type,
+                        Ethernet | GigabitEthernet | Wireless80211 | Bridge
+                    )
+            })
+            .flat_map(|i| {
+                let rank = if is_physical(i) {
+                    0
+                } else if uplink(i) {
+                    1
+                } else {
+                    2
+                };
+                i.ip_addrs().into_iter().map(move |ip| (rank, ip))
+            }),
     )
-    .map(|a| a.to_string())
+}
+
+pub fn lan_address(listen: SocketAddr) -> Option<String> {
+    display(listen, &netdev::get_interfaces(), physical).map(|a| a.to_string())
 }
 
 fn on_link(net: Ipv4Net, peer: Ipv4Addr) -> bool {
@@ -199,6 +248,39 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_listener_falls_back_to_an_external_switch_but_never_a_tunnel() {
+        let listen = "0.0.0.0:42".parse().unwrap();
+        let adapter = |kind, addr: &str, default| {
+            let mut i = Interface::dummy();
+            i.flags = 0x41; // IFF_UP | IFF_RUNNING
+            i.if_type = kind;
+            i.default = default;
+            i.ipv4.push(addr.parse().unwrap());
+            i
+        };
+        let mut all = vec![
+            adapter(Tunnel, "10.0.0.1/24", true),
+            adapter(Ethernet, "198.18.1.1/24", true),
+        ];
+        assert_eq!(display(listen, &all, |_| false), None);
+        all.push(adapter(Bridge, "10.1.1.1/24", false));
+        assert_eq!(
+            display(listen, &all, |_| false),
+            Some("10.1.1.1:42".parse().unwrap())
+        );
+        all.push(adapter(Ethernet, "192.168.10.4/24", true));
+        assert_eq!(
+            display(listen, &all, |_| false),
+            Some("192.168.10.4:42".parse().unwrap())
+        );
+        all.push(adapter(Wireless80211, "192.168.20.4/24", false));
+        assert_eq!(
+            display(listen, &all, |i| i.if_type == Wireless80211),
+            Some("192.168.20.4:42".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn skip_virtual_and_unusable_addresses_even_when_first() {
         assert!(!eligible(Tunnel, true));
         assert!(!eligible(Ethernet, false));
@@ -216,7 +298,7 @@ mod tests {
             assert_eq!(
                 choose(
                     listen,
-                    addresses[..limit].iter().map(|v| v.parse().unwrap())
+                    addresses[..limit].iter().map(|v| (0, v.parse().unwrap()))
                 )
                 .map(|a| a.ip()),
                 expected.map(|idx: usize| addresses[idx].parse().unwrap())

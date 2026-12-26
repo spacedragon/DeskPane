@@ -2172,6 +2172,10 @@ message!(copied,
     "Selection copied",
     "已复制选中内容",
     "已複製選取的內容");
+message!(pairing_no_address,
+    "No address or connection code is available. Check the Host network and try copying again.",
+    "没有可用的地址或连接码，请检查主机网络后重新复制。",
+    "沒有可用的位址或連線碼，請檢查主機網路後重新複製。");
 message!(copy_failed,
     "Could not copy to this computer's clipboard",
     "无法复制到本机剪贴板",
