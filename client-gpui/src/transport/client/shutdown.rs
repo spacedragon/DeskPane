@@ -289,6 +289,62 @@ pub(crate) async fn block_write(client: &HostSessionClient, old: &mut DuplexStre
 }
 
 #[tokio::test]
+async fn last_window_waits_for_desktop_exit() {
+    use gpui_kit::{AnyWindowHandle, Empty, QuitMode, TestAppContext};
+    use std::{cell::Cell, rc::Rc};
+    for (tray, connected, silent) in [(true, true, false), (false, false, false),
+        (false, true, false), (false, true, true)] {
+        let (tx, peers) = async_channel::unbounded();
+        let (client, _events) = HostSessionClient::new(Arc::new(Pipe(tx)));
+        let client = Arc::new(client);
+        let mut app = TestAppContext::single();
+        let main: AnyWindowHandle = app.add_window(|_, _| Empty).into();
+        let desktop: AnyWindowHandle = app.add_window(|_, _| Empty).into();
+        // The GPUI test platform ignores quit(). Observe the handoff to
+        // the app's async quit path, simulating GPUI's 200 ms limit otherwise.
+        let deferred = Rc::new(Cell::new(false));
+        app.update(|cx| {
+            cx.set_quit_mode(if tray { QuitMode::Explicit } else { QuitMode::LastWindowClosed });
+            let flag = deferred.clone();
+            crate::ui::controller::AppController::watch_last_window(
+                cx, client.clone(), move || !tray, move |_| flag.set(true),
+            );
+        });
+        let peer = if connected { Some(connect(&client, &peers, "last", true).await) } else { None };
+        app.update(|cx| main.update(cx, |_, w, _| w.remove_window()).unwrap());
+        assert!(!deferred.get());
+        let Some(mut peer) = peer else {
+            app.update(|cx| desktop.update(cx, |_, w, _| w.remove_window()).unwrap());
+            assert!(!deferred.get());
+            continue;
+        };
+        let frame = block_write(&client, &mut peer).await;
+        let start = Instant::now();
+        client.disconnect_after_sending(remove());
+        app.update(|cx| desktop.update(cx, |_, w, _| w.remove_window()).unwrap());
+        if tray {
+            assert!(!deferred.get());
+            continue;
+        }
+        let budget = Duration::from_millis(if deferred.get() { 850 } else { 200 });
+        let host = async {
+            tokio::time::sleep_until((start + Duration::from_millis(220)).into()).await;
+            let mut payload = vec![0; frame.len() - 4];
+            peer.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload, frame[4..]);
+            assert_eq!(read_message(&mut peer).await.unwrap(), Some(remove()));
+            assert_eq!(read_message(&mut peer).await.unwrap(), None);
+            if !silent { tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap(); }
+        };
+        tokio::time::timeout(budget, async {
+            tokio::join!(host, client.wait_for_shutdown());
+        }).await.expect("process quit before the desktop finished");
+        if silent { assert!(start.elapsed() >= Duration::from_millis(500)); }
+        assert!(start.elapsed() < Duration::from_millis(850));
+    }
+}
+
+#[tokio::test]
 async fn blocked_desktop_shutdown() {
     #[cfg(target_os = "macos")]
     NativeBridge::isolate_test_process();

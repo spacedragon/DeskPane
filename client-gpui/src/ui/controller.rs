@@ -810,6 +810,20 @@ impl AppController {
         })
     }
 
+    /// GPUI notifies observers after removing the window, just before
+    /// checking whether to quit. Take over only while a desktop is draining.
+    pub fn watch_last_window(
+        cx: &App, client: Arc<HostSessionClient>,
+        quit_on_close: impl Fn() -> bool + 'static, quit: impl Fn(&mut App) + Clone + 'static,
+    ) {
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() && quit_on_close() && client.has_pending_shutdown() {
+                cx.set_quit_mode(QuitMode::Explicit);
+                cx.defer(quit.clone());
+            }
+        }).detach();
+    }
+
     /// GPUI allows only 200 ms in on_app_quit. Let the event loop run
     /// while the connection finishes, before requesting platform shutdown.
     pub fn quit(&mut self, cx: &mut Context<Self>) {

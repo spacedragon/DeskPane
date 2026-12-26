@@ -314,9 +314,23 @@ fn main() {
             }
 
             let ctrl_quit = controller.clone();
-            cx.on_action(move |_: &QuitApp, cx| {
-                ctrl_quit.update(cx, AppController::quit);
-            });
+            let quit = move |cx: &mut App| ctrl_quit.update(cx, AppController::quit);
+            // Windows keeps its tray window alive. Linux removes it and
+            // switches to explicit quit. macOS stays open by default.
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                #[cfg(target_os = "linux")]
+                let quit_on_close = {
+                    let state = linux_window_state.clone();
+                    move || !state.is_hidden()
+                };
+                #[cfg(windows)]
+                let quit_on_close = || true;
+                AppController::watch_last_window(
+                    cx, controller.read(cx).host_client.clone(), quit_on_close, quit.clone(),
+                );
+            }
+            cx.on_action(move |_: &QuitApp, cx| quit(cx));
 
             #[cfg(target_os = "linux")]
             let panel_control = local_control.clone();

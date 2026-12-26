@@ -727,6 +727,12 @@ struct Closing {
     cancel: mpsc::UnboundedSender<Vec<WireMessage>>,
 }
 
+impl Closing {
+    fn pending(&self) -> bool {
+        !self.cancel.is_closed() && Instant::now() < self.deadline
+    }
+}
+
 pub struct HostSessionClient {
     transport: Arc<dyn HostTransport>,
     event_tx: Sender<HostClientEvent>,
@@ -1641,6 +1647,10 @@ impl HostSessionClient {
         write()
     }
 
+    pub(crate) fn has_pending_shutdown(&self) -> bool {
+        self.closing.lock().iter().any(Closing::pending)
+    }
+
     /// Snapshot pending closes, including any desktop closed just before Quit.
     /// GPUI can await the result without entering a Tokio runtime.
     pub(crate) fn wait_for_shutdown(&self) -> impl Future<Output = ()> + use<> {
@@ -1649,7 +1659,7 @@ impl HostSessionClient {
 
     fn wait_for_closing(&self, host: Option<&str>) -> impl Future<Output = ()> + use<> {
         let mut closing = self.closing.lock();
-        closing.retain(|c| !c.cancel.is_closed() && Instant::now() < c.deadline);
+        closing.retain(Closing::pending);
         let pending: Vec<_> = closing.iter()
             .filter(|c| host.is_none_or(|id| c.host == id))
             .cloned().collect();
