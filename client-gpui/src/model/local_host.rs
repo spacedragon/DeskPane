@@ -158,11 +158,6 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
         HostOwner::Service(true) => match request {
             Request::Approve { id } => Route::Elevate(format!("--review={id}")),
             Request::Resume {} => Route::Elevate("--resume".into()),
-            Request::AllowGamepad { id } => Route::Elevate(format!("--allow-gamepad={id}")),
-            Request::AllowTerminal { id } => Route::Elevate(format!("--allow-terminal={id}")),
-            Request::AllowFileTransfer { id } => {
-                Route::Elevate(format!("--allow-file-transfer={id}"))
-            }
             _ => Route::Refuse,
         },
         _ => Route::Refuse,
@@ -292,21 +287,13 @@ mod tests {
     #[test]
     fn the_application_never_uses_administrator_rights_of_the_service() {
         let id = "client".to_string();
-        let grants = [
-            Request::Approve { id: id.clone() },
-            Request::Resume {},
-            Request::AllowGamepad { id: id.clone() },
-            Request::AllowTerminal { id: id.clone() },
-        ];
+        let grants = [Request::Approve { id: id.clone() }, Request::Resume {}];
         let reductions = [
             Request::Status {},
             Request::Disconnect {},
             Request::Pause {},
             Request::Deny { id: id.clone() },
-            Request::DenyGamepad { id: id.clone() },
-            Request::DenyTerminal { id: id.clone() },
             Request::Revoke { id },
-            Request::SetClipboard { allowed: false },
         ];
         for request in &grants {
             assert!(matches!(

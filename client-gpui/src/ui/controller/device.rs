@@ -28,6 +28,7 @@ impl AppController {
         surface: Surface,
         edit: impl FnOnce(&mut DevicePreferences),
     ) {
+        if self.prepare_preferences().is_err() { return; }
         let target = self.profile_id(surface).map(str::to_owned);
         let prefs = self.prefs.profile_mut(target.as_deref());
         let previous = prefs.clone();

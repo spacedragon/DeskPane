@@ -71,7 +71,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     }
     let runtime = tokio::runtime::Runtime::new().unwrap();
 
-    // 1. Off by default. The isolated run ignores any installed service.
+    // 1. Not started yet. The isolated run ignores any installed service.
     let control = LocalHostControl::default();
     let mut router = RoleRouter::default();
     let status = control.status();
@@ -88,7 +88,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     }
 
     // 2. Running is not being controlled.
-    control.start_application().unwrap();
+    control.start_by_default().unwrap();
     let snapshot = || control.status().snapshot.expect("running Host");
     assert!(snapshot().enabled);
     assert!(!router.observe(Some(&snapshot())));
@@ -210,7 +210,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     assert!(!outgoing.left());
     assert_eq!(remote_status().controller.as_deref(), Some("me"));
 
-    // 8. The saved pairing reconnects. Terminals need their own permission.
+    // 8. The saved pairing reconnects. It includes everything.
     visitor.connect("visitor");
     until("second visit", || snapshot().controller);
     intent(true);
@@ -225,20 +225,7 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
         "a new visit is announced"
     );
     let device = snapshot().devices.remove(0);
-    assert!(!device.terminal);
-    control
-        .request(Request::AllowTerminal {
-            id: device.id.clone(),
-        })
-        .unwrap();
-    assert!(snapshot().devices[0].terminal);
-    assert!(
-        control
-            .request(Request::DenyTerminal {
-                id: "nobody".into()
-            })
-            .is_err()
-    );
+    assert!(device.terminal && device.gamepad && device.file_transfer);
 
     // 9. Revoking ends the visit and the pairing.
     control.request(Request::Revoke { id: device.id }).unwrap();
@@ -259,14 +246,17 @@ fn incoming_control_switches_roles_and_leaves_outgoing_sessions_alone() {
     });
     assert!(snapshot().controller.is_none());
 
-    // 10. Pausing survives a restart of the Host. The client side is untouched.
-    control.request(Request::Pause {}).unwrap();
-    control.stop_application();
+    // 10. Turned off, it stays off until the user turns it on again.
+    control.turn_off().unwrap();
     assert_eq!(control.status().owner, HostOwner::Application(false));
-    control.start_application().unwrap();
-    assert!(!snapshot().enabled);
-    assert!(snapshot().code.is_none());
+    control.start_by_default().unwrap();
+    assert_eq!(control.status().owner, HostOwner::Application(false));
     assert!(control.request(Request::Generate {}).is_err());
+    control.turn_on().unwrap();
+    assert!(snapshot().enabled);
+    control.stop_application();
+    control.start_by_default().unwrap();
+    assert!(snapshot().enabled);
     assert!(!outgoing.left());
     assert_eq!(remote_status().controller.as_deref(), Some("me"));
     outgoing.client.disconnect();

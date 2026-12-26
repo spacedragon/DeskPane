@@ -64,8 +64,8 @@ fn main() {
     // One program for every role. On Windows the service, its agent and tray
     // and the installer run from here too.
     if matches!(deskpane_host::role::Role::of_process(), deskpane_host::role::Role::App) {
-        let prefs = deskpane_gpui::model::store::ClientPrefsStore::open_default().load();
-        deskpane_i18n::initialize(&prefs.language);
+        let language = deskpane_gpui::model::store::ClientPrefsStore::open_default().read_language();
+        deskpane_i18n::initialize(&language);
     }
     deskpane_host::role::run_unless_app();
     tracing_subscriber::fmt()

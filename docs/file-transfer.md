@@ -9,10 +9,8 @@ DeskPane supports bidirectional file and directory transfers between the macOS/c
 
 ## Permissions & Security Boundaries
 
-- **Explicit Per-Device Grant**: Pairing alone does **not** grant file transfer permission (`file_transfer_enabled` defaults to `false`).
-  - Grant or revoke per device in **Remote access** (Host panel UI), via CLI (`deskpane-host files allow|deny <client_id>`), or interactively in foreground `serve` (`files allow|deny <client_id>`).
-  - On Windows service mode, granting requires administrator approval (`--allow-file-transfer=<client_id>`); revoking does not. Transfers run with the ordinary signed-in console user’s permissions. A grant allows that device to read and modify files accessible to that account, including files outside Downloads. Grant it only to trusted devices.
-  - Revoking file transfer permission, pausing remote control, or unpairing immediately terminates active file transfer sessions and clears pending file clipboard offers.
+- **Included in Pairing**: every paired device can transfer files, see [What Pairing Allows](pairing.md). Transfers run with the ordinary signed-in console user’s permissions, so the device can read and modify files accessible to that account, including files outside Downloads. Only pair devices you trust.
+  - Turning off remote access or unpairing the device immediately terminates active file transfer sessions and clears pending file clipboard offers.
 - **Path & Symlink Safety**:
   - Full UTF-8 paths (including Chinese filenames and nested directories) are preserved end-to-end.
   - Relative manifest paths reject traversal (`..`, `.`), leading/trailing slashes, backslashes, Windows drive prefixes, control characters, and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
@@ -25,13 +23,13 @@ DeskPane supports bidirectional file and directory transfers between the macOS/c
   - On reconnect/retry with the same `resume_token`, the receiver hashes the existing prefix with SHA-256 and advertises `(resume_offset, resume_prefix_sha256)`. The sender verifies its local file prefix matches before seeking; if the source changed, transfer restarts cleanly from byte 0.
   - Every chunk carries a per-chunk SHA-256 digest (`chunk_sha256`), and the final chunk carries the full-file SHA-256 digest (`file_sha256`). Finalization occurs only after streaming full-file SHA-256 verification succeeds; corrupt partials are discarded immediately.
 - **File Clipboard Isolation**:
-  - File clipboard metadata (`FileClipboardUpdate`) is exchanged only when **both** clipboard sync and file transfer permission are enabled (and remote control is active on an ordinary desktop).
+  - File clipboard metadata (`FileClipboardUpdate`) is exchanged only when clipboard sync is on and remote control is active on an ordinary desktop.
   - Plain-text clipboard synchronization (`ClipboardUpdate`) remains intact and unaffected.
   - Raw Host file paths are never broadcast in clipboard updates; files are pulled on demand via authorized `FileClipboardFetch` over a dedicated file transfer connection.
 
 ## Drag and Drop
 
-Files and folders can be dragged from Finder to a Host. Dragging copies: sources are only read. Every drop uses the per-device permission, conflict handling, verification and cancellation described above.
+Files and folders can be dragged from Finder to a Host. Dragging copies: sources are only read. Every drop uses the same access checks, conflict handling, verification and cancellation described above.
 
 | Drop on | Result |
 | --- | --- |
@@ -41,7 +39,7 @@ Files and folders can be dragged from Finder to a Host. Dragging copies: sources
 | **Elsewhere in the file transfer window** | The window asks for a remote folder, as above. |
 
 - The Host does not report which folder or window lies under the pointer, so DeskPane never guesses a target from the drop position on the picture. A file drag is not forwarded as remote mouse input.
-- Without permission or a connection, dropped files stay in the window as a pending choice. After access is granted, reconnect and confirm the folder. Further drops join the pending ones. If two pending items share a name, the later one stays pending until you send it separately.
+- Without a connection, or if an earlier Host version withholds file access, dropped files stay in the window as a pending choice. Reconnect and confirm the folder. Further drops join the pending ones. If two pending items share a name, the later one stays pending until you send it separately.
 - Dragging remote files to this computer is not available. Use **Download**. Single application windows do not exist in DeskPane yet, so they cannot accept drops.
 - Windows and Linux clients share this window code. Dropping on them has not been tested on a real desktop.
 - Verified so far: an automated drag from the real Finder to the remote file list on macOS. Dropping on the remote desktop picture, windowed and in full screen, has only been tested with simulated windows and drags.
@@ -60,5 +58,4 @@ Files and folders can be dragged from Finder to a Host. Dragging copies: sources
 
 The following Windows-native paths are implemented cross-platform (`#[cfg(windows)]`) and should be verified on a native Windows Host:
 - Win32 `CF_HDROP` clipboard read/write and `WM_CLIPBOARDUPDATE` file copy listener in `host/crates/deskpane-host/src/desktop/windows.rs` and `client-gpui/src/bridge/windows/clipboard.rs`.
-- Elevated `--allow-file-transfer=<client_id>` UAC role handoff in `host/crates/deskpane-host/src/winsvc/mod.rs`.
 - Native Windows NTFS symlink/junction rejection and reserved device name (`CON`, `NUL`, etc.) handling.

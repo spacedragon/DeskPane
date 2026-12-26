@@ -106,20 +106,23 @@ enum Commands {
     Devices,
     /// Revoke a paired client by client_id.
     Revoke { client_id: String },
-    /// Allow or deny a paired device's virtual gamepad. Reconnect after granting.
+    // Scripts of earlier versions still use the following three.
+    /// Not needed any more: pairing includes the gamepad.
+    #[command(hide = true)]
     Gamepad {
         #[arg(value_enum)]
         access: DeviceAccess,
         client_id: String,
     },
-    /// Allow or deny independent terminals for a paired device. Takes effect
-    /// when the Host next starts; a running Host has its own `terminal` command.
+    /// Not needed any more: pairing includes terminals.
+    #[command(hide = true)]
     Terminal {
         #[arg(value_enum)]
         access: DeviceAccess,
         client_id: String,
     },
-    /// Allow or deny bidirectional file transfer and file clipboard for a paired device.
+    /// Not needed any more: pairing includes files.
+    #[command(hide = true)]
     Files {
         #[arg(value_enum)]
         access: DeviceAccess,
@@ -133,23 +136,17 @@ enum DeviceAccess {
     Deny,
 }
 
-async fn set_terminal_access(runtime: &HostRuntime, access: DeviceAccess, client_id: &str) -> String {
-    let allow = access == DeviceAccess::Allow;
-    match runtime.set_terminal_enabled(client_id, allow).await {
-        Ok(true) if allow => format!("Terminal allowed for {client_id}. It runs as the signed-in standard user."),
-        Ok(true) => format!("Terminal denied for {client_id}. Its open terminals were closed."),
-        Ok(false) => format!("Client {client_id} not found"),
-        Err(e) => format!("Error: {e}"),
-    }
-}
-
-async fn set_file_transfer_access(runtime: &HostRuntime, access: DeviceAccess, client_id: &str) -> String {
-    let allow = access == DeviceAccess::Allow;
-    match runtime.set_file_transfer_enabled(client_id, allow).await {
-        Ok(true) if allow => format!("File transfer allowed for {client_id}."),
-        Ok(true) => format!("File transfer denied for {client_id}. Its active file transfers were closed."),
-        Ok(false) => format!("Client {client_id} not found"),
-        Err(e) => format!("Error: {e}"),
+/// The answer to a command that once granted one feature to one device. To
+/// allow it has nothing left to do. To deny it is an error, so that no script
+/// takes it for done.
+fn retired_grant(access: DeviceAccess, client_id: &str) -> Result<String, String> {
+    match access {
+        DeviceAccess::Allow => Ok(format!(
+            "Nothing to do: a paired device may use the gamepad, terminals and files. {client_id} needs no permission of its own."
+        )),
+        DeviceAccess::Deny => Err(format!(
+            "A paired device may always use the gamepad, terminals and files. Unpair it with 'revoke {client_id}' to end its access."
+        )),
     }
 }
 
@@ -234,35 +231,10 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 }
             );
         }
-        Commands::Gamepad { access, client_id } => {
-            let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
-            let store = HostStore::new(state_dir)?;
-            let state = store.load_state()?;
-            let desktop = create_default_backend(cli.mock_desktop);
-            let runtime = HostRuntime::new(store, state, desktop, false, None);
-            if !runtime.set_gamepad_enabled(&client_id, access == DeviceAccess::Allow).await? {
-                return Err(format!("Unknown device: {client_id}").into());
-            }
-            println!("Gamepad permission updated for {client_id}.");
-        }
-        Commands::Terminal { access, client_id } => {
-            let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
-            let store = HostStore::new(state_dir)?;
-            let state = store.load_state()?;
-            let desktop = create_default_backend(cli.mock_desktop);
-            let runtime = HostRuntime::new(store, state, desktop, false, None);
-            println!("{}", set_terminal_access(&runtime, access, &client_id).await);
-        }
-        Commands::Files { access, client_id } => {
-            let state_dir = cli.state_dir.unwrap_or_else(HostStore::default_state_dir);
-            let store = HostStore::new(state_dir)?;
-            let state = store.load_state()?;
-            let desktop = create_default_backend(cli.mock_desktop);
-            let runtime = HostRuntime::new(store, state, desktop, false, None);
-            println!(
-                "{}",
-                set_file_transfer_access(&runtime, access, &client_id).await
-            );
+        Commands::Gamepad { access, client_id }
+        | Commands::Terminal { access, client_id }
+        | Commands::Files { access, client_id } => {
+            println!("{}", retired_grant(access, &client_id)?);
         }
         Commands::Serve {
             #[cfg(target_os = "linux")]
@@ -513,7 +485,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 if on_demand {
                     println!("Desktop on demand: stop-share | forget-share");
                 }
-                println!("Commands: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | terminal allow|deny <id> | files allow|deny <id> | quit");
+                println!("Commands: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | quit");
             }
 
             let mut pending_approval: Option<PendingPairingApproval> = None;
@@ -540,7 +512,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                     }
                     Some(req) = approval_rx.recv() => {
                         println!(
-                            "Pairing request from '{}' ({}). Type 'approve' or 'deny':",
+                            "Pairing request from '{}' ({}). Once paired, it can view and control this computer, including its files and terminal. Type 'approve' or 'deny':",
                             req.client_name, req.client_id
                         );
                         pending_approval = Some(req);
@@ -626,24 +598,16 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                             Err(e) => println!("Error: {e}"),
                                         }
                                     }
-                                    "terminal" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
+                                    "terminal" | "files" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
                                         let access = if parts[1] == "allow" {
                                             DeviceAccess::Allow
                                         } else {
                                             DeviceAccess::Deny
                                         };
-                                        println!("{}", set_terminal_access(&runtime, access, parts[2]).await);
-                                    }
-                                    "files" if parts.len() >= 3 && matches!(parts[1], "allow" | "deny") => {
-                                        let access = if parts[1] == "allow" {
-                                            DeviceAccess::Allow
-                                        } else {
-                                            DeviceAccess::Deny
-                                        };
-                                        println!("{}", set_file_transfer_access(&runtime, access, parts[2]).await);
+                                        println!("{}", retired_grant(access, parts[2]).unwrap_or_else(|e| format!("Error: {e}")));
                                     }
                                     _ => {
-                                        println!("Unknown command. Use: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | terminal allow|deny <id> | files allow|deny <id> | quit");
+                                        println!("Unknown command. Use: status | ticket | pair | approve | deny | displays | select <id> | control on|off | devices | revoke <id> | quit");
                                     }
                                 }
                             }
@@ -697,6 +661,26 @@ pub fn run_linux_host_if_requested() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_of_earlier_versions_parse_and_say_that_pairing_is_enough() {
+        for feature in ["gamepad", "terminal", "files"] {
+            for (word, done) in [("allow", true), ("deny", false)] {
+                let cli = Cli::try_parse_from(["deskpane-host", feature, word, "phone"]).unwrap();
+                let Some(
+                    Commands::Gamepad { access, client_id }
+                    | Commands::Terminal { access, client_id }
+                    | Commands::Files { access, client_id },
+                ) = cli.command
+                else {
+                    panic!("{feature}")
+                };
+                let answer = retired_grant(access, &client_id);
+                assert_eq!(answer.is_ok(), done, "{feature} {word}");
+                assert!(answer.unwrap_or_else(|e| e).contains("phone"));
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
