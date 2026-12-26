@@ -905,3 +905,45 @@ async fn periodic_key_stops_waiting_in_a_long_outage() {
     };
     until("resumed", || fresh() == 2).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portal_format_switch_fences_old_video_and_keeps_the_rate_controller() {
+    let rig = Rig::new().await;
+    let live = rig.start();
+    live.push(true, KEY);
+    let (first, _) = next(&rig.rx).await.unwrap();
+    live.ack(&first);
+    assert!(live.sink.portal_presented());
+    live.sink.portal_updates(12, 30);
+    live.sink.portal_boundary();
+    live.ack(&first);
+    assert!(!live.sink.portal_presented());
+    live.sink.push(StreamPipelineEvent::Started {
+        stream_id: 0,
+        codec: VideoCodec::H264,
+        tier: EncoderTier::Vaapi,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+    });
+    let policy = |max_mbps| VideoPolicy { max_mbps, ..Default::default() };
+    let before = live.sink.portal_updates(1, 60);
+    live.video.set_policy(policy(Some(4)));
+    assert_eq!(live.sink.portal_updates(0, 60), before.min(3_800_000));
+    live.video.set_policy(policy(None));
+    assert_eq!(live.sink.portal_updates(0, 60), before);
+    {
+        let g = live.video.gate.lock().unwrap();
+        assert!(g.chain && !g.software && g.recovery.is_none());
+        assert_eq!(g.stats.source_updates, Some(1));
+        assert_eq!(g.format.as_ref().unwrap().width, Some(1920));
+    }
+    live.push(false, 200);
+    live.push(true, KEY);
+    let (next_key, _) = next(&rig.rx).await.unwrap();
+    assert!(next_key.is_idr());
+    assert_ne!(first.video_epoch(), next_key.video_epoch());
+    assert!(!live.sink.portal_presented());
+    live.ack(&next_key);
+    assert!(live.sink.portal_presented());
+}

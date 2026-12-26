@@ -9,6 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import threading
 import queue
+import random
 import time
 from unittest.mock import patch
 
@@ -251,6 +252,13 @@ def check(home):
         grant.notify('wheel', [0., -10.])
         assert calls[-3][1][2:] == (42, 10., 20.)
         assert calls[-4][1][2:] == (30, 0)
+        # The client still addresses the logical viewport announced at Start.
+        grant.bounds = (2560, 1440)
+        grant.notify('move', [1279, 799])
+        assert calls[-1][1][2:] == (42, 2559., 1439.)
+        grant.notify('move', [640, 400])
+        _, x, y = calls[-1][1][2:]
+        assert abs(x - 1280) <= 1 and abs(y - 720) <= 1
         assert all('persist_mode' not in args[-1] for name, args in calls if name.startswith('Select'))
         replacement = V('s', 'fresh')
         for ask, interface in [(False, CAST), (True, REMOTE)]:
@@ -405,6 +413,7 @@ def check(home):
         # after the real D-Bus FD transfer and check cleanup before any frame.
         module['Gst'].init(None)
         media = module['Media'](Portal(False), False)
+        media.emit = lambda *_: None
         with patch.object(media, 'play', side_effect=RuntimeError('fixture')):
             try:
                 media.pending.acquire()
@@ -419,6 +428,10 @@ def check(home):
 
         check_video()
         check_timing()
+        check_congestion()
+        check_resize()
+        check_layout_interleaving()
+        check_fallback()
         check_encoder_timeout()
     finally:
         loop.quit()
@@ -561,6 +574,225 @@ def check_video():
         ids = [sum(1 << i for i in range(8) if raw[start + y * 320 + 40 * i + 20] > 128)
                for start in range(0, len(raw), 320 * 200)]
         assert ids == [1, 2, 10, 11, 19, 21, 22, 23, 24], ids
+
+
+def check_resize():
+    events = []
+    portal = SimpleNamespace(node=42, size=(1280, 800), canvas_only=False,
+                             notify=lambda op, args: events.append((op, args)),
+                             pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
+    media = module['Media'](portal, False)
+    media.try_hardware = True
+    packets = []
+    media.emit = lambda *args: packets.append(args)
+
+    def send(*args):
+        media.pending.acquire()
+        media.command(json.dumps(args))
+
+    with patch.object(media, 'play'), patch.object(GLib, 'timeout_add'):
+        try:
+            media.video(7, 60, 'bt709')
+            send('presented', 7, 0, 1)
+            send('key', 'key_a', 1)
+            send('button', 273, 1)
+            media.resize((1920, 1080))
+            send('move', 512, 200)
+            send('button', 272, 1)
+            send('button', 272, 0)
+            send('wheel', 1, 2)
+            send('key', 'key_b', 1)
+            assert sorted(events) == sorted([('button', [273, n]) for n in (0, 1)]
+                                             + [('key', [30, n]) for n in (0, 1)])
+            events.clear()
+            media.resize((1080, 1920))
+            media.video_error(media.worker)
+            assert packets[-1] == (b'B', 7, struct.pack('!IIIII??', 60, 450, 800, 2, 2, True, True))
+            assert media.size == (450, 800)
+            for gen, serial in ((7, 1), (6, 2)):
+                send('presented', gen, serial, 2)
+                send('button', 272, 1)
+            assert not events
+            send('presented', 7, 2, 2)
+            send('move', 512, 200)
+            send('button', 272, 1)
+            assert events == [('move', [512, 200]), ('button', [272, 1])]
+            assert not media.failed
+        finally:
+            media.stop(b'V')
+
+
+def check_layout_interleaving():
+    rng = random.Random(71)
+    for hardware in (False, True):
+        events, packets = [], []
+        portal = SimpleNamespace(node=42, size=(1280, 800), canvas_only=False,
+                                 notify=lambda op, args: events.append((op, args)),
+                                 pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
+        media = module['Media'](portal, False)
+        media.try_hardware = hardware
+        media.emit = lambda *args: packets.append(args)
+
+        def send(*args):
+            media.pending.acquire()
+            media.command(json.dumps(args))
+            assert not media.failed
+
+        def snapshot():
+            kind, gen, data = packets[-1]
+            assert kind == b'B' and gen == media.generation
+            fps, w, h, layout, opened, mapped, waiting = struct.unpack('!IIIII??', data)
+            assert fps == 60 and waiting and mapped == bool(portal.bounds)
+            if mapped:
+                assert (w, h) == ((450, 800) if portal.bounds[0] == 1080 else (1280, 800))
+            return gen, layout, opened
+
+        def click(allowed):
+            send('button', 272, 1)
+            send('button', 272, 0)
+            assert events == ([('button', [272, 1]), ('button', [272, 0])] if allowed else [])
+            events.clear()
+
+        with patch.object(media, 'play'), patch.object(GLib, 'timeout_add'):
+            try:
+                send('video', 7, 60, 'bt709')
+                media.resize((1080, 1920))
+                stale = media.worker, media.revision
+                packets.clear()  # The new Rust route never saw X from stream 7.
+                send('stop_video')
+                send('video', 8, 60, 'bt709')
+                media.reopen(*stale)
+                assert snapshot() == (8, 1, 2)
+                send('presented', 7, 1, 1)
+                click(False)
+                if hardware:
+                    media.video_error(media.worker)
+                    send('presented', 8, 1, 2)
+                    click(False)
+                send('presented', *snapshot())
+                click(True)
+                for _ in range(12):
+                    late = snapshot()
+                    for _ in range(5):
+                        action = rng.choice(['resize', 'open', 'stop', 'late', 'idr', 'fail'])
+                        if action == 'resize':
+                            media.resize(rng.choice([(1080, 1920), (1280, 800), None]))
+                        elif action == 'open':
+                            send('video', media.generation + 1, 60, 'bt709')
+                        elif action == 'stop':
+                            send('stop_video')
+                        elif action == 'late':
+                            send('presented', *late)
+                        elif action == 'fail' and media.running and media.hardware:
+                            media.video_error(media.worker)
+                        elif action == 'idr' and media.running:
+                            media.last_start = 0
+                            send('idr')
+                        if media.running and (media.resizing or media.awaiting_display):
+                            click(False)
+                    if not portal.bounds:
+                        media.resize((1080, 1920))
+                    send('video', media.generation + 1, 60, 'bt709')
+                    send('presented', *late)
+                    click(False)
+                    send('presented', *snapshot())
+                    click(True)
+            finally:
+                media.stop(b'V')
+
+
+def check_congestion():
+    media = module['Media'](None, False)
+    media.generation = 7
+    media.running = True
+    media.fps = media.start_fps = 60
+    media.unsent = module['WINDOW']
+    media.reconfigure_at = 0
+    now = [0.]
+    frames = []
+    opened = []
+
+    def offer(n):
+        buf = SimpleNamespace(pts=n, offset=n)
+        media.offer(SimpleNamespace(get_buffer=lambda: buf), 7)
+
+    def wait(delay=None):
+        assert delay is None
+        for n in range(60):
+            now[0] += 1 / 60
+            offer(len(frames) * 60 + n)
+        media.sent(7)
+
+    def emit(kind, generation, n):
+        if kind != b'S':
+            assert not media.key and media.unsent == module['WINDOW']
+            assert abs(now[0] - len(frames) - 1) < 1e-6
+            frames.append(n)
+            if len(frames) == 20:
+                media.running = False
+
+    media.emit = emit
+    media.open_encoder = lambda fps, matrix: opened.append(fps)
+    media.encode = lambda encoder, sample: (b'V', sample.get_buffer().offset)
+    offer(-1)
+    with patch.object(module['time'], 'monotonic', side_effect=lambda: now[0]), patch.object(
+            media.credit, 'wait', wait):
+        media.encode_loop(7, 'bt709')
+    assert not media.failed and opened == [60]
+    assert frames == list(range(59, 1200, 60))
+
+
+def check_fallback():
+    # No display or GPU. Drive the real state transitions for failed open,
+    # failed trial and loss after startup. Keep the original grant and credit.
+    for started in (False, True):
+        portal = SimpleNamespace(node=42, size=(1920, 1080), canvas_only=False,
+                                 pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
+        media = module['Media'](portal, False)
+        media.try_hardware = True
+        packets = []
+        media.emit = lambda *args: packets.append(args)
+        with patch.object(media, 'play'):
+            try:
+                media.video(7, 120, 'bt709', 60, 16_000_000)
+                assert media.hardware
+                worker = media.worker
+                if started:
+                    media.first_video = False
+                    media.unsent = 1
+                    media.pending.acquire()
+                    media.command(b'["bps",7,4000000]')
+                    assert media.bps == 4_000_000
+                    media.pending.acquire()
+                    media.command(b'["bps",6,16000000]')
+                    assert media.bps == 4_000_000
+                media.video_error(worker)
+                assert media.portal is portal and media.running and not media.hardware
+                assert media.unsent == int(started)
+                assert not worker.is_alive() and media.fps == 120 and media.generation == 7
+                assert packets == [
+                    (b'B', 7, struct.pack('!IIIII??', 120, 1280, 720, 0, n, True, True))
+                    for n in (1, 2)]
+                replacement = media.worker
+                media.video_error(worker)
+                media.check_first(worker)
+                assert not media.failed and media.worker is replacement
+                media.video(8, 60, 'bt709')
+                assert not media.hardware and not media.unsent
+                media.video_error(replacement)
+                assert not media.failed
+            finally:
+                media.stop(b'V')
+
+    media = module['Media'](portal, False)
+    media.try_hardware = True
+    media.emit = lambda *_: None
+    with patch.object(media, 'play', side_effect=[OSError('open'), None]):
+        try:
+            media.video(7, 60, 'bt709')
+            assert media.running and not media.hardware and not media.failed
+        finally:
+            media.stop(b'V')
 
 
 def check_timing():

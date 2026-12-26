@@ -1016,7 +1016,7 @@ where
             EncoderTier::IntelQsv => Some(GpuVendor::Intel),
             EncoderTier::MediaFoundationHw | EncoderTier::MediaFoundationSw => None,
             #[cfg(target_os = "linux")]
-            EncoderTier::X264 => None,
+            EncoderTier::X264 | EncoderTier::Vaapi => None,
         };
         if let Some(req) = required_vendor {
             if adapter.vendor != req {
