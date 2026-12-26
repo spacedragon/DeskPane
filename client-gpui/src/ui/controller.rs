@@ -1804,14 +1804,14 @@ impl AppController {
             self.release_hint_until = None;
         }
 
-        // 4. Optional auto-reconnect (every 4s while an active Control session hit a link error).
-        if self.lifecycle.should_auto_reconnect(self.auto_reconnect) && !self.manual_disconnect {
-            if let Some(last_disc) = self.last_disconnect_at {
-                if last_disc.elapsed() >= Duration::from_secs(4) {
-                    self.last_disconnect_at = Some(Instant::now());
-                    self.retry_desktop(false);
-                }
-            }
+        // 4. Only retry link failures, with a bounded delay between attempts.
+        if !self.manual_disconnect
+            && self.lifecycle.should_auto_reconnect(self.auto_reconnect)
+            && let Some(seconds) = self.lifecycle.retry_delay()
+            && self.last_disconnect_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(seconds))
+        {
+            self.last_disconnect_at = None;
+            self.retry_desktop(false);
         }
     }
 
@@ -2575,7 +2575,8 @@ impl AppController {
                 if !self.host_client.is_current_session(session_id) => {}
             // If fatal, `Disconnected` is next and offers the retry. Until
             // then nothing here may dial again and miss the cleanup below.
-            HostClientEvent::HostError { message, .. } => {
+            HostClientEvent::HostError { message, fatal, .. } => {
+                self.lifecycle.on_host_error(fatal);
                 self.preview.clear();
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
@@ -2790,6 +2791,7 @@ impl AppController {
         self.gamepad_task = None;
         self.host_gamepad = false;
         self.manual_disconnect = false;
+        self.lifecycle.begin_dial(explicit);
         self.session_toast = None;
         self.last_connect_error = None;
         self.lifecycle.active_host_id = Some(record.host_id.clone());

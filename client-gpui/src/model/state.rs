@@ -289,6 +289,7 @@ pub struct SessionLifecycle {
     pub host_link: HostLink,
     pub active_host_id: Option<String>,
     pub desired_control_state: ControlState,
+    pub(crate) automatic_attempts: usize,
 }
 
 impl Default for SessionLifecycle {
@@ -304,6 +305,7 @@ impl SessionLifecycle {
             host_link: HostLink::Disconnected,
             active_host_id: None,
             desired_control_state: ControlState::ViewOnly,
+            automatic_attempts: 0,
         }
     }
 
@@ -471,6 +473,7 @@ impl SessionLifecycle {
             });
         }
         self.active_host_id = Some(host_id.to_string());
+        self.automatic_attempts = 0;
         self.host_link = HostLink::Connected {
             quality: Default::default(),
             transport,
@@ -490,9 +493,28 @@ impl SessionLifecycle {
         true
     }
 
+    const RETRY_SECONDS: [u64; 4] = [4, 8, 16, 32];
+
+    pub(crate) fn begin_dial(&mut self, explicit: bool) {
+        self.automatic_attempts = if explicit { 0 } else { self.automatic_attempts + 1 };
+    }
+
+    pub(crate) fn retry_delay(&self) -> Option<u64> {
+        Self::RETRY_SECONDS.get(self.automatic_attempts).copied()
+    }
+
+    pub(crate) fn on_host_error(&mut self, fatal: bool) {
+        // Any Error in place of Welcome ends the handshake, even from
+        // an older Host that did not set the fatal flag.
+        if fatal || self.host_link.is_connecting() {
+            self.automatic_attempts = Self::RETRY_SECONDS.len();
+        }
+    }
+
     /// Auto-reconnect only applies inside an open session that wants Control and hit a link error.
     pub fn should_auto_reconnect(&self, auto_reconnect_enabled: bool) -> bool {
         auto_reconnect_enabled
+            && self.retry_delay().is_some()
             && self.session_open
             && self.desired_control_state == ControlState::Controlling
             && matches!(self.host_link, HostLink::Error(_))
@@ -866,5 +888,43 @@ impl VideoSourceRouter {
         self.active_video_device_id.is_none()
             || self.active_video_device_id.as_deref() == Some(NETWORK_VIDEO_DEVICE_ID)
             || snap_device_id.is_some_and(|id| Some(id) != self.active_video_device_id.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    #[test]
+    fn an_open_window_stops_redialing_after_a_host_refusal() {
+        for fatal in [true, false] {
+            let mut session = SessionLifecycle::new();
+            session.enter_desktop(Some("host"));
+            session.on_host_connected("host", TransportKind::Lan);
+            session.on_host_error(false);
+            session.on_host_disconnected("link lost".into());
+            assert_eq!(session.retry_delay(), Some(4));
+            session.retry_connect(Some("host"));
+            session.begin_dial(false);
+            session.on_host_error(fatal);
+            session.on_host_disconnected("setup required".into());
+            for _ in 0..100 {
+                assert!(!session.should_auto_reconnect(true));
+            }
+            assert_eq!(session.host_link, HostLink::Error("setup required".into()));
+            assert!(session.retry_connect(Some("host")).is_some());
+            session.begin_dial(true);
+            session.on_host_disconnected("offline".into());
+            for seconds in [4, 8, 16, 32] {
+                assert!(session.should_auto_reconnect(true));
+                assert_eq!(session.retry_delay(), Some(seconds));
+                session.begin_dial(false);
+                session.on_host_disconnected("offline".into());
+            }
+            assert!(!session.should_auto_reconnect(true));
+            session.on_host_connected("host", TransportKind::Lan);
+            session.on_host_disconnected("offline".into());
+            assert_eq!(session.retry_delay(), Some(4));
+        }
     }
 }
