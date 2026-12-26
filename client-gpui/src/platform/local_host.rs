@@ -449,7 +449,15 @@ impl LocalHostControl {
             drop(starting);
             return self.request(Request::Resume {});
         }
-        self.start_locked(host_dir()?)?;
+        let location = host_dir()?;
+        #[cfg(target_os = "linux")]
+        let selected = location.0.clone();
+        self.start_locked(location)?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = pin_after_rollback(&selected) {
+            self.stop_application();
+            return Err(error);
+        }
         let result = self
             .direct(HostOwner::Application(true), Request::Resume {})
             .map(drop);
@@ -591,6 +599,30 @@ fn host_dir() -> io::Result<HostLocation> {
     Ok((super::profile_dir().join("Host"), None))
 }
 
+/// Resume clears the off bit that made us choose the application Host after
+/// a rollback. Commit that identity atomically before clearing the bit.
+#[cfg(target_os = "linux")]
+fn pin_after_rollback(selected: &std::path::Path) -> io::Result<()> {
+    use std::io::Write as _;
+    if LocalHostControl::isolated()
+        || std::env::var_os("DESKPANE_STATE_DIR").is_some()
+        || selected != deskpane_host::config::HostStore::default_state_dir().join("Host")
+    {
+        return Ok(());
+    }
+    let marker = selected.join("application-host");
+    match std::fs::read(&marker)?.as_slice() {
+        b"application" => return Ok(()),
+        b"legacy" => (),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(selected)?;
+    temp.write_all(b"application")?;
+    temp.as_file().sync_all()?;
+    temp.persist(marker).map_err(|e| e.error)?;
+    std::fs::File::open(selected)?.sync_all()
+}
+
 /// Pick the Host once, before listening or changing a pairing. The marker
 /// lives in the application's directory, never in the old CLI state file.
 #[cfg(target_os = "linux")]
@@ -708,11 +740,11 @@ fn open(
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
-    use deskpane_host::config::{HostState, HostStore, PairedClient};
+    use deskpane_host::config::{HostStore, PairedClient};
     use std::path::Path;
 
     fn pair(dir: &Path, name: &str) {
-        let mut state = HostState::default();
+        let mut state = HostStore::new(dir).unwrap().load_state().unwrap();
         state.paired_clients.push(PairedClient {
             client_id: format!("iroh:{}", name.repeat(64)),
             client_name: name.into(),
@@ -814,6 +846,51 @@ mod linux_tests {
             assert_eq!(now.fingerprint, online.fingerprint);
             assert!(now.devices.is_empty());
             assert_eq!(status.earlier.unwrap().names(), "a");
+            restarted.close_panel();
+        });
+    }
+
+    #[test]
+    fn enabling_after_an_rc5_shutdown_pins_the_new_identity() {
+        with_legacy_pairing(|root| {
+            let first = LocalHostControl::default();
+            first.start_by_default().unwrap();
+            let legacy = first.status().snapshot.unwrap();
+            assert_eq!(legacy.devices[0].name, "a");
+            first.close_panel();
+            let old = std::fs::read(root.join("host_state.json")).unwrap();
+
+            // rc.5 only knows the application Host.
+            let own = root.join("Host");
+            HostStore::new(&own).unwrap().turn_off_offline().unwrap();
+            let upgraded = LocalHostControl::default();
+            upgraded.start_by_default().unwrap();
+            assert_eq!(upgraded.owner(), HostOwner::Application(false));
+            upgraded.turn_on().unwrap();
+            pair(&own, "b");
+            // The running Host picks up the new pairing on its state poll.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let online = loop {
+                let snapshot = upgraded.status().snapshot.unwrap();
+                if !snapshot.devices.is_empty() {
+                    break snapshot;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            assert_ne!(online.fingerprint, legacy.fingerprint);
+            assert_eq!(online.devices.len(), 1);
+            assert_eq!(online.devices[0].name, "b");
+            upgraded.close_panel();
+
+            let restarted = LocalHostControl::default();
+            restarted.start_by_default().unwrap();
+            let status = restarted.status();
+            let now = status.snapshot.unwrap();
+            assert_eq!(now.fingerprint, online.fingerprint);
+            assert_eq!(now.devices, online.devices);
+            assert_eq!(status.earlier.unwrap().names(), "a");
+            assert_eq!(std::fs::read(root.join("host_state.json")).unwrap(), old);
             restarted.close_panel();
         });
     }
