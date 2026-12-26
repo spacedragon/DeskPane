@@ -1,17 +1,17 @@
 # DeskPane Roadmap
 
-Choose a paired Host on a Mac or Windows computer and open its desktop, a terminal or a specific application as needed. This document lists existing features and the direction after that.
+Choose a paired Host on a Mac, Windows or Linux computer and open its desktop, a terminal or a specific application as needed. This document lists existing features and the direction after that.
 Plans are not promises. There are no release dates, and order and scope may change.
 
 ## Current State
 
 | Feature | State | Missing |
 | --- | --- | --- |
-| Desktop video | Windows Hosts capture and encode the full screen, Mac and Windows clients decode it. Requires an iroh connection | Single-window capture, further work for weak public networks |
+| Desktop video | Windows Hosts stream the selected display to Mac, Windows and Linux clients over iroh. The frame rate follows the client's limit. On slow connections to a Mac the Host can temporarily reduce video resolution | Single-window capture, further work for weak public networks |
 | Desktop audio | Windows system mix. Lossless PCM when both ends are on one confirmed LAN, Opus otherwise. See [Windows Unified Client](windows-client.md#audio-quality-and-scenes) | Capturing the sound of one application. Linux Hosts always use Opus |
 | Scenes | Windows Hosts recognize office, games and media and adjust the stream. A scene can be remembered per application | Detection on Linux Hosts |
 | Independent terminal | Available on Windows and Linux Hosts, survives reconnects, included in [pairing](pairing.md). See [Independent Terminal](terminal.md) | A Linux service managed by systemd |
-| Linux Host | Runs without a desktop. KDE Wayland screen sharing is experimental and uses software encoding. Sharing can start on demand, and the system can restore an earlier consent. See [Linux Host](linux-host.md) | Hardware encoding, X11, single windows, verification with a real SteamOS display |
+| Linux Host | Runs without a desktop. KDE Wayland screen sharing is experimental and uses software encoding. Set up **System sharing** once in the app or request consent on demand from the command line. See [Linux Host](linux-host.md) | Hardware encoding, X11, single windows, verification with a real SteamOS display |
 | Clipboard | Bidirectional plain-text sync with Windows Hosts and [image sync](windows-client.md#image-clipboard) with Windows Hosts in the foreground or as a service. Experimental bidirectional plain-text and PNG sync with an authorized [Linux Portal Host](linux-host.md) | Rich text, files. Verification of service-mode images with an installed service. Verification on physical Linux desktops. Verification of the Windows client with the real system clipboard |
 | Several clients | A Host accepts only one control session at a time. Terminals can run alongside it | Read-only viewing and takeover |
 | Virtual display | Windows Hosts with the system service add a dedicated display in the signed-in session on request, using a driver downloaded on demand. See [Virtual Display](virtual-display.md) | Verification on a real computer, macOS and Linux Hosts |
@@ -180,7 +180,7 @@ Unicode plain text, including Chinese, emoji and line breaks, can be synced in b
 
 Linux clients can sync plain text and PNG on X11 with XFixes or on Wayland with data control. The experimental [Linux Portal Host](linux-host.md) requires local consent (`--share-input --share-clipboard`), control and active video on an unlocked KDE Wayland desktop with data control. X11 Hosts and headless sessions do not offer sync. PNG requires negotiated image support and a current image grant.
 
-- **Switches.** The client saves the setting per device. It can be changed in the device settings or the control center of a session. New pairings have it on by default. The Windows service also has a master switch on the Host.
+- **Clipboard sync.** The client saves this setting per device. Change it in the device settings or the control center of a session. New pairings have it on by default. The Windows Host has no separate switch.
 - **When it syncs.** A connected control session is required. Copy again after connecting or enabling sync. Turning sync off cannot recall content already sent. Terminal sessions do not take part.
 - **When it is unavailable.** In service mode there is no sync while the tray has quit, the screen is locked or the UAC secure desktop is active.
 - **Limits.** One text may have at most 65,536 bytes of UTF-8. Longer texts are skipped. For image limits and paste confirmation, see [Image clipboard](windows-client.md#image-clipboard).

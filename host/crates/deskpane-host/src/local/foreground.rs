@@ -47,6 +47,7 @@ pub struct ForegroundOptions {
 pub struct ForegroundHost {
     requests: Option<mpsc::UnboundedSender<(Request, Reply)>>,
     thread: Option<JoinHandle<()>>,
+    stopped: std_mpsc::Receiver<()>,
     pub address: SocketAddr,
 }
 
@@ -55,6 +56,7 @@ impl ForegroundHost {
     pub fn start(options: ForegroundOptions) -> io::Result<Self> {
         let (requests, inbox) = mpsc::unbounded_channel();
         let (ready, started) = std_mpsc::channel();
+        let (done, stopped) = std_mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("deskpane-host".into())
             .spawn(move || {
@@ -63,9 +65,13 @@ impl ForegroundHost {
                     .enable_all()
                     .build();
                 match runtime {
-                    Ok(runtime) => runtime.block_on(run(options, inbox, ready)),
+                    Ok(runtime) => {
+                        runtime.block_on(run(options, inbox, ready));
+                        runtime.shutdown_timeout(Duration::from_secs(1));
+                    }
                     Err(error) => drop(ready.send(Err(error))),
                 }
+                let _ = done.send(());
             })?;
         let address = started
             .recv()
@@ -73,6 +79,7 @@ impl ForegroundHost {
         Ok(Self {
             requests: Some(requests),
             thread: Some(thread),
+            stopped,
             address,
         })
     }
@@ -94,7 +101,11 @@ impl Drop for ForegroundHost {
     fn drop(&mut self) {
         self.requests = None;
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if self.stopped.recv_timeout(Duration::from_secs(5)).is_ok() {
+                let _ = thread.join();
+            } else {
+                tracing::warn!("foreground Host did not stop cleanly");
+            }
         }
     }
 }
@@ -144,7 +155,16 @@ async fn run(
         }
     };
     let _ = ready.send(Ok(server.local_addr));
+    let mut panel = host.runtime.panel_closed.clone();
     tokio::select! {
+        // The caller can be waiting for a save while holding the application
+        // slot. Closing the panel must also release that caller.
+        _ = async {
+            match &mut panel {
+                Some(closed) => { let _ = closed.wait_for(|v| *v).await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => (),
         _ = host.approvals(approvals) => (),
         () = relay_clipboard(&host.runtime, &desktop) => (),
         () = publish_route(&host, server.local_addr) => (),
@@ -466,11 +486,7 @@ async fn publish_route(host: &LocalHost, listen: SocketAddr) {
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_secs(10);
-            host.publish_addresses(if listen.ip().is_unspecified() {
-                lan_route(listen.port())
-            } else {
-                Some(listen.to_string())
-            });
+            host.publish_addresses(deskpane_iroh::lan_address(listen));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

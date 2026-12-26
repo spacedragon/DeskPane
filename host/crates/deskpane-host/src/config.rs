@@ -162,9 +162,14 @@ impl std::ops::Deref for FileLock {
     }
 }
 
+#[cfg(test)]
+type SaveBarrier = tokio::sync::oneshot::Sender<std::sync::mpsc::Sender<()>>;
+
 #[derive(Debug, Clone)]
 pub struct HostStore {
     dir: PathBuf,
+    #[cfg(test)]
+    stall: std::sync::Arc<std::sync::Mutex<Option<SaveBarrier>>>,
     #[cfg(test)]
     fail_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -175,6 +180,8 @@ impl HostStore {
         fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
+            #[cfg(test)]
+            stall: Default::default(),
             #[cfg(test)]
             fail_write: Default::default(),
         })
@@ -187,6 +194,8 @@ impl HostStore {
     ) -> Result<Option<HostState>, ConfigError> {
         let store = Self {
             dir: dir.into(),
+            #[cfg(test)]
+            stall: Default::default(),
             #[cfg(test)]
             fail_write: Default::default(),
         };
@@ -302,11 +311,22 @@ impl HostStore {
         &self,
         change: impl FnOnce(&mut HostState) -> Option<T>,
     ) -> Result<(HostState, Option<T>), ConfigError> {
+        self.update_if(change, || true)
+    }
+
+    pub(crate) fn update_if<T>(
+        &self,
+        change: impl FnOnce(&mut HostState) -> Option<T>,
+        current: impl Fn() -> bool,
+    ) -> Result<(HostState, Option<T>), ConfigError> {
         let _lock = self.lock_state()?;
         let mut state = self.read_state()?;
+        if !current() {
+            return Ok((state, None));
+        }
         let result = change(&mut state);
-        if result.is_some() {
-            self.write_state(&state)?;
+        if result.is_some() && !self.write_if(&state, current)? {
+            return Ok((self.read_state()?, None));
         }
         Ok((state, result))
     }
@@ -322,13 +342,14 @@ impl HostStore {
         Self {
             dir: dir.into(),
             #[cfg(test)]
+            stall: Default::default(),
+            #[cfg(test)]
             fail_write: Default::default(),
         }
         .read_optional()
     }
 
     /// Never creates the state, unlike `load_state`.
-    #[cfg(target_os = "linux")]
     pub(crate) fn read_current(&self) -> Result<HostState, ConfigError> {
         let _lock = self.lock_state()?;
         self.read_state()
@@ -344,7 +365,18 @@ impl HostStore {
         Ok(state)
     }
 
+    #[cfg(test)]
+    pub(crate) fn stall_next_save(&self) -> tokio::sync::oneshot::Receiver<std::sync::mpsc::Sender<()>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.stall.lock().unwrap() = Some(tx);
+        rx
+    }
+
     fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
+        self.write_if(state, || true).map(|_| ())
+    }
+
+    fn write_if(&self, state: &HostState, current: impl Fn() -> bool) -> Result<bool, ConfigError> {
         #[cfg(test)]
         if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::other("injected state write failure").into());
@@ -352,9 +384,19 @@ impl HostStore {
         let json = serde_json::to_string_pretty(state)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp, json.as_bytes())?;
+        #[cfg(test)]
+        if let Some(started) = self.stall.lock().unwrap().take() {
+            let (resume, wait) = std::sync::mpsc::channel();
+            let _ = started.send(resume);
+            let _ = wait.recv_timeout(Duration::from_secs(15));
+        }
         tmp.as_file().sync_all()?;
+        // A withdrawal or a cancelled request can arrive during the flush.
+        if !current() {
+            return Ok(false);
+        }
         tmp.persist(self.state_path()).map_err(|e| e.error)?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn load_or_generate_tls(&self, host_name: &str) -> Result<TlsIdentity, ConfigError> {

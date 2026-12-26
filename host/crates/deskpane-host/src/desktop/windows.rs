@@ -2582,7 +2582,11 @@ pub(crate) mod busy_clipboard_station_tests {
             let (close, closed) = mpsc::channel();
             let thread = std::thread::spawn(move || unsafe {
                 assert_ne!(SetThreadDesktop(desktop as _), 0);
-                assert_ne!(OpenClipboard(null_mut()), 0);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while OpenClipboard(null_mut()) == 0 {
+                    assert!(Instant::now() < deadline, "timed out opening the test clipboard");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 opened_tx.send(()).unwrap();
                 let _ = closed.recv();
                 let kept = EnumClipboardFormats(0) != 0;

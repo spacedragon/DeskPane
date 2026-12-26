@@ -19,7 +19,7 @@ pub(super) async fn after_timeout() {
             out.lock().pause_cleanup = Some((reached, wait));
             let focus = std::fs::File::options().read(true).write(true)
                 .open(line.sessions._dir.path().join("clipboard-owner.focus")).unwrap();
-            focus.try_lock().unwrap();
+            let focus = crate::model::clipboard_owner::hold_record(focus);
             let started = Instant::now();
             line.copies(kind, OLD).await;
             paused.await.unwrap();

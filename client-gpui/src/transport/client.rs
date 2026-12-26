@@ -1915,6 +1915,88 @@ async fn a_slow_legacy_host_can_approve_the_original_code_request() {
     );
 }
 
+// The stream can still contain a complete authenticated frame after QUIC
+// reports closure. Keep polling the original read, including its deadline.
+async fn nearby_reply<T>(
+    read: impl Future<Output = T>,
+    watch: impl Future<Output = deskpane_iroh::approval::ReviewEnd>,
+) -> Result<T, String> {
+    use deskpane_iroh::approval::ReviewEnd;
+    tokio::pin!(read);
+    tokio::select! {
+        biased;
+        end = watch => match end {
+            ReviewEnd::Closed => {
+                tracing::info!("nearby pairing: connection closed while reading reply");
+                Ok(read.await)
+            }
+            ReviewEnd::Lost => {
+                tracing::warn!("nearby pairing: LAN review expired");
+                Err(tr::lan_path_lost().into())
+            }
+        },
+        result = &mut read => Ok(result),
+    }
+}
+
+#[cfg(test)]
+mod nearby_final {
+    use super::*;
+
+    fn approved() -> WireMessage {
+        WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
+            approved: true,
+            host_id: "host".into(),
+            host_name: "Host".into(),
+            auth_token: Some("fixture".into()),
+            reason: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn host_closes_after_buffering_the_complete_reply() {
+        use deskpane_iroh::{Endpoint, EndpointAddr, RelayMode, approval, iroh::endpoint::presets};
+        let endpoint = || Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let host = endpoint().alpns(vec![approval::ALPN.to_vec()]).bind().await.unwrap();
+        let client = endpoint().bind().await.unwrap();
+        let remote = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (conn, peer) = tokio::join!(client.connect(remote, approval::ALPN), async {
+            host.accept().await.unwrap().await.unwrap()
+        });
+        let conn = conn.unwrap();
+        assert_eq!(conn.remote_id(), host.id());
+        let (mut request, mut response) = conn.open_bi().await.unwrap();
+        let tag = approval::send(&mut request, &conn, "Visitor").await.unwrap();
+        let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+        assert_eq!(approval::receive(&mut recv, &peer).await.unwrap().1, tag);
+        write_message(&mut send, &approved()).await.unwrap();
+        send.finish().unwrap();
+        // Delay the reader until the peer has seen the ACK and closed.
+        tokio::time::timeout(Duration::from_secs(3), send.stopped()).await.unwrap().unwrap();
+        peer.close(0u32.into(), b"");
+        tokio::time::timeout(Duration::from_secs(3), conn.closed()).await.unwrap();
+        let msg = nearby_reply(read_message(&mut response), approval::path_lost(&conn))
+            .await.unwrap().unwrap().unwrap();
+        assert!(matches!(msg.body, MessageBody::PairResponse(r) if r.approved));
+    }
+
+    #[tokio::test]
+    async fn expired_review_wins_over_a_ready_reply() {
+        use deskpane_iroh::approval::ReviewEnd;
+        assert!(nearby_reply(async { approved() }, async { ReviewEnd::Lost }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_does_not_turn_a_truncated_frame_into_success() {
+        use deskpane_iroh::approval::ReviewEnd;
+        let read = nearby_reply(read_message(&mut &[0, 0, 0, 1][..]), async { ReviewEnd::Closed }).await;
+        assert!(matches!(read, Ok(Err(_))));
+    }
+}
+
 async fn pair_once(
     transport: &dyn HostTransport,
     target: &TransportTarget,
@@ -1937,21 +2019,18 @@ async fn pair_once(
             {
                 return Err(tr::lan_identity_changed().into());
             }
-            let sa =
-                deskpane_iroh::approval::direct(c).ok_or(tr::lan_direct_lost())?;
+            let path = deskpane_iroh::approval::verified_path(c).ok_or(tr::lan_direct_lost())?;
+            let sa = path.peer();
             let addr = deskpane_iroh::parse_ticket(
                 target
                     .address
                     .strip_prefix(deskpane_iroh::PREFIX)
                     .ok_or(tr::rediscover_device())?,
             )?;
-            if addr.id != c.remote_id()
-                || !addr.ip_addrs().any(|a| *a == sa)
-                || !deskpane_iroh::approval::nearby(sa.ip())
-            {
+            if addr.id != c.remote_id() || !addr.ip_addrs().any(|a| *a == sa) {
                 return Err(tr::lan_address_mismatch().into());
             }
-            lan_path = Some((c, sa));
+            lan_path = Some((c, deskpane_iroh::approval::Review::client(path)));
             let tag = deskpane_iroh::approval::send(&mut connected.stream, c, client_name).await?;
             tx.send(HostClientEvent::PairWaiting(*generation, tag))
                 .await
@@ -1979,12 +2058,8 @@ async fn pair_once(
     }
     let response =
         tokio::time::timeout(Duration::from_secs(65), read_message(&mut connected.stream));
-    let msg = if let Some((conn, addr)) = lan_path {
-        tokio::select! {
-            biased;
-            _ = deskpane_iroh::approval::path_lost(conn, addr) => return Err(tr::lan_path_lost().into()),
-            result = response => result,
-        }
+    let msg = if let Some((conn, review)) = &mut lan_path {
+        nearby_reply(response, review.watch(conn)).await?
     } else if let PairMode::Code(_, Some((generation, tx))) = mode {
         // rc.5 has no intermediate response. If the reply is slow, show a
         // hint while continuing the same read, even across a partial frame.
@@ -2001,13 +2076,30 @@ async fn pair_once(
         response.await
     }
     .map_err(|_| tr::pair_confirm_timeout().to_string())?
-    .map_err(|e| tr::pair_read_failed(&e))?
+    .map_err(|e| if target.lan_approval {
+        tracing::warn!("nearby pairing: reply read failed");
+        tr::lan_path_lost().to_string()
+    } else {
+        tr::pair_read_failed(&e)
+    })?
     .ok_or_else(|| if target.lan_approval {
+        tracing::warn!("nearby pairing: stream ended before reply");
         tr::lan_pair_closed_early().to_string()
     } else {
         tr::host_closed_before_paired().to_string()
     })?;
 
+    // Trust the pinned stream and the host's checked handoff. Use only
+    // evidence gathered during review, never a fresh sample after delivery.
+    if let Some((_, review)) = lan_path
+        && matches!(&msg.body, MessageBody::PairResponse(r) if r.approved)
+    {
+        tracing::info!(path = ?review.reply_path(), "nearby pairing: received approval");
+        if *review.reply_path() == deskpane_iroh::approval::ReplyPath::Changed {
+            tracing::warn!("nearby pairing: unverified path change during review");
+            return Err(tr::lan_path_lost().into());
+        }
+    }
     match msg.body {
         MessageBody::PairResponse(resp) => Ok(PairOutcome {
             approved: resp.approved,

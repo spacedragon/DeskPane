@@ -16,10 +16,11 @@ Code comments refer to the sections of this document by number. When adding or r
 
 | Part | Platform | Description |
 | --- | --- | --- |
-| Client | macOS | Main window, session window, terminal window |
-| Host | Windows | Service, desktop agent, tray process (panel, tray menu, floating bar, pairing review window) |
+| Client | macOS, Windows, Linux | Main window, session window, terminal window |
+| Host | Windows | App or system service with a desktop agent and tray process (panel, tray menu, floating bar, pairing review window) |
+| Host | Linux | App with one-time System sharing setup on KDE Wayland, or command-line Host |
 
-The Windows side only provides the Host function and has no client interface. The service runs in Session 0 and shows no interface. A separate process in the session of the logged-in user provides the panel and tray, and reads status over a named pipe. windows-host.md is authoritative for processes and privilege boundaries.
+The service runs in Session 0 and shows no interface. A separate process in the session of the logged-in user provides the panel and tray, and reads status over a named pipe. windows-host.md is authoritative for processes and privilege boundaries.
 
 ## 2. Artboard Index
 
@@ -291,9 +292,9 @@ Source: [Local.dc.html](mockups/Local.dc.html). A single window with a fixed siz
 
 - **Top**: logo, “local Host” (本机 Host), service status tag.
 - **Status strip** (height 120): light blue while waiting, with “service running · waiting for connections” (服务运行中 · 等待连接) and “disconnect and pause control” (断开并暂停控制). When paused, the button becomes “allow remote control” (允许远程控制).
-- **Pair a new device**: 6-digit pairing code and countdown, “regenerate” (重新生成), “copy pairing information” (复制配对信息), the LAN address, the network connection (copy Ticket) and the certificate fingerprint. Without a pairing code it shows `------` and “generate pairing code” (生成配对码), and “copy pairing information” is disabled.
+- **Pair a new device** shows the LAN address, Ticket and certificate fingerprint. With the service installed, only an administrator can create or read the six-digit code and copy the pairing information. The ordinary panel shows the countdown and lets the user invalidate the code.
 - **Windows service**: install, start or stop the service, uninstall the service.
-- **Access policy**: terminal permission and clipboard sync. While there is a pairing request, the request card replaces this card (see section 9).
+- **Pairing warning** explains the access a paired device gets. A pending nearby request replaces this warning (see section 9).
 
 ### 7.1 Pairing Request Review
 
@@ -339,9 +340,9 @@ The keyboard and mouse tag of the former title bar could be clicked to toggle co
 3. Network video and the External input dropdown, as in Device Settings.
 4. Picture: fit to window or 1 : 1 original pixels, brightness.
 5. Audio: mute, volume. For network video only, audio quality (automatic, PCM, Opus 128, Opus 256) and the actual current format.
-6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 50, 100, −, +, up to 240 Mbps. The steps are 1 Mbps below 20, 5 below 60 and 10 above. An older Host accepts 45 at most, so 45 replaces 50 and 100. Frame rate: automatic (the refresh rate of the display the window is on), 1.5× and 2×, labelled with the resulting number such as “120 fps”. The heading shows the rate the Host really uses. Both are saved per Host and apply to the running stream. Network video only.
+6. Sync mode: automatic, game, media. While controlling, and if the Host recognized the foreground application, office, game or media can be remembered for that application, or the memory removed. Maximum video bitrate: automatic, 6, 12, 25, 50, 100, −, +, up to 240 Mbps. The steps are 1 Mbps below 20, 5 below 60 and 10 above. An older Host accepts 45 at most, so 45 replaces 50 and 100. Frame rate can follow the client screen at 0.5×, 1× (default), 1.5× or 2× its refresh rate, or use a custom limit of 15–480 fps. The heading shows the active limit. Both settings are saved per Host. Hosts without live adjustment use the new frame rate at the next stream start. Network video only.
 7. Input: forward system shortcuts, hide the local cursor, relative mouse.
-8. Performance statistics overlay: Off / Minimal / Normal / Detailed and 6 positions (four corners vertical, top/bottom center horizontal; moves below session hints; network video only), Ctrl + Alt + Del (only while controlling).
+8. Performance statistics overlay for network video (Off / Minimal / Normal / Detailed). Outlined text on a translucent background sits in any corner or at the center of any edge. Top and bottom center use a horizontal layout. The overlay moves below overlapping hints. Ctrl + Alt + Del is available only while controlling.
 9. “Leave the desktop and disconnect the Host” (退出桌面并断开主机), **fixed at the bottom**, does not scroll with the content.
 
 If the content is taller than the window, only the middle part scrolls. Mouse events inside the panel are not forwarded to the Host, nor is the click outside the panel that closes it. In full screen the control center entry docks at the window edge.
@@ -370,18 +371,18 @@ Being controlled (本机被控中)                          disabled, dynamic st
 Network connection · … (网络连接 · …)                  disabled, shown when enabled
 ──────────
 Open DeskPane (打开 DeskPane)                         default item
-Copy pairing code (复制配对码)                         without a code: generate pairing code (生成配对码)
+Copy pairing code (复制配对码)                         when the code is visible to this user
+Create pairing code (生成配对码)                       requires administrator approval in service mode
+Invalidate code                                      while a code is active
 Copy pairing information / address / Ticket          hidden when unavailable
   (复制配对信息 / 复制地址 / 复制 Ticket)
 ──────────
 ✓ Allow remote control (允许远程控制)
 Disconnect now                                      Disconnect all for terminal-only visits
-✓ Allow clipboard sync (允许剪贴板同步)
 ──────────
 Stop service (停止服务)                                depending on state: start service (启动服务) or
                                                      install and start service (安装并启动服务)
 Uninstall service (卸载服务)                           hidden when not installed
-Independent terminal permission › (独立终端权限 ›)      shown when there are paired devices
 ──────────
 Quit tray (退出托盘)
 ```

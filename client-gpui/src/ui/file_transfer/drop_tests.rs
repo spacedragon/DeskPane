@@ -147,7 +147,7 @@ struct HeldTransport(Arc<Mutex<Hold>>);
 struct Hold {
     armed: bool,
     sent: usize,
-    reader: Option<Waker>,
+    readers: Vec<Waker>,
 }
 
 const HOLD_AFTER: usize = 2 * 1024 * 1024;
@@ -173,10 +173,38 @@ impl HeldTransport {
         let mut hold = self.0.lock().unwrap();
         assert!(hold.holds(), "the upload was not held");
         hold.armed = false;
-        if let Some(reader) = hold.reader.take() {
+        let readers = std::mem::take(&mut hold.readers);
+        drop(hold);
+        for reader in readers {
             reader.wake();
         }
     }
+}
+
+#[test]
+fn release_wakes_both_readers_during_reconnect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Flag(AtomicBool);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let transport = HeldTransport::default();
+    transport.arm();
+    transport.0.lock().unwrap().sent = HOLD_AFTER;
+    let readers = [(); 2].map(|_| Arc::new(Flag(AtomicBool::new(false))));
+    let mut streams = readers.each_ref().map(|_| {
+        HeldStream(Box::new(tokio::io::duplex(1).0), transport.clone())
+    });
+    for (reader, stream) in readers.iter().zip(&mut streams) {
+        let waker = Waker::from(reader.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(Pin::new(stream).poll_read(&mut cx, &mut ReadBuf::new(&mut [0])).is_pending());
+    }
+    transport.release();
+    assert!(readers.iter().all(|r| r.0.load(Ordering::Relaxed)));
 }
 
 impl HostTransport for HeldTransport {
@@ -207,7 +235,9 @@ impl AsyncRead for HeldStream {
         {
             let mut hold = self.1.0.lock().unwrap();
             if hold.holds() {
-                hold.reader = Some(cx.waker().clone());
+                if !hold.readers.iter().any(|w| w.will_wake(cx.waker())) {
+                    hold.readers.push(cx.waker().clone());
+                }
                 return Poll::Pending;
             }
         }
@@ -512,10 +542,15 @@ fn a_dropped_upload_resumes_after_a_reconnect_and_arrives_intact() {
 fn losing_the_host_fails_a_dropped_upload() {
     interrupted(
         |host, _, _| {
-            // Drops every task and socket, as when the Host process dies. Unlike
-            // `shutdown_background` this waits until they are gone.
-            let tokio = host.tokio.take().unwrap();
-            tokio.shutdown_timeout(Duration::from_secs(10));
+            // A timeout in Runtime::shutdown_timeout is silent. Require actual
+            // shutdown before resuming the reader and checking for socket loss.
+            let runtime = host.tokio.take().unwrap();
+            let (done, stopped) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                drop(runtime);
+                let _ = done.send(());
+            });
+            stopped.recv_timeout(Duration::from_secs(10)).expect("Host did not stop");
         },
         |_, view, cx, _, _| {
             wait(view, cx, "loss", |v| {

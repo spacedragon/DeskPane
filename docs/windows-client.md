@@ -1,6 +1,6 @@
 # Windows Unified Client
 
-`client-gpui` is the application shared by macOS and Windows. Interface, state, connection and session logic exist only once. It has two independent roles: controlling other devices and letting this computer be controlled.
+`client-gpui` is the application shared by macOS, Windows and Linux. Interface, state, connection and session logic exist only once. It has two independent roles: controlling other devices and letting this computer be controlled.
 
 ## Two Roles
 
