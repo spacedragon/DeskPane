@@ -102,6 +102,7 @@ async fn pcm_quic_to_player_reorder_loss_and_stream_fence() {
         Arc::new(|_| {}),
         Arc::new(|_, _| {}),
         Arc::new(|_| {}),
+        || true,
     );
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
