@@ -1840,6 +1840,10 @@ message!(gamepad_refused,
     "This Host does not take a gamepad now. If it runs an earlier version, allow it for this device there or update DeskPane.",
     "此主机目前不接收手柄。如果它是旧版本，请在主机上允许此设备使用手柄，或更新主机上的 DeskPane。",
     "此主機目前不接收手把。如果它是舊版本，請在主機上允許此裝置使用手把，或更新主機上的 DeskPane。");
+message!(gamepad_needs_network_video,
+    "Gamepad forwarding needs the network video stream and is not available with a capture card connection.",
+    "手柄转发需要使用网络画面，采集卡连接暂不支持。",
+    "手把轉發需要使用網路畫面，擷取卡連線暫不支援。");
 message!(no_clipboard,
     "Host does not support clipboard sync",
     "主机不支持剪贴板同步",
@@ -2212,6 +2216,10 @@ message!(yesterday(time: Display),
     "Yesterday {time}",
     "昨天 {time}",
     "昨天 {time}");
+message!(host_state_unreadable(reason: Display),
+    "Could not read the remote access settings ({reason})",
+    "无法读取本机被控设置（{reason}）",
+    "無法讀取本機被控設定（{reason}）");
 message!(local_start_failed,
     "Could not start remote access",
     "本机被控功能未能启动",

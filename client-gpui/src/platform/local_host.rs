@@ -10,8 +10,8 @@
 use deskpane_i18n as tr;
 use std::io;
 
-use deskpane_host::local::{ForegroundHost, Request, Snapshot};
-use parking_lot::Mutex;
+use deskpane_host::local::{Device, ForegroundHost, Request, Snapshot};
+use parking_lot::{Condvar, Mutex};
 
 use crate::model::local_host::{HostOwner, Route, route};
 
@@ -48,8 +48,35 @@ impl ServiceTask {
 pub struct Status {
     pub owner: HostOwner,
     pub snapshot: Option<Snapshot>,
+    /// Paired devices read from disk while the foreground Host is turned off.
+    pub saved_devices: Vec<Device>,
+    /// Error reading the saved foreground Host state while it is turned off.
+    pub state_error: Option<String>,
     /// The installed service runs another program than this one.
     pub upgrade: bool,
+}
+
+#[derive(Default)]
+struct AutoStart {
+    /// Bumped whenever the user turns remote access off, manages the service,
+    /// or closes the panel so any retrying `start_by_default` exits at once.
+    generation: u64,
+    /// Active operations during which background auto-start is forbidden.
+    suppressed: usize,
+}
+
+impl AutoStart {
+    fn allows(&self, generation: u64) -> bool {
+        self.suppressed == 0 && self.generation == generation
+    }
+}
+
+struct AutoStartGuard<'a>(&'a LocalHostControl);
+
+impl Drop for AutoStartGuard<'_> {
+    fn drop(&mut self) {
+        self.0.auto_start.lock().suppressed -= 1;
+    }
 }
 
 pub struct LocalHostControl {
@@ -57,6 +84,8 @@ pub struct LocalHostControl {
     /// Held while the application starts its Host, which happens on its own
     /// and on the user's request.
     starting: Mutex<()>,
+    auto_start: Mutex<AutoStart>,
+    auto_wake: Condvar,
     closed: tokio::sync::watch::Sender<bool>,
 }
 
@@ -65,6 +94,8 @@ impl Default for LocalHostControl {
         Self {
             application: Mutex::new(None),
             starting: Mutex::new(()),
+            auto_start: Mutex::new(AutoStart::default()),
+            auto_wake: Condvar::new(),
             closed: tokio::sync::watch::channel(false).0,
         }
     }
@@ -110,9 +141,19 @@ impl LocalHostControl {
             self.direct(owner, query).ok()
         })
         .flatten();
+        let (saved_devices, state_error) = if owner == HostOwner::Application(false) {
+            match deskpane_host::local::saved_devices(&Self::host_dir()) {
+                Ok(devices) => (devices, None),
+                Err(err) => (Vec::new(), Some(tr::host_state_unreadable(err))),
+            }
+        } else {
+            (Vec::new(), None)
+        };
         Status {
             owner,
             snapshot,
+            saved_devices,
+            state_error,
             upgrade,
         }
     }
@@ -150,15 +191,41 @@ impl LocalHostControl {
         }
     }
 
+    /// Unpairs a device. When the foreground Host is turned off, revokes it
+    /// directly in the state file without opening any listening port.
+    pub fn revoke(&self, id: String) -> io::Result<()> {
+        let _starting = self.starting.lock();
+        if self.owner() == HostOwner::Application(false) {
+            if !deskpane_host::local::revoke_offline(&Self::host_dir(), &id)? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            return Ok(());
+        }
+        self.request(Request::Revoke { id })
+    }
+
     pub fn service(&self, task: ServiceTask) -> io::Result<()> {
         if Self::isolated() {
             return Err(io::Error::other(tr::isolated_no_service()));
         }
+        self.service_with(task, elevate)
+    }
+
+    fn service_with(
+        &self,
+        task: ServiceTask,
+        run: impl FnOnce(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
         // Both would answer for this computer under different identities.
-        if matches!(task, ServiceTask::Install | ServiceTask::Start) {
+        // Drain any start already in progress, but keep urgent actions available
+        // during UAC. The guard blocks even a newly scheduled default start.
+        let _guard = matches!(task, ServiceTask::Install | ServiceTask::Start).then(|| {
+            let guard = self.suppress_auto_start();
+            let _starting = self.starting.lock();
             self.stop_application();
-        }
-        elevate(&task.role().argument())
+            guard
+        });
+        run(&task.role().argument())
     }
 
     /// The virtual display driver on this computer, or `None` where the
@@ -230,21 +297,58 @@ impl LocalHostControl {
         super::profile_dir().join("Host")
     }
 
+    fn suppress_auto_start(&self) -> AutoStartGuard<'_> {
+        let mut state = self.auto_start.lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.suppressed += 1;
+        self.auto_wake.notify_all();
+        AutoStartGuard(self)
+    }
+
     /// Remote access is on unless the user turned it off. Right after an
     /// update the previous version may still have the port.
     pub fn start_by_default(&self) -> io::Result<()> {
-        let mut attempts = 10;
-        loop {
-            if self.owner() != HostOwner::Application(false)
-                || deskpane_host::config::HostStore::turned_off(Self::host_dir())
-            {
+        self.retry_default_start(std::time::Duration::from_secs(2), || self.start_locked())
+    }
+
+    fn retry_default_start(
+        &self,
+        delay: std::time::Duration,
+        mut start: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let generation = {
+            let state = self.auto_start.lock();
+            if state.suppressed > 0 {
                 return Ok(());
             }
-            match self.start_application() {
-                Err(error) if attempts > 0 && !*self.closed.borrow() => {
+            state.generation
+        };
+        let mut retries = 10;
+        loop {
+            let starting = self.starting.lock();
+            if *self.closed.borrow() || !self.auto_start.lock().allows(generation) {
+                return Ok(());
+            }
+            if self.owner() != HostOwner::Application(false) {
+                return Ok(());
+            }
+            // The state lock may have taken time. Recheck cancellation before binding.
+            let off = deskpane_host::config::HostStore::turned_off(Self::host_dir())
+                .map_err(|err| io::Error::other(tr::host_state_unreadable(err)))?;
+            if off || !self.auto_start.lock().allows(generation) {
+                return Ok(());
+            }
+            let result = start();
+            drop(starting);
+            let mut state = self.auto_start.lock();
+            if !state.allows(generation) {
+                return Ok(());
+            }
+            match result {
+                Err(error) if retries > 0 => {
                     tracing::warn!("remote access has not started yet: {error}");
-                    attempts -= 1;
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    retries -= 1;
+                    self.auto_wake.wait_for(&mut state, delay);
                 }
                 result => return result,
             }
@@ -253,14 +357,31 @@ impl LocalHostControl {
 
     /// The one switch for remote access. The choice survives a restart.
     pub fn turn_on(&self) -> io::Result<()> {
-        if self.owner() == HostOwner::Application(false) {
-            self.start_application()?;
+        let _guard = self.suppress_auto_start();
+        let starting = self.starting.lock();
+        if self.owner() != HostOwner::Application(false) {
+            drop(starting);
+            return self.request(Request::Resume {});
         }
-        self.request(Request::Resume {})
+        self.start_locked()?;
+        let result = self
+            .direct(HostOwner::Application(true), Request::Resume {})
+            .map(drop);
+        if result.is_err() {
+            self.stop_application();
+        }
+        result
     }
 
     /// Ends every session first, whatever happens to the saved choice.
     pub fn turn_off(&self) -> io::Result<()> {
+        let _guard = self.suppress_auto_start();
+        let _starting = self.starting.lock();
+        if self.owner() == HostOwner::Application(false) {
+            return deskpane_host::config::HostStore::new(Self::host_dir())
+                .and_then(|store| store.turn_off_offline())
+                .map_err(io::Error::other);
+        }
         let saved = self.request(Request::Pause {});
         self.stop_application();
         saved
@@ -269,6 +390,10 @@ impl LocalHostControl {
     /// Makes this computer reachable while the application runs.
     pub fn start_application(&self) -> io::Result<()> {
         let _starting = self.starting.lock();
+        self.start_locked()
+    }
+
+    fn start_locked(&self) -> io::Result<()> {
         match self.owner() {
             HostOwner::Application(false) => {
                 if *self.closed.borrow() {
@@ -290,6 +415,7 @@ impl LocalHostControl {
 
     /// Retire this panel permanently, including starts already in progress.
     pub fn close_panel(&self) {
+        let _guard = self.suppress_auto_start();
         self.closed.send_replace(true);
         self.stop_application();
     }
@@ -421,13 +547,165 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Isolate the whole process, including threads started by the Host. No
+    // test in the shared harness may see a changed profile or a mock desktop.
+    fn isolated_test(test: impl FnOnce()) {
+        const CHILD: &str = "DESKPANE_LOCAL_HOST_TEST";
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            test();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, name)
+            .env(crate::platform::PROFILE_VAR, dir.path())
+            .env(MOCK_VAR, "1")
+            .env(deskpane_iroh::LOOPBACK_VAR, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn service_and_turn_off_cancel_default_retries() {
+        isolated_test(|| {
+            for task in [Some(ServiceTask::Install), Some(ServiceTask::Start), None] {
+                let control = LocalHostControl::default();
+                std::thread::scope(|scope| {
+                    let (attempted, first) = mpsc::channel();
+                    let (done, finished) = mpsc::channel();
+                    let delay = Duration::from_secs(30);
+                    let control = &control;
+                    let worker = scope.spawn(move || {
+                        let mut calls = 0;
+                        control
+                            .retry_default_start(delay, || {
+                                calls += 1;
+                                assert_eq!(calls, 1, "a cancelled start retried");
+                                attempted.send(()).unwrap();
+                                Err(io::ErrorKind::AddrInUse.into())
+                            })
+                            .unwrap();
+                        done.send(()).unwrap();
+                    });
+                    first.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if let Some(task) = task {
+                        control
+                            .service_with(task, |_| {
+                                // UAC is still waiting. No fresh start may run here.
+                                control
+                                    .retry_default_start(delay, || panic!("started during UAC"))?;
+                                finished.recv_timeout(Duration::from_secs(5)).unwrap();
+                                Ok(())
+                            })
+                            .unwrap();
+                    } else {
+                        control.turn_off().unwrap();
+                        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert!(
+                            deskpane_host::config::HostStore::turned_off(
+                                LocalHostControl::host_dir()
+                            )
+                            .unwrap()
+                        );
+                    }
+                    worker.join().unwrap();
+                });
+                assert_eq!(control.owner(), HostOwner::Application(false));
+            }
+        });
+    }
+
+    #[test]
+    fn corrupt_state_does_not_auto_start_and_reports_the_error() {
+        isolated_test(|| {
+            let dir = LocalHostControl::host_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("host_state.json"), "{broken json").unwrap();
+            let control = LocalHostControl::default();
+            let err = control.start_by_default().unwrap_err();
+            let status = control.status();
+            assert_eq!(status.owner, HostOwner::Application(false));
+            assert!(status.snapshot.is_none());
+            assert_eq!(status.state_error, Some(err.to_string()));
+        });
+    }
+
+    #[test]
+    fn offline_foreground_host_lists_and_revokes_devices_without_listening() {
+        isolated_test(|| {
+            let store =
+                deskpane_host::config::HostStore::new(LocalHostControl::host_dir()).unwrap();
+            let mut state = store.load_state().unwrap();
+            state.control_enabled = false;
+            state
+                .paired_clients
+                .push(deskpane_host::config::PairedClient {
+                    client_id: "offline".into(),
+                    client_name: "Visitor".into(),
+                    auth_token: "tok".into(),
+                    clipboard_enabled: true,
+                    terminal_enabled: true,
+                    file_transfer_enabled: true,
+                    gamepad_enabled: true,
+                    gamepad_revision: 0,
+                    paired_at_unix: 1,
+                });
+            store.save_state(&state).unwrap();
+
+            let control = LocalHostControl::default();
+            control.start_by_default().unwrap();
+            let before = control.status();
+            assert_eq!(before.owner, HostOwner::Application(false));
+            assert!(before.snapshot.is_none());
+            assert!(before.state_error.is_none());
+            assert_eq!(before.saved_devices[0].id, "offline");
+            control.revoke("offline".into()).unwrap();
+            let after = control.status();
+            assert_eq!(after.owner, HostOwner::Application(false));
+            assert!(after.snapshot.is_none());
+            assert!(after.saved_devices.is_empty());
+            assert!(!store.load_state().unwrap().control_enabled);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn turn_on_stops_only_the_new_host_when_saving_resume_fails() {
+        isolated_test(|| {
+            use std::os::unix::fs::PermissionsExt;
+            let control = LocalHostControl::default();
+            control.start_by_default().unwrap();
+            control.turn_off().unwrap();
+            let dir = LocalHostControl::host_dir();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            // A privileged test runner may still be able to write.
+            if tempfile::NamedTempFile::new_in(&dir).is_err() {
+                // Loading the identity and starting a listener must still work.
+                control.start_application().unwrap();
+                control.turn_on().unwrap_err();
+                assert_eq!(control.owner(), HostOwner::Application(true));
+                control.stop_application();
+                control.turn_on().unwrap_err();
+                assert_eq!(control.owner(), HostOwner::Application(false));
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        });
+    }
 
     /// Every button reaches its elevated program: installing and updating
     /// run this program with the long setup timeout, the rest the installed
     /// one.
+    #[cfg(windows)]
     #[test]
     fn every_service_task_can_be_elevated() {
         use deskpane_host::local::windows::{elevation, installed};

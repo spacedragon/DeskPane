@@ -737,7 +737,14 @@ impl HostRuntime {
     /// Returns whether the device was paired. After an error the device stays
     /// locked out of this Host, and calling this again retries the save.
     pub async fn revoke_client(&self, client_id: &str) -> Result<bool, String> {
-        let mut st = self.state.lock().await;
+        self.revoke_locked(client_id, self.state.lock().await)
+    }
+
+    pub(crate) fn revoke_locked(
+        &self,
+        client_id: &str,
+        mut st: tokio::sync::MutexGuard<'_, HostState>,
+    ) -> Result<bool, String> {
         // The device may have been paired again by another process.
         let refreshed = self.refresh_state(&mut st);
         let mut revocations = self.unsaved_revocations(client_id);

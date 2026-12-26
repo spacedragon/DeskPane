@@ -12,7 +12,7 @@ pub mod tray;
 pub mod windows;
 
 pub use foreground::{ForegroundHost, ForegroundOptions};
-pub use host::{lan_route, start_iroh, LocalHost};
+pub use host::{lan_route, revoke_offline, saved_devices, start_iroh, LocalHost};
 
 use serde::{Deserialize, Serialize};
 
