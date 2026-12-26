@@ -1276,6 +1276,9 @@ impl AppController {
     }
 
     pub fn note_pointer_button(&mut self, pressed: bool) {
+        if pressed {
+            self.clipboard_owner.resume_expired();
+        }
         if !self.network_video_active() {
             return;
         }
@@ -1294,6 +1297,9 @@ impl AppController {
     }
 
     fn note_key_activity(&mut self, pressed: bool, is_repeat: bool) {
+        if pressed && !is_repeat {
+            self.clipboard_owner.resume_expired();
+        }
         if !self.network_video_active() {
             return;
         }

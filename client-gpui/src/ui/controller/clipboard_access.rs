@@ -88,6 +88,10 @@ impl Access<'_> {
         if !self.allowed || !self.granted() {
             self.end();
             self.grant();
+            // Permission may have ended and returned between owner checks.
+            if self.granted() {
+                self.owner.resume_expired();
+            }
         }
     }
 

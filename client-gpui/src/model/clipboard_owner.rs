@@ -284,7 +284,7 @@ impl Claim {
         let mut request = pending.take()?;
         let current = read_claim(file).ok()?;
         let latest = read_open(&focus.lock).ok()?;
-        if read_open(&intent).ok()? != request.id.as_bytes()
+        if read_open(&intent).ok()? != request.event.as_bytes()
             || !request.matches_focus(&latest)
             || current != request.before
             || !still_may_use()
@@ -295,10 +295,14 @@ impl Claim {
             *pending = Some(request);
             return None;
         }
-        if request.deferred {
+        if request.deferred || request.renewing {
             // The first successful retry completes registration only. The
             // next poll must still validate this event and take a new
             // baseline; never send a copy made during the gap.
+            if request.renewing {
+                request.id = uuid::Uuid::new_v4();
+                request.renewing = false;
+            }
             focus.lock.rewind().ok()?;
             replace_record(&mut focus.lock, &request.record()).ok()?;
             request.deferred = false;
@@ -321,15 +325,17 @@ impl Claim {
 #[derive(Debug)]
 struct Request {
     at: Instant,
+    event: uuid::Uuid,
     id: uuid::Uuid,
     before: Option<Vec<u8>>,
     deferred: bool,
+    renewing: bool,
 }
 
 #[derive(Debug)]
-enum Registration {
+enum Focus {
     Observed(Vec<u8>),
-    Expired(Request),
+    Published(uuid::Uuid),
 }
 
 impl Request {
@@ -339,7 +345,7 @@ impl Request {
     fn record(&self) -> [u8; 32] {
         let mut record = [0; 32];
         record[..16].copy_from_slice(self.id.as_bytes());
-        record[16..].copy_from_slice(self.id.as_bytes());
+        record[16..].copy_from_slice(self.event.as_bytes());
         record
     }
 
@@ -364,16 +370,15 @@ impl Request {
         }
     }
 
-    // A retry must compare against the original observation. Taking another
-    // snapshot could let a late poll displace a newer focus event.
+    // Only a new focus can publish an intent. A new grant in the same
+    // window must still agree with that focus, even after a long pause.
     fn register(
-        file: &Path, at: Instant, pending: &mut Option<Registration>, claim: Option<&Claim>,
+        file: &Path, at: Instant, turn: &mut Focus, claim: Option<&Claim>,
         still_may_use: impl FnOnce() -> bool,
     ) -> Option<Self> {
-        let registration = pending.take()?;
-        let observed = match &registration {
-            Registration::Observed(bytes) => bytes.as_slice(),
-            Registration::Expired(request) => request.id.as_bytes(),
+        let observed = match &*turn {
+            Focus::Observed(bytes) => bytes.as_slice(),
+            Focus::Published(event) => event.as_bytes(),
         };
         let mut create = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -385,39 +390,41 @@ impl Request {
         if current != observed || !still_may_use() {
             return None;
         }
-        if at.elapsed() >= TAKE_LIMIT {
-            *pending = Some(registration);
-            return None;
-        }
-        let id = uuid::Uuid::new_v4();
-        intent.lock.rewind().ok()?;
-        replace_record(&mut intent.lock, id.as_bytes()).ok()?;
+        let event = match *turn {
+            Focus::Observed(_) => {
+                let event = uuid::Uuid::new_v4();
+                intent.lock.rewind().ok()?;
+                replace_record(&mut intent.lock, event.as_bytes()).ok()?;
+                *turn = Focus::Published(event);
+                event
+            }
+            Focus::Published(event) => event,
+        };
         // A read error ends this request. The old turn stays invalid.
-        // Only known contention can defer focus registration.
         let before = read_claim(file).ok()?;
-        if let Registration::Expired(old) = &registration && old.before != before {
-            return None;
+        let mut request = Self { at, event, id: uuid::Uuid::new_v4(), before, deferred: true, renewing: false };
+        // Even an expired check must fence off the old owner. The intent
+        // alone never grants access. A new generation will finish the turn.
+        if at.elapsed() >= TAKE_LIMIT {
+            return Some(request);
         }
         let mut focus = match try_lock(file, "focus") {
             Attempt::Held(focus) => focus,
-            Attempt::Busy => return Some(Self { at, id, before, deferred: true }),
+            Attempt::Busy => return Some(request),
             Attempt::Lost => return None,
         };
         let previous = read_open(&focus.lock).ok()?;
-        if let Registration::Expired(old) = &registration && !old.matches_focus(&previous) {
-            return None;
-        }
         if let Some(claim) = claim
             && !claim.ended.load(Ordering::Acquire)
-            && before.as_ref().is_some_and(|name| claim.matches(name, &previous))
+            && request.before.as_ref().is_some_and(|name| claim.matches(name, &previous))
             && previous[16..] == current
         {
             verify_record(&focus.lock).ok()?;
             focus.lock.seek(io::SeekFrom::Start(16)).ok()?;
-            focus.lock.write_all(id.as_bytes()).ok()?;
+            focus.lock.write_all(event.as_bytes()).ok()?;
             return None;
         }
-        let request = Self { at, id, before, deferred: false };
+        request.deferred = false;
         focus.lock.rewind().ok()?;
         replace_record(&mut focus.lock, &request.record()).ok()?;
         Some(request)
@@ -482,7 +489,8 @@ pub struct ClipboardOwner {
     may_use: bool,
     focused: bool,
     turned: Option<Request>,
-    registration: Option<Registration>,
+    focus: Option<Focus>,
+    expired: Option<Request>,
     retries: u8,
     checked: Option<Instant>,
 }
@@ -507,7 +515,8 @@ impl ClipboardOwner {
             may_use: false,
             focused: false,
             turned: None,
-            registration: None,
+            focus: None,
+            expired: None,
             retries: 0,
             checked: None,
         }
@@ -519,9 +528,9 @@ impl ClipboardOwner {
 
     #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn diagnostics(&self) -> String {
-        let state = match (&self.registration, &self.turned) {
-            (Some(Registration::Observed(_)), _) => "expired before registration".into(),
-            (Some(Registration::Expired(_)), _) => "expired after registration".into(),
+        let state = match (&self.expired, &self.turned) {
+            (Some(request), _) if request.deferred => "expired before focus registration".into(),
+            (Some(_), _) => "expired after focus registration".into(),
             (_, Some(request)) => format!("pending {:?} deferred={}", request.at.elapsed(), request.deferred),
             _ if self.claim.is_some() => "claimed".into(),
             _ => "unclaimed".into(),
@@ -534,37 +543,57 @@ impl ClipboardOwner {
         self.checked = None;
     }
 
+    /// A local press or renewed permission can reopen an exhausted budget.
+    /// The next check must still verify permission and the same focus event.
+    pub(crate) fn resume_expired(&mut self) {
+        if self.focused && self.may_use && self.retries == MAX_RETRIES
+            && (self.expired.is_some() || self.turned.as_ref().is_some_and(|r| r.at.elapsed() >= TAKE_LIMIT))
+        {
+            self.retries = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_request(&mut self) {
+        self.turned.as_mut().unwrap().at -= TAKE_LIMIT;
+    }
+
     /// `may_use` tells whether this side and the Host both allow it. A session
     /// takes the clipboard only when the user turns to it, or when it gets
     /// permission while the user is there. Merely being in front is not
     /// enough, since the news that another window came forward can be late.
     pub fn check(&mut self, still_may_use: impl Fn() -> bool, host: Option<&str>, focused: bool) -> Turn {
+        self.check_at(Instant::now(), still_may_use, host, focused)
+    }
+
+    fn check_at(&mut self, at: Instant, still_may_use: impl Fn() -> bool, host: Option<&str>, focused: bool) -> Turn {
         if self.host.as_deref() != host {
             // The next Host inherits nothing.
             *self = Self { host: host.map(Into::into), ..Self::new(self.file.take()) };
         }
         let event = focused && !(self.may_use && self.focused);
-        let at = Instant::now();
-        if event {
-            self.registration = self.file.as_deref().and_then(Request::observed).map(Registration::Observed);
-            self.retries = 0;
+        if focused && !self.focused {
+            self.focus = self.file.as_deref().and_then(Request::observed).map(Focus::Observed);
         }
         let mut may_use = still_may_use();
-        let retry = !event && self.registration.is_some();
         if !(may_use && focused) {
             self.turned = None;
-            self.registration = None;
-        } else if self.registration.is_some() {
-            self.retries += u8::from(retry);
+            self.expired = None;
+        } else if event {
+            self.retries = 0;
             self.turned = self.file.as_deref().and_then(|file| {
-                Request::register(file, at, &mut self.registration, self.claim.as_deref(), || {
+                Request::register(file, at, self.focus.as_mut()?, self.claim.as_deref(), || {
                     may_use = still_may_use();
                     may_use
                 })
             });
-            if self.retries == MAX_RETRIES {
-                self.registration = None;
-            }
+        } else if self.retries < MAX_RETRIES && let Some(mut request) = self.expired.take() {
+            // Keep the old record for validation under the locks in take().
+            // A retry never writes .intent or takes a new focus snapshot.
+            self.retries += 1;
+            request.at = at;
+            request.renewing = true;
+            self.turned = Some(request);
         }
         let same = (may_use, focused) == (self.may_use, self.focused);
         (self.may_use, self.focused) = (may_use, focused);
@@ -591,12 +620,12 @@ impl ClipboardOwner {
         }
         if self.claim.is_some() {
             self.turned = None;
-            self.registration = None;
+            self.expired = None;
             return Turn::Ours;
         }
         // Revalidate a renewed registration on the next poll, just like a
         // deferred registration. Only a fresh claim can start a new lease.
-        if !retry && self.turned.as_ref().is_some_and(|request| request.at.elapsed() < TAKE_LIMIT)
+        if self.turned.as_ref().is_some_and(|request| request.at.elapsed() < TAKE_LIMIT)
             && let Some(file) = &self.file
             && let Some((claim, held)) = Claim::take(file, &mut self.turned, || {
                 // Loss under the lock counts even if the next poll already
@@ -608,10 +637,8 @@ impl ClipboardOwner {
             self.claim = Some(Arc::new(claim));
             return Turn::Taken { held, again: std::mem::take(&mut self.lost) };
         }
-        if let Some(expired) = self.turned.take_if(|request| request.at.elapsed() >= TAKE_LIMIT)
-            && self.retries < MAX_RETRIES
-        {
-            self.registration = Some(Registration::Expired(expired));
+        if let Some(expired) = self.turned.take_if(|request| request.at.elapsed() >= TAKE_LIMIT) {
+            self.expired = Some(expired);
         }
         Turn::Theirs
     }
@@ -716,7 +743,7 @@ mod tests {
             true
         };
         assert!(matches!(b.check(delayed, Some("b"), true), Turn::Theirs));
-        assert!(held(&a) && !held(&b));
+        assert!(!held(&a) && !held(&b), "only the intent was published");
 
         let began = Instant::now();
         while look(&mut b, true, "b", true) == "theirs" {
@@ -727,10 +754,69 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_cannot_supersede_a_focus_already_checking_permission() {
+        #[cfg(target_os = "macos")]
+        crate::bridge::NativeBridge::isolate_test_process();
+        for before_registration in [false, true] {
+            interleaved_focus(before_registration);
+        }
+    }
+
+    fn interleaved_focus(before_registration: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = two(&dir.path().join("clipboard-owner"));
+        assert_eq!(look(&mut a, true, "a", true), "taken");
+        assert_eq!(look(&mut a, true, "a", false), "ours");
+        if before_registration {
+            let expired = Instant::now() - TAKE_LIMIT;
+            assert!(matches!(b.check_at(expired, || true, Some("b"), true), Turn::Theirs));
+        } else {
+            let busy = a.claim().unwrap().hold().unwrap();
+            assert_eq!(look(&mut b, true, "b", true), "theirs");
+            b.expire_request();
+            drop(busy);
+            assert_eq!(look(&mut b, true, "b", true), "theirs");
+        }
+        assert!(!held(&a) && !held(&b));
+
+        let (observed, wait) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let foreground = &mut a;
+            scope.spawn(move || {
+                let first = std::cell::Cell::new(true);
+                foreground.check(|| {
+                    if first.replace(false) {
+                        observed.send(()).unwrap();
+                        paused.recv().unwrap();
+                    }
+                    true
+                }, Some("a"), true);
+            });
+            // A has seen the intent but B has not heard about the blur yet.
+            wait.recv().unwrap();
+            look(&mut b, true, "b", true);
+            look(&mut b, true, "b", true);
+            look(&mut b, true, "b", false);
+            let background_owned = held(&b);
+            resume.send(()).unwrap();
+            assert!(background_owned);
+        });
+        for _ in 0..50 {
+            a.expire();
+            look(&mut a, true, "a", true);
+        }
+        let can_send = |owner: &ClipboardOwner| {
+            owner.claim().is_some_and(|claim| matches!(claim.try_hold(), Attempt::Held(_)))
+        };
+        assert_eq!((can_send(&a), can_send(&b)), (true, false));
+    }
+
+    #[test]
     fn an_expired_request_can_only_renew_its_own_event() {
         #[cfg(target_os = "macos")]
         crate::bridge::NativeBridge::isolate_test_process();
-        for change in ["none", "newer", "blur", "revoked", "exhausted"] {
+        for change in ["none", "newer", "blur", "revoked", "exhausted", "superseded"] {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join("clipboard-owner");
             let (mut a, mut b) = two(&file);
@@ -749,10 +835,10 @@ mod tests {
             if change == "newer" {
                 assert_eq!(look(&mut c, true, "c", true), "taken");
             }
-            if change == "exhausted" {
+            if matches!(change, "exhausted" | "superseded") {
                 for _ in 0..MAX_RETRIES {
                     assert_eq!(look(&mut b, true, "b", true), "theirs");
-                    b.turned.as_mut().unwrap().at -= TAKE_LIMIT;
+                    b.expire_request();
                     assert_eq!(look(&mut b, true, "b", true), "theirs");
                 }
             }
@@ -763,6 +849,19 @@ mod tests {
             assert_eq!(held(&c), change == "newer", "{change}");
             if change == "none" {
                 assert_ne!(b.claim().unwrap().id, id);
+            }
+            if change == "superseded" {
+                assert_eq!(look(&mut c, true, "c", true), "taken");
+                b.resume_expired();
+                for allowed in [true, true, false, true, true] {
+                    assert_eq!(look(&mut b, allowed, "b", true), "theirs");
+                }
+                assert!(held(&c));
+            }
+            if change == "exhausted" {
+                b.resume_expired();
+                assert_eq!(look(&mut b, true, "b", true), "theirs");
+                assert_eq!(look(&mut b, true, "b", true), "taken");
             }
             assert!(!old.holds());
         }
