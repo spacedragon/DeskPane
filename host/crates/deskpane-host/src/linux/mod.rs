@@ -56,6 +56,10 @@ struct Routes {
     input_paused: bool,
     pending_video: Option<StreamPipelineEvent>,
     video_id: u16,
+    layout_pending: bool,
+    unmapped: bool,
+    awaiting_display: Option<u32>,
+    software_size: Option<(u32, u32)>,
     hardware_size: Option<(u32, u32)>,
     requested_bps: u32,
     feedback: Option<mpsc::Sender<String>>,
@@ -570,9 +574,19 @@ impl Portal {
     }
 
     fn input(&self, event: serde_json::Value) -> Result<(), String> {
-        let routes = self.routes.lock().unwrap();
-        if !self.input || routes.input_paused || routes.video.is_none() || routes.pending_video.is_some() {
+        let mut routes = self.routes.lock().unwrap();
+        if !self.input || routes.layout_pending || routes.unmapped || routes.input_paused
+            || routes.video.is_none() || routes.pending_video.is_some()
+        {
             return Err("input requires a local device grant and active video".into());
+        }
+        if let Some(layout) = routes.awaiting_display {
+            let (id, sink) = routes.video.as_ref().unwrap();
+            if !sink.portal_presented() {
+                return Err("waiting for resized display".into());
+            }
+            self.send(json!(["presented", id, layout]))?;
+            routes.awaiting_display = None;
         }
         self.send(event)
     }
@@ -639,15 +653,33 @@ impl Routes {
                     }
                 }
             }
-            b'B' if bytes.len() == 4 => {
+            b'X' if bytes.len() == 5 => {
                 if let Some((id, sink)) = &self.video {
-                    if *id == generation && self.hardware_size.take().is_some() {
-                        // Fence outstanding writes before rebuilding the pipeline.
+                    if *id == generation {
+                        self.layout_pending = true;
+                        self.unmapped = bytes[4] == 0;
+                        self.awaiting_display = Some(u32::from_be_bytes(bytes[..4].try_into().unwrap()));
+                        sink.portal_boundary();
+                    }
+                }
+            }
+            b'B' if bytes.len() == 16 => {
+                if let Some((id, sink)) = &self.video {
+                    if *id == generation {
+                        let [fps, width, height, layout] = std::array::from_fn(|i| {
+                            u32::from_be_bytes(bytes.as_chunks::<4>().0[i])
+                        });
+                        if self.layout_pending && self.awaiting_display != Some(layout) {
+                            return;
+                        }
+                        self.layout_pending = false;
+                        self.hardware_size = None;
+                        self.software_size = Some((width, height));
+                        // Fence outstanding writes after the old worker joined.
                         sink.portal_boundary();
                         self.pending_video = Some(StreamPipelineEvent::Started {
                             stream_id: self.video_id, codec: VideoCodec::H264,
-                            tier: EncoderTier::X264, width: size.0, height: size.1,
-                            fps: u32::from_be_bytes(bytes[..].try_into().unwrap()),
+                            tier: EncoderTier::X264, width, height, fps,
                         });
                     }
                 }
@@ -685,7 +717,7 @@ impl Routes {
                         tier: EncoderTier::Vaapi, width, height, fps,
                     });
                 }
-                let size = self.hardware_size.unwrap_or(size);
+                let size = self.hardware_size.or(self.software_size).unwrap_or(size);
                 if let Some(started) = self.pending_video.take() {
                     sink.push(started);
                 }
@@ -801,14 +833,16 @@ impl VideoStreamProvider for Portal {
         self.send(json!(["video", id, fps, matrix, config.max_fps, bps]))?;
         routes.video_id = config.stream_id;
         routes.hardware_size = None;
+        routes.layout_pending = false;
+        let size = routes.software_size.unwrap_or(self.size);
         // Only report Running once the encoder delivers a packet.
         routes.clipboard = None;
         routes.pending_video = Some(StreamPipelineEvent::Started {
             stream_id: config.stream_id,
             codec: VideoCodec::H264,
             tier: EncoderTier::X264,
-            width: self.size.0,
-            height: self.size.1,
+            width: size.0,
+            height: size.1,
             fps,
         });
         routes.video = Some((id, sink));

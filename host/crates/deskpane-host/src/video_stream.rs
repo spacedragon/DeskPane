@@ -131,6 +131,7 @@ const KEY_SEND_MS: u64 = 410;
 const MAX_FLIGHT: Duration = Duration::from_millis(200);
 /// Longest wait behind an overdue frame. The encoder pauses meanwhile.
 const YIELD: Duration = Duration::from_millis(150);
+pub(crate) const LEGACY_KEY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DELTA: u64 = 1024 * 1024;
 
 /// Timers, thread wake-ups and Wi-Fi jitter do not shrink with the frame
@@ -1418,6 +1419,11 @@ impl VideoSink {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn portal_presented(&self) -> bool {
+        self.gate.lock().unwrap().presented.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn portal_boundary(&self) {
         let mut g = self.gate.lock().unwrap();
         g.retire_input();
@@ -2058,7 +2064,7 @@ impl ActiveVideoStream {
                 let (mut byte_cap, frame_cap) = flight_limits(target_bps, rtt, period, is_key);
                 if is_key && !recovery {
                     // Legacy producers have no compact repair contract.
-                    byte_cap = 2 * 1024 * 1024;
+                    byte_cap = LEGACY_KEY_BYTES;
                 }
                 if recovery && !is_key {
                     byte_cap = delta_window(byte_cap, bytes, software, pace);

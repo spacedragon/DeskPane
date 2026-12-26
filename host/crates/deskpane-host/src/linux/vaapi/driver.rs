@@ -16,6 +16,15 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::{addr_of_mut, null_mut};
 
+pub(super) fn bind_parent() -> Option<()> {
+    let parent = std::env::args().nth(2)?.parse::<libc::pid_t>().ok()?;
+    // SAFETY: scalar arguments only. Check after arming to cover orphaning during exec.
+    unsafe {
+        (libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == 0 && libc::getppid() == parent)
+            .then_some(())
+    }
+}
+
 pub(super) fn receive() -> Option<(Request, OwnedFd)> {
     let mut words = [0u32; 8];
     let mut io = libc::iovec {
@@ -27,9 +36,6 @@ pub(super) fn receive() -> Option<(Request, OwnedFd)> {
     // control buffer holds one cmsghdr and one padded descriptor. recvmsg
     // transfers ownership of the descriptor into this process.
     unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-            return None;
-        }
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut io;
         msg.msg_iovlen = 1;
@@ -415,6 +421,9 @@ impl Device {
             bits_per_second: r.bps,
             target_percentage: 100,
             window_size: 500,
+            max_qp: 51,
+            min_qp: if r.compact { 48 } else { 0 },
+            initial_qp: if r.compact { 51 } else { 0 },
             ..Default::default()
         };
         // SAFETY: same zeroed integer union representation as above.

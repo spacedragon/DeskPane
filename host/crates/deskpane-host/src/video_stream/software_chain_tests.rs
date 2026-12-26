@@ -913,8 +913,11 @@ async fn portal_format_switch_fences_old_video_and_keeps_the_rate_controller() {
     live.push(true, KEY);
     let (first, _) = next(&rig.rx).await.unwrap();
     live.ack(&first);
+    assert!(live.sink.portal_presented());
     live.sink.portal_updates(12, 30);
     live.sink.portal_boundary();
+    live.ack(&first);
+    assert!(!live.sink.portal_presented());
     live.sink.push(StreamPipelineEvent::Started {
         stream_id: 0,
         codec: VideoCodec::H264,
@@ -940,4 +943,7 @@ async fn portal_format_switch_fences_old_video_and_keeps_the_rate_controller() {
     let (next_key, _) = next(&rig.rx).await.unwrap();
     assert!(next_key.is_idr());
     assert_ne!(first.video_epoch(), next_key.video_epoch());
+    assert!(!live.sink.portal_presented());
+    live.ack(&next_key);
+    assert!(live.sink.portal_presented());
 }

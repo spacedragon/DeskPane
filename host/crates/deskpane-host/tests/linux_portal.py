@@ -426,6 +426,8 @@ def check(home):
 
         check_video()
         check_timing()
+        check_congestion()
+        check_resize()
         check_fallback()
         check_encoder_timeout()
     finally:
@@ -571,6 +573,92 @@ def check_video():
         assert ids == [1, 2, 10, 11, 19, 21, 22, 23, 24], ids
 
 
+def check_resize():
+    events = []
+    portal = SimpleNamespace(node=42, size=(1280, 800), canvas_only=False,
+                             notify=lambda op, args: events.append((op, args)),
+                             pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
+    media = module['Media'](portal, False)
+    media.try_hardware = True
+    packets = []
+    media.emit = lambda *args: packets.append(args)
+
+    def send(*args):
+        media.pending.acquire()
+        media.command(json.dumps(args))
+
+    with patch.object(media, 'play'), patch.object(GLib, 'timeout_add'):
+        try:
+            media.video(7, 60, 'bt709')
+            send('key', 'key_a', 1)
+            send('button', 273, 1)
+            media.resize((1920, 1080))
+            send('move', 512, 200)
+            send('button', 272, 1)
+            send('button', 272, 0)
+            send('wheel', 1, 2)
+            send('key', 'key_b', 1)
+            assert sorted(events) == sorted([('button', [273, n]) for n in (0, 1)]
+                                             + [('key', [30, n]) for n in (0, 1)])
+            events.clear()
+            media.resize((1080, 1920))
+            media.video_error(media.worker)
+            assert packets[-1] == (b'B', 7, struct.pack('!IIII', 60, 450, 800, 2))
+            assert media.size == (450, 800)
+            for gen, serial in ((7, 1), (6, 2)):
+                send('presented', gen, serial)
+                send('button', 272, 1)
+            assert not events
+            send('presented', 7, 2)
+            send('move', 512, 200)
+            send('button', 272, 1)
+            assert events == [('move', [512, 200]), ('button', [272, 1])]
+            assert not media.failed
+        finally:
+            media.stop(b'V')
+
+
+def check_congestion():
+    media = module['Media'](None, False)
+    media.generation = 7
+    media.running = True
+    media.fps = media.start_fps = 60
+    media.unsent = module['WINDOW']
+    media.reconfigure_at = 0
+    now = [0.]
+    frames = []
+    opened = []
+
+    def offer(n):
+        buf = SimpleNamespace(pts=n, offset=n)
+        media.offer(SimpleNamespace(get_buffer=lambda: buf), 7)
+
+    def wait(delay=None):
+        assert delay is None
+        for n in range(60):
+            now[0] += 1 / 60
+            offer(len(frames) * 60 + n)
+        media.sent(7)
+
+    def emit(kind, generation, n):
+        if kind != b'S':
+            assert not media.key and media.unsent == module['WINDOW']
+            assert abs(now[0] - len(frames) - 1) < 1e-6
+            frames.append(n)
+            if len(frames) == 20:
+                media.running = False
+
+    media.emit = emit
+    media.open_encoder = lambda fps, matrix: opened.append(fps)
+    media.encode = lambda encoder, sample: (b'V', sample.get_buffer().offset)
+    offer(-1)
+    with patch.object(module['time'], 'monotonic', side_effect=lambda: now[0]), patch.object(
+            media.credit, 'wait', wait):
+        media.encode_loop(7, 'bt709')
+    assert not media.failed and opened == [60]
+    assert frames == list(range(59, 1200, 60))
+
+
 def check_fallback():
     # No display or GPU. Drive the real state transitions for failed open,
     # failed trial and loss after startup. Keep the original grant and credit.
@@ -599,7 +687,7 @@ def check_fallback():
                 assert media.portal is portal and media.running and not media.hardware
                 assert media.unsent == int(started)
                 assert not worker.is_alive() and media.fps == 120 and media.generation == 7
-                assert packets == [(b'B', 7, struct.pack('!I', 120))]
+                assert packets == [(b'B', 7, struct.pack('!IIII', 120, 1280, 720, 0))]
                 replacement = media.worker
                 media.video_error(worker)
                 media.check_first(worker)
