@@ -3104,10 +3104,170 @@ message!(language_save_failed,
     "Couldn’t save the language setting",
     "无法保存语言设置",
     "無法儲存語言設定");
-message!(terminal_only_host,
-    "Terminal access only. Desktop sharing requires the Host CLI.",
-    "仅提供终端。请通过主机的命令行界面共享桌面。",
-    "僅提供終端機。請透過主機的命令列介面分享桌面。");
+message!(linux_host_detail,
+    "Runs with your user rights · Stops when you quit DeskPane",
+    "以当前用户权限运行 · 退出 DeskPane 即停止",
+    "以目前使用者權限執行 · 結束 DeskPane 即停止");
+message!(system_sharing,
+    "System sharing",
+    "系统共享",
+    "系統分享");
+message!(system_sharing_set_up,
+    "Set up",
+    "设置",
+    "設定");
+message!(system_sharing_set_up_again,
+    "Set up again",
+    "重新设置",
+    "重新設定");
+message!(system_sharing_checking,
+    "Checking…",
+    "正在检查…",
+    "正在檢查…");
+message!(system_sharing_busy,
+    "Setting up system sharing…",
+    "正在设置系统共享…",
+    "正在設定系統分享…");
+message!(system_sharing_missing_status,
+    "Not set up",
+    "未设置",
+    "未設定");
+message!(system_sharing_done_status,
+    "Set up",
+    "已设置",
+    "已設定");
+message!(system_sharing_unsupported_status,
+    "Not supported",
+    "不支持",
+    "不支援");
+message!(system_sharing_missing_detail,
+    "Allow paired devices to see and control all screens without another prompt. This applies to all DeskPane profiles in this KDE account.",
+    "允许已配对设备直接查看和控制所有屏幕，不再弹窗确认。此 KDE 账户的所有 DeskPane 配置共用授权。",
+    "允許已配對裝置直接檢視和控制所有螢幕，不再彈出視窗確認。此 KDE 帳號的所有 DeskPane 設定共用授權。");
+message!(system_sharing_done_detail,
+    "Paired devices can see and control this desktop, including all screens. Reconnect if the display layout changes.",
+    "已配对设备可直接查看和控制桌面，包括所有屏幕。显示布局变化后请重新连接。",
+    "已配對裝置可直接檢視和控制桌面，包括所有螢幕。顯示配置變更後請重新連線。");
+message!(sharing_revoke,
+    "Revoke access",
+    "撤销授权",
+    "撤銷授權");
+message!(sharing_retry_revoke,
+    "Retry revocation",
+    "重试撤销",
+    "重試撤銷");
+message!(sharing_incomplete,
+    "Sharing setup was interrupted or KDE could not confirm revocation. Revoke access or set up System sharing again on the Linux computer.",
+    "设置中断或 KDE 未确认撤销。请在 Linux 电脑上撤销授权或重新设置系统共享。",
+    "設定中斷或 KDE 未確認撤銷。請在 Linux 電腦上撤銷授權或重新設定系統分享。");
+message!(sharing_busy_elsewhere,
+    "Another DeskPane instance is using the sharing settings. Try again shortly.",
+    "另一个 DeskPane 正在使用共享设置，请稍后重试。",
+    "另一個 DeskPane 正在使用分享設定，請稍後再試。");
+message!(sharing_identity_error,
+    "KDE could not identify DeskPane. Set up System sharing again on the Linux computer.",
+    "KDE 无法识别 DeskPane，请在 Linux 电脑上重新设置系统共享。",
+    "KDE 無法識別 DeskPane，請在 Linux 電腦上重新設定系統分享。");
+message!(sharing_portal_error,
+    "The KDE portal is unavailable. Check xdg-desktop-portal and its KDE backend on the Linux computer, then retry setup.",
+    "KDE 门户不可用，请在 Linux 电脑上检查 xdg-desktop-portal 和 KDE 后端，然后重试设置。",
+    "KDE 入口無法使用，請在 Linux 電腦上檢查 xdg-desktop-portal 和 KDE 後端，然後重試設定。");
+message!(sharing_timeout,
+    "The KDE portal timed out. Retry System sharing setup on the Linux computer.",
+    "KDE 门户响应超时，请在 Linux 电脑上重试系统共享设置。",
+    "KDE 入口回應逾時，請在 Linux 電腦上重試系統分享設定。");
+message!(sharing_no_frame,
+    "No desktop frame arrived. Check PipeWire on the Linux computer and set up System sharing again.",
+    "没有收到桌面画面。请在 Linux 电脑上检查 PipeWire 并重新设置系统共享。",
+    "沒有收到桌面畫面。請在 Linux 電腦上檢查 PipeWire 並重新設定系統分享。");
+message!(system_sharing_wanted,
+    "A paired device tried to open this desktop. Set up system sharing so it can connect.",
+    "有已配对设备尝试打开此桌面，请先设置系统共享。",
+    "有已配對裝置嘗試開啟此桌面，請先設定系統分享。");
+message!(system_sharing_last_failed,
+    "The last attempt to share the desktop failed. Set up system sharing again to fix it.",
+    "上次共享桌面失败，请重新设置系统共享。",
+    "上次分享桌面失敗，請重新設定系統分享。");
+message!(sharing_without_network_video,
+    "Network video is unavailable right now, so the desktop cannot be shared.",
+    "当前网络视频不可用，无法共享桌面。",
+    "目前網路視訊不可用，無法分享桌面。");
+message!(sharing_gaming_mode,
+    "The desktop cannot be shared in Gaming Mode. Switch to Desktop Mode and start DeskPane there.",
+    "游戏模式下不能共享桌面。请切换到桌面模式，并在那里启动 DeskPane。",
+    "遊戲模式下無法分享桌面。請切換到桌面模式，並在那裡啟動 DeskPane。");
+message!(sharing_x11,
+    "The desktop cannot be shared in an X11 session. Sign in to a KDE Plasma session on Wayland.",
+    "X11 会话不能共享桌面。请登录 KDE Plasma 的 Wayland 会话。",
+    "X11 工作階段無法分享桌面。請登入 KDE Plasma 的 Wayland 工作階段。");
+message!(sharing_other_desktop,
+    "The desktop can only be shared from a KDE Plasma session on Wayland.",
+    "只有 KDE Plasma 的 Wayland 会话可以共享桌面。",
+    "只有 KDE Plasma 的 Wayland 工作階段可以分享桌面。");
+message!(sharing_root,
+    "The desktop cannot be shared as root. Start DeskPane as an ordinary user.",
+    "不能以 root 身份共享桌面。请以普通用户启动 DeskPane。",
+    "無法以 root 身分分享桌面。請以一般使用者啟動 DeskPane。");
+message!(earlier_pairings(names: Display, dir: Display),
+    "Paired with an earlier version and not known here: {names}. Pair them again to use them. Their old records in {dir} were not changed.",
+    "以下设备是与旧版本配对的，这里没有它们的记录：{names}。需要重新配对才能使用。{dir} 中的旧记录没有改动。",
+    "以下裝置是與舊版本配對的，這裡沒有它們的記錄：{names}。需要重新配對才能使用。{dir} 中的舊記錄沒有變更。");
+message!(sharing_terminals_work,
+    "Terminals and file transfer still work.",
+    "终端和文件传输仍可使用。",
+    "終端機和檔案傳輸仍可使用。");
+message!(desktop_needs_connection_code,
+    "Pair again with a connection code to share the desktop",
+    "用连接码重新配对后才能共享桌面",
+    "使用連線碼重新配對後才能分享桌面");
+message!(another_host_runs,
+    "Another DeskPane Host is already running on this computer. Quit it first.",
+    "本机已有另一个 DeskPane 主机在运行，请先退出它。",
+    "本機已有另一個 DeskPane 主機在執行，請先結束它。");
+message!(pairings_unreadable(dir: Display, error: Display),
+    "The pairings in {dir} cannot be read, so remote access was not started: {error}",
+    "无法读取 {dir} 中的配对记录，因此没有开启本机被控：{error}",
+    "無法讀取 {dir} 中的配對記錄，因此沒有開啟本機受控：{error}");
+message!(kde_permission_failed,
+    "KDE did not confirm the change. Try again.",
+    "KDE 没有确认这项更改，请重试。",
+    "KDE 沒有確認這項變更，請再試一次。");
+message!(kde_entry_refused(file: Display),
+    "KDE does not recognize DeskPane, so it cannot be told to always allow sharing. Rename or remove {file}, then turn remote access off and on again.",
+    "KDE 无法识别 DeskPane，因此不能设置始终允许。请重命名或删除 {file}，然后停止本机被控并重新开启。",
+    "KDE 無法識別 DeskPane，因此不能設定一律允許。請重新命名或刪除 {file}，然後停止本機受控並重新開啟。");
+message!(kde_entry_missing(file: Display),
+    "KDE does not recognize DeskPane, because {file} could not be created. Allow DeskPane to write there, then turn remote access off and on again.",
+    "无法创建 {file}，因此 KDE 不能识别 DeskPane。请允许 DeskPane 写入该位置，然后停止本机被控并重新开启。",
+    "無法建立 {file}，因此 KDE 不能識別 DeskPane。請允許 DeskPane 寫入該位置，然後停止本機受控並重新開啟。");
+message!(sharing_components,
+    "The screen could not be captured. Install Python GObject, the GStreamer PipeWire plugin and FFmpeg.",
+    "无法采集屏幕。请安装 Python GObject、GStreamer 的 PipeWire 插件和 FFmpeg。",
+    "無法擷取螢幕。請安裝 Python GObject、GStreamer 的 PipeWire 外掛程式和 FFmpeg。");
+message!(sharing_setup_failed,
+    "The desktop could not be shared. Try again.",
+    "无法共享桌面，请重试。",
+    "無法分享桌面，請再試一次。");
+message!(sharing_old_portal,
+    "The desktop portal of this system is too old for system sharing. Update the system.",
+    "本机的桌面门户版本过旧，不支持系统共享。请更新系统。",
+    "本機的桌面入口版本過舊，不支援系統分享。請更新系統。");
+message!(system_sharing_required,
+    "Set up “System sharing” on the Linux computer first. It is under “Remote access” in DeskPane there",
+    "需要先在这台 Linux 电脑的“本机被控”里设置“系统共享”",
+    "需要先在這台 Linux 電腦的「本機受控」裡設定「系統分享」");
+message!(system_sharing_failed,
+    "The Linux desktop could not be shared. Set up “System sharing” again under “Remote access” there",
+    "无法共享这台 Linux 电脑的桌面，请在它的“本机被控”里重新设置“系统共享”",
+    "無法分享這台 Linux 電腦的桌面，請在它的「本機受控」裡重新設定「系統分享」");
+message!(system_sharing_unsupported,
+    "This Linux desktop cannot be shared. It needs KDE Plasma on Wayland. Terminals and files still work",
+    "这台 Linux 电脑的当前桌面不支持共享，需要 KDE Plasma 的 Wayland 会话。终端和文件仍可使用",
+    "這台 Linux 電腦的目前桌面不支援分享，需要 KDE Plasma 的 Wayland 工作階段。終端機和檔案仍可使用");
+message!(system_sharing_connection_code,
+    "This device was paired by address, which cannot show a Linux desktop. Unpair it and pair again with a connection code",
+    "这台设备是用地址配对的，不能查看 Linux 桌面。请取消配对，再用连接码重新配对",
+    "這台裝置是用位址配對的，無法檢視 Linux 桌面。請取消配對，再用連線碼重新配對");
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",
@@ -3161,9 +3321,9 @@ message!(invalid_token,
     "配对已失效或已删除，请重新配对",
     "配對已失效或已刪除，請重新配對");
 message!(only_terminals,
-    "This Host only accepts terminals",
-    "此主机仅允许终端连接",
-    "此主機僅允許終端機連線");
+    "This Host only accepts terminals. Update DeskPane on that computer and set up “System sharing” under “Remote access”",
+    "此主机仅允许终端连接。请更新对方电脑上的 DeskPane，并在“本机被控”里设置“系统共享”",
+    "此主機僅允許終端機連線。請更新對方電腦上的 DeskPane，並在「本機受控」裡設定「系統分享」");
 message!(control_busy,
     "Another device has control",
     "其他设备正在控制",

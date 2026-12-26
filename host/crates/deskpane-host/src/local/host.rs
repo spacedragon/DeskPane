@@ -109,6 +109,14 @@ pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
     Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
 }
 
+/// Inspect a second identity without writing a lock or creating files there.
+/// Only the selected Host uses the locked reads above.
+#[cfg(target_os = "linux")]
+pub fn earlier_devices(dir: &Path) -> Result<Vec<Device>> {
+    let state = HostStore::inspect(dir).map_err(io::Error::other)?;
+    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
+}
+
 /// Revokes a paired device directly in `dir` while no foreground Host is
 /// running, without opening any listening socket.
 pub fn revoke_offline(dir: &Path, client_id: &str) -> Result<bool> {
@@ -248,6 +256,14 @@ impl LocalHost {
                     return Err(denied());
                 }
             }
+            #[cfg(target_os = "linux")]
+            Request::SetUpSharing {} => {
+                rt.clone().set_up_system_sharing().await.map_err(io::Error::other)?
+            }
+            #[cfg(target_os = "linux")]
+            Request::RevokeSharing {} => {
+                rt.clone().change_sharing(false).await.map_err(io::Error::other)?
+            }
             Request::Status {} | Request::TrayStatus {} => (),
             _ => return Err(denied()),
         }
@@ -313,6 +329,10 @@ impl LocalHost {
             terminals: rt.terminals.running_count(),
             file_transfers: rt.file_transfers.active_count(),
             devices,
+            #[cfg(target_os = "linux")]
+            system_sharing: rt.sharing_status(),
+            #[cfg(not(target_os = "linux"))]
+            system_sharing: None,
         })
     }
 

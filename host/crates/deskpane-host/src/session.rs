@@ -612,7 +612,6 @@ pub struct HostRuntime {
     pub desktop: Arc<dyn DesktopBackend>,
     pub active_pairing: Mutex<Option<ActivePairingWindow>>,
     pub auto_approve_pairing: bool,
-    pub terminal_only: bool,
     /// Permanent revocation independent of the pause/resume service switch.
     pub panel_closed: Option<tokio::sync::watch::Receiver<bool>>,
     pub approval_tx: Option<mpsc::Sender<PendingPairingApproval>>,
@@ -643,6 +642,9 @@ pub struct HostRuntime {
     pub(crate) linux_share: Option<Arc<crate::linux::Portal>>,
     #[cfg(target_os = "linux")]
     pub(crate) on_demand: Option<crate::linux::OnDemand>,
+    /// Only in the application.
+    #[cfg(target_os = "linux")]
+    pub(crate) system_sharing: Option<Arc<crate::linux::Sharing>>,
     #[cfg(target_os = "linux")]
     pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,
@@ -674,7 +676,6 @@ impl HostRuntime {
             lan_prompts: Default::default(),
             lan_slot: tokio::sync::Semaphore::new(1),
             auto_approve_pairing,
-            terminal_only: false,
             panel_closed: None,
             approval_tx,
             active_session_client_id: Mutex::new(None),
@@ -701,6 +702,8 @@ impl HostRuntime {
             linux_share: None,
             #[cfg(target_os = "linux")]
             on_demand: None,
+            #[cfg(target_os = "linux")]
+            system_sharing: None,
             #[cfg(target_os = "linux")]
             pairing_lock: None,
             terminals: crate::terminal::TerminalRegistry::new(Duration::from_millis(
@@ -1039,7 +1042,7 @@ impl HostRuntime {
 
     pub(crate) fn clipboard_policy(&self, state: &HostState, _client_id: &str) -> u64 {
         #[cfg(target_os = "linux")]
-        if self.linux_share.is_some() || self.on_demand.is_some() {
+        if self.shares_through_portal() {
             return state.portal_clipboard_policy(_client_id);
         }
         if state.clipboard_blocked || self.service_clipboard.as_ref().is_some_and(|b| !b.allowed()) {
@@ -1093,7 +1096,7 @@ impl HostRuntime {
 }
 
 /// Whether the credential of this connection is still the paired one.
-fn paired<'a>(
+pub(crate) fn paired<'a>(
     state: &'a mut HostState,
     hello: &deskpane_protocol::Hello,
 ) -> Option<&'a mut PairedClient> {
@@ -1776,13 +1779,21 @@ async fn handle_control_session<S>(
         return;
     }
 
-    if runtime.terminal_only {
-        let _ = write_message(stream, &WireMessage::v1(MessageBody::Error(ErrorMessage {
+    // The client has to learn what to do about it, also an earlier version.
+    #[cfg(target_os = "linux")]
+    let sharing_refused = |id| {
+        WireMessage::v1(MessageBody::Error(ErrorMessage {
             code: ErrorCode::Unauthorized,
-            message: diagnostic("deskpane:only_terminals"),
+            message: deskpane_i18n::plain_diagnostic(id).into(),
             fatal: true,
-        }))).await;
-        return;
+        }))
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(sharing) = &runtime.system_sharing {
+        if let Some(reason) = sharing.refusal(&hello, iroh_conn.is_some()) {
+            let _ = write_message(stream, &sharing_refused(reason)).await;
+            return;
+        }
     }
 
     // Local portal policy is scoped to one paired iroh identity.
@@ -1919,11 +1930,23 @@ async fn handle_control_session<S>(
         runtime.audio_stream_provider.clone(),
     );
     #[cfg(target_os = "linux")]
-    let (providers, linux_share) = if let Some(policy) = &runtime.on_demand {
+    let (providers, linux_share) = if runtime.on_demand.is_some() || runtime.system_sharing.is_some() {
         // No pipelining before Welcome. EOF cancels even an open consent
         // dialog. A sparse Ping keeps QUIC alive during human interaction.
         use tokio::io::AsyncReadExt;
-        let pending = policy.request(&runtime, &hello);
+        let pending = async {
+            match (&runtime.system_sharing, &runtime.on_demand) {
+                (Some(sharing), _) => sharing.request(&runtime, &hello).await.map_err(sharing_refused),
+                (_, Some(policy)) => policy.request(&runtime, &hello).await.map_err(|_| {
+                    WireMessage::v1(MessageBody::Error(ErrorMessage {
+                        code: ErrorCode::Unauthorized,
+                        message: diagnostic("deskpane:kde_denied"),
+                        fatal: true,
+                    }))
+                }),
+                _ => unreachable!(),
+            }
+        };
         tokio::pin!(pending);
         let mut heartbeat = tokio::time::interval(Duration::from_secs(3));
         heartbeat.tick().await;
@@ -1938,17 +1961,12 @@ async fn handle_control_session<S>(
                 }
             }
         };
-        let Ok(portal) = result else {
-            let _ = write_message(
-                stream,
-                &WireMessage::v1(MessageBody::Error(ErrorMessage {
-                    code: ErrorCode::Unauthorized,
-                    message: diagnostic("deskpane:kde_denied"),
-                    fatal: true,
-                })),
-            )
-            .await;
-            return;
+        let portal = match result {
+            Ok(portal) => portal,
+            Err(refusal) => {
+                let _ = write_message(stream, &refusal).await;
+                return;
+            }
         };
         slot_guard.desktop = portal.clone();
         let video = Some(portal.clone() as Arc<dyn VideoStreamProvider>);

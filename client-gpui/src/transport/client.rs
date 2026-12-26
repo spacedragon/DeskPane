@@ -36,16 +36,16 @@ mod permit;
 use permit::{Left, Permit, WhilePermitted};
 pub use images::{ImageAccess, ImageGrant, ImageJob, ImageProblem, ReadyImage};
 
-// Only explicit QUIC desktop requests can wait on KDE consent. Bound both
+// A QUIC desktop can also be reopening an authorized Linux portal. Bound both
 // the silence between messages and the entire exchange.
 async fn desktop_reply(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
-    explicit_iroh: bool,
+    over_iroh: bool,
 ) -> Result<Result<Option<WireMessage>, deskpane_protocol::FrameError>, tokio::time::error::Elapsed> {
     tokio::time::timeout(Duration::from_secs(95), async {
         loop {
             let reply = tokio::time::timeout(Duration::from_secs(6), read_message(reader)).await?;
-            if explicit_iroh
+            if over_iroh
                 && let Ok(Some(msg)) = &reply
                 && matches!(msg.body, MessageBody::Ping(Ping { seq: 0, sent_at_ms: 0 }))
             {
@@ -902,7 +902,7 @@ impl HostSessionClient {
 
             let welcome_res = tokio::select! {
                 _ = cancel_rx.recv() => return,
-                res = desktop_reply(&mut reader, explicit_iroh) => res,
+                res = desktop_reply(&mut reader, transport_kind == TransportKind::Iroh) => res,
             };
             let welcome = match welcome_res {
                 Ok(Ok(Some(msg))) => match msg.body {
@@ -1861,7 +1861,7 @@ pub fn format_display_label(index: usize, disp: &DisplayInfo) -> String {
 }
 
 #[tokio::test]
-async fn only_explicit_desktop_waits_for_consent_heartbeats() {
+async fn only_quic_desktops_wait_for_portal_heartbeats() {
     let pending = WireMessage::v1(MessageBody::Ping(Ping { seq: 0, sent_at_ms: 0 }));
     let denied = WireMessage::v1(MessageBody::Error(deskpane_protocol::ErrorMessage {
         code: deskpane_protocol::ErrorCode::Unauthorized,
@@ -1872,8 +1872,8 @@ async fn only_explicit_desktop_waits_for_consent_heartbeats() {
     for msg in [&pending, &pending, &denied] {
         write_message(&mut bytes, msg).await.unwrap();
     }
-    for (explicit, expected) in [(true, denied), (false, pending)] {
-        let received = desktop_reply(&mut bytes.as_slice(), explicit).await.unwrap().unwrap();
+    for (over_iroh, expected) in [(true, denied), (false, pending)] {
+        let received = desktop_reply(&mut bytes.as_slice(), over_iroh).await.unwrap().unwrap();
         assert_eq!(received, Some(expected));
     }
 }

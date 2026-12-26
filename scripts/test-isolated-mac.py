@@ -199,6 +199,8 @@ CASES = {
     )},
     **{name: ("deskpane_gpui", IMAGES + "media::connection::" + name, 1) for name in (
         "reconnecting_repeats_a_local_close_before_control",
+        "automatic_redial_stops_after_one_refusal_in_an_open_window",
+        "automatic_redial_backs_off_and_stops_after_four_link_failures",
         "a_close_that_could_not_be_saved_survives_a_reconnect",
         "a_close_that_met_a_busy_file_survives_a_reconnect",
         "a_failed_unpair_reads_the_list_again",

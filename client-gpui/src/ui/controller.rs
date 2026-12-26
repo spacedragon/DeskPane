@@ -1851,14 +1851,14 @@ impl AppController {
             self.release_hint_until = None;
         }
 
-        // 4. Optional auto-reconnect (every 4s while an active Control session hit a link error).
-        if self.lifecycle.should_auto_reconnect(self.auto_reconnect) && !self.manual_disconnect {
-            if let Some(last_disc) = self.last_disconnect_at {
-                if last_disc.elapsed() >= Duration::from_secs(4) {
-                    self.last_disconnect_at = Some(Instant::now());
-                    self.retry_desktop(false);
-                }
-            }
+        // 4. Only retry link failures, with a bounded delay between attempts.
+        if !self.manual_disconnect
+            && self.lifecycle.should_auto_reconnect(self.auto_reconnect)
+            && let Some(seconds) = self.lifecycle.retry_delay()
+            && self.last_disconnect_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(seconds))
+        {
+            self.last_disconnect_at = None;
+            self.retry_desktop(false);
         }
     }
 
@@ -2061,6 +2061,12 @@ impl AppController {
                 {
                     tracing::warn!("Could not persist updated Host routes");
                 }
+                adopt_unnamed_host(
+                    &self.pairing_store,
+                    &mut self.store_data,
+                    &host_id,
+                    &welcome.host_name,
+                );
                 if let Err(err) = self.pairing_store.retry_unsaved_off() {
                     tracing::warn!(?err, "the clipboard preference is still not saved");
                 }
@@ -2617,7 +2623,8 @@ impl AppController {
                 if !self.host_client.is_current_session(session_id) => {}
             // If fatal, `Disconnected` is next and offers the retry. Until
             // then nothing here may dial again and miss the cleanup below.
-            HostClientEvent::HostError { message, .. } => {
+            HostClientEvent::HostError { message, fatal, .. } => {
+                self.lifecycle.on_host_error(fatal);
                 self.preview.clear();
                 self.push_notice(NoticeLevel::Error, tr::host_error(&message));
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
@@ -2833,6 +2840,7 @@ impl AppController {
         self.gamepad_task = None;
         self.host_gamepad = false;
         self.manual_disconnect = false;
+        self.lifecycle.begin_dial(explicit);
         self.session_toast = None;
         self.last_connect_error = None;
         self.lifecycle.active_host_id = Some(record.host_id.clone());
@@ -4557,6 +4565,37 @@ pub fn transport_kind_for_host(host: &PairedHostRecord) -> TransportKind {
     TransportKind::infer_from_address(&host.address)
 }
 
+fn adopt_unnamed_host(
+    store: &PairingStore,
+    data: &mut ClientStoreData,
+    host_id: &str,
+    welcome_name: &str,
+) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let replacement = welcome_name.trim();
+    if replacement.is_empty() || replacement == deskpane_host::config::UNNAMED {
+        return;
+    }
+    if !data
+        .hosts
+        .iter()
+        .any(|h| h.host_id == host_id && h.host_name == deskpane_host::config::UNNAMED)
+    {
+        return;
+    }
+    match store.rename_host(host_id, replacement, data) {
+        Ok(updated) => *data = updated,
+        Err(err) => {
+            tracing::warn!(?err, "Could not persist updated Host name");
+            if let Some(host) = data.hosts.iter_mut().find(|h| h.host_id == host_id) {
+                host.host_name = replacement.to_owned();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DesktopAfterUnpair::*, PendingPair, desktop_after_unpair, should_auto_select_network_video};
@@ -4692,5 +4731,41 @@ mod tests {
             0,
             false
         ));
+    }
+
+    #[test]
+    fn unnamed_saved_host_is_replaced_by_computer_name_on_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::PairingStore::new(dir.path().join("pairings.json"));
+        let mut data = store.load();
+        let make = |id: &str, name: &str| super::PairedHostRecord {
+            host_id: id.into(),
+            host_name: name.into(),
+            address: "192.0.2.1".into(),
+            port: 39450,
+            cert_fingerprint: "aa".repeat(32),
+            auth_token: "tok".into(),
+            selected_display_id: None,
+            clipboard_enabled: false,
+        };
+        data = store.upsert_host(make("h1", deskpane_host::config::UNNAMED), &data).unwrap();
+        data = store.upsert_host(make("h2", "My Custom Box"), &data).unwrap();
+
+        super::adopt_unnamed_host(&store, &mut data, "h1", "  workstation  ");
+        super::adopt_unnamed_host(&store, &mut data, "h2", "OtherName");
+        assert_eq!(
+            data.hosts.iter().find(|h| h.host_id == "h1").unwrap().host_name,
+            if cfg!(target_os = "linux") { "workstation" } else { deskpane_host::config::UNNAMED }
+        );
+        assert_eq!(
+            data.hosts.iter().find(|h| h.host_id == "h2").unwrap().host_name,
+            "My Custom Box"
+        );
+        // Persisted to disk.
+        let reloaded = store.load();
+        assert_eq!(
+            reloaded.hosts.iter().find(|h| h.host_id == "h1").unwrap().host_name,
+            if cfg!(target_os = "linux") { "workstation" } else { deskpane_host::config::UNNAMED }
+        );
     }
 }

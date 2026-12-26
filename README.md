@@ -74,7 +74,7 @@ cargo check --target x86_64-pc-windows-msvc
 
 Run `./deskpane` on a desktop or `./deskpane --host capabilities` without one. The packaged `deskpane-host` link selects the same Host CLI. See the [Linux client guide](docs/linux-client.md) for Wayland, X11, video, audio and input.
 
-The Linux Host runs as an ordinary user and supports headless independent terminals, pairing, TLS, iroh, discovery and reconnect. Experimental KDE Wayland sharing requires a locally selected paired iroh device and portal consent. Audio and input are separate opt-ins. Only synthetic media and a private test portal have been verified. See [Linux Host](docs/linux-host.md) for the build, loopback tests, and SteamOS Desktop Mode limits.
+The Linux Host runs as an ordinary user and supports headless independent terminals, pairing, TLS, iroh, discovery and reconnect. On KDE Plasma (Wayland), open **Remote access → System sharing** in `./deskpane` and click **Set up** once for this computer so paired devices can view and control the desktop without repeated prompts (audio and clipboard sync are not yet enabled in app mode; CLI opt-ins remain available). See [Linux Host](docs/linux-host.md) for the build, loopback tests, and SteamOS Desktop Mode limits.
 
 ```bash
 cd host

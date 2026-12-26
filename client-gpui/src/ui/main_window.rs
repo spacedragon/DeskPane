@@ -801,8 +801,9 @@ impl MainWindowView {
             missing
         } else if selected_host.is_none() {
             tr::pair_for_desktop().to_string()
-        } else if last_error.is_some() && !host_link.is_connected() && !host_link.is_connecting() {
-            tr::check_online().to_string()
+        } else if let Some(reason) = &last_error
+            && !host_link.is_connected() && !host_link.is_connecting() {
+            reason.clone()
         } else if network_selected && !network_active {
             format!("{display_label} · {source}")
         } else if let VideoSignal::Signal {
@@ -1023,7 +1024,7 @@ impl MainWindowView {
                                                 div()
                                                     .text_size(px(13.0))
                                                     .text_color(rgb(0xD4D4D8))
-                                                    .px(px(18.)).max_w_full().truncate().child(video_spec_line),
+                                                    .px(px(18.)).max_w_full().child(video_spec_line),
                                             ),
                                     ),
                             )
@@ -1169,19 +1170,20 @@ impl MainWindowView {
                         .text_size(px(12.0))
                         .text_color(rgb(tokens::DANGER_FG))
                         .flex()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
                                 .child(tr::last_failure(&err_msg)),
                         )
                         .child(
                             div()
                                 .id("btn-dismiss-last-connect-err")
+                                .flex_shrink_0()
+                                .pt(px(2.0))
                                 .cursor_pointer()
                                 .text_color(rgb(tokens::DANGER_FG))
                                 .on_click(cx.listener(|this, _, _, cx| {

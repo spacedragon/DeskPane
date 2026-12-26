@@ -745,9 +745,9 @@ pub(crate) mod tests {
         let policy = state.portal_clipboard_policy("two");
         let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let route = |controls: &mut DesktopControls, state: &HostState| {
-            Some(live.clone()).filter(|_| {
-                controls.keep_route(state.portal_clipboard_policy("two"), policy)
-            })
+            controls
+                .keep_route(state.portal_clipboard_policy("two"), policy)
+                .then(|| live.clone())
         };
         let old = route(&mut controls, &state).unwrap();
         let a = Credential::of(&state, "one").unwrap();

@@ -733,6 +733,7 @@ async fn connect_bus(
         // `BitFlags::<RequestNameFlags>::default()` in zbus 5 sets all flags
         // including `DoNotQueue`. Use XOR to obtain an empty flag set so an
         // updated launch actually queues for the name without adding a crate.
+        #[expect(clippy::eq_op, reason = "XOR clears every flag so an updated instance can queue")]
         let flags = if queue_instance {
             RequestNameFlags::DoNotQueue ^ RequestNameFlags::DoNotQueue
         } else {
