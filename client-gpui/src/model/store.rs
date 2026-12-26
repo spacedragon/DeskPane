@@ -732,6 +732,8 @@ pub struct DevicePreferences {
     pub audio_quality: NetworkAudioQuality,
     pub hide_cursor: bool,
     pub forward_shortcuts: bool,
+    /// Pass on a gamepad connected to this computer while controlling.
+    pub gamepad: bool,
     pub relative_mouse: bool,
     pub auto_reconnect: bool,
     pub original_scale: bool,
@@ -754,6 +756,7 @@ impl Default for DevicePreferences {
             audio_quality: NetworkAudioQuality::Auto,
             hide_cursor: true,
             forward_shortcuts: true,
+            gamepad: true,
             relative_mouse: false,
             auto_reconnect: false,
             original_scale: false,
@@ -1001,17 +1004,60 @@ fn retired_auto_replace_never_disables_a_monitor_by_default() {
 }
 
 #[test]
-fn malformed_preferences_survive_automatic_saves() {
+fn corrupt_preferences_are_backed_up_once_and_edits_survive_restart() {
+    use crate::model::frame_rate::FrameRate;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("client_prefs.json");
+    let store = ClientPrefsStore::new(file.clone());
+    let broken: &[&[u8]] = &[br#"{"language":"en","frameRateCaps":{"h":{"custom":1e400}}}"#, b"{", &[0xff, 0]];
+    for raw in broken {
+        fs::write(&file, raw).unwrap();
+        assert_eq!(store.read_language(), "");
+        assert_eq!(fs::read(&file).unwrap(), *raw);
+        let mut prefs = store.load();
+        assert!(store.take_recovery_notice());
+        assert!(!store.take_recovery_notice());
+        prefs.set_frame_rate("h", FrameRate::Custom(75));
+        store.save(&prefs).unwrap();
+        let restarted = ClientPrefsStore::new(file.clone());
+        assert_eq!(restarted.load().frame_rate("h"), FrameRate::Custom(75));
+        assert!(!restarted.take_recovery_notice());
+    }
+    let backups: Vec<_> = fs::read_dir(dir.path()).unwrap()
+        .map(|entry| entry.unwrap().path()).filter(|p| p != &file)
+        .map(|p| fs::read(p).unwrap()).collect();
+    assert_eq!(backups.len(), broken.len());
+    assert!(broken.iter().all(|raw| backups.iter().any(|bytes| bytes == raw)));
+}
+
+#[test]
+fn temporary_read_error_retries_before_edit_and_preserves_unrelated_preferences() {
+    use crate::model::frame_rate::FrameRate;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prefs.json");
+    fs::create_dir(&file).unwrap(); // A directory fails even with elevated privileges.
+    let store = ClientPrefsStore::new(file.clone());
+    let mut prefs = store.load();
+    assert!(store.save(&prefs).is_err());
+    assert!(store.save_language(&mut prefs, "en").is_err());
+    assert!(file.is_dir());
+    fs::remove_dir(&file).unwrap();
+    fs::write(&file, r#"{"language":"zh-Hant","frameRates":{"k":"double"},"skipUpdateCheck":true}"#).unwrap();
+    store.update(&mut prefs, |p| p.set_frame_rate("h", FrameRate::Custom(75))).unwrap();
+    assert_eq!(prefs.language, "zh-Hant");
+    assert!(prefs.skip_update_check);
+    assert_eq!(prefs.frame_rate("k"), FrameRate::Double);
+    assert_eq!(prefs.frame_rate("h"), FrameRate::Custom(75));
+    assert_eq!(store.load(), prefs);
+    assert!(!store.take_recovery_notice());
+}
+
+#[test]
+fn invalid_cap_entries_do_not_reset_other_settings() {
     use crate::model::frame_rate::FrameRate;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("prefs.json");
     let store = ClientPrefsStore::new(file.clone());
-    for raw in [r#"{"language":"en","frameRateCaps":{"h":{"custom":1e400}}}"#, "{"] {
-        fs::write(&file, raw).unwrap();
-        let prefs = store.load();
-        assert!(store.save(&prefs).is_err());
-        assert_eq!(fs::read_to_string(&file).unwrap(), raw);
-    }
     for (number, expected) in [("14", FrameRate::Custom(15)), ("481", FrameRate::Custom(480)),
         ("75", FrameRate::Custom(75)), ("-1", FrameRate::Double), ("65536", FrameRate::Double),
         ("true", FrameRate::Double), ("1.4", FrameRate::Double)] {
@@ -1411,12 +1457,13 @@ impl ClientPrefsData {
 
 pub struct ClientPrefsStore {
     file_path: PathBuf,
-    read_failed: std::sync::atomic::AtomicBool,
+    read_failed: std::cell::Cell<bool>,
+    recovered: std::cell::Cell<bool>,
 }
 
 impl ClientPrefsStore {
     pub fn new(file_path: PathBuf) -> Self {
-        Self { file_path, read_failed: false.into() }
+        Self { file_path, read_failed: false.into(), recovered: false.into() }
     }
 
     pub fn default_path() -> PathBuf {
@@ -1427,22 +1474,65 @@ impl ClientPrefsStore {
         Self::new(Self::default_path())
     }
 
-    pub fn load(&self) -> ClientPrefsData {
-        use std::io::{Error, ErrorKind};
-        let result = match fs::read(&self.file_path) {
-            Ok(bytes) => serde_json::from_slice::<ClientPrefsData>(&bytes)
-                .map_err(|e| Error::new(ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(ClientPrefsData::default()),
-            Err(e) => Err(e),
+    /// Startup reads the language before the controller can show recovery notices.
+    pub fn read_language(&self) -> String {
+        fs::read(&self.file_path).ok()
+            .and_then(|bytes| serde_json::from_slice::<ClientPrefsData>(&bytes).ok())
+            .map(|prefs| prefs.language)
+            .unwrap_or_default()
+    }
+
+    fn read_or_recover(&self) -> std::io::Result<ClientPrefsData> {
+        use std::io::{ErrorKind, Write};
+        let bytes = match fs::read(&self.file_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ClientPrefsData::default()),
+            Err(e) => return Err(e),
         };
-        // Startup also saves migrated profiles. Never replace unreadable data with defaults.
-        self.read_failed.store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
-        let mut data = result.unwrap_or_else(|error| {
-            tracing::warn!(%error, "client preferences unreadable, disabling saves");
-            ClientPrefsData::default()
-        });
+        let mut data = match serde_json::from_slice::<ClientPrefsData>(&bytes) {
+            Ok(data) => data,
+            Err(error) => {
+                // Keep a unique, byte-for-byte copy before atomically replacing the
+                // original. If any backup step fails, leave the original alone.
+                let parent = self.file_path.parent().unwrap_or(Path::new("."));
+                let mut backup = tempfile::Builder::new()
+                    .prefix("client_prefs.corrupt-").suffix(".json").tempfile_in(parent)?;
+                backup.write_all(&bytes)?;
+                backup.as_file().sync_all()?;
+                backup.keep().map_err(|e| e.error)?;
+                tracing::warn!(%error, "backed up corrupt client preferences");
+                let defaults = ClientPrefsData::default();
+                self.write(&defaults)?;
+                self.recovered.set(true);
+                defaults
+            }
+        };
         data.migrate_virtual_displays();
-        data
+        Ok(data)
+    }
+
+    pub fn load(&self) -> ClientPrefsData {
+        let result = self.read_or_recover();
+        self.read_failed.set(result.is_err());
+        result.unwrap_or_else(|error| {
+            tracing::warn!(%error, "will retry reading client preferences before editing");
+            ClientPrefsData::default()
+        })
+    }
+
+    pub fn take_recovery_notice(&self) -> bool {
+        self.recovered.replace(false)
+    }
+
+    /// Retry before applying the edit, so unrelated fields come from the real
+    /// file, never from the temporary defaults shown while it was unavailable.
+    pub fn retry_read(&self, prefs: &mut ClientPrefsData) -> std::io::Result<bool> {
+        if !self.read_failed.get() {
+            return Ok(false);
+        }
+        *prefs = self.read_or_recover()?;
+        self.read_failed.set(false);
+        Ok(true)
     }
 
     pub fn save_language(&self, prefs: &mut ClientPrefsData, tag: &str) -> std::io::Result<()> {
@@ -1455,6 +1545,7 @@ impl ClientPrefsStore {
         prefs: &mut ClientPrefsData,
         change: impl FnOnce(&mut ClientPrefsData),
     ) -> std::io::Result<()> {
+        self.retry_read(prefs)?;
         let mut next = prefs.clone();
         change(&mut next);
         self.save(&next)?;
@@ -1463,10 +1554,14 @@ impl ClientPrefsStore {
     }
 
     pub fn save(&self, data: &ClientPrefsData) -> std::io::Result<()> {
-        if self.read_failed.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.read_failed.get() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
                 "refusing to overwrite unreadable client preferences"));
         }
+        self.write(data)
+    }
+
+    fn write(&self, data: &ClientPrefsData) -> std::io::Result<()> {
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }

@@ -512,6 +512,7 @@ async fn end_to_end_tls13_pair_connect_and_control_against_real_deskpane_host() 
     let host_fp = identity.fingerprint_sha256.clone();
 
     let state = HostState {
+        pairing_is_trust: true,
         clipboard_blocked: false,
         clipboard_revision: 0,
         #[cfg(target_os = "linux")]
@@ -667,6 +668,7 @@ async fn end_to_end_session_lifecycle_binds_tls_host_link_to_desktop_session() {
     let host_fp = identity.fingerprint_sha256.clone();
 
     let state = HostState {
+        pairing_is_trust: true,
         clipboard_blocked: false,
         clipboard_revision: 0,
         #[cfg(target_os = "linux")]

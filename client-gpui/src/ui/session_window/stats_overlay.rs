@@ -37,6 +37,7 @@ const TEXT_SHADOW: u32 = 0x000000F0;
 pub(super) struct StatsOverlayCache {
     key: Option<(StatsDetail, StatsPosition, tr::Language)>,
     snapshot: Option<StatsSnapshot>,
+    banner_text: Option<(String, f64)>,
     items: Vec<SharedString>,
     #[cfg(target_os = "macos")]
     notch: Option<RectF>,
@@ -87,21 +88,41 @@ impl StatsOverlayCache {
     }
 }
 
-/// Bottom edge, in canvas coordinates, of a session hint the overlay must stay
-/// below: the centered capsule, or the stalled-picture tag in the top left.
-pub(super) fn banner_bottom(
-    position: StatsPosition,
-    detail: StatsDetail,
-    capsule: bool,
-    stalled: bool,
-) -> Option<f64> {
-    let collides = match position {
-        StatsPosition::TopLeft => stalled,
-        // The detailed row spans the window, so it also reaches the corner.
-        StatsPosition::TopCenter => capsule || (stalled && detail == StatsDetail::Detailed),
-        _ => false,
-    };
-    collides.then_some(f64::from(BANNER_TOP + BANNER_HEIGHT))
+pub(super) enum Banner<'a> {
+    Connecting(&'a str),
+    Toast(&'a str, bool),
+}
+
+impl Banner<'_> {
+    fn width(&self, cached: &mut Option<(String, f64)>, window: &Window) -> f64 {
+        let (text, buttons) = match *self {
+            Self::Connecting(text) => (text, 0.),
+            Self::Toast(text, retry) => {
+                let retry = if retry {
+                    30. + text_width(tr::retry(), 12., FontWeight::MEDIUM, window)
+                } else {
+                    0.
+                };
+                (text, 24. + retry) // dismiss icon and gap
+            }
+        };
+        let width = match cached {
+            Some((last, width)) if last == text => *width,
+            _ => {
+                let width = text_width(text, 13., FontWeight::NORMAL, window);
+                *cached = Some((text.to_owned(), width));
+                width
+            }
+        };
+        // top_banner: padding and border, status dot, gap, text and buttons.
+        30. + 7. + 10. + width + buttons
+    }
+}
+
+fn overlaps_banner(rect: RectF, left: f64, width: f64) -> bool {
+    rect.y < f64::from(BANNER_TOP + BANNER_HEIGHT)
+        && rect.y + rect.height > f64::from(BANNER_TOP)
+        && rect.x < left + width && rect.x + rect.width > left
 }
 
 pub(super) struct OverlayRenderArgs<'a> {
@@ -111,7 +132,8 @@ pub(super) struct OverlayRenderArgs<'a> {
     pub canvas_size: SizeF,
     pub titlebar_offset: f64,
     pub is_fullscreen: bool,
-    pub top_banner_bottom: Option<f64>,
+    pub banner: Option<Banner<'a>>,
+    pub stalled: bool,
     pub obstacle: Option<Bounds<Pixels>>,
 }
 
@@ -215,9 +237,9 @@ fn fullscreen_safe_bounds(window: &Window) -> RectF {
     }
 }
 
-fn measure_single_width(line: &str, font_size: f32, window: &Window) -> f32 {
+fn text_width(line: &str, font_size: f32, weight: FontWeight, window: &Window) -> f64 {
     let mut font = window.text_style().font();
-    font.weight = FontWeight::MEDIUM;
+    font.weight = weight;
     let run = TextRun {
         len: line.len(),
         font,
@@ -229,7 +251,7 @@ fn measure_single_width(line: &str, font_size: f32, window: &Window) -> f32 {
         &[run],
         None,
     );
-    f32::from(shaped.width).ceil() + SHADOW_PAD
+    f64::from(shaped.width).ceil()
 }
 
 /// Applies rounded corners and borders only on the inward-facing sides of the overlay.
@@ -273,7 +295,7 @@ pub(super) fn render_overlay(
     let area_input = SafeAreaInput {
         canvas_size: args.canvas_size,
         window_safe_in_canvas: safe_win,
-        top_banner_bottom: args.top_banner_bottom,
+        top_banner_bottom: None,
     };
     let (edge_rect, safe_rect) = safe_overlay_bounds(area_input);
     if safe_rect.width < 16.0 || safe_rect.height < 16.0 {
@@ -305,7 +327,7 @@ pub(super) fn render_overlay(
             };
             if widths[0] + pad > safe_rect.width as f32 {
                 let compact = args.snapshot.minimal_compact_item();
-                compact_width = [measure_single_width(&compact, font_size, window)];
+                compact_width = [text_width(&compact, font_size, FontWeight::MEDIUM, window) as f32 + SHADOW_PAD];
                 compact_item = [compact.into()];
                 widths = &compact_width;
                 items = &compact_item;
@@ -321,7 +343,22 @@ pub(super) fn render_overlay(
     let obstacle = args
         .obstacle
         .map(|b| bounds_to_rect(b, args.titlebar_offset));
-    let placement = place_overlay(safe_rect, initial_size, args.position, obstacle);
+    let mut placement = place_overlay(safe_rect, initial_size, args.position, obstacle);
+    if placement.anchor.is_top() {
+        let rect = placement.rect;
+        let covered = args.banner.is_some_and(|banner| {
+            let width = banner.width(&mut cache.banner_text, window);
+            overlaps_banner(rect, (args.canvas_size.width - width) / 2., width)
+        }) || (args.stalled && overlaps_banner(rect, 16.,
+            24. + text_width(tr::picture_stalled(), 13., FontWeight::NORMAL, window)));
+        if covered {
+            let (_, below) = safe_overlay_bounds(SafeAreaInput {
+                top_banner_bottom: Some(f64::from(BANNER_TOP + BANNER_HEIGHT)),
+                ..area_input
+            });
+            placement = place_overlay(below, initial_size, args.position, obstacle);
+        }
+    }
     let slot = placement.slot;
     if slot.width < 16.0 || slot.height < 16.0 {
         return None;
@@ -522,6 +559,7 @@ mod tests {
         is_fullscreen: bool,
         obstacle: Option<Bounds<Pixels>>,
         capsule: Option<LayoutProbe>,
+        message: &'static str,
         cache: StatsOverlayCache,
         canvas_events: Vec<&'static str>,
     }
@@ -535,6 +573,7 @@ mod tests {
                 is_fullscreen: false,
                 obstacle: None,
                 capsule: None,
+                message: "Remote input paused",
                 cache: Default::default(),
                 canvas_events: Vec::new(),
             }
@@ -555,12 +594,8 @@ mod tests {
                     },
                     titlebar_offset: 0.0,
                     is_fullscreen: self.is_fullscreen,
-                    top_banner_bottom: banner_bottom(
-                        self.position,
-                        self.detail,
-                        self.capsule.is_some(),
-                        false,
-                    ),
+                    banner: self.capsule.as_ref().map(|_| Banner::Toast(self.message, false)),
+                    stalled: false,
                     obstacle: self.obstacle,
                 },
                 &mut self.cache,
@@ -586,7 +621,10 @@ mod tests {
                 .children(overlay)
                 .when_some(self.capsule.as_ref(), |root, capsule| {
                     root.child(top_banner(
-                        div().child(capsule.marker()).child("Remote input paused"),
+                        div().child(capsule.marker())
+                            .child(super::super::status_dot(0, 7.))
+                            .child(self.message)
+                            .child(div().size(px(14.))),
                     ))
                 })
         }
@@ -747,16 +785,29 @@ mod tests {
     }
 
     #[test]
-    fn only_hints_in_the_same_place_move_the_overlay() {
-        use StatsDetail::{Detailed, Normal};
-        use StatsPosition::*;
-        for position in [TopRight, BottomLeft, BottomCenter, BottomRight] {
-            assert_eq!(banner_bottom(position, Detailed, true, true), None);
+    fn top_corners_move_only_when_the_centered_toast_overlaps() {
+        let _language = lock_language();
+        let mut app = TestAppContext::single();
+        let mut probe = open(&mut app, StatsDetail::Detailed, StatsPosition::TopLeft);
+        for width in [800., 1000., 1440.] {
+            probe.1.simulate_resize(size(px(width), px(700.)));
+            for position in [StatsPosition::TopLeft, StatsPosition::TopRight] {
+                for message in ["OK", tr::displays_changed_input_paused()] {
+                    let pill = paint(&mut probe, |s| {
+                        s.position = position;
+                        s.message = message;
+                        s.capsule = Some(Default::default());
+                    });
+                    let toast = probe.0.read_with(probe.1, |s, _| s.capsule.as_ref().unwrap().bounds());
+                    let overlap = pill.left() < toast.right() && pill.right() > toast.left();
+                    assert_eq!(pill.top() > toast.bottom(), overlap, "{message}: {pill:?} {toast:?}");
+                    assert!(!pill.intersects(&toast));
+                    if !overlap {
+                        assert!(near(pill.top(), 0.));
+                    }
+                }
+            }
         }
-        assert_eq!(banner_bottom(TopLeft, Normal, true, false), None);
-        assert_eq!(banner_bottom(TopLeft, Normal, false, true), Some(52.0));
-        assert_eq!(banner_bottom(TopCenter, Normal, false, true), None);
-        assert_eq!(banner_bottom(TopCenter, Detailed, false, true), Some(52.0));
     }
 
     #[test]
@@ -851,7 +902,8 @@ mod tests {
                         },
                         titlebar_offset: 0.0,
                         is_fullscreen: false,
-                        top_banner_bottom: None,
+                        banner: None,
+                        stalled: false,
                         obstacle: None,
                     },
                     &mut self.cache,

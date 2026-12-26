@@ -199,7 +199,8 @@ async fn ticket_pair_save_reconnect_and_control() {
                     assert!(ack.applied);
                     break;
                 }
-                HostClientEvent::RttUpdated { .. } => {}
+                HostClientEvent::RttUpdated { .. }
+                | HostClientEvent::FileClipboardState(..) => {}
                 other => panic!("{other:?}"),
             }
         }

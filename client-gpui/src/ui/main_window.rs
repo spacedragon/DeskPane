@@ -1875,8 +1875,8 @@ impl MainWindowView {
                                         .gap(px(16.))
                                         .child(div().w(px(100.)).child(tr::sync_clipboard()))
                                         .child(setting_hint(
-                                            if ctrl.is_host_connected_for(&host.host_id) && !ctrl.desktop_access.clipboard {
-                                                tr::no_clipboard()
+                                            if let Some(problem) = preferences::clipboard_problem(ctrl, host) {
+                                                problem
                                             } else if ctrl.is_host_connected_for(&host.host_id) {
                                                 tr::sync_text()
                                             } else {
@@ -2056,6 +2056,13 @@ impl MainWindowView {
                                             })),
                                     ),
                             )
+                            .children(ctrl.selected_host().and_then(|host| {
+                                preferences::gamepad_row(&self.controller, host, Surface::Settings, cx)
+                            }).map(|row| {
+                                row.py(px(12.0))
+                                    .border_t_1()
+                                    .border_color(rgb(tokens::BORDER_SUBTLE))
+                            }))
                             .child(
                                 div()
                                     .py(px(12.0))
@@ -2486,14 +2493,29 @@ impl Render for MainWindowView {
             SidebarNav::AppSettings => self.render_app_settings(cx).into_any_element(),
         };
 
-        let content = if let Some(banner) = LocalHostPanel::render_banner(&self.local_host, cx) {
+        let notice = self.controller.read(cx).main_notice;
+        let banner = LocalHostPanel::render_banner(&self.local_host, cx);
+        let content = if banner.is_some() || notice.is_some() {
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(banner)
+                .when_some(notice, |col, text| col.child(
+                    div().flex().items_center().justify_between()
+                        .px(px(14.)).py(px(8.))
+                        .bg(rgb(tokens::WARNING_BG)).text_color(rgb(tokens::WARNING_FG))
+                        .child(text)
+                        .child(Button::new("dismiss-main-notice").small().ghost()
+                            .label(tr::close()).on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.main_notice = None;
+                                    cx.notify();
+                                });
+                            })))
+                ))
+                .children(banner)
                 .child(div().flex_1().min_h_0().flex().child(content))
                 .into_any_element()
         } else {

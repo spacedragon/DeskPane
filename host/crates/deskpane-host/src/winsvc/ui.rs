@@ -18,11 +18,7 @@ const DONE: u32 = WM_APP + 8;
 // 1 and 2 are reserved for IDOK / IDCANCEL by IsDialogMessageW.
 const GENERATE: usize = 13;
 const COLLAPSE: usize = 15;
-const CLIPBOARD: usize = 16;
 const COPY_CODE: usize = 17;
-const TERMINALS: usize = 19;
-/// One menu command per entry of `Snapshot::devices`.
-const DEVICE: usize = 100;
 const COPY: usize = 3;
 const ADDRESS: usize = 4;
 const TOGGLE: usize = 5;
@@ -107,7 +103,7 @@ impl View {
             bottom: self.scale(y + h),
         }
     }
-    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 14] {
+    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 12] {
         let s = self.snapshot.as_ref();
         let can_pair = self.enabled();
         let pending = s.is_some_and(|s| s.pending.is_some());
@@ -141,7 +137,7 @@ impl View {
                 if can_pair {
                     tr::disconnect_pause()
                 } else {
-                    tr::allow_remote_control()
+                    tr::turn_on_remote_access()
                 },
                 self.rect(646, if self.connected() { 132 } else { 110 }, 170, 40),
                 s.is_some(),
@@ -165,16 +161,6 @@ impl View {
                 !self.active() && self.terminals() > 0,
             ),
             (
-                CLIPBOARD,
-                if s.is_some_and(|s| s.clipboard_allowed) {
-                    tr::disable_clipboard()
-                } else {
-                    tr::allow_clipboard()
-                },
-                self.rect(520, 470, 170, 36),
-                s.is_some(),
-            ),
-            (
                 START,
                 match self.status {
                     None => tr::install_start(),
@@ -192,12 +178,6 @@ impl View {
             ),
             (DENY, tr::deny(), self.rect(520, 458, 122, 36), pending),
             (APPROVE, tr::review_request(), self.rect(654, 458, 162, 36), pending),
-            (
-                TERMINALS,
-                tr::terminal_permission(),
-                self.rect(730, 389, 86, 32),
-                s.is_some_and(|s| !s.devices.is_empty()),
-            ),
         ]
     }
 }
@@ -231,11 +211,7 @@ unsafe fn layout(hwnd: HWND, v: &View) {
                     | DISCONNECT_DESKTOP
                     | DISCONNECT_ALL
                     | COLLAPSE
-                    | CLIPBOARD
-                    | TERMINALS
             ))
-            || (matches!(id, CLIPBOARD | TERMINALS)
-                && v.snapshot.as_ref().is_some_and(|s| s.pending.is_some()))
             || (id == TOGGLE && v.snapshot.is_none());
         ShowWindow(b, if hidden { SW_HIDE } else { SW_SHOWNA });
     }
@@ -349,26 +325,6 @@ fn open_application(v: &View) -> bool {
     start().unwrap_or(false)
 }
 
-/// Paired devices, checked when they may open independent terminals.
-unsafe fn device_menu(v: &View) -> HMENU {
-    let menu = CreatePopupMenu();
-    for (i, device) in v.snapshot.iter().flat_map(|s| &s.devices).enumerate() {
-        // Device names come from the peer. "&" would otherwise be an accelerator.
-        let name = format!(
-            "{} · {}",
-            device.name.replace('&', "&&"),
-            device.short_id()
-        );
-        AppendMenuW(
-            menu,
-            if device.terminal { MF_CHECKED } else { 0 },
-            DEVICE + i,
-            wide(name).as_ptr(),
-        );
-    }
-    menu
-}
-
 unsafe fn popup(hwnd: HWND, menu: HMENU, original: &View) {
     let mut pt = zeroed();
     GetCursorPos(&mut pt);
@@ -449,7 +405,7 @@ unsafe fn menu(hwnd: HWND) {
         item(COPY_CODE, tr::copy_code(), 0);
     }
     for (id, name, _, enabled) in v.buttons() {
-        if matches!(id, DENY | APPROVE | COLLAPSE | TERMINALS)
+        if matches!(id, DENY | APPROVE | COLLAPSE)
             || (!enabled
                 && matches!(
                     id,
@@ -465,27 +421,16 @@ unsafe fn menu(hwnd: HWND) {
         item(
             id,
             match id {
-                TOGGLE => tr::allow_remote_control(),
-                CLIPBOARD => tr::allow_clipboard(),
+                TOGGLE => tr::remote_access(),
                 _ => name,
             },
             if !enabled {
                 MF_GRAYED
-            } else if (id == TOGGLE && v.enabled())
-                || (id == CLIPBOARD && v.snapshot.as_ref().is_some_and(|s| s.clipboard_allowed))
-            {
+            } else if id == TOGGLE && v.enabled() {
                 MF_CHECKED
             } else {
                 0
             },
-        );
-    }
-    if v.snapshot.as_ref().is_some_and(|s| !s.devices.is_empty()) {
-        AppendMenuW(
-            menu,
-            MF_POPUP,
-            device_menu(&v) as usize,
-            wide(tr::independent_terminal_access()).as_ptr(),
         );
     }
     item(0, "", MF_SEPARATOR);
@@ -523,26 +468,8 @@ pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
 
 unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
     let v = view();
-    let grant;
     let s = v.snapshot.clone().unwrap_or_default();
     let role = match id {
-        TERMINALS => {
-            popup(hwnd, device_menu(&v), &v);
-            return Ok(());
-        }
-        _ if id >= DEVICE => {
-            let device = s.devices.get(id - DEVICE).ok_or_else(denied)?;
-            if device.terminal {
-                if confirm(&tr::revoke_terminal(&device.name)) {
-                    call(Request::DenyTerminal {
-                        id: device.id.clone(),
-                    })?;
-                }
-                return Ok(());
-            }
-            grant = format!("{ALLOW_TERMINAL}{}", device.id);
-            grant.as_str()
-        }
         OPEN => {
             if open_application(&v) {
                 return Ok(());
@@ -570,12 +497,6 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
-        CLIPBOARD => {
-            call(Request::SetClipboard {
-                allowed: !s.clipboard_allowed,
-            })?;
-            return Ok(());
-        }
         COPY_CODE => return copy(hwnd, s.code.ok_or_else(denied)?),
         COPY => {
             let mut lines = vec![s.code.ok_or_else(denied)?];
@@ -888,25 +809,9 @@ unsafe fn paint(hwnd: HWND) {
         );
     } else {
         block(498, 378, 340, 146, WHITE, BORDER, 24);
-        label(520, 390, 95, 30, tr::access_policy(), 14, INK, 1);
-        label(616, 390, 104, 30, tr::admin_required(), 12, MUTED, 0);
         if v.snapshot.is_some() {
-            label(
-                700,
-                470,
-                120,
-                36,
-                if s.clipboard_active {
-                    tr::syncing()
-                } else if s.clipboard_allowed {
-                    tr::waiting_device()
-                } else {
-                    tr::disabled()
-                },
-                13,
-                MUTED,
-                0,
-            );
+            let area = rect(520, 390, 296, 120);
+            review::paragraph(dc, area, tr::pairing_is_trust(), v.scale(14), INK, false, true);
         } else {
             label(
                 520,

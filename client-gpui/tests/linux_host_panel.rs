@@ -31,10 +31,8 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
     let (record, transport) = pairing::pair(&rt, profile.path(), "visitor", snapshot, |request| {
         host.request(request).unwrap()
     });
-    host.request(Request::AllowTerminal {
-        id: snapshot().devices[0].id.clone(),
-    })
-    .unwrap();
+    // Nothing to allow: the pairing includes terminals.
+    assert!(snapshot().devices[0].terminal);
     let _guard = rt.enter();
     let (term, messages) = TerminalConnection::new(
         record.clone(),

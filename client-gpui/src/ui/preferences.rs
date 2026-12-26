@@ -164,6 +164,119 @@ fn clipboard_switch(surface: Surface, connected: bool, supported: bool, enabled:
         .disabled(blocked || (surface == Surface::Session && !connected))
 }
 
+/// What to say about the clipboard next to its switch, if anything is wrong.
+pub fn clipboard_problem(ctrl: &AppController, host: &PairedHostRecord) -> Option<&'static str> {
+    if !ctrl.is_host_connected_for(&host.host_id) {
+        None
+    } else if !ctrl.desktop_access.clipboard {
+        Some(tr::no_clipboard())
+    } else {
+        ctrl.clipboard_off_on_host().then(tr::clipboard_off_on_host)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GamepadNotice {
+    Hint,
+    NeedsNetworkVideo,
+    RefusedByHost,
+}
+
+fn gamepad_notice(
+    enabled: bool,
+    connected: bool,
+    host_gamepad: bool,
+    network_video_available: bool,
+) -> GamepadNotice {
+    if !enabled || !connected {
+        return GamepadNotice::Hint;
+    }
+    if !network_video_available {
+        return GamepadNotice::NeedsNetworkVideo;
+    }
+    if !host_gamepad {
+        return GamepadNotice::RefusedByHost;
+    }
+    GamepadNotice::Hint
+}
+
+/// The gamepad of this computer, and why this Host does not take it.
+/// Nothing on Linux, where this application does not read gamepads.
+pub fn gamepad_row(
+    controller: &Entity<AppController>,
+    host: &PairedHostRecord,
+    surface: Surface,
+    cx: &App,
+) -> Option<Div> {
+    if cfg!(target_os = "linux") {
+        return None;
+    }
+    let dark = surface == Surface::Session;
+    let ctrl = controller.read(cx);
+    let enabled = ctrl.profile(surface).gamepad;
+    let connected = ctrl.is_host_connected_for(&host.host_id);
+    let capture_card_selected = !ctrl.network_video_active()
+        && (ctrl.active_video_device_id().is_some()
+            || matches!(
+                ctrl.profile(surface).source,
+                crate::model::state::VideoSourcePreference::LocalDevice { .. }
+            ));
+    let notice = gamepad_notice(
+        enabled,
+        connected,
+        ctrl.host_gamepad,
+        ctrl.host_supports_video_stream && !capture_card_selected,
+    );
+    let controller = controller.clone();
+    let warn = notice == GamepadNotice::RefusedByHost;
+    let color = match (warn, dark) {
+        (true, true) => 0xFDE68A,
+        (true, false) => tokens::WARNING_FG,
+        (false, true) => 0xA1A1AA,
+        (false, false) => tokens::MUTED_FG,
+    };
+    let subtitle = match notice {
+        GamepadNotice::Hint => tr::use_gamepad_hint(),
+        GamepadNotice::NeedsNetworkVideo => tr::gamepad_needs_network_video(),
+        GamepadNotice::RefusedByHost => tr::gamepad_refused(),
+    };
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(tr::use_gamepad())
+                    .child(
+                        div()
+                            .text_size(px(if dark { 11. } else { 12. }))
+                            .text_color(rgb(color))
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                Switch::new("use-gamepad")
+                    .accessibility_label(tr::use_gamepad())
+                    .checked(enabled)
+                    .color(rgb(0x3B82F6))
+                    .on_change(move |checked, _, cx| {
+                        let on = *checked;
+                        controller.update(cx, |ctrl, cx| {
+                            ctrl.edit_profile(surface, |p| p.gamepad = on);
+                            cx.notify();
+                        });
+                    }),
+            ),
+    )
+}
+
 fn office_chroma_444_switch(
     surface: Surface,
     state: &crate::model::chroma::ChromaDisplayState,
@@ -683,6 +796,17 @@ mod tests {
     use super::{Surface, clipboard_switch, office_chroma_444_switch, virtual_display_switch};
     use deskpane_protocol::{VirtualDisplayState, VirtualDisplayStatus};
     use gpui_kit::{Context, IntoElement, Modifiers, ParentElement as _, Render, TestAppContext, Window, point, px};
+
+    #[test]
+    fn gamepad_refusal_only_applies_to_an_enabled_network_session() {
+        use super::{GamepadNotice::*, gamepad_notice};
+        assert_eq!(gamepad_notice(false, true, false, true), Hint);
+        assert_eq!(gamepad_notice(true, false, false, true), Hint);
+        assert_eq!(gamepad_notice(false, true, false, false), Hint);
+        assert_eq!(gamepad_notice(true, true, false, false), NeedsNetworkVideo);
+        assert_eq!(gamepad_notice(true, true, false, true), RefusedByHost);
+        assert_eq!(gamepad_notice(true, true, true, true), Hint);
+    }
 
     #[test]
     fn external_inputs_group_cameras_and_cards_but_not_patterns() {

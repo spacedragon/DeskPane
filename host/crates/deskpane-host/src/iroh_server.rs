@@ -6,9 +6,13 @@ use std::{
 };
 
 use deskpane_iroh::{
-    iroh::endpoint::presets, load_secret, mdns, media_transport_config, relay_mode, BindError,
+    iroh::endpoint::presets, load_secret, mdns, relay_mode, BindError,
     BindOpts, Endpoint, EndpointTicket, RelayMode, SecretKey, ALPN, ALPN_V2, DEFAULT_QUIC_PORT,
 };
+#[cfg(not(windows))]
+use deskpane_iroh::media_transport_config;
+#[cfg(windows)]
+use deskpane_iroh::video_sender_transport_config as media_transport_config;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 

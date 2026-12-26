@@ -261,8 +261,7 @@ impl VideoStreamProvider for Encoder {
                 if budget.target_bps() != target {
                     budget.change(now, target);
                 }
-                let (native, ceiling) = rates(&format(fps), tier);
-                quality.set_native(native);
+                let (_, ceiling) = rates(&format(fps), tier);
                 let bps = quality.target(target, ceiling, tier, now);
                 if quality.request(bps, now) {
                     quality.accepted(true);
@@ -271,9 +270,6 @@ impl VideoStreamProvider for Encoder {
                 let explicit = plan != Recovery::Normal;
                 let held = ctrl.hold.load(Ordering::Acquire);
                 let pressure = ctrl.backpressure.load(Ordering::Acquire);
-                if !explicit && !held {
-                    quality.sender_sample(now, pressure);
-                }
                 let skip = held || pressure || budget.blocked(now);
                 if !explicit && !ctrl.hold.load(Ordering::Acquire)
                     && budget.under_pressure(now)
@@ -286,10 +282,16 @@ impl VideoStreamProvider for Encoder {
                 }
                 let natural = (periodic && since_key >= u64::from(fps) * 10) || idr.swap(false, Ordering::AcqRel);
                 sink.push(StreamPipelineEvent::Capture {
-                    acquire: deskpane_media_win::pipeline::AcquireSample { fps: cadence.fps(), ..Default::default() },
+                    acquire: deskpane_media_win::pipeline::AcquireSample {
+                        fps: cadence.fps(),
+                        pressure_skip: pressure && !held && !explicit,
+                        hold_skip: held && !explicit,
+                        budget_skip: budget.blocked(now) && !pressure && !held && !explicit,
+                        ..Default::default()
+                    },
                     polled_at: now,
                     desktop_id: desktop,
-                    idle: skip && !explicit,
+                    idle: false,
                     reused: false,
                     wait_us: 0,
                     convert_us: 0,

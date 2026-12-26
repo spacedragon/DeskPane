@@ -2,12 +2,14 @@
 
 use super::*;
 use crate::{
+    config::{HostState, HostStore},
     iroh_server::{IrohServer, IrohStatus},
     pairing::{Decision, PendingPairingApproval},
     session::{HostAddresses, HostRuntime},
 };
 use std::{
     io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -77,11 +79,57 @@ pub async fn start_iroh(runtime: &Arc<HostRuntime>, port: u16) -> Option<IrohSer
     }
 }
 
-fn label(name: &str) -> String {
+pub(super) fn label(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(48)
         .collect()
+}
+
+fn devices_from_state(state: &HostState, pipe: bool) -> Vec<Device> {
+    // Only service replies cross a bounded pipe. In-process callers must be
+    // able to revoke every saved credential, including legacy TLS identities.
+    state.paired_clients.iter()
+        .filter(|c| !pipe || valid_device_id(&c.client_id))
+        .take(if pipe { MAX_DEVICES } else { usize::MAX })
+        .map(|c| Device {
+            id: c.client_id.clone(),
+            name: label(&c.client_name),
+            gamepad: c.gamepad_enabled,
+            terminal: c.terminal_enabled,
+            file_transfer: c.file_transfer_enabled,
+        })
+        .collect()
+}
+
+/// Paired devices saved in `dir`, read without starting a Host or opening any
+/// listening socket. Missing state returns an empty list without creating an identity.
+pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
+    let state = HostStore::read_if_present(dir).map_err(io::Error::other)?;
+    Ok(state.map(|s| devices_from_state(&s, false)).unwrap_or_default())
+}
+
+/// Revokes a paired device directly in `dir` while no foreground Host is
+/// running, without opening any listening socket.
+pub fn revoke_offline(dir: &Path, client_id: &str) -> Result<bool> {
+    let Some(state) = HostStore::read_if_present(dir).map_err(io::Error::other)? else {
+        return Ok(false);
+    };
+    let store = HostStore::new(dir).map_err(io::Error::other)?;
+    let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
+    let runtime = HostRuntime::new(store, state, desktop, false, None);
+    #[cfg(target_os = "linux")]
+    let runtime = {
+        let mut runtime = runtime;
+        runtime.lock_offline().map_err(io::Error::other)?;
+        runtime
+    };
+    // This private runtime has no tasks. Reuse the live policy path (including
+    // Linux portal cleanup) without running an executor or starting a server.
+    let state = runtime.state.try_lock().expect("unshared offline Host");
+    runtime
+        .revoke_locked(client_id, state)
+        .map_err(io::Error::other)
 }
 
 impl LocalHost {
@@ -125,6 +173,10 @@ impl LocalHost {
     }
 
     pub async fn apply(&self, req: Request) -> Result<Snapshot> {
+        self.apply_request(req, true).await
+    }
+
+    pub(super) async fn apply_request(&self, req: Request, pipe: bool) -> Result<Snapshot> {
         let rt = &self.runtime;
         let gate = rt.service_gate.as_ref().expect("managed agent");
         let clipboard = rt.service_clipboard.as_ref().expect("managed clipboard");
@@ -147,11 +199,6 @@ impl LocalHost {
         let tray = matches!(req, Request::TrayStatus {});
         match req {
             Request::Disconnect {} | Request::DisconnectDesktop { .. } => (),
-            Request::SetClipboard { allowed } => {
-                rt.set_clipboard_allowed(allowed)
-                    .await
-                    .map_err(io::Error::other)?;
-            }
             Request::Pause {} => {
                 // Cancel first, including stalled sends and in-flight pairing.
                 gate.send_replace(false);
@@ -196,36 +243,6 @@ impl LocalHost {
                     })
                     .map_err(|_| denied())?;
             }
-            Request::AllowGamepad { ref id } | Request::DenyGamepad { ref id } => {
-                let allow = matches!(req, Request::AllowGamepad { .. });
-                if !rt
-                    .set_gamepad_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Err(denied());
-                }
-            }
-            Request::AllowTerminal { ref id } | Request::DenyTerminal { ref id } => {
-                let allow = matches!(req, Request::AllowTerminal { .. });
-                if !rt
-                    .set_terminal_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Err(denied());
-                }
-            }
-            Request::AllowFileTransfer { ref id } | Request::DenyFileTransfer { ref id } => {
-                let allow = matches!(req, Request::AllowFileTransfer { .. });
-                if !rt
-                    .set_file_transfer_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Err(denied());
-                }
-            }
             Request::Revoke { ref id } => {
                 if !rt.revoke_client(id).await.map_err(io::Error::other)? {
                     return Err(denied());
@@ -257,19 +274,7 @@ impl LocalHost {
                     .map(|c| label(&c.client_name))
                     .unwrap_or_default()
             });
-            let devices = st
-                .paired_clients
-                .iter()
-                .filter(|c| valid_device_id(&c.client_id))
-                .take(MAX_DEVICES)
-                .map(|c| Device {
-                    id: c.client_id.clone(),
-                    name: label(&c.client_name),
-                    gamepad: c.gamepad_enabled,
-                    terminal: c.terminal_enabled,
-                    file_transfer: c.file_transfer_enabled,
-                })
-                .collect();
+            let devices = devices_from_state(&st, pipe);
             (label(&st.host_name), controller, devices)
         };
         let pairing = rt.active_pairing.lock().await;
@@ -390,5 +395,91 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap(), expected);
             assert!(p.is_none());
         }
+    }
+
+    #[test]
+    fn saved_devices_and_offline_revocation_work_without_starting_a_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        assert!(saved_devices(&missing).unwrap().is_empty());
+        assert!(!missing.exists());
+
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.control_enabled = false;
+        state.paired_clients = vec![
+            crate::config::PairedClient {
+                client_id: "mac-a".into(),
+                client_name: "Mac A".into(),
+                auth_token: "tok-a".into(),
+                clipboard_enabled: true,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 1,
+            },
+            crate::config::PairedClient {
+                client_id: "mac-b".into(),
+                client_name: "Mac B".into(),
+                auth_token: "tok-b".into(),
+                clipboard_enabled: false,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 2,
+            },
+        ];
+        store.save_state(&state).unwrap();
+
+        let devices = saved_devices(dir.path()).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].id, "mac-a");
+        assert!(revoke_offline(dir.path(), "mac-a").unwrap());
+        assert!(!revoke_offline(dir.path(), "mac-a").unwrap());
+        assert!(!revoke_offline(dir.path(), "unknown id").unwrap());
+
+        let after = store.load_state().unwrap();
+        assert!(!after.control_enabled, "offline revoke keeps remote access off");
+        assert_eq!(after.paired_clients.len(), 1);
+        assert_eq!(after.paired_clients[0].client_id, "mac-b");
+    }
+
+    #[test]
+    fn only_pipe_replies_limit_the_list_and_filter_legacy_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.control_enabled = false;
+        let legacy = "older client/é\n\u{202e}";
+        state.paired_clients = std::iter::once(legacy.to_owned())
+            .chain((1..=33).map(|n| format!("client-{n}")))
+            .map(|client_id| crate::config::PairedClient {
+                client_id,
+                client_name: "Visitor".into(),
+                auth_token: "token".into(),
+                clipboard_enabled: false,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 1,
+            })
+            .collect();
+        store.save_state(&state).unwrap();
+
+        let pipe = devices_from_state(&state, true);
+        assert_eq!(pipe.len(), MAX_DEVICES);
+        assert_eq!(pipe[0].id, "client-1");
+        let local = saved_devices(dir.path()).unwrap();
+        assert_eq!(local.len(), 34);
+        assert_eq!(local[0].id, legacy);
+        assert!(!local[0].short_id().contains(['\n', '\u{202e}']));
+        assert_eq!(local[33].id, "client-33");
+        assert!(revoke_offline(dir.path(), &local[33].id).unwrap());
+        assert!(revoke_offline(dir.path(), &local[0].id).unwrap());
+        assert_eq!(saved_devices(dir.path()).unwrap(), pipe);
+        assert!(!store.load_state().unwrap().control_enabled);
     }
 }

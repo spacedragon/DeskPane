@@ -150,7 +150,7 @@ async fn run(
         () = publish_route(&host, server.local_addr) => (),
         () = async {
             while let Some((request, reply)) = inbox.recv().await {
-                let _ = reply.send(host.apply(request).await);
+                let _ = reply.send(host.apply_request(request, false).await);
             }
         } => (),
     }

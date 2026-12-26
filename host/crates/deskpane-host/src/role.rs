@@ -5,10 +5,9 @@
 
 use std::ffi::OsString;
 
-/// Followed by the identity of a paired device.
-pub const ALLOW_GAMEPAD: &str = "--allow-gamepad=";
-pub const ALLOW_TERMINAL: &str = "--allow-terminal=";
-pub const ALLOW_FILE_TRANSFER: &str = "--allow-file-transfer=";
+/// Followed by the identity of a paired device. Earlier versions granted
+/// these one by one. Now pairing includes them.
+const GRANTS: [&str; 3] = ["--allow-gamepad=", "--allow-terminal=", "--allow-file-transfer="];
 /// Followed by the identity of a pending pairing request.
 pub const REVIEW: &str = "--review=";
 /// Followed by the path of the downloaded display driver archive.
@@ -40,11 +39,9 @@ pub enum Role {
     /// Approval of one pairing request, in a window that only the
     /// administrator's click can confirm.
     Review(String),
-    AllowGamepad(String),
-    /// Confirmation of terminal permission for one paired device.
-    AllowTerminal(String),
-    /// Confirmation of file transfer permission for one paired device.
-    AllowFileTransfer(String),
+    /// The whole argument of a grant that no longer exists. An application of
+    /// an earlier version may still ask the installed program for one.
+    Grant(String),
     /// Checks and installs the downloaded virtual display driver.
     DisplayDriver(String),
 }
@@ -70,12 +67,8 @@ impl Role {
             _ => {
                 if let Some(id) = arg.strip_prefix(REVIEW) {
                     Self::Review(id.into())
-                } else if let Some(id) = arg.strip_prefix(ALLOW_GAMEPAD) {
-                    Self::AllowGamepad(id.into())
-                } else if let Some(id) = arg.strip_prefix(ALLOW_TERMINAL) {
-                    Self::AllowTerminal(id.into())
-                } else if let Some(id) = arg.strip_prefix(ALLOW_FILE_TRANSFER) {
-                    Self::AllowFileTransfer(id.into())
+                } else if GRANTS.iter().any(|grant| arg.starts_with(grant)) {
+                    Self::Grant(arg.into())
                 } else if let Some(path) = arg.strip_prefix(DISPLAY_DRIVER) {
                     Self::DisplayDriver(path.into())
                 } else {
@@ -107,9 +100,7 @@ impl Role {
             Self::Stop => "--stop".into(),
             Self::Resume => "--resume".into(),
             Self::Review(id) => format!("{REVIEW}{id}"),
-            Self::AllowGamepad(id) => format!("{ALLOW_GAMEPAD}{id}"),
-            Self::AllowTerminal(id) => format!("{ALLOW_TERMINAL}{id}"),
-            Self::AllowFileTransfer(id) => format!("{ALLOW_FILE_TRANSFER}{id}"),
+            Self::Grant(argument) => argument.clone(),
             Self::DisplayDriver(path) => format!("{DISPLAY_DRIVER}{path}"),
         }
     }
@@ -196,9 +187,9 @@ mod tests {
             Role::Stop,
             Role::Resume,
             Role::Review(id.clone()),
-            Role::AllowGamepad(id.clone()),
-            Role::AllowTerminal(id.clone()),
-            Role::AllowFileTransfer(id),
+            Role::Grant(format!("--allow-gamepad={id}")),
+            Role::Grant(format!("--allow-terminal={id}")),
+            Role::Grant(format!("--allow-file-transfer={id}")),
             Role::DisplayDriver(r"C:\Users\A B\AppData\Local\Temp\x.zip".into()),
         ] {
             assert_eq!(Role::parse(Some(&role.argument())), role);
