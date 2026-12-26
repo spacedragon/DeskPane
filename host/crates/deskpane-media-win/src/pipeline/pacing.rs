@@ -634,6 +634,52 @@ mod tests {
     }
 
     #[test]
+    fn every_mode_immediately_recovers_from_encoder_overload() {
+        use super::super::cadence::Cadence;
+        for (mode, game) in [("office", false), ("game", true), ("media", false)] {
+            let mut cadence = Cadence::new(60);
+            let mut pacer = FramePacer::new(cadence.fps());
+            pacer.set_game(game);
+            let start = Instant::now();
+            let mut now = start;
+            let mut next = 0u32;
+            let mut output = [0u32; 10];
+            while now < start + Duration::from_secs(10) {
+                // DXGI coalesces presents during the synchronous encode.
+                let vsync = |n: u32| start + Duration::from_secs_f64(f64::from(n) / 60.);
+                now = now.max(vsync(next));
+                while vsync(next + 1) <= now {
+                    next += 1;
+                }
+                let frame = pacer.resolve(now, false, Some(next), Some(vsync(next)), false, |_| false);
+                next += 1;
+                if frame.frame.is_some() {
+                    cadence.sampled(now);
+                    pacer.set_fps(cadence.fps());
+                    let busy = if now < start + Duration::from_secs(4) { 20 } else { 13 };
+                    now += Duration::from_millis(busy);
+                    if let Some(count) = output.get_mut((now - start).as_secs() as usize) {
+                        *count += 1;
+                    }
+                }
+            }
+            for (sec, count) in output.into_iter().enumerate() {
+                let expected = if sec < 4 { 48..=51 } else { 58..=61 };
+                assert!(expected.contains(&count), "{mode} second {sec}: {output:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_wakeups_keep_the_phase_at_fractional_source_ratios() {
+        for (source, cap) in [(90., 75), (120., 75), (120., 90), (144., 120)] {
+            let stats = replay(source, cap, 60., PacingMode::PacerFallbackNoHighRes, 4., 0., 0.);
+            let rate = f64::from(stats.encoded) / 60.;
+            assert!((rate / f64::from(cap) - 1.).abs() < 0.05, "{source} -> {cap}: {rate}");
+        }
+    }
+
+    #[test]
     fn fallback_without_high_res_timer_uses_acquire_timeout_and_preserves_rate() {
         let mut pacer = FramePacer::new(60);
         let t0 = Instant::now();

@@ -72,6 +72,7 @@ impl Sampler {
         // A late wake-up keeps the grid. A slower source starts a new one.
         self.slot = Some(match self.slot {
             Some(slot) if now < slot + self.period => now,
+            Some(slot) if self.waiting && now < slot + self.period * 2 => slot + self.period,
             Some(slot) if now < slot + self.period.mul_f64(1.5) => slot + self.period,
             _ => now,
         });
