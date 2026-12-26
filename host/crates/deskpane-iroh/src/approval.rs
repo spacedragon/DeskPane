@@ -109,9 +109,13 @@ fn current(c: &Connection) -> Option<(SocketAddr, IpAddr, iroh::endpoint::PathId
 /// Only the selected path can authorize a request. Re-read it after the
 /// interface lookup and require the local address reported by QUIC.
 pub fn verified_path(c: &Connection) -> Option<VerifiedPath> {
+    probe(c, true)
+}
+
+fn probe(c: &Connection, neighbor: bool) -> Option<VerifiedPath> {
     let (peer, local, path) = current(c)?;
     let nets: Vec<_> = interfaces::networks().collect();
-    let (net, index) = interfaces::source(peer, &nets, true)?;
+    let (net, index) = interfaces::source(peer, &nets, neighbor)?;
     if local.to_canonical() != IpAddr::V4(net.addr())
         || current(c) != Some((peer, local, path))
         || c.close_reason().is_some()
@@ -125,6 +129,43 @@ pub fn verified_path(c: &Connection) -> Option<VerifiedPath> {
         local,
         index,
     })
+}
+
+impl VerifiedPath {
+    pub fn peer(self) -> SocketAddr {
+        self.peer
+    }
+}
+
+// Only retry an empty selection. Never wait for a closed connection, relay,
+// different route or unresolved neighbour to become eligible for approval.
+pub fn approval_path(c: &Connection, previous: Option<VerifiedPath>) -> Option<VerifiedPath> {
+    retry_empty(previous, || {
+        if c.close_reason().is_some() {
+            return Err(());
+        }
+        if !c.paths().iter().any(|p| p.is_selected()) {
+            return Ok(None);
+        }
+        verified_path(c).map(Some).ok_or(())
+    })
+}
+
+fn retry_empty<T: Copy + Eq>(
+    previous: Option<T>,
+    mut sample: impl FnMut() -> Result<Option<T>, ()>,
+) -> Option<T> {
+    if let Some(path) = sample().ok()? {
+        return Some(path);
+    }
+    let expected = previous?;
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(5));
+        if let Some(path) = sample().ok()? {
+            return (path == expected).then_some(path);
+        }
+    }
+    None
 }
 
 pub fn verified(c: &Connection) -> Option<SocketAddr> {
@@ -157,10 +198,27 @@ pub async fn wait_lan(c: &Connection) -> Result<SocketAddr, &'static str> {
     .unwrap_or(Err(reason))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReviewEnd {
+    Closed,
+    Lost,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ReplyPath {
+    #[default]
+    Verified,
+    Empty,
+    NeighborPending,
+    Changed,
+}
+
 #[derive(Default)]
-struct Review {
+pub struct Review {
     deadline: Option<Instant>,
     gaps: u8,
+    last: Option<VerifiedPath>,
+    reply: ReplyPath,
 }
 
 impl Review {
@@ -179,20 +237,70 @@ impl Review {
     }
 }
 
-pub async fn path_lost(c: &Connection) {
-    let mut paths = c.paths_stream();
-    let mut review = Review::default();
-    loop {
-        // Recheck the route even when QUIC sees no socket change.
-        tokio::select! {
-            _ = c.closed() => return,
-            snapshot = paths.next() => if snapshot.is_none() { return; },
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-        }
-        if review.lost(Instant::now(), verified(c)) {
-            return;
+impl Review {
+    pub fn client(initial: VerifiedPath) -> Self {
+        Self {
+            last: Some(initial),
+            ..Self::default()
         }
     }
+
+    pub fn reply_path(&self) -> &ReplyPath {
+        &self.reply
+    }
+
+    // Record evidence while waiting. An empty snapshot is not evidence of
+    // migration. A neighbor refresh is benign only on the same direct route.
+    fn observe(
+        &mut self,
+        verified: Option<VerifiedPath>,
+        route: Option<VerifiedPath>,
+        empty: bool,
+    ) {
+        if let Some(path) = verified {
+            self.last = Some(path);
+            self.reply = ReplyPath::Verified;
+        } else if self.reply != ReplyPath::Changed {
+            self.reply = if empty {
+                ReplyPath::Empty
+            } else if route.is_some() && route == self.last {
+                ReplyPath::NeighborPending
+            } else {
+                ReplyPath::Changed
+            };
+        }
+    }
+
+    pub async fn watch(&mut self, c: &Connection) -> ReviewEnd {
+        let mut paths = c.paths_stream();
+        loop {
+            tokio::select! {
+                _ = c.closed() => return ReviewEnd::Closed,
+                snapshot = paths.next() => if snapshot.is_none() { return ReviewEnd::Closed; },
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            let path = verified_path(c);
+            if self.lost(Instant::now(), path.map(VerifiedPath::peer)) {
+                return ReviewEnd::Lost;
+            }
+            if self.last.is_some() {
+                let empty = !c.paths().iter().any(|p| p.is_selected());
+                let route = if path.is_none() && !empty {
+                    probe(c, false)
+                } else {
+                    None
+                };
+                if c.close_reason().is_some() {
+                    return ReviewEnd::Closed;
+                }
+                self.observe(path, route, empty);
+            }
+        }
+    }
+}
+
+pub async fn path_lost(c: &Connection) -> ReviewEnd {
+    Review::default().watch(c).await
 }
 
 pub fn direct(c: &Connection) -> Option<SocketAddr> {
@@ -285,15 +393,49 @@ mod tests {
         assert!(review.lost(now + GRACE, None));
     }
 
-    #[test]
-    fn approval_is_bound_to_one_connection_path_and_interface() {
-        let path = VerifiedPath {
+    fn fixture() -> VerifiedPath {
+        VerifiedPath {
             connection: 1,
             path: Default::default(),
             peer: "192.168.10.5:40000".parse().unwrap(),
             local: "192.168.10.4".parse().unwrap(),
             index: 7,
+        }
+    }
+
+    #[test]
+    fn nearby_final_empty_snapshot_and_neighbor_refresh_preserve_a_reply() {
+        let path = fixture();
+        let mut review = Review::client(path);
+        review.observe(None, None, true);
+        assert_eq!(*review.reply_path(), ReplyPath::Empty);
+        review.observe(None, Some(path), false);
+        assert_eq!(*review.reply_path(), ReplyPath::NeighborPending);
+        for other in [None, Some(VerifiedPath { index: 8, ..path })] {
+            review.observe(None, other, false);
+            review.observe(None, None, true);
+            assert_eq!(*review.reply_path(), ReplyPath::Changed);
+            review.observe(Some(path), None, false);
+            assert_eq!(*review.reply_path(), ReplyPath::Verified);
+        }
+    }
+
+    #[test]
+    fn nearby_final_host_retries_only_an_empty_selection_on_the_original_path() {
+        let samples = |second| {
+            let mut values = [Ok(None), second, Ok(Some(1))].into_iter();
+            retry_empty(Some(1), || values.next().unwrap())
         };
+        assert_eq!(samples(Ok(Some(1))), Some(1));
+        assert_eq!(samples(Ok(Some(2))), None);
+        assert_eq!(samples(Err(())), None);
+        assert_eq!(retry_empty(Some(1), || Ok(None)), None);
+        assert_eq!(retry_empty(None::<u8>, || Ok(None)), None);
+    }
+
+    #[test]
+    fn approval_is_bound_to_one_connection_path_and_interface() {
+        let path = fixture();
         assert_ne!(
             path,
             VerifiedPath {
