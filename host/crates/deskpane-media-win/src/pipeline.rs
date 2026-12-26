@@ -667,7 +667,7 @@ fn run_windows_display_pipeline<F>(
                     pacer.set_game(game_mode);
                     pacer.set_fps(cadence.fps());
                     if cadence.budget_fps() != fps {
-                        resolution.interrupt();
+                        resolution.reset_samples();
                         quality.set_fps(fps, cadence.budget_fps());
                         fps = cadence.budget_fps();
                         budget.set_fps(before, fps);

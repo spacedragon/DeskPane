@@ -17,6 +17,7 @@ pub(super) struct Resolution {
     enabled: bool,
     reduced_at_bps: Option<u32>,
     last_sample: Option<Instant>,
+    last_poll: Option<Instant>,
     cooldown: Option<Instant>,
     path: u32,
     window: Window,
@@ -60,9 +61,16 @@ impl Resolution {
         }
     }
 
-    pub(super) fn interrupt(&mut self) {
+    /// A different sample rate invalidates the byte estimate, but the
+    /// observed link and its recent stalls are still the same.
+    pub(super) fn reset_samples(&mut self) {
         self.window = Window::default();
         self.consecutive = 0;
+    }
+
+    pub(super) fn interrupt(&mut self) {
+        self.reset_samples();
+        self.last_poll = None;
         self.last_sample = None;
         self.recovered_since = None;
         self.last_stall = None;
@@ -105,6 +113,15 @@ impl Resolution {
                 self.failures = 0;
             }
         }
+        // Empty polls still observe the path. Only an actual gap in polling
+        // breaks continuity when desktop updates are infrequent.
+        if self
+            .last_poll
+            .is_some_and(|prev| now.duration_since(prev) >= Duration::from_secs(1))
+        {
+            self.interrupt();
+        }
+        self.last_poll = Some(now);
         // Even during construction cooldown, crossing below the threshold
         // invalidates the time earned on a better path.
         if !recovered {
@@ -123,8 +140,7 @@ impl Resolution {
         }
         let idle_for = now.duration_since(last).as_secs();
         if idle_for > 0 && debt.is_some() {
-            self.interrupt();
-            self.last_sample = Some(now);
+            self.reset_samples();
         }
         let still = debt.is_none() && idle_for >= self.restore_seconds(1);
         if still && !early_retry {
@@ -145,8 +161,7 @@ impl Resolution {
                 return false;
             }
             if self.recovered_since.is_none() {
-                self.window = Window::default();
-                self.consecutive = 0;
+                self.reset_samples();
             }
             let since = *self.recovered_since.get_or_insert(now);
             return (debt == Some(false) || still)
@@ -459,6 +474,74 @@ mod tests {
             }
             if switches != expected {
                 mismatches.push(format!("{trace:?}: {switches:?}, expected {expected:?}"));
+            }
+        }
+        // Continuous polling with a stable path must eventually restore even
+        // if no two samples share a cadence. Zero selects a 120/60 fps mix.
+        for relapses in 0..=6 {
+            for interval in [
+                0, 10, 17, 100, 500, 667, 990, 1000, 1200, 1500, 2200, 5000, 10000,
+            ] {
+                let mut c = Resolution::new(true, 3840, 2160);
+                let mut now = Instant::now();
+                c.applied(now, LOW);
+                for _ in 0..relapses {
+                    now += Duration::from_secs(65);
+                    c.applied(now, NATIVE);
+                    now += Duration::from_secs(20);
+                    c.applied(now, LOW);
+                }
+                let start = now + Duration::from_secs(2);
+                let wait = Duration::from_secs((4 << relapses).min(60));
+                let deadline = wait + Duration::from_millis(interval + 20);
+                let mut budget = Budget::new(start, 120, 75_000_000);
+                let mut cadence = super::super::cadence::Cadence::new(120);
+                let mut fps = 120;
+                let mut next = Duration::ZERO;
+                for slot in 0.. {
+                    let elapsed = if interval == 0 {
+                        Duration::from_secs_f64(slot as f64 / 120.)
+                    } else {
+                        Duration::from_millis(slot * 10)
+                    };
+                    if elapsed > deadline {
+                        mismatches.push(format!("late: {interval}ms, {relapses} relapses"));
+                        break;
+                    }
+                    now = start + elapsed;
+                    if fps != cadence.budget_fps() {
+                        c.reset_samples();
+                        fps = cadence.budget_fps();
+                        budget.set_fps(now, fps);
+                    }
+                    let fresh = if interval == 0 {
+                        elapsed.as_secs() % 10 < 5 || slot % 2 == 0
+                    } else if elapsed >= next {
+                        next +=
+                            Duration::from_millis(interval + if slot % 3 == 0 { 10 } else { 0 });
+                        true
+                    } else {
+                        false
+                    };
+                    if fresh {
+                        cadence.sampled(now);
+                    }
+                    let constrained = c.constrained(&budget, now, false);
+                    assert!(!constrained);
+                    if c.observe(
+                        now,
+                        budget.target,
+                        NATIVE,
+                        false,
+                        fresh.then_some(constrained),
+                    ) {
+                        break;
+                    }
+                    if fresh {
+                        c.delta(10_000, fps);
+                        budget.charge(now, 10_000);
+                    }
+                }
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
