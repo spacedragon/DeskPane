@@ -2,13 +2,14 @@
 
 use super::*;
 use crate::{
-    config::{HostStore, PairedClient},
+    config::{HostState, HostStore},
     iroh_server::{IrohServer, IrohStatus},
     pairing::{Decision, PendingPairingApproval},
     session::{HostAddresses, HostRuntime},
 };
 use std::{
     io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -85,21 +86,60 @@ fn label(name: &str) -> String {
         .collect()
 }
 
-fn device(c: &PairedClient) -> Device {
-    Device {
-        id: c.client_id.clone(),
-        name: label(&c.client_name),
-        gamepad: c.gamepad_enabled,
-        terminal: c.terminal_enabled,
-        file_transfer: c.file_transfer_enabled,
-    }
+fn devices_from_state(state: &HostState) -> Vec<Device> {
+    state
+        .paired_clients
+        .iter()
+        .filter(|c| valid_device_id(&c.client_id))
+        .take(MAX_DEVICES)
+        .map(|c| Device {
+            id: c.client_id.clone(),
+            name: label(&c.client_name),
+            gamepad: c.gamepad_enabled,
+            terminal: c.terminal_enabled,
+            file_transfer: c.file_transfer_enabled,
+        })
+        .collect()
 }
 
-/// The devices paired with the Host in `dir`, which need not run. Creates
-/// nothing. A state that cannot be read is an error.
-pub fn paired_devices(dir: &std::path::Path) -> Result<Vec<Device>> {
-    HostStore::pairings(dir)
-        .map(|paired| paired.iter().map(device).collect())
+/// Paired devices saved in `dir`, read without starting a Host or opening any
+/// listening socket. Missing state returns an empty list without creating an identity.
+pub fn saved_devices(dir: &Path) -> Result<Vec<Device>> {
+    let state = HostStore::read_if_present(dir).map_err(io::Error::other)?;
+    Ok(state.map(|s| devices_from_state(&s)).unwrap_or_default())
+}
+
+/// Inspect a second identity without writing a lock or creating files there.
+/// Only the selected Host uses the locked reads above.
+#[cfg(target_os = "linux")]
+pub fn earlier_devices(dir: &Path) -> Result<Vec<Device>> {
+    let state = HostStore::inspect(dir).map_err(io::Error::other)?;
+    Ok(state.map(|s| devices_from_state(&s)).unwrap_or_default())
+}
+
+/// Revokes a paired device directly in `dir` while no foreground Host is
+/// running, without opening any listening socket.
+pub fn revoke_offline(dir: &Path, client_id: &str) -> Result<bool> {
+    if !valid_device_id(client_id) {
+        return Err(denied());
+    }
+    let Some(state) = HostStore::read_if_present(dir).map_err(io::Error::other)? else {
+        return Ok(false);
+    };
+    let store = HostStore::new(dir).map_err(io::Error::other)?;
+    let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
+    let runtime = HostRuntime::new(store, state, desktop, false, None);
+    #[cfg(target_os = "linux")]
+    let runtime = {
+        let mut runtime = runtime;
+        runtime.lock_offline().map_err(io::Error::other)?;
+        runtime
+    };
+    // This private runtime has no tasks. Reuse the live policy path (including
+    // Linux portal cleanup) without running an executor or starting a server.
+    let state = runtime.state.try_lock().expect("unshared offline Host");
+    runtime
+        .revoke_locked(client_id, state)
         .map_err(io::Error::other)
 }
 
@@ -245,13 +285,7 @@ impl LocalHost {
                     .map(|c| label(&c.client_name))
                     .unwrap_or_default()
             });
-            let devices = st
-                .paired_clients
-                .iter()
-                .filter(|c| valid_device_id(&c.client_id))
-                .take(MAX_DEVICES)
-                .map(device)
-                .collect();
+            let devices = devices_from_state(&st);
             (label(&st.host_name), controller, devices)
         };
         let pairing = rt.active_pairing.lock().await;
@@ -376,5 +410,54 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap(), expected);
             assert!(p.is_none());
         }
+    }
+
+    #[test]
+    fn saved_devices_and_offline_revocation_work_without_starting_a_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        assert!(saved_devices(&missing).unwrap().is_empty());
+        assert!(!missing.exists());
+
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.control_enabled = false;
+        state.paired_clients = vec![
+            crate::config::PairedClient {
+                client_id: "mac-a".into(),
+                client_name: "Mac A".into(),
+                auth_token: "tok-a".into(),
+                clipboard_enabled: true,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 1,
+            },
+            crate::config::PairedClient {
+                client_id: "mac-b".into(),
+                client_name: "Mac B".into(),
+                auth_token: "tok-b".into(),
+                clipboard_enabled: false,
+                terminal_enabled: true,
+                file_transfer_enabled: true,
+                gamepad_enabled: true,
+                gamepad_revision: 0,
+                paired_at_unix: 2,
+            },
+        ];
+        store.save_state(&state).unwrap();
+
+        let devices = saved_devices(dir.path()).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].id, "mac-a");
+        assert!(revoke_offline(dir.path(), "mac-a").unwrap());
+        assert!(!revoke_offline(dir.path(), "mac-a").unwrap());
+        assert!(revoke_offline(dir.path(), "bad id").is_err());
+
+        let after = store.load_state().unwrap();
+        assert!(!after.control_enabled, "offline revoke keeps remote access off");
+        assert_eq!(after.paired_clients.len(), 1);
+        assert_eq!(after.paired_clients[0].client_id, "mac-b");
     }
 }

@@ -180,15 +180,37 @@ impl HostStore {
         })
     }
 
-    /// Whether the user turned off the Host kept in `dir`. A new one is on.
-    /// Creates nothing.
-    pub fn turned_off(dir: impl Into<PathBuf>) -> bool {
+    /// Inspect the saved state without creating a profile or a new identity.
+    /// In an existing directory even the absence check takes the state lock.
+    pub(crate) fn read_if_present(
+        dir: impl Into<PathBuf>,
+    ) -> Result<Option<HostState>, ConfigError> {
         let store = Self {
             dir: dir.into(),
             #[cfg(test)]
             fail_write: Default::default(),
         };
-        store.read_state().is_ok_and(|state| !state.control_enabled)
+        if !store.dir.try_exists()? {
+            return Ok(None);
+        }
+        let _lock = store.lock_state()?;
+        store.read_optional()
+    }
+
+    /// Caller holds the state lock. Never replace unreadable settings with defaults.
+    fn read_optional(&self) -> Result<Option<HostState>, ConfigError> {
+        match self.read_state() {
+            Ok(state) => Ok(Some(state)),
+            Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether the user turned off the Host kept in `dir`. A missing file is a
+    /// fresh installation and starts on; read or parse errors are returned so
+    /// the caller can report them instead of starting anyway.
+    pub fn turned_off(dir: impl Into<PathBuf>) -> Result<bool, ConfigError> {
+        Ok(Self::read_if_present(dir)?.is_some_and(|state| !state.control_enabled))
     }
 
     #[cfg(test)]
@@ -249,12 +271,20 @@ impl HostStore {
     /// Creates the state on first use.
     pub fn load_state(&self) -> Result<HostState, ConfigError> {
         let _lock = self.lock_state()?;
-        if !self.state_path().exists() {
-            let state = HostState::default();
-            self.write_state(&state)?;
+        if let Some(state) = self.read_optional()? {
             return Ok(state);
         }
-        self.read_state()
+        let state = HostState::default();
+        self.write_state(&state)?;
+        Ok(state)
+    }
+
+    /// Save an explicit off choice even if the listener has not started yet.
+    pub fn turn_off_offline(&self) -> Result<(), ConfigError> {
+        let _lock = self.lock_state()?;
+        let mut state = self.read_optional()?.unwrap_or_default();
+        state.control_enabled = false;
+        self.write_state(&state)
     }
 
     /// Replaces the whole state. A running Host must go through
@@ -286,19 +316,15 @@ impl HostStore {
         fs::metadata(self.state_path()).ok()?.modified().ok()
     }
 
-    /// The devices paired with the identity in `dir`. Creates nothing. A state
-    /// that cannot be read is an error, never a reason to start over.
-    pub(crate) fn pairings(dir: impl Into<PathBuf>) -> Result<Vec<PairedClient>, ConfigError> {
-        let store = Self {
+    /// Read-only inspection of the old CLI directory, which may not be ours.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect(dir: impl Into<PathBuf>) -> Result<Option<HostState>, ConfigError> {
+        Self {
             dir: dir.into(),
             #[cfg(test)]
             fail_write: Default::default(),
-        };
-        match store.read_state() {
-            Ok(state) => Ok(state.paired_clients),
-            Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
         }
+        .read_optional()
     }
 
     /// Never creates the state, unlike `load_state`.
@@ -481,7 +507,7 @@ mod tests {
             let state = store.load_state().unwrap();
             assert!(trusted(&state));
             assert_eq!(state.control_enabled, control_enabled);
-            assert_eq!(HostStore::turned_off(dir.path()), !control_enabled);
+            assert_eq!(HostStore::turned_off(dir.path()).unwrap(), !control_enabled);
             let clients: Vec<_> = state
                 .paired_clients
                 .iter()
@@ -498,7 +524,25 @@ mod tests {
         let state = HostStore::new(dir.path()).unwrap().load_state().unwrap();
         assert!(state.pairing_is_trust && state.control_enabled);
         let missing = dir.path().join("missing");
-        assert!(!HostStore::turned_off(&missing) && !missing.exists());
+        assert!(!HostStore::turned_off(&missing).unwrap() && !missing.exists());
+    }
+
+    #[test]
+    fn default_start_propagates_parse_read_and_lock_errors() {
+        let corrupt = tempfile::tempdir().unwrap();
+        fs::write(corrupt.path().join("host_state.json"), "{not json").unwrap();
+        assert!(matches!(
+            HostStore::turned_off(corrupt.path()),
+            Err(ConfigError::Json(_))
+        ));
+        for path in ["host_state.json", "host_state.lock"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join(path)).unwrap();
+            assert!(matches!(
+                HostStore::turned_off(dir.path()),
+                Err(ConfigError::Io(_))
+            ));
+        }
     }
 
     #[test]

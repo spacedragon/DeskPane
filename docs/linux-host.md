@@ -103,7 +103,7 @@ When you launch `./deskpane` in a KDE Plasma Wayland session, **Remote access** 
 2. Any device paired with a connection code (or nearby discovery) can then view and control the desktop without triggering a portal prompt—across reconnects, app restarts and system reboots. Devices paired by IP address alone can use terminals and files and are asked to pair again with a connection code for the desktop.
 3. Remote connections never trigger a portal dialog. Before **System sharing** is set up, connecting clients receive a clear message directing you to **Remote access → System sharing** on the Linux computer, and the card highlights that a device tried to connect.
 4. Click **Set up again** to reset and re-verify the permission, or revoke DeskPane's remote-desktop permission in KDE System Settings at any time.
-5. **State directory.** The application stores its Host state in `~/.deskpane/Host`. If that directory has no pairings while the CLI directory `~/.deskpane` already has pairings, the application reuses `~/.deskpane` so existing devices do not have to pair again. If both have pairings, the application uses `~/.deskpane/Host` and lists the earlier devices from `~/.deskpane` without modifying them.
+5. **State directory.** The application stores its Host state in `~/.deskpane/Host`. If remote access was turned off there, the application keeps it off, even after the last pairing is removed. Otherwise, if that directory has no pairings while the CLI directory `~/.deskpane` already has pairings, the application reuses `~/.deskpane` so existing devices do not have to pair again. If both have pairings or the application Host is off, the application uses `~/.deskpane/Host` and lists the earlier devices from `~/.deskpane` without modifying them.
 6. **Current scope.** Application-mode system sharing shares the desktop and keyboard/mouse input. Audio and clipboard sync are not included in application mode yet.
 
 #### On-Demand Sharing and Restored Consent (Host CLI)
@@ -210,6 +210,6 @@ Not verified yet are public relays, long periods of high load, reclaiming orphan
 
 The Host user needs write access to `/dev/uinput`. Check with `test -w /dev/uinput` in that user's session. If access is missing, use your distribution's input device policy. Avoid granting everyone write access or running the Host as root.
 
-Pair the current macOS or Windows shared client. [Pairing](pairing.md) includes the gamepad. The client can turn it off with **Use gamepad**.
+Pair the current macOS or Windows shared client. [Pairing](pairing.md) includes the gamepad. The client can turn it off with **Use my gamepad**.
 
 Start a live desktop with control enabled and focus the session on the client. Check for **DeskPane Gamepad** in Steam's controller settings. Test buttons, sticks and triggers, then unplug the physical controller or switch to view-only and verify removal. The virtual device is system-wide. This preview supports one controller and does not forward rumble.

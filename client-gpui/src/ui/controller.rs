@@ -2789,6 +2789,7 @@ impl AppController {
 
     fn connect_host_record(&mut self, record: PairedHostRecord, explicit: bool) {
         self.gamepad_task = None;
+        self.host_gamepad = false;
         self.manual_disconnect = false;
         self.session_toast = None;
         self.last_connect_error = None;
@@ -2841,6 +2842,7 @@ impl AppController {
     fn clear_desktop_access(&mut self) {
         self.desktop_access = DesktopAccess::default();
         self.host_control_enabled = false;
+        self.host_gamepad = false;
         let _ = self.input_controller.set_host_state(false, false);
         self.clipboard_controller.set_session_connected(false, false, 0);
         self.file_clipboard_controller.reset();

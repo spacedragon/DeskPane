@@ -12,7 +12,9 @@ pub mod tray;
 pub mod windows;
 
 pub use foreground::{ForegroundHost, ForegroundOptions};
-pub use host::{lan_route, paired_devices, start_iroh, LocalHost};
+#[cfg(target_os = "linux")]
+pub use host::earlier_devices;
+pub use host::{lan_route, revoke_offline, saved_devices, start_iroh, LocalHost};
 
 use serde::{Deserialize, Serialize};
 

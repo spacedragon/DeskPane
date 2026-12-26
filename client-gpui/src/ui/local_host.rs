@@ -44,6 +44,7 @@ const QUIET: bool = cfg!(any(windows, target_os = "linux"));
 #[derive(Clone)]
 enum Action {
     Request(fn(String) -> Request, String),
+    Revoke(String),
     Disconnect(DisconnectTarget),
     Service(ServiceTask),
     /// The main switch.
@@ -63,6 +64,7 @@ impl Action {
     fn run(self, control: &LocalHostControl) -> std::io::Result<()> {
         match self {
             Self::Request(make, id) => control.request(make(id)),
+            Self::Revoke(id) => control.revoke(id),
             Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
             Self::TurnOn => control.turn_on(),
@@ -199,6 +201,8 @@ impl LocalHostPanel {
                 earlier: None,
                 owner: HostOwner::Unsupported,
                 snapshot: None,
+                saved_devices: Vec::new(),
+                state_error: None,
                 upgrade: false,
             },
             router: RoleRouter::default(),
@@ -473,6 +477,7 @@ impl LocalHostPanel {
             }
         };
         let running = self.status.snapshot.is_some();
+        let error = self.error.clone().or_else(|| self.status.state_error.clone());
         div()
             .flex_1()
             .min_w_0()
@@ -516,7 +521,7 @@ impl LocalHostPanel {
                     )
                     .child(self.render_main_switch(&s, running, cx)),
             )
-            .children(self.error.clone().map(|text| {
+            .children(error.map(|text| {
                 div()
                     .mx(px(32.0))
                     .mt(px(16.0))
@@ -547,8 +552,20 @@ impl LocalHostPanel {
                                 .map(|sharing| self.render_system_sharing(&s, sharing, cx)),
                         )
                         .child(self.render_pairing(&s, cx))
-                        .child(self.render_devices(&s, cx))
                     })
+                    .when(
+                        running
+                            || (self.status.owner == HostOwner::Application(false)
+                                && self.status.state_error.is_none()),
+                        |page| {
+                            let devices = if running {
+                                &s.devices
+                            } else {
+                                &self.status.saved_devices
+                            };
+                            page.child(self.render_devices(devices, running && s.withholds(), cx))
+                        },
+                    )
                     .children(self.render_gamepad_driver(cx))
                     .child(self.render_owner(cx))
                     .children(self.render_driver(cx)),
@@ -866,9 +883,14 @@ impl LocalHostPanel {
             ))
     }
 
-    fn render_devices(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_devices(
+        &self,
+        devices: &[Device],
+        withholds: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         card(tr::paired_devices())
-            .when(s.withholds(), |card| {
+            .when(withholds, |card| {
                 card.child(
                     div()
                         .text_size(px(12.0))
@@ -876,25 +898,24 @@ impl LocalHostPanel {
                         .child(tr::service_withholds()),
                 )
             })
-            .when(s.devices.is_empty(), |card| {
+            .when(devices.is_empty(), |card| {
                 card.child(muted(tr::no_paired_devices()))
             })
             .children(self.status.earlier.as_ref().map(|earlier| {
                 muted(tr::earlier_pairings(earlier.names(), earlier.dir.display()))
             }))
             .children(
-                s.devices
+                devices
                     .iter()
                     .enumerate()
-                    .map(|(index, device)| self.render_device(index, device, s, cx)),
+                    .map(|(index, device)| self.render_device(index, device, cx)),
             )
     }
 
-    fn render_device(&self, index: usize, device: &Device, s: &Snapshot, cx: &mut Context<Self>) -> Div {
+    fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
         let revoke = device.clone();
-        let needs_connection_code = s
-            .system_sharing
-            .as_ref()
+        let needs_connection_code = self.status.snapshot.as_ref()
+            .and_then(|s| s.system_sharing.as_ref())
             .is_some_and(|sh| sh.setup.supported())
             && !device.over_iroh();
         div()
@@ -932,7 +953,7 @@ impl LocalHostPanel {
                             detail: tr::revoke_detail().into(),
                             button: tr::revoke_pairing(),
                             danger: true,
-                            action: Action::Request(|id| Request::Revoke { id }, revoke.id.clone()),
+                            action: Action::Revoke(revoke.id.clone()),
                         },
                         cx,
                     )
