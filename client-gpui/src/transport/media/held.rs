@@ -257,7 +257,7 @@ async fn start_video(
         true,
         tx.clone(),
         status,
-        (true, guarded, false),
+        (true, guarded, false, false),
     )
     .unwrap();
     let (sink, ctrl) = sinks.recv().await.unwrap();
