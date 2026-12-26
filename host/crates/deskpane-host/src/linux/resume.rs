@@ -390,6 +390,9 @@ impl HostRuntime {
         forget: bool,
     ) -> Result<(), String> {
         self.end_linux_share(client);
+        if let Some(sharing) = &self.system_sharing {
+            sharing.withdraw(client);
+        }
         if let Some(policy) = &self.on_demand {
             if client.is_none_or(|id| policy.client == id) {
                 policy.disabled.send_replace(true);

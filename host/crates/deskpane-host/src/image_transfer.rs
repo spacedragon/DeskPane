@@ -309,7 +309,7 @@ pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let Some(slot) = slots.as_ref().filter(|slot| alive.same_channel(&slot.alive.subscribe())) else {
             return;
         };
-        if (runtime.linux_share.is_some() || runtime.on_demand.is_some()) && slot.selection.is_none() {
+        if runtime.shares_through_portal() && slot.selection.is_none() {
             return;
         }
         crate::linux::image::Checked { stream, selection: slot.selection.clone(), alive: alive.clone() }

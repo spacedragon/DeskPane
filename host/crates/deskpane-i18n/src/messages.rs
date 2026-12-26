@@ -3048,6 +3048,54 @@ message!(terminal_only_host,
     "Terminal access only. Desktop sharing requires the Host CLI.",
     "仅提供终端。请通过主机的命令行界面共享桌面。",
     "僅提供終端機。請透過主機的命令列介面分享桌面。");
+message!(another_host_runs,
+    "Another DeskPane Host is already running on this computer. Quit it first.",
+    "本机已有另一个 DeskPane 主机在运行，请先退出它。",
+    "本機已有另一個 DeskPane 主機在執行，請先結束它。");
+message!(host_state_unreadable(dir: Display, error: Display),
+    "The pairings in {dir} cannot be read, so remote access was not started: {error}",
+    "无法读取 {dir} 中的配对记录，因此没有开启本机被控：{error}",
+    "無法讀取 {dir} 中的配對記錄，因此沒有開啟本機受控：{error}");
+message!(kde_permission_failed,
+    "KDE did not confirm the change. Try again.",
+    "KDE 没有确认这项更改，请重试。",
+    "KDE 沒有確認這項變更，請再試一次。");
+message!(kde_entry_refused(file: Display),
+    "KDE does not recognize DeskPane, so it cannot be told to always allow sharing. Rename or remove {file}, then turn remote access off and on again.",
+    "KDE 无法识别 DeskPane，因此不能设置始终允许。请重命名或删除 {file}，然后停止本机被控并重新开启。",
+    "KDE 無法識別 DeskPane，因此不能設定一律允許。請重新命名或刪除 {file}，然後停止本機受控並重新開啟。");
+message!(kde_entry_missing(file: Display),
+    "KDE does not recognize DeskPane, because {file} could not be created. Allow DeskPane to write there, then turn remote access off and on again.",
+    "无法创建 {file}，因此 KDE 不能识别 DeskPane。请允许 DeskPane 写入该位置，然后停止本机被控并重新开启。",
+    "無法建立 {file}，因此 KDE 不能識別 DeskPane。請允許 DeskPane 寫入該位置，然後停止本機受控並重新開啟。");
+message!(sharing_components,
+    "The screen could not be captured. Install Python GObject, the GStreamer PipeWire plugin and FFmpeg.",
+    "无法采集屏幕。请安装 Python GObject、GStreamer 的 PipeWire 插件和 FFmpeg。",
+    "無法擷取螢幕。請安裝 Python GObject、GStreamer 的 PipeWire 外掛程式和 FFmpeg。");
+message!(sharing_setup_failed,
+    "The desktop could not be shared. Try again.",
+    "无法共享桌面，请重试。",
+    "無法分享桌面，請再試一次。");
+message!(sharing_old_portal,
+    "The desktop portal of this system is too old for system sharing. Update the system.",
+    "本机的桌面门户版本过旧，不支持系统共享。请更新系统。",
+    "本機的桌面入口版本過舊，不支援系統分享。請更新系統。");
+message!(system_sharing_required,
+    "Set up “System sharing” on the Linux computer first. It is under “Remote access” in DeskPane there",
+    "需要先在这台 Linux 电脑的“本机被控”里设置“系统共享”",
+    "需要先在這台 Linux 電腦的「本機受控」裡設定「系統分享」");
+message!(system_sharing_failed,
+    "The Linux desktop could not be shared. Set up “System sharing” again under “Remote access” there",
+    "无法共享这台 Linux 电脑的桌面，请在它的“本机被控”里重新设置“系统共享”",
+    "無法分享這台 Linux 電腦的桌面，請在它的「本機受控」裡重新設定「系統分享」");
+message!(system_sharing_unsupported,
+    "This Linux desktop cannot be shared. It needs KDE Plasma on Wayland. Terminals and files still work",
+    "这台 Linux 电脑的当前桌面不支持共享，需要 KDE Plasma 的 Wayland 会话。终端和文件仍可使用",
+    "這台 Linux 電腦的目前桌面不支援分享，需要 KDE Plasma 的 Wayland 工作階段。終端機和檔案仍可使用");
+message!(system_sharing_connection_code,
+    "This device was paired by address, which cannot show a Linux desktop. Unpair it and pair again with a connection code",
+    "这台设备是用地址配对的，不能查看 Linux 桌面。请取消配对，再用连接码重新配对",
+    "這台裝置是用位址配對的，無法檢視 Linux 桌面。請取消配對，再用連線碼重新配對");
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",

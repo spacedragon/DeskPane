@@ -12,7 +12,7 @@ pub mod tray;
 pub mod windows;
 
 pub use foreground::{ForegroundHost, ForegroundOptions};
-pub use host::{lan_route, start_iroh, LocalHost};
+pub use host::{lan_route, paired_devices, start_iroh, LocalHost};
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,45 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub file_transfers: usize,
     pub devices: Vec<Device>,
+    /// Only the Host in the Linux application has this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_sharing: Option<SystemSharing>,
+}
+
+/// Linux lets nobody see its desktop until the user has allowed it once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemSharing {
+    pub setup: SharingSetup,
+    /// A device asked for the desktop, but it was not set up.
+    pub wanted: bool,
+    /// It is set up, but the last attempt to share did not work.
+    pub failed: bool,
+    pub busy: bool,
+    /// Why the user could not set it up, in their language.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharingSetup {
+    /// The system has not answered yet.
+    Unknown,
+    Missing,
+    Done,
+    // The rest cannot be set up here.
+    GamingMode,
+    X11,
+    OtherDesktop,
+    Root,
+    /// The desktop portal cannot be told to share without asking.
+    OldPortal,
+}
+
+impl SharingSetup {
+    pub fn supported(self) -> bool {
+        matches!(self, Self::Unknown | Self::Missing | Self::Done)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +108,12 @@ fn is_zero(value: &usize) -> bool {
 }
 
 impl Device {
+    /// Video needs iroh. A device paired by address alone has no desktop where
+    /// that is the only picture, as on Linux.
+    pub fn over_iroh(&self) -> bool {
+        self.id.starts_with(deskpane_iroh::PREFIX)
+    }
+
     /// Names come from the visitor and may repeat. This does not.
     pub fn short_id(&self) -> String {
         short_hex(self.id.trim_start_matches("iroh:"))
@@ -201,6 +246,8 @@ pub enum Request {
         id: String,
     },
     Resume {},
+    /// Lets the Linux desktop be shared without asking each time.
+    SetUpSharing {},
     /// Forgets a paired device and ends its sessions.
     Revoke {
         id: String,
@@ -221,7 +268,7 @@ impl Request {
             | Self::Deny { .. }
             | Self::Revoke { .. } => Channel::Operator,
             // Whatever opens this computer to others.
-            Self::Approve { .. } | Self::Resume {} => Channel::Admin,
+            Self::Approve { .. } | Self::Resume {} | Self::SetUpSharing {} => Channel::Admin,
         }
     }
 }

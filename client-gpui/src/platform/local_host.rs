@@ -10,7 +10,7 @@
 use deskpane_i18n as tr;
 use std::io;
 
-use deskpane_host::local::{ForegroundHost, Request, Snapshot};
+use deskpane_host::local::{Device, ForegroundHost, Request, Snapshot};
 use parking_lot::Mutex;
 
 use crate::model::local_host::{HostOwner, Route, route};
@@ -50,6 +50,34 @@ pub struct Status {
     pub snapshot: Option<Snapshot>,
     /// The installed service runs another program than this one.
     pub upgrade: bool,
+    /// Linux only. Devices that have to pair again, see `Earlier`.
+    pub earlier: Option<Earlier>,
+}
+
+/// Devices that only the Host started from a terminal knows. It has its own
+/// identity and pairings. They are never merged or removed, so the user has to
+/// be told why these devices do not find this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    pub dir: std::path::PathBuf,
+    pub devices: Vec<Device>,
+}
+
+impl Earlier {
+    /// What is left once the devices known now are taken away.
+    fn unknown_to(&self, snapshot: &Snapshot) -> Option<Self> {
+        let known = |device: &&Device| !snapshot.devices.iter().any(|d| d.id == device.id);
+        let devices: Vec<_> = self.devices.iter().filter(known).cloned().collect();
+        (!devices.is_empty()).then(|| Self {
+            dir: self.dir.clone(),
+            devices,
+        })
+    }
+
+    pub fn names(&self) -> String {
+        let names: Vec<_> = self.devices.iter().map(|d| d.name.as_str()).collect();
+        names.join(", ")
+    }
 }
 
 pub struct LocalHostControl {
@@ -58,6 +86,7 @@ pub struct LocalHostControl {
     /// and on the user's request.
     starting: Mutex<()>,
     closed: tokio::sync::watch::Sender<bool>,
+    earlier: Mutex<Option<Earlier>>,
 }
 
 impl Default for LocalHostControl {
@@ -66,6 +95,7 @@ impl Default for LocalHostControl {
             application: Mutex::new(None),
             starting: Mutex::new(()),
             closed: tokio::sync::watch::channel(false).0,
+            earlier: Mutex::new(None),
         }
     }
 }
@@ -110,7 +140,11 @@ impl LocalHostControl {
             self.direct(owner, query).ok()
         })
         .flatten();
+        let earlier = snapshot
+            .as_ref()
+            .and_then(|snapshot| self.earlier.lock().as_ref()?.unknown_to(snapshot));
         Status {
+            earlier,
             owner,
             snapshot,
             upgrade,
@@ -225,18 +259,13 @@ impl LocalHostControl {
         Outcome::Failed
     }
 
-    /// The state of the Host that this application runs itself.
-    fn host_dir() -> std::path::PathBuf {
-        super::profile_dir().join("Host")
-    }
-
     /// Remote access is on unless the user turned it off. Right after an
     /// update the previous version may still have the port.
     pub fn start_by_default(&self) -> io::Result<()> {
         let mut attempts = 10;
         loop {
             if self.owner() != HostOwner::Application(false)
-                || deskpane_host::config::HostStore::turned_off(Self::host_dir())
+                || deskpane_host::config::HostStore::turned_off(host_dir()?.0)
             {
                 return Ok(());
             }
@@ -274,12 +303,14 @@ impl LocalHostControl {
                 if *self.closed.borrow() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
-                let host = open(self.closed.subscribe())?;
+                let (dir, earlier) = host_dir()?;
+                let host = open(dir, self.closed.subscribe())?;
                 let mut slot = self.application.lock();
                 if *self.closed.borrow() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 *slot = Some(host);
+                *self.earlier.lock() = earlier;
                 Ok(())
             }
             HostOwner::Application(true) => Ok(()),
@@ -364,14 +395,47 @@ fn elevate(_role: &str) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost> {
+/// The state of the Host that this application runs itself.
+fn host_dir() -> io::Result<(std::path::PathBuf, Option<Earlier>)> {
+    #[cfg(target_os = "linux")]
+    if !LocalHostControl::isolated() && std::env::var_os("DESKPANE_STATE_DIR").is_none() {
+        return known_host(deskpane_host::config::HostStore::default_state_dir());
+    }
+    Ok((super::profile_dir().join("Host"), None))
+}
+
+/// The Host started from a terminal keeps its state in `root`, the one of the
+/// application in `Host` below it. Devices that are paired must find the same
+/// Host again, so the application takes over from the terminal only if nobody
+/// is paired with its own.
+#[cfg(target_os = "linux")]
+fn known_host(root: std::path::PathBuf) -> io::Result<(std::path::PathBuf, Option<Earlier>)> {
+    // An unreadable state is an error, never a reason for a new identity.
+    let paired = |dir: &std::path::Path| {
+        deskpane_host::local::paired_devices(dir)
+            .map_err(|e| io::Error::other(tr::host_state_unreadable(dir.display(), e)))
+    };
+    let own = root.join("Host");
+    let (own_devices, devices) = (paired(&own)?, paired(&root)?);
+    if devices.is_empty() {
+        Ok((own, None))
+    } else if own_devices.is_empty() {
+        Ok((root, None))
+    } else {
+        Ok((own, Some(Earlier { dir: root, devices })))
+    }
+}
+
+fn open(
+    dir: std::path::PathBuf,
+    closed: tokio::sync::watch::Receiver<bool>,
+) -> io::Result<ForegroundHost> {
     use deskpane_host::local::ForegroundOptions;
     let listen = if deskpane_iroh::loopback_only() {
         ([127, 0, 0, 1], 0).into()
     } else {
         ([0, 0, 0, 0], deskpane_iroh::DEFAULT_QUIC_PORT).into()
     };
-    let dir = LocalHostControl::host_dir();
     if mock() {
         return ForegroundHost::start(ForegroundOptions {
             dir,
@@ -403,8 +467,6 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
     }
     #[cfg(target_os = "linux")]
     {
-        // Pairing and PTYs only. Desktop sharing still requires explicit
-        // per-device consent through the Host CLI and the desktop portal.
         ForegroundHost::start(ForegroundOptions {
             dir,
             listen,
@@ -413,12 +475,87 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
             ordinary: || true,
             configure: Box::new(move |runtime| {
                 runtime.panel_closed = Some(closed);
-                runtime.terminal_only = true;
+                runtime.enable_system_sharing();
             }),
+        })
+        .map_err(|error| {
+            // The Host reports only text. Look again for the common reason.
+            match std::net::TcpListener::bind(listen) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    io::Error::new(e.kind(), tr::another_host_runs())
+                }
+                _ => error,
+            }
         })
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use deskpane_host::config::{HostState, HostStore, PairedClient};
+    use std::path::Path;
+
+    fn pair(dir: &Path, name: &str) {
+        let mut state = HostState::default();
+        state.paired_clients.push(PairedClient {
+            client_id: format!("iroh:{}", name.repeat(64)),
+            client_name: name.into(),
+            auth_token: "test".into(),
+            clipboard_enabled: false,
+            gamepad_enabled: false,
+            gamepad_revision: 0,
+            terminal_enabled: false,
+            file_transfer_enabled: false,
+            paired_at_unix: 1,
+        });
+        HostStore::new(dir).unwrap().save_state(&state).unwrap();
+    }
+
+    #[test]
+    fn paired_devices_find_the_same_host_again() {
+        for (terminal, application, expected) in [
+            (true, false, ""),
+            (false, true, "Host"),
+            (true, true, "Host"),
+            (false, false, "Host"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(".deskpane");
+            if terminal {
+                pair(&root, "a");
+            }
+            if application {
+                pair(&root.join("Host"), "b");
+            }
+            let (dir, left) = known_host(root.clone()).unwrap();
+            assert_eq!(dir, root.join(expected), "{terminal} {application}");
+            assert_eq!(root.exists(), terminal || application, "looking creates nothing");
+            // Only with pairings in both places does anyone have to pair again,
+            // and only until that has happened.
+            assert_eq!(left.is_some(), terminal && application);
+            if let Some(left) = left {
+                assert_eq!((left.dir.as_path(), left.names().as_str()), (root.as_path(), "a"));
+                let mut snapshot = Snapshot::default();
+                assert_eq!(left.unknown_to(&snapshot), Some(left.clone()));
+                snapshot.devices = left.devices.clone();
+                assert_eq!(left.unknown_to(&snapshot), None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_state_never_starts_another_identity() {
+        for broken in ["", "Host"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(broken);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("host_state.json"), "{").unwrap();
+            assert!(known_host(root.path().into()).is_err());
+        }
+    }
 }
 
 #[cfg(all(test, windows))]

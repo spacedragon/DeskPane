@@ -163,6 +163,7 @@ impl LocalHostPanel {
         Self {
             control,
             status: Status {
+                earlier: None,
                 owner: HostOwner::Unsupported,
                 snapshot: None,
                 upgrade: false,

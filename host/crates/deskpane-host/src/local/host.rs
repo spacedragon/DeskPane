@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::{
+    config::{HostStore, PairedClient},
     iroh_server::{IrohServer, IrohStatus},
     pairing::{Decision, PendingPairingApproval},
     session::{HostAddresses, HostRuntime},
@@ -82,6 +83,24 @@ fn label(name: &str) -> String {
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(48)
         .collect()
+}
+
+fn device(c: &PairedClient) -> Device {
+    Device {
+        id: c.client_id.clone(),
+        name: label(&c.client_name),
+        gamepad: c.gamepad_enabled,
+        terminal: c.terminal_enabled,
+        file_transfer: c.file_transfer_enabled,
+    }
+}
+
+/// The devices paired with the Host in `dir`, which need not run. Creates
+/// nothing. A state that cannot be read is an error.
+pub fn paired_devices(dir: &std::path::Path) -> Result<Vec<Device>> {
+    HostStore::pairings(dir)
+        .map(|paired| paired.iter().map(device).collect())
+        .map_err(io::Error::other)
 }
 
 impl LocalHost {
@@ -196,6 +215,10 @@ impl LocalHost {
                     return Err(denied());
                 }
             }
+            #[cfg(target_os = "linux")]
+            Request::SetUpSharing {} => {
+                rt.clone().set_up_system_sharing().await.map_err(io::Error::other)?
+            }
             Request::Status {} | Request::TrayStatus {} => (),
             _ => return Err(denied()),
         }
@@ -227,13 +250,7 @@ impl LocalHost {
                 .iter()
                 .filter(|c| valid_device_id(&c.client_id))
                 .take(MAX_DEVICES)
-                .map(|c| Device {
-                    id: c.client_id.clone(),
-                    name: label(&c.client_name),
-                    gamepad: c.gamepad_enabled,
-                    terminal: c.terminal_enabled,
-                    file_transfer: c.file_transfer_enabled,
-                })
+                .map(device)
                 .collect();
             (label(&st.host_name), controller, devices)
         };
@@ -273,6 +290,10 @@ impl LocalHost {
             terminals: rt.terminals.running_count(),
             file_transfers: rt.file_transfers.active_count(),
             devices,
+            #[cfg(target_os = "linux")]
+            system_sharing: rt.sharing_status(),
+            #[cfg(not(target_os = "linux"))]
+            system_sharing: None,
         })
     }
 

@@ -184,6 +184,10 @@ impl Language {
         match message {
             "deskpane:sharing_required" => self.sharing_required(),
             "deskpane:kde_denied" => self.kde_denied(),
+            "deskpane:system_sharing_required" => self.system_sharing_required(),
+            "deskpane:system_sharing_failed" => self.system_sharing_failed(),
+            "deskpane:system_sharing_unsupported" => self.system_sharing_unsupported(),
+            "deskpane:system_sharing_connection_code" => self.system_sharing_connection_code(),
             "deskpane:scene_failed" => self.scene_failed(),
             "deskpane:identity_invalid" => self.identity_invalid(),
             "deskpane:invalid_request" => self.invalid_request(),
@@ -250,9 +254,26 @@ impl Language {
             // These two diagnostic strings came from the previous protocol implementation.
             "video streaming requires an iroh QUIC connection" => self.network_video_required(),
             "audio streaming requires an iroh QUIC connection" => self.network_audio_required(),
-            _ => message,
+            // Sent as English text, see `plain_diagnostic`.
+            _ => match PLAIN.iter().find(|id| Self::English.peer_message(id) == message) {
+                Some(id) if self != Self::English => self.peer_message(id),
+                _ => message,
+            },
         }
     }
+}
+
+/// Newer than `diagnostic_ids`, so an earlier client would show the bare ID.
+/// Hosts send their English text instead, which current clients translate.
+const PLAIN: [&str; 4] = [
+    "deskpane:system_sharing_required",
+    "deskpane:system_sharing_failed",
+    "deskpane:system_sharing_unsupported",
+    "deskpane:system_sharing_connection_code",
+];
+
+pub fn plain_diagnostic(id: &str) -> &str {
+    Language::English.peer_message(id)
 }
 
 #[cfg(test)]

@@ -18,13 +18,17 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::audio_stream::{AudioStreamProducerHandle, AudioStreamProvider};
 use crate::desktop::DesktopBackend;
+use crate::local::{SharingSetup, SystemSharing};
 use crate::session::HostRuntime;
 use crate::video_stream::{VideoSink, VideoStreamProducerHandle, VideoStreamProvider};
 
+mod always;
 pub mod clipboard;
 pub(crate) mod image;
 mod resume;
+mod system;
 pub(crate) use resume::OnDemand;
+pub(crate) use system::Sharing;
 
 const DISPLAY: &str = "portal-monitor";
 const CLOSED: &str = "Linux portal share ended. A new local grant is required";
@@ -96,6 +100,35 @@ impl HostRuntime {
         Ok(())
     }
 
+    /// For the application's own Host. Every paired device may use the desktop
+    /// once the user has set it up. Where that is impossible, terminals and
+    /// files still work and the status says why.
+    pub fn enable_system_sharing(&mut self) {
+        let unavailable = environment().err();
+        if unavailable.is_none() {
+            always::provide_identity();
+        }
+        let sharing = Sharing::new(unavailable);
+        sharing.look();
+        self.system_sharing = Some(sharing);
+    }
+
+    pub(crate) fn sharing_status(&self) -> Option<SystemSharing> {
+        self.system_sharing.as_ref().map(Sharing::status)
+    }
+
+    /// Whether visitors get the desktop through the portal of this system.
+    pub(crate) fn shares_through_portal(&self) -> bool {
+        self.linux_share.is_some() || self.on_demand.is_some() || self.system_sharing.is_some()
+    }
+
+    /// The desktop that is open for a visitor right now.
+    pub(crate) fn open_share(&self) -> Option<Arc<Portal>> {
+        let on_demand = || self.on_demand.as_ref()?.current();
+        let system = || self.system_sharing.as_ref()?.current();
+        self.linux_share.clone().or_else(on_demand).or_else(system)
+    }
+
     fn check_share(&mut self, client: &str) -> Result<(), String> {
         let state = self.state.get_mut();
         if !client.starts_with(deskpane_iroh::PREFIX)
@@ -103,26 +136,20 @@ impl HostRuntime {
             || !state.paired_clients.iter().any(|p| p.client_id == client)
         {
             return Err(
-                "select an already paired iroh device and enable remote control first".into(),
+                "select a device paired with a connection code and enable remote control first".into(),
             );
         }
         if self.on_demand.is_some()
             || self.desktop.simulated()
             || self.linux_share.is_some()
-            || unsafe { libc::geteuid() } == 0
         {
             return Err("portal sharing requires a fresh, non-simulated ordinary-user Host".into());
         }
-        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-        let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
-        if !desktop_mode(
-            &desktop,
-            &wayland,
-            &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
-            std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some(),
-        ) {
-            return Err("sharing requires a KDE Wayland Desktop Mode session. Gaming Mode and headless sessions are unsupported".into());
-        }
+        environment().map_err(|reason| match reason {
+            SharingSetup::Root => "portal sharing requires a fresh, non-simulated ordinary-user Host",
+            _ => "sharing requires a KDE Wayland Desktop Mode session. Gaming Mode and headless sessions are unsupported",
+        })?;
+        always::provide_identity();
         Ok(())
     }
 
@@ -139,11 +166,49 @@ impl HostRuntime {
         if let Some(policy) = &self.on_demand {
             policy.stop(client);
         }
+        if let Some(sharing) = &self.system_sharing {
+            sharing.stop(client);
+        }
         if let Some(share) = &self.linux_share {
             if client.is_none_or(|id| id == share.client) {
                 share.close();
             }
         }
+    }
+}
+
+/// Whether this process runs where the portal backend is supported. The
+/// session of a process never changes.
+fn environment() -> Result<(), SharingSetup> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Err(SharingSetup::Root);
+    }
+    let var = |name| std::env::var(name).unwrap_or_default();
+    session_support(
+        &var("XDG_CURRENT_DESKTOP"),
+        &var("WAYLAND_DISPLAY"),
+        &var("XDG_SESSION_TYPE"),
+        std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some(),
+    )
+}
+
+fn session_support(
+    desktop: &str,
+    wayland: &str,
+    session: &str,
+    gamescope: bool,
+) -> Result<(), SharingSetup> {
+    if desktop_mode(desktop, wayland, session, gamescope) {
+        Ok(())
+    } else if gamescope
+        || desktop.to_ascii_lowercase().contains("gamescope")
+        || wayland.starts_with("gamescope")
+    {
+        Err(SharingSetup::GamingMode)
+    } else if session == "x11" {
+        Err(SharingSetup::X11)
+    } else {
+        Err(SharingSetup::OtherDesktop)
     }
 }
 
