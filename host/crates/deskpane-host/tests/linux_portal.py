@@ -9,6 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import threading
 import queue
+import random
 import time
 from unittest.mock import patch
 
@@ -412,6 +413,7 @@ def check(home):
         # after the real D-Bus FD transfer and check cleanup before any frame.
         module['Gst'].init(None)
         media = module['Media'](Portal(False), False)
+        media.emit = lambda *_: None
         with patch.object(media, 'play', side_effect=RuntimeError('fixture')):
             try:
                 media.pending.acquire()
@@ -428,6 +430,7 @@ def check(home):
         check_timing()
         check_congestion()
         check_resize()
+        check_layout_interleaving()
         check_fallback()
         check_encoder_timeout()
     finally:
@@ -590,6 +593,7 @@ def check_resize():
     with patch.object(media, 'play'), patch.object(GLib, 'timeout_add'):
         try:
             media.video(7, 60, 'bt709')
+            send('presented', 7, 0, 1)
             send('key', 'key_a', 1)
             send('button', 273, 1)
             media.resize((1920, 1080))
@@ -603,19 +607,98 @@ def check_resize():
             events.clear()
             media.resize((1080, 1920))
             media.video_error(media.worker)
-            assert packets[-1] == (b'B', 7, struct.pack('!IIII', 60, 450, 800, 2))
+            assert packets[-1] == (b'B', 7, struct.pack('!IIIII??', 60, 450, 800, 2, 2, True, True))
             assert media.size == (450, 800)
             for gen, serial in ((7, 1), (6, 2)):
-                send('presented', gen, serial)
+                send('presented', gen, serial, 2)
                 send('button', 272, 1)
             assert not events
-            send('presented', 7, 2)
+            send('presented', 7, 2, 2)
             send('move', 512, 200)
             send('button', 272, 1)
             assert events == [('move', [512, 200]), ('button', [272, 1])]
             assert not media.failed
         finally:
             media.stop(b'V')
+
+
+def check_layout_interleaving():
+    rng = random.Random(71)
+    for hardware in (False, True):
+        events, packets = [], []
+        portal = SimpleNamespace(node=42, size=(1280, 800), canvas_only=False,
+                                 notify=lambda op, args: events.append((op, args)),
+                                 pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
+        media = module['Media'](portal, False)
+        media.try_hardware = hardware
+        media.emit = lambda *args: packets.append(args)
+
+        def send(*args):
+            media.pending.acquire()
+            media.command(json.dumps(args))
+            assert not media.failed
+
+        def snapshot():
+            kind, gen, data = packets[-1]
+            assert kind == b'B' and gen == media.generation
+            fps, w, h, layout, opened, mapped, waiting = struct.unpack('!IIIII??', data)
+            assert fps == 60 and waiting and mapped == bool(portal.bounds)
+            if mapped:
+                assert (w, h) == ((450, 800) if portal.bounds[0] == 1080 else (1280, 800))
+            return gen, layout, opened
+
+        def click(allowed):
+            send('button', 272, 1)
+            send('button', 272, 0)
+            assert events == ([('button', [272, 1]), ('button', [272, 0])] if allowed else [])
+            events.clear()
+
+        with patch.object(media, 'play'), patch.object(GLib, 'timeout_add'):
+            try:
+                send('video', 7, 60, 'bt709')
+                media.resize((1080, 1920))
+                stale = media.worker, media.revision
+                packets.clear()  # The new Rust route never saw X from stream 7.
+                send('stop_video')
+                send('video', 8, 60, 'bt709')
+                media.reopen(*stale)
+                assert snapshot() == (8, 1, 2)
+                send('presented', 7, 1, 1)
+                click(False)
+                if hardware:
+                    media.video_error(media.worker)
+                    send('presented', 8, 1, 2)
+                    click(False)
+                send('presented', *snapshot())
+                click(True)
+                for _ in range(12):
+                    late = snapshot()
+                    for _ in range(5):
+                        action = rng.choice(['resize', 'open', 'stop', 'late', 'idr', 'fail'])
+                        if action == 'resize':
+                            media.resize(rng.choice([(1080, 1920), (1280, 800), None]))
+                        elif action == 'open':
+                            send('video', media.generation + 1, 60, 'bt709')
+                        elif action == 'stop':
+                            send('stop_video')
+                        elif action == 'late':
+                            send('presented', *late)
+                        elif action == 'fail' and media.running and media.hardware:
+                            media.video_error(media.worker)
+                        elif action == 'idr' and media.running:
+                            media.last_start = 0
+                            send('idr')
+                        if media.running and (media.resizing or media.awaiting_display):
+                            click(False)
+                    if not portal.bounds:
+                        media.resize((1080, 1920))
+                    send('video', media.generation + 1, 60, 'bt709')
+                    send('presented', *late)
+                    click(False)
+                    send('presented', *snapshot())
+                    click(True)
+            finally:
+                media.stop(b'V')
 
 
 def check_congestion():
@@ -687,7 +770,9 @@ def check_fallback():
                 assert media.portal is portal and media.running and not media.hardware
                 assert media.unsent == int(started)
                 assert not worker.is_alive() and media.fps == 120 and media.generation == 7
-                assert packets == [(b'B', 7, struct.pack('!IIII', 120, 1280, 720, 0))]
+                assert packets == [
+                    (b'B', 7, struct.pack('!IIIII??', 120, 1280, 720, 0, n, True, True))
+                    for n in (1, 2)]
                 replacement = media.worker
                 media.video_error(worker)
                 media.check_first(worker)

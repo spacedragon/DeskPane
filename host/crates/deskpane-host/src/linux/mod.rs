@@ -58,7 +58,7 @@ struct Routes {
     video_id: u16,
     layout_pending: bool,
     unmapped: bool,
-    awaiting_display: Option<u32>,
+    awaiting_display: Option<(u32, u32)>,
     software_size: Option<(u32, u32)>,
     hardware_size: Option<(u32, u32)>,
     requested_bps: u32,
@@ -580,12 +580,12 @@ impl Portal {
         {
             return Err("input requires a local device grant and active video".into());
         }
-        if let Some(layout) = routes.awaiting_display {
+        if let Some((layout, open_id)) = routes.awaiting_display {
             let (id, sink) = routes.video.as_ref().unwrap();
             if !sink.portal_presented() {
                 return Err("waiting for resized display".into());
             }
-            self.send(json!(["presented", id, layout]))?;
+            self.send(json!(["presented", id, layout, open_id]))?;
             routes.awaiting_display = None;
         }
         self.send(event)
@@ -658,21 +658,22 @@ impl Routes {
                     if *id == generation {
                         self.layout_pending = true;
                         self.unmapped = bytes[4] == 0;
-                        self.awaiting_display = Some(u32::from_be_bytes(bytes[..4].try_into().unwrap()));
+                        self.awaiting_display = None;
                         sink.portal_boundary();
                     }
                 }
             }
-            b'B' if bytes.len() == 16 => {
+            b'B' if bytes.len() == 22 => {
                 if let Some((id, sink)) = &self.video {
                     if *id == generation {
-                        let [fps, width, height, layout] = std::array::from_fn(|i| {
+                        let [fps, width, height, layout, open_id] = std::array::from_fn(|i| {
                             u32::from_be_bytes(bytes.as_chunks::<4>().0[i])
                         });
-                        if self.layout_pending && self.awaiting_display != Some(layout) {
-                            return;
-                        }
+                        // The previous route may have consumed (or discarded) X.
+                        // Every open carries the complete current layout.
                         self.layout_pending = false;
+                        self.unmapped = bytes[20] == 0;
+                        self.awaiting_display = (bytes[21] != 0).then_some((layout, open_id));
                         self.hardware_size = None;
                         self.software_size = Some((width, height));
                         // Fence outstanding writes after the old worker joined.
