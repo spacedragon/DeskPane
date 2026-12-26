@@ -436,6 +436,25 @@ impl IntelRateChange {
 }
 
 impl Quality {
+    /// A whole window of ordinary frames still over budget even if the
+    /// encoder scaled linearly to its minimum. Try that setting directly
+    /// before considering a smaller picture. Normal recovery still applies.
+    #[cfg(any(windows, test))]
+    pub(super) fn for_overrun(&mut self, request: u32, path: u32, actual: u64) -> u32 {
+        if request <= MIN_REQUEST || actual.saturating_mul(u64::from(MIN_REQUEST))
+            <= u64::from(request) * u64::from(path)
+        {
+            return request;
+        }
+        if let Some(g) = &mut self.adaptive {
+            g.bps = MIN_REQUEST;
+            g.stable = None;
+            g.rising = None;
+            g.clean = 0;
+        }
+        MIN_REQUEST
+    }
+
     /// A driver stuck at its cold rate can also exhaust the available
     /// compression controls. Output must still prove a sustained overrun.
     #[cfg(any(windows, test))]

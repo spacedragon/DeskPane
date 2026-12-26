@@ -16,6 +16,10 @@ struct Window {
 pub(super) struct Resolution {
     enabled: bool,
     reduced_at_bps: Option<u32>,
+    fps: u32,
+    native_bits: u64,
+    half_bits: Option<u64>,
+    overrun_bps: u64,
     last_sample: Option<Instant>,
     last_poll: Option<Instant>,
     cooldown: Option<Instant>,
@@ -66,6 +70,16 @@ impl Resolution {
     pub(super) fn reset_samples(&mut self) {
         self.window = Window::default();
         self.consecutive = 0;
+        self.overrun_bps = 0;
+    }
+
+    pub(super) fn set_fps(&mut self, fps: u32) {
+        self.fps = fps;
+        self.reset_samples();
+    }
+
+    pub(super) fn overrun_bps(&self) -> u64 {
+        self.overrun_bps
     }
 
     pub(super) fn interrupt(&mut self) {
@@ -79,6 +93,7 @@ impl Resolution {
     /// Only ordinary deltas enter the size estimate. Discard the largest
     /// sample per window so a single scene cut cannot justify a resize.
     pub(super) fn delta(&mut self, bytes: usize, fps: u32) {
+        self.fps = fps;
         let w = &mut self.window;
         if w.start.is_some() {
             let rate = bytes as u64 * 8 * u64::from(fps);
@@ -101,9 +116,13 @@ impl Resolution {
         if !self.enabled {
             return false;
         }
+        // A fast half-size stream says little about the native encoder's
+        // floor. Reserve 20% above its last observed ordinary frame cost.
+        let required = self.native_bits * u64::from(self.fps) * 6 / 5;
+        let fits = u64::from(path) >= required;
         let recovered = self
             .reduced_at_bps
-            .is_some_and(|entry| path >= entry.saturating_mul(2) || path >= native);
+            .is_some_and(|entry| path >= native || (path >= entry.saturating_mul(2) && fits));
         if self.path.abs_diff(path) > self.path / 4 {
             self.path = path;
             if !recovered || self.recovered_since.is_none() {
@@ -167,16 +186,28 @@ impl Resolution {
             return (debt == Some(false) || still)
                 && now.duration_since(since).as_secs() >= self.restore_seconds(4);
         }
-        if !self.half() && (!exhausted || path >= native) {
+        if !self.half() && path >= native {
             self.interrupt();
             return false;
         }
         let Some(blocked) = debt else { return false };
+        let half = self.half();
+        let trial = self
+            .native_since
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(8));
+        if exhausted && self.overrun_bps > 0 {
+            self.reset_samples();
+        }
+        let period = if half {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(500)
+        };
         let w = &mut self.window;
         let elapsed = now.duration_since(*w.start.get_or_insert(now));
         w.samples += 1;
         w.blocked += u32::from(blocked);
-        if elapsed < Duration::from_secs(1) {
+        if elapsed < period {
             return self.ready();
         }
         let w = std::mem::replace(
@@ -187,24 +218,43 @@ impl Resolution {
             },
         );
         let rate = u64::from(path);
-        let steady = elapsed < Duration::from_secs(2) && w.frames >= 3;
-        let qualifies = if self.half() {
+        if elapsed >= period * 2 || w.frames < 3 {
+            self.reset_samples();
+            return false;
+        }
+        let mean = (w.total - w.largest) / u64::from(w.frames - 1);
+        let bits = mean.div_ceil(u64::from(self.fps));
+        let qualifies = if half {
             // Try native detail even at the same limit when the content
             // becomes easier. Back off if that trial later had to be undone.
             // Smooth delivery at the cap is not spare capacity. Require
             // a quarter of the budget free throughout a same-path trial.
             let spare = w.total <= rate * u64::from(w.frames) * 3 / 4;
-            w.blocked == 0 && spare
+            // Spare capacity alone may reflect a low encoder request.
+            // Require a matching fall in per-frame cost relative to the
+            // first unblocked half-size window before relaxing the floor.
+            if w.blocked == 0 && bits > 0 {
+                self.half_bits.get_or_insert(bits);
+            }
+            let simpler = self.half_bits.is_some_and(|base| {
+                u128::from(bits) * u128::from(required) <= u128::from(base) * u128::from(rate)
+            });
+            w.blocked == 0 && spare && (fits || simpler)
         } else {
-            w.blocked >= 2
-                && w.blocked * 20 >= w.samples
-                && w.total - w.largest > rate * u64::from(w.frames.saturating_sub(1))
+            let over = w.blocked >= 2 && w.blocked * 20 >= w.samples && mean > rate;
+            self.overrun_bps = if over && !trial && !exhausted {
+                mean
+            } else {
+                0
+            };
+            if over && (exhausted || trial) {
+                self.native_bits = bits;
+                true
+            } else {
+                false
+            }
         };
-        self.consecutive = if steady && qualifies {
-            self.consecutive + 1
-        } else {
-            0
-        };
+        self.consecutive = if qualifies { self.consecutive + 1 } else { 0 };
         self.ready()
     }
 
@@ -236,11 +286,13 @@ impl Resolution {
         *self = Self {
             enabled: self.enabled,
             relapses: self.relapses,
+            fps: self.fps,
+            native_bits: self.native_bits,
             native_since: (!reduce).then_some(now),
             path,
             reduced_at_bps: reduce.then_some(path),
             last_sample: Some(now),
-            cooldown: Some(now + Duration::from_secs(if reduce { 1 } else { 8 })),
+            cooldown: reduce.then_some(now + Duration::from_secs(1)),
             ..Self::default()
         };
     }
@@ -301,12 +353,12 @@ mod tests {
         assert!(!run(
             &mut c,
             t + Duration::from_secs(1),
-            2,
+            1,
             PATH,
             true,
             true
         ));
-        assert!(run(&mut c, t + Duration::from_secs(3), 1, PATH, true, true));
+        assert!(run(&mut c, t + Duration::from_secs(2), 1, PATH, true, true));
     }
 
     #[test]
@@ -329,8 +381,16 @@ mod tests {
         let t = t + Duration::from_secs(8);
         c.applied(t, PATH);
         assert!(!c.half());
-        assert!(!run(&mut c, t, 8, PATH, true, true));
-        assert!(run(&mut c, t + Duration::from_secs(8), 4, PATH, true, true));
+        // A failed native trial can retreat before compression exhausts.
+        assert!(!run(&mut c, t, 1, PATH, false, true));
+        assert!(run(
+            &mut c,
+            t + Duration::from_secs(1),
+            1,
+            PATH,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -389,7 +449,7 @@ mod tests {
             (SoftDebt, 25, &[]),
             (Released, 12, &[9000]),
             (Flap, 600, &[]),
-            (CleanFlap, 600, &[4000, 22016, 48000, 62016, 96000, 106033]),
+            (CleanFlap, 600, &[4000, 21016, 48000, 61016, 96000, 101016]),
             (Sparse(500, false), 6, &[4000]),
             (Sparse(550, false), 6, &[4400]),
             (Sparse(500, true), 6, &[4000]),
@@ -465,7 +525,8 @@ mod tests {
                         SoftDebt => 4_000,
                         Burst if i == 56 => 239_875,
                         Flap if !c.half() => 19_000,
-                        CleanFlap if !c.half() && path == LOW => 19_000,
+                        // The native floor genuinely fits at 4 Mbps, but not at 2.
+                        CleanFlap if !c.half() && path == LOW => 6_600,
                         _ => (path / 480 * 95 / 100) as usize,
                     };
                     budget.charge(now, bytes);
@@ -510,8 +571,8 @@ mod tests {
                     }
                     now = start + elapsed;
                     if fps != cadence.budget_fps() {
-                        c.reset_samples();
                         fps = cadence.budget_fps();
+                        c.set_fps(fps);
                         budget.set_fps(now, fps);
                     }
                     let fresh = if interval == 0 {
@@ -542,6 +603,115 @@ mod tests {
                         budget.charge(now, 10_000);
                     }
                 }
+            }
+        }
+        // A changed denominator may raise the native threshold, but it
+        // cannot erase a stall just before the change.
+        for (stalls, expected) in [(false, 900), (true, 1101)] {
+            let mut c = Resolution::new(true, 3840, 2160);
+            let start = Instant::now();
+            c.applied(start, 30_000_000);
+            let start = start + Duration::from_secs(2);
+            for i in 0..=expected {
+                let at = start + Duration::from_millis(i * 10);
+                if matches!(i, 300 | 500 | 700) {
+                    c.set_fps(if i == 300 { 120 } else { 60 });
+                }
+                let native = if (300..500).contains(&i) {
+                    90_000_000
+                } else {
+                    NATIVE
+                };
+                let blocked = stalls && (699..=700).contains(&i);
+                let ready = c.observe(at, 50_000_000, native, false, Some(blocked));
+                if ready != (i == expected) {
+                    mismatches.push(format!("denominator boundary: {i}, stalls={stalls}"));
+                    break;
+                }
+                if !blocked {
+                    c.delta(10_000, c.fps.max(60));
+                }
+            }
+        }
+        // 19 KB at 60 fps needs 9.12 Mbps, or 10.944 with headroom.
+        // The 4 Mbps path is perfectly smooth at half size.
+        for (path, bytes, earliest, latest) in [
+            (HIGH, 3975, None, None),
+            (11_000_000, 10_000, Some(4.), Some(4.05)),
+            (HIGH, 1000, Some(6.), Some(7.05)),
+            (HIGH, 5833, None, None),
+            (NATIVE, 10_000, Some(4.), Some(4.05)),
+        ] {
+            use super::super::quality::Quality;
+            use crate::EncoderTier;
+            let mut c = Resolution::new(true, 3840, 2160);
+            let start = Instant::now();
+            let mut q = Quality::new(LOW, start);
+            let mut budget = Budget::new(start, 60, LOW);
+            let mut first = None;
+            let mut restored = None;
+            let mut down_again = None;
+            for i in 0..60 * 35 {
+                let at = start + Duration::from_secs_f64(i as f64 / 60.);
+                let limit = if i < 600 { LOW } else { path };
+                if budget.target != limit {
+                    budget.change(at, limit);
+                }
+                let blocked = budget.blocked(at);
+                let constrained = c.constrained(&budget, at, false);
+                let mut desired = q.target(limit, NATIVE, EncoderTier::Amf, at);
+                if c.observe(at, limit, NATIVE, q.exhausted(desired), Some(constrained))
+                    && !constrained
+                {
+                    let sec = i as f64 / 60.;
+                    c.applied(at, limit);
+                    if first.is_none() {
+                        first = Some(sec);
+                    } else if !c.half() {
+                        restored = Some(sec - 10.);
+                    } else {
+                        down_again = Some(sec - 10. - restored.unwrap());
+                        break;
+                    }
+                    q = Quality::new(limit, at);
+                    desired = limit;
+                }
+                desired = q.for_overrun(desired, limit, c.overrun_bps());
+                if q.request(desired, at) {
+                    q.accepted(true);
+                }
+                if blocked {
+                    q.budget_skip();
+                    continue;
+                }
+                if q.should_reopen(at) {
+                    q.reopened();
+                    c.interrupt();
+                }
+                let size = if c.half() {
+                    if i < 600 {
+                        3975
+                    } else {
+                        bytes
+                    }
+                } else {
+                    19_000
+                };
+                c.delta(size, 60);
+                if let Some(rate) = budget.charge(at, size) {
+                    q.observe(rate);
+                }
+            }
+            let timely = match (restored, earliest, latest) {
+                (Some(t), Some(lo), Some(hi)) => (lo..=hi).contains(&t),
+                (None, None, None) => true,
+                _ => false,
+            };
+            if first.is_none_or(|s| s > 3.)
+                || !timely
+                || (path == HIGH && bytes == 1000 && down_again.is_none_or(|s| s > 2.))
+            {
+                mismatches.push(format!("path={path} bytes={bytes} first={first:?} restore={restored:?} relapse={down_again:?}"));
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));

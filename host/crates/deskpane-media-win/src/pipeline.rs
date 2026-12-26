@@ -667,7 +667,7 @@ fn run_windows_display_pipeline<F>(
                     pacer.set_game(game_mode);
                     pacer.set_fps(cadence.fps());
                     if cadence.budget_fps() != fps {
-                        resolution.reset_samples();
+                        resolution.set_fps(cadence.budget_fps());
                         quality.set_fps(fps, cadence.budget_fps());
                         fps = cadence.budget_fps();
                         budget.set_fps(before, fps);
@@ -941,6 +941,7 @@ fn run_windows_display_pipeline<F>(
                                 }
                             }
                         }
+                        desired = quality.for_overrun(desired, target, resolution.overrun_bps());
                         // Wait out a slow path. On a still picture the entire
                         // native sample budget is available without a burst.
                         improve = !resolution.half() && reuse_latest && started && key.replacement.is_none() && !masked && capture.ordinary()
