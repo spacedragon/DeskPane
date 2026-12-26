@@ -325,6 +325,8 @@ pub fn office_chroma_444_row(
                 .gap(px(12.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -343,11 +345,13 @@ pub fn office_chroma_444_row(
                         ),
                 )
                 .child(
-                    office_chroma_444_switch(surface, &state).on_change(move |checked, _, cx| {
-                        controller.update(cx, |ctrl, cx| {
-                            ctrl.set_office_chroma_444(&host_id, *checked, cx);
-                        });
-                    }),
+                    office_chroma_444_switch(surface, &state)
+                        .flex_shrink_0()
+                        .on_change(move |checked, _, cx| {
+                            controller.update(cx, |ctrl, cx| {
+                                ctrl.set_office_chroma_444(&host_id, *checked, cx);
+                            });
+                        }),
                 ),
         )
         .child(
