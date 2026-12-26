@@ -1426,8 +1426,9 @@ async fn ask(
         return Decision::Unavailable;
     };
     let (responder, answer) = tokio::sync::oneshot::channel();
+    let previous = deskpane_iroh::approval::verified_path(&conn);
     let request = PendingPairingApproval {
-        verify: Box::new(move || deskpane_iroh::approval::verified_path(&conn)),
+        verify: Box::new(move || deskpane_iroh::approval::approval_path(&conn, previous)),
         client_id: id.into(),
         client_name: name.into(),
         comparison,
@@ -1570,7 +1571,7 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let conn = conn.clone();
     let valid = move || match decision {
-        Decision::Allow(path) => approval::verified_path(&conn) == Some(path),
+        Decision::Allow(path) => approval::approval_path(&conn, Some(path)) == Some(path),
         _ => approval::verified(&conn).is_some(),
     };
     complete_pairing(stream, rt, id, name, Pairing::Nearby(decision.reason(), Arc::new(valid))).await

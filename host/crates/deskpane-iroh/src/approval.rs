@@ -109,9 +109,13 @@ fn current(c: &Connection) -> Option<(SocketAddr, IpAddr, iroh::endpoint::PathId
 /// Only the selected path can authorize a request. Re-read it after the
 /// interface lookup and require the local address reported by QUIC.
 pub fn verified_path(c: &Connection) -> Option<VerifiedPath> {
+    probe(c, true)
+}
+
+fn probe(c: &Connection, neighbor: bool) -> Option<VerifiedPath> {
     let (peer, local, path) = current(c)?;
     let nets: Vec<_> = interfaces::networks().collect();
-    let (net, index) = interfaces::source(peer, &nets, true)?;
+    let (net, index) = interfaces::source(peer, &nets, neighbor)?;
     if local.to_canonical() != IpAddr::V4(net.addr())
         || current(c) != Some((peer, local, path))
         || c.close_reason().is_some()
@@ -125,6 +129,43 @@ pub fn verified_path(c: &Connection) -> Option<VerifiedPath> {
         local,
         index,
     })
+}
+
+impl VerifiedPath {
+    pub fn peer(self) -> SocketAddr {
+        self.peer
+    }
+}
+
+// Only retry an empty selection. Never wait for a closed connection, relay,
+// different route or unresolved neighbour to become eligible for approval.
+pub fn approval_path(c: &Connection, previous: Option<VerifiedPath>) -> Option<VerifiedPath> {
+    retry_empty(previous, || {
+        if c.close_reason().is_some() {
+            return Err(());
+        }
+        if !c.paths().iter().any(|p| p.is_selected()) {
+            return Ok(None);
+        }
+        verified_path(c).map(Some).ok_or(())
+    })
+}
+
+fn retry_empty<T: Copy + Eq>(
+    previous: Option<T>,
+    mut sample: impl FnMut() -> Result<Option<T>, ()>,
+) -> Option<T> {
+    if let Some(path) = sample().ok()? {
+        return Some(path);
+    }
+    let expected = previous?;
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(5));
+        if let Some(path) = sample().ok()? {
+            return (path == expected).then_some(path);
+        }
+    }
+    None
 }
 
 pub fn verified(c: &Connection) -> Option<SocketAddr> {
@@ -157,10 +198,27 @@ pub async fn wait_lan(c: &Connection) -> Result<SocketAddr, &'static str> {
     .unwrap_or(Err(reason))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReviewEnd {
+    Closed,
+    Lost,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ReplyPath {
+    #[default]
+    Verified,
+    Empty,
+    NeighborPending,
+    Changed,
+}
+
 #[derive(Default)]
-struct Review {
+pub struct Review {
     deadline: Option<Instant>,
     gaps: u8,
+    last: Option<VerifiedPath>,
+    reply: ReplyPath,
 }
 
 impl Review {
@@ -179,20 +237,83 @@ impl Review {
     }
 }
 
-pub async fn path_lost(c: &Connection) {
-    let mut paths = c.paths_stream();
-    let mut review = Review::default();
-    loop {
-        // Recheck the route even when QUIC sees no socket change.
-        tokio::select! {
-            _ = c.closed() => return,
-            snapshot = paths.next() => if snapshot.is_none() { return; },
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-        }
-        if review.lost(Instant::now(), verified(c)) {
-            return;
+impl Review {
+    pub fn client(initial: VerifiedPath) -> Self {
+        Self {
+            last: Some(initial),
+            ..Self::default()
         }
     }
+
+    pub fn reply_path(&self) -> &ReplyPath {
+        &self.reply
+    }
+
+    // Record evidence while waiting. An empty snapshot is not evidence of
+    // migration. A neighbor refresh is benign only on the same direct route.
+    fn observe(
+        &mut self,
+        verified: Option<VerifiedPath>,
+        route: Option<VerifiedPath>,
+        empty: bool,
+    ) {
+        if let Some(path) = verified {
+            self.last = Some(path);
+            self.reply = ReplyPath::Verified;
+        } else if self.reply != ReplyPath::Changed {
+            self.reply = if empty {
+                ReplyPath::Empty
+            } else if route.is_some() && route == self.last {
+                ReplyPath::NeighborPending
+            } else {
+                ReplyPath::Changed
+            };
+        }
+    }
+
+    pub async fn watch(&mut self, c: &Connection) -> ReviewEnd {
+        self.watch_with(c, verified_path).await
+    }
+
+    async fn watch_with(
+        &mut self,
+        c: &Connection,
+        sample: impl Fn(&Connection) -> Option<VerifiedPath>,
+    ) -> ReviewEnd {
+        let mut paths = c.paths_stream();
+        loop {
+            tokio::select! {
+                _ = c.closed() => return ReviewEnd::Closed,
+                snapshot = paths.next() => if snapshot.is_none() { return ReviewEnd::Closed; },
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            let path = sample(c);
+            // The timer can win the select even when closure is ready.
+            // Never charge a normal close against the review's gap budget.
+            if c.close_reason().is_some() {
+                return ReviewEnd::Closed;
+            }
+            if self.lost(Instant::now(), path.map(VerifiedPath::peer)) {
+                return ReviewEnd::Lost;
+            }
+            if self.last.is_some() {
+                let empty = !c.paths().iter().any(|p| p.is_selected());
+                let route = if path.is_none() && !empty {
+                    probe(c, false)
+                } else {
+                    None
+                };
+                if c.close_reason().is_some() {
+                    return ReviewEnd::Closed;
+                }
+                self.observe(path, route, empty);
+            }
+        }
+    }
+}
+
+pub async fn path_lost(c: &Connection) -> ReviewEnd {
+    Review::default().watch(c).await
 }
 
 pub fn direct(c: &Connection) -> Option<SocketAddr> {
@@ -285,15 +406,49 @@ mod tests {
         assert!(review.lost(now + GRACE, None));
     }
 
-    #[test]
-    fn approval_is_bound_to_one_connection_path_and_interface() {
-        let path = VerifiedPath {
+    fn fixture() -> VerifiedPath {
+        VerifiedPath {
             connection: 1,
             path: Default::default(),
             peer: "192.168.10.5:40000".parse().unwrap(),
             local: "192.168.10.4".parse().unwrap(),
             index: 7,
+        }
+    }
+
+    #[test]
+    fn nearby_final_empty_snapshot_and_neighbor_refresh_preserve_a_reply() {
+        let path = fixture();
+        let mut review = Review::client(path);
+        review.observe(None, None, true);
+        assert_eq!(*review.reply_path(), ReplyPath::Empty);
+        review.observe(None, Some(path), false);
+        assert_eq!(*review.reply_path(), ReplyPath::NeighborPending);
+        for other in [None, Some(VerifiedPath { index: 8, ..path })] {
+            review.observe(None, other, false);
+            review.observe(None, None, true);
+            assert_eq!(*review.reply_path(), ReplyPath::Changed);
+            review.observe(Some(path), None, false);
+            assert_eq!(*review.reply_path(), ReplyPath::Verified);
+        }
+    }
+
+    #[test]
+    fn nearby_final_host_retries_only_an_empty_selection_on_the_original_path() {
+        let samples = |second| {
+            let mut values = [Ok(None), second, Ok(Some(1))].into_iter();
+            retry_empty(Some(1), || values.next().unwrap())
         };
+        assert_eq!(samples(Ok(Some(1))), Some(1));
+        assert_eq!(samples(Ok(Some(2))), None);
+        assert_eq!(samples(Err(())), None);
+        assert_eq!(retry_empty(Some(1), || Ok(None)), None);
+        assert_eq!(retry_empty(None::<u8>, || Ok(None)), None);
+    }
+
+    #[test]
+    fn approval_is_bound_to_one_connection_path_and_interface() {
+        let path = fixture();
         assert_ne!(
             path,
             VerifiedPath {
@@ -342,12 +497,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn review_ends_on_close_and_proofs_cannot_be_replayed() {
-        use crate::{Endpoint, EndpointAddr, RelayMode};
+    async fn endpoints() -> (crate::Endpoint, crate::Endpoint) {
+        use crate::{Endpoint, RelayMode};
         use iroh::endpoint::presets;
-        use std::time::Duration;
-        use tokio::time::timeout;
         let local = || {
             Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
@@ -357,6 +509,74 @@ mod tests {
         };
         let server = local().alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
         let client = local().bind().await.unwrap();
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn nearby_final_close_after_three_recovered_gaps_is_not_a_fourth_gap() {
+        use deskpane_protocol::{
+            read_message, write_message, MessageBody, PairResponse, WireMessage,
+        };
+        use std::future::Future;
+        let (host, client) = endpoints().await;
+        let addr = crate::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (conn, peer) = tokio::join!(client.connect(addr, ALPN), async {
+            host.accept().await.unwrap().await.unwrap()
+        });
+        let conn = conn.unwrap();
+        let (mut request, mut response) = conn.open_bi().await.unwrap();
+        let tag = send(&mut request, &conn, "Visitor").await.unwrap();
+        let (mut writer, mut reader) = peer.accept_bi().await.unwrap();
+        assert_eq!(receive(&mut reader, &peer).await.unwrap().1, tag);
+
+        // Simulate a verified LAN on loopback until the real connection closes.
+        let path = fixture();
+        let mut reviews: Vec<_> = (0..100)
+            .map(|_| {
+                let mut review = Review::client(path);
+                for _ in 0..3 {
+                    assert!(!review.lost(Instant::now(), None));
+                    assert!(!review.lost(Instant::now(), Some(path.peer())));
+                }
+                review
+            })
+            .collect();
+        let mut watches: Vec<_> = reviews
+            .iter_mut()
+            .map(|r| Box::pin(r.watch_with(&conn, |c| c.close_reason().is_none().then_some(path))))
+            .collect();
+        for watch in &mut watches {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(watch.as_mut().poll(&mut cx).is_pending());
+        }
+        let reply = WireMessage::v1(MessageBody::PairResponse(PairResponse {
+            approved: true,
+            host_id: "host".into(),
+            host_name: "Host".into(),
+            auth_token: Some("fixture".into()),
+            reason: None,
+        }));
+        write_message(&mut writer, &reply).await.unwrap();
+        writer.finish().unwrap();
+        writer.stopped().await.unwrap();
+        peer.close(0u32.into(), b"");
+        conn.closed().await;
+        // Make both arms ready without depending on packet timing.
+        tokio::time::sleep(Duration::from_millis(510)).await;
+        let mut lost = 0;
+        for watch in watches {
+            lost += usize::from(watch.await == ReviewEnd::Lost);
+        }
+        let msg = read_message(&mut response).await.unwrap().unwrap();
+        assert!(matches!(msg.body, MessageBody::PairResponse(r) if r.approved));
+        assert_eq!(lost, 0);
+    }
+
+    #[tokio::test]
+    async fn review_ends_on_close_and_proofs_cannot_be_replayed() {
+        use crate::EndpointAddr;
+        use tokio::time::timeout;
+        let (server, client) = endpoints().await;
         let socket = server.bound_sockets()[0];
         let remote = EndpointAddr::new(server.id()).with_ip_addr(socket);
         let mut previous = Vec::new();
