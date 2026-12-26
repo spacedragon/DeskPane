@@ -509,3 +509,30 @@ impl Backend for X11 {
 #[cfg(test)]
 #[path = "tests/incremental.rs"]
 mod incremental;
+
+#[cfg(test)]
+#[test]
+fn targets_reply_cannot_convert_text_under_a_replacement_grant() {
+    use tokio::sync::watch;
+
+    let (old, permission) = watch::channel(());
+    let (current, grants) = watch::channel(permission);
+    let mut access = super::Access {
+        grants: Some(grants),
+        ..Default::default()
+    };
+    let conversions = std::cell::Cell::new(0);
+    let convert = || {
+        conversions.set(conversions.get() + 1);
+        Ok(())
+    };
+    access.new_selection();
+    drop(old);
+    let (_fresh, permission) = watch::channel(());
+    current.send_replace(permission);
+    assert!(!access.request_text(convert).unwrap());
+    assert_eq!(conversions.get(), 0);
+    access.new_selection();
+    assert!(access.request_text(convert).unwrap());
+    assert_eq!(conversions.get(), 1);
+}

@@ -495,3 +495,73 @@ fn isolated_wayland_transfer_without_eof() {
     assert_eq!(reader.read_text(), TextRead::TooLarge);
     assert_eq!(reader.count(), count);
 }
+
+#[cfg(test)]
+#[test]
+fn native_text_requests_and_completion_follow_the_original_selection() {
+    use super::{Access, Snapshot, TextRead};
+    use std::{cell::Cell, rc::Rc};
+    use tokio::sync::{broadcast, watch};
+
+    let (grant, permission) = watch::channel(());
+    let (current, grants) = watch::channel(permission);
+    let mut state = State {
+        access: Access {
+            grants: Some(grants),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let requests = Rc::new(Cell::new(0));
+    let offer = |state: &mut State| {
+        state.access.new_selection();
+        let requests = requests.clone();
+        state.deferred = Some(Deferred(Box::new(move |tx| {
+            if let Some(mut tx) = tx {
+                requests.set(requests.get() + 1);
+                tx.write_all(b"copy").unwrap();
+            }
+        })));
+    };
+    offer(&mut state);
+    state.request(true).unwrap();
+    assert_eq!(requests.get(), 0);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 1);
+    let late = state.transfer();
+    assert!(matches!(late, Change::Text(..)));
+
+    // Transport withdraws while the native session is still running.
+    offer(&mut state);
+    drop(grant);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 1);
+    assert!(state.deferred.is_none());
+    let (_fresh, permission) = watch::channel(());
+    current.send_replace(permission);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 1);
+
+    let mut snapshot = Snapshot::default();
+    let (changes, mut rx) = broadcast::channel(2);
+    let (images, _) = broadcast::channel(1);
+    snapshot.apply(1, late, &changes, &images);
+    assert_eq!(snapshot.text, TextRead::None);
+    assert!(rx.try_recv().is_err());
+    offer(&mut state);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 2);
+    snapshot.apply(2, state.transfer(), &changes, &images);
+    assert_eq!(rx.try_recv().unwrap(), "copy");
+    drop(_fresh);
+    assert_eq!(snapshot.read_text(), TextRead::None);
+
+    state.image = true;
+    offer(&mut state);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 2);
+    state.requested = true;
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 3);
+    assert!(matches!(state.transfer(), Change::Png(_)));
+}
