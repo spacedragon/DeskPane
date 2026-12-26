@@ -788,11 +788,17 @@ fn run_windows_display_pipeline<F>(
                         still.invalidate();
                         refresh = false;
                     }
+                    use crate::encode::Recovery;
                     let sampled = std::time::Instant::now();
+                    let valid = fresh.is_some() || pacer.has_waiting() || still.can_reuse(false) || last_bgra.is_some();
+                    let (requested_key, plan) = key.repair_input(
+                        sampled, valid, acquire.missing_texture, &force_idr, config.recovery.as_deref(),
+                    )?;
                     let present_at = fresh.as_ref().and_then(|f| f.present_at);
                     let resolved = pacer.resolve(
                         sampled,
-                        immediate,
+                        immediate || requested_key || plan != Recovery::Normal || restarted
+                            || conversion.awaiting_nv12_key || key.pending && pacer.has_waiting(),
                         fresh,
                         present_at,
                         acquire.pointer_only,
@@ -807,7 +813,7 @@ fn run_windows_display_pipeline<F>(
                     }
                     media_only = true;
                     // Consume both sources even on the first frame.
-                    let request = force_idr.swap(false, Ordering::AcqRel)
+                    let request = requested_key
                         | fresh.as_ref().is_some_and(|f| f.force_idr);
                     // Idle is not an invalid duplication. Report the absence
                     // once, keep polling, and let actual errors trigger rebind.
@@ -821,12 +827,10 @@ fn run_windows_display_pipeline<F>(
                         reported = true;
                         media_outage = true;
                     }
-                    use crate::encode::Recovery;
                     let now = std::time::Instant::now();
                     let mut held = false;
                     let mut pressure = false;
                     let mut blocked = false;
-                    let mut plan = Recovery::Normal;
                     let reuse_latest = idle && still.can_reuse(pacer.has_waiting());
                     let mut improve = false;
                     if let Some(ctrl) = &config.recovery {
@@ -838,7 +842,6 @@ fn run_windows_display_pipeline<F>(
                         held = ctrl.hold.load(Ordering::Acquire);
                         pressure = ctrl.backpressure.load(Ordering::Acquire);
                         blocked = budget.blocked(now);
-                        plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
                         let mut desired = quality.target(target, ceiling, tier, now);
                         // Wait out a slow path. On a still picture the entire
                         // native sample budget is available without a burst.
@@ -901,7 +904,7 @@ fn run_windows_display_pipeline<F>(
                     let force = key.replacement.is_some() || conversion.awaiting_nv12_key || (explicit && !ltr)
                         || key.next(
                             created.elapsed(),
-                            !idle || converter.last_output_texture().is_some(),
+                            !idle || reuse_latest,
                             request,
                         ).map_err(|msg| {
                             let err = crate::EncodeError::Backend(msg);
@@ -924,7 +927,7 @@ fn run_windows_display_pipeline<F>(
                     let convert = std::time::Instant::now();
                     let sample_bits = encoder.config().bitrate_bps / encoder.config().fps.max(1);
                     let refine = improve && !force && !ltr && !refresh && still.ready(now, sample_bits);
-                    let reuse = force || ltr || refine || (reuse_latest && refresh && !hold);
+                    let reuse = valid && (force || ltr || refine || (reuse_latest && refresh && !hold));
                     let sample = if fresh.is_none() && !reuse {
                         None
                     } else if fresh.is_none() && converter.last_output_texture().is_some() {
@@ -1137,6 +1140,7 @@ fn run_windows_display_pipeline<F>(
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct KeyRecovery {
+    missing_since: Option<std::time::Instant>,
     replacement: Option<std::time::Duration>,
     first_seen: bool,
     pending: bool,
@@ -1146,6 +1150,33 @@ struct KeyRecovery {
 
 #[cfg(any(windows, test))]
 impl KeyRecovery {
+    // Consume a repair only after we have a valid input. The converter may
+    // still own an old output texture after DXGI reported a missing image.
+    fn repair_input(
+        &mut self,
+        now: std::time::Instant,
+        valid: bool,
+        missing: bool,
+        force: &AtomicBool,
+        ctrl: Option<&RecoveryControl>,
+    ) -> Result<(bool, crate::encode::Recovery), String> {
+        use crate::encode::Recovery;
+        if !valid {
+            if missing {
+                self.missing_since.get_or_insert(now);
+            }
+            if self.missing_since.is_some_and(|start| now.duration_since(start).as_millis() >= 500) {
+                return Err("desktop update did not supply usable pixels".into());
+            }
+            return Ok((false, Recovery::Normal));
+        }
+        self.missing_since = None;
+        Ok((
+            force.swap(false, Ordering::AcqRel),
+            ctrl.map_or(Recovery::Normal, |c| std::mem::take(&mut *c.pending.lock().unwrap())),
+        ))
+    }
+
     fn replacing(&mut self, now: std::time::Duration) {
         self.replacement = Some(now);
     }
@@ -1297,4 +1328,32 @@ fn replacement_needs_an_idr_by_its_deadline_even_with_continuous_deltas() {
     assert!(key.accept_output(true));
     assert!(key.check(Duration::from_secs(5)).is_ok());
     assert!(key.accept_output(false));
+}
+
+#[test]
+fn repairs_keep_their_request_until_current_pixels_exist() {
+    use crate::encode::Recovery;
+    let start = std::time::Instant::now();
+    let ctrl = RecoveryControl::default();
+    *ctrl.pending.lock().unwrap() = Recovery::Compact;
+    let force = AtomicBool::new(true);
+    let mut key = KeyRecovery::default();
+    for tick in 0..4 {
+        let t = start + std::time::Duration::from_millis(tick * 100);
+        assert_eq!(key.repair_input(t, false, true, &force, Some(&ctrl)).unwrap(), (false, Recovery::Normal));
+        assert!(force.load(Ordering::Acquire));
+        assert_eq!(*ctrl.pending.lock().unwrap(), Recovery::Compact);
+    }
+    let now = start + std::time::Duration::from_millis(500);
+    assert!(key.repair_input(now, false, true, &force, Some(&ctrl)).is_err());
+    assert_eq!(key.repair_input(now, true, false, &force, Some(&ctrl)).unwrap(), (true, Recovery::Compact));
+    assert!(!force.load(Ordering::Acquire));
+    let mut pacer = FramePacer::new(30);
+    assert_eq!(pacer.resolve(start,false,Some(1),None,false,|_|false).frame, Some(1));
+    assert!(pacer.resolve(start + std::time::Duration::from_millis(8),false,Some(2),None,false,|_|false).frame.is_none());
+    force.store(true,Ordering::Release);
+    let (force, _) = key.repair_input(now, pacer.has_waiting(), false, &force, None).unwrap();
+    let frame = pacer.resolve(start + std::time::Duration::from_millis(9), force, None,None,false,|_|false);
+    assert_eq!(frame.frame, Some(2));
+    assert!(!pacer.has_waiting());
 }
