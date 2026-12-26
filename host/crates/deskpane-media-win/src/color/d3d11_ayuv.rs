@@ -28,7 +28,7 @@ struct ConvertParamsCBuffer {
     cursor_pos: [i32; 2],
     cursor_size: [u32; 2],
     cursor_enabled: u32,
-    _pad: u32,
+    half_size: u32,
 }
 
 const HLSL_BGRA_TO_AYUV: &str = r#"
@@ -40,12 +40,25 @@ cbuffer ConvertParams : register(b0) {
     int2   cursor_pos;
     uint2  cursor_size;
     uint   cursor_enabled;
-    uint   _pad;
+    uint   half_size;
 };
 
 Texture2D<float4> src_bgra : register(t0);
 Texture2D<float4> cursor_bgra : register(t1);
 RWTexture2D<unorm float4> dst_ayuv : register(u0);
+
+float3 composite(uint2 coord) {
+    float3 rgb = src_bgra.Load(int3(coord, 0)).rgb;
+    if (cursor_enabled != 0) {
+        int2 rel = int2(coord) - cursor_pos;
+        if (rel.x >= 0 && rel.y >= 0 && rel.x < int(cursor_size.x) && rel.y < int(cursor_size.y)) {
+            float4 cur = cursor_bgra.Load(int3(rel, 0));
+            rgb = lerp(rgb, cur.rgb, cur.a);
+        }
+    }
+
+    return rgb;
+}
 
 [numthreads(16, 16, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
@@ -54,13 +67,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    float3 rgb = src_bgra.Load(int3(coord, 0)).rgb;
-    if (cursor_enabled != 0) {
-        int2 rel = int2(coord) - cursor_pos;
-        if (rel.x >= 0 && rel.y >= 0 && rel.x < int(cursor_size.x) && rel.y < int(cursor_size.y)) {
-            float4 cur = cursor_bgra.Load(int3(rel, 0));
-            rgb = lerp(rgb, cur.rgb, cur.a);
-        }
+    float3 rgb;
+    if (half_size == 0) {
+        rgb = composite(coord);
+    } else {
+        uint2 p = coord * 2;
+        rgb = 0.25 * (composite(p) + composite(p + uint2(1, 0)) +
+                      composite(p + uint2(0, 1)) + composite(p + uint2(1, 1)));
     }
 
     float y  = saturate(dot(y_row.xyz,  rgb) + y_row.w);
@@ -100,6 +113,7 @@ pub struct D3d11AyuvConverter {
     cursor_shape_id: u64,
     cursor_dims: (u32, u32),
     has_converted: bool,
+    pub(crate) half_size: bool,
 }
 
 unsafe impl Send for D3d11AyuvConverter {}
@@ -168,6 +182,7 @@ impl D3d11AyuvConverter {
             cursor_shape_id: 0,
             cursor_dims: (0, 0),
             has_converted: false,
+            half_size: false,
         })
     }
 
@@ -239,7 +254,7 @@ impl D3d11AyuvConverter {
             cursor_pos: cur_pos,
             cursor_size: cur_size,
             cursor_enabled,
-            _pad: 0,
+            half_size: u32::from(self.half_size),
         };
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     clipboard::ClipboardCoordinator, clipboard_image::EncodedImage, desktop::{text_samples::TextQueue, DesktopBackend},
-    image_writer::ImageWriter, service_clipboard::ImageGrant, session::HostRuntime,
+    image_writer::ImageWriter, service_clipboard::{ImageGrant, SUPERSEDED}, session::HostRuntime,
 };
 
 /// A slow link still gets a large image across within this time.
@@ -454,6 +454,9 @@ impl SessionImages {
                 if !self.still_allowed().await {
                     return vec![incoming.rejected("not_allowed")];
                 }
+                // Copies up to here are queued. The relay refuses the image if
+                // another one arrives before the image does.
+                let copies = self.runtime.service_clipboard.as_ref().map_or(0, |relay| relay.copies());
                 // As for a read, and after the last wait here. What the user
                 // copied is newer than the upload. It goes first, and
                 // `give_way` then rejects the upload. An echo does not, so
@@ -469,7 +472,7 @@ impl SessionImages {
                 self.job = Some(if self.runtime.service_clipboard.is_some() {
                     let (runtime, generation) = (self.runtime.clone(), self.relay_source);
                     Job::Relaying(incoming, Box::pin(async move {
-                        runtime.service_clipboard.as_ref().expect("checked").write_image_at(generation, image).await
+                        runtime.service_clipboard.as_ref().expect("checked").write_image_at(generation, copies, image).await
                     }))
                 } else {
                     let desktop = self.desktop.clone();
@@ -485,6 +488,11 @@ impl SessionImages {
                     Job::Writing(incoming)
                 });
                 Vec::new()
+            }
+            Event::Written(incoming, Err(error)) if error == SUPERSEDED => {
+                // The user copied something newer, which may be this image.
+                self.last = None;
+                vec![incoming.rejected(SUPERSEDED)]
             }
             Event::Written(incoming, result) => vec![incoming.written(result)],
         }

@@ -5,21 +5,21 @@ Update both devices to get every change in this release.
 - **Pairing now covers everything.** A paired device can view and control this computer, including its files and terminal. The separate switches for terminal, files, gamepad and clipboard on the Host are gone, also for devices you paired earlier. Unpair devices that should not have this access. See [what pairing allows](https://github.com/spacedragon/DeskPane/blob/main/docs/pairing.md).
 - **Remote access is on by default.** DeskPane now accepts paired devices as soon as it runs. If you turned remote access off before, it stays off. Windows may ask once whether DeskPane may use the network.
 - **Performance stats.** If you had them on, they now appear as **Normal** at **Bottom Right**. Choose **Detailed** in the control center to see all values again.
-- **Clipboard sync now includes images.** The existing switch covers text and images. On a Linux Host, so does `--share-clipboard`.
+- **Clipboard sync now includes images.** The client’s **Clipboard sync** switch covers text and images. On a Linux Host, so does `--share-clipboard`.
 - **Closing the window on Linux.** Where the new tray icon is available, closing the main window keeps DeskPane running. Choose **Quit DeskPane** in the tray menu to end it.
 - **Linux one-time system sharing.** On KDE Plasma (Wayland), open **Remote access → System sharing** in DeskPane and click **Set up** once for this computer. Paired devices can then view and control the desktop without prompts across reconnects, app restarts and reboots. Application-mode sharing does not yet include audio or clipboard sync.
 - **Linux computer name.** Linux Hosts now use the computer's hostname by default instead of `DeskPane-Host`, and clients update saved `DeskPane-Host` entries on the next connection.
 
 ## Copy text and images between computers
 
-Copy on one computer and paste on the other, in both directions. Turn on **Clipboard sync** for the Host and take control. The Host must allow clipboard sync too.
+Copy on one computer and paste on the other, in both directions. On the client, turn on **Clipboard sync** for the paired device and take control. The Windows Host has no separate clipboard switch.
 
-**The installed Windows service syncs text only.** To copy images to or from a Windows Host, run DeskPane there as an app without the service.
+**The installed Windows service now syncs images too.** Update the service on the Host and keep its tray icon running. A user must be signed in and the screen unlocked. A service from rc.5 or earlier still syncs text only.
 
 | Host | Text | Images |
 | --- | --- | --- |
 | Windows, DeskPane running as an app without the service | Yes | Yes |
-| Windows, installed service | Yes | No |
+| Windows, installed service | Yes | Yes |
 | Linux with KDE Wayland, started with `--share-input --share-clipboard` | Experimental | Experimental, PNG only |
 
 Mac and Windows clients support text and images. Linux clients support text and PNG images, which is experimental. Copied files are handled separately, as before.
@@ -72,7 +72,7 @@ On desktops that support it, such as KDE Plasma, DeskPane now shows a tray icon 
 
 ## Known limitations
 
-- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Tests on a single Windows computer passed, but did not cover the final change to the sync switch. On Linux we tested only with virtual desktops and simulated permissions.
+- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Images in service mode passed tests with a separate tray process on a private clipboard, but not yet with the installed service, a real lock screen or a switch between users. Earlier single-PC tests on Windows did not cover the current clipboard controls. On Linux we tested only with virtual desktops and simulated permissions.
 - **Older copies can be sent.** Some apps supply copied text only when they exit. If that happens after you turn sync back on, text copied while it was off can reach the other computer.
 - **Updating.** We have not yet tried the in-app update from rc.4 to rc.5, or upgrading an installed Windows service and rolling it back on a physical PC.
 - **AMD Hosts.** We tested one graphics card. A 120-second 4K60 stream averaged 59.6 fps, with no gap longer than 69 ms. We have not found the cause of two earlier pauses of about 0.5 and 1.7 seconds, so pauses can still occur.

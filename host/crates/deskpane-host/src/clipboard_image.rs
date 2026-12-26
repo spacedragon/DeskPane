@@ -100,10 +100,13 @@ impl ClipboardImage {
     }
 }
 
+/// As much of a PNG as `png_size` looks at.
+pub(crate) const PNG_START_BYTES: usize = 24;
+
 /// Width and height from the header alone, within the limits.
-fn png_size(bytes: &[u8]) -> Result<(u32, u32), ImageError> {
+pub(crate) fn png_size(bytes: &[u8]) -> Result<(u32, u32), ImageError> {
     const START: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
-    if !bytes.starts_with(START) || bytes.len() < START.len() + 8 {
+    if !bytes.starts_with(START) || bytes.len() < PNG_START_BYTES {
         return Err(invalid("not a PNG image"));
     }
     let number = |at: usize| u32::from_be_bytes(std::array::from_fn(|i| bytes[at + i]));
