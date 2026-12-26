@@ -570,7 +570,23 @@ impl ClipboardOwner {
         self.claim.as_ref()
     }
 
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    /// A simulated window may poll only an outstanding, still eligible
+    /// request. Turn::Theirs also covers denial and superseded focus.
+    #[cfg(test)]
+    pub(crate) fn pending_focus_ticket(&self) -> Option<[u8; 24]> {
+        let focus = self.focus.as_ref()?;
+        let pending = focus.register_after.is_some()
+            || self.turned.as_ref().is_some_and(|request| request.at.elapsed() < TAKE_LIMIT);
+        if !self.focused || !self.may_use || !pending || self.expired.is_some() || self.retries != 0 {
+            return None;
+        }
+        let file = self.file.as_deref()?;
+        let intent = shared(file, "intent").ok()?;
+        focus.guard(file, &read_open(&intent).ok()?)?;
+        Some(focus.order)
+    }
+
+    #[cfg(test)]
     pub(crate) fn diagnostics(&self) -> String {
         let state = match (&self.expired, &self.turned) {
             (Some(request), _) if request.deferred => "expired before focus registration".into(),
@@ -1460,6 +1476,7 @@ mod tests {
         assert_eq!(asked.get(), 3, "it checks permission again under the clipboard lock");
         assert!(!held(&b) && a.claim().is_none());
         assert!(a.turned.is_none(), "the revoked request cannot retry");
+        assert_eq!(a.pending_focus_ticket(), None);
         let focus = dir.path().join("clipboard-owner.focus");
         let revoked = read_record(&focus).unwrap();
         assert!(!ends(), "the old grant stays dead");
@@ -1582,15 +1599,18 @@ mod tests {
         let prior = read_record(&file.with_extension("intent")).unwrap();
         assert_eq!(look(&mut b, true, "b", true), "theirs");
         assert_ne!(read_record(&file.with_extension("intent")).unwrap(), prior);
+        assert!(b.pending_focus_ticket().is_some());
         drop(busy);
         assert!(!held(&a));
         assert_eq!(look(&mut c, true, "c", true), "taken");
+        assert_eq!(b.pending_focus_ticket(), None);
         assert_eq!(look(&mut b, true, "b", true), "theirs");
         assert!(held(&c));
 
         // Once registered, the request can retry against the same record.
         let main = c.claim().unwrap().hold().unwrap();
         assert_eq!(look(&mut b, true, "b", false), "theirs");
+        assert_eq!(b.pending_focus_ticket(), None);
         assert_eq!(look(&mut b, true, "b", true), "theirs");
         drop(main);
         let busy = try_lock(&file, "focus").held().unwrap();
@@ -1622,6 +1642,7 @@ mod tests {
                 "host" => assert_eq!(look(&mut b, true, "other", false), "theirs"),
                 _ => {}
             }
+            assert_eq!(b.pending_focus_ticket().is_some(), matches!(change, "none" | "late"), "{change}");
             drop(busy);
             assert!(matches!(old.try_hold(), Attempt::Lost));
             assert!(old.hold().is_none());
@@ -1630,6 +1651,9 @@ mod tests {
                 look(b, change != "revoke", host, !matches!(change, "blur" | "host"))
             };
             assert_eq!(retry(&mut b), "theirs");
+            if change == "expire" {
+                assert_eq!(b.pending_focus_ticket(), None);
+            }
             if change == "late" {
                 // C registers between B's deferred registration and takeover.
                 assert_eq!(look(&mut c, true, "c", true), "taken");

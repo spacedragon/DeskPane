@@ -113,7 +113,10 @@ pub(super) async fn before_submission() {
             } else {
                 assert!(old.holds());
                 // Both locks have to be free immediately after the short write.
+                let order = sessions._dir.path().join("clipboard-owner.order");
+                let ticket = std::fs::read(&order).unwrap();
                 claim_after_return(&sessions._dir, &mut next);
+                assert_eq!(std::fs::read(order).unwrap(), ticket);
             }
             assert!(!old.holds());
             valve.lock().room = usize::MAX;
@@ -226,7 +229,8 @@ fn claim_after_return(dir: &tempfile::TempDir, next: &mut ClipboardOwner) {
             .spawn(|| {
                 assert!(!busy(&file.with_extension("focus")));
                 assert!(!busy(&file.with_extension("lock")));
-                turn_to(next);
+                // Continue the focus observed inside poll_write, if any.
+                focused_turn(next);
             })
             .join()
             .unwrap()
