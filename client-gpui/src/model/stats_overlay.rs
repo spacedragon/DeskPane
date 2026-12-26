@@ -2,13 +2,12 @@
 use deskpane_i18n as tr;
 use serde::{Deserialize, Serialize};
 
-use crate::model::state::ScaleMode;
 use crate::model::store::{DevicePreferences, or_default};
-use crate::model::viewport::{PointF, RectF, SizeF, effective_video_rect};
+use crate::model::viewport::{PointF, RectF, SizeF};
 use crate::sync::AvSyncSnapshot;
 
-pub const EDGE_MARGIN: f64 = 12.0;
-pub const FULLSCREEN_CORNER_MARGIN: f64 = 16.0;
+pub const EDGE_MARGIN: f64 = 0.0;
+pub const FULLSCREEN_CORNER_MARGIN: f64 = 0.0;
 pub const AVOID_GAP: f64 = 8.0;
 
 pub const HORIZONTAL_NORMAL_GAP: f32 = 14.0;
@@ -73,13 +72,15 @@ impl StatsMode {
     }
 }
 
-/// Anchor position of the stats overlay inside the visible video frame.
+/// Anchor position of the stats overlay inside the usable canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StatsPosition {
     TopLeft,
     TopCenter,
     TopRight,
+    LeftCenter,
+    RightCenter,
     BottomLeft,
     BottomCenter,
     #[default]
@@ -88,11 +89,14 @@ pub enum StatsPosition {
 
 impl StatsPosition {
     pub const TOP_ROW: [Self; 3] = [Self::TopLeft, Self::TopCenter, Self::TopRight];
+    pub const MID_ROW: [Self; 2] = [Self::LeftCenter, Self::RightCenter];
     pub const BOTTOM_ROW: [Self; 3] = [Self::BottomLeft, Self::BottomCenter, Self::BottomRight];
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::TopLeft,
         Self::TopCenter,
         Self::TopRight,
+        Self::LeftCenter,
+        Self::RightCenter,
         Self::BottomLeft,
         Self::BottomCenter,
         Self::BottomRight,
@@ -106,12 +110,20 @@ impl StatsPosition {
         matches!(self, Self::TopLeft | Self::TopCenter | Self::TopRight)
     }
 
+    pub fn is_bottom(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::BottomCenter | Self::BottomRight)
+    }
+
+    pub fn is_vertical_center(self) -> bool {
+        matches!(self, Self::LeftCenter | Self::RightCenter)
+    }
+
     pub fn is_left(self) -> bool {
-        matches!(self, Self::TopLeft | Self::BottomLeft)
+        matches!(self, Self::TopLeft | Self::LeftCenter | Self::BottomLeft)
     }
 
     pub fn is_right(self) -> bool {
-        matches!(self, Self::TopRight | Self::BottomRight)
+        matches!(self, Self::TopRight | Self::RightCenter | Self::BottomRight)
     }
 
     pub fn label(self) -> &'static str {
@@ -119,6 +131,8 @@ impl StatsPosition {
             Self::TopLeft => tr::stats_pos_top_left(),
             Self::TopCenter => tr::stats_pos_top_center(),
             Self::TopRight => tr::stats_pos_top_right(),
+            Self::LeftCenter => tr::stats_pos_left_center(),
+            Self::RightCenter => tr::stats_pos_right_center(),
             Self::BottomLeft => tr::stats_pos_bottom_left(),
             Self::BottomCenter => tr::stats_pos_bottom_center(),
             Self::BottomRight => tr::stats_pos_bottom_right(),
@@ -213,13 +227,15 @@ impl StatsRoute {
 pub struct StatsTxSnapshot {
     pub mbps: f64,
     pub peak_mbps: f64,
+    pub source_fps: Option<f64>,
+    pub sent_fps: Option<f64>,
     pub skips: u32,
     pub drops: u32,
 }
 
 /// Structured performance stats sampled on the existing 1-second `Stream::sample` rhythm.
 /// Formatting happens only when the overlay is enabled and rendered.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StatsSnapshot {
     pub sampled: bool,
     pub has_presented: bool,
@@ -240,43 +256,57 @@ pub struct StatsSnapshot {
 
 impl StatsSnapshot {
     pub fn primary_fps(&self) -> Option<f64> {
-        if !self.sampled {
-            return None;
-        }
-        Some(if self.has_presented {
-            self.displayed_fps
-        } else {
-            self.decoded_fps
-        })
+        (self.sampled && self.has_presented).then_some(self.displayed_fps)
     }
 
-    /// Ten short rows of one or two related values. The count stays the same while a
-    /// value is still unknown, so rows never appear or disappear during a session.
+    /// Compact fallback for Minimal mode when even `"Display 60 fps"` is too wide.
+    pub fn minimal_compact_item(&self) -> String {
+        let fps_str = self.primary_fps().map(format_rate);
+        tr::fps_value(fps_str.as_deref().unwrap_or("—"))
+    }
+
+    /// Ten short rows distinguishing Cap, Host frame rate, Sent rate, and Displayed
+    /// rate. The count stays constant while any value is unknown, so rows never jump.
     fn detailed_items(&self, latency: String) -> Vec<String> {
         if !self.sampled {
             return vec![tr::waiting_stats().to_owned()];
         }
         let sync = &self.av_sync;
+        let host_fps = self
+            .tx
+            .and_then(|tx| tx.source_fps)
+            .map(short)
+            .unwrap_or_else(|| "—".to_owned());
+        let sent_fps = self
+            .tx
+            .and_then(|tx| tx.sent_fps)
+            .map(short)
+            .unwrap_or_else(|| "—".to_owned());
         vec![
             match self.target {
-                Some((fps, bps)) => tr::stats_detail_target(fps, bps / 1_000_000),
-                None => tr::stats_detail_target_unknown().to_owned(),
+                Some((fps, 0)) => tr::stats_detail_cap(fps, "—"),
+                Some((fps, bps)) => tr::stats_detail_cap(fps, format_rate(f64::from(bps) / 1_000_000.)),
+                None => tr::stats_detail_cap_unknown().to_owned(),
             },
+            tr::stats_detail_host_sent(host_fps, sent_fps),
+            tr::stats_detail_fps(
+                short(self.decoded_fps),
+                short(self.submitted_fps),
+                self.primary_fps().map(short).unwrap_or_else(|| "—".to_owned()),
+            ),
             format!("{} · {latency}", self.route.label()),
             match self.tx {
-                Some(tx) => tr::stats_detail_send(short(tx.mbps), short(tx.peak_mbps)),
-                None => tr::stats_detail_send_unknown().to_owned(),
+                Some(tx) => tr::stats_detail_bitrate(
+                    short(tx.mbps),
+                    short(tx.peak_mbps),
+                    short(self.rx_mbps),
+                ),
+                None => tr::stats_detail_bitrate_recv_only(short(self.rx_mbps)),
             },
             match self.tx {
                 Some(tx) => tr::stats_detail_skips(tx.skips, tx.drops),
                 None => tr::stats_detail_skips("—", "—"),
             },
-            tr::stats_detail_receive(short(self.rx_mbps)),
-            tr::stats_detail_fps(
-                short(self.decoded_fps),
-                short(self.submitted_fps),
-                short(self.displayed_fps),
-            ),
             tr::stats_detail_gap(short(self.max_gap_ms), self.long_gaps),
             tr::stats_detail_losses(self.decoder_drops, self.sequence_gaps),
             tr::stats_detail_sync(sync.mode_badge(), sync.video_hold_ms, sync.audio_extra_ms),
@@ -295,23 +325,63 @@ impl StatsSnapshot {
     }
 
     pub fn items(&self, detail: StatsDetail) -> Vec<String> {
-        let fps_str = self.primary_fps().map(format_fps);
+        let fps_str = self.primary_fps().map(format_rate);
+        let display_fps = fps_str.as_deref().unwrap_or("—");
         let latency = self
             .rtt_ms
             .map(tr::stats_latency)
             .unwrap_or_else(|| tr::stats_latency_pending().to_owned());
 
         match detail {
-            StatsDetail::Minimal => vec![tr::fps_value(fps_str.as_deref().unwrap_or("—")), latency],
-            StatsDetail::Normal => vec![
-                tr::stats_mode_fps(
-                    self.av_sync.effective_mode.label(),
-                    fps_str.as_deref().unwrap_or("—"),
-                ),
-                latency,
-                self.route.label().to_owned(),
-            ],
+            StatsDetail::Minimal => vec![tr::stats_minimal_display(display_fps), latency],
+            StatsDetail::Normal => {
+                let cap = self
+                    .target
+                    .map(|(fps, _)| fps.to_string())
+                    .unwrap_or_else(|| "—".to_owned());
+                let host = self
+                    .tx
+                    .and_then(|tx| tx.source_fps)
+                    .map(format_rate)
+                    .unwrap_or_else(|| "—".to_owned());
+                let sent = self
+                    .tx
+                    .and_then(|tx| tx.sent_fps)
+                    .map(format_rate)
+                    .unwrap_or_else(|| "—".to_owned());
+                vec![
+                    tr::stats_normal_cap(self.av_sync.effective_mode.label(), cap),
+                    tr::stats_normal_rates(host, sent, display_fps),
+                    format!("{} · {latency}", self.route.label()),
+                ]
+            }
             StatsDetail::Detailed => self.detailed_items(latency),
+        }
+    }
+}
+
+/// In Minimal mode, keep only the highest-priority prefix that fits `max_width`
+/// without wrapping or overflowing.
+pub fn minimal_visible_count(item_widths: &[f32], max_width: f32, horizontal: bool) -> usize {
+    if item_widths.len() <= 1 {
+        return item_widths.len();
+    }
+    let border = BORDER_WIDTH * 2.0;
+    if horizontal {
+        let sum: f32 = item_widths.iter().copied().sum();
+        let gaps = (item_widths.len() - 1) as f32 * HORIZONTAL_TIGHT_GAP;
+        let needed = sum + gaps + HORIZONTAL_TIGHT_PAD_X * 2.0 + border;
+        if needed <= max_width {
+            item_widths.len()
+        } else {
+            1
+        }
+    } else {
+        let inner_max = (max_width - VERTICAL_PAD_X * 2.0 - border).max(1.0);
+        if item_widths[1..].iter().all(|&w| w <= inner_max) {
+            item_widths.len()
+        } else {
+            1
         }
     }
 }
@@ -321,7 +391,7 @@ fn short(value: f64) -> String {
     format!("{value:.*}", usize::from(value < 99.95))
 }
 
-fn format_fps(fps: f64) -> String {
+fn format_rate(fps: f64) -> String {
     let clamped = if fps.is_finite() { fps.max(0.0) } else { 0.0 };
     if clamped > 0.0 && clamped < 10.0 {
         format!("{clamped:.1}")
@@ -452,20 +522,17 @@ pub fn estimate_vertical_size(item_widths: &[f32], line_height: f32, max_width: 
     }
 }
 
-/// Inputs for computing the safe rectangle inside the actual displayed video frame.
+/// Inputs for computing the safe rectangle inside the session canvas.
 #[derive(Debug, Clone, Copy)]
 pub struct SafeAreaInput {
     pub canvas_size: SizeF,
-    pub video_size: Option<(u32, u32)>,
-    pub scale_mode: ScaleMode,
     /// Platform safe bounds (`window.fully_visible_bounds()`) already shifted into canvas coordinates.
     pub window_safe_in_canvas: RectF,
-    pub is_fullscreen: bool,
     /// Bottom edge (in canvas coordinates) of a visible top banner/toast/pill in the same zone.
     pub top_banner_bottom: Option<f64>,
 }
 
-fn intersect_rect(a: RectF, b: RectF) -> RectF {
+pub(crate) fn intersect_rect(a: RectF, b: RectF) -> RectF {
     let left = a.x.max(b.x);
     let top = a.y.max(b.y);
     let right = (a.x + a.width).min(b.x + b.width);
@@ -507,55 +574,51 @@ fn overlap_area(a: RectF, b: RectF) -> f64 {
     i.width * i.height
 }
 
-/// Computes the usable rectangle inside the actual displayed video frame,
-/// avoiding letterbox/pillarbox black bars, platform safe-area insets (notch/menu),
-/// rounded screen/window corners, and any active top session banner in the same zone.
-pub fn safe_overlay_bounds(input: SafeAreaInput) -> RectF {
+/// Which outer sides of the overlay sit flush against the visible video/screen
+/// boundary (no gap, zero corner radius, no outer border on flush sides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FlushEdges {
+    pub top: bool,
+    pub right: bool,
+    pub bottom: bool,
+    pub left: bool,
+}
+
+impl FlushEdges {
+    pub fn between(rect: RectF, boundary: RectF) -> Self {
+        const EPS: f64 = 1.5;
+        Self {
+            top: (rect.y - boundary.y).abs() <= EPS,
+            left: (rect.x - boundary.x).abs() <= EPS,
+            right: ((rect.x + rect.width) - (boundary.x + boundary.width)).abs() <= EPS,
+            bottom: ((rect.y + rect.height) - (boundary.y + boundary.height)).abs() <= EPS,
+        }
+    }
+}
+
+/// The canvas includes any letterbox or pillarbox bars. Only real obstructions
+/// move the overlay inward. Return the flush boundary and the banner-free slot.
+pub fn safe_overlay_bounds(input: SafeAreaInput) -> (RectF, RectF) {
     let canvas_rect = RectF {
         x: 0.0,
         y: 0.0,
         width: input.canvas_size.width.max(0.0),
         height: input.canvas_size.height.max(0.0),
     };
-    let visible_canvas =
-        if input.window_safe_in_canvas.width > 0.0 && input.window_safe_in_canvas.height > 0.0 {
-            intersect_rect(canvas_rect, input.window_safe_in_canvas)
-        } else {
-            canvas_rect
-        };
-
-    let video_rect = match input.video_size {
-        Some((vw, vh)) if vw > 0 && vh > 0 => {
-            let effective = effective_video_rect(input.canvas_size, vw, vh, input.scale_mode);
-            intersect_rect(effective, visible_canvas)
-        }
-        _ => visible_canvas,
-    };
-
-    if video_rect.width <= 0.0 || video_rect.height <= 0.0 {
-        return RectF::ZERO;
-    }
-
-    let base_margin = if input.is_fullscreen {
-        FULLSCREEN_CORNER_MARGIN
-    } else {
-        EDGE_MARGIN
-    };
-    let mx = base_margin.min((video_rect.width * 0.25).max(0.0));
-    let my = base_margin.min((video_rect.height * 0.25).max(0.0));
-
-    let bottom = (video_rect.y + video_rect.height - my).max(video_rect.y + my);
-    let mut top = video_rect.y + my;
+    let edge = intersect_rect(canvas_rect, input.window_safe_in_canvas);
+    let bottom = edge.y + edge.height;
+    let mut top = edge.y;
     if let Some(banner_bottom) = input.top_banner_bottom {
         top = top.max(banner_bottom + AVOID_GAP).min(bottom);
     }
 
-    RectF {
-        x: video_rect.x + mx,
+    let slot = RectF {
+        x: edge.x,
         y: top,
-        width: (video_rect.width - mx * 2.0).max(0.0),
+        width: edge.width,
         height: (bottom - top).max(0.0),
-    }
+    };
+    (edge, slot)
 }
 
 /// Result of placing the overlay in `safe_rect` while avoiding any obstacle (such as
@@ -584,8 +647,10 @@ fn anchored_rect(slot: RectF, size: SizeF, anchor: StatsPosition) -> RectF {
     };
     let y = if anchor.is_top() {
         slot.y
-    } else {
+    } else if anchor.is_bottom() {
         slot.y + slot.height - h
+    } else {
+        slot.y + (slot.height - h) * 0.5
     };
     RectF {
         x,
@@ -640,26 +705,33 @@ pub fn place_overlay(
     let obs_right = obs.x + obs.width;
     let obs_bottom = obs.y + obs.height;
 
-    let vertical_top = position.is_top();
-    let left_anchor = if vertical_top {
+    let left_anchor = if position.is_top() {
+        StatsPosition::TopRight
+    } else if position.is_bottom() {
+        StatsPosition::BottomRight
+    } else {
+        StatsPosition::RightCenter
+    };
+    let right_anchor = if position.is_top() {
+        StatsPosition::TopLeft
+    } else if position.is_bottom() {
+        StatsPosition::BottomLeft
+    } else {
+        StatsPosition::LeftCenter
+    };
+    let below_anchor = if position.is_left() {
+        StatsPosition::TopLeft
+    } else if position.is_right() {
         StatsPosition::TopRight
     } else {
-        StatsPosition::BottomRight
+        StatsPosition::TopCenter
     };
-    let right_anchor = if vertical_top {
-        StatsPosition::TopLeft
-    } else {
+    let above_anchor = if position.is_left() {
         StatsPosition::BottomLeft
-    };
-    let below_anchor = match position {
-        StatsPosition::TopLeft | StatsPosition::BottomLeft => StatsPosition::TopLeft,
-        StatsPosition::TopCenter | StatsPosition::BottomCenter => StatsPosition::TopCenter,
-        StatsPosition::TopRight | StatsPosition::BottomRight => StatsPosition::TopRight,
-    };
-    let above_anchor = match position {
-        StatsPosition::TopLeft | StatsPosition::BottomLeft => StatsPosition::BottomLeft,
-        StatsPosition::TopCenter | StatsPosition::BottomCenter => StatsPosition::BottomCenter,
-        StatsPosition::TopRight | StatsPosition::BottomRight => StatsPosition::BottomRight,
+    } else if position.is_right() {
+        StatsPosition::BottomRight
+    } else {
+        StatsPosition::BottomCenter
     };
 
     let mut candidates = Vec::with_capacity(4);
@@ -780,6 +852,8 @@ pub(crate) mod tests {
             tx: Some(StatsTxSnapshot {
                 mbps: 8.3,
                 peak_mbps: 24.1,
+                source_fps: Some(60.0),
+                sent_fps: Some(59.9),
                 skips: 0,
                 drops: 0,
             }),
@@ -810,6 +884,8 @@ pub(crate) mod tests {
         snapshot.tx = Some(StatsTxSnapshot {
             mbps: 98.4,
             peak_mbps: 142.8,
+            source_fps: Some(120.0),
+            sent_fps: Some(119.9),
             skips: 120,
             drops: 45,
         });
@@ -962,6 +1038,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn presentation_is_distinct_from_decode_and_idle_in_every_mode() {
+        let _language = lock_language();
+        let mut snap = sample_snapshot();
+        snap.has_presented = false;
+        snap.displayed_fps = 0.;
+        snap.decoded_fps = 71.;
+        assert_eq!(snap.primary_fps(), None);
+        for detail in [StatsDetail::Minimal, StatsDetail::Normal, StatsDetail::Detailed] {
+            let rows = snap.items(detail).join(" ");
+            assert!(rows.contains("Display — fps"), "{rows}");
+        }
+        assert_eq!(snap.minimal_compact_item(), tr::fps_value("—"));
+        snap.has_presented = true;
+        assert_eq!(snap.primary_fps(), Some(0.));
+        assert!(snap.items(StatsDetail::Detailed)[2].contains("Display 0.0 fps"));
+    }
+
+    #[test]
     fn all_levels_share_units_and_wording_in_every_language() {
         let _language = lock_language();
         for lang in ["en", "zh-Hans", "zh-Hant"] {
@@ -982,7 +1076,29 @@ pub(crate) mod tests {
                     !text.to_ascii_lowercase().contains("iroh"),
                     "{lang}: {text}"
                 );
+                // Cap must never be labeled "Target" in any language.
+                assert!(!text.contains("Target"), "{lang}: {text}");
+                assert!(!text.contains("\u{76ee}\u{6807}"), "{lang}: {text}");
+                assert!(!text.contains("\u{76ee}\u{6a19}"), "{lang}: {text}");
             }
+
+            // Normal and Detailed distinguish Cap, Host, Sent, and Display.
+            let normal = snap.items(StatsDetail::Normal).join("\n");
+            let detailed = snap.items(StatsDetail::Detailed).join("\n");
+            let cap_prefix = tr::stats_detail_cap_unknown()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(normal.contains(cap_prefix), "{lang} normal missing cap: {normal}");
+            assert!(detailed.contains(cap_prefix), "{lang} detailed missing cap: {detailed}");
+            assert!(
+                normal.contains(&tr::stats_normal_rates("60", "60", "60")),
+                "{lang} normal missing rates: {normal}"
+            );
+            assert!(
+                detailed.contains(&tr::stats_detail_host_sent("60.0", "59.9")),
+                "{lang} detailed missing host/sent: {detailed}"
+            );
 
             // Unknown values keep their row, so the box does not change shape.
             let mut unknown = snap;
@@ -1002,15 +1118,26 @@ pub(crate) mod tests {
         snap.rtt_ms = None;
         snap.av_sync.effective_mode = EffectiveSyncMode::Game;
         let normal = snap.items(StatsDetail::Normal);
-        assert_eq!(normal[0], "Game · 60 fps");
-        assert_eq!(normal[1], "Latency —");
-        assert_eq!(normal[2], "Relay");
+        assert_eq!(normal[0], "Game · Cap 60 fps");
+        assert_eq!(normal[1], "Host 60 · Sent 60 · Display 60 fps");
+        assert_eq!(normal[2], "Relay · Latency —");
+    }
+
+    #[test]
+    fn minimal_drops_secondary_items_when_narrow() {
+        let widths = [95.0, 90.0];
+        assert_eq!(minimal_visible_count(&widths, 300.0, true), 2);
+        assert_eq!(minimal_visible_count(&widths, 140.0, true), 1);
+        assert_eq!(minimal_visible_count(&widths, 150.0, false), 2);
+        assert_eq!(minimal_visible_count(&widths, 95.0, false), 1);
     }
 
     #[test]
     fn orientation_follows_position() {
         assert!(!StatsPosition::TopLeft.is_horizontal());
         assert!(!StatsPosition::TopRight.is_horizontal());
+        assert!(!StatsPosition::LeftCenter.is_horizontal());
+        assert!(!StatsPosition::RightCenter.is_horizontal());
         assert!(!StatsPosition::BottomLeft.is_horizontal());
         assert!(!StatsPosition::BottomRight.is_horizontal());
         assert!(StatsPosition::TopCenter.is_horizontal());
@@ -1041,68 +1168,104 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn safe_bounds_stay_inside_letterboxed_pillarboxed_and_clear_top_banners() {
+    fn safe_bounds_include_black_bars_but_exclude_banners_and_notches() {
         // 16:9 video inside a wider 2000x900 canvas -> pillarbox bars on left & right.
-        let pillar = safe_overlay_bounds(SafeAreaInput {
+        let (_, pillar) = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
                 width: 2000.0,
                 height: 900.0,
             },
-            video_size: Some((1920, 1080)),
-            scale_mode: ScaleMode::FitWindow,
             window_safe_in_canvas: RectF {
                 x: 0.0,
                 y: 0.0,
                 width: 2000.0,
                 height: 900.0,
             },
-            is_fullscreen: false,
             top_banner_bottom: None,
         });
-        // Video occupies x: 200..1800, y: 0..900.
-        assert!((pillar.x - (200.0 + EDGE_MARGIN)).abs() < 0.01);
-        assert!((pillar.x + pillar.width - (1800.0 - EDGE_MARGIN)).abs() < 0.01);
+        assert!((pillar.x - 0.0).abs() < 0.01);
+        assert!((pillar.x + pillar.width - 2000.0).abs() < 0.01);
+        assert!((pillar.y - 0.0).abs() < 0.01);
+        assert!((pillar.y + pillar.height - 900.0).abs() < 0.01);
 
         // 16:9 video inside a taller 1200x1000 canvas -> letterbox bars top & bottom.
-        let letter = safe_overlay_bounds(SafeAreaInput {
+        let (_, letter) = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
                 width: 1200.0,
                 height: 1000.0,
             },
-            video_size: Some((1920, 1080)),
-            scale_mode: ScaleMode::FitWindow,
             window_safe_in_canvas: RectF {
                 x: 0.0,
                 y: 0.0,
                 width: 1200.0,
                 height: 1000.0,
             },
-            is_fullscreen: false,
             top_banner_bottom: Some(52.0),
         });
-        // Video occupies y: 162.5..837.5, already below banner (52 + 8 = 60).
-        assert!((letter.y - (162.5 + EDGE_MARGIN)).abs() < 0.01);
-        assert!((letter.y + letter.height - (837.5 - EDGE_MARGIN)).abs() < 0.01);
+        assert!((letter.y - (52.0 + AVOID_GAP)).abs() < 0.01);
+        assert!((letter.y + letter.height - 1000.0).abs() < 0.01);
 
         // Fullscreen notch safe area at top (y >= 38) + active top toast (bottom 52).
-        let with_toast = safe_overlay_bounds(SafeAreaInput {
+        let (_, with_toast) = safe_overlay_bounds(SafeAreaInput {
             canvas_size: SizeF {
                 width: 1512.0,
                 height: 982.0,
             },
-            video_size: Some((1512, 982)),
-            scale_mode: ScaleMode::FitWindow,
             window_safe_in_canvas: RectF {
                 x: 0.0,
                 y: 38.0,
                 width: 1512.0,
                 height: 944.0,
             },
-            is_fullscreen: true,
             top_banner_bottom: Some(52.0),
         });
         assert!((with_toast.y - (52.0 + AVOID_GAP)).abs() < 0.01);
-        assert!((with_toast.x - FULLSCREEN_CORNER_MARGIN).abs() < 0.01);
+        assert!((with_toast.x - 0.0).abs() < 0.01);
+
+        // Fullscreen notch without toast sits flush right below the notch (y = 38), never under it.
+        let (_, notch_only) = safe_overlay_bounds(SafeAreaInput {
+            canvas_size: SizeF {
+                width: 1512.0,
+                height: 982.0,
+            },
+            window_safe_in_canvas: RectF {
+                x: 0.0,
+                y: 38.0,
+                width: 1512.0,
+                height: 944.0,
+            },
+            top_banner_bottom: None,
+        });
+        assert!((notch_only.y - 38.0).abs() < 0.01);
+        assert!((notch_only.y + notch_only.height - 982.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn flush_edges_round_only_inward_sides_for_all_eight_positions() {
+        let boundary = RectF {
+            x: 100.0,
+            y: 38.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let size = SizeF {
+            width: 180.0,
+            height: 44.0,
+        };
+        let cases = [
+            (StatsPosition::TopLeft, FlushEdges { top: true, left: true, right: false, bottom: false }),
+            (StatsPosition::TopCenter, FlushEdges { top: true, left: false, right: false, bottom: false }),
+            (StatsPosition::TopRight, FlushEdges { top: true, right: true, left: false, bottom: false }),
+            (StatsPosition::LeftCenter, FlushEdges { left: true, top: false, right: false, bottom: false }),
+            (StatsPosition::RightCenter, FlushEdges { right: true, top: false, left: false, bottom: false }),
+            (StatsPosition::BottomLeft, FlushEdges { bottom: true, left: true, top: false, right: false }),
+            (StatsPosition::BottomCenter, FlushEdges { bottom: true, top: false, left: false, right: false }),
+            (StatsPosition::BottomRight, FlushEdges { bottom: true, right: true, top: false, left: false }),
+        ];
+        for (pos, expected) in cases {
+            let placement = place_overlay(boundary, size, pos, None);
+            assert_eq!(FlushEdges::between(placement.rect, boundary), expected, "{pos:?}");
+        }
     }
 
     #[test]

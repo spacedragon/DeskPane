@@ -1496,6 +1496,14 @@ message!(keep_last_picture_hint,
     "The Host blurs the preview before sending it. Turning this off hides it immediately. Turn it on for the next connection.",
     "主机会在发送前模糊处理预览。关闭后立即隐藏，开启后下次连接时生效。",
     "主機會在傳送前模糊處理預覽。關閉後立即隱藏，開啟後下次連線時生效。");
+message!(preferences_recovered,
+    "The settings file was damaged. A backup was saved and defaults were restored.",
+    "设置文件损坏，已备份并恢复默认",
+    "設定檔損毀，已備份並還原為預設值");
+message!(session_window_failed,
+    "Couldn’t open the session window. Try again.",
+    "无法打开会话窗口，请重试",
+    "無法開啟工作階段視窗，請再試一次");
 message!(preferences_save_failed,
     "Couldn’t save the setting",
     "无法保存设置",
@@ -2808,22 +2816,50 @@ message!(frame_rate_label(label: Display),
     "Frame rate {label}",
     "帧率 {label}",
     "影格速率 {label}");
+message!(follow_display,
+    "Follow display",
+    "跟随屏幕",
+    "跟隨螢幕");
+message!(frame_rate_custom,
+    "Custom",
+    "自定义",
+    "自訂");
+message!(frame_rate_custom_range_error(min: Display, max: Display),
+    "Enter a value between {min} and {max} fps",
+    "请输入 {min}–{max} 之间的帧率",
+    "請輸入 {min}–{max} 之間的影格速率");
 message!(fps_value(fps: Display),
     "{fps} fps",
     "{fps} fps",
     "{fps} fps");
 message!(effective_fps(fps: Display),
-    "Now {fps} fps",
-    "当前 {fps} fps",
-    "目前 {fps} fps");
+    "Active {fps} fps",
+    "生效 {fps} fps",
+    "生效 {fps} fps");
 message!(frame_rate_hint(hz: Display),
-    "Per Host · Auto follows this display ({hz} Hz)",
-    "按主机保存 · 自动跟随当前显示器（{hz} Hz）",
-    "依主機儲存 · 自動跟隨目前顯示器（{hz} Hz）");
-message!(frame_rate_unsupported,
-    "Host version cannot change its frame rate",
-    "主机版本不支持调整帧率",
-    "主機版本不支援調整影格速率");
+    "Per Host · Follow display ({hz} Hz)",
+    "按主机保存 · 跟随当前屏幕（{hz} Hz）",
+    "依主機儲存 · 跟隨目前螢幕（{hz} Hz）");
+message!(frame_rate_fixed(fps: Display),
+    "Per Host · Fixed at {fps} fps",
+    "按主机保存 · 固定 {fps} fps",
+    "依主機儲存 · 固定 {fps} fps");
+message!(frame_rate_minimum(fps: Display),
+    "Follow display · Minimum {fps} fps",
+    "跟随屏幕 · 最低 {fps} fps",
+    "跟隨螢幕 · 最低 {fps} fps");
+message!(frame_rate_requested(fps: Display),
+    "Requested {fps} fps",
+    "请求 {fps} fps",
+    "請求 {fps} fps");
+message!(frame_rate_start_request(fps: Display),
+    "Start request {fps} fps",
+    "开流请求 {fps} fps",
+    "啟動串流時請求 {fps} fps");
+message!(frame_rate_restart,
+    "Changes apply at the next stream start",
+    "更改将在下次开流时应用",
+    "變更將於下次啟動串流時套用");
 message!(input,
     "Input",
     "输入",
@@ -2869,21 +2905,29 @@ message!(stats_pos_top_left,
     "左上",
     "左上");
 message!(stats_pos_top_center,
-    "Top Center",
-    "顶部居中",
-    "頂部置中");
+    "Top",
+    "顶部",
+    "頂部");
 message!(stats_pos_top_right,
     "Top Right",
     "右上",
     "右上");
+message!(stats_pos_left_center,
+    "Left",
+    "左侧",
+    "左側");
+message!(stats_pos_right_center,
+    "Right",
+    "右侧",
+    "右側");
 message!(stats_pos_bottom_left,
     "Bottom Left",
     "左下",
     "左下");
 message!(stats_pos_bottom_center,
-    "Bottom Center",
-    "底部居中",
-    "底部置中");
+    "Bottom",
+    "底部",
+    "底部");
 message!(stats_pos_bottom_right,
     "Bottom Right",
     "右下",
@@ -2896,36 +2940,44 @@ message!(stats_latency_pending,
     "Latency —",
     "延迟 —",
     "延遲 —");
-message!(stats_mode_fps(mode: Display, fps: Display),
-    "{mode} · {fps} fps",
-    "{mode} · {fps} fps",
-    "{mode} · {fps} fps");
-message!(stats_detail_target(fps: Display, rate: Display),
-    "Target {fps} fps · {rate} Mbps",
-    "目标 {fps} fps · {rate} Mbps",
-    "目標 {fps} fps · {rate} Mbps");
-message!(stats_detail_target_unknown,
-    "Target —",
-    "目标 —",
-    "目標 —");
-message!(stats_detail_send(mbps: Display, peak: Display),
-    "Sent {mbps} · Peak {peak} Mbps",
-    "发送 {mbps} · 峰值 {peak} Mbps",
-    "傳送 {mbps} · 峰值 {peak} Mbps");
-message!(stats_detail_send_unknown,
-    "Sent —",
-    "发送 —",
-    "傳送 —");
+message!(stats_minimal_display(fps: Display),
+    "Display {fps} fps",
+    "显示 {fps} fps",
+    "顯示 {fps} fps");
+message!(stats_normal_cap(mode: Display, cap: Display),
+    "{mode} · Cap {cap} fps",
+    "{mode} · 上限 {cap} fps",
+    "{mode} · 上限 {cap} fps");
+message!(stats_normal_rates(host: Display, sent: Display, displayed: Display),
+    "Host {host} · Sent {sent} · Display {displayed} fps",
+    "主机画面 {host} · 发送 {sent} · 显示 {displayed} fps",
+    "主機畫面 {host} · 傳送 {sent} · 顯示 {displayed} fps");
+message!(stats_detail_cap(fps: Display, rate: Display),
+    "Cap {fps} fps · Enc {rate} Mbps",
+    "上限 {fps} fps · 当前编码 {rate} Mbps",
+    "上限 {fps} fps · 目前編碼 {rate} Mbps");
+message!(stats_detail_cap_unknown,
+    "Cap —",
+    "上限 —",
+    "上限 —");
+message!(stats_detail_host_sent(host: Display, sent: Display),
+    "Host {host} · Sent {sent} fps",
+    "主机画面 {host} · 发送 {sent} fps",
+    "主機畫面 {host} · 傳送 {sent} fps");
+message!(stats_detail_bitrate(send: Display, peak: Display, recv: Display),
+    "Tx {send} (Peak {peak}) · Rx {recv} Mbps",
+    "发 {send}（峰 {peak}）· 收 {recv} Mbps",
+    "傳 {send}（峰 {peak}）· 收 {recv} Mbps");
+message!(stats_detail_bitrate_recv_only(recv: Display),
+    "Tx — · Rx {recv} Mbps",
+    "发 — · 收 {recv} Mbps",
+    "傳 — · 收 {recv} Mbps");
 message!(stats_detail_skips(skips: Display, drops: Display),
     "Skip {skips} · Drop {drops}",
     "跳过 {skips} · 丢弃 {drops}",
     "跳過 {skips} · 捨棄 {drops}");
-message!(stats_detail_receive(rate: Display),
-    "Received {rate} Mbps",
-    "接收 {rate} Mbps",
-    "接收 {rate} Mbps");
 message!(stats_detail_fps(decoded: Display, submitted: Display, displayed: Display),
-    "Dec {decoded} · Sub {submitted} · Out {displayed} fps",
+    "Dec {decoded} · Sub {submitted} · Display {displayed} fps",
     "解码 {decoded} · 提交 {submitted} · 显示 {displayed} fps",
     "解碼 {decoded} · 提交 {submitted} · 顯示 {displayed} fps");
 message!(stats_detail_gap(max: Display, long: Display),
@@ -2964,10 +3016,10 @@ message!(video_receive_rate(rate: Display),
     "Received {rate:.1} Mbps",
     "接收 {rate:.1} Mbps",
     "接收 {rate:.1} Mbps");
-message!(stream_frame_rates(capture: Display, decode: Display, display: Display),
-    "Capture {capture}  ·  Decode {decode:.1}  ·  Display {display} fps",
-    "采集 {capture}  ·  解码 {decode:.1}  ·  呈现 {display} fps",
-    "擷取 {capture}  ·  解碼 {decode:.1}  ·  顯示 {display} fps");
+message!(stream_frame_rates(host: Display, sent: Display, decode: Display, display: Display),
+    "Host {host}  ·  Sent {sent}  ·  Decode {decode:.1}  ·  Display {display} fps",
+    "主机画面 {host}  ·  发送 {sent}  ·  解码 {decode:.1}  ·  显示 {display} fps",
+    "主機畫面 {host}  ·  傳送 {sent}  ·  解碼 {decode:.1}  ·  顯示 {display} fps");
 message!(rtt_change(ms: Display),
     "Latency change {ms} ms",
     "延迟波动 {ms} ms",

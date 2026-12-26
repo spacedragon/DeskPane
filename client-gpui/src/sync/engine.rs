@@ -148,7 +148,7 @@ pub struct AudioClockObservation {
 }
 
 /// Read-only AV sync status snapshot for Performance Stats overlay, JSONL telemetry, and UI.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct AvSyncSnapshot {
     pub policy: SyncModePolicy,
     pub effective_mode: EffectiveSyncMode,

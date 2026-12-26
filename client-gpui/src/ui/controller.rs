@@ -35,7 +35,7 @@ use crate::sync::{
     AvSyncEngine, AvSyncSnapshot, EffectiveSyncMode, ModeClassifier, SyncModePolicy,
     VideoPacingQueue,
 };
-use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
+use crate::model::frame_rate::{DEFAULT_HZ, FrameRate, HostLimits};
 use crate::model::clipboard::{ClipboardSyncController, LocalClipboard, News};
 use crate::model::clipboard_owner::{ClipboardOwner, Held};
 use crate::model::file_clipboard::{Fetch, Upload};
@@ -193,6 +193,7 @@ pub struct AppController {
     pub pairing_store: PairingStore,
     pub history_store: SessionHistoryStore,
     pub prefs_store: ClientPrefsStore,
+    pub(super) main_notice: Option<&'static str>,
     prefs: ClientPrefsData,
     pub updates: Entity<super::updates::Updater>,
     media_host_id: Option<String>,
@@ -200,7 +201,6 @@ pub struct AppController {
     pub host_limits: HostLimits,
     /// Refresh rate of the display that shows the session window.
     display_hz: u32,
-    decoder_limit: DecoderLimit,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
     pub host_scene: bool,
     /// Foreground application on the Host, while its rule can be edited.
@@ -552,6 +552,7 @@ impl AppController {
             host_client,
             pairing_store,
             history_store,
+            main_notice: prefs_store.take_recovery_notice().then(tr::preferences_recovered),
             prefs_store,
             updates: cx.new(|cx| super::updates::Updater::new(!saved_prefs.skip_update_check, cx)),
             prefs: saved_prefs,
@@ -559,7 +560,6 @@ impl AppController {
             host_video_policy: false,
             host_limits: HostLimits::default(),
             display_hz: DEFAULT_HZ,
-            decoder_limit: DecoderLimit::default(),
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
@@ -695,7 +695,7 @@ impl AppController {
         let wake = self.stream.game_draw.after_update(cx, game, changed)?;
         // A faster stream than the display cannot show every picture anyway.
         #[cfg(target_os = "macos")]
-        let pair = self.target_fps() <= self.display_hz;
+        let pair = self.requested_fps() <= self.display_hz;
         Some(move || {
             #[cfg(target_os = "macos")]
             if pair {
@@ -928,6 +928,7 @@ impl AppController {
     }
 
     pub fn set_language(&mut self, tag: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.prepare_preferences()?;
         self.prefs_store.save_language(&mut self.prefs, tag)?;
         tr::apply(tag);
         sync_component_locale();
@@ -938,6 +939,7 @@ impl AppController {
     }
 
     pub(super) fn set_automatic_updates(&mut self, on: bool, cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.prepare_preferences()?;
         self.prefs_store.update(&mut self.prefs, |prefs| prefs.skip_update_check = !on)?;
         self.updates.update(cx, |updates, cx| updates.set_automatic(on, cx));
         Ok(())
@@ -970,13 +972,43 @@ impl AppController {
             || self.terminal_windows.values().any(|window| open.contains(window))
     }
 
-    fn save_preferences(&self) {
-        if let Err(err) = self.prefs_store.save(&self.prefs) {
-            tracing::warn!(?err, "failed to persist client preferences");
+    fn show_main_notice(&mut self, message: &'static str) {
+        if self.session_window.is_some() {
+            self.push_session_toast(NoticeLevel::Warning, message);
+        } else {
+            self.main_notice = Some(message);
         }
     }
 
-    fn session_host_id(&self) -> Option<&str> {
+    // Reload before changing a field, including fields nested in a device
+    // profile. Startup defaults must not overwrite the recovered preferences.
+    fn prepare_preferences(&mut self) -> std::io::Result<()> {
+        match self.prefs_store.retry_read(&mut self.prefs) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {
+                self.prefs.initialize_profiles(&self.store_data.hosts, (&self.audio_snapshot).into());
+                if self.prefs_store.take_recovery_notice() {
+                    self.show_main_notice(tr::preferences_recovered());
+                } else if self.main_notice == Some(tr::preferences_save_failed()) {
+                    self.main_notice = None;
+                }
+            }
+            Err(error) => {
+                self.show_main_notice(tr::preferences_save_failed());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn save_preferences(&mut self) {
+        if let Err(err) = self.prefs_store.save(&self.prefs) {
+            tracing::warn!(?err, "failed to persist client preferences");
+            self.show_main_notice(tr::preferences_save_failed());
+        }
+    }
+
+    pub(super) fn session_host_id(&self) -> Option<&str> {
         self.media_host_id.as_deref()
     }
 
@@ -993,6 +1025,7 @@ impl AppController {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.prepare_preferences().is_err() { return; }
         if let Some(profile) = self.prefs.host_profiles.get_mut(host_id) {
             profile.office_chroma_444 = enabled;
         } else {
@@ -1066,7 +1099,7 @@ impl AppController {
         let ctx = crate::model::bitrate::BitrateContext {
             width,
             height,
-            fps: self.target_fps(),
+            fps: self.requested_fps(),
             codec,
             ten_bit: false,
             chroma,
@@ -1082,7 +1115,7 @@ impl AppController {
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             bitrate.manual_limit_mbps,
             bitrate.wire_start_mbps(),
-            self.decoder_limit.current(self.target_fps()),
+            self.stream.decoder_limit.current(self.requested_fps()),
         );
         policy.office_chroma_444 = self
             .session_host_id()
@@ -1092,7 +1125,7 @@ impl AppController {
 
     pub fn frame_rate(&self) -> FrameRate {
         self.session_host_id()
-            .and_then(|id| self.prefs.frame_rates.get(id).copied())
+            .map(|id| self.prefs.frame_rate(id))
             .unwrap_or_default()
     }
 
@@ -1100,7 +1133,7 @@ impl AppController {
         self.display_hz
     }
 
-    fn target_fps(&self) -> u32 {
+    pub fn requested_fps(&self) -> u32 {
         self.frame_rate().on(self.display_hz)
     }
 
@@ -1111,11 +1144,8 @@ impl AppController {
 
     pub fn set_frame_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
-        if rate == FrameRate::Auto {
-            self.prefs.frame_rates.remove(&id);
-        } else {
-            self.prefs.frame_rates.insert(id, rate);
-        }
+        if self.prepare_preferences().is_err() { return; }
+        self.prefs.set_frame_rate(&id, rate);
         self.save_preferences();
         self.follow_frame_rate();
         cx.notify();
@@ -1123,26 +1153,36 @@ impl AppController {
 
     /// The session window moved to another display, or its mode changed.
     pub fn set_display_hz(&mut self, hz: u32) {
-        if hz != self.display_hz {
+        let changed = hz != self.display_hz;
+        if changed {
             self.display_hz = hz;
             self.video_pacer.set_refresh(Duration::from_secs(1) / hz);
+        }
+        if std::mem::take(&mut self.stream.waiting_for_display) {
+            if self.network_video_active() && !self.stream.visibility.suspended() {
+                self.request_network_video();
+            }
+        } else if changed {
             self.follow_frame_rate();
         }
     }
 
     fn follow_frame_rate(&mut self) {
-        self.decoder_limit.target(self.target_fps());
+        self.stream.decoder_limit.target(self.requested_fps());
         self.send_video_policy();
     }
 
     fn send_video_policy(&self) {
-        if self.host_video_policy && self.network_video_active() && !self.stream.visibility.suspended() {
+        if self.host_video_policy && self.network_video_active()
+            && !self.stream.waiting_for_display && !self.stream.visibility.suspended()
+        {
             self.host_client.send(WireMessage::v1(MessageBody::SetVideoPolicy(self.video_policy())));
         }
     }
 
     pub fn set_video_limit(&mut self, limit: Option<u16>, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
+        if self.prepare_preferences().is_err() { return; }
         match limit {
             Some(v) => {
                 self.prefs
@@ -1163,6 +1203,7 @@ impl AppController {
     /// the manual cap if the user explicitly enabled one.
     pub fn set_video_bitrate_slider(&mut self, mbps: u16, cx: &mut Context<Self>) {
         let Some(id) = self.session_host_id().map(str::to_owned) else { return };
+        if self.prepare_preferences().is_err() { return; }
         let clamped = mbps.clamp(VideoPolicy::MIN, self.host_limits.max_mbps);
         if let Some(limit) = self.prefs.video_limits_mbps.get_mut(&id) {
             *limit = clamped;
@@ -1612,7 +1653,7 @@ impl AppController {
         if !visible {
             self.video_pacer.clear();
         }
-        match self.stream.visibility.change(visible, active) {
+        match self.stream.set_visible(visible, active) {
             Some(VideoAction::Stop) => {
                 self.stream.note_suspension();
                 self.input_controller.hide_picture();
@@ -1724,7 +1765,7 @@ impl AppController {
                     self.sync_snapshot,
                 );
                 if let Some((received, decoded)) = self.stream.decoder_load()
-                    && self.decoder_limit.observe(received, decoded)
+                    && self.stream.decoder_limit.observe(received, decoded)
                 {
                     self.send_video_policy();
                 }
@@ -2173,7 +2214,6 @@ impl AppController {
                     }
                 }
                 if self.awaiting_desktop {
-                    self.awaiting_desktop = false;
                     self.show_session_window(cx);
                 }
             }
@@ -2436,7 +2476,7 @@ impl AppController {
                             }
                         }
                         VideoStreamState::Running => {
-                            self.stream.running();
+                            self.stream.running(status.fps);
                             {
                                 let mut sync = self.av_sync.lock();
                                 sync.set_protected_desktop(false);
@@ -2735,6 +2775,7 @@ impl AppController {
                 self.store_data = updated;
                 // Its tabs would reconnect with the token this one replaces.
                 close_host_windows(&record.host_id, [&mut self.terminal_windows], cx);
+                let _ = self.prepare_preferences();
                 if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
                     self.save_preferences();
                 }
@@ -2926,6 +2967,7 @@ impl AppController {
         let _ = self.input_controller.set_window_focused(false);
 
         self.session_window = None;
+        self.stream.visibility = Default::default();
         self.awaiting_desktop = false;
         self.session_started_at = None;
         self.session_mode_was_control = false;
@@ -3373,6 +3415,7 @@ impl AppController {
     /// Another client may have added, removed or replaced devices meanwhile.
     fn adopt_pairings(&mut self, updated: ClientStoreData) {
         self.store_data = updated;
+        let _ = self.prepare_preferences();
         if self.prefs.initialize_profiles(&self.store_data.hosts, Default::default()) {
             self.save_preferences();
         }
@@ -3434,6 +3477,7 @@ impl AppController {
         {
             self.last_connect_error = None;
         }
+        let _ = self.prepare_preferences();
         self.prefs.forget_host(host_id);
         self.save_preferences();
         self.push_notice(NoticeLevel::Info, tr::unpaired_device().to_string());
@@ -3519,6 +3563,8 @@ impl AppController {
             self.bridge.stop_network_audio();
         }
         if had_video {
+            self.stream.waiting_for_display = false;
+            self.stream.pending_audio = false;
             self.app_scene = None;
             self.pause_video(None);
             self.av_sync.lock().set_video_active(false);
@@ -3563,7 +3609,8 @@ impl AppController {
         self.network_video_status_note = None;
         self.video_router.network_video_active = true;
         self.pause_video(None);
-        self.stream.start(self.received_frames, self.dropped_frames);
+        self.stream.start(self.received_frames, self.dropped_frames, self.awaiting_desktop);
+        self.stream.pending_audio = start_audio && self.host_supports_audio_stream;
         self.mode_classifier.reset_session();
         let initial_mode = self
             .mode_classifier
@@ -3585,18 +3632,11 @@ impl AppController {
         let _ = self
             .bridge
             .open_network_video(0, VideoCodec::Hevc, Some(&host_label));
-        // Start remote capture as soon as the decoder is ready. Output-device
-        // setup may take time and does not participate in the video handshake.
-        if !self.stream.visibility.suspended() {
-            self.request_network_video();
-        }
-        if start_audio && self.host_supports_audio_stream {
-            self.start_network_audio_stream();
-        } else {
+        self.stream.setup_ms = Some(setup.elapsed().as_millis() as u64);
+        self.request_network_video();
+        if !start_audio {
             self.audio_snapshot = self.bridge.audio_snapshot();
         }
-
-        self.stream.setup_ms = Some(setup.elapsed().as_millis() as u64);
         self.sync_native_control_hooks();
     }
 
@@ -3607,17 +3647,31 @@ impl AppController {
     }
 
     fn request_network_video(&mut self) {
-        if self.host_without_display() {
+        if self.stream.waiting_for_display || self.stream.visibility.suspended() {
             return;
         }
+        if !self.host_without_display() {
+            self.enqueue_video_request();
+        }
+        // Starting the output device can block. Queue StartStream first,
+        // including on the first display report and on visibility resume.
+        if std::mem::take(&mut self.stream.pending_audio) {
+            let setup = Instant::now();
+            self.start_network_audio_stream();
+            self.stream.setup_ms = Some(self.stream.setup_ms.unwrap_or(0) + setup.elapsed().as_millis() as u64);
+        }
+    }
+
+    fn enqueue_video_request(&mut self) {
+        let Some(max_fps) = self.stream.prepare_start_fps(self.display_hz, self.frame_rate(), self.host_limits) else {
+            return;
+        };
         self.send_scene_lock();
-        self.stream.begin_video_request();
         let display_id = self
             .selected_display_id
             .clone()
             .or_else(|| self.remote_displays.first().map(|d| d.id.clone()))
             .unwrap_or_else(|| "DISPLAY1".to_string());
-        self.decoder_limit.target(self.target_fps());
         self.host_client
             .send(WireMessage::v1(MessageBody::StartStream(StartStream {
                 stream_id: 0,
@@ -3626,7 +3680,7 @@ impl AppController {
                 max_width: 3840,
                 max_height: 2160,
                 scale_factor: 2.0,
-                max_fps: self.host_limits.start_fps(self.target_fps()),
+                max_fps,
                 policy: self.host_video_policy.then(|| self.video_policy()),
                 cursor_mode: StreamCursorMode::RemoteOnly,
             })));
@@ -3769,6 +3823,7 @@ impl AppController {
 
     /// Toggles the per-host enable virtual display switch from either Settings or Control Center.
     pub fn set_virtual_display_enabled(&mut self, host_id: &str, enabled: bool) {
+        if self.prepare_preferences().is_err() { return; }
         let mut pref = self.virtual_display_pref(host_id);
         pref.enabled = enabled;
         self.save_virtual_display_pref(host_id, pref);
@@ -3795,6 +3850,7 @@ impl AppController {
         host_id: &str,
         mode: deskpane_protocol::DisplayMode,
     ) {
+        if self.prepare_preferences().is_err() { return; }
         let mut pref = self.virtual_display_pref(host_id);
         pref.mode = mode;
         self.save_virtual_display_pref(host_id, pref);
@@ -3822,6 +3878,7 @@ impl AppController {
         host_id: &str,
         layout: deskpane_protocol::VirtualDisplayLayout,
     ) {
+        if self.prepare_preferences().is_err() { return; }
         let mut pref = self.virtual_display_pref(host_id);
         pref.layout = layout;
         self.save_virtual_display_pref(host_id, pref);
@@ -3844,6 +3901,7 @@ impl AppController {
     /// Removes the virtual display and clears the persisted enable switch so
     /// it does not immediately re-enable itself.
     pub fn remove_virtual_display(&mut self, host_id: &str) {
+        if self.prepare_preferences().is_err() { return; }
         let mut pref = self.virtual_display_pref(host_id);
         pref.enabled = false;
         self.save_virtual_display_pref(host_id, pref);
@@ -4356,12 +4414,16 @@ impl AppController {
             self.focus_session_window(cx);
             return;
         }
+        // A connection that is already established can start video synchronously
+        // below, before show_session_window creates the viewer.
+        self.awaiting_desktop = self.session_window.is_none();
         let selected_id = self.selected_host_id.clone();
         self.resume_on_canvas_click = false;
         match control_mode {
             ControlState::Controlling => {
                 match self.lifecycle.enter_desktop(selected_id.as_deref()) {
                     Some(SessionCommand::PromptPairing) => {
+                        self.awaiting_desktop = false;
                         self.push_notice(
                             NoticeLevel::Info,
                             tr::pair_or_view().to_string(),
@@ -4420,8 +4482,7 @@ impl AppController {
 
         // Only a new remote session needs Welcome. Local previews and existing
         // windows (including a reconnect) keep their own lifecycle.
-        if self.session_window.is_none() && self.host_link().is_connecting() {
-            self.awaiting_desktop = true;
+        if self.awaiting_desktop && self.host_link().is_connecting() {
             cx.notify();
             return;
         }
@@ -4456,18 +4517,30 @@ impl AppController {
         };
 
         let weak_self = cx.weak_entity();
-        gpui_kit::open_window(options, cx, move |window, cx| {
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             let win_handle = window.window_handle();
             #[cfg(target_os = "macos")]
             super::dock::native_window(window, false);
             let _ = weak_self.update(cx, |this, cx| {
                 this.desktop_used = Instant::now();
+                this.awaiting_desktop = false;
                 this.session_window = Some(win_handle);
                 cx.notify();
             });
             cx.new(|cx| crate::ui::session_window::SessionWindowView::new(ctrl_entity, window, cx))
-        })
-        .detach_and_log_err(cx);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = opening.await {
+                tracing::warn!(%error, "failed to open session window");
+                let _ = this.update(cx, |ctrl, cx| {
+                    if ctrl.awaiting_desktop && ctrl.session_window.is_none() {
+                        ctrl.exit_desktop_session("session_window_failed", cx);
+                        ctrl.main_notice = Some(tr::session_window_failed());
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
         cx.notify();
     }
 }

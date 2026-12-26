@@ -1381,3 +1381,25 @@ fn text_control_epoch_is_optional_on_v1_frames() {
         assert_eq!(old.reason, "fixture");
     }
 }
+
+#[test]
+fn host_window_source_updates_are_optional_and_distinct_from_capture() {
+    use deskpane_protocol::messages::HostWindow;
+    let old = HostWindow { captured: 30, sent: 29, duration_ms: 1000, ..Default::default() };
+    let json = serde_json::to_value(old).unwrap();
+    assert!(json.get("source_updates").is_none());
+    assert_eq!(serde_json::from_value::<HostWindow>(json).unwrap(), old);
+    for count in [0, 120] {
+        let new = HostWindow { source_updates: Some(count), ..old };
+        let json = serde_json::to_value(new).unwrap();
+        assert_eq!(json["source_updates"], count);
+        #[derive(serde::Deserialize)]
+        struct LegacyCounters {
+            captured: u32,
+            sent: u32,
+        }
+        let legacy: LegacyCounters = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!((legacy.captured, legacy.sent), (30, 29));
+        assert_eq!(serde_json::from_value::<HostWindow>(json).unwrap(), new);
+    }
+}
