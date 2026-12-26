@@ -1,7 +1,7 @@
 //! LAN announcements are IP hints only. Never install the raw legacy resolver:
 //! it accepts relay URLs supplied by untrusted multicast peers.
-use deskpane_i18n as tr;
 use crate::{interfaces, EndpointAddr, EndpointId, EndpointTicket, SecretKey, SERVICE};
+use deskpane_i18n as tr;
 use iroh::{
     address_lookup::{AddrFilter, AddressLookup, Error, Item},
     TransportAddr,
@@ -21,7 +21,7 @@ use std::{
 const DNS_SD: &str = "_deskpane-v2._udp.local.";
 const REFRESH: Duration = Duration::from_secs(3);
 
-fn usable(ip: IpAddr) -> bool {
+pub(crate) fn usable(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     !ip.is_loopback()
         && !ip.is_unspecified()
@@ -44,13 +44,12 @@ fn link_local(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local())
 }
 
-fn announcement_ips() -> BTreeSet<IpAddr> {
-    interfaces::adapters()
-        .flat_map(|i| {
-            let v4 = i.ipv4.into_iter().filter(interfaces::private).map(|n| IpAddr::V4(n.addr()));
-            let v6 = i.ipv6.into_iter().map(|n| IpAddr::V6(n.addr())).filter(|ip| usable(*ip));
-            v4.chain(v6)
-        })
+fn announcement_ips(adapters: Vec<netdev::Interface>) -> BTreeSet<IpAddr> {
+    adapters
+        .into_iter()
+        .filter(|i| i.is_up() && !i.is_loopback() && !interfaces::tunnel(i))
+        .flat_map(|i| i.ip_addrs())
+        .filter(|ip| usable(*ip))
         .collect()
 }
 
@@ -70,7 +69,7 @@ fn daemon() -> mdns_sd::Result<ServiceDaemon> {
     let daemon = ServiceDaemon::new()?;
     // The predicate is evaluated for new interfaces too. Never select by default route.
     daemon.disable_interface(IfKind::Predicate(IfPredicate::new(|i| {
-        !announcement_ips().contains(&i.ip())
+        !announcement_ips(netdev::get_interfaces()).contains(&i.ip())
     })))?;
     daemon.set_ip_check_interval(REFRESH.as_secs() as u32)?;
     Ok(daemon)
@@ -81,7 +80,7 @@ fn legacy(id: EndpointId, advertise: bool) -> Result<MdnsAddressLookup, String> 
         .service_name(SERVICE)
         .advertise(advertise)
         .addr_filter(AddrFilter::new(|routes| {
-            let local = announcement_ips();
+            let local = announcement_ips(netdev::get_interfaces());
             let ips = routes.iter().filter(
                 |a| matches!(a, TransportAddr::Ip(sa) if local.contains(&sa.ip()) && !link_local(sa.ip())),
             );
@@ -171,6 +170,7 @@ pub fn advertise(endpoint: &iroh::Endpoint, name: String) -> Result<LanPublisher
 pub struct LanHost {
     pub name: String,
     pub ticket: String,
+    pub nearby: bool,
 }
 
 fn clean(name: &str) -> String {
@@ -191,7 +191,7 @@ struct Hint {
 type Change = (EndpointId, Source, Option<Hint>);
 
 fn scoped(ip: IpAddr, port: u16, index: u32) -> Option<SocketAddr> {
-    if !usable(ip) || matches!(ip.to_canonical(), IpAddr::V4(v) if !v.is_private()) || port == 0 {
+    if !usable(ip) || port == 0 {
         return None;
     }
     match ip {
@@ -340,25 +340,29 @@ pub async fn browse(mut update: impl FnMut(EndpointId, Option<LanHost>)) -> Resu
     let mut events = changes(SecretKey::generate().public(), None);
     while let Some(event) = events.next().await {
         let (id, h) = event?;
-        // A partial IPv6 or legacy record can arrive before DNS-SD IPv4.
-        // Do not offer a nearby pairing until there is an on-link IPv4 hint.
-        let h = h.filter(|hint| {
-            let nets: Vec<_> = interfaces::networks().collect();
-            hint.addresses.iter().any(|sa| interfaces::source(*sa, &nets).is_some())
-        });
         update(
             id,
             h.map(|hint| {
-                let addr =
-                    EndpointAddr::from_parts(id, hint.addresses.into_iter().map(TransportAddr::Ip));
-                LanHost {
-                    name: hint.name,
-                    ticket: EndpointTicket::new(addr).to_string(),
-                }
+                let nets: Vec<_> = interfaces::networks().collect();
+                discovered(id, hint, &nets)
             }),
         );
     }
     Ok(())
+}
+
+// Keep ordinary presence and connection hints even when only IPv6 has arrived.
+fn discovered(id: EndpointId, hint: Hint, nets: &[interfaces::Network]) -> LanHost {
+    let nearby = hint
+        .addresses
+        .iter()
+        .any(|sa| interfaces::source(*sa, nets, false).is_some());
+    let addr = EndpointAddr::from_parts(id, hint.addresses.into_iter().map(TransportAddr::Ip));
+    LanHost {
+        name: hint.name,
+        ticket: EndpointTicket::new(addr).to_string(),
+        nearby,
+    }
 }
 
 #[derive(Debug)]
@@ -413,9 +417,52 @@ mod tests {
     }
 
     #[test]
-    fn mixed_interfaces_do_not_publish_overlay_addresses_as_lan() {
-        let mixed = hint(&["198.19.1.2", "100.64.1.2", "192.168.10.6"]).unwrap();
-        assert_eq!(mixed.addresses, hint(&["192.168.10.6"]).unwrap().addresses);
+    fn mixed_interfaces_publish_only_usable_non_tunnel_hints() {
+        use netdev::interface::types::InterfaceType::*;
+        let mut physical = netdev::Interface::dummy();
+        physical.if_type = Ethernet;
+        physical.flags = 1; // IFF_UP
+        physical.ipv4 = [
+            "192.168.10.6/24",
+            "198.19.1.2/24",
+            "169.254.1.2/16",
+            "192.0.2.5/24",
+        ]
+        .map(|s| s.parse().unwrap())
+        .to_vec();
+        physical.ipv6.push("2001:db8::2/64".parse().unwrap());
+        let mut tunnel = physical.clone();
+        tunnel.if_type = Tunnel;
+        tunnel.ipv4 = vec![
+            "10.1.1.1/24".parse().unwrap(),
+            "100.64.1.2/32".parse().unwrap(),
+        ];
+        assert!(announcement_ips(vec![tunnel.clone()]).is_empty());
+        assert_eq!(
+            announcement_ips(vec![tunnel, physical]),
+            ["192.168.10.6", "169.254.1.2", "192.0.2.5", "2001:db8::2"]
+                .map(|s| s.parse().unwrap())
+                .into()
+        );
+    }
+
+    #[test]
+    fn new_presence_hints_replace_stale_addresses_without_nearby_eligibility() {
+        let id = SecretKey::generate().public();
+        let mut hosts = Hosts::default();
+        for ip in ["192.0.2.5", "169.254.1.2", "2001:db8::2"] {
+            let (_, Some(h)) = hosts.apply((id, Source::Legacy, hint(&[ip]))).unwrap() else {
+                panic!()
+            };
+            let host = discovered(id, h, &[]);
+            assert!(!host.nearby);
+            let addr = crate::parse_ticket(&host.ticket).unwrap();
+            assert_eq!(addr.id, id);
+            assert_eq!(
+                addr.ip_addrs().map(|a| a.ip()).collect::<Vec<_>>(),
+                [ip.parse::<IpAddr>().unwrap()]
+            );
+        }
     }
 
     #[test]
@@ -469,7 +516,10 @@ mod tests {
         let (_, _, Some(h)) = legacy_change(event).unwrap() else {
             panic!()
         };
-        assert!(h.addresses.is_empty());
+        assert_eq!(
+            h.addresses,
+            BTreeSet::from(["100.90.1.1:39450".parse().unwrap()])
+        );
         assert_eq!(public_routes(addr.clone()).ip_addrs().count(), 1);
         assert_eq!(public_routes(addr).relay_urls().count(), 1);
     }

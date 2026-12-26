@@ -244,17 +244,17 @@ impl LocalHost {
                     return Err(denied());
                 }
                 let accepted = matches!(req, Request::Approve { .. });
-                pending
-                    .take()
-                    .unwrap()
-                    .request
-                    .responder
-                    .send(if accepted {
-                        Decision::Allow
-                    } else {
-                        Decision::Deny
-                    })
-                    .map_err(|_| denied())?;
+                let request = pending.take().unwrap().request;
+                // Capture the path on the approval click, never after a recovery.
+                let decision = if accepted {
+                    (request.verify)().map_or(Decision::RouteChanged, Decision::Allow)
+                } else {
+                    Decision::Deny
+                };
+                request.responder.send(decision).map_err(|_| denied())?;
+                if decision == Decision::RouteChanged {
+                    return Err(denied());
+                }
             }
             Request::Revoke { ref id } => {
                 if !rt.revoke_client(id).await.map_err(io::Error::other)? {
@@ -694,6 +694,7 @@ mod tests {
         *host.pending.lock().await = Some(Pending {
             id: "nearby".into(),
             request: PendingPairingApproval {
+                verify: Box::new(|| None),
                 client_id: "peer".into(),
                 client_name: "peer".into(),
                 comparison: Some("ABCD EFFF".into()),
@@ -712,6 +713,28 @@ mod tests {
             .unwrap().get("retry_seconds").is_none());
     }
 
+    #[tokio::test]
+    async fn approval_during_an_outage_cannot_be_replayed_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let (responder, rx) = tokio::sync::oneshot::channel();
+        *host.pending.lock().await = Some(Pending {
+            id: "fixture".into(),
+            request: PendingPairingApproval {
+                verify: Box::new(|| None),
+                client_id: "peer".into(),
+                client_name: "Peer".into(),
+                comparison: Some("ABCD EFFF".into()),
+                responder,
+            },
+            until: Instant::now() + Duration::from_secs(30),
+            displayed: true,
+        });
+        assert!(host.apply(Request::Approve { id: "fixture".into() }).await.is_err());
+        assert_eq!(rx.await.unwrap(), Decision::RouteChanged);
+        assert!(host.pending.lock().await.is_none());
+    }
+
     #[test]
     fn expiry_is_not_a_denial_or_a_grant() {
         for (displayed, expected) in [(false, Decision::Unavailable), (true, Decision::Expired)] {
@@ -720,6 +743,7 @@ mod tests {
             let mut p = Some(Pending {
                 id: "fixture".into(),
                 request: PendingPairingApproval {
+                    verify: Box::new(|| None),
                     client_id: "fixture".into(),
                     client_name: "fixture".into(),
                     comparison: None,

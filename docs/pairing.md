@@ -11,7 +11,9 @@ Choose one of two ways to pair.
 - **Pairing code**. On the Host, choose **Remote access → Create pairing code** or type `pair` in the Host console. On the client, enter the six digits with the Host's connection code or address. You can also paste the entire **Copy pairing info** block into **Connection code**. Pairing finishes immediately. The Host briefly shows the device name. If it is unexpected, turn off remote access and unpair the device under **Paired devices**. Names come from clients and can repeat, so check the device ID too.
 - **Nearby device**. Select the Host on the client. Compare both groups of digits on the two screens and approve on the Host only if they match. This requires a direct local connection to a Host with a review window. The console Host uses pairing codes.
 
-Nearby pairing requires a private IPv4 address on the same Ethernet or Wi-Fi network. A brief route change can leave the request open with the same digits. Approval still requires a direct LAN connection. If only a VPN or relay is available, use a connection code and a pairing code.
+Nearby pairing requires a private IPv4 address on the same Ethernet or Wi-Fi network. A brief route change can leave the request open with the same digits. If switching adapters breaks the connection, start a new request and compare the new digits.
+
+Each device checks the selected connection against its local interface, direct route and resolved neighbor. The Host checks the same path again when saving and issuing the credential. These checks cover only the path visible to the local operating system. They cannot detect every transparent forwarder. If a direct path cannot be verified, use a connection code and a pairing code.
 
 With the Windows system service, an administrator authorizes **creating** a code or **approving** a nearby request. After Windows elevation, review the warning in the installed program. A full administrator token, including when UAC is disabled, can create the code directly. Pairing gives access across users, including the lock screen and administrator windows where system policy allows.
 

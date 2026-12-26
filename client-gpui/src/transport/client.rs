@@ -1908,7 +1908,11 @@ async fn pair_once(
         response.await
     }
     .map_err(|_| tr::pair_confirm_timeout().to_string())?
-    .map_err(|e| tr::pair_read_failed(&e))?
+    .map_err(|e| if target.lan_approval {
+        tr::lan_path_lost().to_string()
+    } else {
+        tr::pair_read_failed(&e)
+    })?
     .ok_or_else(|| if target.lan_approval {
         tr::lan_pair_closed_early().to_string()
     } else {

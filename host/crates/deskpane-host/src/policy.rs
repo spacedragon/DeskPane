@@ -208,12 +208,16 @@ impl HostRuntime {
         current: &mut HostState,
         change: impl FnOnce(&mut HostState) -> Option<T>,
     ) -> Result<Option<T>, String> {
-        let (mut latest, result) = self.store.update_state(change).map_err(|e| e.to_string())?;
+        let (latest, result) = self.store.update_state(change).map_err(|e| e.to_string())?;
+        self.adopt_latest(current, latest);
+        Ok(result)
+    }
+
+    fn adopt_latest(&self, current: &mut HostState, mut latest: HostState) {
         for withdrawal in self.unsaved.lock().unwrap().iter() {
             withdrawal.apply(&mut latest);
         }
         self.adopt(current, latest);
-        Ok(result)
     }
 
     /// Adopts what other processes saved.
@@ -306,6 +310,7 @@ impl HostRuntime {
         current: &mut HostState,
         client: PairedClient,
         only_new: bool,
+        commit: impl FnOnce() -> bool,
     ) -> Result<bool, String> {
         #[cfg(target_os = "linux")]
         let lock = self.lock_pairings();
@@ -313,7 +318,7 @@ impl HostRuntime {
         // A device whose revocation is not saved yet is no longer paired.
         let revoked = self.unsaved_revocations(&id);
         let failure = std::cell::OnceCell::<String>::new();
-        let saved = self.change_state(current, |latest| {
+        let (latest, saved) = self.store.update_state_if(|latest| {
             // Recheck under the store lock. A new service credential must
             // always fit in the panel and have an ID the pipe can revoke.
             if !latest.control_enabled {
@@ -340,7 +345,8 @@ impl HostRuntime {
             latest.device_clipboard_revisions.remove(&id);
             latest.paired_clients.push(client);
             Some(())
-        })?;
+        }, commit).map_err(|e| e.to_string())?;
+        self.adopt_latest(current, latest);
         if let Some(e) = failure.into_inner() {
             return Err(e);
         }

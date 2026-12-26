@@ -302,11 +302,19 @@ impl HostStore {
         &self,
         change: impl FnOnce(&mut HostState) -> Option<T>,
     ) -> Result<(HostState, Option<T>), ConfigError> {
+        self.update_state_if(change, || true)
+    }
+
+    pub(crate) fn update_state_if<T>(
+        &self,
+        change: impl FnOnce(&mut HostState) -> Option<T>,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<(HostState, Option<T>), ConfigError> {
         let _lock = self.lock_state()?;
         let mut state = self.read_state()?;
         let result = change(&mut state);
         if result.is_some() {
-            self.write_state(&state)?;
+            self.write_state_if(&state, commit)?;
         }
         Ok((state, result))
     }
@@ -345,6 +353,10 @@ impl HostStore {
     }
 
     fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
+        self.write_state_if(state, || true)
+    }
+
+    fn write_state_if(&self, state: &HostState, commit: impl FnOnce() -> bool) -> Result<(), ConfigError> {
         #[cfg(test)]
         if self.fail_write.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::other("injected state write failure").into());
@@ -353,6 +365,10 @@ impl HostStore {
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp, json.as_bytes())?;
         tmp.as_file().sync_all()?;
+        // Still under the store lock, after the potentially slow sync.
+        if !commit() {
+            return Err(std::io::Error::other("state change cancelled").into());
+        }
         tmp.persist(self.state_path()).map_err(|e| e.error)?;
         Ok(())
     }

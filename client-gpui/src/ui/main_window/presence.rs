@@ -240,7 +240,7 @@ impl MainWindowView {
         }
         let before = self.presence.networks.replace(networks);
         let changed = before.is_some() && before != self.presence.networks;
-        if changed && self.lan_error.is_some() {
+        if changed {
             self.presence.discovery = None;
             self.watch_network(true, cx);
         }
@@ -322,7 +322,7 @@ impl MainWindowView {
             .iter()
             .filter(|(id, host)| {
                 let key = id.to_string();
-                own != Some(key.as_str())
+                host.nearby && own != Some(key.as_str())
                     && !already_paired(&key, &host.ticket, paired)
                     && (query.is_empty() || host.name.to_lowercase().contains(query))
             })

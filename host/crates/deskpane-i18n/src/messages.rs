@@ -428,9 +428,9 @@ message!(pair_send_failed(e: Display),
     "发送配对请求失败: {e}",
     "傳送配對要求失敗：{e}");
 message!(lan_path_lost,
-    "The direct LAN connection was lost. Reconnect both devices to the same network and try again",
-    "局域网直连已中断，请将两台设备接入同一局域网后重试",
-    "區域網路直接連線已中斷，請將兩台裝置接入同一區域網路後重試");
+    "The direct LAN connection was interrupted. Start pairing again once the network is stable",
+    "局域网直连已中断，请在网络稳定后重新发起配对",
+    "區域網路直接連線已中斷，請在網路穩定後重新發起配對");
 message!(pair_confirm_timeout,
     "The Host did not confirm the pairing in time",
     "等待主机确认配对超时",
@@ -484,9 +484,9 @@ message!(direct_pairing_unavailable,
     "对方不支持直接配对或暂不可达，请更新主机或改用连接码和配对码",
     "對方不支援直接配對或暫時無法連線，請更新主機，或改用連線碼和配對碼");
 message!(lan_direct_unverifiable,
-    "Could not verify the direct LAN connection. Search for the device again",
-    "无法验证局域网直连，请重新发现设备",
-    "無法驗證區域網路直接連線，請重新探索裝置");
+    "Could not verify a direct LAN connection. Use a connection code and a pairing code",
+    "无法验证局域网直连，请改用连接码和配对码",
+    "無法驗證區域網路直接連線，請改用連線碼和配對碼");
 message!(host_identity_unverified,
     "Could not verify the device identity of the Host",
     "主机的设备身份验证失败",
@@ -877,13 +877,13 @@ message!(route_pending,
     "直连路径尚未就绪，申请未送审，请稍后重新发现设备",
     "直接連線尚未就緒，要求未送審，請稍後重新探索裝置");
 message!(route_invalid,
-    "Could not verify a direct connection on the same network. The request was not sent. Check the network of both devices",
-    "无法验证同网段直连，申请未送审，请检查两台设备的网络",
-    "無法驗證同網段直接連線，要求未送審，請檢查兩台裝置的網路");
+    "Could not verify a direct LAN connection. The request was not sent. Use a connection code and a pairing code",
+    "无法验证局域网直连，申请未送审，请改用连接码和配对码",
+    "無法驗證區域網路直接連線，要求未送審，請改用連線碼和配對碼");
 message!(route_changed,
-    "Pairing stopped because the direct LAN connection was lost. Reconnect both devices to the same network and try again",
-    "局域网直连已中断，配对已取消，请将两台设备接入同一局域网后重试",
-    "區域網路直接連線已中斷，配對已取消，請將兩台裝置接入同一區域網路後重試");
+    "The direct LAN connection changed during pairing. Start pairing again once the network is stable",
+    "配对期间局域网直连发生变化，请在网络稳定后重新发起配对",
+    "配對期間區域網路直接連線發生變化，請在網路穩定後重新發起配對");
 message!(request_invalid,
     "The Host did not receive a valid pairing request. Check the network and try again",
     "主机未收到有效的配对申请，请检查网络后重新申请",
@@ -1993,9 +1993,9 @@ message!(manual_ip,
     "手动 IP",
     "手動 IP");
 message!(discover_hint,
-    "Choose a device and verify the code on the Host. For a command-line Host, use a connection code (Ticket) and a one-time pairing code.",
-    "点选设备后请在主机上核对标识。若主机从命令行启动，请用「连接码（Ticket）」和一次性配对码。",
-    "按一下裝置後請在主機上核對識別碼。若主機從命令列啟動，請用「連線碼（Ticket）」和一次性配對碼。");
+    "Choose a device and compare both groups of digits on the Host. For a command-line Host or an unverified LAN connection, use a connection code and a pairing code.",
+    "点选设备后，请在主机上核对两组数字。若主机从命令行启动或无法验证局域网直连，请用连接码和配对码。",
+    "選擇裝置後，請在主機上核對兩組數字。若主機從命令列啟動或無法驗證區域網路直接連線，請用連線碼和配對碼。");
 message!(discovering,
     "Looking for devices… Check local network access or use a connection code if none appear",
     "正在自动发现局域网设备… 若未发现，请检查本地网络权限或使用连接码",

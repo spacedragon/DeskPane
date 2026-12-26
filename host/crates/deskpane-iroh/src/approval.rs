@@ -23,7 +23,7 @@ pub fn bind_lan(builder: Builder, addr: &mut crate::EndpointAddr) -> Option<Buil
         let TransportAddr::Ip(peer) = route else {
             return false;
         };
-        let Some(net) = interfaces::source(*peer, &networks) else {
+        let Some((net, _)) = interfaces::source(*peer, &networks, false) else {
             return false;
         };
         sources.insert(net);
@@ -86,28 +86,49 @@ pub async fn wait_direct(c: &Connection) -> Result<SocketAddr, &'static str> {
     .unwrap_or(Err(ROUTE_PENDING))
 }
 
-fn current(c: &Connection) -> Option<(SocketAddr, IpAddr)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedPath {
+    connection: usize,
+    path: iroh::endpoint::PathId,
+    peer: SocketAddr,
+    local: IpAddr,
+    index: u32,
+}
+
+fn current(c: &Connection) -> Option<(SocketAddr, IpAddr, iroh::endpoint::PathId)> {
     let paths = c.paths();
     let path = paths.iter().find(|p| p.is_selected())?;
     match (path.remote_addr(), path.local_addr()) {
-        (TransportAddr::Ip(peer), LocalTransportAddr::Ip(Some(local))) => Some((*peer, *local)),
+        (TransportAddr::Ip(peer), LocalTransportAddr::Ip(Some(local))) => {
+            Some((*peer, *local, path.id()))
+        }
         _ => None,
     }
 }
 
 /// Only the selected path can authorize a request. Re-read it after the
 /// interface lookup and require the local address reported by QUIC.
-pub fn verified(c: &Connection) -> Option<SocketAddr> {
-    let (peer, local) = current(c)?;
+pub fn verified_path(c: &Connection) -> Option<VerifiedPath> {
+    let (peer, local, path) = current(c)?;
     let nets: Vec<_> = interfaces::networks().collect();
-    let net = interfaces::source(peer, &nets)?;
+    let (net, index) = interfaces::source(peer, &nets, true)?;
     if local.to_canonical() != IpAddr::V4(net.addr())
-        || current(c) != Some((peer, local))
+        || current(c) != Some((peer, local, path))
         || c.close_reason().is_some()
     {
         return None;
     }
-    Some(peer)
+    Some(VerifiedPath {
+        connection: c.stable_id(),
+        path,
+        peer,
+        local,
+        index,
+    })
+}
+
+pub fn verified(c: &Connection) -> Option<SocketAddr> {
+    verified_path(c).map(|v| v.peer)
 }
 
 const GRACE: Duration = Duration::from_secs(3);
@@ -117,15 +138,20 @@ pub async fn wait_lan(c: &Connection) -> Result<SocketAddr, &'static str> {
     let mut paths = c.paths_stream();
     let mut reason = ROUTE_PENDING;
     tokio::time::timeout(RESPONSE_DRAIN + Duration::from_secs(1), async {
-        while let Some(snapshot) = paths.next().await {
+        loop {
+            // Neighbour resolution can finish without a new QUIC path event.
+            tokio::select! {
+                _ = c.closed() => return Err(ROUTE_CHANGED),
+                snapshot = paths.next() => if snapshot.is_none() { return Err(ROUTE_CHANGED); },
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
             if let Some(peer) = verified(c) {
                 return Ok(peer);
             }
-            if snapshot.iter().any(|p| p.is_selected()) {
+            if c.paths().iter().any(|p| p.is_selected()) {
                 reason = ROUTE_INVALID;
             }
         }
-        Err(ROUTE_CHANGED)
     })
     .await
     .unwrap_or(Err(reason))
@@ -260,6 +286,39 @@ mod tests {
     }
 
     #[test]
+    fn approval_is_bound_to_one_connection_path_and_interface() {
+        let path = VerifiedPath {
+            connection: 1,
+            path: Default::default(),
+            peer: "192.168.10.5:40000".parse().unwrap(),
+            local: "192.168.10.4".parse().unwrap(),
+            index: 7,
+        };
+        assert_ne!(
+            path,
+            VerifiedPath {
+                connection: 2,
+                ..path
+            }
+        );
+        assert_ne!(
+            path,
+            VerifiedPath {
+                path: iroh::endpoint::PathId::MAX,
+                ..path
+            }
+        );
+        assert_ne!(path, VerifiedPath { index: 8, ..path });
+        assert_ne!(
+            path,
+            VerifiedPath {
+                peer: "192.168.10.5:40001".parse().unwrap(),
+                ..path
+            }
+        );
+    }
+
+    #[test]
     fn only_the_open_selected_ip_can_bind_a_review() {
         let first = "192.168.10.5:40000".parse().unwrap();
         let second = "192.168.10.5:40001".parse().unwrap();
@@ -338,7 +397,10 @@ mod tests {
             "::",
         ] {
             let peer = SocketAddr::new(ip.parse().unwrap(), 42);
-            assert!(interfaces::source(peer, &["192.168.10.4/24".parse().unwrap()]).is_none())
+            assert!(
+                interfaces::source(peer, &[("192.168.10.4/24".parse().unwrap(), 7)], false)
+                    .is_none()
+            )
         }
     }
 }
