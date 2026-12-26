@@ -445,11 +445,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     if let Some(code) = code {
                         if let Ok(s) = call(Request::CodeStatus {}) {
                             if s.code.as_ref() == Some(&code) {
-                                let _ = copy(hwnd, s.pairing_info());
+                                let _ = copy(hwnd, s.pairing_info(), true);
                                 return 0;
                             }
                         }
                     } else if let Ok(s) = call(Request::Generate {}) {
+                        if let Some(seconds) = s.retry_seconds {
+                            error(&tr::code_retry(seconds));
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
                         CURRENT.with_borrow_mut(|v| v.as_mut().unwrap().snapshot = s);
                         SetWindowTextW(l as HWND, wide(button_text(true)).as_ptr());
                         // A second click must not accidentally copy the secret.

@@ -224,14 +224,16 @@ impl LocalHost {
                 gate.send_replace(true);
             }
             Request::Generate {} if *gate.borrow() => {
-                clear(&mut pending, Decision::Cancelled);
-                if rt
+                if !rt
                     .start_pairing_window(None, crate::pairing::CODE_TTL)
                     .await
                     .is_empty()
                 {
-                    return Err(denied());
+                    clear(&mut pending, Decision::Cancelled);
                 }
+            }
+            Request::CancelCode {} => {
+                rt.pairing_codes.lock().unwrap().active = None;
             }
             Request::Review { id } => {
                 pending
@@ -308,7 +310,7 @@ impl LocalHost {
         let win = pairing
             .active
             .as_ref()
-            .filter(|w| show_code && w.remaining_secs() > 0);
+            .filter(|w| (panel || show_code) && w.remaining_secs() > 0);
         let (addresses, iroh) = self.current_addresses();
         Ok(Snapshot {
             elapsed,
@@ -329,7 +331,8 @@ impl LocalHost {
                 .as_ref()
                 .filter(|(at, _)| panel && at.elapsed() < Duration::from_secs(5))
                 .map(|(_, name)| name.clone()),
-            code: win.map(|w| w.code.clone()),
+            code: win.filter(|_| show_code).map(|w| w.code.clone()),
+            retry_seconds: (panel || show_code).then(|| pairing.retry_seconds()).filter(|n| *n > 0),
             seconds: win.map_or(0, |w| w.remaining_secs()),
             approval_seconds: pending.as_ref().map_or(0, |p| {
                 p.until
@@ -458,6 +461,10 @@ mod tests {
     }
 
     async fn submit(host: &LocalHost, id: &str, code: &str) -> bool {
+        response(host, id, code).await.approved
+    }
+
+    async fn response(host: &LocalHost, id: &str, code: &str) -> deskpane_protocol::PairResponse {
         use deskpane_protocol::{
             read_message, write_message, MessageBody, PairRequest, WireMessage,
         };
@@ -479,7 +486,31 @@ mod tests {
             panic!("missing pairing response")
         };
         assert_eq!(reply.approved, reply.auth_token.is_some());
-        reply.approved
+        reply
+    }
+
+    #[tokio::test]
+    async fn pairing_foreground_rejects_unaddressable_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = managed(dir.path());
+        Arc::get_mut(&mut host.runtime).unwrap().system_service = false;
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        assert!(!submit(&host, "prefix suffix", &code).await);
+        assert!(host.apply(Request::PanelStatus {}).await.unwrap().devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairing_panel_can_cancel_a_hidden_code_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        let panel = host.apply(Request::PanelStatus {}).await.unwrap();
+        assert!(panel.code.is_none() && (1..=300).contains(&panel.seconds));
+        let cancel: Request = serde_json::from_str(r#"{"action":"CancelCode"}"#).unwrap();
+        assert_eq!(cancel.channel(), super::super::Channel::Operator);
+        let result = host.apply(cancel).await.unwrap();
+        assert!(result.code.is_none() && result.seconds == 0);
+        assert!(!submit(&host, "visitor", &code).await);
     }
 
     #[tokio::test]
@@ -542,7 +573,17 @@ mod tests {
             .unwrap()
             .code
             .unwrap();
-        assert!(!submit(&host, "extra", &code).await);
+        // Even a wrong code has the same result: no guesses are tested
+        // against the secret when there is no space for this device.
+        for _ in 0..5 {
+            let reason = response(&host, "extra", "000000").await.reason;
+            assert_eq!(reason.as_deref(), Some("pairing_device_limit"));
+        }
+        let full = response(&host, "extra", &code).await;
+        assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
+        assert!(!full.approved);
+        assert_eq!(host.apply(Request::CodeStatus {}).await.unwrap().code.as_ref(), Some(&code));
+        assert!(submit(&host, "visitor-0", &code).await);
         assert_eq!(
             host.apply(Request::PanelStatus {})
                 .await
@@ -615,7 +656,26 @@ mod tests {
             }
             assert!(!submit(&host, "a", &code).await);
         }
-        assert!(host.apply(Request::Generate {}).await.is_err());
+        let (responder, mut rx) = tokio::sync::oneshot::channel();
+        *host.pending.lock().await = Some(Pending {
+            id: "nearby".into(),
+            request: PendingPairingApproval {
+                client_id: "peer".into(),
+                client_name: "peer".into(),
+                comparison: Some("ABCD EFFF".into()),
+                responder,
+            },
+            until: Instant::now() + Duration::from_secs(30),
+            displayed: true,
+        });
+        let attempt = host.apply(Request::Generate {}).await;
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        let snapshot = attempt.unwrap();
+        assert!(snapshot.code.is_none() && snapshot.pending.is_some());
+        let status = serde_json::to_value(snapshot).unwrap();
+        assert!((1..=60).contains(&status["retry_seconds"].as_u64().unwrap()));
+        assert!(serde_json::to_value(host.apply(Request::TrayStatus {}).await.unwrap())
+            .unwrap().get("retry_seconds").is_none());
     }
 
     #[test]

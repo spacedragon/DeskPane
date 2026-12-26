@@ -50,6 +50,10 @@ To only see the capabilities declared by the current binary:
 
 Enter `status` in the running console, or call `HostRuntime::status().await` in a sharing interface, to read the control switch, the device ID of the control connection, the numbers of connected terminals and of terminals waiting to be resumed, the current capabilities and the stream states `portal_video_active` and `portal_audio_active`. A stream is marked active only after the first encoded packet has arrived. The snapshot contains no tokens, pairing codes or terminal content. `capabilities` only queries what the build and the running user can do and does not mean that a connection exists.
 
+Both `deskpane --host` and `deskpane-host` default to `serve`. Starting either one leaves pairing closed, even with no stdin. Use the interactive `pair` command or explicitly start with `serve --open-pairing`. The test option `--pairing-code` also opens pairing. The compatibility options `--auto-approve-pairing`, `approve` and `deny` are unnecessary. Keep the console and its logs private.
+
+For an old ID containing spaces or special characters, copy the exact quoted `client_id` JSON string from `devices` into the running console, for example `revoke "old device"`. This ends that device's sessions. The command never uses just the first word as the ID.
+
 The default state directory is `$HOME/.deskpane`. Automated tests and temporary trials should always pass a new `--state-dir` so that they never touch real pairing identities.
 
 ## Trying It on Loopback
@@ -57,9 +61,9 @@ The default state directory is `$HOME/.deskpane`. Automated tests and temporary 
 The following example only listens on the loopback address and uses a temporary state directory and a fixed test pairing code. Do not use a real pairing code on a network reachable by unauthorized devices.
 
 ```bash
-STATE="$(mktemp -d)"
+STATE="$(mktemp -d)" || exit 1
 # Keep the smoke test on loopback: disable iroh, relay and mDNS for this state.
-printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json"
+printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json" || exit 1
 ./target/debug/deskpane-host \
   --state-dir "$STATE" \
   serve --listen 127.0.0.1:39450 \

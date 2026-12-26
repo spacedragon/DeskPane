@@ -87,7 +87,7 @@ The following scenarios are to be verified on Windows and Linux with the same se
 
 ### P1 Headless Host and Independent Terminal
 
-On a headless Linux Host, systemd manages a process of an ordinary user. It is reached through mDNS discovery or a Ticket. Pairings are approved and devices viewed and revoked on the local command line of the Host.
+On a headless Linux Host, systemd manages a process of an ordinary user. It is reached through mDNS discovery or a Ticket. The local Host console issues one-time pairing codes and lets you list and revoke devices.
 Pairings should survive a restart of the service, and revoked devices cannot reconnect.
 
 A maintainer who wants to read the log of a Linux build machine from the Mac simply opens a terminal. Every remote terminal tab has its own independent terminal session and connection.

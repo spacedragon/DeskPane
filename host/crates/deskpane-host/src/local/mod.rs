@@ -41,7 +41,10 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired: Option<String>,
     pub code: Option<String>,
+    /// Remaining validity, even on a panel that cannot read the code.
     pub seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_seconds: Option<u64>,
     pub controller: Option<String>,
     pub pending: Option<(String, String)>,
     pub comparison: Option<String>,
@@ -161,6 +164,16 @@ pub enum DisconnectTarget {
     All,
 }
 
+/// Also guard plain text on systems without a private clipboard format or
+/// when a clipboard manager strips the marker and normalizes line endings.
+pub fn is_pairing_info(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.next().is_some_and(|code| {
+        code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+    }) && lines.next_back().and_then(|s| s.strip_prefix("SHA256 "))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl Snapshot {
     /// The client accepts this block in one paste. Preserve the ticket and
     /// certificate pin alongside the code so neither has to be retyped.
@@ -261,6 +274,7 @@ pub enum Request {
     Generate {},
     /// Only administrators may see an unspent service code.
     CodeStatus {},
+    CancelCode {},
     Pause {},
     Review {
         id: String,
@@ -290,6 +304,7 @@ impl Request {
             Self::Disconnect {}
             | Self::DisconnectDesktop { .. }
             | Self::Review { .. }
+            | Self::CancelCode {}
             | Self::Pause {}
             | Self::Deny { .. }
             | Self::Revoke { .. } => Channel::Operator,
@@ -500,6 +515,7 @@ mod tests {
             Request::ClipboardImage {},
             Request::TrayStatus {},
             Request::PanelStatus {},
+            Request::CancelCode {},
             Request::Disconnect {},
             Request::DisconnectDesktop { id: "visit".into() },
         ] {

@@ -89,8 +89,10 @@ cd host
 cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450 --open-pairing
 ```
 
-Interactive console commands while serving:
-`ticket` | `pair` | `approve` | `deny` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
+Starting the Host without a subcommand behaves like `serve`. To issue a code, type `pair` in the console or pass `serve --open-pairing` explicitly. Keep console output private.
+
+Interactive console commands while serving
+`ticket` | `pair` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
 #### GPUI pairing over iroh or TLS
 
@@ -179,7 +181,10 @@ open dist/legacy/DeskPane.app
 Terminal 1 (start Rust Host in mock desktop mode on localhost):
 ```bash
 cd host
-cargo run -p deskpane-host -- --mock-desktop serve --listen 127.0.0.1:39450 --open-pairing --pairing-code 482913 --print-ready-json
+STATE="$(mktemp -d)" || exit 1
+printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json" || exit 1
+cargo run -p deskpane-host -- --state-dir "$STATE" --mock-desktop serve \
+  --listen 127.0.0.1:39450 --pairing-code 482913 --print-ready-json
 ```
 
 Terminal 2 (pair, connect over TLS with SHA-256 certificate pinning, test ping/input/release/clipboard):

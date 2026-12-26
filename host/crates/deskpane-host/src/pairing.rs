@@ -32,6 +32,14 @@ impl PairingCodes {
             .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
     }
 
+    pub fn retry_seconds(&self) -> u64 {
+        if self.failures.len() < 10 {
+            return 0;
+        }
+        let left = Duration::from_secs(60).saturating_sub(self.failures[0].elapsed());
+        left.as_secs() + u64::from(left.subsec_nanos() > 0)
+    }
+
     pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
         self.prune_failures(Instant::now());
         if self.failures.len() >= 10 {

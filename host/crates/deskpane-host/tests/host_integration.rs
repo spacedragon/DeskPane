@@ -894,6 +894,22 @@ mod processes {
     }
 
     #[tokio::test]
+    async fn console_revokes_the_exact_legacy_id_and_disconnects_only_its_session() {
+        let dir = state_dir(&["a", "a old"]);
+        let mut cmd = command(&dir);
+        cmd.args(["--mock-desktop", "serve"]);
+        let mut host = Host::start(cmd).await;
+        let mut prefix = host.terminal("a").await.opened().await;
+        let mut legacy = host.terminal("a old").await.opened().await;
+        host.console(r#"revoke "a old""#, "Revoked a old").await;
+        legacy.ends(Duration::from_secs(5)).await;
+        host.refuses("a old").await;
+        prefix.works().await;
+        assert_eq!(devices(&dir), ["a"]);
+        host.quit().await;
+    }
+
+    #[tokio::test]
     async fn console_and_offline_revocations_both_survive_a_restart() {
         let dir = state_dir(&["a", "b", "c"]);
         let serve = || {

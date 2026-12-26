@@ -294,6 +294,7 @@ mod tests {
             Request::Generate {},
         ];
         let reductions = [
+            Request::CancelCode {},
             Request::Status {},
             Request::Disconnect {},
             Request::Pause {},

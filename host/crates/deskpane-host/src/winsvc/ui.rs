@@ -19,6 +19,7 @@ const DONE: u32 = WM_APP + 8;
 const GENERATE: usize = 13;
 const COLLAPSE: usize = 15;
 const COPY_CODE: usize = 17;
+const CANCEL_CODE: usize = 19;
 const COPY: usize = 3;
 const ADDRESS: usize = 4;
 const TOGGLE: usize = 5;
@@ -103,23 +104,24 @@ impl View {
             bottom: self.scale(y + h),
         }
     }
-    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 12] {
+    fn buttons(&self) -> [(usize, &'static str, RECT, bool); 13] {
         let s = self.snapshot.as_ref();
         let can_pair = self.enabled();
         let pending = s.is_some_and(|s| s.pending.is_some());
-        let code = s.is_some_and(|s| s.code.is_some());
+        let active_code = s.is_some_and(|s| s.seconds > 0);
         [
             (
                 GENERATE,
-                if code {
+                if active_code {
                     tr::generate_again()
                 } else {
                     tr::generate_code()
                 },
                 self.rect(44, 300, 128, 36),
-                can_pair,
+                can_pair && s.is_some_and(|s| s.retry_seconds.is_none()),
             ),
-            (COPY, tr::copy_pairing_info(), self.rect(184, 300, 160, 36), code),
+            (COPY, tr::copy_pairing_info(), self.rect(180, 300, 148, 36), s.is_some_and(|s| s.code.is_some())),
+            (CANCEL_CODE, tr::cancel_code(), self.rect(336, 300, 116, 36), active_code),
             (
                 ADDRESS,
                 tr::copy_address(),
@@ -198,13 +200,14 @@ unsafe fn layout(hwnd: HWND, v: &View) {
             b,
             (enabled
                 && (!v.busy
-                    || matches!(id, TOGGLE | DISCONNECT_DESKTOP | DISCONNECT_ALL | COLLAPSE)))
+                    || matches!(id, TOGGLE | CANCEL_CODE | DISCONNECT_DESKTOP | DISCONNECT_ALL | COLLAPSE)))
                 as _,
         );
         let hidden = (!enabled
             && matches!(
                 id,
                 APPROVE
+                    | CANCEL_CODE
                     | DENY
                     | TICKET
                     | REMOVE
@@ -416,7 +419,7 @@ unsafe fn menu(hwnd: HWND) {
             || (!enabled
                 && matches!(
                     id,
-                    REMOVE | TICKET | ADDRESS | COPY | DISCONNECT_DESKTOP | DISCONNECT_ALL
+                    REMOVE | TICKET | ADDRESS | COPY | CANCEL_CODE | DISCONNECT_DESKTOP | DISCONNECT_ALL
                 ))
             || (id == GENERATE && v.snapshot.as_ref().is_some_and(|s| s.code.is_some()))
         {
@@ -445,7 +448,7 @@ unsafe fn menu(hwnd: HWND) {
     popup(hwnd, menu, &v);
 }
 
-pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
+pub(super) unsafe fn copy(hwnd: HWND, text: String, private: bool) -> Result<()> {
     let data = wide(text);
     checked(OpenClipboard(hwnd))?;
     let result = (|| {
@@ -453,6 +456,9 @@ pub(super) unsafe fn copy(hwnd: HWND, text: String) -> Result<()> {
             return Err(denied());
         }
         checked(EmptyClipboard())?;
+        if private {
+            crate::desktop::windows::mark_pairing_clipboard().map_err(io::Error::other)?;
+        }
         let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
         if mem.is_null() {
             return Err(io::Error::last_os_error());
@@ -501,15 +507,16 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
-        COPY_CODE => return copy(hwnd, s.code.ok_or_else(denied)?),
+        CANCEL_CODE => return call(Request::CancelCode {}).map(drop),
+        COPY_CODE => return copy(hwnd, s.code.ok_or_else(denied)?, true),
         COPY => {
             if s.code.is_none() {
                 return Err(denied());
             }
-            return copy(hwnd, s.pairing_info());
+            return copy(hwnd, s.pairing_info(), true);
         }
-        ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?),
-        TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?),
+        ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?, false),
+        TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?, false),
         TOGGLE if s.enabled => {
             if confirm(tr::pause_warning()) {
                 call(Request::Pause {})?;
@@ -707,7 +714,7 @@ unsafe fn paint(hwnd: HWND) {
     label(44, 132, 585, 34, &detail, 14, secondary, 0);
     block(22, 208, 452, 316, WHITE, BORDER, 24);
     label(44, 221, 184, 34, tr::pair_new_device(), 16, INK, 1);
-    if s.code.is_some() {
+    if s.seconds > 0 {
         label(
             294,
             222,
@@ -720,13 +727,22 @@ unsafe fn paint(hwnd: HWND) {
         );
     }
     block(44, 256, 408, 38, 0xf4f4f5, 0xf4f4f5, 12);
+    let hint = s.retry_seconds.map(tr::code_retry).unwrap_or_else(|| {
+        if s.seconds > 0 {
+            tr::code_still_valid().into()
+        } else if s.devices.len() >= crate::local::MAX_DEVICES {
+            tr::pairing_device_limit().into()
+        } else {
+            "------".into()
+        }
+    });
     label(
         44,
         256,
         408,
         38,
-        s.code.as_deref().unwrap_or("------"),
-        28,
+        s.code.as_deref().unwrap_or(&hint),
+        if s.code.is_some() { 28 } else { 14 },
         INK,
         7,
     );
@@ -1120,6 +1136,22 @@ pub fn run(show: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::local::DesktopVisit;
+
+    #[test]
+    fn invalidating_a_hidden_code_is_distinct_from_disconnect_and_copy() {
+        let view = View {
+            snapshot: Some(Snapshot { seconds: 60, ..Default::default() }),
+            ..Default::default()
+        };
+        let mut ids = std::collections::HashSet::new();
+        for (id, _, _, enabled) in view.buttons() {
+            assert!(ids.insert(id));
+            if id == COPY || id == CANCEL_CODE {
+                assert_eq!(enabled, id == CANCEL_CODE);
+            }
+        }
+        assert!(ids.contains(&CANCEL_CODE));
+    }
 
     thread_local! {
         static CLICKS: RefCell<Vec<DisconnectTarget>> = const { RefCell::new(Vec::new()) };

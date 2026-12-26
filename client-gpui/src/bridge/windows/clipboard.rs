@@ -84,17 +84,20 @@ fn sequence() -> i64 {
 }
 
 /// `None` if another program holds the clipboard, `Some(None)` without text.
-fn read(current: &dyn Fn() -> bool) -> Option<Option<String>> {
+fn read(current: &dyn Fn() -> bool, sync: bool) -> Option<Option<String>> {
     if let Some(path) = private() {
         return current().then(|| std::fs::read_to_string(path).ok());
     }
     let _open = Open::read(current)?;
+    if sync && deskpane_host::desktop::windows::pairing_clipboard() {
+        return Some(None);
+    }
     let text = read_open(current);
     current().then_some(text)
 }
 
 pub fn read_text() -> Option<String> {
-    read(&|| true).flatten()
+    read(&|| true, false).flatten()
 }
 
 /// Delayed rendering may block inside GetClipboardData. The call cannot be
@@ -682,7 +685,7 @@ pub fn sync_read_text(current: &dyn Fn() -> bool) -> ClipboardText {
     match snapshot.reading(sequence()) {
         Reading::Off => ClipboardText::None,
         Reading::Unknown => ClipboardText::Busy,
-        Reading::Known => read(&valid).map_or(ClipboardText::Busy, ClipboardText::from_read),
+        Reading::Known => read(&valid, true).map_or(ClipboardText::Busy, ClipboardText::from_read),
     }
 }
 
@@ -2275,6 +2278,12 @@ mod private_station_tests {
         assert_eq!(change_count(), start + 1);
         assert_eq!(sync_read_text(&|| true), ClipboardText::Text("elsewhere".into()));
 
+        deskpane_host::desktop::windows::copy_pairing_text("482913").unwrap();
+        assert_eq!(read_text().as_deref(), Some("482913"));
+        assert_eq!(sync_read_text(&|| true), ClipboardText::None);
+        assert!(write_text("ordinary"));
+        assert_eq!(sync_read_text(&|| true), ClipboardText::Text("ordinary".into()));
+
         // A remote image arrives late, after a newer local copy: refused.
         let late = prepare(&encoded);
         let expected = change_count();
@@ -2347,7 +2356,7 @@ mod private_station_tests {
         assert!(write_text("copy"));
         change_count();
         let rival = Holder::with(desktop, false);
-        assert_eq!(read(&|| true), None, "busy, not empty");
+        assert_eq!(read(&|| true, false), None, "busy, not empty");
         assert_eq!(sync_read_text(&|| true), ClipboardText::Busy);
         drop(rival);
         assert_eq!(sync_read_text(&|| true), ClipboardText::Text("copy".into()));

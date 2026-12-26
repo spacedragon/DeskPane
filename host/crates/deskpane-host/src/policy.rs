@@ -286,6 +286,12 @@ impl HostRuntime {
             .collect()
     }
 
+    pub(crate) fn device_limit_reached(&self, state: &HostState, id: &str) -> bool {
+        self.system_service
+            && state.paired_clients.iter().filter(|c| c.client_id != id).count()
+                >= crate::local::MAX_DEVICES
+    }
+
     /// Saves a new pairing. One that replaces a saved credential needs the same
     /// lock as a revocation and removes the old portal consent first. If either
     /// fails, the old pairing stays as it was and pairing can be repeated.
@@ -308,15 +314,7 @@ impl HostRuntime {
             if !latest.control_enabled {
                 return None;
             }
-            if self.system_service
-                && (!crate::local::valid_device_id(&id)
-                    || latest
-                        .paired_clients
-                        .iter()
-                        .filter(|c| c.client_id != id)
-                        .count()
-                        >= crate::local::MAX_DEVICES)
-            {
+            if !crate::local::valid_device_id(&id) || self.device_limit_reached(latest, &id) {
                 return None;
             }
             if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {

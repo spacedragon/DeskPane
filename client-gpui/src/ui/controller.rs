@@ -2748,6 +2748,7 @@ impl AppController {
                 }
                 Some("pairing_cancelled") => tr::request_cancelled(),
                 Some("pairing_busy") => tr::pairing_busy(),
+                Some("pairing_device_limit") => tr::pairing_device_limit(),
                 Some("pairing_save_failed") => tr::pairing_save_failed(),
                 Some("pairing_code_invalid_or_expired") => tr::pairing_code_invalid(),
                 Some(text) => text,

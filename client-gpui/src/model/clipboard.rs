@@ -592,7 +592,7 @@ impl ClipboardSyncController {
         };
         let text = match text {
             // Clipboards that end text with NUL would keep only a part of it.
-            ClipboardText::Text(text) if text.contains('\0') => {
+            ClipboardText::Text(text) if text.contains('\0') || deskpane_host::local::is_pairing_info(&text) => {
                 self.paste.refused(current_change_count, Undelivered::Failed, false);
                 return None;
             }
@@ -724,6 +724,19 @@ impl ClipboardSyncController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_info_is_not_a_clipboard_update() {
+        let mut clip = ClipboardSyncController::new("client".into(), 0);
+        clip.set_session_connected(true, true, 0);
+        let details = deskpane_host::local::Snapshot {
+            code: Some("482913".into()),
+            fingerprint: "ab".repeat(32),
+            ..Default::default()
+        }.pairing_info().replace("\r\n", "\n");
+        assert!(clip.poll_local_change(1, || ClipboardText::Text(details)).is_none());
+        assert!(clip.poll_local_change(2, || ClipboardText::Text("ordinary".into())).is_some());
+    }
     use crate::model::paste::Paste;
     use ClipboardAccess::*;
 
