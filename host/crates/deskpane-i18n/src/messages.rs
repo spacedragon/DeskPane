@@ -2008,10 +2008,6 @@ message!(unpair_warning,
     "This removes the pairing from this computer and closes any sessions with this device. You’ll need to pair again to reconnect.",
     "将从本机移除此配对，并关闭与这台设备的所有会话。下次连接前需要重新配对。",
     "將從本機移除此配對，並關閉與這台裝置的所有工作階段。下次連線前需要重新配對。");
-message!(unpair_device(name: Display, status: Display),
-    "Unpair {name} ({status})…",
-    "取消配对 {name}（{status}）…",
-    "取消配對 {name}（{status}）…");
 message!(unpair_changed,
     "This pairing has changed. Cancel and select the device again before unpairing.",
     "此配对已更改。请先取消，再重新选择设备并确认要移除的新配对。",
