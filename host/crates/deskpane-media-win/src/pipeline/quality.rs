@@ -18,6 +18,7 @@ struct AdaptiveRate {
     bps: u32,
     rising: Option<Instant>,
     pressure: u32,
+    sender: SenderWindow,
     hot: u8,
     clean: u8,
     backoff: u8,
@@ -25,6 +26,13 @@ struct AdaptiveRate {
     trial: Option<QualityTrial>,
     // An adjustment within an unchanged path is never a reason to force a key.
     tuning: bool,
+}
+
+#[derive(Default)]
+struct SenderWindow {
+    since: Option<Instant>,
+    samples: u32,
+    skipped: u32,
 }
 
 struct QualityTrial {
@@ -43,6 +51,7 @@ impl AdaptiveRate {
             self.clean = 0;
             self.hot = 0;
             self.pressure = 0;
+            self.sender = SenderWindow::default();
             self.backoff = 0;
             self.stable = None;
             self.trial = None;
@@ -95,8 +104,7 @@ impl AdaptiveRate {
                 let scaled = (u64::from(self.bps) * path / normalized * 96 / 100) as u32;
                 self.bps = scaled
                     .max(self.bps / 4 * 3)
-                    .max(self.path / 5 * 3)
-                    .max(2_000_000)
+                    .max(1_000_000)
                     .min(self.bps);
                 self.tuning = true;
                 // Repeated failed probes need longer stable periods.
@@ -151,7 +159,7 @@ pub struct Quality {
     retry: Option<Instant>,
     failed: bool,
     overshoot_windows: u8,
-    oversized_windows: u8,
+    reopen_attempts: u8,
     /// Windows in which the output filled the old rate but not more.
     capped_windows: u8,
     adaptive: Option<AdaptiveRate>,
@@ -179,7 +187,7 @@ impl Quality {
             retry: None,
             failed: false,
             overshoot_windows: 0,
-            oversized_windows: 0,
+            reopen_attempts: 0,
             capped_windows: 0,
             adaptive: None,
         }
@@ -201,16 +209,41 @@ impl Quality {
     /// of the scene policy. Hardware can probe for extra headroom.
     pub fn target(&mut self, path: u32, ceiling: u32, tier: EncoderTier, now: Instant) -> u32 {
         let path = path.min(ceiling);
-        if !matches!(tier, EncoderTier::MediaFoundationHw | EncoderTier::Nvenc | EncoderTier::Amf) {
-            self.adaptive = None;
-            return path;
-        }
         let adaptive = self.adaptive.get_or_insert_with(AdaptiveRate::default);
-        if adaptive.path == 0 && self.desired == path && !self.failed {
+        if (tier == EncoderTier::MediaFoundationSw && adaptive.path != path)
+            || (adaptive.path == 0 && self.desired == path && !self.failed)
+        {
+            *adaptive = AdaptiveRate::default();
             adaptive.path = path;
             adaptive.bps = path;
         }
         adaptive.target(path, now)
+    }
+
+    /// Timely transport receipts can still occupy all the in-flight slots
+    /// even when the encoder meets the byte budget. Leave more headroom
+    /// after sustained missed slots, without repricing the link or its debt.
+    pub fn sender_sample(&mut self, now: Instant, blocked: bool) {
+        let Some(rate) = &mut self.adaptive else { return };
+        let window = &mut rate.sender;
+        let start = *window.since.get_or_insert(now);
+        window.samples += 1;
+        window.skipped += u32::from(blocked);
+        let elapsed = now.duration_since(start);
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let missed = std::mem::take(window);
+        if elapsed < Duration::from_secs(2) && missed.samples >= 10
+            && missed.skipped >= 2 && missed.skipped * 20 >= missed.samples
+        {
+            let floor = (rate.path / 4).max(1_000_000);
+            rate.bps = (rate.bps / 5 * 4).max(floor).min(rate.bps);
+            rate.clean = 0;
+            rate.tuning = true;
+            rate.trial = None;
+            rate.stable = None;
+        }
     }
 
     /// Count pressure before the last-resort input gate starts dropping.
@@ -248,9 +281,14 @@ impl Quality {
                     .then_some(QualityTrial { previous, first_cut: None, rollback: false })
             });
         }
-        self.desired = desired;
-        self.since = now;
+        // Successive emergency cuts respond to the same measured overrun.
+        // A driver ignoring live writes must not restart its grace period
+        // on each lower request and starve a necessary cold replacement.
+        if desired >= self.desired || self.overshoot_windows < 2 {
+            self.since = now;
+        }
         self.overshoot_windows = 0;
+        self.desired = desired;
         true
     }
 
@@ -287,17 +325,15 @@ impl Quality {
         if let Some(adaptive) = &mut self.adaptive {
             adaptive.observe(normalized_bps);
         }
-        // Only use observations made before the cut. Sparse samples after
-        // throttling can inflate deltas even on otherwise compressible motion.
-        if self.desired == self.cold {
-            self.oversized_windows = if normalized_bps > u64::from(self.cold) * 2 {
-                self.oversized_windows.saturating_add(1)
-            } else {
-                0
-            };
-        }
         let cold = u64::from(self.cold);
-        if u64::from(self.desired) * 100 > cold * 115 {
+        let desired = u64::from(self.desired);
+        if !self.failed && desired > cold && desired * 100 <= cold * 115
+            && normalized_bps >= desired && normalized_bps <= desired * 11 / 10
+        {
+            // A small live increase is already visible in the bitstream.
+            self.cold = self.desired;
+            self.capped_windows = 0;
+        } else if desired * 100 > cold * 115 {
             if normalized_bps * 100 > cold * 110 {
                 // The live increase took effect, or the last accepted one did.
                 self.cold = if self.failed {
@@ -332,7 +368,11 @@ impl Quality {
     }
 
     pub fn should_reopen_with_policy(&mut self, now: Instant, keep_on_rejection: bool) -> bool {
-        if self.adaptive.as_ref().is_some_and(|g| g.tuning && self.cold <= g.path) {
+        // A failed quality probe is optional. A confirmed path overshoot
+        // needs a real replacement even when the cold target looked safe.
+        if self.overshoot_windows < 2
+            && self.adaptive.as_ref().is_some_and(|g| g.tuning && self.cold <= g.path)
+        {
             return false;
         }
         if self.failed && keep_on_rejection {
@@ -351,7 +391,9 @@ impl Quality {
         {
             return false;
         }
-        self.retry = Some(now + Duration::from_secs(if extra { 10 } else { 3 }));
+        self.reopen_attempts = self.reopen_attempts.saturating_add(1);
+        let delay = if self.reopen_attempts >= 2 { 30 } else if extra { 10 } else { 3 };
+        self.retry = Some(now + Duration::from_secs(delay));
         true
     }
 
@@ -361,7 +403,7 @@ impl Quality {
         }
         self.cold = self.desired;
         self.capped_windows = 0;
-        self.oversized_windows = 0;
+        self.reopen_attempts = 0;
         self.failed = false;
         self.overshoot_windows = 0;
     }
@@ -440,17 +482,10 @@ impl IntelRateChange {
 }
 
 impl Quality {
-    pub fn rejected(&self) -> bool {
-        self.failed
-    }
-
     #[cfg(any(windows, test))]
     fn needs_background_rate(&self, current: u32) -> bool {
-        self.failed
-            && (self.desired > current
-                || (self.oversized_windows < 2
-                    && current >= 30_000_000
-                    && self.desired <= current / 2))
+        (self.failed && self.desired != current)
+            || (self.desired < self.cold.max(current) && self.overshoot_windows >= 2)
     }
 }
 
@@ -523,7 +558,8 @@ mod tests {
         assert_eq!(rate(18_000_000, 1700), 14_400_000);
         assert_eq!(rate(2_000_000, 1800), 2_000_000);
         assert_eq!(q.target(12_000_000, cap, MediaFoundationHw, t), 9_600_000);
-        assert_eq!(q.target(12_000_000, cap, MediaFoundationSw, t), 12_000_000);
+        let mut software = Quality::new(45_000_000, t);
+        assert_eq!(software.target(12_000_000, cap, MediaFoundationSw, t), 12_000_000);
     }
 
     #[test]
@@ -797,34 +833,26 @@ mod tests {
     }
 
     #[test]
-    fn persistent_native_overshoot_skips_a_futile_switch_but_scene_cuts_do_not() {
+    fn failed_replacements_back_off_even_when_the_driver_stays_over_budget() {
         let t = Instant::now();
-        for (windows, allow) in [(1, true), (2, false)] {
-            let mut q = Quality::new(45_000_000, t);
-            for _ in 0..windows {
-                q.observe(139_000_000);
-            }
-            assert!(q.request(12_000_000, t));
-            q.accepted(false);
-            q.observe(139_000_000);
-            assert_eq!(q.needs_background_rate(45_000_000), allow);
-            assert!(q.request(45_000_000, t));
-            q.observe(42_000_000);
-            assert!(q.request(12_000_000, t));
-            q.accepted(false);
-            assert!(q.needs_background_rate(45_000_000));
+        let mut q = Quality::new(45_000_000, t);
+        q.request(12_000_000, t);
+        q.accepted(false);
+        for sec in 1..34 {
+            assert_eq!(q.should_reopen(t + Duration::from_secs(sec)), sec == 1 || sec == 4);
         }
+        assert!(q.should_reopen(t + Duration::from_secs(34)));
     }
 
     #[test]
-    fn prepare_only_rejected_deep_cuts_and_restore() {
+    fn prepare_rejected_cuts_and_restore() {
         let mut q = Quality::new(45_000_000, Instant::now());
         assert!(q.request(11_400_000, Instant::now()));
         q.accepted(true);
         assert!(!q.needs_background_rate(45_000_000));
         q.accepted(false);
         assert!(q.needs_background_rate(45_000_000));
-        assert!(!q.needs_background_rate(15_000_000));
+        assert!(q.needs_background_rate(15_000_000));
         assert!(q.request(45_000_000, Instant::now()));
         q.accepted(false);
         assert!(!q.needs_background_rate(45_000_000));
@@ -875,5 +903,162 @@ mod tests {
         assert!(q.should_reopen(t + Duration::from_secs(4)));
         q.reopened();
         assert!(!q.should_reopen(t + Duration::from_secs(8)));
+    }
+}
+
+#[test]
+fn budget_jitter_never_forces_a_cold_restore() {
+    use super::Cadence;
+    let mut c = Cadence::new(120);
+    let mut now = Instant::now();
+    let mut q = Quality::new(72_000_000, now);
+    let mut fps = 120;
+    let mut restarts = 0;
+    for sample in 0..4800 {
+        now += Duration::from_secs(1) / (80 - (sample / 320) % 2);
+        if c.budget_fps() != fps {
+            q.set_fps(fps, c.budget_fps());
+            fps = c.budget_fps();
+        }
+        c.sampled(now);
+        let desired = q.target(60_000_000, 160_000_000, EncoderTier::Nvenc, now);
+        if q.request(desired, now) {
+            q.accepted(true);
+        }
+        if sample % 40 == 39 {
+            q.observe(u64::from(desired));
+        }
+        if q.should_reopen(now) {
+            restarts += 1;
+            q.reopened();
+        }
+    }
+    assert_eq!(restarts, 0);
+}
+
+#[test]
+fn necessary_cuts_replace_unresponsive_encoders_even_below_thirty_mbps() {
+    use EncoderTier::*;
+    for tier in [MediaFoundationSw, MediaFoundationHw, Amf, Nvenc] {
+        for accepted in [false, true] {
+            let mut now = Instant::now();
+            let mut q = Quality::new(24_000_000, now);
+            let mut current = 24_000_000;
+            for path in [15_000_000, 7_500_000, 3_000_000] {
+                let desired = q.target(path, 30_000_000, tier, now);
+                assert!(q.request(desired, now));
+                q.accepted(accepted);
+                for _ in 0..2 {
+                    q.observe(u64::from(current));
+                }
+                // An MFT that lies about SetValue also reports the new target.
+                let reported = if accepted { desired } else { current };
+                assert!(q.needs_background_rate(reported), "{tier:?}, {path}, {accepted}");
+                assert!(q.should_reopen(now + Duration::from_secs(1)));
+                q.reopened();
+                current = desired;
+                now += Duration::from_secs(10);
+                q.observe(u64::from(current));
+                assert!(!q.should_reopen(now));
+            }
+        }
+    }
+}
+
+#[test]
+fn necessary_cuts_can_reduce_software_and_replace_rejected_tuning() {
+    for tier in [EncoderTier::MediaFoundationSw, EncoderTier::Nvenc] {
+        let t = Instant::now();
+        let path = 24_000_000;
+        let mut q = Quality::new(path, t);
+        q.target(path, path, tier, t);
+        for _ in 0..2 {
+            q.budget_pressure();
+            q.budget_pressure();
+            q.observe(31_000_000);
+        }
+        let cut = q.target(path, path, tier, t);
+        assert!(cut < path);
+        assert!(q.request(cut, t));
+        q.accepted(false);
+        q.observe(31_000_000);
+        q.observe(31_000_000);
+        assert!(q.should_reopen(t + Duration::from_secs(1)));
+        assert!(!q.should_reopen(t + Duration::from_secs(2)));
+    }
+}
+
+#[test]
+fn persistent_sender_backpressure_trims_payload_without_changing_the_path() {
+    let start = Instant::now();
+    let path = 100_000_000;
+    let mut q = Quality::new(80_000_000, start);
+    let mut current = q.target(path, path, EncoderTier::Amf, start);
+    for i in 0..=500 {
+        let now = start + Duration::from_millis(i * 20);
+        q.sender_sample(now, i == 1 || i >= 51 && i % 5 == 0);
+        current = q.target(path, path, EncoderTier::Amf, now);
+        if q.request(current, now) {
+            q.accepted(true);
+        }
+        if i == 50 {
+            assert_eq!(current, 80_000_000);
+        }
+        if i % 25 == 0 {
+            q.observe(u64::from(current));
+        }
+        assert!(!q.should_reopen(now));
+    }
+    assert!((25_000_000..60_000_000).contains(&current));
+    for _ in 0..100 {
+        q.observe(u64::from(current));
+    }
+    assert!(q.target(path, path, EncoderTier::Amf, start + Duration::from_secs(60)) > current);
+}
+
+#[test]
+fn a_driver_ignoring_live_changes_cannot_permanently_throttle_delivery() {
+    use crate::pipeline::budget::Budget;
+    for (tier, intel, accepts) in [
+        (EncoderTier::MediaFoundationHw, true, false),
+        (EncoderTier::MediaFoundationHw, true, true),
+        (EncoderTier::MediaFoundationSw, false, true),
+        (EncoderTier::Nvenc, false, false),
+    ] {
+        let mut now = Instant::now();
+        let mut current = 24_000_000;
+        let mut quality = Quality::new(current, now).with_native(30_000_000);
+        let mut budget = Budget::new(now, 60, 30_000_000);
+        for path in [30_000_000, 15_000_000, 7_500_000, 3_000_000, 30_000_000] {
+            budget.change(now, path);
+            let mut delivered = 0;
+            let mut resets = 0;
+            for _ in 0..1800 {
+                now += Duration::from_secs_f64(1. / 60.);
+                let desired = quality.target(path, 30_000_000, tier, now);
+                if quality.request(desired, now) {
+                    quality.accepted(accepts);
+                }
+                if budget.under_pressure(now) {
+                    quality.budget_pressure();
+                }
+                if budget.blocked(now) {
+                    continue;
+                }
+                if (!intel || quality.needs_background_rate(if accepts { desired } else { current }))
+                    && quality.should_reopen(now)
+                {
+                    quality.reopened();
+                    current = desired;
+                    resets += 1;
+                }
+                delivered += 1;
+                if let Some(normalized) = budget.charge(now, (current / 8 / 60) as usize) {
+                    quality.observe(normalized);
+                }
+            }
+            assert!(delivered >= 1710 && resets <= 2,
+                "{tier:?} {accepts} {path}: delivered={delivered}, resets={resets}");
+        }
     }
 }

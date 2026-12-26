@@ -523,6 +523,7 @@ fn run_windows_display_pipeline<F>(
             };
             let mut cadence = cadence::Cadence::new(requested());
             let opened = cadence.fps();
+            let mut format_rate = crate::encode::FormatRate::new(opened);
             let desired_444 = || {
                 config.recovery.as_ref().map_or(config.chroma_444, |ctrl| {
                     ctrl.want_chroma_444.load(Ordering::Acquire)
@@ -632,7 +633,13 @@ fn run_windows_display_pipeline<F>(
                         && !failed_444
                         && active_chroma != VideoChroma::Yuv444)
                         || (!want_444 && active_chroma == VideoChroma::Yuv444);
-                    if need_chroma_switch {
+                    // Cold opens and live cap changes use the same driver and
+                    // codec fallback order. Never retire a working format on
+                    // a failed rate-only replacement or interrupt a repair.
+                    let change_rate = started && !restarted
+                        && !config.recovery.as_ref().is_some_and(|ctrl| ctrl.hold.load(Ordering::Acquire))
+                        && format_rate.change(cadence.fps(), before);
+                    if need_chroma_switch || change_rate {
                         match open_chroma_pipeline(
                             &capture,
                             width,
@@ -644,7 +651,7 @@ fn run_windows_display_pipeline<F>(
                         ) {
                             Ok((next_conv, next_enc, next_chroma, next_reason, next_diag)) => {
                                 failed_444 = want_444 && next_chroma != VideoChroma::Yuv444;
-                                if next_chroma != active_chroma || next_enc.tier() != tier || next_enc.codec() != codec {
+                                if change_rate || next_chroma != active_chroma || next_enc.tier() != tier || next_enc.codec() != codec {
                                     active_chroma = next_chroma;
                                     converter = next_conv;
                                     encoder = next_enc;
@@ -676,6 +683,9 @@ fn run_windows_display_pipeline<F>(
                                 }) {
                                     return Ok(());
                                 }
+                            }
+                            Err((err, _)) if !need_chroma_switch => {
+                                tracing::warn!("retaining live encoder after frame rate change: {}", policy::sanitize_diagnostic(&err));
                             }
                             Err((err, failure)) => {
                                 if !want_444 {
@@ -765,6 +775,14 @@ fn run_windows_display_pipeline<F>(
                     // texture always holds the newest image.
                     let mut acquire = capture.sample;
                     acquire.fps = cadence.fps();
+                    if acquire.missing_texture {
+                        // A new present superseded both the parked sample and
+                        // the last converted picture, but supplied no pixels.
+                        pacer.clear_waiting();
+                        last_bgra = None;
+                        still.invalidate();
+                        refresh = false;
+                    }
                     let sampled = std::time::Instant::now();
                     let present_at = fresh.as_ref().and_then(|f| f.present_at);
                     let resolved = pacer.resolve(
@@ -804,13 +822,27 @@ fn run_windows_display_pipeline<F>(
                     let mut pressure = false;
                     let mut blocked = false;
                     let mut plan = Recovery::Normal;
+                    let reuse_latest = idle && still.can_reuse(pacer.has_waiting());
+                    let mut improve = false;
                     if let Some(ctrl) = &config.recovery {
                         let target = ctrl.target_bps.load(Ordering::Acquire).clamp(2_000_000, ceiling);
                         let media = ctrl.media.load(Ordering::Acquire);
                         if budget.target != target {
                             budget.change(now, target);
                         }
-                        let desired = quality.target(target, ceiling, tier, now);
+                        held = ctrl.hold.load(Ordering::Acquire);
+                        pressure = ctrl.backpressure.load(Ordering::Acquire);
+                        blocked = budget.blocked(now);
+                        plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
+                        let mut desired = quality.target(target, ceiling, tier, now);
+                        // Wait out a slow path. On a still picture the entire
+                        // native sample budget is available without a burst.
+                        improve = reuse_latest && started && !restarted && !masked && capture.ordinary()
+                            && !held && !pressure && !blocked && plan == Recovery::Normal
+                            && !budget.under_pressure(now) && target >= native && still.ready(now, native / fps);
+                        if improve {
+                            desired = desired.max(native);
+                        }
                         if quality.request(desired, now) {
                             let result = encoder.reconfigure_bitrate(cadence::programmed_bps(
                                 desired,
@@ -826,15 +858,14 @@ fn run_windows_display_pipeline<F>(
                             }
                             quality.accepted(result.is_ok());
                         }
-                        held = ctrl.hold.load(Ordering::Acquire);
-                        pressure = ctrl.backpressure.load(Ordering::Acquire);
+                        if !idle && !held && plan == Recovery::Normal {
+                            quality.sender_sample(now, pressure);
+                        }
                         if !idle && !held && budget.under_pressure(now) {
                             quality.budget_pressure();
                         }
-                        blocked = budget.blocked(now);
-                        plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
                         if !idle && !held && !pressure && !blocked && plan == Recovery::Normal && !restarted {
-                            let next = if encoder.intel_hevc() && quality.rejected() {
+                            let next = if encoder.intel_hevc() {
                                 intel_change.poll(capture.device(), encoder.as_ref(), &mut quality, fps, now)
                                     .map(|next| {
                                         budget.charge_next_key();
@@ -887,13 +918,9 @@ fn run_windows_display_pipeline<F>(
                         last_compact = Some(std::time::Instant::now());
                     }
                     let convert = std::time::Instant::now();
-                    let refine = still.update(
-                        now,
-                        !idle,
-                        budget.target < native,
-                        started && !hold && !masked && !pacer.has_waiting() && !budget.under_pressure(now),
-                    );
-                    let reuse = force || ltr || refine || (refresh && !hold);
+                    let sample_bits = encoder.config().bitrate_bps / encoder.config().fps.max(1);
+                    let refine = improve && !force && !ltr && !refresh && still.ready(now, sample_bits);
+                    let reuse = force || ltr || refine || (reuse_latest && refresh && !hold);
                     let sample = if fresh.is_none() && !reuse {
                         None
                     } else if fresh.is_none() && converter.last_output_texture().is_some() {
@@ -911,6 +938,7 @@ fn run_windows_display_pipeline<F>(
                             // before using the cached BGRA image and forces a new key.
                             continue;
                         };
+                        still.converted();
                         picture.converted(masked);
                         Some((tex, ts))
                     } else {
@@ -927,13 +955,15 @@ fn run_windows_display_pipeline<F>(
                         acquire.pressure_skip = !held && pressure;
                         acquire.budget_skip = !held && !pressure && blocked;
                     }
-                    if !skip {
-                        refresh =
-                            compatibility || matches!(plan, Recovery::Compact | Recovery::Ltr(_));
-                    } else {
+                    if skip {
                         refresh |= !idle;
-                    }
-                    if !skip && sample.is_some() {
+                    } else if let Some((_, ts)) = &sample {
+                        if refine {
+                            still.refining(*ts);
+                        } else if !idle || (refresh && reuse_latest) {
+                            still.submitted(now, sample_bits, native / fps);
+                        }
+                        refresh = compatibility || matches!(plan, Recovery::Compact | Recovery::Ltr(_));
                         picture.encoded();
                     }
                     acquire.ordinary = Some(capture.ordinary() && picture.clear(masked));
@@ -1027,6 +1057,9 @@ fn run_windows_display_pipeline<F>(
                                 Some(ctrl) => budget.stream_event(now, encoded, ctrl, &mut quality),
                                 None => StreamPipelineEvent::Frame(encoded),
                             };
+                            if let StreamPipelineEvent::Frame(frame) = &event {
+                                still.output(frame.capture_ts_us);
+                            }
                             local_cut |= matches!(event, StreamPipelineEvent::OversizeDelta { .. });
                             if !on_event(event) {
                                 return Ok(());
