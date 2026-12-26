@@ -31,9 +31,7 @@ fn revoked_text_is_not_an_empty_selection_after_same_session_regrant() {
         assert_eq!(snapshot.count, count);
         assert!(snapshot.pending.is_none());
         assert!(received.try_recv().is_err());
-        assert_ne!(snapshot.read_text(), TextRead::None);
-        assert_ne!(snapshot.read_text(), TextRead::Busy);
-        assert!(!matches!(snapshot.read_text(), TextRead::Text(_)));
+        assert_eq!(snapshot.read_text(), TextRead::Revoked);
 
         snapshot.apply(2, Change::Other, &changes, &images);
         assert_eq!(snapshot.read_text(), TextRead::None);

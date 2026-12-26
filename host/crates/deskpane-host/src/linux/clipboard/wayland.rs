@@ -162,7 +162,7 @@ impl State {
         ));
     }
 
-    fn request(&mut self, paused: bool) -> Result<()> {
+    fn request(&mut self, paused: bool) -> Result<Change> {
         if paused {
             self.incoming = None;
             self.requested = false;
@@ -183,13 +183,12 @@ impl State {
                 receive()?;
             } else if !self.access.request_text(receive)? {
                 self.deferred = None;
-                self.changed = true;
-                self.other = true;
-                return Ok(());
+                self.changed = false;
+                return Ok(Change::Revoked);
             }
             self.incoming = Some((rx, Vec::new(), Instant::now()));
         }
-        Ok(())
+        Ok(Change::Unchanged)
     }
 
     fn transfer(&mut self) -> Change {
@@ -217,7 +216,7 @@ impl State {
         };
         if !self.image && !self.access.text_allowed() {
             self.deferred = None;
-            return Change::Other;
+            return Change::Revoked;
         }
         let limit = if self.image { PNG_LIMIT } else { LIMIT };
         if start.elapsed() <= if self.image { PNG_TIMEOUT } else { TIMEOUT } {
@@ -289,13 +288,13 @@ impl Backend for Wayland {
             }
         }
         self.queue.dispatch_pending(&mut self.state)?;
-        self.state.request(paused)?;
+        let request = self.state.request(paused)?;
         self.queue.flush()?;
         if self.state.stopped {
             return Err("data control withdrawn".into());
         }
-        if paused {
-            return Ok(Change::Unchanged);
+        if paused || matches!(request, Change::Revoked) {
+            return Ok(request);
         }
         let changed = std::mem::take(&mut self.state.changed);
         if changed && self.state.image {
@@ -555,7 +554,7 @@ fn native_text_requests_and_completion_follow_the_original_selection() {
     // Transport withdraws while the native session is still running.
     offer(&mut state);
     drop(grant);
-    state.request(false).unwrap();
+    assert!(matches!(state.request(false).unwrap(), Change::Revoked));
     assert_eq!(requests.get(), 1);
     assert!(state.deferred.is_none());
     let (_fresh, permission) = watch::channel(());
@@ -567,22 +566,28 @@ fn native_text_requests_and_completion_follow_the_original_selection() {
     let (changes, mut rx) = broadcast::channel(2);
     let (images, _) = broadcast::channel(1);
     snapshot.apply(1, late, &changes, &images);
-    assert_ne!(snapshot.read_text(), TextRead::None);
+    assert_eq!(snapshot.read_text(), TextRead::Revoked);
     assert!(rx.try_recv().is_err());
     offer(&mut state);
     state.request(false).unwrap();
     assert_eq!(requests.get(), 2);
     snapshot.apply(2, state.transfer(), &changes, &images);
     assert_eq!(rx.try_recv().unwrap(), "copy");
+    // The next request has already reached the owner when permission ends.
+    offer(&mut state);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 3);
     drop(_fresh);
-    assert_ne!(snapshot.read_text(), TextRead::None);
+    assert_eq!(snapshot.read_text(), TextRead::Revoked);
+    assert!(matches!(state.transfer(), Change::Revoked));
+    assert!(state.deferred.is_none());
 
     state.image = true;
     offer(&mut state);
     state.request(false).unwrap();
-    assert_eq!(requests.get(), 2);
+    assert_eq!(requests.get(), 3);
     state.requested = true;
     state.request(false).unwrap();
-    assert_eq!(requests.get(), 3);
+    assert_eq!(requests.get(), 4);
     assert!(matches!(state.transfer(), Change::Png(_)));
 }

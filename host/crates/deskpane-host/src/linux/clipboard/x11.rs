@@ -152,13 +152,15 @@ impl X11 {
     }
 
     fn retry(&mut self) -> Result<Change> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.target == self.atoms.PNG)
-        {
-            self.finish()?;
-            return Ok(Change::Unchanged);
+        if let Some(p) = &self.pending {
+            if p.target == self.atoms.PNG {
+                self.finish()?;
+                return Ok(Change::Unchanged);
+            }
+            if p.target != self.atoms.TARGETS && !self.access.text_allowed() {
+                self.finish()?;
+                return Ok(Change::Revoked);
+            }
         }
         self.deferred = self.pending.as_ref().map(|p| p.time);
         self.finish()?;
@@ -173,7 +175,7 @@ impl X11 {
         let image = p.target == a.PNG;
         if !image && p.target != a.TARGETS && !self.access.text_allowed() {
             self.finish()?;
-            return Ok(Change::Other);
+            return Ok(Change::Revoked);
         }
         let limit = if image { PNG_LIMIT } else { LIMIT };
         // Deletion acknowledges an INCR chunk. Never request more than
@@ -216,7 +218,7 @@ impl X11 {
                     Ok(())
                 })? {
                     self.finish()?;
-                    return Ok(Change::Other);
+                    return Ok(Change::Revoked);
                 }
                 return Ok(Change::Busy);
             }

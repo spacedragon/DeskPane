@@ -270,6 +270,7 @@ impl NativeBridge {
         };
         match state {
             TextRead::None => ClipboardText::None,
+            TextRead::Revoked => ClipboardText::Revoked,
             TextRead::Busy => ClipboardText::Busy,
             TextRead::TooLarge => ClipboardText::TooLarge,
             TextRead::Text(text) => ClipboardText::Text(text),

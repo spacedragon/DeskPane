@@ -603,6 +603,11 @@ impl ClipboardSyncController {
                 self.paste.refused(current_change_count, Undelivered::TooLarge, false);
                 return Some(Look::Text(Err(TextTooLarge)));
             }
+            #[cfg(target_os = "linux")]
+            ClipboardText::Revoked => {
+                self.paste.refused(current_change_count, Undelivered::Failed, false);
+                return None;
+            }
             ClipboardText::Busy => {
                 self.paste.refused(current_change_count, Undelivered::Failed, false);
                 return None;

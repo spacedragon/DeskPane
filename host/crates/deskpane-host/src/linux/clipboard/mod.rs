@@ -40,6 +40,7 @@ impl Payload {
 }
 
 enum Change {
+    Revoked,
     Other,
     PngOffer,
     Png(Vec<u8>),
@@ -158,6 +159,9 @@ struct Write {
 pub enum TextRead {
     #[default]
     None,
+    /// This selection had text, but its original permission ended.
+    /// It cannot be retried or treated as an empty selection.
+    Revoked,
     Busy,
     TooLarge,
     Text(String),
@@ -179,7 +183,7 @@ impl Snapshot {
         if permitted(&self.permission) {
             self.text.clone()
         } else {
-            TextRead::None
+            TextRead::Revoked
         }
     }
 
@@ -216,13 +220,14 @@ impl Snapshot {
         let change = if permitted(&self.permission) {
             change
         } else {
-            Change::Other
+            Change::Revoked
         };
         let non_text = matches!(change, Change::Other | Change::PngOffer);
         self.text = match change {
             Change::Unchanged | Change::Png(_) => unreachable!(),
             Change::Other | Change::PngOffer => TextRead::None,
             Change::Clear => TextRead::None,
+            Change::Revoked => TextRead::Revoked,
             Change::Busy => TextRead::Busy,
             Change::TooLarge(_) => TextRead::TooLarge,
             Change::Text(bytes, _) if bytes.len() > LIMIT => TextRead::TooLarge,
@@ -238,7 +243,7 @@ impl Snapshot {
         let number = || reserved.map_or_else(next_count, |(_, n)| n);
         match self.text {
             TextRead::Busy => self.pending = Some((selection, number())),
-            TextRead::Text(_) | TextRead::TooLarge => self.count = number(),
+            TextRead::Text(_) | TextRead::TooLarge | TextRead::Revoked => self.count = number(),
             TextRead::None if non_text => self.count = number(),
             TextRead::None => (),
         }
@@ -426,7 +431,9 @@ impl Clipboard {
                             Ok(Request::Pause(next, done)) => {
                                 paused = next;
                                 let mut snapshot = latest.lock().unwrap();
-                                snapshot.text = TextRead::None;
+                                if snapshot.text != TextRead::Revoked {
+                                    snapshot.text = TextRead::None;
+                                }
                                 snapshot.pending = None;
                                 snapshot.png = None;
                                 snapshot.png_offered = false;
@@ -498,6 +505,7 @@ impl Clipboard {
                                 backend.write(write.text)?;
                                 let mut snapshot = latest.lock().unwrap();
                                 snapshot.text = TextRead::None;
+                                snapshot.permission = None;
                                 snapshot.pending = None;
                                 snapshot.png_offered = false;
                                 snapshot.png = None;

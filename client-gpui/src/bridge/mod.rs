@@ -88,6 +88,9 @@ pub enum ClipboardText {
     /// Certainly no text that could be shared, such as only an image or
     /// files, or no access.
     None,
+    /// The original permission ended. This copy cannot be retried.
+    #[cfg(target_os = "linux")]
+    Revoked,
     /// Certainly text, but longer than `MAX_CLIPBOARD_TEXT_BYTES` in UTF-8.
     /// Transferring the rest of it is not necessary. Such a copy raises the
     /// change count once, like any other.
