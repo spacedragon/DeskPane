@@ -67,7 +67,7 @@ printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json"
   --print-ready-json
 ```
 
-After a client on the same machine has started pairing, check the verification code in the Host console and enter `approve`. The device can now [use the terminal](pairing.md). Look up device IDs with:
+Enter the code on the test client to complete pairing. For everyday use, type `pair` for a fresh random code. The default and maximum lifetime is 300 seconds. `--auto-approve-pairing` remains accepted for older scripts. The device can now [use the terminal](pairing.md). Look up device IDs with:
 
 ```bash
 ./target/debug/deskpane-host --state-dir "$STATE" devices

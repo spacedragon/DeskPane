@@ -14,6 +14,7 @@ pub mod windows;
 pub use foreground::{ForegroundHost, ForegroundOptions};
 #[cfg(target_os = "linux")]
 pub use host::earlier_devices;
+pub(crate) use host::label;
 pub use host::{lan_route, revoke_offline, saved_devices, start_iroh, LocalHost};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,9 @@ pub struct Snapshot {
     pub fingerprint: String,
     pub addresses: crate::session::HostAddresses,
     pub iroh: Option<crate::iroh_server::IrohStatus>,
+    /// Only new panel requests receive the short-lived success notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<String>,
     pub code: Option<String>,
     pub seconds: u64,
     pub controller: Option<String>,
@@ -158,6 +162,21 @@ pub enum DisconnectTarget {
 }
 
 impl Snapshot {
+    /// The client accepts this block in one paste. Preserve the ticket and
+    /// certificate pin alongside the code so neither has to be retyped.
+    pub fn pairing_info(&self) -> String {
+        [
+            self.code.clone(),
+            self.addresses.lan.clone(),
+            self.addresses.ticket.clone(),
+            Some(format!("SHA256 {}", self.fingerprint)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\r\n")
+    }
+
     /// Whether the Host is an earlier version that still withholds something
     /// from a paired device.
     pub fn withholds(&self) -> bool {
@@ -237,8 +256,11 @@ pub enum Request {
         id: String,
     },
     TrayStatus {},
+    PanelStatus {},
     Status {},
     Generate {},
+    /// Only administrators may see an unspent service code.
+    CodeStatus {},
     Pause {},
     Review {
         id: String,
@@ -264,16 +286,20 @@ impl Request {
         match self {
             Self::Clipboard {} => Channel::Clipboard,
             Self::ClipboardImage {} => Channel::ClipboardImage,
-            Self::Status {} | Self::TrayStatus {} => Channel::Status,
+            Self::Status {} | Self::TrayStatus {} | Self::PanelStatus {} => Channel::Status,
             Self::Disconnect {}
             | Self::DisconnectDesktop { .. }
             | Self::Review { .. }
-            | Self::Generate {}
             | Self::Pause {}
             | Self::Deny { .. }
             | Self::Revoke { .. } => Channel::Operator,
             // Whatever opens this computer to others.
-            Self::Approve { .. } | Self::Resume {} | Self::SetUpSharing {} | Self::RevokeSharing {} => Channel::Admin,
+            Self::Generate {}
+            | Self::CodeStatus {}
+            | Self::Approve { .. }
+            | Self::Resume {}
+            | Self::SetUpSharing {}
+            | Self::RevokeSharing {} => Channel::Admin,
         }
     }
 }
@@ -369,6 +395,8 @@ mod tests {
             assert!(!valid_device_id(bad), "{bad:?}");
         }
         for open in [
+            Request::Generate {},
+            Request::CodeStatus {},
             Request::Approve { id },
             Request::Resume {},
             Request::SetUpSharing {},
@@ -378,6 +406,8 @@ mod tests {
             assert!(authorize(&open, Channel::Admin, Some(3), 3, true).is_some());
             assert!(authorize(&open, Channel::Admin, Some(3), 3, false).is_none());
             assert!(authorize(&open, Channel::Operator, Some(3), 3, true).is_none());
+            assert!(authorize(&open, Channel::Operator, Some(3), 3, false).is_none());
+            assert!(authorize(&open, Channel::Admin, Some(3), 4, true).is_none());
             assert!(authorize(&open, Channel::Status, Some(3), 3, true).is_none());
         }
         // An application of an earlier version may still ask for these.
@@ -469,6 +499,7 @@ mod tests {
             Request::Clipboard {},
             Request::ClipboardImage {},
             Request::TrayStatus {},
+            Request::PanelStatus {},
             Request::Disconnect {},
             Request::DisconnectDesktop { id: "visit".into() },
         ] {

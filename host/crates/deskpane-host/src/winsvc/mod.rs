@@ -136,7 +136,10 @@ fn run(role: &Role) -> Result<()> {
             // The argument only locates a live request. Only the elevated
             // window can send approval, after a click in that window.
             let id = uuid::Uuid::parse_str(id).map_err(|_| denied())?;
-            ui::review::show(id.to_string(), true)
+            ui::review::show(Some(id.to_string()), true)
+        }
+        Role::Generate if admin() && !is_system()? && installed_program()? => {
+            ui::review::show(None, true)
         }
         Role::DisplayDriver(path) if admin() && installed_program()? => {
             use crate::display_driver::windows as driver;

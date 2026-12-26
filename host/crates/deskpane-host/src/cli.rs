@@ -78,11 +78,11 @@ enum Commands {
         #[arg(long)]
         pairing_code: Option<String>,
 
-        /// Pairing window TTL in seconds.
-        #[arg(long, default_value_t = 120)]
+        /// Pairing window in seconds (at most five minutes).
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=300))]
         pairing_ttl_secs: u64,
 
-        /// Auto-approve valid pairing codes without interactive confirmation.
+        /// Compatibility flag. A valid one-time code already completes pairing.
         #[arg(long)]
         auto_approve_pairing: bool,
 
@@ -178,7 +178,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
         listen: "0.0.0.0:39450".to_string(),
         open_pairing: true,
         pairing_code: None,
-        pairing_ttl_secs: 120,
+        pairing_ttl_secs: 300,
         auto_approve_pairing: false,
         print_ready_json: false,
         no_elevate: false,
@@ -430,6 +430,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 ).into());
             }
 
+            let mut paired = runtime.last_pair.subscribe();
             let active_code = if open_pairing || pairing_code.is_some() {
                 Some(
                     runtime
@@ -440,6 +441,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                 None
             };
 
+            let active_code = active_code.filter(|code| !code.is_empty());
             #[cfg(target_os = "linux")]
             if diagnostics {
                 eprintln!("deskpane-portal host ready");
@@ -510,6 +512,11 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                         tracing::info!("stopping DeskPane Host");
                         break;
                     }
+                    Ok(()) = paired.changed() => {
+                        if let Some((_, name)) = paired.borrow_and_update().as_ref() {
+                            eprintln!("{}", deskpane_i18n::paired_with(name));
+                        }
+                    }
                     Some(req) = approval_rx.recv() => {
                         println!(
                             "Pairing request from '{}' ({}). Once paired, it can view and control this computer, including its files and terminal. Type 'approve' or 'deny':",
@@ -543,6 +550,10 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
                                         let code = runtime
                                             .start_pairing_window(None, Duration::from_secs(pairing_ttl_secs))
                                             .await;
+                                        if code.is_empty() {
+                                            println!("Remote access is off or too many attempts failed. Try again in a minute.");
+                                            continue;
+                                        }
                                         println!(
                                             "New pairing code: {code} | Fingerprint: {} | Valid: {pairing_ttl_secs}s",
                                             identity.formatted_fingerprint()
@@ -661,6 +672,21 @@ pub fn run_linux_host_if_requested() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_pairing_defaults_to_five_minutes_with_or_without_the_old_flag() {
+        for flag in [None, Some("--auto-approve-pairing")] {
+            let args = ["deskpane-host", "serve"].into_iter().chain(flag);
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Serve {
+                    pairing_ttl_secs: 300,
+                    ..
+                })
+            ));
+        }
+    }
 
     #[test]
     fn commands_of_earlier_versions_parse_and_say_that_pairing_is_enough() {

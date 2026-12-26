@@ -226,7 +226,7 @@ unsafe fn refresh(hwnd: HWND) {
         return;
     }
     let snapshot = if matches!(status, Ok(Some(true))) {
-        call(Request::TrayStatus {}).ok()
+        call(panel_request()).ok()
     } else {
         None
     };
@@ -247,10 +247,17 @@ unsafe fn refresh(hwnd: HWND) {
     if v.installed_ui && pending(&v) != pending(&old) {
         let request = pending(&v);
         if v.added {
-            pairing_notice(hwnd, request.is_some());
+            pairing_notice(hwnd, request.is_some().then(tr::pair_request_hint));
         }
         if let Some((id, _)) = request {
             review::open(id);
+        }
+    }
+    if v.added && v.installed_ui {
+        if let Some(name) = v.snapshot.as_ref().and_then(|s| s.paired.as_deref()) {
+            if old.snapshot.as_ref().and_then(|s| s.paired.as_deref()) != Some(name) {
+                pairing_notice(hwnd, Some(&tr::paired_with(name)));
+            }
         }
     }
     // When the shell is down the GPUI client can provide its own taskbar
@@ -274,18 +281,18 @@ unsafe fn refresh(hwnd: HWND) {
     }
 }
 
-// The notification contains no peer-provided text or comparison words.
+// Pairing requests never contain peer-provided text. Success uses the bounded device label.
 // Clearing szInfo removes a pending notice on cancellation or expiry.
-unsafe fn pairing_notice(hwnd: HWND, pending: bool) {
+unsafe fn pairing_notice(hwnd: HWND, message: Option<&str>) {
     let mut icon: NOTIFYICONDATAW = zeroed();
     icon.cbSize = size_of_val(&icon) as _;
     icon.hWnd = hwnd;
     icon.uID = 1;
     icon.uFlags = NIF_INFO;
-    if pending {
+    if let Some(message) = message {
         icon.dwInfoFlags = NIIF_INFO;
-        let title = wide(tr::pair_request_title());
-        let body = wide(tr::pair_request_hint());
+        let title = wide(TITLE);
+        let body = wide(message);
         icon.szInfoTitle[..title.len()].copy_from_slice(&title);
         icon.szInfo[..body.len()].copy_from_slice(&body);
     }
@@ -488,10 +495,7 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             }
             return Ok(());
         }
-        GENERATE => {
-            call(Request::Generate {})?;
-            return Ok(());
-        }
+        GENERATE => "--review-code",
         COLLAPSE => {
             ShowWindow(hwnd, if v.added { SW_HIDE } else { SW_SHOWMINNOACTIVE });
             return Ok(());
@@ -499,15 +503,10 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         DISCONNECT_DESKTOP | DISCONNECT_ALL => return disconnect(id, clicked_target(id)),
         COPY_CODE => return copy(hwnd, s.code.ok_or_else(denied)?),
         COPY => {
-            let mut lines = vec![s.code.ok_or_else(denied)?];
-            if let Some(lan) = s.addresses.lan {
-                lines.push(lan);
+            if s.code.is_none() {
+                return Err(denied());
             }
-            if let Some(ticket) = s.addresses.ticket {
-                lines.push(ticket);
-            }
-            lines.push(format!("SHA256 {}", s.fingerprint));
-            return copy(hwnd, lines.join("\r\n"));
+            return copy(hwnd, s.pairing_info());
         }
         ADDRESS => return copy(hwnd, s.addresses.lan.ok_or_else(denied)?),
         TICKET => return copy(hwnd, s.addresses.ticket.ok_or_else(denied)?),
@@ -704,6 +703,7 @@ unsafe fn paint(hwnd: HWND) {
     } else {
         tr::start_to_pair().into()
     };
+    let detail = s.paired.as_deref().map(tr::paired_with).unwrap_or(detail);
     label(44, 132, 585, 34, &detail, 14, secondary, 0);
     block(22, 208, 452, 316, WHITE, BORDER, 24);
     label(44, 221, 184, 34, tr::pair_new_device(), 16, INK, 1);
@@ -811,7 +811,15 @@ unsafe fn paint(hwnd: HWND) {
         block(498, 378, 340, 146, WHITE, BORDER, 24);
         if v.snapshot.is_some() {
             let area = rect(520, 390, 296, 120);
-            review::paragraph(dc, area, tr::pairing_is_trust(), v.scale(14), INK, false, true);
+            review::paragraph(
+                dc,
+                area,
+                tr::service_code_warning(),
+                v.scale(14),
+                INK,
+                false,
+                true,
+            );
         } else {
             label(
                 520,

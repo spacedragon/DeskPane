@@ -177,6 +177,7 @@ pub enum HostClientEvent {
         reason: String,
     },
     PairWaiting(u64, String),
+    PairApprovalNeeded(u64),
     PairFinished(u64, Result<PairOutcome, String>),
 }
 
@@ -1631,7 +1632,7 @@ impl HostSessionClient {
                 client_name,
                 pairing_code.map_or_else(
                     || PairMode::Lan(generation, event_tx.clone()),
-                    PairMode::Code,
+                    |code| PairMode::Code(code, Some((generation, event_tx.clone()))),
                 ),
             )
             .await;
@@ -1665,7 +1666,7 @@ impl HostSessionClient {
             expected_fingerprint,
             client_id,
             client_name,
-            PairMode::Code(pairing_code),
+            PairMode::Code(pairing_code, None),
         )
         .await
     }
@@ -1679,7 +1680,7 @@ impl Drop for HostSessionClient {
 }
 
 enum PairMode {
-    Code(String),
+    Code(String, Option<(u64, Sender<HostClientEvent>)>),
     Lan(u64, Sender<HostClientEvent>),
 }
 
@@ -1749,6 +1750,69 @@ fn only_a_negative_pre_review_route_result_permits_redial() {
     assert!(!outcome.route_pending());
 }
 
+#[tokio::test]
+async fn a_slow_legacy_host_can_approve_the_original_code_request() {
+    use crate::transport::{BoxFuture, TransportError};
+    struct Legacy;
+    impl HostTransport for Legacy {
+        fn name(&self) -> &'static str {
+            "legacy"
+        }
+        fn connect<'a>(
+            &'a self,
+            _: &'a TransportTarget,
+        ) -> BoxFuture<'a, Result<ConnectedTransport, TransportError>> {
+            Box::pin(async {
+                let (client, mut host) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let request = read_message(&mut host).await.unwrap().unwrap();
+                    assert!(
+                        matches!(request.body, MessageBody::PairRequest(r) if r.pairing_code == "123456")
+                    );
+                    let reply = deskpane_protocol::PairResponse {
+                        approved: true,
+                        host_id: "legacy".into(),
+                        host_name: "Host".into(),
+                        auth_token: Some("token".into()),
+                        reason: None,
+                    };
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    write_message(
+                        &mut host,
+                        &WireMessage::v1(MessageBody::PairResponse(reply)),
+                    )
+                    .await
+                    .unwrap();
+                });
+                Ok(ConnectedTransport {
+                    stream: Box::new(client),
+                    transport_kind: TransportKind::Lan,
+                    peer_fingerprint: "ab".repeat(32),
+                    endpoint: None,
+                    iroh_connection: None,
+                })
+            })
+        }
+    }
+    let (client, events) = HostSessionClient::new(Arc::new(Legacy));
+    client.pair(
+        "localhost".into(),
+        39450,
+        None,
+        "id".into(),
+        "Visitor".into(),
+        Some("123456".into()),
+        7,
+    );
+    assert!(matches!(
+        events.recv().await,
+        Ok(HostClientEvent::PairApprovalNeeded(7))
+    ));
+    assert!(
+        matches!(events.recv().await, Ok(HostClientEvent::PairFinished(7, Ok(r))) if r.approved)
+    );
+}
+
 async fn pair_once(
     transport: &dyn HostTransport,
     target: &TransportTarget,
@@ -1791,7 +1855,7 @@ async fn pair_once(
                 .await
                 .map_err(|_| tr::pairing_cancelled_here())?;
         }
-        PairMode::Code(pairing_code) => {
+        PairMode::Code(pairing_code, _) => {
             let clean_code: String = pairing_code
                 .trim()
                 .chars()
@@ -1818,6 +1882,18 @@ async fn pair_once(
             biased;
             _ = deskpane_iroh::approval::path_lost(conn, addr) => return Err(tr::lan_path_lost().into()),
             result = response => result,
+        }
+    } else if let PairMode::Code(_, Some((generation, tx))) = mode {
+        // rc.5 has no intermediate response. If the reply is slow, show a
+        // hint while continuing the same read, even across a partial frame.
+        tokio::pin!(response);
+        tokio::select! {
+            biased;
+            result = &mut response => result,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                let _ = tx.try_send(HostClientEvent::PairApprovalNeeded(*generation));
+                response.await
+            }
         }
     } else {
         response.await

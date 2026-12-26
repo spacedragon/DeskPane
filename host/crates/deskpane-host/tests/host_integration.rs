@@ -243,7 +243,7 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
     let identity = store.load_or_generate_tls(&state.host_name).unwrap();
 
     let mock_desktop = Arc::new(MockDesktopBackend::default());
-    let mut rt = HostRuntime::new(store, state, mock_desktop.clone(), true, None);
+    let mut rt = HostRuntime::new(store, state, mock_desktop.clone(), false, None);
     rt.heartbeat_timeout = Duration::from_millis(800);
     let runtime = Arc::new(rt);
 

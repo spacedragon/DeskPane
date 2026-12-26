@@ -16,7 +16,8 @@ const APPROVE_LEFT: i32 = 190;
 const BUTTON_HEIGHT: i32 = 44;
 const BUTTON_BOTTOM: i32 = 22;
 struct Review {
-    id: String,
+    // None is an elevated request to issue a new code.
+    id: Option<String>,
     snapshot: Snapshot,
     admin: bool,
     started: Instant,
@@ -88,7 +89,7 @@ pub(super) fn open(id: String) {
         {
             return;
         }
-        let _ = show(id, admin());
+        let _ = show(Some(id), admin());
     });
 }
 
@@ -165,7 +166,7 @@ unsafe fn layout(hwnd: HWND, dpi: u32) {
     let (buttons, height) = CURRENT.with_borrow_mut(|v| {
         let v = v.as_mut().unwrap();
         loop {
-            let buttons = content(dc, &v.snapshot, scale, false);
+            let buttons = content(dc, v, scale, false);
             let height = buttons + (BUTTON_HEIGHT + BUTTON_BOTTOM) * scale / 96;
             if height <= available || scale == 1 {
                 v.scale = scale;
@@ -254,7 +255,8 @@ pub(super) unsafe fn paragraph(
 }
 
 // Keep trusted text complete. Only the remote device name may be ellipsized.
-unsafe fn content(dc: HDC, s: &Snapshot, scale: i32, draw: bool) -> i32 {
+unsafe fn content(dc: HDC, review: &Review, scale: i32, draw: bool) -> i32 {
+    let s = &review.snapshot;
     let px = |n: i32| n * scale / 96;
     let bounds = |top, height| RECT {
         left: px(MARGIN),
@@ -265,6 +267,23 @@ unsafe fn content(dc: HDC, s: &Snapshot, scale: i32, draw: bool) -> i32 {
     let row = |top, height, value: &str, size, color, bold| {
         paragraph(dc, bounds(top, height), value, px(size), color, bold, draw)
     };
+    if review.id.is_none() {
+        let mut y = row(px(16), 32, tr::pair_new_device(), 20, INK, true);
+        y = row(y + px(12), 48, tr::service_code_warning(), 16, RED, true);
+        y = row(y + px(8), 24, tr::code_secret(), 15, INK, false);
+        if let Some(code) = &s.code {
+            y = row(y + px(8), 44, code, 30, BLUE, true);
+            y = row(
+                y,
+                24,
+                &tr::expires_in(s.seconds / 60, s.seconds % 60),
+                14,
+                MUTED,
+                false,
+            );
+        }
+        return y + px(18);
+    }
     let mut y = row(px(16), 32, tr::review_title(), 20, INK, true) + px(8);
     if draw {
         if let Some((_, name)) = &s.pending {
@@ -307,9 +326,23 @@ unsafe fn paint(hwnd: HWND) {
     FillRect(dc, &area, GetSysColorBrush(COLOR_WINDOW));
     CURRENT.with_borrow(|v| {
         let v = v.as_ref().unwrap();
-        content(dc, &v.snapshot, v.scale, true);
+        content(dc, v, v.scale, true);
     });
     EndPaint(hwnd, &ps);
+}
+
+fn button_text(allow: bool) -> &'static str {
+    CURRENT.with_borrow(|slot| {
+        let v = slot.as_ref().unwrap();
+        match (v.id.is_some(), allow) {
+            (false, false) => tr::close(),
+            (false, true) if v.snapshot.code.is_some() => tr::copy_pairing_info(),
+            (false, true) => tr::generate_code(),
+            (true, false) => tr::deny(),
+            (true, true) if v.admin => tr::allow_pairing(),
+            (true, true) => tr::review_admin(),
+        }
+    })
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -321,10 +354,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             if d.CtlID as usize != APPROVE && d.CtlID as usize != DENY {
                 return 0;
             }
-            let (scale, elevated) = CURRENT.with_borrow(|v| {
-                let v = v.as_ref().unwrap();
-                (v.scale, v.admin)
-            });
+            let scale = CURRENT.with_borrow(|v| v.as_ref().unwrap().scale);
             let allow = d.CtlID as usize == APPROVE;
             let (bg, fg) = if d.itemState & ODS_DISABLED != 0 {
                 (0xf4f4f5, MUTED)
@@ -336,13 +366,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 (WHITE, RED)
             };
             card(d.hDC, d.rcItem, bg, BORDER, scale / 8);
-            let name = if !allow {
-                tr::deny()
-            } else if elevated {
-                tr::allow_pairing()
-            } else {
-                tr::review_admin()
-            };
+            let name = button_text(allow);
             text(d.hDC, d.rcItem, name, 16 * scale / 96, fg, 3);
             return 1;
         }
@@ -355,13 +379,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     .as_ref()
                     .is_some_and(|e| WaitForSingleObject(e.0, 0) == WAIT_OBJECT_0)
             });
-            let request = if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
-                Request::Review { id: id.clone() }
-            } else {
-                Request::Status {}
+            let displayed = CURRENT.with_borrow(|v| v.as_ref().unwrap().snapshot.code.clone());
+            let request = match &id {
+                Some(id) if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 => {
+                    Request::Review { id: id.clone() }
+                }
+                None if displayed.is_some() => Request::CodeStatus {},
+                _ => Request::Status {},
+            };
+            let live = |s: &Snapshot| match &id {
+                Some(id) => current(s, id),
+                None => s.enabled && s.code == displayed,
             };
             match call(request) {
-                Ok(s) if current(&s, &id) => {
+                Ok(s) if live(&s) => {
                     let ready = CURRENT.with_borrow_mut(|v| {
                         let v = v.as_mut().unwrap();
                         v.snapshot = s;
@@ -408,6 +439,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             {
                 return 0;
             }
+            let Some(id) = id else {
+                if allow && admin {
+                    let code = CURRENT.with_borrow(|v| v.as_ref().unwrap().snapshot.code.clone());
+                    if let Some(code) = code {
+                        if let Ok(s) = call(Request::CodeStatus {}) {
+                            if s.code.as_ref() == Some(&code) {
+                                let _ = copy(hwnd, s.pairing_info());
+                                return 0;
+                            }
+                        }
+                    } else if let Ok(s) = call(Request::Generate {}) {
+                        CURRENT.with_borrow_mut(|v| v.as_mut().unwrap().snapshot = s);
+                        SetWindowTextW(l as HWND, wide(button_text(true)).as_ptr());
+                        // A second click must not accidentally copy the secret.
+                        present(hwnd, true);
+                        return 0;
+                    } else {
+                        error(tr::code_unavailable());
+                    }
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            };
             if allow && !admin {
                 CURRENT.with_borrow_mut(|v| v.as_mut().unwrap().elevate = true);
             } else {
@@ -442,7 +496,14 @@ unsafe fn create() -> Result<HWND> {
     let hwnd = CreateWindowExW(
         EXT,
         class.as_ptr(),
-        wide(tr::pair_request_title()).as_ptr(),
+        wide(CURRENT.with_borrow(|v| {
+            if v.as_ref().unwrap().id.is_none() {
+                tr::pair_new_device()
+            } else {
+                tr::pair_request_title()
+            }
+        }))
+        .as_ptr(),
         STYLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -456,18 +517,7 @@ unsafe fn create() -> Result<HWND> {
     if hwnd.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let elevated = CURRENT.with_borrow(|v| v.as_ref().unwrap().admin);
-    for (id, name) in [
-        (DENY, tr::deny()),
-        (
-            APPROVE,
-            if elevated {
-                tr::allow_pairing()
-            } else {
-                tr::review_admin()
-            },
-        ),
-    ] {
+    for (id, name) in [(DENY, button_text(false)), (APPROVE, button_text(true))] {
         let button = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
@@ -494,9 +544,12 @@ unsafe fn create() -> Result<HWND> {
     Ok(hwnd)
 }
 
-pub(in crate::winsvc) fn show(id: String, elevated: bool) -> Result<()> {
+pub(in crate::winsvc) fn show(id: Option<String>, elevated: bool) -> Result<()> {
     let snapshot = call(Request::Status {})?;
-    if !current(&snapshot, &id) {
+    if !match &id {
+        Some(id) => current(&snapshot, id),
+        None => elevated && snapshot.enabled && snapshot.code.is_none(),
+    } {
         return Ok(());
     }
     CURRENT.with_borrow_mut(|v| {
@@ -505,14 +558,14 @@ pub(in crate::winsvc) fn show(id: String, elevated: bool) -> Result<()> {
             snapshot,
             admin: elevated,
             started: Instant::now(),
-            attention: unsafe {
+            attention: id.as_deref().and_then(|id| unsafe {
                 Handle::new(OpenEventW(
                     SYNCHRONIZATION_SYNCHRONIZE,
                     0,
-                    event_name(&id).as_ptr(),
+                    event_name(id).as_ptr(),
                 ))
                 .ok()
-            },
+            }),
             scale: 96,
             elevate: false,
         })
@@ -523,7 +576,7 @@ pub(in crate::winsvc) fn show(id: String, elevated: bool) -> Result<()> {
             DestroyWindow(hwnd);
             return Err(denied());
         }
-        present(hwnd, false);
+        present(hwnd, id.is_none());
         let mut msg = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             // No default button, dialog accelerators or implicit Enter.
@@ -532,7 +585,7 @@ pub(in crate::winsvc) fn show(id: String, elevated: bool) -> Result<()> {
         }
     }
     if CURRENT.with_borrow_mut(|v| v.take().unwrap().elevate) {
-        launch_helper(null_mut(), &Role::Review(id.to_string()).argument())?;
+        launch_helper(null_mut(), &Role::Review(id.ok_or_else(denied)?).argument())?;
     }
     Ok(())
 }
@@ -572,6 +625,8 @@ mod tests {
                     (tr::verify_warning(), 14, false, body, 23),
                     (tr::remember_device(), 14, false, body, 22),
                     (tr::deny(), 16, true, deny, BUTTON_HEIGHT),
+                    (tr::generate_code(), 16, true, allow, BUTTON_HEIGHT),
+                    (tr::copy_pairing_info(), 16, true, allow, BUTTON_HEIGHT),
                     (tr::review_admin(), 16, true, allow, BUTTON_HEIGHT),
                     (tr::allow_pairing(), 16, true, allow, BUTTON_HEIGHT),
                 ] {
@@ -642,7 +697,7 @@ mod tests {
         ));
         CURRENT.with_borrow_mut(|v| {
             *v = Some(Review {
-                id: "fake".into(),
+                id: Some("fake".into()),
                 snapshot: s,
                 admin: true,
                 started: Instant::now(),

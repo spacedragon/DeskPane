@@ -1128,6 +1128,26 @@ message!(expires_in(minutes: Display, seconds: Display),
     "Expires in {minutes}:{seconds:02}",
     "{minutes}:{seconds:02} 后失效",
     "{minutes}:{seconds:02} 後失效");
+message!(paired_with(name: Display),
+    "Paired with {name}",
+    "已与 {name} 配对",
+    "已與 {name} 配對");
+message!(service_code_warning,
+    "Once paired, this device can control the entire computer, including the lock screen and administrator windows.",
+    "配对后，对方可控制整台电脑，包括锁屏和管理员窗口。",
+    "配對後，對方可控制整台電腦，包括鎖定畫面和系統管理員視窗。");
+message!(code_secret,
+    "Anyone with this code can pair. Keep it private.",
+    "拿到配对码即可配对，请勿泄露。",
+    "取得配對碼即可配對，請勿外洩。");
+message!(code_unavailable,
+    "Cannot create a code. Check remote access and try again in a minute.",
+    "无法生成配对码。请检查本机被控开关，一分钟后重试。",
+    "無法產生配對碼。請檢查本機被控開關，一分鐘後重試。");
+message!(approve_on_host,
+    "Please approve on the Host",
+    "请在主机上批准",
+    "請在主機上核准");
 message!(pair_hint,
     "Create a one-time pairing code, or choose this computer in the LAN list of the other device and approve it here.",
     "生成一次性配对码，或在另一台设备的局域网列表中选择本机后在此批准。",
@@ -1429,9 +1449,9 @@ message!(search_devices,
     "搜索设备",
     "搜尋裝置");
 message!(paste_ticket,
-    "Paste the Host connection code",
-    "粘贴主机的连接码",
-    "貼上主機的連線碼");
+    "Paste connection code or pairing info",
+    "粘贴连接码或配对信息",
+    "貼上連線碼或配對資訊");
 message!(address_hint,
     "e.g. 192.168.1.20 or 100.64.0.20",
     "例如 192.168.1.20 或 100.64.0.20",

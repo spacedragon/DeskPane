@@ -1,7 +1,9 @@
 mod app_settings;
+mod pairing;
 mod presence;
 mod unpair;
 
+use pairing::pasted_pairing;
 use unpair::UnpairDialog;
 
 use deskpane_i18n as tr;
@@ -463,7 +465,7 @@ impl MainWindowView {
     }
 
     fn submit_pairing(&mut self, cx: &mut Context<Self>) {
-        let code = self
+        let mut code = self
             .pair_code_input
             .read(cx)
             .value()
@@ -480,9 +482,14 @@ impl MainWindowView {
                 .ok_or(tr::choose_lan()),
             PairMethod::Ticket => {
                 let raw = self.pair_ticket_input.read(cx).value().trim().to_string();
-                deskpane_iroh::parse_ticket(&raw)
-                    .map(|_| (format!("iroh:{raw}"), 0, None))
-                    .map_err(|_| tr::invalid_ticket())
+                if let Some(info) = pasted_pairing(&raw) {
+                    code = info.code;
+                    Ok((info.address, info.port, Some(info.pin)))
+                } else {
+                    deskpane_iroh::parse_ticket(&raw)
+                        .map(|peer| (format!("iroh:{raw}"), 0, Some(peer.id.to_string())))
+                        .map_err(|_| tr::invalid_ticket())
+                }
             }
             PairMethod::Manual => {
                 let addr = self.pair_addr_input.read(cx).value().trim().to_string();
@@ -2241,6 +2248,8 @@ impl MainWindowView {
         let ctrl = self.controller.read(cx);
         let in_progress = ctrl.pairing_in_progress;
         let status = ctrl.pairing_status.clone();
+        let has_info = self.pair_method == PairMethod::Ticket
+            && pasted_pairing(&self.pair_ticket_input.read(cx).value()).is_some();
 
         Some(
             div()
@@ -2361,7 +2370,7 @@ impl MainWindowView {
                                 ),
                         )
                         })
-                        .when(self.pair_method != PairMethod::Lan, |modal| modal.child(
+                        .when(self.pair_method != PairMethod::Lan && !has_info, |modal| modal.child(
                             div()
                                 .flex()
                                 .flex_col()

@@ -2658,6 +2658,11 @@ impl AppController {
                 }
                 self.sync_native_control_hooks();
             }
+            HostClientEvent::PairApprovalNeeded(id) => {
+                if self.pair_generation == id && self.pairing_in_progress {
+                    self.pairing_status = Some(Ok(tr::approve_on_host().into()));
+                }
+            }
             HostClientEvent::PairWaiting(id, tag) => {
                 if self.pair_generation == id && self.pairing_in_progress {
                     self.pairing_status = Some(Ok(tr::compare_tag(&tag)));

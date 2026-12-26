@@ -811,20 +811,21 @@ impl LocalHostPanel {
     }
 
     fn render_pairing(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {
-        let lines = [
-            s.code.clone(),
-            s.addresses.lan.clone(),
-            s.addresses.ticket.clone(),
-            Some(format!("SHA256 {}", s.fingerprint)),
-        ];
-        let everything = lines.into_iter().flatten().collect::<Vec<_>>().join("\r\n");
+        let everything = s.pairing_info();
         let generate = if s.code.is_some() {
             tr::generate_again()
         } else {
             tr::generate_code()
         };
         card(tr::pair_new_device())
-            .child(muted(tr::pairing_is_trust()))
+            .child(muted(
+                if matches!(self.status.owner, HostOwner::Service(_)) {
+                    tr::service_code_warning()
+                } else {
+                    tr::pairing_is_trust()
+                },
+            ))
+            .child(muted(tr::code_secret()))
             .child(match &s.code {
                 Some(code) => div()
                     .flex()
@@ -1322,6 +1323,9 @@ impl LocalHostPanel {
             return None;
         }
         let s = this.snapshot();
+        if let Some(name) = &s.paired {
+            return Some(banner(tokens::SUCCESS, tr::paired_with(name)).into_any_element());
+        }
         if incoming == Incoming::Idle {
             // A pending request expires. Show it wherever the user is.
             let (_, name) = s.pending.clone()?;
@@ -1447,6 +1451,13 @@ impl Render for LocalHostPanel {
             .flex_col()
             .text_size(px(14.0))
             .text_color(rgb(tokens::FG))
+            .when(self.covers_client(), |view| {
+                view.children(
+                    self.snapshot()
+                        .paired
+                        .map(|name| banner(tokens::SUCCESS, tr::paired_with(name))),
+                )
+            })
             .child(page)
             .children(self.render_confirm(cx))
     }

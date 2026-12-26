@@ -303,6 +303,22 @@ impl HostRuntime {
         let revoked = self.unsaved_revocations(&id);
         let failure = std::cell::OnceCell::<String>::new();
         let saved = self.change_state(current, |latest| {
+            // Recheck under the store lock. A new service credential must
+            // always fit in the panel and have an ID the pipe can revoke.
+            if !latest.control_enabled {
+                return None;
+            }
+            if self.system_service
+                && (!crate::local::valid_device_id(&id)
+                    || latest
+                        .paired_clients
+                        .iter()
+                        .filter(|c| c.client_id != id)
+                        .count()
+                        >= crate::local::MAX_DEVICES)
+            {
+                return None;
+            }
             if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
                 if only_new && !revoked.contains(&old) {
                     return None;
@@ -355,6 +371,7 @@ impl HostRuntime {
     /// state lock, so a connection authorized later never sees these commands.
     fn adopt(&self, current: &mut HostState, next: HostState) {
         if current.control_enabled && !next.control_enabled {
+            self.pairing_codes.lock().unwrap().active = None;
             self.revoke_text_control();
         }
         let mut terminal_access_changed = false;
