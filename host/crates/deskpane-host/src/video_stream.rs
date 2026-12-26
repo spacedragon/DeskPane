@@ -1410,15 +1410,30 @@ impl VideoSink {
         fps.map_or(start, u32::from).clamp(MIN_FPS, MAX_FPS)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_start_bps(&self, (width, height): (u32, u32), fps: u32) -> u32 {
+        let g = self.gate.lock().unwrap();
+        g.recommended_start_bps(deskpane_protocol::VideoCodec::H264, width, height, fps)
+            .min(g.policy.video_budget_bps())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_boundary(&self) {
+        let mut g = self.gate.lock().unwrap();
+        g.retire_input();
+        g.stats.source_updates = Some(0);
+    }
+
     // PipeWire can be alive without producing an encoded picture. Do not
     // turn a capture heartbeat into a frame or a scene change.
     #[cfg(target_os = "linux")]
-    pub(crate) fn portal_updates(&self, updates: u32, fps: u32) {
+    pub(crate) fn portal_updates(&self, updates: u32, fps: u32) -> u32 {
         let mut g = self.gate.lock().unwrap();
         g.capture_alive = Instant::now();
         g.follow_fps(fps);
         let count = g.stats.source_updates.get_or_insert(0);
         *count = count.saturating_add(updates);
+        g.rate.effective()
     }
 
     /// Called exactly once per pushed frame. It may run under the stream
@@ -1462,8 +1477,8 @@ impl VideoSink {
                 g.due.clear();
                 g.software = tier == deskpane_media_win::EncoderTier::MediaFoundationSw;
                 #[cfg(target_os = "linux")]
-                if tier == deskpane_media_win::EncoderTier::X264 {
-                    g.software = true;
+                if matches!(tier, deskpane_media_win::EncoderTier::X264 | deskpane_media_win::EncoderTier::Vaapi) {
+                    g.software = tier == deskpane_media_win::EncoderTier::X264;
                     g.chain = true;
                 }
                 g.compact_hevc = matches!(

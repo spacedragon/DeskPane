@@ -618,10 +618,18 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn dispatch_portal_encoder() {
+    #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+    crate::linux::vaapi::dispatch();
+}
+
 /// Dispatch before tracing and GUI initialization. Keep the old executable
 /// name as a symlink so existing scripts retain their complete argument list.
 #[cfg(target_os = "linux")]
 pub fn run_linux_host_if_requested() {
+    dispatch_portal_encoder();
     let mut args = std::env::args_os();
     let program = args.next().unwrap_or_default();
     let legacy = std::path::Path::new(&program).file_name() == Some("deskpane-host".as_ref());

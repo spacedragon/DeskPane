@@ -27,6 +27,8 @@ pub mod clipboard;
 pub(crate) mod image;
 mod resume;
 mod system;
+#[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+pub(crate) mod vaapi;
 pub(crate) use resume::OnDemand;
 pub(crate) use system::Sharing;
 
@@ -53,6 +55,10 @@ struct Routes {
     generation: u32,
     input_paused: bool,
     pending_video: Option<StreamPipelineEvent>,
+    video_id: u16,
+    hardware_size: Option<(u32, u32)>,
+    requested_bps: u32,
+    feedback: Option<mpsc::Sender<String>>,
     pending_audio: Option<AudioPipelineEvent>,
     video: Option<(u32, VideoSink)>,
     audio: Option<(u32, u16, mpsc::Sender<AudioPipelineEvent>)>,
@@ -226,6 +232,9 @@ fn helper() -> Command {
     let mut cmd = Command::new("/usr/bin/python3");
     cmd.env_remove("G_DBUS_DEBUG");
     cmd.args(["-I", "-c", include_str!("portal.py")]);
+    // A unit-test binary does not dispatch the private encoder command.
+    #[cfg(all(not(test), target_pointer_width = "64", target_endian = "little"))]
+    cmd.arg("vaapi");
     cmd
 }
 
@@ -233,7 +242,7 @@ async fn packet(reader: &mut ChildStdout) -> std::io::Result<(u8, u32, Vec<u8>)>
     let kind = reader.read_u8().await?;
     let generation = reader.read_u32().await?;
     let len = reader.read_u32().await? as usize;
-    if len == 0 || len > 2_000_000 {
+    if len == 0 || len > deskpane_protocol::MAX_UNI_VIDEO_FRAME_BYTES + 16 {
         return Err(std::io::Error::other("invalid media packet size"));
     }
     let mut data = vec![0; len];
@@ -395,7 +404,7 @@ impl Portal {
                         loop {
                             let (kind, generation, bytes) = packet(&mut reader).await
                                 .map_err(|_| "portal_no_frame")?;
-                            if kind == b'I' && generation == 1 && !bytes.is_empty() {
+                            if matches!(kind, b'I' | b'K') && generation == 1 && !bytes.is_empty() {
                                 return Ok::<(), &'static str>(());
                             }
                         }
@@ -434,7 +443,10 @@ impl Portal {
         let (commands, rx) = mpsc::channel::<String>(128);
         let (frame_cap, caps) = watch::channel((0, None));
         let (closed, mut stop) = watch::channel(false);
-        let routes = Arc::new(Mutex::new(Routes::default()));
+        let routes = Arc::new(Mutex::new(Routes {
+            feedback: Some(commands.clone()),
+            ..Default::default()
+        }));
         let share = Self {
             client: client.into(),
             input: input && granted,
@@ -617,17 +629,63 @@ impl Routes {
                     if *id == generation {
                         let updates = u32::from_be_bytes(bytes[..4].try_into().unwrap());
                         let fps = u32::from_be_bytes(bytes[4..].try_into().unwrap());
-                        sink.portal_updates(updates, fps);
+                        let bps = sink.portal_updates(updates, fps);
+                        if self.hardware_size.is_some() && self.requested_bps != bps {
+                            let line = format!("{}\n", json!(["bps", generation, bps]));
+                            if self.feedback.as_ref().is_some_and(|tx| tx.try_send(line).is_ok()) {
+                                self.requested_bps = bps;
+                            }
+                        }
                     }
                 }
             }
-            b'I' | b'V' => {
+            b'B' if bytes.len() == 4 => {
+                if let Some((id, sink)) = &self.video {
+                    if *id == generation && self.hardware_size.take().is_some() {
+                        // Fence outstanding writes before rebuilding the pipeline.
+                        sink.portal_boundary();
+                        self.pending_video = Some(StreamPipelineEvent::Started {
+                            stream_id: self.video_id, codec: VideoCodec::H264,
+                            tier: EncoderTier::X264, width: size.0, height: size.1,
+                            fps: u32::from_be_bytes(bytes[..].try_into().unwrap()),
+                        });
+                    }
+                }
+            }
+            b'I' | b'V' | b'K' => {
                 let Some((id, sink)) = &self.video else {
                     return;
                 };
                 if *id != generation {
                     return;
                 }
+                let mut bytes = bytes;
+                if kind == b'K' {
+                    // A new VA session always starts with an independently
+                    // decodable packet. Never advertise an untested format.
+                    let Some((header, payload)) = bytes.split_at_checked(16) else {
+                        return;
+                    };
+                    let [width, height, fps, bps] = std::array::from_fn(|i| {
+                        u32::from_be_bytes(header.as_chunks::<4>().0[i])
+                    });
+                    if payload.is_empty() || !(16..=4096).contains(&width)
+                        || !(16..=4096).contains(&height) || !(1..=480).contains(&fps)
+                    {
+                        return;
+                    }
+                    bytes.drain(..16);
+                    if self.hardware_size.is_some() {
+                        sink.portal_boundary();
+                    }
+                    self.hardware_size = Some((width, height));
+                    self.requested_bps = bps;
+                    self.pending_video = Some(StreamPipelineEvent::Started {
+                        stream_id: self.video_id, codec: VideoCodec::H264,
+                        tier: EncoderTier::Vaapi, width, height, fps,
+                    });
+                }
+                let size = self.hardware_size.unwrap_or(size);
                 if let Some(started) = self.pending_video.take() {
                     sink.push(started);
                 }
@@ -643,13 +701,13 @@ impl Routes {
                     wait_us: 0,
                     convert_us: 0,
                     encode_us: 0,
-                    target_bps: 3_500_000,
+                    target_bps: self.hardware_size.map_or(3_500_000, |_| self.requested_bps),
                     rate: (false, None),
                 });
                 sink.push(StreamPipelineEvent::Frame(EncodedVideoFrame {
                     recovery: Default::default(),
                     codec: VideoCodec::H264,
-                    is_idr: kind == b'I',
+                    is_idr: kind != b'V',
                     capture_ts_us: ts,
                     width: size.0,
                     height: size.1,
@@ -739,7 +797,10 @@ impl VideoStreamProvider for Portal {
                 closed.send_replace(true);
             }
         });
-        self.send(json!(["video", id, fps, matrix, config.max_fps]))?;
+        let bps = sink.portal_start_bps(self.logical, fps);
+        self.send(json!(["video", id, fps, matrix, config.max_fps, bps]))?;
+        routes.video_id = config.stream_id;
+        routes.hardware_size = None;
         // Only report Running once the encoder delivers a packet.
         routes.clipboard = None;
         routes.pending_video = Some(StreamPipelineEvent::Started {

@@ -50,6 +50,8 @@ pub enum EncoderTier {
     MediaFoundationSw,
     #[cfg(target_os = "linux")]
     X264,
+    #[cfg(target_os = "linux")]
+    Vaapi,
 }
 
 impl EncoderTier {
@@ -62,6 +64,8 @@ impl EncoderTier {
             Self::MediaFoundationSw => "MFT-SW",
             #[cfg(target_os = "linux")]
             Self::X264 => "libx264",
+            #[cfg(target_os = "linux")]
+            Self::Vaapi => "VA-API",
         }
     }
 }

@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 import secrets
+import socket
 import select
 import struct
 import subprocess
@@ -145,23 +146,34 @@ class Portal:
             self.monitors = [self.display.get_monitor(i)
                              for i in range(self.display.get_n_monitors())]
             for monitor in self.monitors:
-                monitor.connect('notify::geometry', self.closed)
-                monitor.connect('notify::scale-factor', self.closed)
+                monitor.connect('notify::geometry', self.mode_changed)
+                monitor.connect('notify::scale-factor', self.mode_changed)
+                monitor.connect('notify::refresh-rate', self.mode_changed)
         except (ImportError, ValueError, AttributeError):
             trace('layout', 'unavailable')
 
+    def mode_changed(self, monitor, *_):
+        # Only a single, surviving output has unambiguous portal coordinates.
+        if len(self.monitors) != 1 or not self.ready or not self.resize:
+            self.closed()
+        rect = monitor.get_geometry()
+        self.resize((rect.width, rect.height))
+
     def __init__(self, allow_input, resume=False, token=None, system=False):
+        self.ready = False
+        self.resize = None
+        self.bounds = None
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         registered = self.identify()
         if system:
             if not registered:
                 raise PermissionError('unregistered application')
-            self.ready = False
             store = 'org.freedesktop.impl.portal.PermissionStore'
             self.bus.signal_subscribe(store, store, 'Changed', '/' + store.replace('.', '/'),
                                       'kde-authorized', Gio.DBusSignalFlags.NONE,
                                       self.permission_changed)
             self.require_permission()
+        if system or 'vaapi' in sys.argv:
             self.watch_layout()
         self.interface = REMOTE if allow_input else CAST
         self.path = self.request(self.interface, 'CreateSession', '', (), {
@@ -331,6 +343,9 @@ class Portal:
             'move': ('PointerMotionAbsolute', 'udd'), 'wheel': ('PointerAxis', 'dd'),
         }[operation]
         if operation == 'move':
+            if self.bounds:
+                args = [min(new - 1, (x + 0.5) * new / old)
+                        for x, old, new in zip(args, self.size, self.bounds)]
             args = [self.node, *args]
         self.bus.call_sync(BUS, ROOT, REMOTE, 'Notify' + method,
                            V('(oa{sv}' + signature + ')', (self.path, {}, *args)), None,
@@ -429,6 +444,66 @@ def same_picture(previous, current, size):
         return a == b or all(a[i::4] == b[i::4] for i in range(3))
 
 
+def dma_format(sample):
+    caps = sample.get_caps().get_structure(0)
+    return (caps.get_value('width'), caps.get_value('height'), caps.get_fraction('max-framerate'))
+
+
+class Hardware:
+    def __init__(self):
+        self.socket, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with child:
+            # Execute the same inode even when an update replaced the installed file.
+            self.process = subprocess.Popen(
+                [f'/proc/{os.getppid()}/exe', '--portal-vaapi'],
+                stdin=child, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.fresh = True
+
+    def kill(self):
+        self.process.kill()
+
+    def close(self):
+        self.kill()
+        self.process.wait()
+        self.process.stdout.close()
+        self.socket.close()
+
+    def encode(self, sample, fps, bps, matrix, key):
+        from gi.repository import GstAllocators
+        buf = sample.get_buffer()
+        meta = GstVideo.buffer_get_video_meta(buf)
+        mem = buf.peek_memory(0)
+        if buf.n_memory() != 1 or not GstAllocators.is_dmabuf_memory(mem) or not meta:
+            raise RuntimeError('unsupported surface')
+        fd = GstAllocators.dmabuf_memory_get_fd(mem)
+        w, h, _ = dma_format(sample)
+        args = struct.pack('<8I', w, h, mem.offset + meta.offset[0], meta.stride[0],
+                           fps, bps, matrix == 'bt709', key)
+        deadline = time.monotonic() + (START_TIMEOUT if self.fresh else PACKET_TIMEOUT)
+        socket.send_fds(self.socket, [args], [fd])
+
+        def read(n):
+            data = bytearray()
+            while len(data) < n:
+                wait = deadline - time.monotonic()
+                if wait <= 0 or not select.select([self.process.stdout], [], [], wait)[0]:
+                    raise TimeoutError()
+                chunk = os.read(self.process.stdout.fileno(), n - len(data))
+                if not chunk:
+                    raise EOFError()
+                data.extend(chunk)
+            return data
+
+        length, = struct.unpack('!I', read(4))
+        if not 0 < length <= 8 * 1024 * 1024:
+            raise RuntimeError('invalid packet')
+        data = read(length)
+        if self.fresh:
+            self.fresh = False
+            return b'K', struct.pack('!IIII', w, h, fps, bps) + data
+        return (b'I' if b'\x00\x00\x01\x65' in data else b'V'), data
+
+
 class Media:
     def __init__(self, portal, audio):
         self.portal = portal
@@ -436,6 +511,13 @@ class Media:
         self.output = threading.Lock()
         self.pipelines = {}
         self.encoder = None
+        self.hardware = False
+        self.try_hardware = bool(portal and 'vaapi' in sys.argv and not portal.canvas_only)
+        self.bps = 0
+        self.key = False
+        self.mode = None
+        self.resizing = False
+        self.revision = 0
         self.fresh_encoder = True
         self.remote_fd = None
         self.first_video = True
@@ -464,7 +546,7 @@ class Media:
     def emit(self, kind, generation, payload):
         with self.output:
             packet(kind, generation, payload)
-            if kind in (b'I', b'V') and self.first_video:
+            if kind in (b'I', b'V', b'K') and self.first_video:
                 self.first_video = False
                 trace('video', 'first_packet')
 
@@ -473,12 +555,20 @@ class Media:
         with self.credit:
             if not self.running or generation != self.generation:
                 return
+            if self.resizing:
+                return
+            if self.hardware:
+                mode = dma_format(sample)
+                if mode != self.mode:
+                    self.mode = mode
+                    self.latest = None
+                    self.revision += 1
             # A new sequence counts even when the pixels happen to match.
             # Only compare pixels when neither sequence nor PTS is known.
             repeat = False
             if self.latest is not None and buf.pts == Gst.CLOCK_TIME_NONE:
                 if buf.offset == Gst.BUFFER_OFFSET_NONE:
-                    repeat = same_picture(self.latest.get_buffer(), buf, self.size)
+                    repeat = same_picture(self.latest.get_buffer(), buf, self.mode[:2] if self.hardware else self.size)
                 else:
                     repeat = self.offset == buf.offset
             if not repeat:
@@ -553,6 +643,7 @@ class Media:
     def encode_loop(self, generation, matrix):
         active = None
         slot = None
+        revision = None
         try:
             while True:
                 with self.credit:
@@ -567,7 +658,14 @@ class Media:
                     if now < due:
                         self.credit.wait(due - now)
                         continue
-                    if active is None or (active != fps and now >= self.reconfigure_at):
+                    if self.hardware:
+                        if revision != self.revision:
+                            self.close_encoder()
+                            self.encoder = Hardware()
+                            revision = self.revision
+                        key, self.key = self.key, False
+                        bps = self.bps
+                    elif active is None or (active != fps and now >= self.reconfigure_at):
                         self.close_encoder()
                         self.encoder = self.open_encoder(fps, matrix)
                         self.fresh_encoder = True
@@ -576,18 +674,74 @@ class Media:
                     slot = due if now < due + 1 / fps else now
                     picture = self.latest
                     self.pending_picture = False
-                kind, data = self.encode(self.encoder, picture)
+                if self.hardware:
+                    # The sample (not just its FD) must outlive VPP synchronization.
+                    try:
+                        kind, data = self.encoder.encode(picture, fps, bps, matrix, key)
+                    except Exception:
+                        # Never let PipeWire recycle a surface while a hung
+                        # driver may still be reading from it.
+                        self.encoder.kill()
+                        self.encoder.process.wait()
+                        raise
+                else:
+                    kind, data = self.encode(self.encoder, picture)
                 del picture
                 with self.credit:
                     if not self.running:
                         return
+                    if self.hardware and revision != self.revision:
+                        continue
                     self.unsent += 1
                 self.emit(kind, generation, data)
         except Exception:
             if self.running:
-                self.failed_stream()
+                if self.hardware:
+                    GLib.idle_add(self.video_error, self.worker)
+                else:
+                    self.failed_stream()
+
+    def resize(self, bounds):
+        if not self.hardware or not self.running or min(bounds) < 2:
+            self.portal.closed()
+        with self.credit:
+            self.portal.bounds = bounds
+            self.resizing = True
+            self.revision += 1
+            self.latest = None
+            self.pending_picture = False
+
+        # A refresh-rate change can leave the old PipeWire stream capped
+        # at its previous rate. Coalesce the output notifications.
+        GLib.timeout_add(100, self.reopen, self.worker, self.revision)
+
+    def reopen(self, worker, revision):
+        if worker is not self.worker or revision != self.revision or not self.running:
+            return False
+        generation, matrix = self.video_args
+        self.stop(b'V')
+        # No old worker can now emit after this epoch barrier.
+        self.emit(b'B', generation, struct.pack('!I', self.fps))
+        try:
+            self.video(generation, self.fps, matrix, self.start_fps)
+        except Exception:
+            self.failed_stream()
+        return False
+
+    def video_error(self, worker, *_):
+        if worker is not self.worker or not self.running:
+            return False
+        if self.hardware:
+            trace('hardware', 'fallback')
+            self.try_hardware = False
+            return self.reopen(worker, self.revision)
+        self.failed_stream()
+        return False
 
     def close_encoder(self):
+        if isinstance(self.encoder, Hardware):
+            self.encoder.close()
+            self.encoder = None
         if self.encoder:
             self.encoder.kill()
             self.encoder.wait()
@@ -612,17 +766,25 @@ class Media:
             sink.connect('new-sample', self.sample, name, generation)
         bus = pipeline.get_bus()
         bus.add_signal_watch()
-        bus.connect('message::error', self.failed_stream)
-        bus.connect('message::eos', self.failed_stream)
+        for signal in ('message::error', 'message::eos'):
+            if name == b'R':
+                bus.connect(signal, lambda bus, msg, worker=self.worker: self.video_error(worker))
+            else:
+                bus.connect(signal, self.failed_stream)
         if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             raise RuntimeError('media pipeline could not start')
 
-    def video(self, generation, fps, matrix, start_fps=None):
+    def video(self, generation, fps, matrix, start_fps=None, bps=0):
         self.stop(b'V')
         with self.credit:
             if generation != self.generation:
                 self.generation = generation
                 self.unsent = 0
+                self.bps = bps or 8_000_000
+            self.resizing = False
+            self.hardware = self.try_hardware
+            self.mode = None
+            self.key = False
             self.running = True
             self.offset = None
             self.reconfigure_at = 0
@@ -647,6 +809,23 @@ class Media:
         self.last_start = time.monotonic()
         self.video_args = (generation, matrix)
         w, h = self.size
+        if self.hardware:
+            try:
+                gi.require_version('GstAllocators', '1.0')
+                from gi.repository import GstAllocators
+                self.portal.resize = self.resize
+                pipeline = Gst.parse_launch(
+                    f'{source} ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24 ! '
+                    'appsink name=out emit-signals=true sync=false enable-last-sample=false')
+                pipeline.use_clock(None)
+                self.worker = threading.Thread(target=self.encode_loop, args=(generation, matrix), daemon=True)
+                self.worker.start()
+                self.play(b'R', pipeline, generation)
+                GLib.timeout_add(5000, self.check_first, self.worker)
+                return
+            except Exception:
+                self.video_error(self.worker)
+                return
         pipeline = Gst.parse_launch(
             f'{source} ! videoscale add-borders={pad} ! videoconvert ! '
             f'video/x-raw,format=BGRx,width={w},height={h} ! '
@@ -659,6 +838,11 @@ class Media:
         self.worker.start()
         self.play(b'R', pipeline, generation)
         trace('pipeline', 'play_requested')
+
+    def check_first(self, worker):
+        if self.first_video and self.worker is worker:
+            self.video_error(worker)
+        return False
 
     def sound(self, generation, bitrate):
         if not self.audio:
@@ -705,6 +889,10 @@ class Media:
             op, *args = json.loads(line)
             if op == 'video':
                 self.video(*args)
+            elif op == 'bps':
+                with self.credit:
+                    if self.generation == args[0]:
+                        self.bps = args[1]
             elif op == 'fps':
                 self.rate(*args)
             elif op == 'audio':
@@ -713,6 +901,11 @@ class Media:
                 self.stop(b'V')
             elif op == 'stop_audio':
                 self.stop(b'A')
+            elif op == 'idr' and self.hardware:
+                with self.credit:
+                    self.key = True
+                    self.pending_picture = self.latest is not None
+                    self.credit.notify()
             elif op == 'idr':
                 # Bound restart work, and let a starting pipeline finish. Its
                 # first packet is the requested IDR.
@@ -721,6 +914,8 @@ class Media:
                     generation, matrix = self.video_args
                     self.video(generation, self.fps, matrix, self.start_fps)
             elif self.portal and self.video_args:
+                if op == 'move' and self.resizing:
+                    return False
                 if op == 'key':
                     args[0] = KEYS[args[0]]
                 self.portal.notify(op, args)
