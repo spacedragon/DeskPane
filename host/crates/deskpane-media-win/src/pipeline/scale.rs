@@ -114,7 +114,10 @@ impl Resolution {
             // Try native detail even at the same limit when the content
             // becomes easier. Back off if that trial later had to be undone.
             let recovered = path >= entry.saturating_mul(2) || path >= native;
-            w.blocked == 0 && (recovered || w.total <= rate * u64::from(w.frames))
+            // Smooth delivery at the cap is not spare capacity. Require
+            // a quarter of the budget free throughout a same-path trial.
+            let spare = w.total <= rate * u64::from(w.frames) * 3 / 4;
+            w.blocked == 0 && (recovered || spare)
         } else {
             w.blocked >= 2
                 && w.blocked * 20 >= w.samples
@@ -241,6 +244,32 @@ mod tests {
         assert!(!c.half());
         assert!(!run(&mut c, t, 8, PATH, true, true));
         assert!(run(&mut c, t + Duration::from_secs(8), 4, PATH, true, true));
+    }
+
+    #[test]
+    fn a_smooth_but_saturated_half_size_stream_cannot_fund_a_native_trial() {
+        let mut c = Resolution::new(true, 3840, 2160);
+        let t = Instant::now();
+        let path = 2_000_000;
+        c.applied(t, path);
+        // 4K60 at the minimum path: 1080p is smooth at about 1.91 Mbps,
+        // but an early 4K trial dropped the stream back to 12 fps.
+        for i in 0..3600 {
+            let now = t + Duration::from_secs_f64(i as f64 / 60.);
+            assert!(
+                !c.observe(now, path, NATIVE, false, Some(false)),
+                "slot {i}"
+            );
+            c.delta(3975, 60);
+        }
+        assert!(run(
+            &mut c,
+            t + Duration::from_secs(60),
+            6,
+            NATIVE,
+            false,
+            false
+        ));
     }
 
     #[test]
