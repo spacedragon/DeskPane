@@ -2345,7 +2345,7 @@ impl SessionWindowView {
 fn frame_rate_line(rates: super::stream::FrameRates) -> String {
     let fps = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
     tr::stream_frame_rates(
-        fps(rates.captured),
+        fps(rates.source),
         fps(rates.sent),
         rates.decoded,
         fps(rates.presented),

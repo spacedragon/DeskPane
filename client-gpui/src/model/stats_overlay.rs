@@ -228,7 +228,7 @@ impl StatsRoute {
 pub struct StatsTxSnapshot {
     pub mbps: f64,
     pub peak_mbps: f64,
-    pub captured_fps: Option<f64>,
+    pub source_fps: Option<f64>,
     pub sent_fps: Option<f64>,
     pub skips: u32,
     pub drops: u32,
@@ -282,7 +282,7 @@ impl StatsSnapshot {
         let sync = &self.av_sync;
         let host_fps = self
             .tx
-            .and_then(|tx| tx.captured_fps)
+            .and_then(|tx| tx.source_fps)
             .map(short)
             .unwrap_or_else(|| "—".to_owned());
         let sent_fps = self
@@ -348,7 +348,7 @@ impl StatsSnapshot {
                     .unwrap_or_else(|| "—".to_owned());
                 let host = self
                     .tx
-                    .and_then(|tx| tx.captured_fps)
+                    .and_then(|tx| tx.source_fps)
                     .map(format_fps)
                     .unwrap_or_else(|| "—".to_owned());
                 let sent = self
@@ -885,7 +885,7 @@ pub(crate) mod tests {
             tx: Some(StatsTxSnapshot {
                 mbps: 8.3,
                 peak_mbps: 24.1,
-                captured_fps: Some(60.0),
+                source_fps: Some(60.0),
                 sent_fps: Some(59.9),
                 skips: 0,
                 drops: 0,
@@ -917,7 +917,7 @@ pub(crate) mod tests {
         snapshot.tx = Some(StatsTxSnapshot {
             mbps: 98.4,
             peak_mbps: 142.8,
-            captured_fps: Some(120.0),
+            source_fps: Some(120.0),
             sent_fps: Some(119.9),
             skips: 120,
             drops: 45,
