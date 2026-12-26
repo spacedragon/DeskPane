@@ -566,6 +566,7 @@ class Media:
         self.resizing = False
         self.layout = 0
         self.open_id = 0
+        self.convert_start = None
         self.awaiting_display = False
         self.held = set()
         self.revision = 0
@@ -661,12 +662,20 @@ class Media:
                 self.unsent = max(0, self.unsent - 1)
                 self.credit.notify()
 
+    def converting(self, pad, info):
+        # videoconvert pushes synchronously on the same streaming thread.
+        self.convert_start = time.monotonic_ns()
+        return Gst.PadProbeReturn.OK
+
     def sample(self, sink, kind, generation):
         sample = sink.emit('pull-sample')
         if not sample:
             return Gst.FlowReturn.EOS
         try:
             if kind == b'R':
+                if self.convert_start is not None:
+                    sample.convert_us = (time.monotonic_ns() - self.convert_start) // 1000
+                    self.convert_start = None
                 self.offer(sample, generation)
             else:
                 buf = sample.get_buffer()
@@ -690,7 +699,7 @@ class Media:
             '-s', f'{w}x{h}', '-r', str(fps), '-i', 'pipe:0', '-map', '0:v',
             '-vf', f'scale=out_range=full:out_color_matrix={matrix},format=yuv420p',
             '-colorspace', matrix, '-color_range', 'pc', '-c:v', 'libx264', '-threads', '3',
-            '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
+            '-level:v', '5.2', '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
             '-bufsize', '1M', '-g', str(fps), '-x264-params', 'repeat-headers=1:aud=1',
             '-f', 'tee', '[f=framecrc:flush_packets=1]pipe:2|[f=h264:flush_packets=1]pipe:1'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -755,6 +764,7 @@ class Media:
                 else:
                     kind, data = self.encode(self.encoder, picture)
                 elapsed = (time.monotonic_ns() - began) // 1000
+                convert = getattr(picture, 'convert_us', 0)
                 del picture
                 with self.credit:
                     if not self.running:
@@ -763,7 +773,7 @@ class Media:
                         continue
                     self.unsent += 1
                 if self.native:
-                    self.emit(b'T', generation, struct.pack('!II', fps, elapsed))
+                    self.emit(b'T', generation, struct.pack('!III', fps, elapsed, convert))
                 self.emit(kind, generation, data)
         except Exception:
             if self.running:
@@ -921,10 +931,14 @@ class Media:
                     raw = 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24'
                 else:
                     color = '1:3:5:1' if matrix == 'bt709' else '1:4:16:4'
-                    raw = f'videoconvert n-threads=1 ! video/x-raw,format=I420,colorimetry={color}'
+                    raw = f'videoconvert name=convert n-threads=1 ! video/x-raw,format=I420,colorimetry={color}'
                 pipeline = Gst.parse_launch(
                     f'{source} ! {raw} ! '
                     'appsink name=out emit-signals=true sync=false enable-last-sample=false')
+                self.convert_start = None
+                if self.native == 'openh264':
+                    pad = pipeline.get_by_name('convert').get_static_pad('sink')
+                    pad.add_probe(Gst.PadProbeType.BUFFER, self.converting)
                 pipeline.use_clock(None)
                 self.worker = threading.Thread(target=self.encode_loop, args=(generation, matrix), daemon=True)
                 self.worker.start()

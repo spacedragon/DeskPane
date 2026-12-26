@@ -64,7 +64,7 @@ struct Routes {
     native_size: Option<(u32, u32)>,
     requested_bps: u32,
     encode_load: encode_load::EncodeLoad,
-    timing: Option<(u32, u32)>,
+    timing: Option<(u32, u32, u32)>,
     feedback: Option<mpsc::Sender<String>>,
     pending_audio: Option<AudioPipelineEvent>,
     video: Option<(u32, VideoSink)>,
@@ -646,6 +646,9 @@ impl Routes {
                     if *id == generation {
                         let updates = u32::from_be_bytes(bytes[..4].try_into().unwrap());
                         let fps = u32::from_be_bytes(bytes[4..].try_into().unwrap());
+                        if updates != 0 {
+                            self.encode_load.arrival(Instant::now());
+                        }
                         let bps = sink.portal_updates(updates, fps);
                         if self.native_size.is_some() && self.requested_bps != bps {
                             let line = format!("{}\n", json!(["bps", generation, bps]));
@@ -656,11 +659,12 @@ impl Routes {
                     }
                 }
             }
-            b'T' if bytes.len() == 8 => {
+            b'T' if bytes.len() == 12 => {
                 if self.video.as_ref().is_some_and(|(id, _)| *id == generation) {
                     let fps = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-                    let us = u32::from_be_bytes(bytes[4..].try_into().unwrap());
-                    self.timing = Some((fps, us));
+                    let us = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                    let convert = u32::from_be_bytes(bytes[8..].try_into().unwrap());
+                    self.timing = Some((fps, us, convert));
                 }
             }
             b'X' if bytes.len() == 5 => {
@@ -733,9 +737,10 @@ impl Routes {
                 if let Some(started) = self.pending_video.take() {
                     sink.push(started);
                 }
-                let (fps, us) = self.timing.take().unwrap_or_default();
+                let (fps, us, convert) = self.timing.take().unwrap_or_default();
                 let encode_us = u64::from(us);
-                if self.encode_load.record(Instant::now(), fps, encode_us, kind != b'V') {
+                let convert_us = u64::from(convert);
+                if self.encode_load.record(Instant::now(), fps, encode_us + convert_us, kind != b'V') {
                     tracing::trace!(fps, encode_us, "sustained portal encoder overload");
                 }
                 sink.push(StreamPipelineEvent::Capture {
@@ -748,7 +753,7 @@ impl Routes {
                     idle: false,
                     reused: false,
                     wait_us: 0,
-                    convert_us: 0,
+                    convert_us,
                     encode_us,
                     target_bps: self.native_size.map_or(3_500_000, |_| self.requested_bps),
                     rate: (false, None),

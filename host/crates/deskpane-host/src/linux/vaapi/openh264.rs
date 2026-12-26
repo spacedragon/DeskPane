@@ -43,17 +43,21 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
-    pub fn open(first: Request) -> Option<Self> {
+    fn library() -> Option<APILoader> {
         // SAFETY: fixed system SONAMEs. Check the version and all required
         // entry points before creating any object. Keep the loader alive
         // until after Uninitialize and WelsDestroySVCEncoder.
-        let api = ["libopenh264.so.8", "libopenh264.so.9", "libopenh264.so"]
+        ["libopenh264.so.8", "libopenh264.so.9", "libopenh264.so"]
             .into_iter()
             .find_map(|name| unsafe {
                 let api = APILoader::new(name).ok()?;
                 let version = (api.WelsGetCodecVersion.as_ref().ok()?)();
                 compatible(version).then_some(api)
-            })?;
+            })
+    }
+
+    pub fn open(first: Request) -> Option<Self> {
+        let api = Self::library()?;
         let mut handle = null_mut();
         api.WelsDestroySVCEncoder.as_ref().ok()?;
         // SAFETY: the version-checked constructor initializes this out pointer.
@@ -111,6 +115,9 @@ impl Encoder {
         layer.fFrameRate = config.fMaxFrameRate;
         layer.iSpatialBitrate = config.iTargetBitrate;
         layer.uiProfileIdc = PRO_HIGH;
+        // Request::parse enforces the High 5.2 picture and MB/s limits on
+        // every cap change. Auto level only sees the library's 60 Hz clock.
+        layer.uiLevelIdc = LEVEL_5_2;
         layer.sSliceArgument.uiSliceMode = if count == 1 {
             SM_SINGLE_SLICE
         } else {
@@ -269,6 +276,30 @@ mod tests {
             assert_eq!(budget(bps, 120, 0.), None);
         }
     }
+    #[test]
+    fn system_bitstream_covers_a_hot_cap_increase() {
+        // The library is optional on build and CI machines.
+        let Some(_library) = Encoder::library() else {
+            return;
+        };
+        let pixels = File::open("/dev/zero").unwrap();
+        for initial in [30, 120] {
+            let mut r = Request::parse([1920, 1080, 0, 0, initial, 16_000_000, 1, 1]).unwrap();
+            let mut encoder = Encoder::open(r).unwrap();
+            for changed in [false, true] {
+                if changed {
+                    r.fps = 120;
+                }
+                let bytes = encoder.encode(&pixels, r, 0, changed).unwrap();
+                let sps = bytes
+                    .windows(7)
+                    .find(|n| n[..4] == [0, 0, 1, 0x67])
+                    .unwrap();
+                assert_eq!((sps[4], sps[6]), (100, 52));
+            }
+        }
+    }
+
     #[test]
     fn restrict_versions_and_thread_count() {
         for (major, minor, expected) in [(2, 6, true), (2, 7, true), (2, 5, false), (3, 6, false)] {

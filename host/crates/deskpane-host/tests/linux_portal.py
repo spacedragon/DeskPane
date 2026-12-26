@@ -489,6 +489,8 @@ def check_video():
             media.video(7, 120, 'bt709')
             picture(1)
             receive()
+            sps = packets[0].index(b'\x00\x00\x01\x67')
+            assert packets[0][sps + 6] == 52
             media.rate(7, 30)
             picture(2)
             receive()
