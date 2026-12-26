@@ -60,15 +60,14 @@ impl Budget {
         self.frames = 0;
     }
 
+    /// A frame's worth of outstanding bytes is an early signal to compress
+    /// harder. Allow two further frames of jitter before refusing input.
+    pub fn under_pressure(&self, now: Instant) -> bool {
+        self.due > now + self.period
+    }
+
     pub fn blocked(&self, now: Instant) -> bool {
-        // Absorb bounded sample-size jitter without sacrificing an entire
-        // refresh on a healthy LAN. This is not a recurring rate allowance.
-        let tolerance = if self.target >= 20_000_000 {
-            self.period * 3
-        } else {
-            self.period
-        };
-        self.due > now + tolerance
+        self.due > now + (self.period * 3).min(Duration::from_millis(50)).max(self.period)
     }
 
     pub fn record(&mut self, now: Instant, frame: &EncodedVideoFrame) -> Option<u64> {
@@ -117,7 +116,7 @@ impl Budget {
                 self.credit -= paid;
                 self.due = self.due.max(now) + (cost - paid);
                 if let Some(normalized) = self.observe_bytes(now, bytes) {
-                    quality.observe_sample(normalized, ctrl.media.load(Ordering::Acquire));
+                    quality.observe(normalized);
                 }
                 self.last_charge = now;
                 return StreamPipelineEvent::Frame(frame);
@@ -139,7 +138,7 @@ impl Budget {
             }
         }
         if let Some(normalized) = self.record(now, &frame) {
-            quality.observe_sample(normalized, ctrl.media.load(Ordering::Acquire));
+            quality.observe(normalized);
         }
         StreamPipelineEvent::Frame(frame)
     }
@@ -155,7 +154,7 @@ impl Budget {
     // The normalized rate deliberately excludes IDRs and skipped captures.
     // Actual bytes per encoded sample expose a driver ignoring SetValue even
     // when the input gate is already reducing FPS to meet the network budget.
-    fn charge(&mut self, now: Instant, bytes: usize) -> Option<u64> {
+    pub(super) fn charge(&mut self, now: Instant, bytes: usize) -> Option<u64> {
         // At 2 Mbps a single 278 KB software P frame costs >1 s.
         // Do not silently forgive debt after 500 ms.
         self.charge_bytes(now, bytes);
@@ -165,7 +164,10 @@ impl Budget {
     fn observe_bytes(&mut self, now: Instant, bytes: usize) -> Option<u64> {
         self.bytes += bytes as u64;
         self.frames += 1;
-        if self.frames < 4 || now.duration_since(self.since) < Duration::from_millis(500) {
+        // Shorten the feedback window when the next slot is already in debt.
+        // Keep normal recovery probes on their slower half-second clock.
+        let urgent = self.due > now + self.period * 2;
+        if self.frames < 4 || (!urgent && now.duration_since(self.since) < Duration::from_millis(500)) {
             return None;
         }
         let rate = (self.bytes as f64 * 8. / self.frames as f64 / self.period.as_secs_f64()) as u64;
@@ -203,7 +205,8 @@ mod tests {
                 b.stream_event(now, frame, &ctrl, &mut q),
                 StreamPipelineEvent::Frame(_)
             ));
-            assert!(b.blocked(now));
+            assert!(b.under_pressure(now));
+            assert!(!b.blocked(now));
             assert!(!b.blocked(now + Duration::from_millis(2)));
             assert_eq!(q.should_reopen(now), i == 7);
         }
@@ -245,7 +248,8 @@ mod tests {
         assert_eq!(b.due, due);
         b.stream_event(t, frame(142_500, true), &ctrl, &mut q);
         assert_eq!(b.due, due + Duration::from_millis(100));
-        assert!(b.blocked(t + Duration::from_millis(90)));
+        assert!(b.blocked(t + Duration::from_millis(59)));
+        assert!(!b.blocked(t + Duration::from_millis(60)));
         assert!(!b.blocked(t + Duration::from_millis(100)));
         assert_eq!(b.frames, 0);
         // Media deltas still pass through unchanged, including large samples.
@@ -253,7 +257,8 @@ mod tests {
             b.stream_event(t, frame(618_171, false), &ctrl, &mut q),
             StreamPipelineEvent::Frame(_)
         ));
-        assert!(b.blocked(t + Duration::from_millis(500)));
+        assert!(b.blocked(t + Duration::from_millis(490)));
+        assert!(b.under_pressure(t + Duration::from_millis(500)));
 
         ctrl.game_delta_limit.store(284_984, Ordering::Release);
         let mut b = Budget::new(t, 60, 11_400_000);
@@ -270,7 +275,8 @@ mod tests {
             b.stream_event(t, frame(284_984, false), &ctrl, &mut q),
             StreamPipelineEvent::Frame(_)
         ));
-        assert!(b.blocked(t + Duration::from_millis(480)));
+        assert!(b.blocked(t + Duration::from_millis(449)));
+        assert!(b.under_pressure(t + Duration::from_millis(480)));
         assert_eq!(b.frames, 1);
     }
 
@@ -285,7 +291,8 @@ mod tests {
         budget.change(t, 45_000_000);
         assert!(!budget.blocked(t + Duration::from_millis(24)));
         budget.change(t, 2_000_000);
-        assert!(budget.blocked(t + Duration::from_millis(480)));
+        assert!(budget.blocked(t + Duration::from_millis(463)));
+        assert!(budget.under_pressure(t + Duration::from_millis(480)));
     }
 
     #[test]
@@ -316,7 +323,7 @@ mod tests {
         let t = Instant::now();
         let mut b = Budget::new(t, 60, 12_000_000);
         b.charge_bytes(t, 450_000);
-        assert!(b.blocked(t + Duration::from_millis(280)));
+        assert!(b.blocked(t + Duration::from_millis(240)));
         assert!(!b.blocked(t + Duration::from_millis(300)));
         for i in 1..=3 {
             assert_eq!(
@@ -334,7 +341,7 @@ mod tests {
         let mut b = Budget::new(t, 60, 12_000_000);
         b.charge_bytes(t, 150_000);
         b.set_fps(t, 120);
-        assert!(b.blocked(t + Duration::from_millis(80)));
+        assert!(b.blocked(t + Duration::from_millis(70)));
         assert!(!b.blocked(t + Duration::from_millis(100)));
         let mut rate = None;
         for i in 0..70 {
