@@ -2706,6 +2706,11 @@ impl AppController {
                 }
                 self.sync_native_control_hooks();
             }
+            HostClientEvent::PairApprovalNeeded(id) => {
+                if self.pair_generation == id && self.pairing_in_progress {
+                    self.pairing_status = Some(Ok(tr::approve_on_host().into()));
+                }
+            }
             HostClientEvent::PairWaiting(id, tag) => {
                 if self.pair_generation == id && self.pairing_in_progress {
                     self.pairing_status = Some(Ok(tr::compare_tag(&tag)));
@@ -2751,6 +2756,7 @@ impl AppController {
                 }
                 Some("pairing_cancelled") => tr::request_cancelled(),
                 Some("pairing_busy") => tr::pairing_busy(),
+                Some("pairing_device_limit") => tr::pairing_device_limit(),
                 Some("pairing_save_failed") => tr::pairing_save_failed(),
                 Some("pairing_code_invalid_or_expired") => tr::pairing_code_invalid(),
                 Some(text) => text,

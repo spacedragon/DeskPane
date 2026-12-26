@@ -11,15 +11,16 @@
 
 .EXAMPLE
     .\start-host-elevated.ps1
-    Launches deskpane-host.exe serve --listen 0.0.0.0:39450 --open-pairing as Administrator.
+    Launches the Host as Administrator. Type pair in its console to issue a code.
 
 .EXAMPLE
-    .\start-host-elevated.ps1 -Listen 0.0.0.0:39450 -NoOpenPairing
-    Launches elevated without opening a pairing window on startup.
+    .\start-host-elevated.ps1 -OpenPairing
+    Launches elevated and issues a one-time pairing code. Keep the console private.
 
 .EXAMPLE
     .\start-host-elevated.ps1 -InstallTask
-    Registers a highest-privilege Scheduled Task "DeskPaneHost" (run from an Admin PowerShell).
+    Registers "DeskPaneHost" from an Admin PowerShell without issuing codes at logon.
+    Avoid combining -InstallTask with -OpenPairing, which would issue a code at every logon.
 
 .EXAMPLE
     .\start-host-elevated.ps1 -RunTask
@@ -38,7 +39,8 @@ param(
     [switch]$RunTask,
     [switch]$UninstallTask,
     [string]$TaskName = "DeskPaneHost",
-    [string[]]$ExtraArgs = @()
+    [string[]]$ExtraArgs = @(),
+    [switch]$OpenPairing
 )
 
 $ErrorActionPreference = 'Stop'
@@ -118,7 +120,7 @@ if (-not [string]::IsNullOrWhiteSpace($StateDir)) {
 $serveArgs.Add("serve")
 $serveArgs.Add("--listen")
 $serveArgs.Add($Listen)
-if (-not $NoOpenPairing) {
+if ($OpenPairing -and -not $NoOpenPairing) {
     $serveArgs.Add("--open-pairing")
 }
 foreach ($arg in $ExtraArgs) {

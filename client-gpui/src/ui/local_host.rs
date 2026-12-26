@@ -24,7 +24,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-#[cfg(not(target_os = "linux"))]
 use crate::bridge::NativeBridge;
 use crate::model::display_driver::{self, Helper, Job};
 use crate::model::local_host::{HostOwner, Incoming, RoleRouter};
@@ -361,7 +360,7 @@ impl LocalHostPanel {
         // Ending a session must work even while a UAC prompt is open.
         let urgent = matches!(&action, Action::Disconnect(_) | Action::TurnOff)
             || matches!(&action, Action::Request(make, id)
-            if matches!(make(id.clone()), Request::Disconnect {} | Request::Deny { .. }));
+            if matches!(make(id.clone()), Request::Disconnect {} | Request::CancelCode {} | Request::Deny { .. }));
         if self.busy && !urgent {
             return;
         }
@@ -412,17 +411,16 @@ impl LocalHostPanel {
             .on_click(cx.listener(move |this, _, _, cx| click(this, cx)))
     }
 
-    fn copy_button(&self, id: &'static str, label: &'static str, text: String) -> Button {
-        Button::new(id)
-            .label(label)
-            .outline()
-            .small()
-            .on_click(move |_, _, _cx| {
-                #[cfg(target_os = "linux")]
-                _cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                #[cfg(not(target_os = "linux"))]
-                NativeBridge::local_clipboard_write_string(&text);
-            })
+    fn copy_pairing(&mut self, cx: &mut Context<Self>) {
+        let result = self.snapshot().copy_pairing_info(|text| {
+            #[cfg(windows)]
+            if !crate::platform::local_host::mock() {
+                return deskpane_host::desktop::windows::copy_pairing_text(&text).map_err(|_| ());
+            }
+            NativeBridge::local_clipboard_write_string(&text).then_some(()).ok_or(())
+        });
+        self.error = result.err().map(String::from);
+        cx.notify();
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -811,20 +809,23 @@ impl LocalHostPanel {
     }
 
     fn render_pairing(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {
-        let lines = [
-            s.code.clone(),
-            s.addresses.lan.clone(),
-            s.addresses.ticket.clone(),
-            Some(format!("SHA256 {}", s.fingerprint)),
-        ];
-        let everything = lines.into_iter().flatten().collect::<Vec<_>>().join("\r\n");
-        let generate = if s.code.is_some() {
+        let generate = if s.seconds > 0 {
             tr::generate_again()
         } else {
             tr::generate_code()
         };
         card(tr::pair_new_device())
-            .child(muted(tr::pairing_is_trust()))
+            .child(muted(
+                if matches!(self.status.owner, HostOwner::Service(_)) {
+                    tr::service_code_warning()
+                } else {
+                    tr::pairing_is_trust()
+                },
+            ))
+            .child(muted(tr::code_secret()))
+            .when(matches!(self.status.owner, HostOwner::Service(_)) && s.devices.len() >= deskpane_host::local::MAX_DEVICES, |card| {
+                card.child(muted(tr::pairing_device_limit()))
+            })
             .child(match &s.code {
                 Some(code) => div()
                     .flex()
@@ -841,7 +842,8 @@ impl LocalHostPanel {
                             .child(code.clone()),
                     )
                     .child(muted(tr::expires_in(s.seconds / 60, s.seconds % 60))),
-                None => muted(tr::pair_hint()),
+                None if s.seconds > 0 => muted(format!("{} · {}", tr::code_still_valid(), tr::expires_in(s.seconds / 60, s.seconds % 60))),
+                None => muted(s.retry_seconds.map(tr::code_retry).unwrap_or_else(|| tr::pair_hint().into())),
             })
             .child(
                 div()
@@ -852,16 +854,25 @@ impl LocalHostPanel {
                         self.button("local-generate", generate, cx, |this, cx| {
                             this.run(Action::plain(|_| Request::Generate {}), cx)
                         })
-                        .disabled(!s.enabled || self.busy),
+                        .disabled(!s.enabled || self.busy || s.retry_seconds.is_some()),
                     )
                     .when(s.code.is_some(), |row| {
-                        row.child(self.copy_button("local-copy", tr::copy_pairing_info(), everything))
+                        row.child(self.button("local-copy", tr::copy_pairing_info(), cx, Self::copy_pairing))
+                    })
+                    .when(s.seconds > 0, |row| {
+                        row.child(self.button("local-cancel-code", tr::cancel_code(), cx, |this, cx| {
+                            this.run(Action::plain(|_| Request::CancelCode {}), cx)
+                        }))
                     })
                     .children(
                         s.addresses
                             .ticket
                             .clone()
-                            .map(|t| self.copy_button("local-copy-ticket", tr::copy_ticket(), t)),
+                            .map(|t| self.button("local-copy-ticket", tr::copy_ticket(), cx, move |this, cx| {
+                                this.error = (!NativeBridge::local_clipboard_write_string(&t))
+                                    .then(|| tr::copy_failed().into());
+                                cx.notify();
+                            })),
                     ),
             )
             .children(s.addresses.lan.clone().map(|lan| row(tr::lan_address(), lan)))
@@ -1322,16 +1333,16 @@ impl LocalHostPanel {
             return None;
         }
         let s = this.snapshot();
-        if incoming == Incoming::Idle {
-            // A pending request expires. Show it wherever the user is.
-            let (_, name) = s.pending.clone()?;
-            return Some(
-                banner(
-                    tokens::WARNING,
-                    tr::pairing_banner(&name),
-                )
-                .into_any_element(),
-            );
+        let (paired, visitor) = pairing_banners(&s, incoming);
+        if !visitor && paired.is_none() && s.pending.is_none() {
+            return None;
+        }
+        let notices = div().flex().flex_col().flex_shrink_0()
+            .children(paired.map(|text| banner(tokens::SUCCESS, text)));
+        if !visitor {
+            return Some(notices.children(s.pending.as_ref().map(|(_, name)| {
+                banner(tokens::WARNING, tr::pairing_banner(name))
+            })).into_any_element());
         }
         let name = s.controller.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| tr::paired_device().into());
         let text = match incoming {
@@ -1345,25 +1356,23 @@ impl LocalHostPanel {
         };
         let (show, stop) = (panel.clone(), panel.clone());
         let disconnect = Self::disconnect_action(&s);
-        Some(
-            banner(tokens::PRIMARY, text)
-                .when(incoming >= Incoming::Viewing, |bar| {
-                    bar.child(Button::new("banner-show").label(tr::show()).xsmall().on_click(
-                        move |_, _, cx| show.update(cx, |this, cx| this.show_visitor(cx)),
-                    ))
-                })
-                .child(
-                    Self::disconnect_button("banner-disconnect", &disconnect)
-                        .label(tr::disconnect())
-                        .xsmall()
-                        .on_click(move |_, _, cx| {
-                            if let Some(action) = disconnect.clone() {
-                                stop.update(cx, |this, cx| this.run(action, cx));
-                            }
-                        }),
-                )
-                .into_any_element(),
-        )
+        let visit = banner(tokens::PRIMARY, text)
+            .when(incoming >= Incoming::Viewing, |bar| {
+                bar.child(Button::new("banner-show").label(tr::show()).xsmall().on_click(
+                    move |_, _, cx| show.update(cx, |this, cx| this.show_visitor(cx)),
+                ))
+            })
+            .child(
+                Self::disconnect_button("banner-disconnect", &disconnect)
+                    .label(tr::disconnect())
+                    .xsmall()
+                    .on_click(move |_, _, cx| {
+                        if let Some(action) = disconnect.clone() {
+                            stop.update(cx, |this, cx| this.run(action, cx));
+                        }
+                    }),
+            );
+        Some(notices.child(visit).into_any_element())
     }
 
     fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1447,6 +1456,13 @@ impl Render for LocalHostPanel {
             .flex_col()
             .text_size(px(14.0))
             .text_color(rgb(tokens::FG))
+            .when(self.covers_client(), |view| {
+                view.children(
+                    self.snapshot()
+                        .paired
+                        .map(|name| banner(tokens::SUCCESS, tr::paired_with(name))),
+                )
+            })
             .child(page)
             .children(self.render_confirm(cx))
     }
@@ -1492,6 +1508,12 @@ fn row(name: &'static str, value: impl Into<SharedString>) -> Div {
         .child(div().truncate().child(value.into()))
 }
 
+fn pairing_banners(s: &Snapshot, incoming: Incoming) -> (Option<String>, bool) {
+    let receipt = s.paired.as_ref().map(tr::paired_with);
+    let visitor = incoming != Incoming::Idle;
+    (receipt, visitor)
+}
+
 fn banner(color: u32, text: String) -> Div {
     div()
         .h(px(36.0))
@@ -1514,6 +1536,22 @@ mod tests {
     use gpui_kit::{
         Context, IntoElement, Modifiers, MouseButton, Render, TestAppContext, Window, point, px,
     };
+
+    #[test]
+    fn pairing_receipt_keeps_the_visitor_and_disconnect_button() {
+        use super::{Incoming, Snapshot, pairing_banners};
+        let s = Snapshot { paired: Some("new visitor".into()), ..Default::default() };
+        for incoming in [Incoming::Controlled, Incoming::Viewing, Incoming::Terminals] {
+            let (receipt, visitor) = pairing_banners(&s, incoming);
+            assert!(receipt.is_some() && visitor);
+        }
+    }
+
+    #[test]
+    fn pairing_wait_hint_does_not_assume_the_host_needs_approval() {
+        assert!(super::tr::approve_on_host().starts_with("If "));
+        assert!(!super::tr::service_detail().contains("approve new devices"));
+    }
 
     #[test]
     fn retrying_a_revocation_only_requests_revocation() {

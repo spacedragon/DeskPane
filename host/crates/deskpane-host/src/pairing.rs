@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -14,6 +15,77 @@ pub struct PairingInfo {
     pub expires_in_secs: u64,
 }
 
+pub const CODE_TTL: Duration = Duration::from_secs(300);
+
+/// Shared by TLS and iroh. Only a local action opens a window. Neither
+/// regeneration nor changing peer identities resets the failure budget.
+#[derive(Default)]
+pub(crate) struct PairingCodes {
+    pub active: Option<ActivePairingWindow>,
+    last: Option<String>,
+    failures: VecDeque<Instant>,
+}
+
+impl PairingCodes {
+    fn prune_failures(&mut self, now: Instant) {
+        self.failures
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+    }
+
+    pub fn retry_seconds(&self) -> u64 {
+        if self.failures.len() < 10 {
+            return 0;
+        }
+        let left = Duration::from_secs(60).saturating_sub(self.failures[0].elapsed());
+        left.as_secs() + u64::from(left.subsec_nanos() > 0)
+    }
+
+    pub fn open(&mut self, code: Option<String>, ttl: Duration) -> Option<String> {
+        self.prune_failures(Instant::now());
+        if self.failures.len() >= 10 {
+            return None;
+        }
+        let window = match code {
+            Some(code) => ActivePairingWindow::new(code, ttl),
+            None => loop {
+                let next = ActivePairingWindow::generate(ttl);
+                if Some(&next.code) != self.last.as_ref() {
+                    break next;
+                }
+            },
+        };
+        self.last = Some(window.code.clone());
+        self.active = Some(window);
+        self.last.clone()
+    }
+
+    pub fn redeem(&mut self, code: &str, full: bool) -> Result<(), &'static str> {
+        const INVALID: &str = "pairing_code_invalid_or_expired";
+        let Some(mut window) = self.active.take() else {
+            return Err(INVALID);
+        };
+        if window.is_valid(code) {
+            // Disclose capacity only after verification. Keep the original
+            // deadline and remaining guesses while the Host frees a slot.
+            if full {
+                self.active = Some(window);
+                return Err("pairing_device_limit");
+            }
+            return Ok(());
+        }
+        if window.remaining_secs() > 0 {
+            let now = Instant::now();
+            self.prune_failures(now);
+            self.failures.push_back(now);
+            window.attempts_left -= 1;
+            if window.attempts_left > 0 && self.failures.len() < 10 {
+                self.active = Some(window);
+            }
+        }
+        Err(INVALID)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ActivePairingWindow {
     pub code: String,
@@ -25,7 +97,7 @@ impl ActivePairingWindow {
     pub fn new(code: String, ttl: Duration) -> Self {
         Self {
             code,
-            expires_at: Instant::now() + ttl,
+            expires_at: Instant::now() + ttl.min(CODE_TTL),
             attempts_left: 5,
         }
     }
@@ -39,14 +111,13 @@ impl ActivePairingWindow {
     pub fn is_valid(&self, candidate: &str) -> bool {
         candidate.len() == 6
             && candidate.bytes().all(|b| b.is_ascii_digit())
-            && Instant::now() <= self.expires_at
+            && Instant::now() < self.expires_at
             && constant_time_eq(self.code.as_bytes(), candidate.as_bytes())
     }
 
     pub fn remaining_secs(&self) -> u64 {
-        self.expires_at
-            .saturating_duration_since(Instant::now())
-            .as_secs()
+        let left = self.expires_at.saturating_duration_since(Instant::now());
+        left.as_secs() + u64::from(left.subsec_nanos() > 0)
     }
 }
 

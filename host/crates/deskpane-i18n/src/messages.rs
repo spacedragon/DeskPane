@@ -908,6 +908,10 @@ message!(pairing_busy,
     "The Host is busy, already trusts this device, or received too many requests. Check its device list and try again later",
     "主机忙、已信任此设备或申请过于频繁，请先检查设备列表，稍后再试",
     "主機忙碌中、已信任此裝置或要求過於頻繁，請先檢查裝置清單，稍後再試");
+message!(pairing_device_limit,
+    "32 devices paired. Revoke one on the Host and retry.",
+    "已配对 32 台，请先在主机上撤销一台再重试。",
+    "已配對 32 部，請先在主機上撤銷一部再重試。");
 message!(pairing_save_failed,
     "The Host could not save the pairing. Check the Host and try again",
     "主机未能保存配对，请检查主机状态后重试",
@@ -1057,9 +1061,9 @@ message!(unsupported_detail,
     "此系统还没有画面采集和输入支持，只能控制其他设备。",
     "此系統尚不支援畫面擷取和輸入，只能控制其他裝置。");
 message!(service_detail,
-    "System service · Starts with Windows · Windows asks an administrator to approve new devices",
-    "系统服务 · 开机自启 · 配对新设备时由 Windows 请求管理员确认",
-    "系統服務 · 開機自動啟動 · 配對新裝置時由 Windows 要求系統管理員確認");
+    "Starts with Windows · An administrator creates codes or approves nearby requests",
+    "开机自启 · 由管理员取码或批准附近请求",
+    "開機自動啟動 · 由管理員取碼或核准附近要求");
 message!(foreground_detail,
     "Runs with your user rights · Cannot operate administrator windows, the lock screen or the sign-in screen · Stops when you quit",
     "以当前用户权限运行 · 不能操作管理员窗口、锁屏和登录界面 · 退出应用即停止",
@@ -1128,6 +1132,38 @@ message!(expires_in(minutes: Display, seconds: Display),
     "Expires in {minutes}:{seconds:02}",
     "{minutes}:{seconds:02} 后失效",
     "{minutes}:{seconds:02} 後失效");
+message!(paired_with(name: Display),
+    "Paired with {name}",
+    "已与 {name} 配对",
+    "已與 {name} 配對");
+message!(service_code_warning,
+    "Once paired, this device can control the entire computer, including the lock screen and administrator windows.",
+    "配对后，对方可控制整台电脑，包括锁屏和管理员窗口。",
+    "配對後，對方可控制整台電腦，包括鎖定畫面和系統管理員視窗。");
+message!(code_secret,
+    "Anyone with this code can pair. Keep it private.",
+    "拿到配对码即可配对，请勿泄露。",
+    "取得配對碼即可配對，請勿外洩。");
+message!(code_unavailable,
+    "Cannot create a code. Check remote access and try again in a minute.",
+    "无法生成配对码。请检查本机被控开关，一分钟后重试。",
+    "無法產生配對碼。請檢查本機被控開關，一分鐘後重試。");
+message!(approve_on_host,
+    "If the Host shows a request, approve it there",
+    "如果主机弹出请求，请在主机上批准",
+    "如果主機顯示要求，請在主機上核准");
+message!(code_retry(seconds: Display),
+    "Too many attempts. Retry in {seconds}s",
+    "尝试过多，{seconds} 秒后重试",
+    "嘗試過多，{seconds} 秒後重試");
+message!(code_still_valid,
+    "Pairing code still valid",
+    "配对码仍有效",
+    "配對碼仍有效");
+message!(cancel_code,
+    "Invalidate code",
+    "作废配对码",
+    "作廢配對碼");
 message!(pair_hint,
     "Create a one-time pairing code, or choose this computer in the LAN list of the other device and approve it here.",
     "生成一次性配对码，或在另一台设备的局域网列表中选择本机后在此批准。",
@@ -1429,9 +1465,9 @@ message!(search_devices,
     "搜索设备",
     "搜尋裝置");
 message!(paste_ticket,
-    "Paste the Host connection code",
-    "粘贴主机的连接码",
-    "貼上主機的連線碼");
+    "Paste connection code or pairing info",
+    "粘贴连接码或配对信息",
+    "貼上連線碼或配對資訊");
 message!(address_hint,
     "e.g. 192.168.1.20 or 100.64.0.20",
     "例如 192.168.1.20 或 100.64.0.20",
@@ -2457,9 +2493,9 @@ message!(not_enabled,
     "未启用",
     "未啟用");
 message!(share_securely,
-    "Share pairing details privately. Verify before approving.",
-    "请通过可信渠道分享配对信息，核对后再批准。",
-    "請透過可信任的管道分享配對資訊，核對後再核准。");
+    "Share pairing details only through a trusted channel.",
+    "请仅通过可信渠道分享配对信息。",
+    "請僅透過可信任的管道分享配對資訊。");
 message!(windows_service,
     "Windows service",
     "Windows 服务",

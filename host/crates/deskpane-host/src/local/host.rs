@@ -79,7 +79,7 @@ pub async fn start_iroh(runtime: &Arc<HostRuntime>, port: u16) -> Option<IrohSer
     }
 }
 
-pub(super) fn label(name: &str) -> String {
+pub(crate) fn label(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(48)
@@ -204,14 +204,15 @@ impl LocalHost {
         }
         let mut pending = self.pending.lock().await;
         expire(&mut pending, Instant::now());
-        let tray = matches!(req, Request::TrayStatus {});
+        let panel = matches!(req, Request::PanelStatus {} | Request::CodeStatus {});
+        let tray = panel || matches!(req, Request::TrayStatus {});
+        let show_code = !pipe || matches!(req, Request::Generate {} | Request::CodeStatus {});
         match req {
             Request::Disconnect {} | Request::DisconnectDesktop { .. } => (),
             Request::Pause {} => {
                 // Cancel first, including stalled sends and in-flight pairing.
                 gate.send_replace(false);
                 clear(&mut pending, Decision::Cancelled);
-                *rt.active_pairing.lock().await = None;
                 rt.set_control_enabled(false)
                     .await
                     .map_err(io::Error::other)?;
@@ -223,9 +224,16 @@ impl LocalHost {
                 gate.send_replace(true);
             }
             Request::Generate {} if *gate.borrow() => {
-                clear(&mut pending, Decision::Cancelled);
-                rt.start_pairing_window(None, Duration::from_secs(300))
-                    .await;
+                if !rt
+                    .start_pairing_window(None, crate::pairing::CODE_TTL)
+                    .await
+                    .is_empty()
+                {
+                    clear(&mut pending, Decision::Cancelled);
+                }
+            }
+            Request::CancelCode {} => {
+                rt.pairing_codes.lock().unwrap().active = None;
             }
             Request::Review { id } => {
                 pending
@@ -261,10 +269,15 @@ impl LocalHost {
                 rt.clone().set_up_system_sharing().await.map_err(io::Error::other)?
             }
             #[cfg(target_os = "linux")]
-            Request::RevokeSharing {} => {
-                rt.clone().change_sharing(false).await.map_err(io::Error::other)?
-            }
-            Request::Status {} | Request::TrayStatus {} => (),
+            Request::RevokeSharing {} => rt
+                .clone()
+                .change_sharing(false)
+                .await
+                .map_err(io::Error::other)?,
+            Request::Status {}
+            | Request::TrayStatus {}
+            | Request::PanelStatus {}
+            | Request::CodeStatus {} => (),
             _ => return Err(denied()),
         }
         let (active, elapsed, viewing, desktop) = {
@@ -293,8 +306,11 @@ impl LocalHost {
             let devices = devices_from_state(&st, pipe);
             (label(&st.host_name), controller, devices)
         };
-        let pairing = rt.active_pairing.lock().await;
-        let win = pairing.as_ref().filter(|w| w.remaining_secs() > 0);
+        let pairing = rt.pairing_codes.lock().unwrap();
+        let win = pairing
+            .active
+            .as_ref()
+            .filter(|w| (panel || show_code) && w.remaining_secs() > 0);
         let (addresses, iroh) = self.current_addresses();
         Ok(Snapshot {
             elapsed,
@@ -309,7 +325,14 @@ impl LocalHost {
             fingerprint: self.fingerprint.clone(),
             addresses,
             iroh,
-            code: win.map(|w| w.code.clone()),
+            paired: rt
+                .last_pair
+                .borrow()
+                .as_ref()
+                .filter(|(at, _)| panel && at.elapsed() < Duration::from_secs(5))
+                .map(|(_, name)| name.clone()),
+            code: win.filter(|_| show_code).map(|w| w.code.clone()),
+            retry_seconds: (panel || show_code).then(|| pairing.retry_seconds()).filter(|n| *n > 0),
             seconds: win.map_or(0, |w| w.remaining_secs()),
             approval_seconds: pending.as_ref().map_or(0, |p| {
                 p.until
@@ -393,6 +416,305 @@ impl LocalHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn managed(dir: &Path) -> LocalHost {
+        let store = HostStore::new(dir).unwrap();
+        let state = store.load_state().unwrap();
+        let desktop = Arc::new(crate::desktop::mock::MockDesktopBackend::default());
+        let mut rt = HostRuntime::new(store, state, desktop, false, None);
+        rt.system_service = true;
+        rt.service_gate = Some(watch::channel(true).0);
+        rt.service_clipboard = Some(crate::service_clipboard::ServiceClipboard::new(
+            true,
+            || true,
+        ));
+        LocalHost::new(Arc::new(rt), String::new(), None, || None)
+    }
+
+    #[tokio::test]
+    async fn service_code_is_never_echoed_to_the_console_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        for req in [
+            Request::Status {},
+            Request::TrayStatus {},
+            Request::PanelStatus {},
+            Request::Disconnect {},
+        ] {
+            assert!(host.apply(req).await.unwrap().code.is_none());
+        }
+        assert_eq!(
+            host.apply(Request::CodeStatus {})
+                .await
+                .unwrap()
+                .code
+                .as_ref(),
+            Some(&code)
+        );
+        let foreground = host.apply_request(Request::Status {}, false).await.unwrap();
+        assert_eq!(foreground.code, Some(code));
+    }
+
+    async fn submit(host: &LocalHost, id: &str, code: &str) -> bool {
+        response(host, id, code).await.approved
+    }
+
+    async fn response(host: &LocalHost, id: &str, code: &str) -> deskpane_protocol::PairResponse {
+        use deskpane_protocol::{
+            read_message, write_message, MessageBody, PairRequest, WireMessage,
+        };
+        let (mut client, server) = tokio::io::duplex(4096);
+        write_message(
+            &mut client,
+            &WireMessage::v1(MessageBody::PairRequest(PairRequest {
+                client_id: id.into(),
+                client_name: "Visitor".into(),
+                pairing_code: code.into(),
+            })),
+        )
+        .await
+        .unwrap();
+        crate::session::handle_peer(server, host.runtime.clone(), None, None).await;
+        let MessageBody::PairResponse(reply) =
+            read_message(&mut client).await.unwrap().unwrap().body
+        else {
+            panic!("missing pairing response")
+        };
+        assert_eq!(reply.approved, reply.auth_token.is_some());
+        reply
+    }
+
+    #[tokio::test]
+    async fn pairing_foreground_rejects_unaddressable_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = managed(dir.path());
+        Arc::get_mut(&mut host.runtime).unwrap().system_service = false;
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        assert!(!submit(&host, "prefix suffix", &code).await);
+        assert!(host.apply(Request::PanelStatus {}).await.unwrap().devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairing_panel_can_cancel_a_hidden_code_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        let panel = host.apply(Request::PanelStatus {}).await.unwrap();
+        assert!(panel.code.is_none() && (1..=300).contains(&panel.seconds));
+        let cancel: Request = serde_json::from_str(r#"{"action":"CancelCode"}"#).unwrap();
+        assert_eq!(cancel.channel(), super::super::Channel::Operator);
+        let result = host.apply(cancel).await.unwrap();
+        assert!(result.code.is_none() && result.seconds == 0);
+        assert!(!submit(&host, "visitor", &code).await);
+    }
+
+    #[tokio::test]
+    async fn one_code_pairs_exactly_one_visitor_without_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        let (a, b) = tokio::join!(submit(&host, "a", &code), submit(&host, "b", &code));
+        assert_ne!(a, b);
+        let status = host.apply(Request::CodeStatus {}).await.unwrap();
+        assert!(status.pending.is_none() && status.code.is_none());
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.paired.as_deref(), Some("Visitor"));
+        assert!(host
+            .apply(Request::Status {})
+            .await
+            .unwrap()
+            .paired
+            .is_none());
+        let id = status.devices[0].id.clone();
+        assert_eq!(id, if a { "a" } else { "b" });
+        assert!(host
+            .apply(Request::Revoke { id })
+            .await
+            .unwrap()
+            .devices
+            .is_empty());
+        assert!(!submit(&host, "c", &code).await);
+    }
+
+    #[tokio::test]
+    async fn service_never_grants_access_that_cannot_be_revoked_from_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        assert!(!submit(&host, "bad/id", &code).await);
+        assert!(!submit(&host, "a", &code).await);
+    }
+
+    async fn full_service(dir: &Path) -> LocalHost {
+        let host = managed(dir);
+        for n in 0..MAX_DEVICES {
+            let code = host
+                .apply(Request::Generate {})
+                .await
+                .unwrap()
+                .code
+                .unwrap();
+            assert!(submit(&host, &format!("visitor-{n}"), &code).await);
+        }
+        host
+    }
+
+    #[tokio::test]
+    async fn full_service_hides_tls_registration_and_counts_all_wrong_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = full_service(dir.path()).await;
+        let ids = ["visitor-0", "extra"];
+        let invalid = response(&host, ids[0], "000000").await;
+        assert_eq!(invalid.reason.as_deref(), Some("pairing_code_invalid_or_expired"));
+        assert_eq!(response(&host, ids[1], "000000").await, invalid);
+        for id in ids {
+            let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+            for n in 1..=5 {
+                assert_eq!(response(&host, id, "000000").await, invalid);
+                if n == 4 {
+                    // A valid submission at capacity cannot reset the budget.
+                    let full = response(&host, id, &code).await;
+                    assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
+                }
+                let status = host.apply(Request::CodeStatus {}).await.unwrap();
+                assert_eq!(status.code.is_some(), n < 5);
+            }
+            assert_eq!(response(&host, id, &code).await, invalid);
+        }
+        let cooldown = host.apply(Request::Generate {}).await.unwrap();
+        assert!(cooldown.retry_seconds.is_some() && cooldown.code.is_none());
+        for id in ids {
+            assert_eq!(response(&host, id, "000000").await, invalid);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_service_only_discloses_capacity_for_a_valid_code_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = full_service(dir.path()).await;
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        let full = response(&host, "extra", &code).await;
+        assert_eq!(full.reason.as_deref(), Some("pairing_device_limit"));
+        assert!(!full.approved);
+        assert_eq!(response(&host, "visitor-0", &code).await, full);
+        assert_eq!(host.apply(Request::CodeStatus {}).await.unwrap().code.as_ref(), Some(&code));
+        host.apply(Request::Revoke { id: "visitor-1".into() }).await.unwrap();
+        assert!(submit(&host, "extra", &code).await);
+        assert!(!submit(&host, "visitor-0", &code).await);
+        assert_eq!(
+            host.apply(Request::PanelStatus {})
+                .await
+                .unwrap()
+                .devices
+                .len(),
+            MAX_DEVICES
+        );
+    }
+
+    #[tokio::test]
+    async fn codes_expire_on_replacement_pause_timeout_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let rt = &host.runtime;
+        let code = rt
+            .start_pairing_window(None, Duration::from_secs(600))
+            .await;
+        assert!(host.apply(Request::CodeStatus {}).await.unwrap().seconds <= 300);
+        let next = rt
+            .start_pairing_window(None, Duration::from_secs(300))
+            .await;
+        assert!(!submit(&host, "a", &code).await);
+        rt.set_control_enabled(false).await.unwrap();
+        host.apply(Request::Resume {}).await.unwrap();
+        assert!(!submit(&host, "a", &next).await);
+        let expired = rt.start_pairing_window(None, Duration::ZERO).await;
+        assert!(!submit(&host, "a", &expired).await);
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        host.apply(Request::Pause {}).await.unwrap();
+        assert!(host.apply(Request::Generate {}).await.is_err());
+        host.apply(Request::Resume {}).await.unwrap();
+        assert!(!submit(&host, "a", &code).await);
+        let code = host
+            .apply(Request::Generate {})
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        drop(host);
+        assert!(!submit(&managed(dir.path()), "a", &code).await);
+    }
+
+    #[tokio::test]
+    async fn codes_allow_five_guesses_and_rate_limit_across_regenerations() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        for _ in 0..2 {
+            let code = host
+                .apply(Request::Generate {})
+                .await
+                .unwrap()
+                .code
+                .unwrap();
+            for n in 1..=5 {
+                assert!(!submit(&host, "a", "000000").await);
+                assert_eq!(
+                    host.apply(Request::CodeStatus {})
+                        .await
+                        .unwrap()
+                        .code
+                        .is_some(),
+                    n < 5
+                );
+            }
+            assert!(!submit(&host, "a", &code).await);
+        }
+        let (responder, mut rx) = tokio::sync::oneshot::channel();
+        *host.pending.lock().await = Some(Pending {
+            id: "nearby".into(),
+            request: PendingPairingApproval {
+                client_id: "peer".into(),
+                client_name: "peer".into(),
+                comparison: Some("ABCD EFFF".into()),
+                responder,
+            },
+            until: Instant::now() + Duration::from_secs(30),
+            displayed: true,
+        });
+        let attempt = host.apply(Request::Generate {}).await;
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        let snapshot = attempt.unwrap();
+        assert!(snapshot.code.is_none() && snapshot.pending.is_some());
+        let status = serde_json::to_value(snapshot).unwrap();
+        assert!((1..=60).contains(&status["retry_seconds"].as_u64().unwrap()));
+        assert!(serde_json::to_value(host.apply(Request::TrayStatus {}).await.unwrap())
+            .unwrap().get("retry_seconds").is_none());
+    }
+
     #[test]
     fn expiry_is_not_a_denial_or_a_grant() {
         for (displayed, expected) in [(false, Decision::Unavailable), (true, Decision::Expired)] {

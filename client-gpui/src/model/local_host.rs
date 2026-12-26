@@ -156,6 +156,7 @@ pub fn route(owner: HostOwner, request: &Request) -> Route {
         HostOwner::Application(true) => Route::Direct,
         HostOwner::Service(true) if request.channel() != Channel::Admin => Route::Direct,
         HostOwner::Service(true) => match request {
+            Request::Generate {} => Route::Elevate(deskpane_host::role::Role::Generate.argument()),
             Request::Approve { id } => Route::Elevate(format!("--review={id}")),
             Request::Resume {} => Route::Elevate("--resume".into()),
             _ => Route::Refuse,
@@ -287,8 +288,13 @@ mod tests {
     #[test]
     fn the_application_never_uses_administrator_rights_of_the_service() {
         let id = "client".to_string();
-        let grants = [Request::Approve { id: id.clone() }, Request::Resume {}];
+        let grants = [
+            Request::Approve { id: id.clone() },
+            Request::Resume {},
+            Request::Generate {},
+        ];
         let reductions = [
+            Request::CancelCode {},
             Request::Status {},
             Request::Disconnect {},
             Request::Pause {},

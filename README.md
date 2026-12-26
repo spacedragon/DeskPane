@@ -15,7 +15,7 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`)
 - `host/` — Rust workspace:
   - `crates/deskpane-protocol` — Wire messages, 4-byte length-prefixed framing, multi-monitor virtual desktop coordinate mapping, bounded prioritized outbound queue
-  - `crates/deskpane-host` — Host core and Windows user-session helper (TLS self-signed identity & SHA-256 fingerprint, one-time pairing & approval, device revocation, heartbeat & stuck-key release ledger, independent terminals, bidirectional clipboard coordinator, Win32 `SendInput` / `EnumDisplayMonitors` / `WM_CLIPBOARDUPDATE` backend + mock backend for cross-platform tests). Linux supports headless independent terminals and experimental opt-in KDE Wayland sharing. See [Linux Host](docs/linux-host.md).
+  - `crates/deskpane-host` — Host core and Windows user-session helper (TLS self-signed identity & SHA-256 fingerprint, one-time codes and nearby approval, device revocation, heartbeat & stuck-key release ledger, independent terminals, bidirectional clipboard coordinator, Win32 `SendInput` / `EnumDisplayMonitors` / `WM_CLIPBOARDUPDATE` backend + mock backend for cross-platform tests). Linux supports headless independent terminals and experimental opt-in KDE Wayland sharing. See [Linux Host](docs/linux-host.md).
 - `client-macos/` — Swift Package (`macOS 13+`):
   - `DeskPaneCore` — Protocol codec, `VideoSource` abstraction, AVFoundation UVC capture source (4K60 NV12 + hot-plug), synthetic NV12 test pattern source, viewport letterbox layout, `InputSessionController` (`⌘C`/`⌘V` mapping + focus/signal gating), `ClipboardSyncManager` (`NSPasteboard.changeCount` + echo suppression + sync-before-paste), and Network.framework TLS fingerprint-pinned `HostConnection`
   - `DeskPaneApp` — Native AppKit preview window (`AVSampleBufferDisplayLayer` zero-copy NV12 rendering, separate video/Host status indicators, pairing sheet, device & display pickers)
@@ -89,8 +89,10 @@ cd host
 cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450 --open-pairing
 ```
 
-Interactive console commands while serving:
-`ticket` | `pair` | `approve` | `deny` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
+Starting the Host without a subcommand behaves like `serve`. To issue a code, type `pair` in the console or pass `serve --open-pairing` explicitly. Keep console output private.
+
+Interactive console commands while serving
+`ticket` | `pair` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
 #### GPUI pairing over iroh or TLS
 
@@ -98,7 +100,7 @@ The Windows Host also runs an iroh listener by default. In DeskPane, click **+**
 
 For managed Windows Hosts on a directly connected private IPv4 LAN, selecting a discovered Host sends a pairing request. Compare the two groups of four hex digits on both devices. Only approve on Windows if they match and you intend to trust this device for remote control across users, including login and elevated desktops. The request expires after 30 seconds. Relay routes are excluded from this flow.
 
-For manual addresses and tickets, run `pair` on the Host, enter the six digits on the Mac and approve the request on the Host. The code is consumed on a match, even if approval is denied. Five wrong attempts close the window. Reopen it with `pair`. Existing TLS pairings stay valid and have separate device entries from iroh pairings.
+For manual addresses and tickets, run `pair` on the Host and enter the six digits on the client. No further approval is needed on updated Hosts. Prefer a trusted ticket or a pinned certificate. See [Pairing](docs/pairing.md) for the five-minute limit, security and older Hosts.
 
 Run `ticket` for fresh routes. Copy just the `ticket` value, never the ready JSON containing the pairing code. The ticket includes the public EndpointId and network addresses, which can reveal LAN addresses. For remote access check that `relay_url` is populated. The Host may still be joining a relay when it first prints the banner. The default QUIC UDP port follows the TCP listen port (normally 39450). An explicit `bind_port` in the Host configuration overrides it. Zero selects an ephemeral port. A conflict on the fixed UDP port also falls back to an ephemeral port. Permit UDP traffic on the intended private network.
 
@@ -179,7 +181,10 @@ open dist/legacy/DeskPane.app
 Terminal 1 (start Rust Host in mock desktop mode on localhost):
 ```bash
 cd host
-cargo run -p deskpane-host -- --mock-desktop serve --listen 127.0.0.1:39450 --open-pairing --pairing-code 482913 --auto-approve-pairing --print-ready-json
+STATE="$(mktemp -d)" || exit 1
+printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json" || exit 1
+cargo run -p deskpane-host -- --state-dir "$STATE" --mock-desktop serve \
+  --listen 127.0.0.1:39450 --pairing-code 482913 --print-ready-json
 ```
 
 Terminal 2 (pair, connect over TLS with SHA-256 certificate pinning, test ping/input/release/clipboard):

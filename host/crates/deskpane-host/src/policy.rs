@@ -286,6 +286,17 @@ impl HostRuntime {
             .collect()
     }
 
+    pub(crate) fn device_limit_reached(&self, state: &HostState, id: &str) -> bool {
+        if !self.system_service || state.paired_clients.len() < crate::local::MAX_DEVICES {
+            return false;
+        }
+        // matches_peer reserves this namespace for authenticated QUIC peers.
+        // Never look up a self-reported TLS ID to decide whether there is room.
+        !id.starts_with(deskpane_iroh::PREFIX)
+            || state.paired_clients.iter().filter(|c| c.client_id != id).count()
+                >= crate::local::MAX_DEVICES
+    }
+
     /// Saves a new pairing. One that replaces a saved credential needs the same
     /// lock as a revocation and removes the old portal consent first. If either
     /// fails, the old pairing stays as it was and pairing can be repeated.
@@ -303,6 +314,14 @@ impl HostRuntime {
         let revoked = self.unsaved_revocations(&id);
         let failure = std::cell::OnceCell::<String>::new();
         let saved = self.change_state(current, |latest| {
+            // Recheck under the store lock. A new service credential must
+            // always fit in the panel and have an ID the pipe can revoke.
+            if !latest.control_enabled {
+                return None;
+            }
+            if !crate::local::valid_device_id(&id) || self.device_limit_reached(latest, &id) {
+                return None;
+            }
             if let Some(old) = Credential::of(latest, &id).map(Withdrawal::Pairing) {
                 if only_new && !revoked.contains(&old) {
                     return None;
@@ -355,6 +374,7 @@ impl HostRuntime {
     /// state lock, so a connection authorized later never sees these commands.
     fn adopt(&self, current: &mut HostState, next: HostState) {
         if current.control_enabled && !next.control_enabled {
+            self.pairing_codes.lock().unwrap().active = None;
             self.revoke_text_control();
         }
         let mut terminal_access_changed = false;

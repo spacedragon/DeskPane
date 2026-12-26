@@ -237,7 +237,7 @@ fn a_temporary_host_is_found_paired_watched_reconnected_and_revoked() {
     };
     assert!(has_port(&address(&route), port));
 
-    // 2. Pair. Nothing is stored until the local user agrees.
+    // 2. Pair. Only nearby requests require a decision after submission.
     let transport = Arc::new(DeskPaneTransport(IrohTransport::new(
         dir.join("client.key"),
     )));
@@ -248,12 +248,14 @@ fn a_temporary_host_is_found_paired_watched_reconnected_and_revoked() {
         sequence: 0,
     };
     for (attempt, approve) in [(1, false), (2, true)] {
-        // A code is used up by the first answer.
-        let code = (!discovery).then(|| host.call(Request::Generate {}).code.unwrap());
+        let code = (!discovery).then(|| {
+            let code = host.call(Request::Generate {}).code.unwrap();
+            if approve { code } else { "000000".into() }
+        });
         visitor.pair(&route, &id, code, attempt);
-        let (request, name) = until("request", 15, || host.status().pending);
-        assert_eq!(name, "Visitor");
         if discovery {
+            let (request, name) = until("request", 15, || host.status().pending);
+            assert_eq!(name, "Visitor");
             // Both users compare the same characters.
             let tag = until("comparison", 10, || {
                 match visitor.events.try_recv().ok()? {
@@ -262,17 +264,18 @@ fn a_temporary_host_is_found_paired_watched_reconnected_and_revoked() {
                 }
             });
             assert_eq!(host.status().comparison, Some(tag));
+            assert!(host.status().devices.is_empty());
+            host.call(Request::Review {
+                id: request.clone(),
+            });
+            host.call(if approve {
+                Request::Approve { id: request }
+            } else {
+                Request::Deny { id: request }
+            });
         }
-        assert!(host.status().devices.is_empty());
-        host.call(Request::Review {
-            id: request.clone(),
-        });
-        host.call(if approve {
-            Request::Approve { id: request }
-        } else {
-            Request::Deny { id: request }
-        });
         let outcome = visitor.paired(attempt);
+        assert!(host.status().pending.is_none());
         assert_eq!(outcome.approved, approve, "{:?}", outcome.reason);
         assert_eq!(outcome.auth_token.is_some(), approve);
         if !approve {

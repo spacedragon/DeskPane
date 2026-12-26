@@ -258,7 +258,7 @@ async fn relay_only_ticket() {
 }
 
 #[tokio::test]
-async fn manual_denial_and_unauthenticated_messages_never_grant_access() {
+async fn invalid_codes_and_unauthenticated_messages_never_grant_access() {
     use deskpane_host::desktop::DesktopBackend;
     use deskpane_protocol::{ClipboardUpdate, InputEvent, InputEventMessage};
     let dir = tempfile::tempdir().unwrap();
@@ -283,21 +283,8 @@ async fn manual_denial_and_unauthenticated_messages_never_grant_access() {
     let code = runtime
         .start_pairing_window(None, Duration::from_secs(60))
         .await;
-    let request = roundtrip(&mac, &addr, pair(&mac, &code));
-    let (response, ()) = tokio::join!(request, async {
-        let pending = timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(pending.client_id, device_id(mac.id()));
-        assert!(runtime
-            .store
-            .load_state()
-            .unwrap()
-            .paired_clients
-            .is_empty());
-        pending.responder.send(deskpane_host::pairing::Decision::Deny).unwrap();
-    });
+    let response = roundtrip(&mac, &addr, pair(&mac, "000000")).await;
+    assert!(rx.try_recv().is_err());
     assert!(
         matches!(response, MessageBody::PairResponse(r) if !r.approved && r.auth_token.is_none())
     );
@@ -327,6 +314,11 @@ async fn manual_denial_and_unauthenticated_messages_never_grant_access() {
     }
     assert!(desktop.recorded_inputs().is_empty());
     assert_eq!(desktop.get_clipboard_text().unwrap(), None);
+    let response = roundtrip(&mac, &addr, pair(&mac, &code)).await;
+    assert!(
+        matches!(response, MessageBody::PairResponse(r) if r.approved && r.auth_token.is_some())
+    );
+    assert!(rx.try_recv().is_err());
     server.shutdown().await;
 }
 
