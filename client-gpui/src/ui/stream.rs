@@ -1592,4 +1592,42 @@ mod tests {
         stream.clear_source();
         assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
     }
+
+    #[test]
+    fn native_and_half_size_surfaces_share_clipping_and_pointer_coordinates() {
+        use crate::model::state::ScaleMode;
+        use crate::model::viewport::{PointF, RectF, SizeF, effective_video_rect, normalized_video_point};
+
+        let stream = Stream {
+            desktop_size: Some((3840, 2160)),
+            adaptive_encoding: true,
+            ..Default::default()
+        };
+        let canvas = SizeF { width: 1440., height: 900. };
+        for decoded in [(1920, 1080), (3840, 2160)] {
+            let (w, h) = stream.display_size(decoded);
+            for (mode, expected) in [
+                (ScaleMode::Original1to1, RectF { x: -1200., y: -630., width: 3840., height: 2160. }),
+                (ScaleMode::FitWindow, RectF { x: 0., y: 45., width: 1440., height: 810. }),
+            ] {
+                assert_eq!(effective_video_rect(canvas, w, h, mode), expected);
+                let map = |x, y, drag| normalized_video_point(PointF { x, y }, canvas, w, h, mode, drag);
+                for x in [0., 360., 720., 1439.] {
+                    for y in [0., 45., 450., 855., 899.] {
+                        let p = map(x, y, false);
+                        if !expected.contains(PointF { x, y }) {
+                            assert!(p.is_none());
+                            assert_eq!(map(x, y, true).unwrap().y, if y < 45. { 0. } else { 1. });
+                            continue;
+                        }
+                        let p = p.unwrap();
+                        assert!((expected.x + p.x * expected.width - x).abs() < 0.001);
+                        assert!((expected.y + p.y * expected.height - y).abs() < 0.001);
+                    }
+                }
+                let click = map(360., 450., false).unwrap();
+                assert_eq!(click.x * 3840., if mode == ScaleMode::Original1to1 { 1560. } else { 960. });
+            }
+        }
+    }
 }

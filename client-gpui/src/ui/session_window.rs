@@ -2504,27 +2504,20 @@ impl Render for SessionWindowView {
                     } else {
                         tokens::VIDEO_SURFACE
                     }))
-                    // 1. Bottom Layer: Zero-copy CVPixelBuffer Metal Surface (ObjectFit::Contain or 1:1)
+                    // Draw inside the exact desktop rect used for hit testing.
+                    // The canvas clips 1:1 overflow without shrinking the surface.
                     .child(match frame_pb {
-                        Some((pb, w, h)) => match scale_mode {
-                            ScaleMode::FitWindow => video_surface(pb)
+                        Some((pb, w, h)) => {
+                            let rect = effective_video_rect(self.canvas_size, w, h, scale_mode);
+                            video_surface(pb)
                                 .object_fit(ObjectFit::Contain)
-                                .size_full()
-                                .into_any_element(),
-                            ScaleMode::Original1to1 => div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .overflow_hidden()
-                                .child(
-                                    video_surface(pb)
-                                        .object_fit(ObjectFit::Contain)
-                                        .w(px(w as f32))
-                                        .h(px(h as f32)),
-                                )
-                                .into_any_element(),
-                        },
+                                .absolute()
+                                .left(px(rect.x as f32))
+                                .top(px(rect.y as f32))
+                                .w(px(rect.width as f32))
+                                .h(px(rect.height as f32))
+                                .into_any_element()
+                        }
                         None => div()
                             .size_full()
                             .when(

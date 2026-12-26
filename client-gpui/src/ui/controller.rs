@@ -104,6 +104,7 @@ impl DesktopAccess {
 }
 
 pub struct ActiveVideoFrame {
+    pub decoded_size: (u32, u32),
     pub pixel_buffer: PixelBuffer,
     pub sequence: u64,
     pub width: u32,
@@ -1551,6 +1552,7 @@ impl AppController {
         let fmt = incoming.pixel_format;
 
         self.current_frame = Some(ActiveVideoFrame {
+            decoded_size: decoded,
             pixel_buffer: incoming.pixel_buffer.0,
             sequence: incoming.sequence,
             width,
@@ -1809,13 +1811,13 @@ impl AppController {
                             ),
                             None => (-96.0, -96.0, 0.0, 0, 0, 0),
                         };
-                    let (vw, vh) = self
+                    let (vw, vh, (dw, dh)) = self
                         .current_frame
                         .as_ref()
-                        .map(|f| (f.width, f.height))
-                        .unwrap_or((0, 0));
+                        .map(|f| (f.width, f.height, f.decoded_size))
+                        .unwrap_or_default();
                     eprintln!(
-                        "[deskpane-audio] rx_pkts={} decoded={} errs={} lost={} ooo={} rx_pps={:.1} rx_kbps={:.1} in_dbfs={:.1} out_dbfs={:.1} lat_ms={:.1} underruns={} pcm_in={} pcm_out={} muted={} | video={}x{} rx_f={} show_f={} fps={:.1} mbps={:.2}",
+                        "[deskpane-audio] rx_pkts={} decoded={} errs={} lost={} ooo={} rx_pps={:.1} rx_kbps={:.1} in_dbfs={:.1} out_dbfs={:.1} lat_ms={:.1} underruns={} pcm_in={} pcm_out={} muted={} | video={}x{} decoded_size={dw}x{dh} rx_f={} show_f={} fps={:.1} mbps={:.2}",
                         net.rx_packets,
                         net.decoded_packets,
                         net.decode_errors,
