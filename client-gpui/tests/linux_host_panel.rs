@@ -14,9 +14,26 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
     let profile = tempfile::tempdir().unwrap();
     // This integration binary has a single test. Set up before starting the Host.
     unsafe {
+        // A separate profile alone still inherits the user's desktop and portal.
+        std::env::set_var("HOME", profile.path());
+        std::env::set_var("XDG_RUNTIME_DIR", profile.path());
         std::env::set_var("DESKPANE_PROFILE_DIR", profile.path());
         std::env::set_var(deskpane_iroh::LOOPBACK_VAR, "1");
-        std::env::remove_var("DESKPANE_MOCK_DESKTOP");
+        for var in [
+            "DESKPANE_MOCK_DESKTOP",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "GAMESCOPE_WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XAUTHORITY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+        ] {
+            std::env::remove_var(var);
+        }
     }
     let host = LocalHostControl::default();
     assert_eq!(host.status().owner, HostOwner::Application(false));
