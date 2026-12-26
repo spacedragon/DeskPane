@@ -183,6 +183,7 @@ mod control_notice_tests {
     use crate::{config::PairedClient, desktop::mock::MockDesktopBackend};
     use deskpane_protocol::{Hello, InputEvent, InputEventMessage, KeyCode, SelectDisplay};
 
+    mod host_update;
     mod samples;
     mod saves;
 
@@ -758,6 +759,7 @@ pub struct HostRuntime {
     pub(crate) text_epoch: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     first_clipboard_event: Option<control_notice_tests::First>,
+    pub updater: Option<crate::update::Prepare>,
     pub heartbeat_timeout: Duration,
     /// Service only. Changing the generation cancels even a blocked read/write.
     pub service_gate: Option<tokio::sync::watch::Sender<bool>>,
@@ -825,6 +827,7 @@ impl HostRuntime {
             text_epoch: tokio::sync::watch::channel(1).0,
             #[cfg(test)]
             first_clipboard_event: None,
+            updater: crate::update::registered(),
             heartbeat_timeout: Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS as u64),
             service_gate: None,
             service_clipboard: None,
@@ -2345,7 +2348,11 @@ async fn handle_control_session<S>(
         && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
         && supports_clipboard && supports_desktop_input && desktop.clipboard_image_supported();
     let frosted_preview = hello.capabilities.frosted_preview && independent && supports_hevc_recovery;
+    let updates = hello.capabilities.host_update.as_deref() == Some("")
+        && hello.capabilities.control_state;
+    let mut update = crate::update::Visit::default();
     let negotiated_caps = Capabilities {
+        host_update: updates.then(|| crate::VERSION.to_owned()),
         gamepad: slot_guard.gamepad.is_some(),
         app_scene: preferences.is_some(),
         host_scene,
@@ -2551,6 +2558,22 @@ async fn handle_control_session<S>(
         // Images and files can still need the shared source before a
         // visible controller has reconfirmed text after a Host pause.
         let current_control = || text_epoch != 0 && text_epoch == *runtime.text_epoch.borrow();
+        let update_allowed = |controlling: bool| {
+            updates && controlling && supports_desktop_input
+                && hello.capabilities.keyboard && hello.capabilities.mouse_absolute
+                && host_control_enabled && !control_paused_for_display_change && current_control()
+                && runtime.service_gate.as_ref().is_none_or(|gate| *gate.borrow())
+                && runtime.panel_closed.as_ref().is_none_or(|closed| !*closed.borrow())
+                && runtime.preview_pairing(&hello)
+        };
+        let denied_update = || MessageBody::HostUpdateStatus(deskpane_protocol::HostUpdateStatus::Failed {
+            reason: deskpane_protocol::UpdateFailure::Control,
+        });
+        if (!update.controlling || !host_control_enabled || control_paused_for_display_change
+            || !current_control()) && update.cancel()
+        {
+            outbound.push(WireMessage::v1(denied_update()));
+        }
         let text_allowed = (implicit_text || text_control) && current_control();
         discard_copies |= !text_allowed || !host_control_enabled || control_paused_for_display_change;
         if !text_allowed {
@@ -2805,6 +2828,29 @@ async fn handle_control_session<S>(
         discard_copies &= !deferred.is_empty();
         let can_replay = toggling.is_none() || discard_copies;
         tokio::select! {
+            event = update.next() => {
+                use crate::update::Event;
+                let status = match event {
+                    Event::Report(status) => MessageBody::HostUpdateStatus(status),
+                    Event::Commit(prepared) => {
+                        if control_rx.is_empty() && update_allowed(update.controlling) {
+                            let restarting = deskpane_protocol::HostUpdateStatus::Restarting {
+                                version: prepared.version.clone(),
+                            };
+                            let msg = WireMessage::v1(MessageBody::HostUpdateStatus(restarting));
+                            if write_message(&mut writer, &msg).await.is_err() {
+                                return;
+                            }
+                            if control_rx.is_empty() && update_allowed(update.controlling) {
+                                update.commit(prepared);
+                                continue;
+                            }
+                        }
+                        denied_update()
+                    }
+                };
+                outbound.push(WireMessage::v1(status));
+            }
             result = async { scene_save.as_mut().unwrap().await }, if scene_save.is_some() => {
                 scene_save = None;
                 match result {
@@ -2871,6 +2917,11 @@ async fn handle_control_session<S>(
                                     seq: ping.seq,
                                     sent_at_ms: ping.sent_at_ms,
                                 })));
+                            }
+                            MessageBody::HostUpdate(request) if updates => {
+                                let allowed = control_rx.is_empty() && update_allowed(update.controlling);
+                                let status = update.request(runtime.updater, request, allowed);
+                                outbound.push(WireMessage::v1(MessageBody::HostUpdateStatus(status)));
                             }
                             MessageBody::Pong(_) => {}
                             MessageBody::SelectDisplay(sel) => {
@@ -2983,6 +3034,10 @@ async fn handle_control_session<S>(
                                     }
                                     clipboard.reset_for_new_session();
                                 }
+                                // A covered window retains an existing grant, but
+                                // awaiting a first picture cannot acquire one.
+                                update.controlling = host_control_enabled && current_control()
+                                    && (state.active || waiting && update.controlling);
                                 client_control_active = state.active;
                                 control_confirmed = true;
                                 publish_control(host_control_enabled && state.active);
@@ -3640,6 +3695,7 @@ async fn handle_control_session<S>(
                                     text_epoch = next_text_epoch(text_epoch);
                                 }
                                 implicit_text = false;
+                                update.controlling = false;
                                 legacy_text = false;
                                 text_control = false;
                                 outbound.discard_clipboard_text();

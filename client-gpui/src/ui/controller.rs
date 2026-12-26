@@ -1,6 +1,7 @@
 use deskpane_i18n as tr;
 actions!(deskpane, [QuitApp]);
 mod device;
+mod host_update;
 mod gamepad;
 mod clipboard_access;
 mod images;
@@ -308,6 +309,7 @@ pub struct AppController {
     pub brightness: f32,
     pub forward_system_shortcuts: bool,
     pub relative_mouse_mode: bool,
+    host_update: host_update::Remote,
     pub auto_reconnect: bool,
     pub release_hint_until: Option<Instant>,
     pub session_toast: Option<AppNotice>,
@@ -667,6 +669,7 @@ impl AppController {
             brightness: 1.0,
             forward_system_shortcuts: true,
             relative_mouse_mode: false,
+            host_update: Default::default(),
             auto_reconnect: false,
             release_hint_until: None,
             session_toast: None,
@@ -787,8 +790,8 @@ impl AppController {
                     .timer(Duration::from_millis(200))
                     .await;
                 ticks = ticks.wrapping_add(1);
-                let should_exit =
-                    auto_exit_secs.is_some_and(|secs| start.elapsed() >= Duration::from_secs(secs));
+                let should_exit = crate::update::remote::replaced()
+                    || auto_exit_secs.is_some_and(|secs| start.elapsed() >= Duration::from_secs(secs));
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         let shown = ctrl.presented_frames;
@@ -1903,8 +1906,10 @@ impl AppController {
         }
 
         // 4. Only retry link failures, with a bounded delay between attempts.
+        self.host_update.expire(Instant::now());
+        let restarting = self.host_update.restarting(self.session_host_id());
         if !self.manual_disconnect
-            && self.lifecycle.should_auto_reconnect(self.auto_reconnect)
+            && self.lifecycle.should_auto_reconnect(self.auto_reconnect || restarting)
             && let Some(seconds) = self.lifecycle.retry_delay()
             && self.last_disconnect_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(seconds))
         {
@@ -2121,6 +2126,8 @@ impl AppController {
                 if let Err(err) = self.pairing_store.retry_unsaved_off() {
                     tracing::warn!(?err, "the clipboard preference is still not saved");
                 }
+                self.host_update.connected(&host_id, &welcome.host_id, welcome.capabilities.host_update.clone()
+                    .filter(|v| !v.is_empty() && v.len() <= 128));
                 self.last_connect_error = None;
                 self.desktop_access = DesktopAccess::negotiated(&welcome.capabilities, !welcome.displays.is_empty());
                 if !self.desktop_access.input {
@@ -2314,6 +2321,11 @@ impl AppController {
                 if moved && self.video_router.network_video_active {
                     let start_audio = self.host_supports_audio_stream && !self.video_router.network_audio_active;
                     self.start_active_network_video_stream(start_audio);
+                }
+            }
+            HostClientEvent::HostUpdateStatus(session, status) => {
+                if self.host_client.is_current_session(session) {
+                    self.host_update.report(status);
                 }
             }
             HostClientEvent::VirtualDisplayStatus(status) => {
@@ -2682,6 +2694,7 @@ impl AppController {
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
             }
             HostClientEvent::Disconnected { reason, .. } => {
+                self.host_update.disconnected();
                 self.preview.clear();
                 self.app_scene = None;
                 self.virtual_display = None;
@@ -2960,6 +2973,7 @@ impl AppController {
     }
 
     pub fn disconnect_host(&mut self) {
+        self.host_update = Default::default();
         self.manual_disconnect = true;
         self.stop_network_video_stream("disconnect");
         let msgs = self.input_controller.release_all("disconnect");
@@ -2975,6 +2989,7 @@ impl AppController {
     }
 
     fn finish_desktop_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
+        self.host_update = Default::default();
         self.manual_disconnect = true;
         let layout = self.virtual_display_layout();
         // Media stops need a live link. on_exit clears it, and the gamepad

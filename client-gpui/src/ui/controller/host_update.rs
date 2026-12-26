@@ -1,0 +1,241 @@
+//! Remote updates belong to the authenticated desktop, never to the sidebar.
+use super::*;
+use deskpane_protocol::{HostUpdate, HostUpdateStatus as Status, UpdateFailure as Failure};
+
+#[derive(Default)]
+pub(super) struct Remote {
+    host: String,
+    identity: String,
+    version: Option<String>,
+    status: Option<Status>,
+    result: Option<ResultState>,
+    deadline: Option<Instant>,
+}
+
+enum ResultState {
+    Verified,
+    Mismatch(String),
+    Unverified,
+    Offline,
+}
+
+impl Remote {
+    pub(super) fn connected(&mut self, id: &str, identity: &str, version: Option<String>) {
+        let result = match self.status.take() {
+            Some(Status::Restarting { version: wanted }) if self.host == id => Some(
+                if identity == self.identity && Some(&wanted) == version.as_ref() {
+                    ResultState::Verified
+                } else {
+                    ResultState::Mismatch(wanted)
+                },
+            ),
+            _ => None,
+        };
+        *self = Self {
+            host: id.into(),
+            identity: identity.into(),
+            version,
+            result,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn restarting(&self, id: Option<&str>) -> bool {
+        id == Some(&self.host) && matches!(self.status, Some(Status::Restarting { .. }))
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        if self.deadline.is_some() && !matches!(self.status, Some(Status::Restarting { .. })) {
+            self.status = None;
+            self.deadline = None;
+            self.result = Some(ResultState::Offline);
+        }
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        if self.deadline.is_some_and(|d| now >= d) {
+            self.status = None;
+            self.deadline = None;
+            self.result = Some(ResultState::Unverified);
+        }
+    }
+
+    pub(super) fn report(&mut self, status: Status) {
+        if self.deadline.is_none() {
+            return;
+        }
+        let seconds = match status {
+            Status::Current | Status::Available { .. } | Status::Failed { .. } => None,
+            Status::Checking => Some(45),
+            Status::Downloading { .. } | Status::Verifying { .. } => Some(920),
+            Status::Restarting { .. } => Some(150),
+        };
+        self.deadline = seconds.map(|s| Instant::now() + Duration::from_secs(s));
+        self.status = Some(status);
+    }
+
+    fn message(&self) -> Option<String> {
+        if let Some(result) = &self.result {
+            return Some(match result {
+                ResultState::Verified => tr::updated_to(self.version.as_deref()?),
+                ResultState::Mismatch(wanted) => tr::host_update_mismatch(wanted),
+                ResultState::Unverified => tr::host_update_unverified().into(),
+                ResultState::Offline => tr::host_update_offline().into(),
+            });
+        }
+        Some(match self.status.as_ref()? {
+            Status::Checking => tr::checking_for_updates().into(),
+            Status::Current => tr::updates_up_to_date().into(),
+            Status::Available { version } => tr::update_available(version),
+            Status::Downloading { version, percent } => {
+                let label = tr::update_downloading(version);
+                match percent {
+                    Some(value) => format!("{label}  {value}%"),
+                    None => label,
+                }
+            }
+            Status::Verifying { version } => tr::update_verifying(version),
+            Status::Restarting { version } => tr::host_update_restart(version),
+            Status::Failed { reason } => explain(*reason).into(),
+        })
+    }
+}
+
+fn explain(reason: Failure) -> &'static str {
+    match reason {
+        Failure::Control => tr::host_update_control(),
+        Failure::Busy => tr::host_update_busy(),
+        Failure::Unsupported => tr::host_update_old(),
+        Failure::Permission => tr::host_update_permission(),
+        Failure::Network => tr::update_network(),
+        Failure::RateLimited => tr::update_rate_limited(),
+        Failure::Release => tr::update_list_unusable(),
+        Failure::NoPackage => tr::update_no_package(),
+        Failure::Checksum => tr::update_checksum(),
+        Failure::Package => tr::host_update_package(),
+        Failure::DiskFull => tr::update_disk_full(),
+        Failure::RolledBack => tr::update_rolled_back(),
+        Failure::Install => tr::host_update_failed(),
+    }
+}
+
+impl AppController {
+    pub(in crate::ui) fn host_software(
+        &self,
+        id: &str,
+    ) -> (Option<String>, Option<String>, Option<HostUpdate>) {
+        let update = &self.host_update;
+        if update.host != id {
+            return (None, Some(tr::host_update_control().into()), None);
+        }
+        let Some(version) = &update.version else {
+            return (
+                None,
+                Some(
+                    update
+                        .message()
+                        .unwrap_or_else(|| tr::host_update_old().into()),
+                ),
+                None,
+            );
+        };
+        let installed = Some(tr::host_update_version(version));
+        if update.deadline.is_some() {
+            return (installed, update.message(), None);
+        }
+        if !self.is_host_connected_for(id) || !self.input_controller.has_control() {
+            return (
+                installed,
+                Some(
+                    update
+                        .message()
+                        .unwrap_or_else(|| tr::host_update_control().into()),
+                ),
+                None,
+            );
+        }
+        let action = match update.status {
+            Some(Status::Available { .. }) => Some(HostUpdate::Install),
+            Some(Status::Failed {
+                reason: Failure::Unsupported | Failure::Permission,
+            }) => None,
+            _ => Some(HostUpdate::Check),
+        };
+        (installed, update.message(), action)
+    }
+
+    pub(in crate::ui) fn request_host_update(
+        &mut self,
+        id: &str,
+        action: HostUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_host_id.as_deref() != Some(id) || self.host_software(id).2 != Some(action)
+        {
+            return;
+        }
+        self.host_update.result = None;
+        self.host_update.deadline = Some(Instant::now() + Duration::from_secs(45));
+        self.host_update.status = Some(Status::Checking);
+        self.host_client
+            .send(WireMessage::v1(MessageBody::HostUpdate(action)));
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Instant, Remote, ResultState, Status};
+
+    fn restarting() -> Remote {
+        let mut state = Remote::default();
+        state.connected("iroh:device", "server", Some("1.0.0".into()));
+        state.deadline = Some(Instant::now() + Duration::from_secs(45));
+        state.report(Status::Restarting {
+            version: "1.1.0".into(),
+        });
+        state.disconnected();
+        assert!(state.restarting(Some("iroh:device")));
+        assert!(!state.restarting(Some("other")));
+        state
+    }
+
+    #[test]
+    fn only_the_expected_host_and_version_confirm_success() {
+        let mut state = restarting();
+        state.connected("iroh:device", "server", Some("1.1.0".into()));
+        assert!(matches!(state.result, Some(ResultState::Verified)));
+        assert!(!state.restarting(Some("iroh:device")));
+        for (id, version) in [
+            ("server", None),
+            ("server", Some("1.0.0")),
+            ("changed", Some("1.1.0")),
+        ] {
+            let mut state = restarting();
+            state.connected("iroh:device", id, version.map(str::to_string));
+            assert!(matches!(state.result, Some(ResultState::Mismatch(_))));
+        }
+        let mut state = restarting();
+        state.connected("other", "server", Some("1.1.0".into()));
+        assert!(state.result.is_none());
+    }
+
+    #[test]
+    fn disconnect_or_timeout_is_never_success_or_an_install_retry() {
+        let mut state = restarting();
+        state.expire(Instant::now() + Duration::from_secs(151));
+        assert!(matches!(state.result, Some(ResultState::Unverified)));
+        assert!(!state.restarting(Some("iroh:device")));
+        state.report(Status::Restarting {
+            version: "1.1.0".into(),
+        });
+        assert!(state.status.is_none());
+        state.deadline = Some(Instant::now());
+        state.report(Status::Verifying {
+            version: "1.1.0".into(),
+        });
+        state.disconnected();
+        assert!(matches!(state.result, Some(ResultState::Offline)));
+        assert!(!state.restarting(Some("iroh:device")));
+    }
+}

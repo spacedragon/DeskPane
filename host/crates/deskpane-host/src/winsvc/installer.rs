@@ -216,7 +216,7 @@ fn start_event(id: uuid::Uuid) -> Result<Handle> {
     }
 }
 
-fn image_digest(path: &Path) -> Result<[u8; 32]> {
+pub(super) fn image_digest(path: &Path) -> Result<[u8; 32]> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -299,7 +299,7 @@ fn same_image(source: &mut fs::File, path: &Path) -> Result<bool> {
 /// A mapped tray or application can outlive the SCM entry, so a program
 /// that cannot be deleted moves out of the installation. The unique name
 /// keeps a later installation safe from the deletion at the next restart.
-fn retire(exe: &Path) -> Result<()> {
+pub(super) fn retire(exe: &Path) -> Result<()> {
     if !exe.try_exists()? || fs::remove_file(exe).is_ok() {
         return Ok(());
     }
@@ -555,7 +555,7 @@ fn close_programs() -> Result<()> {
     let found = loop {
         let found = running_programs()?;
         let running: Vec<Running> = found.iter().map(|(r, _)| *r).collect();
-        match to_close(&running, session()?) {
+        match to_close(&running, update::console()?) {
             Err(CloseRefusal::ServiceRunning(_)) if start.elapsed() < Duration::from_secs(5) => {
                 thread::sleep(Duration::from_millis(250));
             }
@@ -626,7 +626,7 @@ impl UpgradeOps for Updater<'_> {
     type Error = io::Error;
 
     fn preflight(&mut self) -> Result<()> {
-        may_close(&running()?, session()?).map_err(refusal)
+        may_close(&running()?, update::console()?).map_err(refusal)
     }
 
     fn stage(&mut self) -> Result<()> {
@@ -847,6 +847,11 @@ pub fn manage(role: &Role) -> Result<()> {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return Err(io::Error::other(tr::management_busy()));
     }
+    // A service handoff is upgrade-only. Recheck the installed predecessor
+    // under the same setup mutex as local updates before touching the service.
+    if role == &Role::ServiceUpdate {
+        update::verify_predecessor()?;
+    }
     let cmd = wide(format!("\"{}\" --service", installed()?.display()));
     let manager = Service::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let rights =
@@ -878,6 +883,13 @@ pub fn manage(role: &Role) -> Result<()> {
                     kept_notice(&aside);
                 }
                 rule
+            }
+            Role::ServiceUpdate => {
+                let result = upgrade(service);
+                // The helper is still mapped. Use the installer's normal
+                // retirement path after it has released its source handle.
+                let _ = retire(&std::env::current_exe()?);
+                result
             }
             Role::Install | Role::Upgrade => upgrade(service),
             Role::Start => service.switch(true),

@@ -68,6 +68,14 @@
   - `message`: string
   - `fatal`: bool
 
+#### Updating a Host
+
+A desktop client requests `capabilities.host_update` with an empty string and `control_state` enabled. The Host answers with its running version in `capabilities.host_update`. Absence means no negotiation. Neither peer sends update messages to an older peer.
+
+- `host_update` has a single string payload, either `"check"` or `"install"`. The Host selects the release again for installation. There are no client-supplied installation parameters.
+- `host_update_status` has a `phase` of `checking`, `current`, `available`, `downloading`, `verifying`, `restarting` or `failed`. Available through restarting carry the target `version`. Downloading includes a nullable integer `percent`. A failure carries a stable `reason` from `UpdateFailure`.
+- Only an authenticated, paired desktop with confirmed control and keyboard and pointer support can initiate an operation. Preparation is scoped to that visit. The Host checks saved and in-memory permissions again before committing. Once the Host flushes `restarting` and commits, disconnecting cannot cancel replacement. Success requires a new authenticated Welcome from the same Host reporting the expected version.
+
 ### 2. Heartbeat & Display State
 
 - `ping`: `{ "seq": u64, "sent_at_ms": u64 }`

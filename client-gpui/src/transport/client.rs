@@ -134,6 +134,7 @@ pub enum HostClientEvent {
     },
     DisplayStateChanged(DisplayState),
     ControlStateChanged(u64, u64, WireControlState),
+    HostUpdateStatus(u64, deskpane_protocol::HostUpdateStatus),
     VirtualDisplayStatus(deskpane_protocol::VirtualDisplayStatus),
     ClipboardPolicyChanged(u64),
     ClipboardUpdate(u64, Arrived, ClipboardUpdate),
@@ -918,6 +919,7 @@ impl HostSessionClient {
             };
             capabilities.diagnostic_ids = true;
             capabilities.control_state = true;
+            capabilities.host_update = Some(String::new());
             capabilities.file_transfer = true;
             // Legacy Hosts must not send offers before a confirmed grant.
             capabilities.file_clipboard_state = local_clipboard;
@@ -1251,6 +1253,9 @@ impl HostSessionClient {
                                     MessageBody::ControlState(cs) => {
                                         let event = outbound.lock().control_event(session_id, cs);
                                         emit(event).await;
+                                    }
+                                    MessageBody::HostUpdateStatus(status) => {
+                                        emit(HostClientEvent::HostUpdateStatus(session_id, status)).await;
                                     }
                                     MessageBody::VirtualDisplayStatus(status) => {
                                         emit(HostClientEvent::VirtualDisplayStatus(status)).await;

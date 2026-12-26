@@ -136,6 +136,8 @@ pub enum MessageBody {
     DisplayState(DisplayState),
     SelectDisplay(SelectDisplay),
     ControlState(ControlState),
+    HostUpdate(HostUpdate),
+    HostUpdateStatus(HostUpdateStatus),
     Gamepad(GamepadMessage),
     InputEvent(InputEventMessage),
     ReleaseAllInput(ReleaseAllInput),
@@ -239,8 +241,49 @@ pub fn validate_terminal_size(cols: u16, rows: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// The only choices a client can make. Neither takes any arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostUpdate {
+    Check,
+    Install,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum HostUpdateStatus {
+    Checking,
+    Current,
+    Available { version: String },
+    Downloading { version: String, percent: Option<u8> },
+    Verifying { version: String },
+    Restarting { version: String },
+    Failed { reason: UpdateFailure },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateFailure {
+    Control,
+    Busy,
+    Unsupported,
+    Permission,
+    Network,
+    RateLimited,
+    Release,
+    NoPackage,
+    Checksum,
+    Package,
+    DiskFull,
+    RolledBack,
+    Install,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
+    /// Empty in a desktop Hello, running version in Welcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_update: Option<String>,
     pub keyboard: bool,
     pub mouse_absolute: bool,
     pub mouse_relative: bool,
@@ -327,6 +370,7 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
+            host_update: None,
             keyboard: true,
             mouse_absolute: true,
             mouse_relative: false,

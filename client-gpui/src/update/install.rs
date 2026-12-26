@@ -78,6 +78,24 @@ impl Installation {
         Ok(Self { target: program.into(), service })
     }
 
+    /// SYSTEM downloads and extracts only in the service's protected state.
+    /// A foreground app launched from Program Files cannot elevate remotely.
+    pub(super) fn remote_directory(&self) -> Result<tempfile::TempDir, Error> {
+        #[cfg(windows)]
+        {
+            use deskpane_host::{local::windows, role::Role};
+            let state = windows::root()?.join("state");
+            let agent = Role::of_process() == Role::Agent;
+            if agent != self.service || agent != windows::is_system()? {
+                return Err(Error::ReadOnly(state));
+            }
+            if agent {
+                return Ok(tempfile::tempdir_in(state)?);
+            }
+        }
+        Ok(tempfile::tempdir()?)
+    }
+
     /// Removes what an earlier update left beside the installation, for example
     /// after a crash. A recent directory may belong to another process.
     pub fn sweep(&self) {
@@ -292,6 +310,19 @@ fn exchange(a: &Path, b: &Path) -> io::Result<()> {
 }
 
 impl Staged {
+    pub(super) fn install_remote(self, downloads: tempfile::TempDir) -> Result<Started, Error> {
+        #[cfg(windows)]
+        if self.installation.service {
+            deskpane_host::winsvc::handoff_update(&self.new, || {
+                drop(self.directory);
+                drop(downloads);
+            })?;
+            return Ok(Started::HandedOver);
+        }
+        drop(downloads);
+        self.install()
+    }
+
     /// Puts the new version in place and starts it. Blocks until it runs. On
     /// any error the old version is back where it was.
     pub fn install(self) -> Result<Started, Error> {
@@ -534,6 +565,40 @@ mod tests {
                 .map(|(name, data)| (name.as_str(), data.as_slice(), 0o100_755))
                 .collect();
             make_zip(&files)
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[tokio::test]
+        async fn remote_update_checks_and_stages_without_replacing_before_commit() {
+            use crate::update::{remote, tests::server};
+            use deskpane_host::update::Outcome;
+            use deskpane_protocol::HostUpdate;
+            use sha2::{Digest, Sha256};
+            let dir = tempfile::tempdir().unwrap();
+            let current = make(&dir.path().join("Applications"), "test.app", "1.0.0", "1.0.0");
+            let installation = Installation { target: current.clone(), service: false };
+            let body = pack(&make(&dir.path().join("Release"), "test.app", "999.0.0", "999.0.0"), false);
+            let sums = format!("{:x}  DeskPane-v999.0.0-macos-arm64.zip\n", Sha256::digest(&body));
+            let list = br#"[{"tag_name":"v999.0.0","draft":false}]"#.to_vec();
+            let (source, seen) = server(vec![
+                ("200 OK", list.clone(), None),
+                ("200 OK", list, None),
+                ("200 OK", sums.into_bytes(), None),
+                ("200 OK", body, None),
+            ]).await;
+            let (progress, _) = tokio::sync::watch::channel(deskpane_protocol::HostUpdateStatus::Checking);
+            let result = remote::prepare(source.clone(), installation.clone(), progress.clone(),
+                HostUpdate::Check, remote::Exclusive::acquire().unwrap()).await.unwrap();
+            assert!(matches!(result, Outcome::Available(v) if v == "999.0.0"));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            let prepared = remote::prepare(source, installation, progress, HostUpdate::Install,
+                remote::Exclusive::acquire().unwrap()).await.unwrap();
+            assert!(matches!(&prepared, Outcome::Ready(p) if p.version == "999.0.0"));
+            assert!(remote::Exclusive::acquire().is_none());
+            drop(prepared);
+            assert!(remote::Exclusive::acquire().is_some());
+            assert_eq!(super::super::plist(&current, "CFBundleShortVersionString").as_deref(), Some("1.0.0"));
+            assert_eq!(seen.lock().unwrap().len(), 4);
         }
 
         #[test]

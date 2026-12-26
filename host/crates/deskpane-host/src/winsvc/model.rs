@@ -1055,6 +1055,8 @@ mod tests {
     #[test]
     fn an_update_never_installs_a_service_that_is_gone() {
         use crate::role::Role;
+        assert_eq!(setup(&Role::ServiceUpdate, false), Setup::Missing);
+        assert_eq!(setup(&Role::ServiceUpdate, true), Setup::Existing);
         assert_eq!(setup(&Role::Upgrade, false), Setup::Missing);
         assert_eq!(setup(&Role::Start, false), Setup::Missing);
         assert_eq!(setup(&Role::Install, false), Setup::Create);

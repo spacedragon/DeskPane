@@ -2,6 +2,17 @@
 
 DeskPane asks GitHub for the newest release at launch and about once a day. **Settings → About DeskPane** turns this off. **Check for updates** works either way. Nothing is downloaded or installed before a click on **Update and restart**.
 
+## Update a paired Host
+
+In the shared client, open the desktop in control mode and leave that session open. Select the same device in the main window, open **Device settings → Host software**, then choose **Check for updates**. The current version comes from the authenticated Host. When a newer release is available, **Update Host** downloads, verifies and installs it. Restarting interrupts desktop and terminal sessions. Pairings, identities and settings stay in place.
+
+The client shows progress and any failure. After a restart it retries the desktop connection using the existing pairing, even if automatic reconnection is off. It checks the device, Host identity and expected version. A different version after reconnect can indicate rollback. Closing the session stops retries. A network loss before installation cancels preparation. After installation begins, the Host finishes or tries to restore the previous version independently.
+
+- Only the paired desktop controller can request an update. No additional switch or approval is required. Pausing control, revoking the device or ending the session before handoff cancels the request.
+- The Host selects its own release and package from the official GitHub repository using the version rules below. The client cannot supply a version, download location, file or command. The package and checksum share the [same trust boundary](#what-the-checksum-does-not-prove).
+- A packaged Windows or Linux application uses its existing write access and restart mechanism. An installed Windows service uses its existing SYSTEM supervisor and the service installer's upgrade, health check and rollback. Its protected update events carry no arguments. This path cannot install a missing service or request elevation. The local interactive update flow still uses UAC.
+- Older Hosts need a local update first. Standalone and command-line Hosts, development builds and installations without sufficient access cannot be updated remotely.
+
 ## Which release is offered
 
 - Version numbers decide, compared as semantic versions. An older or equal version is never offered or installed.

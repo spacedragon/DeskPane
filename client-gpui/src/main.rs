@@ -61,6 +61,10 @@ impl CliOptions {
 fn main() {
     #[cfg(target_os = "linux")]
     deskpane_host::cli::run_linux_host_if_requested();
+    // The GUI Host and the installed agent share the package updater.
+    // The standalone CLI has no application restart contract.
+    #[cfg(any(windows, target_os = "linux"))]
+    deskpane_gpui::update::remote::register();
     // One program for every role. On Windows the service, its agent and tray
     // and the installer run from here too.
     if matches!(deskpane_host::role::Role::of_process(), deskpane_host::role::Role::App) {
