@@ -40,7 +40,6 @@ public final class SystemPasteboardAdapter: PasteboardAdapter {
 ///   a bounded timeout) before injecting paste into Windows.
 public final class ClipboardSyncManager {
     public var onSendMessage: ((WireMessage) -> Void)?
-    public var onPasteFailed: (() -> Void)?
 
     public let localDeviceId: String
     public private(set) var enabled: Bool = false
@@ -51,7 +50,6 @@ public final class ClipboardSyncManager {
     private var lastObservedChangeCount: Int
     private var suppressedChangeCount: Int?
     private var pendingAckUpdateId: String?
-    private var pasteFailed = false
     private var pendingPasteCallbacks: [() -> Void] = []
     private var pollTimer: Timer?
 
@@ -85,8 +83,7 @@ public final class ClipboardSyncManager {
         lastObservedChangeCount = adapter.changeCount
         suppressedChangeCount = nil
         pendingAckUpdateId = nil
-        pasteFailed = false
-        pendingPasteCallbacks.removeAll()
+        flushPendingPasteCallbacks()
         if !isConnected {
             lastConfirmedHostSeq = 0
         }
@@ -111,8 +108,7 @@ public final class ClipboardSyncManager {
         }
         if !isEnabled {
             pendingAckUpdateId = nil
-            pasteFailed = false
-            pendingPasteCallbacks.removeAll()
+            flushPendingPasteCallbacks()
         }
     }
 
@@ -148,8 +144,6 @@ public final class ClipboardSyncManager {
             hostSeq: nil,
             text: text
         )
-        pendingPasteCallbacks.removeAll()
-        pasteFailed = false
         pendingAckUpdateId = update.updateId
         onSendMessage?(WireMessage.v1(.clipboardUpdate(update)))
         return update
@@ -175,7 +169,6 @@ public final class ClipboardSyncManager {
         if seq > 0 {
             lastConfirmedHostSeq = seq
         }
-        pasteFailed = false
         adapter.writeString(update.text)
         let newCount = adapter.changeCount
         suppressedChangeCount = newCount
@@ -195,40 +188,33 @@ public final class ClipboardSyncManager {
         }
         if pendingAckUpdateId == ack.updateId {
             pendingAckUpdateId = nil
-            if ack.applied {
-                pasteFailed = false
-                flushPendingPasteCallbacks()
-            } else {
-                refusePaste()
-            }
+            flushPendingPasteCallbacks()
         }
     }
 
     /// Ensures any newly copied Mac text is pushed and acknowledged by Host before emitting Paste (`⌘V`).
     public func syncBeforePaste(timeout: TimeInterval = 0.25, completion: @escaping () -> Void) {
         _ = pollLocalPasteboard()
-        if pasteFailed {
-            onPasteFailed?()
-            return
-        }
-        guard connected && enabled, let waitingFor = pendingAckUpdateId else {
+        guard connected && enabled && pendingAckUpdateId != nil else {
             completion()
             return
         }
 
-        pendingPasteCallbacks.append(completion)
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            guard let self, self.pendingAckUpdateId == waitingFor else { return }
-            // A late success can allow a new shortcut, never the expired one.
-            self.refusePaste()
+        var completed = false
+        let runOnce: () -> Void = {
+            guard !completed else { return }
+            completed = true
+            completion()
         }
-    }
+        pendingPasteCallbacks.append(runOnce)
 
-    private func refusePaste() {
-        pasteFailed = true
-        guard !pendingPasteCallbacks.isEmpty else { return }
-        pendingPasteCallbacks.removeAll()
-        onPasteFailed?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self else { return }
+            if !completed {
+                self.pendingAckUpdateId = nil
+                self.flushPendingPasteCallbacks()
+            }
+        }
     }
 
     private func flushPendingPasteCallbacks() {

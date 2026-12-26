@@ -358,9 +358,6 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         clipboardSync.onSendMessage = { [weak self] msg in
             self?.hostConnection.send(msg)
         }
-        clipboardSync.onPasteFailed = { [weak self] in
-            self?.hostStatusLabel.stringValue = "Paste cancelled. Copy again and retry."
-        }
         clipboardSync.startPolling()
 
         hostConnection.onStateChange = { [weak self] newState in
