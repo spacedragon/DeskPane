@@ -4116,6 +4116,7 @@ impl AppController {
     }
 
     pub fn set_session_window_focused(&mut self, focused: bool) {
+        self.clipboard_owner.window_focus(focused);
         if focused { self.desktop_used = Instant::now(); }
         let msgs = self.input_controller.set_window_focused(focused);
         self.host_client.send_batch(msgs);

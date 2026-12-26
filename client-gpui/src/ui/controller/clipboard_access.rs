@@ -98,6 +98,7 @@ impl Access<'_> {
     /// Tells the platform at once when the session gains or loses the right to
     /// use the local clipboard, so that nothing read earlier outlives it.
     pub fn sync(&mut self) {
+        self.owner.window_focus(self.focused);
         self.sync_grant();
         let barred = std::mem::take(&mut self.state.barred);
         // Only a session that both sides allow to use the clipboard takes it
