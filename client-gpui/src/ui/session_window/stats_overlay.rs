@@ -20,13 +20,11 @@ const DENSE_LINE_HEIGHT: f32 = 15.0;
 const SHADOW_PAD: f32 = 2.0;
 const CORNER_RADIUS: f32 = 7.0;
 
-// Significantly lighter translucent dark backing so the video stays clearly visible;
-// crisp dark text stroke + drop shadow keep white text legible on pure white & black.
 const OVERLAY_BG: u32 = 0x06080D45;
 const OVERLAY_BORDER: u32 = 0xFFFFFF2E;
 const TEXT_FG: u32 = 0xFFFFFF;
-const TEXT_STROKE: u32 = 0x000000D4;
-const TEXT_SHADOW: u32 = 0x000000F0;
+const TEXT_STROKE: u32 = 0x000000FF;
+const TEXT_CORNER: u32 = 0x000000AD;
 
 /// Shaped item widths, reused across video frames between the 1-second samples.
 ///
@@ -137,9 +135,9 @@ pub(super) struct OverlayRenderArgs<'a> {
     pub obstacle: Option<Bounds<Pixels>>,
 }
 
-/// Renders crisp white text with a subtle dark outline and drop shadow
-/// so it remains readable over both pure white and pure black video frames.
-fn shadowed_text(text: SharedString, nowrap: bool) -> Div {
+/// Paint a one-pixel outline without changing text measurement or wrapping.
+/// Softer diagonal copies close gaps around curves on bright backgrounds.
+fn outlined_text(text: SharedString, nowrap: bool) -> Div {
     let layer = |dx: f32, dy: f32, color: u32| {
         div()
             .absolute()
@@ -154,10 +152,14 @@ fn shadowed_text(text: SharedString, nowrap: bool) -> Div {
         .relative()
         .min_w_0()
         .max_w_full()
-        .child(layer(-0.6, 0.0, TEXT_STROKE))
-        .child(layer(0.6, 0.0, TEXT_STROKE))
-        .child(layer(0.0, -0.6, TEXT_STROKE))
-        .child(layer(0.0, 1.0, TEXT_SHADOW))
+        .child(layer(-1.0, -1.0, TEXT_CORNER))
+        .child(layer(1.0, -1.0, TEXT_CORNER))
+        .child(layer(-1.0, 1.0, TEXT_CORNER))
+        .child(layer(1.0, 1.0, TEXT_CORNER))
+        .child(layer(-1.0, 0.0, TEXT_STROKE))
+        .child(layer(1.0, 0.0, TEXT_STROKE))
+        .child(layer(0.0, -1.0, TEXT_STROKE))
+        .child(layer(0.0, 1.0, TEXT_STROKE))
         .child(
             div()
                 .relative()
@@ -402,7 +404,7 @@ pub(super) fn render_overlay(
                     .w(px(*width))
                     .max_w_full()
                     .flex_none()
-                    .child(shadowed_text(item, nowrap))
+                    .child(outlined_text(item, nowrap))
             }));
     } else {
         pill = pill
@@ -415,7 +417,7 @@ pub(super) fn render_overlay(
             .px(px(VERTICAL_PAD_X))
             .py(px(VERTICAL_PAD_Y))
             .gap_y(px(VERTICAL_GAP))
-            .children(items.iter().cloned().map(|item| shadowed_text(item, false)));
+            .children(items.iter().cloned().map(|item| outlined_text(item, false)));
     }
 
     let mut container = div()
