@@ -1,6 +1,6 @@
 # DeskPane
 
-DeskPane brings another computer's display into a native macOS desktop window with low-latency keyboard/mouse control and bidirectional clipboard sync for text and [images](docs/windows-client.md#image-clipboard), with a Windows Host running as an app or as the installed service. Text and PNG sync with a [Linux Host](docs/linux-host.md) on KDE Wayland is experimental.
+DeskPane shows another computer's desktop in a window on macOS, Windows or [Linux](docs/linux-client.md). You can control it with the keyboard and mouse and sync text and [images](docs/windows-client.md#image-clipboard) in both directions with a Windows Host running as an app or as the installed service. On a [Linux Host](docs/linux-host.md), desktop sharing is available in the app on KDE Wayland. Experimental text and PNG sync requires the command-line Host.
 
 First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swift / AppKit / AVFoundation)** with HDMI UVC capture video (up to 4K60 8-bit NV12) and TCP + TLS IP control over LAN or Tailscale. See [protocol/schema.md](protocol/schema.md) for the wire protocol.
 
@@ -36,7 +36,7 @@ Each paired device shows **Connected**, **Online** (it answers, but you are not 
 
 Only one session syncs the local clipboard at a time. Switching to a view-only window or one with sync turned off leaves the current session syncing in the background. New copies can still go to that session's Host. Earlier windows waiting for access cannot take over. If the front window gains control and permission to sync, it starts with the next copy.
 
-After a long delay, press a key or click in the remote desktop to retry. Copies made while access was unavailable are skipped. Older clients share the same ownership records but only announce a window switch when they request access. Update all clients on this computer for consistent ordering when switching windows quickly.
+When you switch to another window with control and sync enabled, DeskPane retries automatically up to twice if the switch times out. After a long delay, press a key or click in the remote desktop to retry. Copies made while access was unavailable are skipped. Older clients share the same ownership records but only announce a window switch when they request access. Update all clients on this computer for consistent ordering when switching windows quickly.
 
 ### Desktop previews and connection details
 
@@ -104,13 +104,13 @@ Interactive console commands while serving
 
 The Windows Host also runs an iroh listener by default. In DeskPane, click **+** to add a Host. Choose **Discover** (自动发现) to select a nearby Host and compare its EndpointId with the Host console, **Connection code** (连接码) to paste an `endpoint…` string received through a trusted channel, or **Manual IP** (手动 IP) to use the existing TLS address, port and optional certificate pin. On macOS, allow local network access for discovery.
 
-For managed Windows Hosts on a directly connected private IPv4 LAN, selecting a discovered Host sends a pairing request. Compare the two groups of four hex digits on both devices. Only approve on Windows if they match and you intend to trust this device for remote control across users, including login and elevated desktops. The request expires after 30 seconds. Relay routes are excluded from this flow.
+For Windows and Linux Hosts running the app on a directly connected private IPv4 LAN, selecting a nearby Host sends a pairing request. Compare both groups of digits on the two screens and approve on the Host only if they match. The request expires after 30 seconds and can stay open across a brief network change. If the connection breaks, compare the new digits when you try again. With the Windows service, approval requires an administrator and grants access across users, including login and elevated desktops where Windows permits it.
 
 For manual addresses and tickets, run `pair` on the Host and enter the six digits on the client. No further approval is needed on updated Hosts. Prefer a trusted ticket or a pinned certificate. See [Pairing](docs/pairing.md) for the five-minute limit, security and older Hosts.
 
 Run `ticket` for fresh routes. Copy just the `ticket` value, never the ready JSON containing the pairing code. The ticket includes the public EndpointId and network addresses, which can reveal LAN addresses. For remote access check that `relay_url` is populated. The Host may still be joining a relay when it first prints the banner. The default QUIC UDP port follows the TCP listen port (normally 39450). An explicit `bind_port` in the Host configuration overrides it. Zero selects an ephemeral port. A conflict on the fixed UDP port also falls back to an ephemeral port. Permit UDP traffic on the intended private network.
 
-**Discovery and reconnect.** Both ends use `_deskpane-v2._udp` DNS-SD on available IPv4 and IPv6 interfaces. They also support the original `_deskpane._udp` announcements. Only IP hints are accepted from multicast. Automatic announcements exclude the 198.18.0.0/15 benchmark range used by some proxies. Manual routes and trusted VPN addresses remain usable.
+**Discovery and reconnect.** Both ends use `_deskpane-v2._udp` DNS-SD on available IPv4 and IPv6 interfaces. They also support the original `_deskpane._udp` announcements. Only IP hints are accepted from multicast. Automatic announcements exclude recognized tunnels and the 198.18.0.0/15 benchmark range used by some proxies. Manual routes and trusted VPN addresses remain usable.
 
 Entering the desktop starts one connection for the paired identity. It tries the saved addresses and known relays while LAN discovery runs. QUIC prefers direct paths. Closing the session cancels the dial. Successful authentication refreshes the saved routes using the working direct address and, with upgraded Hosts, an optional Ticket in `Welcome`. This can add a relay for later remote use. If the saved Ticket lacks a relay and the Host is unreachable on all other paths, obtain a current Ticket through a trusted channel. The client never guesses a relay from the public pool.
 

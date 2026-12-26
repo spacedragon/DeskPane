@@ -173,16 +173,19 @@ async fn ticket_pair_save_reconnect_and_control() {
         let text = "test ".repeat(12000);
         // A Linux Host shares with a new device only once it has asked. The
         // grant then comes with the policy that answers the switch above.
-        let grant = loop {
-            if let Some(grant) = client.grant_clipboard_text() {
-                break grant;
+        if welcome.capabilities.clipboard_policy == Some(0) {
+            loop {
+                match receive().await {
+                    HostClientEvent::ClipboardPolicyChanged(id) if id == session_id => break,
+                    // The file switch can report that it is still off while
+                    // the Host is saving the text grant.
+                    HostClientEvent::FileClipboardState(id, None) if id == session_id => {}
+                    HostClientEvent::RttUpdated { .. } => {}
+                    other => panic!("{other:?}"),
+                }
             }
-            match receive().await {
-                HostClientEvent::ClipboardPolicyChanged(_) | HostClientEvent::RttUpdated { .. }
-                    if cfg!(target_os = "linux") => {}
-                other => panic!("{other:?}"),
-            }
-        };
+        }
+        let grant = client.grant_clipboard_text().expect("clipboard grant");
         assert!(client.send_clipboard_text(
             &grant,
             WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {

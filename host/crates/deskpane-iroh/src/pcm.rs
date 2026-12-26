@@ -140,20 +140,24 @@ fn narrow(
     (1..all).contains(&addr.ip_addrs().count()).then_some(addr)
 }
 
-#[cfg(any(windows, test))]
-fn unicast(mac: &[u8]) -> bool {
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn unicast(mac: &[u8]) -> bool {
     mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|v| *v != 0)
 }
 
 #[cfg(windows)]
 fn platform_route(peer: SocketAddr, require_neighbor: bool) -> Option<()> {
-    physical_neighbor(peer, require_neighbor).then_some(())
+    physical_neighbor(peer, require_neighbor, None).then_some(())
 }
 
 // Avoid enumerating unrelated adapters or resolving gateway ARP on every
 // heartbeat. GetBestRoute2 supplies both source address and on-link prefix.
 #[cfg(windows)]
-fn physical_neighbor(peer: SocketAddr, require_neighbor: bool) -> bool {
+pub(crate) fn physical_neighbor(
+    peer: SocketAddr,
+    require_neighbor: bool,
+    expected: Option<(IpAddr, u32)>,
+) -> bool {
     use std::{mem::zeroed, ptr::null};
     use windows_sys::Win32::NetworkManagement::Ndis::{
         IfOperStatusUp, MediaConnectStateConnected, TUNNEL_TYPE_NONE,
@@ -200,7 +204,9 @@ fn physical_neighbor(peer: SocketAddr, require_neighbor: bool) -> bool {
                 IpAddr::from(src.Ipv6.sin6_addr.u.Byte)
             }
         };
-        if !on_link(local, peer.ip(), route.DestinationPrefix.PrefixLength) {
+        if expected.is_some_and(|e| e != (local, index))
+            || !on_link(local, peer.ip(), route.DestinationPrefix.PrefixLength)
+        {
             return false;
         }
         let mut adapter: MIB_IF_ROW2 = zeroed();
@@ -215,8 +221,9 @@ fn physical_neighbor(peer: SocketAddr, require_neighbor: bool) -> bool {
                 adapter.Type,
                 IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211 | IF_TYPE_GIGABITETHERNET
             )
-            || !physical_name(&String::from_utf16_lossy(&adapter.Alias))
-            || !physical_name(&String::from_utf16_lossy(&adapter.Description))
+            || (expected.is_none()
+                && (!physical_name(&String::from_utf16_lossy(&adapter.Alias))
+                    || !physical_name(&String::from_utf16_lossy(&adapter.Description))))
         {
             return false;
         }
@@ -234,9 +241,13 @@ fn physical_neighbor(peer: SocketAddr, require_neighbor: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-mod darwin;
+pub(crate) mod darwin;
 #[cfg(target_os = "macos")]
-use darwin::physical_route;
+fn physical_route(peer: SocketAddr, index: u32, name: &str, neighbor: bool) -> bool {
+    name.strip_prefix("en")
+        .is_some_and(|n| n.parse::<u32>().is_ok())
+        && darwin::physical_route(peer, index, neighbor)
+}
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn physical_route(_: SocketAddr, _: u32, _: &str, _: bool) -> bool {

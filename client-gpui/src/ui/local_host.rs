@@ -875,7 +875,7 @@ impl LocalHostPanel {
                             })),
                     ),
             )
-            .children(s.addresses.lan.clone().map(|lan| row(tr::lan_address(), lan)))
+            .child(row(tr::lan_address(), s.addresses.lan.clone().unwrap_or_else(|| tr::no_address().into())))
             .child(row(tr::computer_name(), s.host.clone()))
             .child(row(
                 tr::certificate_fingerprint(),

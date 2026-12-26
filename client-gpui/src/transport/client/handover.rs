@@ -1041,8 +1041,7 @@ async fn files_after_contention() {
         let path = line.sessions._dir.path().join("clipboard-owner.focus");
         let lock_focus = || {
             let focus = std::fs::File::options().read(true).write(true).open(&path).unwrap();
-            focus.try_lock().unwrap();
-            focus
+            crate::model::clipboard_owner::hold_record(focus)
         };
         let started = Instant::now();
         let focus = lock_focus();

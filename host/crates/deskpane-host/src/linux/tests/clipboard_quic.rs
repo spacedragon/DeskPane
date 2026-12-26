@@ -177,7 +177,7 @@ async fn isolated_quic_host() {
                     assert_eq!(saved.clipboard_blocked, !allowed);
                     assert!(saved.control_enabled && saved.paired_clients[0].clipboard_enabled);
                     if allowed {
-                        rt.refresh_state(&mut *rt.state.lock().await).unwrap();
+                        rt.refresh_state().await.unwrap();
                     }
                 }
                 "revoke" => {

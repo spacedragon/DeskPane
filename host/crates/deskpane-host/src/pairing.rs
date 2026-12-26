@@ -123,7 +123,8 @@ impl ActivePairingWindow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
-    Allow,
+    Allow(deskpane_iroh::approval::VerifiedPath),
+    RouteChanged,
     Deny,
     Expired,
     Unavailable,
@@ -134,7 +135,8 @@ pub enum Decision {
 impl Decision {
     pub fn reason(self) -> Option<&'static str> {
         Some(match self {
-            Self::Allow => return None,
+            Self::Allow(_) => return None,
+            Self::RouteChanged => deskpane_iroh::approval::ROUTE_CHANGED,
             Self::Deny => "pairing_rejected_by_host",
             Self::Expired => "pairing_approval_timeout",
             Self::Unavailable => "pairing_approval_unavailable",
@@ -145,6 +147,7 @@ impl Decision {
 }
 
 pub struct PendingPairingApproval {
+    pub(crate) verify: Box<dyn FnOnce() -> Option<deskpane_iroh::approval::VerifiedPath> + Send>,
     pub comparison: Option<String>,
     pub client_id: String,
     pub client_name: String,

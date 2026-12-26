@@ -387,7 +387,7 @@ pub(super) async fn check_busy_order(basis: &Basis, path: &std::path::Path) {
 
     let block = || {
         let focus = std::fs::File::options().read(true).write(true).open(path).unwrap();
-        focus.try_lock().unwrap();
+        let focus = crate::model::clipboard_owner::hold_record(focus);
         assert!(!basis.holds());
         assert!(matches!(basis.try_hold(), ClaimAttempt::Busy));
         focus
