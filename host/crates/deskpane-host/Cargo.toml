@@ -76,6 +76,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Types and dynamic loader only. Never build the bundled codec for the Host.
+openh264-sys2 = { version = "=0.9.10", default-features = false, features = ["libloading"] }
 evdev = "0.13"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
