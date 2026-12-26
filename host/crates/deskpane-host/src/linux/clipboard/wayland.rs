@@ -162,6 +162,36 @@ impl State {
         ));
     }
 
+    fn request(&mut self, paused: bool) -> Result<()> {
+        if paused {
+            self.incoming = None;
+            self.requested = false;
+        } else if let Some(offer) = self.deferred.as_ref().filter(|_| {
+            (!self.image || self.requested)
+                && self.incoming.is_none()
+                && self.retry_after.is_none_or(|t| Instant::now() >= t)
+        }) {
+            self.retry_after = None;
+            let (rx, tx) = UnixStream::pair()?;
+            rx.set_nonblocking(true)?;
+            let receive = || {
+                (offer.0)(Some(&tx));
+                Ok(())
+            };
+            if self.image {
+                self.access.check()?;
+                receive()?;
+            } else if !self.access.request_text(receive)? {
+                self.deferred = None;
+                self.changed = true;
+                self.other = true;
+                return Ok(());
+            }
+            self.incoming = Some((rx, Vec::new(), Instant::now()));
+        }
+        Ok(())
+    }
+
     fn transfer(&mut self) -> Change {
         self.outgoing.retain_mut(|(file, bytes, start)| {
             if start.elapsed() > PNG_TIMEOUT {
@@ -185,6 +215,10 @@ impl State {
         let Some((stream, mut bytes, start)) = self.incoming.take() else {
             return Change::Unchanged;
         };
+        if !self.image && !self.access.text_allowed() {
+            self.deferred = None;
+            return Change::Other;
+        }
         let limit = if self.image { PNG_LIMIT } else { LIMIT };
         if start.elapsed() <= if self.image { PNG_TIMEOUT } else { TIMEOUT } {
             if !self.access.active() {
@@ -201,7 +235,7 @@ impl State {
                 return if self.image {
                     Change::Unchanged
                 } else {
-                    Change::TooLarge
+                    Change::TooLarge(self.access.text.clone())
                 };
             }
             match result {
@@ -210,7 +244,7 @@ impl State {
                     return if self.image {
                         Change::Png(bytes)
                     } else {
-                        Change::Text(bytes)
+                        Change::Text(bytes, self.access.text.clone())
                     };
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -255,21 +289,7 @@ impl Backend for Wayland {
             }
         }
         self.queue.dispatch_pending(&mut self.state)?;
-        if paused {
-            self.state.incoming = None;
-            self.state.requested = false;
-        } else if let Some(offer) = self.state.deferred.as_ref().filter(|_| {
-            (!self.state.image || self.state.requested)
-                && self.state.incoming.is_none()
-                && self.state.retry_after.is_none_or(|t| Instant::now() >= t)
-        }) {
-            self.state.retry_after = None;
-            let (rx, tx) = UnixStream::pair()?;
-            rx.set_nonblocking(true)?;
-            self.state.access.check()?;
-            (offer.0)(Some(&tx));
-            self.state.incoming = Some((rx, Vec::new(), Instant::now()));
-        }
+        self.state.request(paused)?;
         self.queue.flush()?;
         if self.state.stopped {
             return Err("data control withdrawn".into());
@@ -347,6 +367,7 @@ macro_rules! data_control {
                 match event {
                     device::Event::DataOffer { .. } => { state.mime = None; state.skip = false; state.has_png=false;state.own=false;state.text_alternative=false; }
                     device::Event::Selection { id } => {
+                        state.access.new_selection();
                         state.selection = state.selection.wrapping_add(1);
                         state.changed = state.listening;
                         state.image=false;

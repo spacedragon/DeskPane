@@ -171,6 +171,10 @@ impl X11 {
         let p = self.pending.as_mut().unwrap();
         let used = p.chunks.as_ref().map_or(0, Vec::len);
         let image = p.target == a.PNG;
+        if !image && p.target != a.TARGETS && !self.access.text_allowed() {
+            self.finish()?;
+            return Ok(Change::Other);
+        }
         let limit = if image { PNG_LIMIT } else { LIMIT };
         // Deletion acknowledges an INCR chunk. Never request more than
         // the remaining budget rounded up to the X11 four-byte unit.
@@ -201,14 +205,19 @@ impl X11 {
                 .find(|t| !excluded && types.contains(t))
             {
                 p.target = target;
-                self.access.check()?;
-                self.conn.convert_selection(
-                    p.window,
-                    a.CLIPBOARD,
-                    target,
-                    a.DESKPANE_TEXT,
-                    p.time,
-                )?;
+                if !self.access.request_text(|| {
+                    self.conn.convert_selection(
+                        p.window,
+                        a.CLIPBOARD,
+                        target,
+                        a.DESKPANE_TEXT,
+                        p.time,
+                    )?;
+                    Ok(())
+                })? {
+                    self.finish()?;
+                    return Ok(Change::Other);
+                }
                 return Ok(Change::Busy);
             }
             let png = !excluded
@@ -229,7 +238,7 @@ impl X11 {
                 return Ok(if image {
                     Change::Unchanged
                 } else {
-                    Change::TooLarge
+                    Change::TooLarge(self.access.text.clone())
                 });
             }
             p.chunks = Some(Vec::new());
@@ -247,7 +256,7 @@ impl X11 {
             return Ok(if image {
                 Change::Unchanged
             } else {
-                Change::TooLarge
+                Change::TooLarge(self.access.text.clone())
             });
         }
         let text = match &mut p.chunks {
@@ -266,7 +275,7 @@ impl X11 {
         Ok(if image {
             Change::Png(text)
         } else {
-            Change::Text(text)
+            Change::Text(text, self.access.text.clone())
         })
     }
 
@@ -409,6 +418,7 @@ impl Backend for X11 {
             self.access.check()?;
             match event {
                 Event::XfixesSelectionNotify(ev) if ev.selection == a.CLIPBOARD => {
+                    self.access.new_selection();
                     self.selection = self.selection.wrapping_add(1);
                     self.png_offer = None;
                     self.outgoing.clear();

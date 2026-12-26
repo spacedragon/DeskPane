@@ -59,6 +59,8 @@ pub trait LocalClipboard {
     }
     /// Called when the session gains or loses access, or the focus.
     fn set_access(&mut self, _access: ClipboardAccess) {}
+    #[cfg(target_os = "linux")]
+    fn set_linux_text_permission(&mut self, _permission: tokio::sync::watch::Receiver<()>) {}
     /// Bind Windows format checks to this turn. Only a held poll may inspect contents.
     #[cfg(windows)]
     fn set_windows_grants(&mut self, _grants: crate::transport::client::ClipboardGrants) {}
