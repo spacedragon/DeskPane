@@ -493,6 +493,7 @@ fn run_windows_display_pipeline<F>(
     let mut reported = false;
     let mut masked = false;
     let mut media_outage = false;
+    let mut repair_input = RepairInput::default();
     let mut conversion = ConverterRecovery::default();
     let mut consecutive_encoder_failures: u32 = 0;
     let mut last_runtime_failure: Option<policy::EncoderAttempt> = None;
@@ -791,7 +792,7 @@ fn run_windows_display_pipeline<F>(
                     use crate::encode::Recovery;
                     let sampled = std::time::Instant::now();
                     let valid = fresh.is_some() || pacer.has_waiting() || still.can_reuse(false) || last_bgra.is_some();
-                    let (requested_key, plan) = key.repair_input(
+                    let (requested_key, plan) = repair_input.take(
                         sampled, valid, acquire.missing_texture, &force_idr, config.recovery.as_deref(),
                     )?;
                     let present_at = fresh.as_ref().and_then(|f| f.present_at);
@@ -1139,20 +1140,16 @@ fn run_windows_display_pipeline<F>(
 
 #[cfg(any(windows, test))]
 #[derive(Default)]
-struct KeyRecovery {
+struct RepairInput {
     missing_since: Option<std::time::Instant>,
-    replacement: Option<std::time::Duration>,
-    first_seen: bool,
-    pending: bool,
-    last: Option<std::time::Duration>,
-    attempts: u8,
+    rebinds: u8,
 }
 
 #[cfg(any(windows, test))]
-impl KeyRecovery {
+impl RepairInput {
     // Consume a repair only after we have a valid input. The converter may
     // still own an old output texture after DXGI reported a missing image.
-    fn repair_input(
+    fn take(
         &mut self,
         now: std::time::Instant,
         valid: bool,
@@ -1165,18 +1162,33 @@ impl KeyRecovery {
             if missing {
                 self.missing_since.get_or_insert(now);
             }
-            if self.missing_since.is_some_and(|start| now.duration_since(start).as_millis() >= 500) {
+            if self.rebinds < 2 && self.missing_since.is_some_and(|start| now.duration_since(start).as_millis() >= 500) {
+                self.rebinds += 1;
+                self.missing_since = None;
                 return Err("desktop update did not supply usable pixels".into());
             }
             return Ok((false, Recovery::Normal));
         }
-        self.missing_since = None;
+        *self = Self::default();
         Ok((
             force.swap(false, Ordering::AcqRel),
             ctrl.map_or(Recovery::Normal, |c| std::mem::take(&mut *c.pending.lock().unwrap())),
         ))
     }
+}
 
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct KeyRecovery {
+    replacement: Option<std::time::Duration>,
+    first_seen: bool,
+    pending: bool,
+    last: Option<std::time::Duration>,
+    attempts: u8,
+}
+
+#[cfg(any(windows, test))]
+impl KeyRecovery {
     fn replacing(&mut self, now: std::time::Duration) {
         self.replacement = Some(now);
     }
@@ -1337,22 +1349,26 @@ fn repairs_keep_their_request_until_current_pixels_exist() {
     let ctrl = RecoveryControl::default();
     *ctrl.pending.lock().unwrap() = Recovery::Compact;
     let force = AtomicBool::new(true);
-    let mut key = KeyRecovery::default();
+    let mut input = RepairInput::default();
     for tick in 0..4 {
         let t = start + std::time::Duration::from_millis(tick * 100);
-        assert_eq!(key.repair_input(t, false, true, &force, Some(&ctrl)).unwrap(), (false, Recovery::Normal));
+        assert_eq!(input.take(t, false, true, &force, Some(&ctrl)).unwrap(), (false, Recovery::Normal));
         assert!(force.load(Ordering::Acquire));
         assert_eq!(*ctrl.pending.lock().unwrap(), Recovery::Compact);
     }
     let now = start + std::time::Duration::from_millis(500);
-    assert!(key.repair_input(now, false, true, &force, Some(&ctrl)).is_err());
-    assert_eq!(key.repair_input(now, true, false, &force, Some(&ctrl)).unwrap(), (true, Recovery::Compact));
+    assert!(input.take(now, false, true, &force, Some(&ctrl)).is_err());
+    for second in 1..6 {
+        let at = now + std::time::Duration::from_secs(second);
+        assert_eq!(input.take(at, false, true, &force, Some(&ctrl)).is_err(), second == 2);
+    }
+    assert_eq!(input.take(now, true, false, &force, Some(&ctrl)).unwrap(), (true, Recovery::Compact));
     assert!(!force.load(Ordering::Acquire));
     let mut pacer = FramePacer::new(30);
     assert_eq!(pacer.resolve(start,false,Some(1),None,false,|_|false).frame, Some(1));
     assert!(pacer.resolve(start + std::time::Duration::from_millis(8),false,Some(2),None,false,|_|false).frame.is_none());
     force.store(true,Ordering::Release);
-    let (force, _) = key.repair_input(now, pacer.has_waiting(), false, &force, None).unwrap();
+    let (force, _) = input.take(now, pacer.has_waiting(), false, &force, None).unwrap();
     let frame = pacer.resolve(start + std::time::Duration::from_millis(9), force, None,None,false,|_|false);
     assert_eq!(frame.frame, Some(2));
     assert!(!pacer.has_waiting());
