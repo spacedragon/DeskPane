@@ -6,8 +6,51 @@
 # --access-checks runs the focused denial and reconnect checks, without input.
 set -euo pipefail
 cd "$(dirname "$0")/../host"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+new_dir() {
+    local dir
+    if ! dir=$(mktemp -d -- "$1.XXXXXXXX") ||
+        [[ $dir != "$1".???????? || ${dir#"$1".} == */* || ! -d $dir || -L $dir ]]; then
+        echo "Cannot create private directory for $1" >&2
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
+work=$(new_dir "${TMPDIR:-/tmp}/deskpane") || exit 1
+trap 'rm -rf -- "$work"' EXIT
+declare -f new_dir >"$work/fixture.sh"
+cat >>"$work/fixture.sh" <<'FIXTURE'
+cleanup() {
+    local status=$?
+    # Pin each direct child before checking ownership so PID reuse cannot redirect signals.
+    python3 -I - "$@" <<'PYTHON' || { (( status )) || status=1; }
+import os, select, signal, sys, time
+children = set()
+for pid in map(int, sys.argv[1:]):
+    try:
+        fd = os.pidfd_open(pid)
+        with open(f"/proc/{pid}/stat") as stat:
+            if int(stat.read().rsplit(")", 1)[1].split()[1]) == os.getppid():
+                children.add(fd)
+    except (ProcessLookupError, FileNotFoundError):
+        pass
+for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 1)):
+    for fd in children:
+        try:
+            signal.pidfd_send_signal(fd, sig)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + grace
+    while children:
+        exited, _, _ = select.select(list(children), [], [], max(0, deadline - time.monotonic()))
+        if not exited:
+            break
+        children.difference_update(exited)
+if children:
+    sys.exit("Fixture children did not exit")
+PYTHON
+    exit "$status"
+}
+FIXTURE
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME="$work" XDG_RUNTIME_DIR="$work"
 unset DISPLAY XAUTHORITY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE \
@@ -52,16 +95,12 @@ fi
 env -i HOME="$work" XDG_RUNTIME_DIR="$work" PATH=/usr/bin LANG=C.UTF-8 \
     LIBGL_ALWAYS_SOFTWARE=1 KWIN_COMPOSE=Q DESKPANE_ISOLATED_CLIPBOARD=1 \
     dbus-run-session -- bash -euo pipefail -s "$test_bin" "$client_bin" "$mode" "$backend" <<'SESSION'
+source "$HOME/fixture.sh"
 export DESKPANE_TEST_OWNER="$1"
 if [[ $3 != --access-checks || $4 == images ]]; then "$1" --ignored isolated_no_display; fi
 kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --no-kactivities -s wayland-clip &
 kwin=$!
-cleanup() {
-    if [[ -n ${xwayland:-} ]]; then kill "$xwayland" 2>/dev/null || true; fi
-    kill "$kwin" 2>/dev/null || true
-    wait || true
-}
-trap cleanup EXIT
+trap 'cleanup "$kwin" ${xwayland:+"$xwayland"}' EXIT
 export WAYLAND_DISPLAY=wayland-clip
 for _ in {1..100}; do
     [[ -S "$HOME/wayland-clip" ]] && break
@@ -106,8 +145,11 @@ if [[ $4 == renewal ]]; then
             unset DISPLAY
             export WAYLAND_DISPLAY=wayland-clip
         fi
-        DESKPANE_PROFILE_DIR="$(mktemp -d "$HOME/profile.XXXXXXXX")" \
-            timeout 30 "$2" --ignored --exact "$case_name" --nocapture || status=1
+        profile=$(new_dir "$HOME/profile") || exit "$((status ? status : 1))"
+        DESKPANE_PROFILE_DIR="$profile" timeout 30 "$2" --ignored --exact "$case_name" --nocapture || {
+            result=$?
+            (( status )) || status=$result
+        }
     done
     exit "$status"
 fi
@@ -115,9 +157,10 @@ fi
 # the two endpoints. Even the no-display client pairs to a capable Host.
 if [[ $3 == --access-checks ]]; then
     DESKPANE_MOCK_DESKTOP=1 DESKPANE_LOOPBACK_ONLY=1 dbus-run-session -- bash -euo pipefail -s "$2" "$3" "$4" <<'QUIC'
+source "$HOME/fixture.sh"
 env -u DISPLAY -u WAYLAND_DISPLAY kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --no-kactivities -s wayland-host-test &
 host_display=$!
-trap 'kill "$host_display" 2>/dev/null || true; wait || true' EXIT
+trap 'cleanup "$host_display"' EXIT
 for _ in {1..100}; do
     [[ -S "$HOME/wayland-host-test" ]] && break
     sleep .05
@@ -130,8 +173,8 @@ run_link() {
             local case_name=ui::controller::paste_tests::linux_device::$name
             "$1" --list --ignored --exact "$case_name" | grep -Fx "$case_name: test" >/dev/null
             if [[ $name == isolated_reconnect_access ]]; then export DESKPANE_TEST_TEXT_ONLY=1; fi
-            DESKPANE_PROFILE_DIR="$(mktemp -d "$HOME/profile.XXXXXXXX")" \
-                timeout 45 "$1" --ignored --exact "$case_name" --nocapture
+            profile=$(new_dir "$HOME/profile") || exit 1
+            DESKPANE_PROFILE_DIR="$profile" timeout 45 "$1" --ignored --exact "$case_name" --nocapture
             unset DESKPANE_TEST_TEXT_ONLY
         done
     elif [[ $4 == access || $4 == images ]]; then
@@ -139,13 +182,13 @@ run_link() {
         if [[ $2 == headless || $2 == denied ]]; then test_name=isolated_unavailable; fi
         local case_name=ui::controller::paste_tests::linux_device::$test_name
         "$1" --list --ignored --exact "$case_name" | grep -Fx "$case_name: test" >/dev/null
-        DESKPANE_PROFILE_DIR="$(mktemp -d "$HOME/profile.XXXXXXXX")" \
-            timeout 45 "$1" --ignored --exact "$case_name" --nocapture
+        profile=$(new_dir "$HOME/profile") || exit 1
+        DESKPANE_PROFILE_DIR="$profile" timeout 45 "$1" --ignored --exact "$case_name" --nocapture
         if [[ $test_name == isolated_reconnect_access ]]; then
             case_name=ui::controller::paste_tests::linux_device::isolated_session_png
             "$1" --list --ignored --exact "$case_name" | grep -Fx "$case_name: test" >/dev/null
-            DESKPANE_PROFILE_DIR="$(mktemp -d "$HOME/profile.XXXXXXXX")" \
-                timeout 25 "$1" --ignored --exact "$case_name" --nocapture
+            profile=$(new_dir "$HOME/profile") || exit 1
+            DESKPANE_PROFILE_DIR="$profile" timeout 25 "$1" --ignored --exact "$case_name" --nocapture
         fi
     else
         exit 2
@@ -176,10 +219,11 @@ if [[ -n $2 ]]; then
     # The virtual seat has no pointer. Put a second compositor on the private
     # X server so an actual input event supplies the focused window's serial.
     dbus-run-session -- bash -euo pipefail -s "$2" <<'NESTED'
+source "$HOME/fixture.sh"
 kwin_wayland --x11-display "$DISPLAY" --width 960 --height 600 --no-lockscreen \
     --no-global-shortcuts --no-kactivities -s nested &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait || true' EXIT
+trap 'cleanup "$pid" ${client:+"$client"}' EXIT
 export WAYLAND_DISPLAY=nested
 for _ in {1..100}; do
     [[ -S "$HOME/nested" ]] && break
