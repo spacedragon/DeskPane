@@ -66,7 +66,7 @@ pub struct HostState {
 
 /// What earlier versions called a computer whose name they did not find, which
 /// was every Linux desktop.
-const UNNAMED: &str = "DeskPane-Host";
+pub const UNNAMED: &str = "DeskPane-Host";
 
 pub fn computer_name() -> String {
     let var = |name| std::env::var(name).ok();
@@ -517,5 +517,21 @@ mod tests {
         old.clipboard_blocked = true;
         fs::write(store.state_path(), serde_json::to_string(&old).unwrap()).unwrap();
         assert!(trusted(&store.load_state().unwrap()));
+    }
+
+    #[test]
+    fn unnamed_host_name_is_replaced_with_computer_name_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        let mut state = HostState {
+            host_name: UNNAMED.into(),
+            ..Default::default()
+        };
+        store.save_state(&state).unwrap();
+        assert_eq!(store.load_state().unwrap().host_name, computer_name());
+
+        state.host_name = "Custom-Name".into();
+        store.save_state(&state).unwrap();
+        assert_eq!(store.load_state().unwrap().host_name, "Custom-Name");
     }
 }

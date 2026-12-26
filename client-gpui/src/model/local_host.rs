@@ -302,6 +302,14 @@ mod tests {
             ));
             assert_eq!(route(HostOwner::Application(true), request), Route::Direct);
         }
+        assert_eq!(
+            route(HostOwner::Application(true), &Request::SetUpSharing {}),
+            Route::Direct
+        );
+        assert_eq!(
+            route(HostOwner::Service(true), &Request::SetUpSharing {}),
+            Route::Refuse
+        );
         for request in &reductions {
             assert_eq!(route(HostOwner::Service(true), request), Route::Direct);
         }
@@ -310,7 +318,11 @@ mod tests {
             HostOwner::Service(false),
             HostOwner::Application(false),
         ] {
-            for request in grants.iter().chain(&reductions) {
+            for request in grants
+                .iter()
+                .chain(&reductions)
+                .chain(std::iter::once(&Request::SetUpSharing {}))
+            {
                 assert_eq!(route(owner, request), Route::Refuse);
             }
         }

@@ -32,6 +32,8 @@ pub(crate) struct Sharing {
     pub(super) helper: fn() -> Command,
     #[cfg(test)]
     pub(super) ask: fn(&str) -> Command,
+    #[cfg(test)]
+    pub(super) accept_synthetic_input: bool,
 }
 
 impl Sharing {
@@ -50,6 +52,8 @@ impl Sharing {
             helper: || Command::new("/nonexistent"),
             #[cfg(test)]
             ask: |_| Command::new("/nonexistent"),
+            #[cfg(test)]
+            accept_synthetic_input: false,
         }
     }
 
@@ -122,9 +126,18 @@ impl Sharing {
         #[cfg(test)]
         let mut command = (self.helper)();
         command.arg("input");
+        #[cfg(not(test))]
         let portal = tokio::time::timeout(LIMIT, Portal::start(command, client, true, false))
             .await
             .map_err(|_| "portal_handshake_timeout")??;
+        #[cfg(test)]
+        let mut portal = tokio::time::timeout(LIMIT, Portal::start(command, client, true, false))
+            .await
+            .map_err(|_| "portal_handshake_timeout")??;
+        #[cfg(test)]
+        if self.accept_synthetic_input {
+            portal.input = true;
+        }
         // Never half a desktop: KDE has allowed both or neither.
         if portal.input && portal.live() {
             Ok(portal)
@@ -205,8 +218,10 @@ impl Sharing {
         Ok(portal)
     }
 
-    async fn set_up(&self) -> Result<(), String> {
+    pub(super) async fn set_up(&self) -> Result<(), String> {
         let _turn = self.turn.lock().await;
+        #[cfg(not(test))]
+        always::provide_identity();
         // Again from the start, in case something about it was wrong.
         self.ask_kde("deny").await?;
         let answer = self.ask_kde("allow").await?;

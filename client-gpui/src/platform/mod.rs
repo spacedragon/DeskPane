@@ -87,20 +87,25 @@ pub fn log_dir() -> Option<PathBuf> {
 
 /// The name other computers see when pairing.
 pub fn machine_name() -> String {
-    let name = if cfg!(windows) {
-        "COMPUTERNAME"
-    } else {
-        "HOSTNAME"
-    };
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| {
-            if cfg!(target_os = "macos") {
-                "Mac"
-            } else {
-                "DeskPane"
-            }
-            .to_string()
-        })
+    #[cfg(target_os = "linux")]
+    return deskpane_host::config::computer_name();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let name = if cfg!(windows) {
+            "COMPUTERNAME"
+        } else {
+            "HOSTNAME"
+        };
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    "Mac"
+                } else {
+                    "DeskPane"
+                }
+                .to_string()
+            })
+    }
 }

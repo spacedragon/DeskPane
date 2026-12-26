@@ -371,9 +371,10 @@ impl HostRuntime {
         Ok(())
     }
 
-    /// The desktop that local commands refer to, including an on-demand share.
+    /// The desktop that local commands refer to, including an on-demand or
+    /// system share.
     pub fn current_desktop(&self) -> Arc<dyn DesktopBackend> {
-        match self.on_demand.as_ref().and_then(OnDemand::current) {
+        match self.open_share() {
             Some(portal) => portal,
             None => self.desktop.clone(),
         }

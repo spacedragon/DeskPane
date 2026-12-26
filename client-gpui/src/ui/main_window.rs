@@ -1169,19 +1169,20 @@ impl MainWindowView {
                         .text_size(px(12.0))
                         .text_color(rgb(tokens::DANGER_FG))
                         .flex()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
                                 .child(tr::last_failure(&err_msg)),
                         )
                         .child(
                             div()
                                 .id("btn-dismiss-last-connect-err")
+                                .flex_shrink_0()
+                                .pt(px(2.0))
                                 .cursor_pointer()
                                 .text_color(rgb(tokens::DANGER_FG))
                                 .on_click(cx.listener(|this, _, _, cx| {

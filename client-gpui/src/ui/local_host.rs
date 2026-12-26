@@ -14,7 +14,7 @@ use std::time::Duration;
 use deskpane_host::display_driver::{Detection, Outcome, PINNED, fetch::Step};
 use parking_lot::Mutex;
 
-use deskpane_host::local::{Device, DisconnectTarget, Request, Snapshot};
+use deskpane_host::local::{Device, DisconnectTarget, Request, SharingSetup, Snapshot, SystemSharing};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
@@ -32,6 +32,13 @@ use crate::platform::local_host::{LocalHostControl, ServiceTask, Status};
 use crate::ui::theme::{format_duration_hms, status_dot, tokens};
 
 const POLL: Duration = Duration::from_millis(500);
+/// Retry starting the local Host about every 10 seconds when another Host holds the port.
+const RETRY_ROUNDS: u32 = 20;
+
+/// The system already tells the local user: Windows through the notice of the
+/// active tray, Linux through the indicator of its desktop portal. The banner
+/// stays, but no page or focus changes under their hands.
+const QUIET: bool = cfg!(any(windows, target_os = "linux"));
 
 /// Work that leaves the UI thread. UAC prompts can keep it waiting.
 #[derive(Clone)]
@@ -83,6 +90,7 @@ pub struct LocalHostPanel {
     status: Status,
     router: RoleRouter,
     busy: bool,
+    retry_start: bool,
     error: Option<String>,
     confirm: Option<Confirm>,
     #[cfg(windows)]
@@ -109,6 +117,7 @@ impl LocalHostPanel {
         cx.spawn(async move |this, cx| {
             if let Err(error) = start.await {
                 let _ = this.update(cx, |this, cx| {
+                    this.retry_start = error.kind() == std::io::ErrorKind::AddrInUse;
                     this.error = Some(error.to_string());
                     cx.notify();
                 });
@@ -122,11 +131,22 @@ impl LocalHostPanel {
                 loop {
                     // The driver changes rarely and enumerating it costs more.
                     let driver = round.is_multiple_of(20);
+                    let try_start = round > 0
+                        && round.is_multiple_of(RETRY_ROUNDS)
+                        && this
+                            .read_with(cx, |this, _| {
+                                this.retry_start
+                                    && !this.busy
+                                    && this.status.owner == HostOwner::Application(false)
+                            })
+                            .unwrap_or(false);
                     round = round.wrapping_add(1);
                     let control = control.clone();
-                    let (status, detection) = cx
+                    let (start_result, status, detection) = cx
                         .background_spawn(async move {
+                            let start_result = try_start.then(|| control.start_by_default());
                             (
+                                start_result,
                                 control.status(),
                                 driver.then(|| (
                                     control.display_driver(),
@@ -143,6 +163,19 @@ impl LocalHostPanel {
                         return;
                     }
                     let applied = this.update(cx, |this, cx| {
+                        if let Some(result) = start_result {
+                            match result {
+                                Ok(()) => {
+                                    this.retry_start = false;
+                                    this.error = None;
+                                }
+                                Err(error) => {
+                                    this.retry_start =
+                                        error.kind() == std::io::ErrorKind::AddrInUse;
+                                    this.error = Some(error.to_string());
+                                }
+                            }
+                        }
                         if let Some(drivers) = detection {
                             this.driver = drivers.0;
                             this.driver_support = drivers.1;
@@ -170,6 +203,7 @@ impl LocalHostPanel {
             },
             router: RoleRouter::default(),
             busy: false,
+            retry_start: false,
             error: None,
             confirm: None,
             #[cfg(windows)]
@@ -192,7 +226,7 @@ impl LocalHostPanel {
             HostOwner::Service(true) | HostOwner::Application(true)
         );
         let took_control = if running {
-            if cfg!(windows) {
+            if QUIET {
                 self.router.observe_quietly(status.snapshot.as_ref())
             } else {
                 self.router.observe(status.snapshot.as_ref())
@@ -201,8 +235,16 @@ impl LocalHostPanel {
             self.router = RoleRouter::default();
             false
         };
-        // Windows already has a single notice owned by the active tray.
-        if took_control && !cfg!(windows) {
+        if matches!(
+            status.owner,
+            HostOwner::Application(true) | HostOwner::Service(_)
+        ) {
+            self.retry_start = false;
+            if self.error.as_deref() == Some(tr::another_host_runs()) {
+                self.error = None;
+            }
+        }
+        if took_control && !QUIET {
             let name = status.snapshot.as_ref().and_then(|s| s.controller.clone());
             cx.emit(LocalHostEvent::Controlled(name.unwrap_or_default()));
         }
@@ -424,7 +466,7 @@ impl LocalHostPanel {
                 tr::service_detail()
             }
             #[cfg(target_os = "linux")]
-            HostOwner::Application(_) => tr::terminal_only_host(),
+            HostOwner::Application(_) => tr::linux_host_detail(),
             #[cfg(not(target_os = "linux"))]
             HostOwner::Application(_) => {
                 tr::foreground_detail()
@@ -499,8 +541,13 @@ impl LocalHostPanel {
                     .gap(px(20.0))
                     .children(self.render_request(&s, cx))
                     .when(running, |page| {
-                        page.child(self.render_pairing(&s, cx))
-                            .child(self.render_devices(&s, cx))
+                        page.children(
+                            s.system_sharing
+                                .as_ref()
+                                .map(|sharing| self.render_system_sharing(&s, sharing, cx)),
+                        )
+                        .child(self.render_pairing(&s, cx))
+                        .child(self.render_devices(&s, cx))
                     })
                     .children(self.render_gamepad_driver(cx))
                     .child(self.render_owner(cx))
@@ -616,6 +663,147 @@ impl LocalHostPanel {
         )
     }
 
+    fn render_system_sharing(
+        &self,
+        s: &Snapshot,
+        sharing: &SystemSharing,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let setup = sharing.setup;
+        let highlight = setup == SharingSetup::Missing || sharing.wanted || sharing.failed;
+        let (dot_color, status_text) = match setup {
+            SharingSetup::Unknown => (tokens::MUTED_FG, tr::system_sharing_checking()),
+            SharingSetup::Missing => (tokens::WARNING, tr::system_sharing_missing_status()),
+            SharingSetup::Done if sharing.failed => {
+                (tokens::WARNING, tr::system_sharing_done_status())
+            }
+            SharingSetup::Done => (tokens::SUCCESS, tr::system_sharing_done_status()),
+            SharingSetup::GamingMode
+            | SharingSetup::X11
+            | SharingSetup::OtherDesktop
+            | SharingSetup::Root
+            | SharingSetup::OldPortal => (tokens::MUTED_FG, tr::system_sharing_unsupported_status()),
+        };
+        let detail = match setup {
+            SharingSetup::Unknown | SharingSetup::Missing => tr::system_sharing_missing_detail(),
+            SharingSetup::Done => tr::system_sharing_done_detail(),
+            SharingSetup::GamingMode => tr::sharing_gaming_mode(),
+            SharingSetup::X11 => tr::sharing_x11(),
+            SharingSetup::OtherDesktop => tr::sharing_other_desktop(),
+            SharingSetup::Root => tr::sharing_root(),
+            SharingSetup::OldPortal => tr::sharing_old_portal(),
+        };
+        let problem = sharing
+            .problem
+            .as_ref()
+            .filter(|msg| setup != SharingSetup::OldPortal || msg.as_str() != tr::sharing_old_portal())
+            .cloned();
+        let button = setup.supported().then(|| {
+            let mut btn = Button::new("local-setup-sharing")
+                .label(if setup == SharingSetup::Done {
+                    tr::system_sharing_set_up_again()
+                } else {
+                    tr::system_sharing_set_up()
+                })
+                .small()
+                .disabled(self.busy || sharing.busy || !s.enabled)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run(Action::plain(|_| Request::SetUpSharing {}), cx)
+                }));
+            btn = if setup == SharingSetup::Done {
+                btn.outline()
+            } else {
+                btn.primary()
+            };
+            btn
+        });
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .p(px(20.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(if highlight {
+                tokens::WARNING_BORDER
+            } else if problem.is_some() {
+                tokens::DANGER_BORDER
+            } else {
+                tokens::BORDER
+            }))
+            .when(highlight, |card| card.bg(rgb(tokens::WARNING_BG)))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr::system_sharing()),
+                    )
+                    .child(status_dot(dot_color, 8.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(if highlight {
+                                tokens::WARNING_FG
+                            } else {
+                                tokens::MUTED_FG
+                            }))
+                            .child(status_text),
+                    ),
+            )
+            .when(sharing.wanted, |card| {
+                card.child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(tokens::WARNING_FG))
+                        .child(tr::system_sharing_wanted()),
+                )
+            })
+            .when(sharing.failed && setup == SharingSetup::Done, |card| {
+                card.child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(tokens::WARNING_FG))
+                        .child(tr::system_sharing_last_failed()),
+                )
+            })
+            .child(if setup == SharingSetup::Missing {
+                div()
+                    .min_w_0()
+                    .text_size(px(13.0))
+                    .text_color(rgb(tokens::FG))
+                    .child(detail)
+            } else {
+                muted(detail)
+            })
+            .when(!setup.supported() && setup != SharingSetup::Root, |card| {
+                card.child(muted(tr::sharing_terminals_work()))
+            })
+            .when(setup.supported() && s.iroh.is_none(), |card| {
+                card.child(muted(tr::sharing_without_network_video()))
+                    .child(muted(tr::sharing_terminals_work()))
+            })
+            .when(sharing.busy, |card| {
+                card.child(muted(tr::system_sharing_busy()))
+            })
+            .children(problem.map(|text| {
+                div()
+                    .min_w_0()
+                    .text_size(px(12.0))
+                    .text_color(rgb(tokens::DANGER_FG))
+                    .child(text)
+            }))
+            .children(button.map(|btn| div().flex().child(btn)))
+    }
+
     fn render_pairing(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {
         let lines = [
             s.code.clone(),
@@ -691,16 +879,24 @@ impl LocalHostPanel {
             .when(s.devices.is_empty(), |card| {
                 card.child(muted(tr::no_paired_devices()))
             })
+            .children(self.status.earlier.as_ref().map(|earlier| {
+                muted(tr::earlier_pairings(earlier.names(), earlier.dir.display()))
+            }))
             .children(
                 s.devices
                     .iter()
                     .enumerate()
-                    .map(|(index, device)| self.render_device(index, device, cx)),
+                    .map(|(index, device)| self.render_device(index, device, s, cx)),
             )
     }
 
-    fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
+    fn render_device(&self, index: usize, device: &Device, s: &Snapshot, cx: &mut Context<Self>) -> Div {
         let revoke = device.clone();
+        let needs_connection_code = s
+            .system_sharing
+            .as_ref()
+            .is_some_and(|sh| sh.setup.supported())
+            && !device.over_iroh();
         div()
             .pt(px(12.0))
             .border_t_1()
@@ -714,6 +910,7 @@ impl LocalHostPanel {
                 div()
                     .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(10.0))
                     .child(
@@ -722,7 +919,10 @@ impl LocalHostPanel {
                             .text_color(rgb(tokens::SECONDARY_FG)),
                     )
                     .child(div().truncate().child(device.name.clone()))
-                    .child(muted(device.short_id())),
+                    .child(muted(device.short_id()))
+                    .when(needs_connection_code, |el| {
+                        el.child(muted(tr::desktop_needs_connection_code()))
+                    }),
             )
             .child(
                 self.button(("local-revoke", index), tr::revoke_pairing(), cx, move |this, cx| {

@@ -31,8 +31,13 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
     let (record, transport) = pairing::pair(&rt, profile.path(), "visitor", snapshot, |request| {
         host.request(request).unwrap()
     });
-    // Nothing to allow: the pairing includes terminals.
+    // Nothing to allow: the pairing includes terminals, and system sharing
+    // reports why this headless environment cannot share the desktop.
     assert!(snapshot().devices[0].terminal);
+    let sharing = snapshot()
+        .system_sharing
+        .expect("Linux foreground Host must report system sharing status");
+    assert!(!sharing.setup.supported());
     let _guard = rt.enter();
     let (term, messages) = TerminalConnection::new(
         record.clone(),
@@ -48,13 +53,20 @@ fn foreground_host_starts_pauses_and_stops_without_a_desktop() {
     });
     let (client, events) = HostSessionClient::new(transport);
     client.connect(record, "legacy".into(), "visitor".into());
-    until("desktop refusal", || match events.try_recv().ok()? {
+    let reason = until("desktop refusal", || match events.try_recv().ok()? {
         HostClientEvent::Connected { .. } => panic!("unexpected desktop"),
-        HostClientEvent::HostError { fatal: true, .. } | HostClientEvent::Disconnected { .. } => {
-            Some(())
-        }
+        HostClientEvent::HostError {
+            fatal: true,
+            message,
+            ..
+        } => Some(message),
+        HostClientEvent::Disconnected { reason, .. } => Some(reason),
         _ => None,
     });
+    assert!(
+        !reason.contains("deskpane:"),
+        "refusal leaked raw diagnostic ID: {reason}"
+    );
     assert!(snapshot().controller.is_none());
     assert_eq!(snapshot().terminals, 1);
     host.close_panel();

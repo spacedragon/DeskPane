@@ -3040,10 +3040,90 @@ message!(language_save_failed,
     "Couldn’t save the language setting",
     "无法保存语言设置",
     "無法儲存語言設定");
-message!(terminal_only_host,
-    "Terminal access only. Desktop sharing requires the Host CLI.",
-    "仅提供终端。请通过主机的命令行界面共享桌面。",
-    "僅提供終端機。請透過主機的命令列介面分享桌面。");
+message!(linux_host_detail,
+    "Runs with your user rights · Stops when you quit DeskPane",
+    "以当前用户权限运行 · 退出 DeskPane 即停止",
+    "以目前使用者權限執行 · 結束 DeskPane 即停止");
+message!(system_sharing,
+    "System sharing",
+    "系统共享",
+    "系統分享");
+message!(system_sharing_set_up,
+    "Set up",
+    "设置",
+    "設定");
+message!(system_sharing_set_up_again,
+    "Set up again",
+    "重新设置",
+    "重新設定");
+message!(system_sharing_checking,
+    "Checking…",
+    "正在检查…",
+    "正在檢查…");
+message!(system_sharing_busy,
+    "Setting up system sharing…",
+    "正在设置系统共享…",
+    "正在設定系統分享…");
+message!(system_sharing_missing_status,
+    "Not set up",
+    "未设置",
+    "未設定");
+message!(system_sharing_done_status,
+    "Set up",
+    "已设置",
+    "已設定");
+message!(system_sharing_unsupported_status,
+    "Not supported",
+    "不支持",
+    "不支援");
+message!(system_sharing_missing_detail,
+    "Allow KDE to share this desktop with paired devices without asking again. Set it up once for this computer.",
+    "允许 KDE 向已配对设备共享此桌面，不再每次弹窗确认。本机只需设置一次。",
+    "允許 KDE 向已配對裝置分享此桌面，不再每次彈出視窗確認。本機只需設定一次。");
+message!(system_sharing_done_detail,
+    "Paired devices can view and control this desktop without a prompt. You can revoke this permission in KDE System Settings.",
+    "已配对设备可直接查看和控制此桌面，不再弹窗确认。你随时可以在 KDE 系统设置中撤销此权限。",
+    "已配對裝置可直接檢視和控制此桌面，不再彈出視窗確認。你隨時可以在 KDE 系統設定中撤銷此權限。");
+message!(system_sharing_wanted,
+    "A paired device tried to open this desktop. Set up system sharing so it can connect.",
+    "有已配对设备尝试打开此桌面，请先设置系统共享。",
+    "有已配對裝置嘗試開啟此桌面，請先設定系統分享。");
+message!(system_sharing_last_failed,
+    "The last attempt to share the desktop failed. Set up system sharing again to fix it.",
+    "上次共享桌面失败，请重新设置系统共享。",
+    "上次分享桌面失敗，請重新設定系統分享。");
+message!(sharing_without_network_video,
+    "Network video is unavailable right now, so the desktop cannot be shared.",
+    "当前网络视频不可用，无法共享桌面。",
+    "目前網路視訊不可用，無法分享桌面。");
+message!(sharing_gaming_mode,
+    "The desktop cannot be shared in Gaming Mode. Switch to Desktop Mode and start DeskPane there.",
+    "游戏模式下不能共享桌面。请切换到桌面模式，并在那里启动 DeskPane。",
+    "遊戲模式下無法分享桌面。請切換到桌面模式，並在那裡啟動 DeskPane。");
+message!(sharing_x11,
+    "The desktop cannot be shared in an X11 session. Sign in to a KDE Plasma session on Wayland.",
+    "X11 会话不能共享桌面。请登录 KDE Plasma 的 Wayland 会话。",
+    "X11 工作階段無法分享桌面。請登入 KDE Plasma 的 Wayland 工作階段。");
+message!(sharing_other_desktop,
+    "The desktop can only be shared from a KDE Plasma session on Wayland.",
+    "只有 KDE Plasma 的 Wayland 会话可以共享桌面。",
+    "只有 KDE Plasma 的 Wayland 工作階段可以分享桌面。");
+message!(sharing_root,
+    "The desktop cannot be shared as root. Start DeskPane as an ordinary user.",
+    "不能以 root 身份共享桌面。请以普通用户启动 DeskPane。",
+    "無法以 root 身分分享桌面。請以一般使用者啟動 DeskPane。");
+message!(earlier_pairings(names: Display, dir: Display),
+    "Paired with an earlier version and not known here: {names}. Pair them again to use them. Their old records in {dir} were not changed.",
+    "以下设备是与旧版本配对的，这里没有它们的记录：{names}。需要重新配对才能使用。{dir} 中的旧记录没有改动。",
+    "以下裝置是與舊版本配對的，這裡沒有它們的記錄：{names}。需要重新配對才能使用。{dir} 中的舊記錄沒有變更。");
+message!(sharing_terminals_work,
+    "Terminals and file transfer still work.",
+    "终端和文件传输仍可使用。",
+    "終端機和檔案傳輸仍可使用。");
+message!(desktop_needs_connection_code,
+    "Pair again with a connection code to share the desktop",
+    "用连接码重新配对后才能共享桌面",
+    "使用連線碼重新配對後才能分享桌面");
 message!(another_host_runs,
     "Another DeskPane Host is already running on this computer. Quit it first.",
     "本机已有另一个 DeskPane 主机在运行，请先退出它。",
@@ -3145,9 +3225,9 @@ message!(invalid_token,
     "配对已失效或已删除，请重新配对",
     "配對已失效或已刪除，請重新配對");
 message!(only_terminals,
-    "This Host only accepts terminals",
-    "此主机仅允许终端连接",
-    "此主機僅允許終端機連線");
+    "This Host only accepts terminals. Update DeskPane on that computer and set up “System sharing” under “Remote access”",
+    "此主机仅允许终端连接。请更新对方电脑上的 DeskPane，并在“本机被控”里设置“系统共享”",
+    "此主機僅允許終端機連線。請更新對方電腦上的 DeskPane，並在「本機受控」裡設定「系統分享」");
 message!(control_busy,
     "Another device has control",
     "其他设备正在控制",

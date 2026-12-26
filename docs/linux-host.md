@@ -1,8 +1,8 @@
 # Linux Host: Headless Terminal and KDE Wayland Sharing Preview
 
-Support for this platform is a preview. The Linux build reuses DeskPane's device pairing, pinned TLS identity, iroh QUIC, LAN discovery, device revocation and independent terminal protocol. Desktop sharing is off by default. Screen sharing has been verified on KDE Wayland on Debian 13, and on SteamOS with an isolated virtual output. Sharing a real SteamOS display has not been verified yet.
+Support for this platform is a preview. The Linux build reuses DeskPane's device pairing, pinned TLS identity, iroh QUIC, LAN discovery, device revocation and independent terminal protocol. Screen sharing has been verified on KDE Wayland on Debian 13, and on SteamOS with an isolated virtual output. Sharing a real SteamOS display has not been verified yet.
 
-In the Linux archive, `./deskpane --host` selects the Host CLI without initializing the GUI. The `./deskpane-host` symlink accepts the same options as earlier packages. Launching `./deskpane` alone opens the client. Its optional foreground Host uses a separate profile and supports terminals only.
+In the Linux archive, `./deskpane` opens the application and enables remote access by default. On KDE Plasma (Wayland), open **Remote access → System sharing** and click **Set up** once for this computer so paired devices can view and control the desktop without a dialog on reconnect, app restart or reboot. System sharing from the application currently shares the desktop and keyboard/mouse input, not audio or clipboard. `./deskpane --host` (or the `./deskpane-host` symlink) selects the Host CLI without initializing the GUI.
 
 ## Capability Matrix
 
@@ -18,11 +18,11 @@ In the Linux archive, `./deskpane --host` selects the Host CLI without initializ
 | Terminal access | Supported | [Included in pairing](pairing.md). Checked again on open, on resume and when the policy changes |
 | Process tree cleanup | Supported | Closing, shell exit, expired retention or revocation ends the processes in the same PTY session, including background jobs in their own process groups. Depends on a readable `/proc` and permission to signal the processes |
 | Root shell | Refused | Privileges are not dropped automatically. Run the Host as an ordinary user |
-| Display enumeration | Empty list by default | After consent, only the one display chosen by the user is returned. Without a logical size, only a video canvas is provided and input is off |
-| Keyboard and mouse input | Experimental | Local `--share-input`, with both keyboard and pointer granted through the RemoteDesktop portal. Video must be running |
-| Plain text and PNG clipboard sync | Experimental | Requires local `--share-input --share-clipboard`, a controlling session, active video and an unlocked KDE Wayland desktop with data control. PNG also requires a negotiated image grant |
-| Screen capture, video encoding | Experimental | Only for the given iroh device. Display chosen in the portal, PipeWire, H.264 software encoding |
-| Output mix | Experimental | Only with local `--share-audio` consent, 48 kHz stereo, 5 ms Opus, no single-process capture |
+| Display enumeration | Empty list by default | After **System sharing** is set up in the app (or after CLI portal consent), only the shared display is returned. Without a logical size, only a video canvas is provided and input is off |
+| Keyboard and mouse input | Experimental | Enabled once **System sharing** is set up in the app, or with CLI `--share-input`, when both keyboard and pointer are granted through the RemoteDesktop portal. Video must be running |
+| Plain text and PNG clipboard sync | Experimental | Not enabled in app mode yet. In CLI mode, requires local `--share-input --share-clipboard`, a controlling session, active video and an unlocked KDE Wayland desktop with data control. PNG also requires a negotiated image grant |
+| Screen capture, video encoding | Experimental | In app mode, available to every device paired with a connection code once **System sharing** is set up; in CLI mode, for the given iroh device. PipeWire, H.264 software encoding |
+| Output mix | Experimental | Not enabled in app mode yet. In CLI mode, requires local `--share-audio` consent, 48 kHz stereo, 5 ms Opus, no single-process capture |
 | Single-application access | Not supported | Linux windows are neither enumerated nor attached |
 
 `--mock-desktop` is only for protocol and automated tests. It simulates displays, input and clipboard in memory, does not represent real graphical control on Linux and should not be used to start an everyday Host.
@@ -95,7 +95,18 @@ The required desktop components were confirmed on SteamOS 3.9.5: KWin Wayland, P
 
 ### Experimental Sharing in Desktop Mode
 
-#### On-Demand Sharing and Restored Consent
+#### One-Time System Sharing in the Application
+
+When you launch `./deskpane` in a KDE Plasma Wayland session, **Remote access** is on by default (unless you previously turned it off) and uses the computer's hostname.
+
+1. Open **Remote access** and click **Set up** under **System sharing**. DeskPane writes KDE's remote-desktop permission for its fixed portal identity (`io.github.spacedragon.DeskPane`), opens the portal once to confirm video and input work, and closes it immediately. If the check fails, the permission is rolled back and the card explains why.
+2. Any device paired with a connection code (or nearby discovery) can then view and control the desktop without triggering a portal prompt—across reconnects, app restarts and system reboots. Devices paired by IP address alone can use terminals and files and are asked to pair again with a connection code for the desktop.
+3. Remote connections never trigger a portal dialog. Before **System sharing** is set up, connecting clients receive a clear message directing you to **Remote access → System sharing** on the Linux computer, and the card highlights that a device tried to connect.
+4. Click **Set up again** to reset and re-verify the permission, or revoke DeskPane's remote-desktop permission in KDE System Settings at any time.
+5. **State directory.** The application stores its Host state in `~/.deskpane/Host`. If that directory has no pairings while the CLI directory `~/.deskpane` already has pairings, the application reuses `~/.deskpane` so existing devices do not have to pair again. If both have pairings, the application uses `~/.deskpane/Host` and lists the earlier devices from `~/.deskpane` without modifying them.
+6. **Current scope.** Application-mode system sharing shares the desktop and keyboard/mouse input. Audio and clipboard sync are not included in application mode yet.
+
+#### On-Demand Sharing and Restored Consent (Host CLI)
 
 The Host starts first and keeps listening. It requests screen sharing only when a paired device enters the desktop. If the system allows it, the display does not have to be chosen again after a reconnect or a Host restart. Pair with an ordinary `serve` first and stop that Host. Then start on-demand mode from a terminal in the KDE Wayland session and keep the terminal open. The client must also be updated to a version that supports this feature.
 
@@ -178,7 +189,10 @@ Run the following tests in `host/`. The first uses only a new private D-Bus and 
 timeout 15 env -i PATH=/usr/bin:/bin /usr/bin/python3 -I crates/deskpane-host/tests/linux_portal.py
 cargo test -p deskpane-host --lib --locked linux::tests::synthetic_portal_media_over_local_quic -- --ignored --exact
 cargo test -p deskpane-host --lib --locked linux::tests::on_demand_reconnects_show_a_first_picture_each_time -- --ignored --exact
+cargo test -p deskpane-host --lib --locked linux::tests::system_sharing_serves_multiple_paired_devices_in_turn -- --ignored --exact
 ```
+
+To verify real KDE portal consent across reconnects, app restarts and a simulated reboot on a private bus with a virtual KWin compositor (without touching your real `~/.deskpane` or KDE permission store), run `scripts/test-linux-consent.sh`.
 
 The mock portal covers consent, partial consent, cancellation, other endings, a missing optional size, an invalid size, passing file descriptors, a simulated pipeline startup failure and the method parameters for keyboard and mouse. The GStreamer and FFmpeg components listed above are required. The synthetic media test checks H.264 IDR frames, embedded parameter sets, Opus datagrams, revocation and stream states. The on-demand test checks that the first and the following frames of every reconnect belong to the same generation and that background requests do not start the helper. None of these tests read a real screen, audio or clipboard or inject events into the user's desktop.
 

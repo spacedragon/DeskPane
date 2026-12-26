@@ -292,6 +292,21 @@ mod tests {
     }
 
     #[test]
+    fn plain_system_sharing_diagnostics_translate_in_all_languages() {
+        for id in super::PLAIN {
+            let wire = super::plain_diagnostic(id);
+            assert!(!wire.starts_with("deskpane:"), "{id}: {wire}");
+            for language in [English, Simplified, Traditional] {
+                assert_eq!(language.peer_message(wire), language.peer_message(id));
+                assert_ne!(language.peer_message(id), id);
+                if language != English {
+                    assert_ne!(language.peer_message(wire), wire);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn windows_input_diagnostics_use_the_viewers_language() {
         for language in [English, Simplified, Traditional] {
             for value in [

@@ -363,11 +363,16 @@ mod tests {
         ] {
             assert!(!valid_device_id(bad), "{bad:?}");
         }
-        for open in [Request::Approve { id }, Request::Resume {}] {
+        for open in [
+            Request::Approve { id },
+            Request::Resume {},
+            Request::SetUpSharing {},
+        ] {
             let open = serde_json::to_vec(&open).unwrap();
             assert!(authorize(&open, Channel::Admin, Some(3), 3, true).is_some());
             assert!(authorize(&open, Channel::Admin, Some(3), 3, false).is_none());
             assert!(authorize(&open, Channel::Operator, Some(3), 3, true).is_none());
+            assert!(authorize(&open, Channel::Status, Some(3), 3, true).is_none());
         }
         // An application of an earlier version may still ask for these.
         for gone in [

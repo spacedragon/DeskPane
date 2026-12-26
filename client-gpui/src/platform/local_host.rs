@@ -270,7 +270,11 @@ impl LocalHostControl {
                 return Ok(());
             }
             match self.start_application() {
-                Err(error) if attempts > 0 && !*self.closed.borrow() => {
+                Err(error)
+                    if error.kind() != io::ErrorKind::AddrInUse
+                        && attempts > 0
+                        && !*self.closed.borrow() =>
+                {
                     tracing::warn!("remote access has not started yet: {error}");
                     attempts -= 1;
                     std::thread::sleep(std::time::Duration::from_secs(2));

@@ -7,6 +7,8 @@ Update both devices to get every change in this release.
 - **Performance stats.** If you had them on, they now appear as **Normal** at **Bottom Right**. Choose **Detailed** in the control center to see all values again.
 - **Clipboard sync now includes images.** The existing switch covers text and images. On a Linux Host, so does `--share-clipboard`.
 - **Closing the window on Linux.** Where the new tray icon is available, closing the main window keeps DeskPane running. Choose **Quit DeskPane** in the tray menu to end it.
+- **Linux one-time system sharing.** On KDE Plasma (Wayland), open **Remote access → System sharing** in DeskPane and click **Set up** once for this computer. Paired devices can then view and control the desktop without prompts across reconnects, app restarts and reboots. Application-mode sharing does not yet include audio or clipboard sync.
+- **Linux computer name.** Linux Hosts now use the computer's hostname by default instead of `DeskPane-Host`, and clients update saved `DeskPane-Host` entries on the next connection.
 
 ## Copy text and images between computers
 
@@ -82,7 +84,7 @@ On desktops that support it, such as KDE Plasma, DeskPane now shows a tray icon 
 - **Gamepad.** We have not retested the connection fix with a physical controller. ViGEmBus, the Windows driver, is no longer maintained, and we have not completed an installation on a PC that never had it.
 - **Finder drops.** We tested dropping on the remote desktop, in a window and in full screen, only in simulation. An automated drag from the real Finder to the remote file list passed.
 - **Blurred previews.** We have not verified on a physical PC that previews disappear and no picture is saved when Windows locks or shows protected content. Simulated tests passed.
-- **Linux app.** You cannot start desktop sharing from the app window yet. Use the command line as described in `docs/linux-host.md`. We have not tested the tray icon in Gaming Mode, or hiding and reopening the window by clicking it.
+- **Linux app.** Application-mode **System sharing** currently shares desktop video and keyboard/mouse input on KDE Plasma (Wayland); audio and clipboard sync are not yet enabled in app mode (use the Host CLI flags in `docs/linux-host.md` if needed). We have not tested the tray icon in Gaming Mode, or hiding and reopening the window by clicking it.
 - **New controls.** We have not checked the bitrate slider, **Manual cap** or the new performance stats in a live session, or the virtual display controls from rc.4 with a physical Windows display.
 
 ## Installation
