@@ -338,6 +338,8 @@ pub struct AppController {
 
 #[derive(Default)]
 struct DesktopClipboard {
+    #[cfg(target_os = "linux")]
+    text_permissions: Option<tokio::sync::watch::Sender<deskpane_host::linux::clipboard::TextPermission>>,
     #[cfg(windows)]
     grants: crate::transport::client::ClipboardGrants,
 }
@@ -360,7 +362,25 @@ impl LocalClipboard for DesktopClipboard {
         if access == ClipboardAccess::Off {
             self.grants = Default::default();
         }
+        #[cfg(not(target_os = "linux"))]
         NativeBridge::clipboard_set_access(access);
+        #[cfg(target_os = "linux")]
+        NativeBridge::clipboard_set_client_access(
+            access,
+            self.text_permissions.as_ref().map(|tx| tx.subscribe()),
+        );
+        #[cfg(target_os = "linux")]
+        if access == ClipboardAccess::Off {
+            self.text_permissions = None;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn set_linux_text_permission(&mut self, permission: tokio::sync::watch::Receiver<()>) {
+        if let Some(tx) = &self.text_permissions {
+            tx.send_replace(permission);
+        } else {
+            self.text_permissions = Some(tokio::sync::watch::channel(permission).0);
+        }
     }
     #[cfg(windows)]
     fn set_windows_grants(&mut self, grants: crate::transport::client::ClipboardGrants) {

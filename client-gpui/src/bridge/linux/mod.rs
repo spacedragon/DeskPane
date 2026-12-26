@@ -17,7 +17,7 @@ use gpui_kit::RenderImage;
 use parking_lot::Mutex;
 
 use super::*;
-use deskpane_host::linux::clipboard::{Clipboard, TextRead};
+use deskpane_host::linux::clipboard::{Clipboard, TextPermission, TextRead};
 
 // The control window owns at most one active desktop grant. The controller
 // supplies the focus, session, control and clipboard preference decisions.
@@ -270,6 +270,7 @@ impl NativeBridge {
         };
         match state {
             TextRead::None => ClipboardText::None,
+            TextRead::Revoked => ClipboardText::Revoked,
             TextRead::Busy => ClipboardText::Busy,
             TextRead::TooLarge => ClipboardText::TooLarge,
             TextRead::Text(text) => ClipboardText::Text(text),
@@ -296,6 +297,19 @@ impl NativeBridge {
     }
 
     pub fn clipboard_set_access(access: ClipboardAccess) {
+        Self::set_session_access(access, Clipboard::session);
+    }
+
+    pub(crate) fn clipboard_set_client_access(
+        access: ClipboardAccess,
+        permissions: Option<tokio::sync::watch::Receiver<TextPermission>>,
+    ) {
+        Self::set_session_access(access, |paused| {
+            permissions.and_then(|rx| Clipboard::client_session(paused, rx))
+        });
+    }
+
+    fn set_session_access(access: ClipboardAccess, open: impl FnOnce(bool) -> Option<Clipboard>) {
         let mut clipboard = CLIPBOARD.lock();
         if access == ClipboardAccess::Off {
             *clipboard = SessionClipboard::Off;
@@ -305,7 +319,7 @@ impl NativeBridge {
         if let SessionClipboard::Open(current) = &mut *clipboard {
             current.set_paused(paused);
         } else {
-            *clipboard = Clipboard::session(paused)
+            *clipboard = open(paused)
                 .map_or(SessionClipboard::Unavailable, SessionClipboard::Open);
         }
     }

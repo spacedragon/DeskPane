@@ -8,7 +8,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 mod wayland;
 mod x11;
@@ -40,24 +40,55 @@ impl Payload {
 }
 
 enum Change {
+    Revoked,
     Other,
     PngOffer,
     Png(Vec<u8>),
     Unchanged,
     Clear,
     Busy,
-    TooLarge,
-    Text(Vec<u8>),
+    TooLarge(Option<TextPermission>),
+    Text(Vec<u8>, Option<TextPermission>),
+}
+
+/// Closing the original channel permanently revokes this selection.
+pub type TextPermission = watch::Receiver<()>;
+
+fn permitted(permission: &Option<TextPermission>) -> bool {
+    permission
+        .as_ref()
+        .is_none_or(|grant| grant.has_changed().is_ok())
 }
 
 /// Native I/O can outlive a single poll, especially on an incremental transfer.
 #[derive(Clone, Default)]
 struct Access {
+    // Only the client has per-format grants. Pin one across focus changes,
+    // retries and incremental transfers, even if the UI replaces it.
+    grants: Option<watch::Receiver<TextPermission>>,
+    text: Option<TextPermission>,
     live: Option<Arc<AtomicBool>>,
     closed: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Access {
+    fn new_selection(&mut self) {
+        self.text = self.grants.as_ref().map(|grants| grants.borrow().clone());
+    }
+
+    fn text_allowed(&self) -> bool {
+        self.grants.is_none() || self.text.is_some() && permitted(&self.text)
+    }
+
+    fn request_text(&self, request: impl FnOnce() -> Result<()>) -> Result<bool> {
+        self.check()?;
+        if !self.text_allowed() {
+            return Ok(false);
+        }
+        request()?;
+        Ok(true)
+    }
+
     fn active(&self) -> bool {
         self.live.as_ref().is_none_or(|v| v.load(Ordering::Acquire))
             && self.closed.as_ref().is_none_or(|v| !*v.borrow())
@@ -128,6 +159,9 @@ struct Write {
 pub enum TextRead {
     #[default]
     None,
+    /// This selection had text, but its original permission ended.
+    /// It cannot be retried or treated as an empty selection.
+    Revoked,
     Busy,
     TooLarge,
     Text(String),
@@ -140,10 +174,19 @@ struct Snapshot {
     png: Option<Arc<[u8]>>,
     count: i64,
     text: TextRead,
+    permission: Option<TextPermission>,
     pending: Option<(u64, i64)>,
 }
 
 impl Snapshot {
+    fn read_text(&self) -> TextRead {
+        if permitted(&self.permission) {
+            self.text.clone()
+        } else {
+            TextRead::Revoked
+        }
+    }
+
     fn signal_ready(latest: &Mutex<Self>, selection: u64, ready: mpsc::Sender<()>) -> Result<()> {
         latest.lock().unwrap().selection = selection;
         ready.send(())?;
@@ -170,15 +213,25 @@ impl Snapshot {
         self.selection = selection;
         self.png = None;
         self.png_offered = matches!(change, Change::PngOffer);
+        self.permission = match &change {
+            Change::Text(_, grant) | Change::TooLarge(grant) => grant.clone(),
+            _ => None,
+        };
+        let change = if permitted(&self.permission) {
+            change
+        } else {
+            Change::Revoked
+        };
         let non_text = matches!(change, Change::Other | Change::PngOffer);
         self.text = match change {
             Change::Unchanged | Change::Png(_) => unreachable!(),
             Change::Other | Change::PngOffer => TextRead::None,
             Change::Clear => TextRead::None,
+            Change::Revoked => TextRead::Revoked,
             Change::Busy => TextRead::Busy,
-            Change::TooLarge => TextRead::TooLarge,
-            Change::Text(bytes) if bytes.len() > LIMIT => TextRead::TooLarge,
-            Change::Text(bytes) => match String::from_utf8(bytes) {
+            Change::TooLarge(_) => TextRead::TooLarge,
+            Change::Text(bytes, _) if bytes.len() > LIMIT => TextRead::TooLarge,
+            Change::Text(bytes, _) => match String::from_utf8(bytes) {
                 Ok(text) if valid(&text) => TextRead::Text(text),
                 _ => TextRead::Busy,
             },
@@ -190,7 +243,7 @@ impl Snapshot {
         let number = || reserved.map_or_else(next_count, |(_, n)| n);
         match self.text {
             TextRead::Busy => self.pending = Some((selection, number())),
-            TextRead::Text(_) | TextRead::TooLarge => self.count = number(),
+            TextRead::Text(_) | TextRead::TooLarge | TextRead::Revoked => self.count = number(),
             TextRead::None if non_text => self.count = number(),
             TextRead::None => (),
         }
@@ -265,20 +318,28 @@ impl Clipboard {
     }
 
     pub fn open_with_pause(initially_paused: bool) -> Option<Self> {
-        Self::start(initially_paused, 0, None, None)
+        Self::start(initially_paused, 0, None, None, None)
     }
 
     /// A session cannot tell what was copied while access was off. Make each
     /// grant distinct even when it saw no previous selection.
     pub fn session(initially_paused: bool) -> Option<Self> {
-        Self::start(initially_paused, next_count(), None, None)
+        Self::start(initially_paused, next_count(), None, None, None)
+    }
+
+    /// Grant replacements apply only to future native selections.
+    pub fn client_session(
+        initially_paused: bool,
+        grants: watch::Receiver<TextPermission>,
+    ) -> Option<Self> {
+        Self::start(initially_paused, next_count(), None, None, Some(grants))
     }
 
     pub(super) fn portal(
         closed: tokio::sync::watch::Receiver<bool>,
         initial: Option<&mut InitialImages>,
     ) -> Option<Self> {
-        Self::start(false, next_count(), Some(closed), initial)
+        Self::start(false, next_count(), Some(closed), initial, None)
     }
 
     fn prepare(
@@ -307,6 +368,7 @@ impl Clipboard {
         baseline: i64,
         closed: Option<tokio::sync::watch::Receiver<bool>>,
         initial: Option<&mut InitialImages>,
+        grants: Option<watch::Receiver<TextPermission>>,
     ) -> Option<Self> {
         let (requests, rx) = mpsc::sync_channel(1);
         let (ready, started) = mpsc::channel();
@@ -328,6 +390,8 @@ impl Clipboard {
                     backend.bind_access(Access {
                         live: Some(live.clone()),
                         closed,
+                        grants,
+                        text: None,
                     });
                     let mut paused = initially_paused;
                     let mut transition: Option<(Instant, mpsc::Sender<()>)> = None;
@@ -367,7 +431,9 @@ impl Clipboard {
                             Ok(Request::Pause(next, done)) => {
                                 paused = next;
                                 let mut snapshot = latest.lock().unwrap();
-                                snapshot.text = TextRead::None;
+                                if snapshot.text != TextRead::Revoked {
+                                    snapshot.text = TextRead::None;
+                                }
                                 snapshot.pending = None;
                                 snapshot.png = None;
                                 snapshot.png_offered = false;
@@ -439,6 +505,7 @@ impl Clipboard {
                                 backend.write(write.text)?;
                                 let mut snapshot = latest.lock().unwrap();
                                 snapshot.text = TextRead::None;
+                                snapshot.permission = None;
                                 snapshot.pending = None;
                                 snapshot.png_offered = false;
                                 snapshot.png = None;
@@ -528,15 +595,15 @@ impl Clipboard {
         }
         self.latest
             .try_lock()
-            .map_or(TextRead::Busy, |s| s.text.clone())
+            .map_or(TextRead::Busy, |s| s.read_text())
     }
 
     pub fn read(&self) -> Option<String> {
         if self.paused || !self.live() {
             return None;
         }
-        match &self.latest.lock().unwrap().text {
-            TextRead::Text(text) => Some(text.clone()),
+        match self.latest.lock().unwrap().read_text() {
+            TextRead::Text(text) => Some(text),
             _ => None,
         }
     }

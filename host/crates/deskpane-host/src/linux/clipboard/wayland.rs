@@ -162,6 +162,35 @@ impl State {
         ));
     }
 
+    fn request(&mut self, paused: bool) -> Result<Change> {
+        if paused {
+            self.incoming = None;
+            self.requested = false;
+        } else if let Some(offer) = self.deferred.as_ref().filter(|_| {
+            (!self.image || self.requested)
+                && self.incoming.is_none()
+                && self.retry_after.is_none_or(|t| Instant::now() >= t)
+        }) {
+            self.retry_after = None;
+            let (rx, tx) = UnixStream::pair()?;
+            rx.set_nonblocking(true)?;
+            let receive = || {
+                (offer.0)(Some(&tx));
+                Ok(())
+            };
+            if self.image {
+                self.access.check()?;
+                receive()?;
+            } else if !self.access.request_text(receive)? {
+                self.deferred = None;
+                self.changed = false;
+                return Ok(Change::Revoked);
+            }
+            self.incoming = Some((rx, Vec::new(), Instant::now()));
+        }
+        Ok(Change::Unchanged)
+    }
+
     fn transfer(&mut self) -> Change {
         self.outgoing.retain_mut(|(file, bytes, start)| {
             if start.elapsed() > PNG_TIMEOUT {
@@ -185,6 +214,10 @@ impl State {
         let Some((stream, mut bytes, start)) = self.incoming.take() else {
             return Change::Unchanged;
         };
+        if !self.image && !self.access.text_allowed() {
+            self.deferred = None;
+            return Change::Revoked;
+        }
         let limit = if self.image { PNG_LIMIT } else { LIMIT };
         if start.elapsed() <= if self.image { PNG_TIMEOUT } else { TIMEOUT } {
             if !self.access.active() {
@@ -201,7 +234,7 @@ impl State {
                 return if self.image {
                     Change::Unchanged
                 } else {
-                    Change::TooLarge
+                    Change::TooLarge(self.access.text.clone())
                 };
             }
             match result {
@@ -210,7 +243,7 @@ impl State {
                     return if self.image {
                         Change::Png(bytes)
                     } else {
-                        Change::Text(bytes)
+                        Change::Text(bytes, self.access.text.clone())
                     };
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -255,27 +288,13 @@ impl Backend for Wayland {
             }
         }
         self.queue.dispatch_pending(&mut self.state)?;
-        if paused {
-            self.state.incoming = None;
-            self.state.requested = false;
-        } else if let Some(offer) = self.state.deferred.as_ref().filter(|_| {
-            (!self.state.image || self.state.requested)
-                && self.state.incoming.is_none()
-                && self.state.retry_after.is_none_or(|t| Instant::now() >= t)
-        }) {
-            self.state.retry_after = None;
-            let (rx, tx) = UnixStream::pair()?;
-            rx.set_nonblocking(true)?;
-            self.state.access.check()?;
-            (offer.0)(Some(&tx));
-            self.state.incoming = Some((rx, Vec::new(), Instant::now()));
-        }
+        let request = self.state.request(paused)?;
         self.queue.flush()?;
         if self.state.stopped {
             return Err("data control withdrawn".into());
         }
-        if paused {
-            return Ok(Change::Unchanged);
+        if paused || matches!(request, Change::Revoked) {
+            return Ok(request);
         }
         let changed = std::mem::take(&mut self.state.changed);
         if changed && self.state.image {
@@ -347,6 +366,7 @@ macro_rules! data_control {
                 match event {
                     device::Event::DataOffer { .. } => { state.mime = None; state.skip = false; state.has_png=false;state.own=false;state.text_alternative=false; }
                     device::Event::Selection { id } => {
+                        state.access.new_selection();
                         state.selection = state.selection.wrapping_add(1);
                         state.changed = state.listening;
                         state.image=false;
@@ -494,4 +514,80 @@ fn isolated_wayland_transfer_without_eof() {
     assert!(writer.write_all(b"more").is_err());
     assert_eq!(reader.read_text(), TextRead::TooLarge);
     assert_eq!(reader.count(), count);
+}
+
+#[cfg(test)]
+#[test]
+fn native_text_requests_and_completion_follow_the_original_selection() {
+    use super::{Access, Snapshot, TextRead};
+    use std::{cell::Cell, rc::Rc};
+    use tokio::sync::{broadcast, watch};
+
+    let (grant, permission) = watch::channel(());
+    let (current, grants) = watch::channel(permission);
+    let mut state = State {
+        access: Access {
+            grants: Some(grants),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let requests = Rc::new(Cell::new(0));
+    let offer = |state: &mut State| {
+        state.access.new_selection();
+        let requests = requests.clone();
+        state.deferred = Some(Deferred(Box::new(move |tx| {
+            if let Some(mut tx) = tx {
+                requests.set(requests.get() + 1);
+                tx.write_all(b"copy").unwrap();
+            }
+        })));
+    };
+    offer(&mut state);
+    state.request(true).unwrap();
+    assert_eq!(requests.get(), 0);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 1);
+    let late = state.transfer();
+    assert!(matches!(late, Change::Text(..)));
+
+    // Transport withdraws while the native session is still running.
+    offer(&mut state);
+    drop(grant);
+    assert!(matches!(state.request(false).unwrap(), Change::Revoked));
+    assert_eq!(requests.get(), 1);
+    assert!(state.deferred.is_none());
+    let (_fresh, permission) = watch::channel(());
+    current.send_replace(permission);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 1);
+
+    let mut snapshot = Snapshot::default();
+    let (changes, mut rx) = broadcast::channel(2);
+    let (images, _) = broadcast::channel(1);
+    snapshot.apply(1, late, &changes, &images);
+    assert_eq!(snapshot.read_text(), TextRead::Revoked);
+    assert!(rx.try_recv().is_err());
+    offer(&mut state);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 2);
+    snapshot.apply(2, state.transfer(), &changes, &images);
+    assert_eq!(rx.try_recv().unwrap(), "copy");
+    // The next request has already reached the owner when permission ends.
+    offer(&mut state);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 3);
+    drop(_fresh);
+    assert_eq!(snapshot.read_text(), TextRead::Revoked);
+    assert!(matches!(state.transfer(), Change::Revoked));
+    assert!(state.deferred.is_none());
+
+    state.image = true;
+    offer(&mut state);
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 3);
+    state.requested = true;
+    state.request(false).unwrap();
+    assert_eq!(requests.get(), 4);
+    assert!(matches!(state.transfer(), Change::Png(_)));
 }
