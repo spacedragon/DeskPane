@@ -1483,8 +1483,11 @@ impl VideoSink {
                 g.due.clear();
                 g.software = tier == deskpane_media_win::EncoderTier::MediaFoundationSw;
                 #[cfg(target_os = "linux")]
-                if matches!(tier, deskpane_media_win::EncoderTier::X264 | deskpane_media_win::EncoderTier::Vaapi) {
-                    g.software = tier == deskpane_media_win::EncoderTier::X264;
+                if matches!(tier, deskpane_media_win::EncoderTier::X264
+                    | deskpane_media_win::EncoderTier::OpenH264
+                    | deskpane_media_win::EncoderTier::Vaapi)
+                {
+                    g.software = tier != deskpane_media_win::EncoderTier::Vaapi;
                     g.chain = true;
                 }
                 g.compact_hevc = matches!(

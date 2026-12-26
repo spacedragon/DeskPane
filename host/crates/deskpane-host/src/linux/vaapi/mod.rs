@@ -114,11 +114,11 @@ fn bounded_frame(
 fn run(first: Request, dma: OwnedFd, software: bool) -> Option<()> {
     enum Encoder {
         Va(Box<driver::Device>),
-        Open(openh264::Encoder),
+        Open(Box<openh264::Encoder>),
     }
     let mut output = io::stdout().lock();
     let mut device = if software {
-        Encoder::Open(openh264::Encoder::open(first)?)
+        Encoder::Open(Box::new(openh264::Encoder::open(first)?))
     } else {
         Encoder::Va(Box::new(driver::Device::open(first.format)?))
     };

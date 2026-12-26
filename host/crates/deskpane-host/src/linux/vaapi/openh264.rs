@@ -92,6 +92,8 @@ impl Encoder {
         config.iPicHeight = h;
         config.iTargetBitrate = r.bps as i32;
         config.iRCMode = RC_BITRATE_MODE;
+        config.iMinQp = 12;
+        config.iMaxQp = 51;
         config.fMaxFrameRate = r.fps as f32;
         config.iTemporalLayerNum = 1;
         config.iSpatialLayerNum = 1;
@@ -190,7 +192,7 @@ impl Encoder {
         let h = r.format.height as i32;
         let n = (w * h) as usize;
         let pic = SSourcePicture {
-            iColorFormat: videoFormatI420 as i32,
+            iColorFormat: videoFormatI420,
             iPicWidth: w,
             iPicHeight: h,
             iStride: [w, w / 2, w / 2, 0],
