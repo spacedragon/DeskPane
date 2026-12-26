@@ -272,6 +272,14 @@ impl Review {
     }
 
     pub async fn watch(&mut self, c: &Connection) -> ReviewEnd {
+        self.watch_with(c, verified_path).await
+    }
+
+    async fn watch_with(
+        &mut self,
+        c: &Connection,
+        sample: impl Fn(&Connection) -> Option<VerifiedPath>,
+    ) -> ReviewEnd {
         let mut paths = c.paths_stream();
         loop {
             tokio::select! {
@@ -279,7 +287,12 @@ impl Review {
                 snapshot = paths.next() => if snapshot.is_none() { return ReviewEnd::Closed; },
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             }
-            let path = verified_path(c);
+            let path = sample(c);
+            // The timer can win the select even when closure is ready.
+            // Never charge a normal close against the review's gap budget.
+            if c.close_reason().is_some() {
+                return ReviewEnd::Closed;
+            }
             if self.lost(Instant::now(), path.map(VerifiedPath::peer)) {
                 return ReviewEnd::Lost;
             }
@@ -484,12 +497,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn review_ends_on_close_and_proofs_cannot_be_replayed() {
-        use crate::{Endpoint, EndpointAddr, RelayMode};
+    async fn endpoints() -> (crate::Endpoint, crate::Endpoint) {
+        use crate::{Endpoint, RelayMode};
         use iroh::endpoint::presets;
-        use std::time::Duration;
-        use tokio::time::timeout;
         let local = || {
             Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
@@ -499,6 +509,74 @@ mod tests {
         };
         let server = local().alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
         let client = local().bind().await.unwrap();
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn nearby_final_close_after_three_recovered_gaps_is_not_a_fourth_gap() {
+        use deskpane_protocol::{
+            read_message, write_message, MessageBody, PairResponse, WireMessage,
+        };
+        use std::future::Future;
+        let (host, client) = endpoints().await;
+        let addr = crate::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (conn, peer) = tokio::join!(client.connect(addr, ALPN), async {
+            host.accept().await.unwrap().await.unwrap()
+        });
+        let conn = conn.unwrap();
+        let (mut request, mut response) = conn.open_bi().await.unwrap();
+        let tag = send(&mut request, &conn, "Visitor").await.unwrap();
+        let (mut writer, mut reader) = peer.accept_bi().await.unwrap();
+        assert_eq!(receive(&mut reader, &peer).await.unwrap().1, tag);
+
+        // Simulate a verified LAN on loopback until the real connection closes.
+        let path = fixture();
+        let mut reviews: Vec<_> = (0..100)
+            .map(|_| {
+                let mut review = Review::client(path);
+                for _ in 0..3 {
+                    assert!(!review.lost(Instant::now(), None));
+                    assert!(!review.lost(Instant::now(), Some(path.peer())));
+                }
+                review
+            })
+            .collect();
+        let mut watches: Vec<_> = reviews
+            .iter_mut()
+            .map(|r| Box::pin(r.watch_with(&conn, |c| c.close_reason().is_none().then_some(path))))
+            .collect();
+        for watch in &mut watches {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(watch.as_mut().poll(&mut cx).is_pending());
+        }
+        let reply = WireMessage::v1(MessageBody::PairResponse(PairResponse {
+            approved: true,
+            host_id: "host".into(),
+            host_name: "Host".into(),
+            auth_token: Some("fixture".into()),
+            reason: None,
+        }));
+        write_message(&mut writer, &reply).await.unwrap();
+        writer.finish().unwrap();
+        writer.stopped().await.unwrap();
+        peer.close(0u32.into(), b"");
+        conn.closed().await;
+        // Make both arms ready without depending on packet timing.
+        tokio::time::sleep(Duration::from_millis(510)).await;
+        let mut lost = 0;
+        for watch in watches {
+            lost += usize::from(watch.await == ReviewEnd::Lost);
+        }
+        let msg = read_message(&mut response).await.unwrap().unwrap();
+        assert!(matches!(msg.body, MessageBody::PairResponse(r) if r.approved));
+        assert_eq!(lost, 0);
+    }
+
+    #[tokio::test]
+    async fn review_ends_on_close_and_proofs_cannot_be_replayed() {
+        use crate::EndpointAddr;
+        use tokio::time::timeout;
+        let (server, client) = endpoints().await;
         let socket = server.bound_sockets()[0];
         let remote = EndpointAddr::new(server.id()).with_ip_addr(socket);
         let mut previous = Vec::new();
