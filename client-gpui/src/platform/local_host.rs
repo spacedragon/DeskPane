@@ -54,6 +54,9 @@ pub struct Status {
 
 pub struct LocalHostControl {
     application: Mutex<Option<ForegroundHost>>,
+    /// Held while the application starts its Host, which happens on its own
+    /// and on the user's request.
+    starting: Mutex<()>,
     closed: tokio::sync::watch::Sender<bool>,
 }
 
@@ -61,6 +64,7 @@ impl Default for LocalHostControl {
     fn default() -> Self {
         Self {
             application: Mutex::new(None),
+            starting: Mutex::new(()),
             closed: tokio::sync::watch::channel(false).0,
         }
     }
@@ -221,8 +225,50 @@ impl LocalHostControl {
         Outcome::Failed
     }
 
+    /// The state of the Host that this application runs itself.
+    fn host_dir() -> std::path::PathBuf {
+        super::profile_dir().join("Host")
+    }
+
+    /// Remote access is on unless the user turned it off. Right after an
+    /// update the previous version may still have the port.
+    pub fn start_by_default(&self) -> io::Result<()> {
+        let mut attempts = 10;
+        loop {
+            if self.owner() != HostOwner::Application(false)
+                || deskpane_host::config::HostStore::turned_off(Self::host_dir())
+            {
+                return Ok(());
+            }
+            match self.start_application() {
+                Err(error) if attempts > 0 && !*self.closed.borrow() => {
+                    tracing::warn!("remote access has not started yet: {error}");
+                    attempts -= 1;
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// The one switch for remote access. The choice survives a restart.
+    pub fn turn_on(&self) -> io::Result<()> {
+        if self.owner() == HostOwner::Application(false) {
+            self.start_application()?;
+        }
+        self.request(Request::Resume {})
+    }
+
+    /// Ends every session first, whatever happens to the saved choice.
+    pub fn turn_off(&self) -> io::Result<()> {
+        let saved = self.request(Request::Pause {});
+        self.stop_application();
+        saved
+    }
+
     /// Makes this computer reachable while the application runs.
     pub fn start_application(&self) -> io::Result<()> {
+        let _starting = self.starting.lock();
         match self.owner() {
             HostOwner::Application(false) => {
                 if *self.closed.borrow() {
@@ -325,7 +371,7 @@ fn open(closed: tokio::sync::watch::Receiver<bool>) -> io::Result<ForegroundHost
     } else {
         ([0, 0, 0, 0], deskpane_iroh::DEFAULT_QUIC_PORT).into()
     };
-    let dir = super::profile_dir().join("Host");
+    let dir = LocalHostControl::host_dir();
     if mock() {
         return ForegroundHost::start(ForegroundOptions {
             dir,

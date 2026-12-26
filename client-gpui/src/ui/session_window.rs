@@ -1245,11 +1245,7 @@ impl SessionWindowView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(if host_connected && !ctrl.desktop_access.clipboard {
-                                tr::no_clipboard()
-                            } else {
-                                tr::sync_clipboard()
-                            })
+                            .child(preferences::clipboard_problem(ctrl, host).unwrap_or_else(tr::sync_clipboard))
                             .child(preferences::clipboard(
                                 &self.controller,
                                 host,
@@ -1951,6 +1947,9 @@ impl SessionWindowView {
                                 });
                             })),
                     ))
+                    .children(ctrl.session_host().and_then(|host| {
+                        preferences::gamepad_row(&self.controller, host, Surface::Session, cx)
+                    }))
                     .child(
                         div()
                             .h(px(32.0))

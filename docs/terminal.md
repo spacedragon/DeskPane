@@ -1,19 +1,11 @@
 # Independent Terminal
 
-Open the command line of a paired Host directly from the Mac, without opening the desktop and without any audio or video streams. The terminal uses the same encrypted transport and device pairing as the desktop, but needs separate permission on the Host. The following describes Windows. For building the Linux preview, trying it on loopback, its capabilities and the limits on SteamOS, see [Linux Host](linux-host.md).
+Open the command line of a paired Host directly from the Mac, without opening the desktop and without any audio or video streams. The terminal uses the same encrypted transport and device pairing as the desktop, and needs no further permission. The following describes Windows. For building the Linux preview, trying it on loopback, its capabilities and the limits on SteamOS, see [Linux Host](linux-host.md).
 
 ## Preparation
 
 1. Run the DeskPane service on Windows and log in a user. The Mac must be paired first, see the [pairing instructions](../README.md#gpui-pairing-over-iroh-or-tls).
-2. Allow this Mac to use the terminal on Windows. **Pairing itself does not include terminal permission. It is off by default for new and existing pairings.**
-
-| Run mode | Allow | Withdraw |
-| --- | --- | --- |
-| Service and tray | “Terminal access” (终端权限) under “Access policy” (访问策略) in the panel, or “Terminal permissions” (独立终端权限) in the tray menu. Tick the device and confirm UAC | Untick it in the same menu, no administrator needed |
-| Foreground `serve` of the development console Host is running | Enter `terminal allow <id>` in its console | `terminal deny <id>` |
-| No foreground Host is running | `deskpane-host.exe terminal allow <id>` | `deskpane-host.exe terminal deny <id>` |
-
-Use `devices` to look up the device ID. The subcommands only change the saved settings and do not notify a running Host.
+2. Pairing includes the terminal, see [What Pairing Allows](pairing.md). A Windows Host of version 0.2.3-rc.5 or earlier still withholds it until you allow the device there or update the Host.
 
 Foreground mode requests elevation by default, and an elevated Host refuses to open terminals. If you need the terminal, use `deskpane-host.exe serve --no-elevate`, at the price of not being able to control administrator windows. Service mode does not have this trade-off.
 
@@ -49,7 +41,7 @@ After more than 30 seconds the shell and its child processes are ended. Click �
 
 | Message | What to do |
 | --- | --- |
-| This device has no terminal permission yet (此设备尚未获得终端权限) | Allow it on Windows as described above |
+| This Host still limits terminals (此主机仍限制终端使用) | Only Hosts of version 0.2.3-rc.5 or earlier show this. Update DeskPane on the Host |
 | The pairing is invalid or was revoked (配对已失效或已被撤销) | Pair again |
 | Windows has paused remote control (主机已暂停远程控制) | Resume remote control on Windows |
 | no active console session | Log in locally on Windows first |
@@ -60,9 +52,9 @@ After more than 30 seconds the shell and its child processes are ended. Click �
 ## Security Boundaries
 
 - **Identity**: the shell runs as the ordinary user logged in at the physical console. The service obtains that user's token through `WTSQueryUserToken`, while a foreground Host uses its own token. Tokens that belong to SYSTEM, a service account or another session, are elevated, have the administrators group enabled or have high integrity are always refused. Dropping privileges is not attempted. Administrator accounts with UAC turned off and the built-in Administrator account can therefore not use the terminal.
-- **What it can do**: the terminal has all permissions of that user. Every file an ordinary user can read or write and every program the user can run is available to an allowed device. If UAC is triggered from the terminal, the confirmation only appears on the secure desktop of Windows.
-- **When it is checked again**: opening and resuming both check the device token, the terminal permission and the remote control switch. Withdrawing terminal permission, revoking the pairing or pausing remote control immediately ends open terminals. “Disconnect now” (立即断开) also closes all terminals.
-- **Who can grant it**: in service mode, enabling terminal permission needs an administrator, withdrawing it does not. In foreground mode it is decided by the users who can operate its console or read and write its configuration.
+- **What it can do**: the terminal has all permissions of that user. Every file an ordinary user can read or write and every program the user can run is available to a paired device. If UAC is triggered from the terminal, the confirmation only appears on the secure desktop of Windows.
+- **When it is checked again**: opening and resuming both check the device token and the remote control switch. Revoking the pairing or turning off remote access immediately ends open terminals. “Disconnect now” (立即断开) also closes all terminals.
+- **Who can grant it**: whoever can approve a pairing. In service mode that needs an administrator. In foreground mode it is decided by the users who can operate the application or its console, or read and write its configuration.
 - **Resources**: on Windows every shell runs in its own job object. On Linux, closing cleans up all process groups in the same PTY session. The whole Host runs at most 64 terminals. If the terminal window reads slowly, the Host makes the program wait and does not buffer output without limit.
 - **Logs**: terminal input and output are not recorded.
 

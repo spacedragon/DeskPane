@@ -1443,6 +1443,15 @@ impl HostSessionClient {
         })
     }
 
+    /// This device syncs the clipboard, but the Host has it off for everyone.
+    /// Only Hosts of earlier versions have a switch for that.
+    pub(crate) fn clipboard_off_on_host(&self) -> bool {
+        self.active.lock().as_ref().is_some_and(|handle| {
+            let out = handle.outbound.lock();
+            !out.clipboard_disabled && out.clipboard_policy == Some(0)
+        })
+    }
+
     /// Why copied text cannot leave, though both sides share the clipboard.
     /// None if either does not, or while the UI knows that it has no control.
     pub(crate) fn text_stop(&self) -> Option<TextStop> {

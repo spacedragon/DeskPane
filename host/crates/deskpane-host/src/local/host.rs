@@ -147,11 +147,6 @@ impl LocalHost {
         let tray = matches!(req, Request::TrayStatus {});
         match req {
             Request::Disconnect {} | Request::DisconnectDesktop { .. } => (),
-            Request::SetClipboard { allowed } => {
-                rt.set_clipboard_allowed(allowed)
-                    .await
-                    .map_err(io::Error::other)?;
-            }
             Request::Pause {} => {
                 // Cancel first, including stalled sends and in-flight pairing.
                 gate.send_replace(false);
@@ -195,36 +190,6 @@ impl LocalHost {
                         Decision::Deny
                     })
                     .map_err(|_| denied())?;
-            }
-            Request::AllowGamepad { ref id } | Request::DenyGamepad { ref id } => {
-                let allow = matches!(req, Request::AllowGamepad { .. });
-                if !rt
-                    .set_gamepad_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Err(denied());
-                }
-            }
-            Request::AllowTerminal { ref id } | Request::DenyTerminal { ref id } => {
-                let allow = matches!(req, Request::AllowTerminal { .. });
-                if !rt
-                    .set_terminal_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Err(denied());
-                }
-            }
-            Request::AllowFileTransfer { ref id } | Request::DenyFileTransfer { ref id } => {
-                let allow = matches!(req, Request::AllowFileTransfer { .. });
-                if !rt
-                    .set_file_transfer_enabled(id, allow)
-                    .await
-                    .map_err(io::Error::other)?
-                {
-                    return Err(denied());
-                }
             }
             Request::Revoke { ref id } => {
                 if !rt.revoke_client(id).await.map_err(io::Error::other)? {

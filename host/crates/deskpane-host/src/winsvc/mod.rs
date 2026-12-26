@@ -152,35 +152,8 @@ fn run(role: &Role) -> Result<()> {
             };
             std::process::exit(outcome.code() as i32)
         }
-        Role::AllowGamepad(id) | Role::AllowTerminal(id) | Role::AllowFileTransfer(id)
-            if admin() && installed_program()? =>
-        {
-            if !valid_device_id(id) {
-                return Err(denied());
-            }
-            let device = call(Request::Status {})?
-                .devices
-                .into_iter()
-                .find(|d| d.id == *id)
-                .ok_or_else(|| io::Error::other(tr::already_unpaired()))?;
-            let (question, request) = match role {
-                Role::AllowGamepad(_) => (
-                    tr::allow_gamepad_question(device.name, &device.id),
-                    Request::AllowGamepad { id: device.id },
-                ),
-                Role::AllowTerminal(_) => (
-                    tr::terminal_question(device.name, &device.id),
-                    Request::AllowTerminal { id: device.id },
-                ),
-                Role::AllowFileTransfer(_) => (
-                    tr::allow_file_transfer_question(device.name, &device.id),
-                    Request::AllowFileTransfer { id: device.id },
-                ),
-                _ => unreachable!(),
-            };
-            if confirm(&question) {
-                call(request)?;
-            }
+        Role::Grant(_) => {
+            notice(tr::pairing_covers_everything());
             Ok(())
         }
         _ => Err(denied()),

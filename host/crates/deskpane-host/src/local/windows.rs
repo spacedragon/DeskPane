@@ -31,7 +31,6 @@ use windows_sys::Win32::{
 /// the service. Upgrades and uninstallation remove it.
 pub const LEGACY_APPLICATION: &str = "deskpane-gpui.exe";
 pub const SERVICE_NAME: &str = "DeskPaneHost";
-pub use crate::role::ALLOW_TERMINAL;
 /// Held by whichever process shows the tray icon and relays the clipboard.
 pub const TRAY_MUTEX: &str = r"Local\DeskPane.Host.Tray.v1";
 type Result<T> = io::Result<T>;
@@ -337,14 +336,6 @@ pub fn elevation(role: &str, installer: &Path) -> Result<(PathBuf, u32)> {
         _ if role
             .strip_prefix("--review=")
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)) =>
-        {
-            installed()?
-        }
-        _ if role
-            .strip_prefix(ALLOW_TERMINAL)
-            .or_else(|| role.strip_prefix(crate::role::ALLOW_GAMEPAD))
-            .or_else(|| role.strip_prefix(crate::role::ALLOW_FILE_TRANSFER))
-            .is_some_and(valid_device_id) =>
         {
             installed()?
         }

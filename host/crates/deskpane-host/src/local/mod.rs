@@ -23,6 +23,9 @@ pub struct Snapshot {
     /// Only returned for TrayStatus. Legacy readers reject unknown fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<DesktopVisit>,
+    /// Always true since pairing alone decides, like the flags in `Device`.
+    /// Older applications still require these fields, and older services
+    /// still report what they withhold.
     pub clipboard_allowed: bool,
     pub clipboard_active: bool,
     pub input_error: Option<String>,
@@ -106,6 +109,13 @@ pub enum DisconnectTarget {
 }
 
 impl Snapshot {
+    /// Whether the Host is an earlier version that still withholds something
+    /// from a paired device.
+    pub fn withholds(&self) -> bool {
+        let everything = |d: &Device| d.gamepad && d.terminal && d.file_transfer;
+        !self.devices.is_empty() && !(self.clipboard_allowed && self.devices.iter().all(everything))
+    }
+
     pub fn disconnect_target(&self) -> Option<DisconnectTarget> {
         if self.controller.is_some() {
             self.desktop
@@ -172,9 +182,6 @@ pub enum Channel {
 pub enum Request {
     Clipboard {},
     ClipboardImage {},
-    SetClipboard {
-        allowed: bool,
-    },
     Disconnect {},
     /// End the visitor's desktop without cancelling independent terminals.
     DisconnectDesktop {
@@ -194,20 +201,6 @@ pub enum Request {
         id: String,
     },
     Resume {},
-    AllowGamepad { id: String },
-    DenyGamepad { id: String },
-    AllowTerminal {
-        id: String,
-    },
-    DenyTerminal {
-        id: String,
-    },
-    AllowFileTransfer {
-        id: String,
-    },
-    DenyFileTransfer {
-        id: String,
-    },
     /// Forgets a paired device and ends its sessions.
     Revoke {
         id: String,
@@ -219,23 +212,16 @@ impl Request {
         match self {
             Self::Clipboard {} => Channel::Clipboard,
             Self::ClipboardImage {} => Channel::ClipboardImage,
-            Self::SetClipboard { .. } | Self::Disconnect {} | Self::DisconnectDesktop { .. } => {
-                Channel::Operator
-            }
             Self::Status {} | Self::TrayStatus {} => Channel::Status,
-            Self::Review { .. }
+            Self::Disconnect {}
+            | Self::DisconnectDesktop { .. }
+            | Self::Review { .. }
             | Self::Generate {}
             | Self::Pause {}
             | Self::Deny { .. }
-            | Self::DenyGamepad { .. }
-            | Self::DenyTerminal { .. }
-            | Self::DenyFileTransfer { .. }
             | Self::Revoke { .. } => Channel::Operator,
-            Self::Approve { .. }
-            | Self::Resume {}
-            | Self::AllowGamepad { .. }
-            | Self::AllowTerminal { .. }
-            | Self::AllowFileTransfer { .. } => Channel::Admin,
+            // Whatever opens this computer to others.
+            Self::Approve { .. } | Self::Resume {} => Channel::Admin,
         }
     }
 }
@@ -317,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn only_administrators_grant_terminals_and_replies_stay_bounded() {
+    fn only_administrators_open_the_service_and_replies_stay_bounded() {
         let id = format!("iroh:{}", "f".repeat(64));
         assert!(valid_device_id(&id));
         for bad in [
@@ -330,13 +316,22 @@ mod tests {
         ] {
             assert!(!valid_device_id(bad), "{bad:?}");
         }
-        let allow = serde_json::to_vec(&Request::AllowTerminal { id: id.clone() }).unwrap();
-        assert!(authorize(&allow, Channel::Admin, Some(3), 3, true).is_some());
-        assert!(authorize(&allow, Channel::Admin, Some(3), 3, false).is_none());
-        assert!(authorize(&allow, Channel::Operator, Some(3), 3, true).is_none());
-        let deny = serde_json::to_vec(&Request::DenyTerminal { id: "x".repeat(96) }).unwrap();
-        assert!(deny.len() <= MAX_REQUEST);
-        assert!(authorize(&deny, Channel::Operator, Some(3), 3, false).is_some());
+        for open in [Request::Approve { id }, Request::Resume {}] {
+            let open = serde_json::to_vec(&open).unwrap();
+            assert!(authorize(&open, Channel::Admin, Some(3), 3, true).is_some());
+            assert!(authorize(&open, Channel::Admin, Some(3), 3, false).is_none());
+            assert!(authorize(&open, Channel::Operator, Some(3), 3, true).is_none());
+        }
+        // An application of an earlier version may still ask for these.
+        for gone in [
+            &br#"{"action":"AllowTerminal","id":"a"}"#[..],
+            br#"{"action":"DenyTerminal","id":"a"}"#,
+            br#"{"action":"SetClipboard","allowed":false}"#,
+        ] {
+            for channel in [Channel::Admin, Channel::Operator] {
+                assert!(authorize(gone, channel, Some(3), 3, true).is_none());
+            }
+        }
         // Taking access away never needs an administrator.
         let revoke = serde_json::to_vec(&Request::Revoke { id: "x".repeat(96) }).unwrap();
         assert!(revoke.len() <= MAX_REQUEST);
@@ -357,6 +352,22 @@ mod tests {
             ..Snapshot::default()
         };
         assert!(serde_json::to_vec(&full).unwrap().len() + 3000 < MAX_REPLY);
+    }
+
+    #[test]
+    fn a_service_of_an_earlier_version_is_recognized_by_what_it_withholds() {
+        let read = |clipboard: bool, device: &str| -> Snapshot {
+            let mut json = serde_json::to_value(Snapshot::default()).unwrap();
+            json["clipboard_allowed"] = clipboard.into();
+            json["devices"] = serde_json::from_str(device).unwrap();
+            serde_json::from_value(json).unwrap()
+        };
+        let full = r#"[{"id":"a","name":"A","gamepad":true,"terminal":true,"file_transfer":true}]"#;
+        assert!(!read(true, full).withholds());
+        assert!(read(false, full).withholds());
+        // Before file transfer and the gamepad existed, neither was reported.
+        assert!(read(true, r#"[{"id":"a","name":"A","terminal":true}]"#).withholds());
+        assert!(!read(false, "[]").withholds(), "nobody to withhold it from");
     }
 
     #[test]
@@ -402,7 +413,6 @@ mod tests {
             Request::TrayStatus {},
             Request::Disconnect {},
             Request::DisconnectDesktop { id: "visit".into() },
-            Request::SetClipboard { allowed: false },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();
             for channel in [

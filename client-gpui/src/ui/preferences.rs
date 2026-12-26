@@ -164,6 +164,75 @@ fn clipboard_switch(surface: Surface, connected: bool, supported: bool, enabled:
         .disabled(blocked || (surface == Surface::Session && !connected))
 }
 
+/// What to say about the clipboard next to its switch, if anything is wrong.
+pub fn clipboard_problem(ctrl: &AppController, host: &PairedHostRecord) -> Option<&'static str> {
+    if !ctrl.is_host_connected_for(&host.host_id) {
+        None
+    } else if !ctrl.desktop_access.clipboard {
+        Some(tr::no_clipboard())
+    } else {
+        ctrl.clipboard_off_on_host().then(tr::clipboard_off_on_host)
+    }
+}
+
+/// The gamepad of this computer, and why this Host does not take it.
+/// Nothing on Linux, where this application does not read gamepads.
+pub fn gamepad_row(
+    controller: &Entity<AppController>,
+    host: &PairedHostRecord,
+    surface: Surface,
+    cx: &App,
+) -> Option<Div> {
+    if cfg!(target_os = "linux") {
+        return None;
+    }
+    let dark = surface == Surface::Session;
+    let ctrl = controller.read(cx);
+    let refused = ctrl.is_host_connected_for(&host.host_id) && !ctrl.host_gamepad;
+    let controller = controller.clone();
+    let color = match (refused, dark) {
+        (true, true) => 0xFDE68A,
+        (true, false) => tokens::WARNING_FG,
+        (false, true) => 0xA1A1AA,
+        (false, false) => tokens::MUTED_FG,
+    };
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(tr::use_gamepad())
+                    .child(
+                        div()
+                            .text_size(px(if dark { 11. } else { 12. }))
+                            .text_color(rgb(color))
+                            .child(if refused { tr::gamepad_refused() } else { tr::use_gamepad_hint() }),
+                    ),
+            )
+            .child(
+                Switch::new("use-gamepad")
+                    .accessibility_label(tr::use_gamepad())
+                    .checked(ctrl.profile(surface).gamepad)
+                    .color(rgb(0x3B82F6))
+                    .on_change(move |checked, _, cx| {
+                        let on = *checked;
+                        controller.update(cx, |ctrl, cx| {
+                            ctrl.edit_profile(surface, |p| p.gamepad = on);
+                            cx.notify();
+                        });
+                    }),
+            ),
+    )
+}
+
 fn office_chroma_444_switch(
     surface: Surface,
     state: &crate::model::chroma::ChromaDisplayState,

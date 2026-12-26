@@ -331,6 +331,8 @@ pub struct AppController {
     _bridge_task: Task<()>,
     _host_task: Task<()>,
     gamepad_task: Option<Task<()>>,
+    /// The Host of this session takes a gamepad from this device.
+    pub(super) host_gamepad: bool,
     _tick_task: Task<()>,
 }
 
@@ -659,6 +661,7 @@ impl AppController {
             _bridge_task: bridge_task,
             _host_task: host_task,
             gamepad_task: None,
+            host_gamepad: false,
             _tick_task: tick_task,
         };
         controller.reconcile_standby_preview_for_selected_host();
@@ -2029,6 +2032,7 @@ impl AppController {
                 self.local_pcm = false;
                 self.remote_pcm = false;
                 self.host_scene = welcome.capabilities.host_scene;
+                self.host_gamepad = welcome.capabilities.gamepad;
                 self.gamepad_task = welcome.capabilities.gamepad.then(|| Self::gamepad_task(cx));
                 self.mode_classifier.use_host(self.host_scene);
                 self.app_scene = None;
@@ -3916,6 +3920,10 @@ impl AppController {
     pub fn clipboard_off_unsaved(&self, host_id: &str) -> bool {
         self.pairing_store.has_unsaved_off(host_id)
             && !(self.is_host_connected_for(host_id) && self.clipboard_state.is_on())
+    }
+
+    pub(super) fn clipboard_off_on_host(&self) -> bool {
+        self.host_client.clipboard_off_on_host()
     }
 
     pub fn set_clipboard_sync(&mut self, host_id: &str, mut enabled: bool) {

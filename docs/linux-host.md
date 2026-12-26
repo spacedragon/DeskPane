@@ -15,7 +15,7 @@ In the Linux archive, `./deskpane --host` selects the Host CLI without initializ
 | Independent PTY terminal | Supported | One shell and one independent connection per tab, without using the graphical control slot |
 | Chinese and other UTF-8 input and output | Supported | The protocol carries raw PTY bytes without converting the encoding locally |
 | Resizing, reconnecting, bounded replay | Supported | Uses the existing 30-second retention and 256 KiB output buffer |
-| Granting and revoking terminal access | Supported | Pairing does not include terminal permission by default. It is checked again on open, on resume and when the policy changes |
+| Terminal access | Supported | [Included in pairing](pairing.md). Checked again on open, on resume and when the policy changes |
 | Process tree cleanup | Supported | Closing, shell exit, expired retention or revocation ends the processes in the same PTY session, including background jobs in their own process groups. Depends on a readable `/proc` and permission to signal the processes |
 | Root shell | Refused | Privileges are not dropped automatically. Run the Host as an ordinary user |
 | Display enumeration | Empty list by default | After consent, only the one display chosen by the user is returned. Without a logical size, only a video canvas is provided and input is off |
@@ -67,30 +67,27 @@ printf '%s\n' '{"enabled":false}' > "$STATE/iroh.json"
   --print-ready-json
 ```
 
-After a client on the same machine has started pairing, check the verification code in the Host console and enter `approve`. Then look up the device ID. If the Host is stopped, separate subcommands can grant terminal permission:
+After a client on the same machine has started pairing, check the verification code in the Host console and enter `approve`. The device can now [use the terminal](pairing.md). Look up device IDs with:
 
 ```bash
 ./target/debug/deskpane-host --state-dir "$STATE" devices
-./target/debug/deskpane-host --state-dir "$STATE" terminal allow <client-id>
 ```
 
 The output of `devices` contains device tokens. Keep it secret and never paste it into logs or tickets. If the Host is running in the foreground, separate subcommands do not tell it to reload its state. Enter the commands directly in its console instead:
 
 ```text
 devices
-terminal allow <client-id>
-terminal deny <client-id>
 revoke <client-id>
 quit
 ```
 
-`terminal deny` and `revoke` immediately end all terminals of that device, both connected and retained after a disconnect. `control off` pauses remote control and closes all terminals. After control is enabled again, existing terminals do not come back by themselves. The client has to create new ones or reconnect.
+`revoke` immediately ends all terminals of that device, both connected and retained after a disconnect. `control off` pauses remote control and closes all terminals. After control is enabled again, existing terminals do not come back by themselves. The client has to create new ones or reconnect.
 
-If saving the state fails, revoking and pausing still take effect on this Host and close running terminals. The running Host tries to save them again every second, and repeating the command reports whether that works. A restart before they are saved loads the old permissions. Fix the storage problem and confirm that the policy was saved before restarting.
+If saving the state fails, revoking and pausing still take effect on this Host and close running terminals. The running Host tries to save them again every second, and repeating the command reports whether that works. A restart before they are saved loads the old state. Fix the storage problem and confirm that the policy was saved before restarting.
 
-Several processes may use one state directory, for example a running `serve` and a one-shot `revoke` or `terminal` command. Every change is applied to the latest saved state under a short lock on `host_state.lock`, so processes do not undo each other's changes. A running Host reads the saved state for every new connection and checks it once per second. A revocation, a new pairing or a withdrawn permission saved by another process therefore also ends the affected open sessions, while other devices stay connected. On-demand mode below is stricter and refuses a `revoke` from another process, and another process cannot pair an already paired device again. If the saved state cannot be read, the Host refuses new connections. All processes that share a state directory must run a version with this behavior, so update and restart a running Host first.
+Several processes may use one state directory, for example a running `serve` and a one-shot `revoke` command. Every change is applied to the latest saved state under a short lock on `host_state.lock`, so processes do not undo each other's changes. A running Host reads the saved state for every new connection and checks it once per second. A revocation or a new pairing saved by another process therefore also ends the affected open sessions, while other devices stay connected. On-demand mode below is stricter and refuses a `revoke` from another process, and another process cannot pair an already paired device again. If the saved state cannot be read, the Host refuses new connections. All processes that share a state directory must run a version with this behavior, so update and restart a running Host first.
 
-The shell comes from `$SHELL`, or `/bin/sh` if it is not set. It runs as the same ordinary user as the Host. This **is not operating system account isolation**: an allowed terminal can read every file that this user may read. Do not grant terminal permission to devices that only need to watch the screen or need other limited capabilities.
+The shell comes from `$SHELL`, or `/bin/sh` if it is not set. It runs as the same ordinary user as the Host. This **is not operating system account isolation**: a paired device can read every file that this user may read. Do not pair devices that should only watch the screen or need other limited capabilities.
 
 ## SteamOS Desktop Mode and Gaming Mode
 
@@ -199,6 +196,6 @@ Not verified yet are public relays, long periods of high load, reclaiming orphan
 
 The Host user needs write access to `/dev/uinput`. Check with `test -w /dev/uinput` in that user's session. If access is missing, use your distribution's input device policy. Avoid granting everyone write access or running the Host as root.
 
-Pair the current macOS or Windows shared client. In the Host panel choose **Allow gamepad** for that device, then reconnect. For a headless installation use `deskpane --host devices` and `deskpane --host gamepad allow CLIENT_ID` with the same profile. Use `gamepad deny CLIENT_ID` to revoke access. Pairing alone never grants gamepad control.
+Pair the current macOS or Windows shared client. [Pairing](pairing.md) includes the gamepad. The client can turn it off with **Use gamepad**.
 
 Start a live desktop with control enabled and focus the session on the client. Check for **DeskPane Gamepad** in Steam's controller settings. Test buttons, sticks and triggers, then unplug the physical controller or switch to view-only and verify removal. The virtual device is system-wide. This preview supports one controller and does not forward rumble.

@@ -24,11 +24,11 @@ pub struct PairedClient {
     pub client_name: String,
     pub auth_token: String,
     pub clipboard_enabled: bool,
-    /// Granted on the Host, per device. Pairing alone does not include it, so
-    /// records written before terminals existed load as not granted.
+    /// The following three come with the pairing. Hosts before
+    /// `HostState::pairing_is_trust` granted each one per device. No switch
+    /// changes them any more. Tests do, to act as such a Host.
     #[serde(default)]
     pub terminal_enabled: bool,
-    /// Granted on the Host, per device. Pairing alone does not include it.
     #[serde(default)]
     pub file_transfer_enabled: bool,
     #[serde(default)]
@@ -42,6 +42,12 @@ pub struct PairedClient {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostState {
+    /// Every paired device may use everything this Host offers. Missing in
+    /// files of earlier versions, whose switches `read_state` then ignores.
+    /// Those versions drop it when they save, so it is never out of date.
+    #[serde(default)]
+    pub pairing_is_trust: bool,
+    /// For every device. No switch sets it any more, see `PairedClient`.
     #[serde(default)]
     pub clipboard_blocked: bool,
     /// Count withdrawals even if another Host process sees only the reopen.
@@ -58,12 +64,30 @@ pub struct HostState {
     pub paired_clients: Vec<PairedClient>,
 }
 
+impl HostState {
+    /// Turns the permissions of earlier versions into plain pairings. The
+    /// main switch stays as the user left it, and each client keeps its own
+    /// choice about the clipboard.
+    fn trust_pairings(&mut self) {
+        if std::mem::replace(&mut self.pairing_is_trust, true) {
+            return;
+        }
+        self.clipboard_blocked = false;
+        for client in &mut self.paired_clients {
+            client.terminal_enabled = true;
+            client.file_transfer_enabled = true;
+            client.gamepad_enabled = true;
+        }
+    }
+}
+
 impl Default for HostState {
     fn default() -> Self {
         let host_name = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "DeskPane-Host".to_string());
         Self {
+            pairing_is_trust: true,
             clipboard_blocked: false,
             clipboard_revision: 0,
             #[cfg(target_os = "linux")]
@@ -138,6 +162,17 @@ impl HostStore {
             #[cfg(test)]
             fail_write: Default::default(),
         })
+    }
+
+    /// Whether the user turned off the Host kept in `dir`. A new one is on.
+    /// Creates nothing.
+    pub fn turned_off(dir: impl Into<PathBuf>) -> bool {
+        let store = Self {
+            dir: dir.into(),
+            #[cfg(test)]
+            fail_write: Default::default(),
+        };
+        store.read_state().is_ok_and(|state| !state.control_enabled)
     }
 
     #[cfg(test)]
@@ -243,9 +278,9 @@ impl HostStore {
     }
 
     pub(crate) fn read_state(&self) -> Result<HostState, ConfigError> {
-        Ok(serde_json::from_str(&fs::read_to_string(
-            self.state_path(),
-        )?)?)
+        let mut state: HostState = serde_json::from_str(&fs::read_to_string(self.state_path())?)?;
+        state.trust_pairings();
+        Ok(state)
     }
 
     fn write_state(&self, state: &HostState) -> Result<(), ConfigError> {
@@ -364,5 +399,89 @@ mod tests {
         assert!(FileLock::try_new(open()).is_err());
         drop(lock);
         assert!(FileLock::try_new(open()).is_ok());
+    }
+    /// As 0.2.3 read and wrote it.
+    #[derive(Serialize, Deserialize)]
+    struct EarlierState {
+        #[serde(default)]
+        clipboard_blocked: bool,
+        #[serde(default)]
+        clipboard_revision: u64,
+        host_id: String,
+        host_name: String,
+        selected_display_id: Option<String>,
+        control_enabled: bool,
+        paired_clients: Vec<PairedClient>,
+    }
+
+    fn earlier(control_enabled: bool) -> String {
+        let client = |id: &str, enabled: bool| {
+            serde_json::json!({
+                "client_id": id, "client_name": id, "auth_token": format!("token-{id}"),
+                "clipboard_enabled": enabled, "terminal_enabled": enabled,
+                "gamepad_enabled": enabled, "gamepad_revision": 3, "paired_at_unix": 7,
+            })
+        };
+        serde_json::json!({
+            "clipboard_blocked": true, "clipboard_revision": 2, "host_id": "id", "host_name": "PC",
+            "selected_display_id": null, "control_enabled": control_enabled,
+            "paired_clients": [client("on", true), client("off", false)],
+        })
+        .to_string()
+    }
+
+    fn trusted(state: &HostState) -> bool {
+        !state.clipboard_blocked
+            && state
+                .paired_clients
+                .iter()
+                .all(|c| c.terminal_enabled && c.file_transfer_enabled && c.gamepad_enabled)
+    }
+
+    #[test]
+    fn earlier_permissions_become_plain_pairings_and_the_main_switch_stays() {
+        for control_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = HostStore::new(dir.path()).unwrap();
+            fs::write(store.state_path(), earlier(control_enabled)).unwrap();
+            let state = store.load_state().unwrap();
+            assert!(trusted(&state));
+            assert_eq!(state.control_enabled, control_enabled);
+            assert_eq!(HostStore::turned_off(dir.path()), !control_enabled);
+            let clients: Vec<_> = state
+                .paired_clients
+                .iter()
+                .map(|c| (c.auth_token.as_str(), c.clipboard_enabled, c.gamepad_revision))
+                .collect();
+            assert_eq!(clients, [("token-on", true, 3), ("token-off", false, 3)]);
+            // Only once: a Host that withholds something later keeps doing so.
+            let mut state = state.clone();
+            state.paired_clients[0].terminal_enabled = false;
+            store.save_state(&state).unwrap();
+            assert!(!store.load_state().unwrap().paired_clients[0].terminal_enabled);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = HostStore::new(dir.path()).unwrap().load_state().unwrap();
+        assert!(state.pairing_is_trust && state.control_enabled);
+        let missing = dir.path().join("missing");
+        assert!(!HostStore::turned_off(&missing) && !missing.exists());
+    }
+
+    #[test]
+    fn earlier_versions_keep_every_pairing_and_their_switches_end_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::new(dir.path()).unwrap();
+        fs::write(store.state_path(), earlier(true)).unwrap();
+        store.update_state(|_| Some(())).unwrap();
+        // Back to an earlier version, where the user turns something off.
+        let saved = fs::read_to_string(store.state_path()).unwrap();
+        let mut old: EarlierState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(old.paired_clients.len(), 2);
+        assert_eq!(old.paired_clients[1].auth_token, "token-off");
+        assert!(old.control_enabled && old.clipboard_revision == 2);
+        old.paired_clients[1].terminal_enabled = false;
+        old.clipboard_blocked = true;
+        fs::write(store.state_path(), serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(trusted(&store.load_state().unwrap()));
     }
 }

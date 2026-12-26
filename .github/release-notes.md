@@ -2,6 +2,8 @@ Update both devices to get every change in this release.
 
 ## Before you update
 
+- **Pairing now covers everything.** A paired device can view and control this computer, including its files and terminal. The separate switches for terminal, files, gamepad and clipboard on the Host are gone, also for devices you paired earlier. Unpair devices that should not have this access. See [what pairing allows](https://github.com/spacedragon/DeskPane/blob/main/docs/pairing.md).
+- **Remote access is on by default.** DeskPane now accepts paired devices as soon as it runs. If you turned remote access off before, it stays off. Windows may ask once whether DeskPane may use the network.
 - **Performance stats.** If you had them on, they now appear as **Normal** at **Bottom Right**. Choose **Detailed** in the control center to see all values again.
 - **Clipboard sync now includes images.** The existing switch covers text and images. On a Linux Host, so does `--share-clipboard`.
 - **Closing the window on Linux.** Where the new tray icon is available, closing the main window keeps DeskPane running. Choose **Quit DeskPane** in the tray menu to end it.
@@ -28,7 +30,7 @@ Mac and Windows clients support text and images. Linux clients support text and 
 
 ## Drop files from Finder
 
-On a Mac, you can now drag files and folders from Finder to a Host. The Host must grant file access with **Allow files**.
+On a Mac, you can now drag files and folders from Finder to a Host. The device must be paired with the Host.
 
 - **On the remote desktop.** The file transfer window opens. Choose a remote folder and click **Save here**. Nothing is sent before that, because DeskPane cannot tell which remote folder is under the pointer.
 - **In the file transfer window.** Drop on a folder in the remote list to send files there, or elsewhere in the list to use the open folder.

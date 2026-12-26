@@ -628,24 +628,17 @@ async fn a_withdrawal_by_another_runtime_releases_the_gamepad_without_further_in
 }
 
 #[tokio::test]
-async fn a_new_grant_by_another_process_never_revives_a_withdrawn_claim() {
+async fn a_new_grant_by_another_runtime_never_revives_a_withdrawn_claim() {
     let mut visit = Visit::start().await;
     let token = visit.token(None).await;
     visit.hold(token, 1).await;
-    let (dir, client) = (visit.dir.path().to_owned(), visit.client.clone());
+    let (other, client) = (other_runtime(&visit), visit.client.clone());
     let commands = tokio::spawn(async move {
-        for access in ["deny", "allow"] {
-            let done = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskpane-host"))
-                .arg("--state-dir")
-                .arg(&dir)
-                .args(["gamepad", access, &client])
-                .output()
-                .await
-                .unwrap();
-            assert!(done.status.success(), "{done:?}");
+        for access in [false, true] {
+            assert!(other.set_gamepad_enabled(&client, access).await.unwrap());
         }
     });
-    // Long enough for every replug delay to pass after both commands.
+    // Long enough for every replug delay to pass after both changes.
     let mut until = None;
     while until.is_none_or(|until| Instant::now() < until) {
         visit.pad(token, 1).await;

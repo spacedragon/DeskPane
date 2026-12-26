@@ -39,8 +39,9 @@ enum Action {
     Request(fn(String) -> Request, String),
     Disconnect(DisconnectTarget),
     Service(ServiceTask),
-    StartApplication,
-    StopApplication,
+    /// The main switch.
+    TurnOn,
+    TurnOff,
     /// Run on their own, see `LocalHostPanel::install_driver`.
     InstallDisplayDriver,
     ReuseDisplayDriver,
@@ -57,11 +58,8 @@ impl Action {
             Self::Request(make, id) => control.request(make(id)),
             Self::Disconnect(target) => control.disconnect(target),
             Self::Service(task) => control.service(task),
-            Self::StartApplication => control.start_application(),
-            Self::StopApplication => {
-                control.stop_application();
-                Ok(())
-            }
+            Self::TurnOn => control.turn_on(),
+            Self::TurnOff => control.turn_off(),
             Self::InstallDisplayDriver | Self::ReuseDisplayDriver | Self::RepairDisplayDriver => Ok(()),
         }
     }
@@ -104,6 +102,19 @@ impl EventEmitter<LocalHostEvent> for LocalHostPanel {}
 
 impl LocalHostPanel {
     pub fn new(control: Arc<LocalHostControl>, cx: &mut Context<Self>) -> Self {
+        let start = cx.background_spawn({
+            let control = control.clone();
+            async move { control.start_by_default() }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = start.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         let poll = {
             let control = control.clone();
             cx.spawn(async move |this, cx| {
@@ -329,9 +340,9 @@ impl LocalHostPanel {
 
     fn run(&mut self, action: Action, cx: &mut Context<Self>) {
         // Ending a session must work even while a UAC prompt is open.
-        let urgent = matches!(&action, Action::Disconnect(_))
+        let urgent = matches!(&action, Action::Disconnect(_) | Action::TurnOff)
             || matches!(&action, Action::Request(make, id)
-            if matches!(make(id.clone()), Request::Disconnect {} | Request::Pause {} | Request::Deny { .. }));
+            if matches!(make(id.clone()), Request::Disconnect {} | Request::Deny { .. }));
         if self.busy && !urgent {
             return;
         }
@@ -402,7 +413,7 @@ impl LocalHostPanel {
             HostOwner::Service(false) => (tr::service_stopped(), tokens::WARNING),
             HostOwner::Application(false) => (tr::turned_off(), tokens::MUTED_FG),
             _ if self.status.snapshot.is_none() => (tr::connecting_dots(), tokens::WARNING),
-            _ if !s.enabled => (tr::paused(), tokens::WARNING),
+            _ if !s.enabled => (tr::turned_off(), tokens::MUTED_FG),
             HostOwner::Service(true) => (tr::service_running(), tokens::SUCCESS),
             HostOwner::Application(true) => (tr::running_with_app(), tokens::SUCCESS),
         };
@@ -509,27 +520,25 @@ impl LocalHostPanel {
             .items_center()
             .gap(px(10.0))
             .flex_shrink_0()
-            .child(tr::allow_remote_control())
             .child(
                 Switch::new("local-host-enabled")
+                    .accessibility_label(tr::remote_access())
                     .checked(on)
                     .disabled(self.busy || !usable)
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        match (this.status.owner, *checked) {
-                            (HostOwner::Application(false), true) => {
-                                this.run(Action::StartApplication, cx)
-                            }
-                            (_, true) => this.run(Action::plain(|_| Request::Resume {}), cx),
-                            (_, false) => this.ask(
+                        if *checked {
+                            this.run(Action::TurnOn, cx)
+                        } else {
+                            this.ask(
                                 Confirm {
                                     title: tr::pause_question().into(),
                                     detail: tr::pause_detail().into(),
                                     button: tr::disconnect_and_pause(),
                                     danger: true,
-                                    action: Action::plain(|_| Request::Pause {}),
+                                    action: Action::TurnOff,
                                 },
                                 cx,
-                            ),
+                            )
                         }
                     })),
             )
@@ -563,6 +572,7 @@ impl LocalHostPanel {
                                 .text_color(rgb(tokens::WARNING_FG))
                                 .child(tr::wants_to_pair(&name)),
                         )
+                        .child(div().text_size(px(13.0)).child(tr::pairing_is_trust()))
                         .children(s.comparison.clone().map(|code| {
                             div()
                                 .text_size(px(13.0))
@@ -619,6 +629,7 @@ impl LocalHostPanel {
             tr::generate_code()
         };
         card(tr::pair_new_device())
+            .child(muted(tr::pairing_is_trust()))
             .child(match &s.code {
                 Some(code) => div()
                     .flex()
@@ -667,32 +678,15 @@ impl LocalHostPanel {
     }
 
     fn render_devices(&self, s: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement {
-        let clipboard = s.clipboard_allowed;
-        card(tr::permissions_and_devices())
-            .when(!cfg!(target_os = "linux"), |card| card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(tr::allow_clipboard())
-                            .child(muted(tr::clipboard_hint())),
-                    )
-                    .child(Switch::new("local-clipboard").checked(clipboard).on_change(
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            let request: fn(String) -> Request = if *checked {
-                                |_| Request::SetClipboard { allowed: true }
-                            } else {
-                                |_| Request::SetClipboard { allowed: false }
-                            };
-                            this.run(Action::plain(request), cx)
-                        }),
-                    )),
-            ))
+        card(tr::paired_devices())
+            .when(s.withholds(), |card| {
+                card.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(tokens::WARNING_FG))
+                        .child(tr::service_withholds()),
+                )
+            })
             .when(s.devices.is_empty(), |card| {
                 card.child(muted(tr::no_paired_devices()))
             })
@@ -705,8 +699,7 @@ impl LocalHostPanel {
     }
 
     fn render_device(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
-        let gamepad = device.clone();
-        let (terminal, files, revoke) = (device.clone(), device.clone(), device.clone());
+        let revoke = device.clone();
         div()
             .pt(px(12.0))
             .border_t_1()
@@ -728,143 +721,23 @@ impl LocalHostPanel {
                             .text_color(rgb(tokens::SECONDARY_FG)),
                     )
                     .child(div().truncate().child(device.name.clone()))
-                    .child(muted(device.short_id()))
-                    .when(device.terminal, |el| el.child(muted(tr::can_open_terminal())))
-                    .when(device.file_transfer, |el| {
-                        el.child(muted(tr::can_transfer_files()))
-                    }),
+                    .child(muted(device.short_id())),
             )
             .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .child(
-                        self.button(
-                            ("local-gamepad", index),
-                            if device.gamepad {
-                                tr::deny_gamepad()
-                            } else {
-                                tr::allow_gamepad()
-                            },
-                            cx,
-                            move |this, cx| {
-                                let id = gamepad.id.clone();
-                                if gamepad.gamepad {
-                                    this.run(
-                                        Action::Request(|id| Request::DenyGamepad { id }, id),
-                                        cx,
-                                    );
-                                } else {
-                                    this.ask(
-                                        Confirm {
-                                            title: tr::allow_gamepad_question(&gamepad.name, gamepad.short_id()),
-                                            detail: tr::allow_gamepad_detail().into(),
-                                            button: tr::allow_gamepad(),
-                                            danger: false,
-                                            action: Action::Request(
-                                                |id| Request::AllowGamepad { id },
-                                                id,
-                                            ),
-                                        },
-                                        cx,
-                                    );
-                                }
-                            },
-                        )
-                        .disabled(self.busy),
+                self.button(("local-revoke", index), tr::revoke_pairing(), cx, move |this, cx| {
+                    this.ask(
+                        Confirm {
+                            title: tr::revoke_question(&revoke.name, revoke.short_id()),
+                            detail: tr::revoke_detail().into(),
+                            button: tr::revoke_pairing(),
+                            danger: true,
+                            action: Action::Request(|id| Request::Revoke { id }, revoke.id.clone()),
+                        },
+                        cx,
                     )
-                    .child(
-                        self.button(
-                            ("local-terminal", index),
-                            if device.terminal {
-                                tr::deny_terminal()
-                            } else {
-                                tr::allow_terminal()
-                            },
-                            cx,
-                            move |this, cx| {
-                                let id = terminal.id.clone();
-                                if terminal.terminal {
-                                    this.run(
-                                        Action::Request(|id| Request::DenyTerminal { id }, id),
-                                        cx,
-                                    );
-                                } else {
-                                    this.ask(
-                                        Confirm {
-                                            title: tr::allow_terminal_question(&terminal.name, terminal.short_id()),
-                                            detail: tr::allow_terminal_detail().into(),
-                                            button: tr::allow_terminal(),
-                                            danger: false,
-                                            action: Action::Request(
-                                                |id| Request::AllowTerminal { id },
-                                                id,
-                                            ),
-                                        },
-                                        cx,
-                                    );
-                                }
-                            },
-                        )
-                        .disabled(self.busy),
-                    )
-                    .child(
-                        self.button(
-                            ("local-files", index),
-                            if device.file_transfer {
-                                tr::deny_file_transfer()
-                            } else {
-                                tr::allow_file_transfer()
-                            },
-                            cx,
-                            move |this, cx| {
-                                let id = files.id.clone();
-                                if files.file_transfer {
-                                    this.run(
-                                        Action::Request(|id| Request::DenyFileTransfer { id }, id),
-                                        cx,
-                                    );
-                                } else {
-                                    this.ask(
-                                        Confirm {
-                                            title: tr::allow_file_transfer_question(
-                                                &files.name,
-                                                files.short_id(),
-                                            ),
-                                            detail: tr::allow_file_transfer_detail().into(),
-                                            button: tr::allow_file_transfer(),
-                                            danger: false,
-                                            action: Action::Request(
-                                                |id| Request::AllowFileTransfer { id },
-                                                id,
-                                            ),
-                                        },
-                                        cx,
-                                    );
-                                }
-                            },
-                        )
-                        .disabled(self.busy),
-                    )
-                    .child(
-                        self.button(("local-revoke", index), tr::revoke_pairing(), cx, move |this, cx| {
-                            this.ask(
-                                Confirm {
-                                    title: tr::revoke_question(&revoke.name, revoke.short_id()),
-                                    detail: tr::revoke_detail().into(),
-                                    button: tr::revoke_pairing(),
-                                    danger: true,
-                                    action: Action::Request(
-                                        |id| Request::Revoke { id },
-                                        revoke.id.clone(),
-                                    ),
-                                },
-                                cx,
-                            )
-                        })
-                        .disabled(self.busy),
-                    ),
+                })
+                .flex_shrink_0()
+                .disabled(self.busy),
             )
     }
 
@@ -910,14 +783,9 @@ impl LocalHostPanel {
     /// How the Host runs is a property of this computer, not of a session.
     fn render_owner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "linux")]
-        if let HostOwner::Application(running) = self.status.owner {
-            return card(tr::foreground_host())
+        if matches!(self.status.owner, HostOwner::Application(_)) {
+            return card(tr::how_it_runs())
                 .child(muted(tr::close_ends_sessions()))
-                .when(running, |card| card.child(
-                    self.button("local-close", tr::stop_host(), cx, |this, cx| {
-                        this.run(Action::StopApplication, cx)
-                    }).disabled(self.busy)
-                ))
                 .into_any_element();
         }
         let service = |this: &Self, id: &'static str, label, task, cx: &mut Context<Self>| {
@@ -981,24 +849,13 @@ impl LocalHostPanel {
                 ]);
                 buttons
             }
-            HostOwner::Application(running) => {
-                let mut buttons = vec![service(
-                    self,
-                    "local-install",
-                    tr::install_service(),
-                    ServiceTask::Install,
-                    cx,
-                )];
-                if running {
-                    buttons.push(
-                        self.button("local-close", tr::stop_local_host(), cx, |this, cx| {
-                            this.run(Action::StopApplication, cx)
-                        })
-                        .disabled(self.busy),
-                    );
-                }
-                buttons
-            }
+            HostOwner::Application(_) => vec![service(
+                self,
+                "local-install",
+                tr::install_service(),
+                ServiceTask::Install,
+                cx,
+            )],
         };
         card(tr::how_it_runs())
             .child(muted(match self.status.owner {
@@ -1234,7 +1091,7 @@ impl LocalHostPanel {
                                 "controlled-pause",
                                 tr::disconnect_and_pause_control(),
                                 cx,
-                                |this, cx| this.run(Action::plain(|_| Request::Pause {}), cx),
+                                |this, cx| this.run(Action::TurnOff, cx),
                             ))
                             .child(self.button(
                                 "controlled-back",

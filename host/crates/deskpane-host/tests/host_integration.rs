@@ -260,14 +260,9 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
     };
     drop(pair_conn);
 
-    // Pairing does not grant controller access. Persist it independently.
-    let granted = || runtime.store.load_state().unwrap().paired_clients[0].gamepad_enabled;
-    assert!(!granted());
-    assert!(!runtime.set_gamepad_enabled("unknown", true).await.unwrap());
-    assert!(runtime.set_gamepad_enabled("mac-test-1", true).await.unwrap());
-    assert!(granted());
-    assert!(runtime.set_gamepad_enabled("mac-test-1", false).await.unwrap());
-    assert!(!granted());
+    // Pairing is all the permission there is.
+    let paired = runtime.store.load_state().unwrap().paired_clients.remove(0);
+    assert!(paired.gamepad_enabled && paired.terminal_enabled && paired.file_transfer_enabled);
 
     // 2. Reusing the one-time pairing code must fail.
     let mut reuse_conn = connect_tls(server.local_addr, &identity.fingerprint_sha256).await;
