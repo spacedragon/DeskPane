@@ -1244,14 +1244,10 @@ mod tests {
         let corrupt = damaged(&k_png);
         for (bytes, accepted) in [(corrupt.clone(), true), (b"not a png".to_vec(), false)] {
             let (mut system, mut user) = tokio::io::duplex(1 << 16);
-            let relay = rig.relay.clone();
-            let system_side =
-                tokio::spawn(async move { exchange_image(&mut system, &relay).await });
-            user.read_u64().await.unwrap();
-            user.read_u32().await.unwrap();
-            user.write_u32(bytes.len() as u32).await.unwrap();
-            user.write_all(&bytes).await.unwrap();
-            assert_eq!(system_side.await.unwrap().is_ok(), accepted);
+            // Queue the whole frame before the reader can reject its length
+            // and close the pipe while the test is still writing the payload.
+            send_image(&mut user, Some(&bytes)).await.unwrap();
+            assert_eq!(exchange_image(&mut system, &rig.relay).await.is_ok(), accepted);
         }
         let (_, LocalCopy::Image(passed)) = rig.copies.try_recv().unwrap() else {
             panic!()
@@ -1270,12 +1266,16 @@ mod tests {
         // Without images wanted, the SYSTEM side takes none.
         rig.relay.want_images(false);
         let (mut system, mut user) = tokio::io::duplex(1 << 16);
-        let relay = rig.relay.clone();
-        let system_side = tokio::spawn(async move { exchange_image(&mut system, &relay).await });
+        send_image(&mut user, Some(k_png.png())).await.unwrap();
+        let error = exchange_image(&mut system, &rig.relay).await.unwrap_err();
+        assert_eq!(error.kind(), denied().kind());
         assert_eq!(user.read_u64().await.unwrap(), 0);
         assert_eq!(user.read_u32().await.unwrap(), NO_IMAGE);
-        send_image(&mut user, Some(k_png.png())).await.unwrap();
-        assert!(system_side.await.unwrap().is_err());
+        // The length alone suffices to reject the copy. The PNG is unread.
+        user.shutdown().await.unwrap();
+        let mut unread = Vec::new();
+        system.read_to_end(&mut unread).await.unwrap();
+        assert_eq!(unread, k_png.png().as_ref());
         rig.relay.want_images(true);
         rig.no_copy();
 
