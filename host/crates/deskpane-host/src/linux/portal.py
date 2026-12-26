@@ -565,6 +565,7 @@ class Media:
         self.mode = None
         self.resizing = False
         self.layout = 0
+        self.open_id = 0
         self.awaiting_display = False
         self.held = set()
         self.revision = 0
@@ -776,8 +777,13 @@ class Media:
             self.resize(None)
         return False
 
+    def release_inputs(self):
+        for op, code in self.held:
+            self.portal.notify(op, [code, 0])
+        self.held.clear()
+
     def resize(self, bounds):
-        if not self.running or (bounds and min(bounds) < 2):
+        if bounds and min(bounds) < 2:
             return self.portal.closed()
         with self.credit:
             self.layout += 1
@@ -788,32 +794,23 @@ class Media:
             self.latest = None
             self.pending_picture = False
 
-        self.emit(b'X', self.generation, struct.pack('!I?', self.layout, bool(bounds)))
+        if self.running:
+            self.emit(b'X', self.generation, struct.pack('!I?', self.layout, bool(bounds)))
         try:
-            for op, code in self.held:
-                self.portal.notify(op, [code, 0])
-            self.held.clear()
+            self.release_inputs()
         except Exception:
             self.failed_stream()
             return
 
         # A refresh-rate change can leave the old PipeWire stream capped
         # at its previous rate. Coalesce the output notifications.
-        GLib.timeout_add(100, self.reopen, self.worker, self.revision)
+        if self.running:
+            GLib.timeout_add(100, self.reopen, self.worker, self.revision)
 
     def reopen(self, worker, revision):
         if worker is not self.worker or revision != self.revision or not self.running:
             return False
         generation, matrix = self.video_args
-        self.stop(b'V')
-        if self.layout and self.portal.bounds:
-            try:
-                self.set_size(self.portal.bounds)
-            except InvalidStream:
-                self.failed_stream()
-                return False
-        # No old worker can now emit after this epoch barrier.
-        self.emit(b'B', generation, struct.pack('!IIII', self.fps, *self.size, self.layout))
         try:
             self.video(generation, self.fps, matrix, self.start_fps)
         except Exception:
@@ -868,6 +865,21 @@ class Media:
 
     def video(self, generation, fps, matrix, start_fps=None, bps=0):
         self.stop(b'V')
+        if self.portal:
+            # A new route may have missed the old route's layout notification.
+            # Snapshot after joining the old worker, before any new picture.
+            # open_id also fences late confirmations across same-generation
+            # IDR restarts and backend fallback with unchanged geometry.
+            self.open_id += 1
+            mapped = not self.layout or bool(self.portal.bounds)
+            if self.layout and mapped:
+                self.set_size(self.portal.bounds)
+            if not self.portal.canvas_only:
+                self.portal.resize = self.resize
+            self.awaiting_display = not self.portal.canvas_only
+            self.emit(b'B', generation, struct.pack(
+                '!IIIII??', fps, *self.size, self.layout, self.open_id,
+                mapped, self.awaiting_display))
         with self.credit:
             if generation != self.generation:
                 self.generation = generation
@@ -910,7 +922,6 @@ class Media:
                 else:
                     color = '1:3:5:1' if matrix == 'bt709' else '1:4:16:4'
                     raw = f'videoconvert n-threads=1 ! video/x-raw,format=I420,colorimetry={color}'
-                self.portal.resize = self.resize
                 pipeline = Gst.parse_launch(
                     f'{source} ! {raw} ! '
                     'appsink name=out emit-signals=true sync=false enable-last-sample=false')
@@ -971,6 +982,7 @@ class Media:
                 self.worker = None
             self.close_encoder()
             self.video_args = None
+            self.release_inputs()
         for name in ([b'R', b'V'] if kind == b'V' else [b'A']):
             pipeline = self.pipelines.pop(name, None)
             if pipeline:
@@ -1013,8 +1025,9 @@ class Media:
                     generation, matrix = self.video_args
                     self.video(generation, self.fps, matrix, self.start_fps)
             elif op == 'presented':
-                if (args == [self.generation, self.layout] and not self.resizing
-                        and self.portal.bounds):
+                if (self.running and not self.resizing
+                        and args == [self.generation, self.layout, self.open_id]
+                        and (not self.layout or self.portal.bounds)):
                     self.awaiting_display = False
             elif self.portal and self.video_args:
                 if self.resizing or self.awaiting_display:
