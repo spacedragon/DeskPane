@@ -1,4 +1,5 @@
 use deskpane_i18n as tr;
+actions!(deskpane, [QuitApp]);
 mod device;
 mod gamepad;
 mod clipboard_access;
@@ -797,8 +798,7 @@ impl AppController {
                             ctrl.picture_cleanup.retry();
                         }
                         if should_exit {
-                            ctrl.shutdown();
-                            cx.quit();
+                            ctrl.quit(cx);
                         }
                         ctrl.notify_ui(pruned || ctrl.presented_frames != shown, cx);
                     })
@@ -810,7 +810,17 @@ impl AppController {
         })
     }
 
-    pub fn shutdown(&mut self) {
+    /// GPUI allows only 200 ms in on_app_quit. Let the event loop run
+    /// while the connection finishes, before requesting platform shutdown.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        let finished = self.shutdown();
+        cx.spawn(async move |_, cx| {
+            finished.await;
+            cx.update(|cx| cx.quit());
+        }).detach();
+    }
+
+    pub fn shutdown(&mut self) -> impl Future<Output = ()> + use<> {
         self.preview.clear();
         self.picture_cleanup.retry();
         self.record_active_session_history();
@@ -820,6 +830,7 @@ impl AppController {
         self.bridge.set_cursor_hidden(false);
         self.bridge.set_key_capture(false, false);
         self.bridge.stop_video();
+        self.host_client.wait_for_shutdown()
     }
 
     // MARK: - Queries

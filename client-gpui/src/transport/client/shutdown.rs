@@ -141,7 +141,7 @@ pub(crate) async fn text_grant(client: &HostSessionClient) -> TextGrant {
     }).await.expect("this stream does not allow text")
 }
 
-fn remove() -> WireMessage {
+pub(super) fn remove() -> WireMessage {
     WireMessage::v1(MessageBody::VirtualDisplay(VirtualDisplayRequest {
         mode: None,
         layout: Default::default(),
@@ -151,7 +151,6 @@ fn remove() -> WireMessage {
 
 #[tokio::test]
 async fn explicit_exit_reaches_the_host_before_quic_close() {
-    use crate::transport::IrohTransport;
     use deskpane_iroh::{ALPN_V2, Endpoint, EndpointAddr, EndpointTicket, RelayMode, iroh::endpoint::presets};
     if !deskpane_iroh::loopback_only() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -171,24 +170,73 @@ async fn explicit_exit_reaches_the_host_before_quic_close() {
         ).unwrap().bind().await.unwrap();
         let addr = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
         let id = format!("iroh:{}", host.id());
-        let (client, _events) = HostSessionClient::new(Arc::new(IrohTransport::new(dir.path().join("client.key"))));
-        client.connect(PairedHostRecord {
-            address: format!("iroh:{}", EndpointTicket::new(addr)),
-            port: 0,
-            cert_fingerprint: host.id().to_string(),
-            ..record(&id)
-        }, "client".into(), "client".into());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "transport::client::shutdown::quitting_client", "--ignored"])
+            .env("DESKPANE_EXIT_TEST_HOST", EndpointTicket::new(addr).to_string())
+            .current_dir(dir.path())
+            .spawn().unwrap();
         let connection = host.accept().await.unwrap().await.unwrap();
         let (mut send, mut recv) = connection.accept_bi().await.unwrap();
         welcome(tokio::io::join(&mut recv, &mut send), &id, None, 60000, None).await;
-        client.disconnect_after_sending(remove());
+        write_message(&mut send, &WireMessage::v1(MessageBody::ClipboardAck(ClipboardAck {
+            update_id: "quit".into(), host_seq: 0, applied: false, reason: None,
+        }))).await.unwrap();
+        // Delay the Host beyond GPUI's 200 ms quit hook. The process must
+        // still be around to deliver the request and hear the Host's FIN.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(child.try_wait().unwrap().is_none(), "client exited before the Host read the request");
         assert_eq!(read_message(&mut recv).await.unwrap(), Some(remove()));
         assert_eq!(read_message(&mut recv).await.unwrap(), None);
         assert!(connection.close_reason().is_none());
         send.finish().unwrap();
-        connection.closed().await;
+        // Keep polling the endpoint while the child receives FIN. Its process
+        // can exit before a separate connection-close packet is transmitted.
+        let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().unwrap();
+        assert!(status.success());
         host.close().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "launched by the QUIC exit test"]
+async fn quitting_client() {
+    use crate::transport::IrohTransport;
+    let Ok(ticket) = std::env::var("DESKPANE_EXIT_TEST_HOST") else { return };
+    let addr = deskpane_iroh::parse_ticket(&ticket).unwrap();
+    assert!(deskpane_iroh::loopback_only() && addr.ip_addrs().all(|a| a.ip().is_loopback()));
+    let dir = tempfile::tempdir().unwrap();
+    let (client, events) = HostSessionClient::new(Arc::new(IrohTransport::new(dir.path().join("client.key"))));
+    client.connect(PairedHostRecord {
+        address: format!("iroh:{ticket}"),
+        port: 0,
+        cert_fingerprint: addr.id.to_string(),
+        ..record(&format!("iroh:{}", addr.id))
+    }, "client".into(), "client".into());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !matches!(events.recv().await.unwrap(), HostClientEvent::ClipboardAck(..)) {}
+        client.disconnect_after_sending(remove());
+        client.disconnect(); // App quit can follow an earlier desktop exit.
+        tokio::time::timeout(Duration::from_millis(850), client.wait_for_shutdown()).await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn quit_waits_for_all_desktops_with_one_budget() {
+    let (tx, peers) = async_channel::unbounded();
+    let (client, _events) = HostSessionClient::new(Arc::new(Pipe(tx)));
+    let mut held = Vec::new();
+    let start = Instant::now();
+    for id in ["one", "two", "three"] {
+        let mut peer = connect(&client, &peers, id, false).await;
+        client.disconnect_after_sending(remove());
+        assert_eq!(read_message(&mut peer).await.unwrap(), Some(remove()));
+        held.push(peer);
+    }
+    client.wait_for_shutdown().await;
+    assert!(start.elapsed() < Duration::from_millis(850));
+    for mut peer in held {
+        assert!(tokio::io::AsyncWriteExt::write_all(&mut peer, &[1]).await.is_err());
+    }
 }
 
 #[tokio::test]

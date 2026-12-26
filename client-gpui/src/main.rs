@@ -4,7 +4,7 @@
 use deskpane_gpui::model::state::ControlState;
 use deskpane_gpui::platform::local_host::LocalHostControl;
 use deskpane_gpui::ui::chrome;
-use deskpane_gpui::ui::controller::AppController;
+use deskpane_gpui::ui::controller::{AppController, QuitApp};
 use deskpane_gpui::ui::local_host::LocalHostPanel;
 use deskpane_gpui::ui::main_window::MainWindowView;
 use deskpane_gpui::ui::theme::apply_deskpane_theme;
@@ -16,7 +16,7 @@ mod mac_menu;
 
 actions!(
     deskpane,
-    [QuitApp, ToggleFullscreen, ToggleControls, ToggleAudioMute]
+    [ToggleFullscreen, ToggleControls, ToggleAudioMute]
 );
 
 #[derive(Debug, Default)]
@@ -315,8 +315,7 @@ fn main() {
 
             let ctrl_quit = controller.clone();
             cx.on_action(move |_: &QuitApp, cx| {
-                ctrl_quit.update(cx, |c, _| c.shutdown());
-                cx.quit();
+                ctrl_quit.update(cx, AppController::quit);
             });
 
             #[cfg(target_os = "linux")]
@@ -325,14 +324,14 @@ fn main() {
             let quit_tray = tray.clone();
             let ctrl_app_quit = controller.clone();
             cx.on_app_quit(move |cx| {
-                ctrl_app_quit.update(cx, |c, _| c.shutdown());
+                let finished = ctrl_app_quit.update(cx, |c, _| c.shutdown());
                 // A Host inside this process ends with it, visitors included.
                 local_control.close_panel();
                 #[cfg(target_os = "linux")]
                 if let Some(tray) = &quit_tray {
                     tray.close();
                 }
-                async {}
+                finished
             })
             .detach();
 
