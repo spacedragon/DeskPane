@@ -344,6 +344,20 @@ impl HostSessionClient {
         self.active.lock().as_ref().map_or(ImageAccess::No, |handle| handle.outbound.lock().image_access())
     }
 
+    #[cfg(all(test, any(windows, target_os = "macos")))]
+    pub(crate) fn image_diagnostics(&self) -> String {
+        let active = self.active.lock();
+        let Some(handle) = active.as_ref() else { return "disconnected".into() };
+        let outbound = handle.outbound.lock();
+        let state = match outbound.images {
+            Images::Unsupported => "unsupported",
+            Images::Unconfirmed => "unconfirmed",
+            Images::Denied => "denied",
+            Images::Granted(_) => "granted",
+        };
+        format!("{state} revision={}", outbound.revision)
+    }
+
     /// Converts, offers and uploads what the user just copied. The answer of
     /// the Host arrives as `ClipboardImageAck`. Anything that goes wrong
     /// before that arrives as `ClipboardImageFailed`.

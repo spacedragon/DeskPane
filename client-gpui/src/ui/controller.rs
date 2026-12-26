@@ -1322,6 +1322,9 @@ impl AppController {
     }
 
     pub fn note_pointer_button(&mut self, pressed: bool) {
+        if pressed {
+            self.clipboard_owner.on_input();
+        }
         if !self.network_video_active() {
             return;
         }
@@ -1340,6 +1343,9 @@ impl AppController {
     }
 
     fn note_key_activity(&mut self, pressed: bool, is_repeat: bool) {
+        if pressed && !is_repeat {
+            self.clipboard_owner.on_input();
+        }
         if !self.network_video_active() {
             return;
         }
@@ -4150,6 +4156,7 @@ impl AppController {
     }
 
     pub fn set_session_window_focused(&mut self, focused: bool) {
+        self.clipboard_owner.window_focus(focused);
         if focused { self.desktop_used = Instant::now(); }
         let msgs = self.input_controller.set_window_focused(focused);
         self.host_client.send_batch(msgs);
