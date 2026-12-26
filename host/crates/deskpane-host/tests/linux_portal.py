@@ -440,13 +440,20 @@ def check_video():
         else:
             frames.put((generation, data))
 
-    def picture(number, generation=7, repeat=False, unknown=False, padding=0):
+    def picture(number, generation=7, repeat=False, unknown=False, padding=0, padded=False):
         row = b''.join(bytes([255 if number & (1 << i) else 0]) * 160 for i in range(8))
-        if unknown:
+        if unknown and not padded:
             row = bytearray(row)
             row[3::4] = bytes([padding]) * 320
             row = bytes(row)
-        buf = gst.Buffer.new_wrapped(row * 200)
+        if padded:
+            video = module['GstVideo']
+            buf = gst.Buffer.new_wrapped(b'prefix00' + (row + bytes([padding]) * 32) * 200)
+            video.buffer_add_video_meta_full(
+                buf, video.VideoFrameFlags.NONE, video.VideoFormat.BGRX, 320, 200,
+                1, [8, 0, 0, 0], [1312, 0, 0, 0])
+        else:
+            buf = gst.Buffer.new_wrapped(row * 200)
         buf.pts = gst.CLOCK_TIME_NONE if repeat else number
         buf.offset = number
         if unknown:
@@ -518,11 +525,11 @@ def check_video():
             media.sent(8)
             picture(22, 8, unknown=True, padding=255)
             assert reports[-1] == (8, 0, 60)
-            picture(23, 8, unknown=True)
+            picture(23, 8, unknown=True, padded=True)
             assert reports[-1] == (8, 1, 60)
             receive(8)
             media.sent(8)
-            picture(23, 8, unknown=True)
+            picture(23, 8, unknown=True, padded=True, padding=255)
             assert reports[-1] == (8, 0, 60)
             time.sleep(.05)
             assert frames.empty()
@@ -550,9 +557,10 @@ def check_video():
         '/usr/bin/ffmpeg', '-loglevel', 'error', '-threads', '1', '-f', 'h264',
         '-r', '30', '-i', 'pipe:0', '-vsync', '0', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'],
         input=b''.join(packets), timeout=5)
-    ids = [sum(1 << i for i in range(8) if raw[start + 40 * i + 20] > 128)
-           for start in range(0, len(raw), 320 * 200)]
-    assert ids == [1, 2, 10, 11, 19, 21, 22, 23, 24], ids
+    for y in (0, 100, 199):
+        ids = [sum(1 << i for i in range(8) if raw[start + y * 320 + 40 * i + 20] > 128)
+               for start in range(0, len(raw), 320 * 200)]
+        assert ids == [1, 2, 10, 11, 19, 21, 22, 23, 24], ids
 
 
 def check_timing():
@@ -607,26 +615,51 @@ def check_timing():
 
 
 def check_encoder_timeout():
-    read = module['read_packet']
-    with subprocess.Popen(['/usr/bin/python3', '-c', 'import time; time.sleep(5)'],
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as encoder:
+    def stall():
+        return subprocess.Popen(['/usr/bin/python3', '-c', 'import time; time.sleep(10)'],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+
+    with stall() as encoder:
         try:
-            with patch.dict(read.__globals__, PACKET_TIMEOUT=.05):
-                for header in (b'', b'0,0,0,1,7,0\n'):
-                    # Missing first header and a later truncated payload.
-                    with tempfile.TemporaryFile() as meta:
-                        if header:
-                            meta.write(header)
-                            meta.seek(0)
-                        pipes = SimpleNamespace(stderr=meta if header else encoder.stderr,
-                                                stdout=encoder.stdout)
-                        try:
-                            read(pipes)
-                        except TimeoutError:
-                            continue
-                        raise AssertionError('missing deadline')
+            for header in (b'', b'0,0,0,1,7,0\n'):
+                # Missing first header and a later truncated payload.
+                with tempfile.TemporaryFile() as meta:
+                    if header:
+                        meta.write(header)
+                        meta.seek(0)
+                    pipes = SimpleNamespace(stderr=meta if header else encoder.stderr,
+                                            stdout=encoder.stdout)
+                    try:
+                        module['read_packet'](pipes, time.monotonic() + .05)
+                    except TimeoutError:
+                        continue
+                    raise AssertionError('missing deadline')
         finally:
             encoder.kill()
+
+    gst = module['Gst']
+    for interrupt in (False, True):
+        media = module['Media'](None, False)
+        media.emit = lambda *_: None
+        media.size = (1280, 800)
+        with patch.object(media, 'play'), patch.object(media, 'open_encoder',
+                                                       side_effect=lambda *_: stall()), \
+                patch.dict(media.encode.__globals__, START_TIMEOUT=5 if interrupt else .1):
+            try:
+                media.video(7, 120, 'bt709')
+                buf = gst.Buffer.new_wrapped(bytes(1280 * 800 * 4))
+                media.offer(gst.Sample.new(buf, None, None, None), 7)
+                if interrupt:
+                    time.sleep(.1)
+                    start = time.monotonic()
+                    media.stop(b'V')
+                    assert time.monotonic() - start < 1 and not media.failed
+                else:
+                    media.worker.join(2)
+                    assert media.failed and not media.worker.is_alive()
+            finally:
+                media.stop(b'V')
 
 
 if __name__ == '__main__':

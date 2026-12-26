@@ -460,6 +460,16 @@ async fn media_roundtrip(clipboard: bool) {
     if !clipboard {
         // Keep the QUIC session, portal generation and epoch across live
         // policy updates. The synthetic source runs at 30 Hz.
+        // Dropping a partially read stream signals STOP_SENDING, which
+        // correctly triggers a new epoch. Keep draining across confirmations.
+        let drain = async {
+            loop {
+                let mut stream = conn.accept_uni().await.unwrap();
+                let (next, _) = read_media_uni_frame(&mut stream).await.unwrap();
+                assert_eq!(next.video_epoch(), header.video_epoch());
+            }
+        };
+        tokio::pin!(drain);
         for (game, fps) in [(true, 120), (false, 30), (false, 120)] {
             let policy = deskpane_protocol::VideoPolicy {
                 game,
@@ -480,16 +490,9 @@ async fn media_roundtrip(clipboard: bool) {
                     }
                 }
             };
-            let drain = async {
-                loop {
-                    let mut stream = conn.accept_uni().await.unwrap();
-                    let (next, _) = read_media_uni_frame(&mut stream).await.unwrap();
-                    assert_eq!(next.video_epoch(), header.video_epoch());
-                }
-            };
             tokio::select! {
                 _ = confirmation => (),
-                _ = drain => unreachable!(),
+                _ = &mut drain => unreachable!(),
             }
         }
     }

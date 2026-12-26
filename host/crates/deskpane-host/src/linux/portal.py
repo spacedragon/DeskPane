@@ -1,4 +1,5 @@
 """One local portal session. Only inherited pipes speak to Host."""
+from contextlib import contextmanager
 import json
 import os
 import secrets
@@ -12,7 +13,8 @@ import time
 import gi
 
 gi.require_version('Gst', '1.0')
-from gi.repository import Gio, GLib, Gst
+gi.require_version('GstVideo', '1.0')
+from gi.repository import Gio, GLib, Gst, GstVideo
 
 ROOT = '/org/freedesktop/portal/desktop'
 BUS = 'org.freedesktop.portal.Desktop'
@@ -353,13 +355,23 @@ KEYS.update(escape=1, minus=12, equal=13, backspace=14, tab=15, bracket_left=26,
 # Only an unencoded picture may be replaced without breaking the chain.
 WINDOW = 2
 PACKET_TIMEOUT = 2.0
+START_TIMEOUT = 5.0
 
 
-def read_packet(encoder):
-    # A single deadline covers comments, the length line and every partial
-    # payload read, including the first picture of a motionless desktop.
-    deadline = time.monotonic() + PACKET_TIMEOUT
+def write_picture(encoder, data, deadline):
+    # A stopped reader must not pin the capture worker. Killing the child
+    # during stop also wakes select on the pipe's closed read end.
+    fd = encoder.stdin.fileno()
+    os.set_blocking(fd, False)
+    remaining = memoryview(data)
+    while remaining:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([], [fd], [], left)[1]:
+            raise TimeoutError('encoder input')
+        remaining = remaining[os.write(fd, remaining):]
 
+
+def read_packet(encoder, deadline):
     def read(pipe, count):
         left = deadline - time.monotonic()
         if left <= 0 or not select.select([pipe], [], [], left)[0]:
@@ -387,11 +399,34 @@ def read_packet(encoder):
     return bytes(data)
 
 
-def same_picture(previous, current):
+@contextmanager
+def picture_data(buf, size):
+    width, height = size
+    row = width * 4
+    meta = GstVideo.buffer_get_video_meta(buf)
+    offset, stride = (meta.offset[0], meta.stride[0]) if meta else (0, row)
+    end = offset + (height - 1) * stride
+    if abs(stride) < row or min(offset, end) < 0 or max(offset, end) + row > buf.get_size():
+        raise RuntimeError('invalid raw stride')
+    ok, mapped = buf.map(Gst.MapFlags.READ)
+    if not ok:
+        raise RuntimeError('unreadable picture')
+    try:
+        data = memoryview(mapped.data)
+        if stride == row:
+            yield data[offset:offset + row * height]
+        else:
+            yield b''.join(data[start:start + row]
+                           for start in range(offset, end + stride, stride))
+    finally:
+        buf.unmap(mapped)
+
+
+def same_picture(previous, current, size):
     # The fourth byte of packed BGRx is padding, not a color channel.
-    a = previous.extract_dup(0, previous.get_size())
-    b = current.extract_dup(0, current.get_size())
-    return a == b or all(a[i::4] == b[i::4] for i in range(3))
+    with picture_data(previous, size) as first, picture_data(current, size) as second:
+        a, b = bytes(first), bytes(second)
+        return a == b or all(a[i::4] == b[i::4] for i in range(3))
 
 
 class Media:
@@ -401,6 +436,7 @@ class Media:
         self.output = threading.Lock()
         self.pipelines = {}
         self.encoder = None
+        self.fresh_encoder = True
         self.remote_fd = None
         self.first_video = True
         self.loop = GLib.MainLoop()
@@ -442,7 +478,7 @@ class Media:
             repeat = False
             if self.latest is not None and buf.pts == Gst.CLOCK_TIME_NONE:
                 if buf.offset == Gst.BUFFER_OFFSET_NONE:
-                    repeat = same_picture(self.latest.get_buffer(), buf)
+                    repeat = same_picture(self.latest.get_buffer(), buf, self.size)
                 else:
                     repeat = self.offset == buf.offset
             if not repeat:
@@ -503,18 +539,12 @@ class Media:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def encode(self, encoder, sample):
-        buf = sample.get_buffer()
-        ok, mapped = buf.map(Gst.MapFlags.READ)
-        if not ok:
-            raise RuntimeError('unreadable picture')
-        try:
-            if mapped.size != self.size[0] * self.size[1] * 4:
-                raise RuntimeError('invalid raw stride')
-            encoder.stdin.write(mapped.data)
-            encoder.stdin.flush()
-        finally:
-            buf.unmap(mapped)
-        data = read_packet(encoder)
+        # One budget covers writing the raw frame and reading both pipes.
+        deadline = time.monotonic() + (START_TIMEOUT if self.fresh_encoder else PACKET_TIMEOUT)
+        with picture_data(sample.get_buffer(), self.size) as data:
+            write_picture(encoder, data, deadline)
+        data = read_packet(encoder, deadline)
+        self.fresh_encoder = False
         # libx264 emits IDR slices with nal_ref_idc=3. Three-byte start
         # codes also match the suffix of four-byte Annex B start codes.
         key = b'\x00\x00\x01\x65' in data
@@ -540,6 +570,7 @@ class Media:
                     if active is None or (active != fps and now >= self.reconfigure_at):
                         self.close_encoder()
                         self.encoder = self.open_encoder(fps, matrix)
+                        self.fresh_encoder = True
                         active = fps
                     # Keep the phase through jitter without banking idle time.
                     slot = due if now < due + 1 / fps else now
@@ -645,14 +676,7 @@ class Media:
         self.play(b'A', pipeline, generation)
 
     def stop(self, kind):
-        for name in ([b'R', b'V'] if kind == b'V' else [b'A']):
-            pipeline = self.pipelines.pop(name, None)
-            if pipeline:
-                pipeline.get_bus().remove_signal_watch()
-                pipeline.set_state(Gst.State.NULL)
-        if kind == b'V' and self.remote_fd is not None:
-            os.close(self.remote_fd)
-            self.remote_fd = None
+        # Release mapped samples before shutting down the PipeWire pool.
         if kind == b'V':
             with self.credit:
                 self.running = False
@@ -666,6 +690,14 @@ class Media:
                 self.worker = None
             self.close_encoder()
             self.video_args = None
+        for name in ([b'R', b'V'] if kind == b'V' else [b'A']):
+            pipeline = self.pipelines.pop(name, None)
+            if pipeline:
+                pipeline.get_bus().remove_signal_watch()
+                pipeline.set_state(Gst.State.NULL)
+        if kind == b'V' and self.remote_fd is not None:
+            os.close(self.remote_fd)
+            self.remote_fd = None
 
     def command(self, line):
         self.pending.release()
