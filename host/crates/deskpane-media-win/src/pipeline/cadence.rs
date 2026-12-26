@@ -185,38 +185,52 @@ impl Cadence {
     }
 }
 
-/// Give predictive coding one more pass over a compressed final image.
-/// Never turn idle polling into a periodic stream.
+/// Refinement belongs to one submitted image. Compare bits per sample so
+/// changes in the measured frame rate alone cannot manufacture an upgrade.
 #[cfg(any(windows, test))]
 #[derive(Default)]
-pub(super) struct StillRefresh(Option<Instant>);
+pub(super) struct StillRefresh {
+    valid: bool,
+    compressed: Option<(Instant, u32)>,
+    pending: Option<u64>,
+}
 
 #[cfg(any(windows, test))]
 impl StillRefresh {
-    pub(super) fn update(&mut self, now: Instant, fresh: bool, compressed: bool, ready: bool) -> bool {
-        if fresh {
-            self.0 = compressed.then_some(now);
-        } else if ready && self.0.is_some_and(|at| now.duration_since(at) >= Duration::from_millis(400)) {
-            self.0 = None;
-            return true;
-        }
-        false
+    pub(super) fn invalidate(&mut self) {
+        *self = Self::default();
     }
-}
 
-#[test]
-fn a_compressed_final_picture_gets_one_pass_after_pressure_clears() {
-    let mut refresh = StillRefresh::default();
-    let now = Instant::now();
-    for ms in (0..1000).step_by(20) {
-        assert!(!refresh.update(now + Duration::from_millis(ms), true, true, true));
+    pub(super) fn converted(&mut self) {
+        self.invalidate();
+        self.valid = true;
     }
-    assert!(!refresh.update(now + Duration::from_millis(1300), false, true, true));
-    assert!(!refresh.update(now + Duration::from_secs(2), false, true, false));
-    assert!(refresh.update(now + Duration::from_secs(3), false, false, true));
-    assert!(!refresh.update(now + Duration::from_secs(4), false, false, true));
-    assert!(!refresh.update(now + Duration::from_secs(5), true, false, true));
-    assert!(!refresh.update(now + Duration::from_secs(6), false, false, true));
+
+    pub(super) fn can_reuse(&self, waiting: bool) -> bool {
+        self.valid && !waiting
+    }
+
+    pub(super) fn submitted(&mut self, now: Instant, bits: u32, native: u32) {
+        self.converted();
+        self.compressed = (bits < native).then_some((now, bits));
+    }
+
+    pub(super) fn ready(&self, now: Instant, bits: u32) -> bool {
+        self.pending.is_none() && self.compressed.is_some_and(|(at, previous)| {
+            now.duration_since(at) >= Duration::from_millis(400) && bits > previous
+        })
+    }
+
+    pub(super) fn refining(&mut self, capture_ts_us: u64) {
+        self.pending = Some(capture_ts_us);
+    }
+
+    pub(super) fn output(&mut self, capture_ts_us: u64) {
+        if self.pending == Some(capture_ts_us) {
+            self.compressed = None;
+            self.pending = None;
+        }
+    }
 }
 
 /// Encoders divide the bitrate by the frame rate they were opened with, and
@@ -491,4 +505,30 @@ mod tests {
         assert_eq!(rates(&format(120), tier), (90_000_000, 240_000_000));
         assert_eq!(rates(&format(30), tier), (45_000_000, 100_000_000));
     }
+}
+
+#[test]
+fn still_refresh_tracks_the_last_submission_and_waits_for_improvement() {
+    let t = Instant::now();
+    let late = t + Duration::from_secs(3);
+    let mut still = StillRefresh::default();
+    still.submitted(t, 36, 45);
+    assert!(!still.ready(t, 45));
+    assert!(!still.ready(late, 36));
+    assert!(still.ready(late, 45));
+    still.refining(73);
+    assert!(!still.ready(late, 45));
+    still.output(72);
+    assert!(!still.ready(late, 45));
+    still.output(73);
+    assert!(!still.ready(late, 45));
+    still.submitted(t, 45, 45);
+    assert!(!still.ready(late, 90));
+    still.submitted(t, 10, 45);
+    still.invalidate();
+    assert!(!still.ready(late, 45));
+    assert!(!still.can_reuse(false));
+    still.submitted(t, 15, 45);
+    assert!(!still.can_reuse(true));
+    assert!(still.can_reuse(false));
 }
