@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run the Linux clipboard tests on private virtual displays and a private bus.
 # No inherited desktop, portal, pairing profile or user clipboard is used.
+# --renewal-checks runs the controller against both private displays with an in-memory peer.
 # --image-checks runs negotiated PNG and legacy text cases without input.
 # --access-checks runs the focused denial and reconnect checks, without input.
 set -euo pipefail
@@ -26,7 +27,10 @@ test -x "$test_bin"
 client_bin=
 mode=${1:-}
 backend=${2:-both}
-if [[ $mode == --image-checks ]]; then
+if [[ $mode == --renewal-checks ]]; then
+    backend=renewal
+    mode=--access-checks
+elif [[ $mode == --image-checks ]]; then
     backend=images
     mode=--access-checks
 elif [[ $mode == --access-checks ]]; then
@@ -88,6 +92,24 @@ if [[ $4 != Wayland ]]; then
     if [[ $3 != --access-checks ]]; then
         WAYLAND_DISPLAY=wayland-not-granted "$1" --ignored isolated_wayland_denied
     fi
+fi
+if [[ $4 == renewal ]]; then
+    export DESKPANE_MOCK_DESKTOP=1 DESKPANE_LOOPBACK_ONLY=1
+    case_name=ui::controller::paste_tests::linux_device::renewal::isolated_cached_copy
+    "$2" --list --ignored --exact "$case_name" | grep -Fx "$case_name: test" >/dev/null
+    status=0
+    for backend in X11 Wayland; do
+        echo "Same-session text renewal on $backend"
+        if [[ $backend == X11 ]]; then
+            unset WAYLAND_DISPLAY
+        else
+            unset DISPLAY
+            export WAYLAND_DISPLAY=wayland-clip
+        fi
+        DESKPANE_PROFILE_DIR="$(mktemp -d "$HOME/profile.XXXXXXXX")" \
+            timeout 30 "$2" --ignored --exact "$case_name" --nocapture || status=1
+    done
+    exit "$status"
 fi
 # Use a second private compositor so no native selection is shared between
 # the two endpoints. Even the no-display client pairs to a capable Host.

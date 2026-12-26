@@ -11,6 +11,7 @@ use std::thread::sleep;
 mod host;
 #[path = "../../../../tests/linux_clipboard/observed.rs"]
 mod observed;
+mod renewal;
 use host::Host;
 use observed::{Observed, Updates};
 
