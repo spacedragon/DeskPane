@@ -43,6 +43,29 @@ pub(super) enum Left {
     InDoubt,
 }
 
+/// Serialize the first accepted byte with cancellation. Once the header has
+/// started, the writer must finish this frame before appending any cleanup.
+pub(super) async fn send_control(
+    out: &Mutex<DesktopOutbound>, writer: &mut (impl AsyncWrite + Unpin),
+    msg: &WireMessage, current: impl Fn() -> bool,
+) -> Result<Left, deskpane_protocol::FrameError> {
+    let bytes = deskpane_protocol::framing::encode_frame(msg)?;
+    let first = std::future::poll_fn(|cx| {
+        let _guard = out.lock();
+        if !current() && !is_cleanup(&msg.body) {
+            return Poll::Ready(Ok(None));
+        }
+        Pin::new(&mut *writer).poll_write(cx, &bytes).map(|n| n.map(Some))
+    }).await?;
+    let Some(n) = first else { return Ok(Left::Over) };
+    if n == 0 {
+        return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+    }
+    writer.write_all(&bytes[n..]).await?;
+    writer.flush().await?;
+    Ok(Left::Yes)
+}
+
 impl Permit {
     /// Gives bytes to the connection, which takes them or not, but does not
     /// wait. Meanwhile nobody can take the clipboard or end the grant, so each

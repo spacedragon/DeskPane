@@ -72,7 +72,7 @@ impl Link {
     /// Copies something new on the Host. Returns the texts that it sent.
     fn copy_on_host(&mut self, text: &str) -> Vec<String> {
         match &self.wire.host.runtime.service_clipboard {
-            Some(relay) => relay.publish(relay.generation(), text.into()),
+            Some(relay) => { relay.publish(relay.generation(), text.into()); }
             None => self.wire.host.desktop.simulate_local_clipboard_copy(text),
         }
         self.wire.exchange([]).into_iter().filter_map(|frame| match frame {
@@ -160,6 +160,82 @@ fn offline(run: impl FnOnce(&mut AppController, &mut Cx<AppController>, &Net)) {
 
 fn off() -> MessageBody {
     MessageBody::ClipboardToggle(ClipboardToggle { enabled: false })
+}
+
+#[test]
+fn immediate_reentry_waits_for_the_same_host_slot() {
+    offline(|c, cx, net| {
+        c.retry_host_connection();
+        let (mut old, _) = net.accept(c, cx, Host::new(), 120_000);
+        old.take_control();
+        let host = old.wire.host.runtime.clone();
+        c.host_client.disconnect();
+        c.retry_host_connection();
+        // Hold the old Host session until the network delivers its EOF.
+        // An early Hello reaches the real Host while its slot is still busy.
+        let accept = async {
+            let peer = net.peers.recv().await.unwrap();
+            shared_runtime().spawn(handle_connection(peer, host.clone()));
+            loop {
+                match net.events.recv().await.unwrap() {
+                    HostClientEvent::Connected { .. } => break,
+                    HostClientEvent::Disconnected { reason, .. } => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        };
+        wait(async {
+            tokio::pin!(accept);
+            tokio::select! {
+                _ = &mut accept => panic!("reentered before release"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            drop(old.wire.session);
+            while host.active_session_client_id.lock().await.is_some() {
+                tokio::task::yield_now().await;
+            }
+            drop(old.peer);
+            accept.await;
+        });
+    });
+}
+
+#[test]
+fn desktop_exit_stops_media_and_releases_input_before_display_removal() {
+    for direct in [false, true] {
+        offline(|c, cx, net| {
+            c.retry_host_connection();
+            let (mut link, _) = net.accept(c, cx, Host::new(), 120_000);
+            link.take_control();
+            c.video_router.network_video_active = true;
+            c.video_router.network_audio_active = true;
+            c.host_gamepad = true;
+            c.host_virtual_display = true;
+            c.virtual_display = Some(serde_json::from_str(r#"{"state":"active","alone":true}"#).unwrap());
+            if !direct {
+                c.exit_desktop_session("exit", cx);
+            }
+            let finished = c.shutdown();
+            let mut frames = Vec::new();
+            while let Some(msg) = wait(read_message(&mut link.peer)).unwrap() {
+                frames.push(msg.body);
+            }
+            assert!(frames.iter().any(|m| matches!(m, MessageBody::StopAudioStream(_))), "{frames:?}");
+            assert!(frames.iter().any(|m| matches!(m, MessageBody::StopStream(_))), "{frames:?}");
+            assert!(frames.iter().any(|m| matches!(m, MessageBody::ReleaseAllInput(_))), "{frames:?}");
+            assert!(frames.iter().any(|m| matches!(m, MessageBody::Gamepad(p) if p.state.is_none())), "{frames:?}");
+            assert!(matches!(frames.last(), Some(MessageBody::VirtualDisplay(r)) if r.exit && r.mode.is_none()), "{frames:?}");
+            wait(async {
+                tokio::pin!(finished);
+                tokio::select! {
+                    _ = &mut finished => panic!("exited before the Host finished"),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                drop(link);
+                finished.await;
+            });
+        });
+    }
 }
 
 #[test]

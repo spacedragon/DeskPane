@@ -79,7 +79,15 @@ pub(super) fn sequence(width: u32, height: u32, bt709: bool) -> Header {
     for _ in 0..3 {
         h.write(if bt709 { 1 } else { 6 }, 8);
     }
-    h.write(0, 6);
+    h.write(0, 5);
+    h.flag(true); // bitstream_restriction_flag
+    h.flag(true); // motion_vectors_over_pic_boundaries_flag
+    h.ue(0);
+    h.ue(0);
+    h.ue(16);
+    h.ue(16);
+    h.ue(0); // max_num_reorder_frames
+    h.ue(1); // max_dec_frame_buffering: one short-term reference
     h.finish()
 }
 
@@ -149,5 +157,49 @@ mod tests {
         assert_eq!(slice(0).bytes[4], 0x65);
         assert_eq!(slice(1).bytes[4], 0x41);
         assert_ne!(slice(1).bytes, slice(2).bytes);
+    }
+}
+
+#[cfg(test)]
+mod vui_tests {
+    struct Reader<'a>(&'a [u8], usize);
+
+    impl Reader<'_> {
+        fn bits(&mut self, n: usize) -> u32 {
+            (0..n).fold(0, |v, _| {
+                let i = self.1;
+                self.1 += 1;
+                v * 2 + u32::from((self.0[i / 8] >> (7 - i % 8)) & 1)
+            })
+        }
+
+        fn ue(&mut self) -> u32 {
+            let mut n = 0;
+            while self.bits(1) == 0 {
+                n += 1;
+            }
+            (1 << n) - 1 + self.bits(n)
+        }
+    }
+
+    #[test]
+    fn progressive_full_range_no_reordering() {
+        for (bt709, color) in [(true, 1), (false, 6)] {
+            let s = super::sequence(1920, 1080, bt709);
+            let mut r = Reader(&s.bytes, 40);
+            assert_eq!(r.bits(24), 100 << 16 | 52);
+            assert_eq!(std::array::from_fn(|_| r.ue()), [0, 1, 0, 0]);
+            assert_eq!(r.bits(2), 0);
+            assert_eq!(std::array::from_fn(|_| r.ue()), [8, 0, 8, 1]);
+            assert_eq!(r.bits(1), 0);
+            assert_eq!((r.ue(), r.ue()), (119, 67));
+            assert_eq!(r.bits(3), 7);
+            assert_eq!(std::array::from_fn(|_| r.ue()), [0, 0, 0, 4]);
+            assert_eq!(r.bits(9), 0b100110111);
+            assert_eq!(std::array::from_fn(|_| r.bits(8)), [color; 3]);
+            assert_eq!(r.bits(7), 3);
+            assert_eq!(std::array::from_fn(|_| r.ue()), [0, 0, 16, 16, 0, 1]);
+            assert_eq!(r.bits(1), 1);
+        }
     }
 }

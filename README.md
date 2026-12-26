@@ -32,6 +32,12 @@ The desktop app supports English, Simplified Chinese and Traditional Chinese. It
 
 Each paired device shows **Connected**, **Online** (it answers, but you are not connected), **Not found** or **Unknown**. DeskPane checks while its main window is visible, without opening a session. Unpaired DeskPane Hosts on the same LAN appear under **Nearby, not paired**. macOS asks for local network access when DeskPane starts, because the search now begins there instead of in the pairing sheet.
 
+### Clipboard sync with several session windows
+
+Only one session syncs the local clipboard at a time. Switching to a view-only window or one with sync turned off leaves the current session syncing in the background. New copies can still go to that session's Host. Earlier windows waiting for access cannot take over. If the front window gains control and permission to sync, it starts with the next copy.
+
+After a long delay, press a key or click in the remote desktop to retry. Copies made while access was unavailable are skipped. Older clients share the same ownership records but only announce a window switch when they request access. Update all clients on this computer for consistent ordering when switching windows quickly.
+
 ### Desktop previews and connection details
 
 Network video starts when you open a desktop and ends when you leave it. Looking at the device page never opens a connection.

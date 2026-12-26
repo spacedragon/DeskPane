@@ -23,6 +23,7 @@ struct Request {
     fps: u32,
     bps: u32,
     key: bool,
+    compact: bool,
 }
 
 impl Request {
@@ -34,6 +35,8 @@ impl Request {
             || width.div_ceil(16) * height.div_ceil(16) > 36864
             || !(pitch == 0 && offset == 0 || (width * 4..=65536).contains(&pitch))
             || !(1..=480).contains(&fps)
+            // High 5.2 limits both frame size and macroblocks per second.
+            || width.div_ceil(16) * height.div_ceil(16) * fps > 2_073_600
             || !(1..=240_000_000).contains(&bps)
             || matrix > 1
             || key > 1
@@ -52,6 +55,7 @@ impl Request {
             fps,
             bps,
             key: key != 0,
+            compact: false,
         })
     }
 }
@@ -76,16 +80,47 @@ impl Sequence {
     }
 }
 
+fn bounded_frame(
+    sequence: &mut Sequence,
+    mut r: Request,
+    mut encode: impl FnMut(Request, u32, bool) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    for compact in [false, true] {
+        let (index, changed) = sequence.advance(r);
+        let data = encode(r, index, changed)?;
+        let slice = data.windows(4).find_map(|n| {
+            (n[..3] == [0, 0, 1] && matches!(n[3] & 31, 1 | 5)).then_some(n[3] & 31)
+        })?;
+        if index == 0 && slice != 5 {
+            return None;
+        }
+        if slice != 5
+            || (data.len() + deskpane_protocol::MEDIA_HEADER_LEN) as u64
+                <= crate::video_stream::LEGACY_KEY_BYTES
+        {
+            return Some(data);
+        }
+        if compact {
+            break;
+        }
+        // Retry this same retained picture once. Restore regular RC on the next P.
+        r.key = true;
+        r.compact = true;
+        r.bps = (r.bps / 4).max(1);
+    }
+    None
+}
+
 fn run(first: Request, dma: OwnedFd, software: bool) -> Option<()> {
     enum Encoder {
-        Va(driver::Device),
+        Va(Box<driver::Device>),
         Open(openh264::Encoder),
     }
     let mut output = io::stdout().lock();
     let mut device = if software {
         Encoder::Open(openh264::Encoder::open(first)?)
     } else {
-        Encoder::Va(driver::Device::open(first.format)?)
+        Encoder::Va(Box::new(driver::Device::open(first.format)?))
     };
     let mut sequence = Sequence::default();
     let mut current = Some((first, dma));
@@ -93,18 +128,12 @@ fn run(first: Request, dma: OwnedFd, software: bool) -> Option<()> {
         if request.format != first.format || (request.pitch == 0) != software {
             return None;
         }
-        let (index, changed) = sequence.advance(request);
-        let data = match &mut device {
-            Encoder::Va(va) => va.encode(fd.as_fd(), request, index, changed)?,
-            Encoder::Open(open) => open.encode(fd, request, index, changed)?,
-        };
-        let expected = if index == 0 { 5 } else { 1 };
-        if !data
-            .windows(4)
-            .any(|n| n[..3] == [0, 0, 1] && n[3] & 31 == expected)
-        {
-            return None;
-        }
+        let file = std::fs::File::from(fd);
+        let data = bounded_frame(&mut sequence, request, |r, i, changed| match &mut device {
+            Encoder::Va(va) => va.encode(file.as_fd(), r, i, changed),
+            Encoder::Open(open) => open.encode(&file, r, i, changed),
+        })?;
+        drop(file);
         output.write_all(&(data.len() as u32).to_be_bytes()).ok()?;
         output.write_all(&data).ok()?;
         output.flush().ok()?;
@@ -123,13 +152,36 @@ pub(crate) fn dispatch() {
         Some("--portal-openh264") => true,
         _ => return,
     };
-    let result = driver::receive().and_then(|(request, fd)| run(request, fd, software));
+    let result = driver::bind_parent()
+        .and_then(|_| driver::receive())
+        .and_then(|(request, fd)| run(request, fd, software));
     std::process::exit(if result.is_some() { 0 } else { 1 });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_retry_includes_transport_header_and_stops_after_two_attempts() {
+        let req = Request::parse([1920, 1080, 0, 7680, 60, 16_000_000, 1, 1]).unwrap();
+        let limit =
+            crate::video_stream::LEGACY_KEY_BYTES as usize - deskpane_protocol::MEDIA_HEADER_LEN;
+        for sizes in [[limit, 0], [limit + 1, limit], [limit + 1, limit + 1]] {
+            let mut calls = 0;
+            let mut seq = Sequence::default();
+            let result = bounded_frame(&mut seq, req, |r, i, changed| {
+                assert_eq!((i, r.compact, changed), (0, calls == 1, calls == 1));
+                let mut data = vec![0, 0, 1, 0x65];
+                data.resize(sizes[calls], 0);
+                calls += 1;
+                Some(data)
+            });
+            assert_eq!(calls, if sizes[0] == limit { 1 } else { 2 });
+            assert_eq!(result.is_some(), sizes[1] <= limit);
+            assert_eq!(seq.advance(Request { key: false, ..req }), (1, calls == 2));
+        }
+    }
+
     #[test]
     fn limits_and_key_requests() {
         let mut input = [1920, 1080, 0, 7680, 60, 16_000_000, 1, 0];
@@ -143,6 +195,8 @@ mod tests {
         assert_eq!(seq.advance(req), (2, true));
         req.key = true;
         assert_eq!(seq.advance(req), (0, false));
+        assert!(Request::parse([3840, 2160, 0, 15360, 60, 16_000_000, 1, 0]).is_some());
+        assert!(Request::parse([3840, 2160, 0, 15360, 120, 16_000_000, 1, 0]).is_none());
         input[2] = u32::MAX;
         assert!(Request::parse(input).is_none());
         input[2] = 0;

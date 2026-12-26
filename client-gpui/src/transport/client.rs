@@ -254,6 +254,7 @@ struct DesktopOutbound {
     pause_cleanup: Option<handover::CleanupPause>,
     queue: PrioritizedOutboundQueue,
     delivery: delivery::Delivery,
+    media: Option<tokio::task::JoinHandle<()>>,
     revision: u64,
     controlling: bool,
     /// The UI has queued control but has not finished checking ownership.
@@ -505,6 +506,9 @@ impl DesktopOutbound {
     }
 
     fn close(&mut self) {
+        if let Some(media) = self.media.take() {
+            media.abort();
+        }
         self.host_control = false;
         self.invalidate();
         self.end_images();
@@ -675,12 +679,18 @@ impl TextGrant {
     }
 }
 
+fn is_cleanup(body: &MessageBody) -> bool {
+    matches!(body, MessageBody::ReleaseAllInput(_) | MessageBody::StopStream(_)
+        | MessageBody::StopAudioStream(_)
+        | MessageBody::Gamepad(deskpane_protocol::GamepadMessage { state: None, .. }))
+}
+
 struct ActiveSessionHandle {
     dial: Arc<Dial>,
     input_times: Arc<Mutex<InputTimes>>,
     outbound: Arc<Mutex<DesktopOutbound>>,
     outbound_notify: Arc<Notify>,
-    cancel_tx: mpsc::UnboundedSender<Option<WireMessage>>,
+    cancel_tx: mpsc::UnboundedSender<Vec<WireMessage>>,
 }
 
 /// A writer can be awake already. Fence dequeue itself until the UI has
@@ -706,11 +716,29 @@ impl Drop for RevokeOnDrop {
     }
 }
 
+const FINISH_FRAME: Duration = Duration::from_millis(250);
+const DRAIN_REPLIES: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+struct Closing {
+    host: String,
+    deadline: Instant,
+    // The receiver lives in the network task through the final read.
+    cancel: mpsc::UnboundedSender<Vec<WireMessage>>,
+}
+
+impl Closing {
+    fn pending(&self) -> bool {
+        !self.cancel.is_closed() && Instant::now() < self.deadline
+    }
+}
+
 pub struct HostSessionClient {
     transport: Arc<dyn HostTransport>,
     event_tx: Sender<HostClientEvent>,
     pair_task: Mutex<Option<tokio::task::AbortHandle>>,
     active: Mutex<Option<ActiveSessionHandle>>,
+    closing: Mutex<Vec<Closing>>,
     media_bridge: Mutex<Option<Arc<NativeBridge>>>,
     /// Whether text on the local clipboard can be used at all.
     local_clipboard: AtomicBool,
@@ -730,6 +758,7 @@ impl HostSessionClient {
                 event_tx,
                 pair_task: Mutex::new(None),
                 active: Mutex::new(None),
+                closing: Mutex::default(),
                 media_bridge: Mutex::new(None),
                 local_clipboard: AtomicBool::new(true),
                 local_images: AtomicBool::new(false),
@@ -767,6 +796,7 @@ impl HostSessionClient {
 
     pub(crate) fn connect_desktop(&self, record: PairedHostRecord, client_id: String, client_name: String, explicit: bool, frosted_preview: bool) {
         self.disconnect();
+        let previous = self.wait_for_closing(Some(&record.host_id));
         let connecting = Instant::now();
 
         let session_id = self.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -775,7 +805,7 @@ impl HostSessionClient {
         let outbound = Arc::new(Mutex::new(DesktopOutbound::default()));
         let overload = outbound.lock().delivery.overload.clone();
         let outbound_notify = Arc::new(Notify::new());
-        let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<Option<WireMessage>>();
+        let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
 
         let input_times = Arc::new(Mutex::new(InputTimes::default()));
         *self.active.lock() = Some(ActiveSessionHandle {
@@ -828,7 +858,11 @@ impl HostSessionClient {
 
             let connected = tokio::select! {
                 _ = cancel_rx.recv() => return,
-                res = transport.connect(&target) => match res {
+                // The Host has only one desktop slot. Other Hosts can dial immediately.
+                res = async {
+                    previous.await;
+                    transport.connect(&target).await
+                } => match res {
                     Ok(c) => c,
                     Err(e) => {
                         emit(HostClientEvent::Disconnected {
@@ -1048,19 +1082,16 @@ impl HostSessionClient {
                             let _=tx_trace.try_send(HostClientEvent::VideoTrace(false,rows));
                         }
                     });
-                    Some(spawn_iroh_media_receiver(conn, bridge, on_need_idr, on_metrics,on_trace))
+                    let active = active_session_id.clone();
+                    Some(spawn_iroh_media_receiver(conn, bridge, on_need_idr, on_metrics, on_trace,
+                        move || active.load(Ordering::SeqCst) == session_id))
                 }
                 _ => None,
             };
-            struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-            impl Drop for AbortOnDrop {
-                fn drop(&mut self) {
-                    if let Some(handle) = self.0.take() {
-                        handle.abort();
-                    }
-                }
+            if let Some(task) = media_task {
+                let mut out = outbound.lock();
+                if is_current() { out.media = Some(task); } else { task.abort(); }
             }
-            let _media_guard = AbortOnDrop(media_task);
 
             let mut ping_seq: u64 = 0;
             let mut probes = Heartbeats::default();
@@ -1070,8 +1101,6 @@ impl HostSessionClient {
             ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut watchdog_timer = tokio::time::interval(Duration::from_millis(500));
 
-            // Never append an exit request to a truncated frame.
-            const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
             let next = deskpane_protocol::framing::read_next(reader);
             tokio::pin!(next);
 
@@ -1102,8 +1131,7 @@ impl HostSessionClient {
                             let video_start = matches!(msg.body, MessageBody::StartStream(_)).then(Instant::now);
                             let write = async {
                                 let Some(permit) = &permit else {
-                                    write_message(&mut writer, &msg).await?;
-                                    return Ok(Left::Yes);
+                                    return permit::send_control(&outbound, &mut writer, &msg, is_current).await;
                                 };
                                 #[cfg(test)]
                                 let pause = outbound.lock().pause_cleanup.take();
@@ -1119,11 +1147,12 @@ impl HostSessionClient {
                             tokio::pin!(write);
                             tokio::select! {
                                 biased;
-                                final_msg = cancel_rx.recv() => {
-                                    if !matches!(tokio::time::timeout(CLOSE_TIMEOUT, write).await, Ok(Ok(_))) {
+                                cleanup = cancel_rx.recv() => {
+                                    // Never append an exit request to a truncated frame.
+                                    if !matches!(tokio::time::timeout(FINISH_FRAME, write).await, Ok(Ok(_))) {
                                         break Ok(None);
                                     }
-                                    break Ok(final_msg.flatten());
+                                    break Ok(cleanup);
                                 }
                                 result = &mut write => {
                                     match result {
@@ -1156,7 +1185,7 @@ impl HostSessionClient {
                         }
                         None => tokio::select! {
                             biased;
-                            final_msg = cancel_rx.recv() => break Ok(final_msg.flatten()),
+                            cleanup = cancel_rx.recv() => break Ok(cleanup),
                             _ = outbound_notify.notified() => {}
                         },
                     }
@@ -1340,8 +1369,24 @@ impl HostSessionClient {
                 }
             }));
             match shutdown {
-                Ok(Some(msg)) => {
-                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, write_message(&mut writer, &msg)).await;
+                Ok(Some(cleanup)) => {
+                    // A flush only submits bytes locally. Keep EndpointGuard alive
+                    // until the Host ends its reply stream, even if it sends more
+                    // status frames first. Older Hosts need no new acknowledgement.
+                    // Allow 500 ms after up to 250 ms finishing an in-flight frame.
+                    let _ = tokio::time::timeout(DRAIN_REPLIES, async {
+                        use tokio::io::AsyncWriteExt;
+                        for msg in cleanup {
+                            write_message(&mut writer, &msg).await?;
+                        }
+                        writer.shutdown().await?;
+                        while let (reader, Ok(Some(_))) = (&mut next).await {
+                            next.set(deskpane_protocol::framing::read_next(reader));
+                            // A continuously ready peer must not starve the timer.
+                            tokio::task::yield_now().await;
+                        }
+                        Ok::<_, deskpane_protocol::FrameError>(())
+                    }).await;
                 }
                 Ok(None) => {}
                 Err(reason) => emit(HostClientEvent::Disconnected { session_id, reason }).await,
@@ -1602,6 +1647,34 @@ impl HostSessionClient {
         write()
     }
 
+    pub(crate) fn has_pending_shutdown(&self) -> bool {
+        self.closing.lock().iter().any(Closing::pending)
+    }
+
+    /// Snapshot pending closes, including any desktop closed just before Quit.
+    /// GPUI can await the result without entering a Tokio runtime.
+    pub(crate) fn wait_for_shutdown(&self) -> impl Future<Output = ()> + use<> {
+        self.wait_for_closing(None)
+    }
+
+    fn wait_for_closing(&self, host: Option<&str>) -> impl Future<Output = ()> + use<> {
+        let mut closing = self.closing.lock();
+        closing.retain(Closing::pending);
+        let pending: Vec<_> = closing.iter()
+            .filter(|c| host.is_none_or(|id| c.host == id))
+            .cloned().collect();
+        async move {
+            if pending.is_empty() { return; }
+            let _ = shared_runtime().spawn(async move {
+                // All tasks are already running. Absolute deadlines prevent
+                // repeated quits or several desktops from adding wait time.
+                for c in pending {
+                    let _ = tokio::time::timeout_at(c.deadline.into(), c.cancel.closed()).await;
+                }
+            }).await;
+        }
+    }
+
     pub fn disconnect(&self) {
         self.shutdown(None);
     }
@@ -1617,7 +1690,22 @@ impl HostSessionClient {
             let mut out = handle.outbound.lock();
             self.active_session_id.store(0, Ordering::SeqCst);
             out.close();
-            let _ = handle.cancel_tx.send(final_msg);
+            // Cancellation bypasses the normal queue. Preserve only teardown
+            // messages, never stale input, clipboard data or a new stream.
+            let mut cleanup = Vec::new();
+            while let Some(msg) = out.queue.pop() {
+                if is_cleanup(&msg.body) {
+                    cleanup.push(msg);
+                }
+            }
+            cleanup.extend(final_msg);
+            if handle.cancel_tx.send(cleanup).is_ok() {
+                self.closing.lock().push(Closing {
+                    host: handle.dial.record.host_id.clone(),
+                    deadline: Instant::now() + FINISH_FRAME + DRAIN_REPLIES,
+                    cancel: handle.cancel_tx,
+                });
+            }
         }
     }
 

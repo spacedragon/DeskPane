@@ -167,7 +167,7 @@ impl Encoder {
 
     pub fn encode(
         &mut self,
-        fd: OwnedFd,
+        file: &File,
         r: Request,
         index: u32,
         changed: bool,
@@ -185,7 +185,7 @@ impl Encoder {
                 check(force(self.handle, true, -1))?;
             }
         }
-        File::from(fd).read_exact_at(&mut self.pixels, 0).ok()?;
+        file.read_exact_at(&mut self.pixels, 0).ok()?;
         let w = r.format.width as i32;
         let h = r.format.height as i32;
         let n = (w * h) as usize;
@@ -239,7 +239,6 @@ impl Encoder {
         (out.len() == total).then_some(out)
     }
 }
-use std::os::fd::OwnedFd;
 
 impl Drop for Encoder {
     fn drop(&mut self) {

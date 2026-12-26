@@ -455,7 +455,7 @@ class Hardware:
         with child:
             # Execute the same inode even when an update replaced the installed file.
             self.process = subprocess.Popen(
-                [f'/proc/{os.getppid()}/exe', '--portal-vaapi'],
+                [f'/proc/{os.getppid()}/exe', '--portal-vaapi', str(os.getpid())],
                 stdin=child, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.fresh = True
 
@@ -517,6 +517,9 @@ class Media:
         self.key = False
         self.mode = None
         self.resizing = False
+        self.layout = 0
+        self.awaiting_display = False
+        self.held = set()
         self.revision = 0
         self.fresh_encoder = True
         self.remote_fd = None
@@ -533,7 +536,10 @@ class Media:
         self.latest = None
         self.pending_picture = False
         self.running = False
-        w, h = portal.size if portal else (320, 200)
+        self.set_size(portal.size if portal else (320, 200))
+
+    def set_size(self, bounds):
+        w, h = bounds
         # Keep the original logical bounds for input. Only the encoder needs
         # even dimensions. Reject ultrathin streams instead of distorting them.
         self.size = (min(w, 1280, 800 * w // h) & ~1,
@@ -559,6 +565,11 @@ class Media:
                 return
             if self.hardware:
                 mode = dma_format(sample)
+                if self.mode and mode[:2] != self.mode[:2]:
+                    # A DMA format alone says nothing about logical coordinates.
+                    self.resizing = True
+                    GLib.idle_add(self.unmapped, self.worker, self.layout)
+                    return
                 if mode != self.mode:
                     self.mode = mode
                     self.latest = None
@@ -701,15 +712,31 @@ class Media:
                 else:
                     self.failed_stream()
 
+    def unmapped(self, worker, layout):
+        if self.worker is worker and self.layout == layout and self.running:
+            self.resize(None)
+        return False
+
     def resize(self, bounds):
-        if not self.hardware or not self.running or min(bounds) < 2:
-            self.portal.closed()
+        if not self.running or (bounds and min(bounds) < 2):
+            return self.portal.closed()
         with self.credit:
+            self.layout += 1
+            self.awaiting_display = True
             self.portal.bounds = bounds
             self.resizing = True
             self.revision += 1
             self.latest = None
             self.pending_picture = False
+
+        self.emit(b'X', self.generation, struct.pack('!I?', self.layout, bool(bounds)))
+        try:
+            for op, code in self.held:
+                self.portal.notify(op, [code, 0])
+            self.held.clear()
+        except Exception:
+            self.failed_stream()
+            return
 
         # A refresh-rate change can leave the old PipeWire stream capped
         # at its previous rate. Coalesce the output notifications.
@@ -720,8 +747,14 @@ class Media:
             return False
         generation, matrix = self.video_args
         self.stop(b'V')
+        if self.layout and self.portal.bounds:
+            try:
+                self.set_size(self.portal.bounds)
+            except InvalidStream:
+                self.failed_stream()
+                return False
         # No old worker can now emit after this epoch barrier.
-        self.emit(b'B', generation, struct.pack('!I', self.fps))
+        self.emit(b'B', generation, struct.pack('!IIII', self.fps, *self.size, self.layout))
         try:
             self.video(generation, self.fps, matrix, self.start_fps)
         except Exception:
@@ -901,6 +934,8 @@ class Media:
                 self.stop(b'V')
             elif op == 'stop_audio':
                 self.stop(b'A')
+            elif op == 'idr' and self.resizing:
+                return False
             elif op == 'idr' and self.hardware:
                 with self.credit:
                     self.key = True
@@ -913,11 +948,23 @@ class Media:
                 if self.video_args and time.monotonic() - self.last_start >= wait:
                     generation, matrix = self.video_args
                     self.video(generation, self.fps, matrix, self.start_fps)
+            elif op == 'presented':
+                if (args == [self.generation, self.layout] and not self.resizing
+                        and self.portal.bounds):
+                    self.awaiting_display = False
             elif self.portal and self.video_args:
-                if op == 'move' and self.resizing:
+                if self.resizing or self.awaiting_display:
                     return False
                 if op == 'key':
                     args[0] = KEYS[args[0]]
+                if op in ('key', 'button'):
+                    item = (op, args[0])
+                    if args[1]:
+                        self.held.add(item)
+                    elif item in self.held:
+                        self.held.remove(item)
+                    else:
+                        return False
                 self.portal.notify(op, args)
             else:
                 raise PermissionError('no shared screen')
