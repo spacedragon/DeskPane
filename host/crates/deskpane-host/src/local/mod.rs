@@ -66,6 +66,8 @@ pub struct SystemSharing {
     pub wanted: bool,
     /// It is set up, but the last attempt to share did not work.
     pub failed: bool,
+    #[serde(default)]
+    pub retry_revoke: bool,
     pub busy: bool,
     /// Why the user could not set it up, in their language.
     pub problem: Option<String>,

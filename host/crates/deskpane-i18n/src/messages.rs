@@ -3100,6 +3100,10 @@ message!(sharing_revoke,
     "Revoke access",
     "撤销授权",
     "撤銷授權");
+message!(sharing_retry_revoke,
+    "Retry revocation",
+    "重试撤销",
+    "重試撤銷");
 message!(sharing_incomplete,
     "Sharing setup was interrupted or KDE could not confirm revocation. Revoke access or set up System sharing again on the Linux computer.",
     "设置中断或 KDE 未确认撤销。请在 Linux 电脑上撤销授权或重新设置系统共享。",

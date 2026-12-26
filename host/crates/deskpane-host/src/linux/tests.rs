@@ -704,6 +704,54 @@ async fn a_missing_service_and_a_timeout_leave_retryable_statuses() {
 }
 
 #[tokio::test]
+async fn retrying_an_unconfirmed_revocation_never_grants_access() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static DENIALS: AtomicUsize = AtomicUsize::new(0);
+    fn kde(action: &str) -> Command {
+        match action {
+            "status" => fake_kde_json(r#"{"identity":"registered","allowed":true}"#),
+            "deny" if DENIALS.fetch_add(1, Ordering::SeqCst) == 0 => Command::new("/nonexistent"),
+            "deny" => fake_kde_json(r#"{"identity":"registered","allowed":false}"#),
+            _ => panic!("retrying revocation must never call allow"),
+        }
+    }
+    async fn revoke(rt: Arc<HostRuntime>) -> SystemSharing {
+        rt.clone().change_sharing(false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = rt.sharing_status().unwrap();
+                if !status.busy {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap()
+    }
+    let id = "iroh:retry-deny";
+    let (_dir, mut rt) = fixture(id);
+    let mut sharing = Sharing::new(None);
+    sharing.ask = kde;
+    rt.system_sharing = Some(sharing.into());
+    let rt = Arc::new(rt);
+    let failed = revoke(rt.clone()).await;
+    assert!(failed.retry_revoke && failed.problem.is_some());
+
+    let mut restarted = Sharing::new(None);
+    restarted.directory = rt.system_sharing.as_ref().unwrap().directory.clone();
+    restarted.ask = kde;
+    restarted.helper = || panic!("do not open while revocation is unconfirmed");
+    restarted.refresh().await;
+    assert!(restarted.status().retry_revoke);
+    assert!(restarted.request(&rt, &desktop_hello(id)).await.is_err());
+    let (_next, mut next) = fixture(id);
+    next.system_sharing = Some(restarted.into());
+    let done = revoke(Arc::new(next)).await;
+    assert!(!done.retry_revoke && done.problem.is_none());
+    assert_eq!(done.setup, SharingSetup::Missing);
+    assert_eq!(DENIALS.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn an_interrupted_setup_cannot_reuse_permission_or_race_a_second_setup() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -729,6 +777,64 @@ async fn an_interrupted_setup_cannot_reuse_permission_or_race_a_second_setup() {
     let _guard = sharing.lock(true).unwrap();
     other.ask = |_| panic!("concurrent writes");
     assert!(other.set_up().await.is_err());
+}
+
+#[tokio::test]
+async fn a_transient_query_pauses_input_but_denial_stops_the_share_at_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUERIES: AtomicUsize = AtomicUsize::new(0);
+    let id = "iroh:refresh";
+    let (_dir, rt) = fixture(id);
+    let mut sharing = Sharing::new(None);
+    sharing.helper = fake_portal_with_input;
+    sharing.ask = |action| {
+        assert_eq!(action, "status");
+        match QUERIES.fetch_add(1, Ordering::SeqCst) {
+            2 | 4 | 5 => Command::new("/nonexistent"),
+            8 => fake_kde_json(r#"{"identity":"registered","allowed":false}"#),
+            _ => fake_kde_json(r#"{"identity":"registered","allowed":true}"#),
+        }
+    };
+    let portal = sharing.request(&rt, &desktop_hello(id)).await.unwrap();
+    let check = sharing.refresh();
+    tokio::pin!(check);
+    tokio::select! {
+        () = &mut check => panic!("expected a retry"),
+        () = async {
+            while !portal.routes.lock().unwrap().input_paused {
+                tokio::task::yield_now().await;
+            }
+        } => (),
+    }
+    assert!(portal.live());
+    check.await;
+    assert!(portal.live() && !portal.routes.lock().unwrap().input_paused);
+    sharing.refresh().await;
+    assert!(!portal.live());
+    assert_eq!(QUERIES.load(Ordering::SeqCst), 6);
+    let portal = sharing.request(&rt, &desktop_hello(id)).await.unwrap();
+    sharing.refresh().await;
+    assert!(!portal.live());
+    assert_eq!(QUERIES.load(Ordering::SeqCst), 9);
+}
+
+#[tokio::test]
+async fn a_stalled_handshake_does_not_blame_pipewire() {
+    let mut sharing = Sharing::new(None);
+    sharing.ask = |action| fake_kde_json(if action == "deny" {
+        r#"{"identity":"registered","allowed":false}"#
+    } else {
+        r#"{"identity":"registered","allowed":true}"#
+    });
+    sharing.helper = || {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args(["-I", "-c", "import sys; sys.stdin.buffer.read()"]);
+        cmd
+    };
+    assert_eq!(sharing.set_up().await.unwrap_err(), deskpane_i18n::sharing_timeout());
+    let id = "iroh:stall";
+    let (_dir, rt) = fixture(id);
+    assert_eq!(sharing.request(&rt, &desktop_hello(id)).await.err(), Some("deskpane:sharing_timeout"));
 }
 
 #[tokio::test]
@@ -927,7 +1033,7 @@ async fn system_sharing_lifecycle_refusals_and_setup() {
     );
     assert!(rt_fail.sharing_status().unwrap().failed);
     assert_eq!(rt_fail.system_sharing.as_ref().unwrap().request(&rt_fail, &hello).await.err(),
-               Some("deskpane:system_sharing_failed"));
+               Some("deskpane:sharing_components"));
 }
 
 #[tokio::test]

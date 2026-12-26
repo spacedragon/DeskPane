@@ -53,6 +53,16 @@ enum Action {
     RepairDisplayDriver,
 }
 
+fn sharing_action(setup: SharingSetup, retry_revoke: bool) -> (&'static str, fn(String) -> Request) {
+    if retry_revoke {
+        (tr::sharing_retry_revoke(), |_| Request::RevokeSharing {})
+    } else if setup == SharingSetup::Done {
+        (tr::system_sharing_set_up_again(), |_| Request::SetUpSharing {})
+    } else {
+        (tr::system_sharing_set_up(), |_| Request::SetUpSharing {})
+    }
+}
+
 impl Action {
     fn plain(request: fn(String) -> Request) -> Self {
         Self::Request(request, String::new())
@@ -683,21 +693,17 @@ impl LocalHostPanel {
             .as_ref()
             .filter(|msg| setup != SharingSetup::OldPortal || msg.as_str() != tr::sharing_old_portal())
             .cloned();
-        let retry = setup == SharingSetup::OldPortal || problem.is_some();
-        let revoke = setup == SharingSetup::Done || sharing.failed || retry;
+        let retry_revoke = sharing.retry_revoke;
+        let retry = setup == SharingSetup::OldPortal || problem.is_some() || retry_revoke;
+        let revoke = !retry_revoke && (setup == SharingSetup::Done || sharing.failed || retry);
         let button = (setup.supported() || retry).then(|| {
+            let (label, make) = sharing_action(setup, retry_revoke);
             let mut btn = Button::new("local-setup-sharing")
-                .label(if retry {
-                    tr::retry()
-                } else if setup == SharingSetup::Done {
-                    tr::system_sharing_set_up_again()
-                } else {
-                    tr::system_sharing_set_up()
-                })
+                .label(label)
                 .small()
-                .disabled(self.busy || sharing.busy || !s.enabled)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.run(Action::plain(|_| Request::SetUpSharing {}), cx)
+                .disabled(self.busy || sharing.busy || (!s.enabled && !retry_revoke))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run(Action::plain(make), cx)
                 }));
             btn = if setup == SharingSetup::Done {
                 btn.outline()
@@ -1508,6 +1514,18 @@ mod tests {
     use gpui_kit::{
         Context, IntoElement, Modifiers, MouseButton, Render, TestAppContext, Window, point, px,
     };
+
+    #[test]
+    fn retrying_a_revocation_only_requests_revocation() {
+        let (label, make) = super::sharing_action(super::SharingSetup::Missing, true);
+        assert_eq!(label, super::tr::sharing_retry_revoke());
+        assert!(matches!(make(String::new()), super::Request::RevokeSharing {}));
+        for setup in [super::SharingSetup::Missing, super::SharingSetup::OldPortal, super::SharingSetup::Done] {
+            let (label, make) = super::sharing_action(setup, false);
+            assert!(matches!(make(String::new()), super::Request::SetUpSharing {}));
+            assert!(label == super::tr::system_sharing_set_up() || label == super::tr::system_sharing_set_up_again());
+        }
+    }
 
     struct Probe {
         visit: &'static str,

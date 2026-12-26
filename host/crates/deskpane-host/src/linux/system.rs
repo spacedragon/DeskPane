@@ -8,6 +8,7 @@ use crate::session::paired;
 use deskpane_i18n as tr;
 use deskpane_protocol::{Hello, SessionRequest};
 use std::fs::{self, File};
+use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -15,9 +16,6 @@ const FAILED: &str = "deskpane:system_sharing_failed";
 const REQUIRED: &str = "deskpane:system_sharing_required";
 const INTERRUPTED: &str = "deskpane:sharing_incomplete";
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-/// No dialog is expected any more, so the desktop is there soon or never.
-const LIMIT: Duration = Duration::from_secs(12);
 
 pub(crate) struct Sharing {
     unavailable: Option<SharingSetup>,
@@ -31,7 +29,8 @@ pub(crate) struct Sharing {
     /// A device asked for the desktop before it was set up.
     wanted: AtomicBool,
     /// KDE allows it, but the last attempt did not work.
-    failed: AtomicBool,
+    failure: Mutex<Option<&'static str>>,
+    retry_revoke: AtomicBool,
     /// The user is setting it up right now, and why that failed the last time.
     busy: AtomicBool,
     problem: Mutex<Option<String>>,
@@ -65,7 +64,8 @@ impl Sharing {
             kde: Mutex::default(),
             turn: Default::default(),
             wanted: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
+            failure: Mutex::default(),
+            retry_revoke: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             problem: Mutex::default(),
             changed: watch::channel(()).0,
@@ -121,6 +121,14 @@ impl Sharing {
     }
 
     async fn permission(&self) -> Result<(), &'static str> {
+        let marker = self.marker()?;
+        if marker.try_exists().map_err(|_| INTERRUPTED)? {
+            // Older interrupted setups have an empty marker. All markers block access.
+            if fs::read(marker).is_ok_and(|contents| contents == b"revoke") {
+                self.retry_revoke.store(true, Relaxed);
+            }
+            return Err(INTERRUPTED);
+        }
         let answer = self.ask_kde("status").await?;
         match answer.identity {
             always::Identity::Unsupported => return Err("deskpane:sharing_old_portal"),
@@ -139,7 +147,22 @@ impl Sharing {
 
     pub(super) async fn refresh(&self) {
         let _turn = self.turn.lock().await;
-        let result = self.permission().await;
+        let mut result = self.permission().await;
+        if matches!(
+            result,
+            Err("deskpane:sharing_timeout"
+                | "deskpane:sharing_portal_error"
+                | "deskpane:sharing_components")
+        ) && let Some(portal) = self.current()
+        {
+            // Ignore a single failed lookup, but never inject while unsure.
+            portal.routes.lock().unwrap().input_paused = true;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            result = self.permission().await;
+            if result.is_ok() {
+                portal.routes.lock().unwrap().input_paused = false;
+            }
+        }
         if let Err(reason) = result {
             self.stop(None);
             if reason != REQUIRED {
@@ -164,7 +187,7 @@ impl Sharing {
 
     pub(super) fn status(&self) -> SystemSharing {
         let mut problem = self.problem.lock().unwrap().clone();
-        let failed = self.failed.load(Relaxed);
+        let failed = self.failure.lock().unwrap().is_some();
         let setup = self
             .unavailable
             .unwrap_or_else(|| match *self.kde.lock().unwrap() {
@@ -192,6 +215,7 @@ impl Sharing {
             setup,
             wanted: self.wanted.load(Relaxed),
             failed,
+            retry_revoke: self.retry_revoke.load(Relaxed),
             busy: self.busy.load(Relaxed),
             problem,
         }
@@ -224,15 +248,10 @@ impl Sharing {
         #[cfg(test)]
         let mut command = (self.helper)();
         command.args(["input", "system"]);
-        let consent = if client == "setup" {
-            Consent::Probe
-        } else {
-            Consent::Once
+        let consent = Consent::System {
+            probe: client == "setup",
         };
-        let (portal, _) =
-            tokio::time::timeout(LIMIT, Portal::launch(command, client, true, false, consent))
-                .await
-                .map_err(|_| "portal_handshake_timeout")??;
+        let (portal, _) = Portal::launch(command, client, true, false, consent).await?;
         #[cfg(test)]
         let mut portal = portal;
         #[cfg(test)]
@@ -283,8 +302,11 @@ impl Sharing {
         let opened = async {
             let turn = self.turn.lock().await;
             let lock = self.lock(false)?;
-            if self.failed.load(Relaxed) {
-                return Err(FAILED);
+            if self.busy.load(Relaxed) {
+                return Err("deskpane:sharing_busy_elsewhere");
+            }
+            if let Some(reason) = *self.failure.lock().unwrap() {
+                return Err(reason);
             }
             if let Err(reason) = self.permission().await {
                 if reason == REQUIRED {
@@ -297,7 +319,7 @@ impl Sharing {
             let portal = self.open(&hello.client_id).await.map_err(|e| {
                 tracing::warn!("the desktop could not be shared: {e}");
                 let why = open_error(&e);
-                self.failed.store(true, Relaxed);
+                *self.failure.lock().unwrap() = Some(why);
                 *self.problem.lock().unwrap() = Some(tr::peer_message(why).into());
                 why
             })?;
@@ -325,7 +347,7 @@ impl Sharing {
             portal.close();
             return Err(reason);
         }
-        self.failed.store(false, Relaxed);
+        *self.failure.lock().unwrap() = None;
         self.wanted.store(false, Relaxed);
         let portal = Arc::new(portal);
         *self.active.lock().unwrap() = Some(portal.clone());
@@ -342,10 +364,13 @@ impl Sharing {
         File::options()
             .create(true)
             .write(true)
-            .truncate(false)
+            .truncate(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&marker)
-            .and_then(|f| f.sync_all())
+            .and_then(|mut f| {
+                f.write_all(if grant { b"setup" } else { b"revoke" })?;
+                f.sync_all()
+            })
             .and_then(|()| directory.sync_all())
             .map_err(|_| message(INTERRUPTED))?;
         self.stop(None);
@@ -365,7 +390,11 @@ impl Sharing {
             }
             self.open("setup")
                 .await
-                .map_err(|e| message(open_error(&e)))?
+                .map_err(|e| {
+                    let why = open_error(&e);
+                    *self.failure.lock().unwrap() = Some(why);
+                    message(why)
+                })?
                 .close();
             Ok(())
         }
@@ -379,7 +408,7 @@ impl Sharing {
         fs::remove_file(marker)
             .and_then(|()| directory.sync_all())
             .map_err(|_| message(INTERRUPTED))?;
-        self.failed.store(false, Relaxed);
+        *self.failure.lock().unwrap() = None;
         self.wanted.store(false, Relaxed);
         Ok(())
     }
@@ -394,7 +423,8 @@ fn open_error(e: &str) -> &'static str {
         "portal_media_preflight_failed"
         | "portal_helper_spawn_failed"
         | "portal_helper_no_packet" => "deskpane:sharing_components",
-        "portal_handshake_timeout" | "portal_no_frame" => "deskpane:sharing_no_frame",
+        "portal_handshake_timeout" => "deskpane:sharing_timeout",
+        "portal_no_frame" => "deskpane:sharing_no_frame",
         "portal_input_missing" => "deskpane:sharing_setup_failed",
         _ => FAILED,
     }
@@ -415,6 +445,7 @@ impl HostRuntime {
             return Ok(());
         }
         *sharing.problem.lock().unwrap() = None;
+        *sharing.failure.lock().unwrap() = None;
         let mut changed = {
             let _state = self.state.lock().await;
             sharing.withdraw(None);
@@ -435,8 +466,11 @@ impl HostRuntime {
                 result = change => result.err(),
             };
             if problem.is_some() {
-                sharing.failed.store(true, Relaxed);
+                sharing.failure.lock().unwrap().get_or_insert(INTERRUPTED);
             }
+            sharing
+                .retry_revoke
+                .store(!grant && problem.is_some(), Relaxed);
             *sharing.problem.lock().unwrap() = problem;
             sharing.busy.store(false, Relaxed);
         });

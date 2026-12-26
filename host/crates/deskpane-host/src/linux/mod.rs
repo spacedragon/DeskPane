@@ -50,6 +50,7 @@ pub(crate) struct Portal {
 #[derive(Default)]
 struct Routes {
     generation: u32,
+    input_paused: bool,
     pending_video: Option<StreamPipelineEvent>,
     pending_audio: Option<AudioPipelineEvent>,
     video: Option<(u32, VideoSink)>,
@@ -294,7 +295,7 @@ async fn handshake(
 
 enum Consent<'a> {
     Once,
-    Probe,
+    System { probe: bool },
     Remember(Option<&'a str>),
 }
 
@@ -344,19 +345,33 @@ impl Portal {
                     .await
                     .map_err(|_| "portal_pipe_failed")?;
             }
-            let geometry = handshake(&mut reader).await?;
-            if matches!(consent, Consent::Probe) && geometry.4 {
-                // A successful Start does not mean PipeWire can deliver video.
-                writer.write_all(b"[\"video\",1,15,\"bt709\"]\n").await
-                    .map_err(|_| "portal_no_frame")?;
-                loop {
-                    let (kind, generation, bytes) = packet(&mut reader).await
-                        .map_err(|_| "portal_no_frame")?;
-                    if kind == b'I' && generation == 1 && !bytes.is_empty() {
-                        break;
-                    }
+            let geometry = if let Consent::System { probe } = consent {
+                // A slow portal must not use up PipeWire's first-frame budget.
+                let limit = Duration::from_secs(12);
+                let start = Instant::now();
+                let geometry = tokio::time::timeout(limit, handshake(&mut reader))
+                    .await.map_err(|_| "portal_handshake_timeout")??;
+                tracing::debug!(elapsed = ?start.elapsed(), "portal handshake completed");
+                if probe && geometry.4 {
+                    let start = Instant::now();
+                    let frame = async {
+                        writer.write_all(b"[\"video\",1,15,\"bt709\"]\n").await
+                            .map_err(|_| "portal_no_frame")?;
+                        loop {
+                            let (kind, generation, bytes) = packet(&mut reader).await
+                                .map_err(|_| "portal_no_frame")?;
+                            if kind == b'I' && generation == 1 && !bytes.is_empty() {
+                                return Ok::<(), &'static str>(());
+                            }
+                        }
+                    };
+                    tokio::time::timeout(limit, frame).await.map_err(|_| "portal_no_frame")??;
+                    tracing::debug!(elapsed = ?start.elapsed(), "first desktop frame received");
                 }
-            }
+                geometry
+            } else {
+                handshake(&mut reader).await?
+            };
             let token = if matches!(consent, Consent::Remember(_)) {
                 let (b'R', 0, bytes) = packet(&mut reader)
                     .await
@@ -512,7 +527,8 @@ impl Portal {
     }
 
     fn input(&self, event: serde_json::Value) -> Result<(), String> {
-        if !self.input || !self.active_streams().0 {
+        let routes = self.routes.lock().unwrap();
+        if !self.input || routes.input_paused || routes.video.is_none() || routes.pending_video.is_some() {
             return Err("input requires a local device grant and active video".into());
         }
         self.send(event)
