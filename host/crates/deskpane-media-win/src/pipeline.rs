@@ -86,6 +86,8 @@ pub struct StreamPipelineConfig {
     pub color_matrix: ColorMatrix,
     /// Initial Office 4:4:4 preference (default false). Runtime updates come via `RecoveryControl`.
     pub chroma_444: bool,
+    /// Both peers can preserve native desktop geometry during a coding size change.
+    pub adaptive_encoding: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

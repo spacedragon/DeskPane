@@ -290,6 +290,9 @@ pub struct Capabilities {
     /// bitrate hint (never a fixed ceiling).
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_start_mbps: bool,
+    /// Running status retains desktop dimensions when an IDR changes coding size.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adaptive_encoding: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal: bool,
     /// The client resolves stable diagnostic IDs in session errors and status reasons.
@@ -342,6 +345,7 @@ impl Default for Capabilities {
             video_max_mbps: None,
             video_max_fps: None,
             video_start_mbps: false,
+            adaptive_encoding: false,
             terminal: false,
             diagnostic_ids: false,
             control_state: false,

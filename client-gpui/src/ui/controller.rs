@@ -1510,8 +1510,12 @@ impl AppController {
             self.stream.first_decode.get_or_insert(incoming.received_at);
             self.stream.handoff_us = self.stream.handoff_us.max(handoff_us);
         }
-        let width = incoming.width;
-        let height = incoming.height;
+        let decoded = (incoming.width, incoming.height);
+        let (width, height) = if self.network_video_active() {
+            self.stream.display_size(decoded)
+        } else {
+            decoded
+        };
         let fmt = incoming.pixel_format;
 
         self.current_frame = Some(ActiveVideoFrame {
@@ -2038,6 +2042,7 @@ impl AppController {
                 self.stream.legacy = !welcome.capabilities.video_visibility;
                 self.stream.desktop_input = welcome.capabilities.desktop_input;
                 self.stream.hevc_recovery = welcome.capabilities.hevc_recovery;
+                self.stream.adaptive_encoding = welcome.capabilities.adaptive_encoding;
                 self.local_pcm = false;
                 self.remote_pcm = false;
                 self.host_scene = welcome.capabilities.host_scene;
@@ -2431,6 +2436,7 @@ impl AppController {
                         self.network_video_encoder = Some(enc);
                     }
                     if status.state == VideoStreamState::Running {
+                        self.stream.desktop_size = status.width.zip(status.height);
                         self.network_video_chroma = status.chroma;
                         self.network_video_chroma_reason = status.chroma_reason;
                         self.network_video_encoder_diagnostics = status.encoder_diagnostics.clone();

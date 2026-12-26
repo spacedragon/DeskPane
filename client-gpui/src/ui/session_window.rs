@@ -2572,7 +2572,7 @@ impl Render for SessionWindowView {
                                 .overflow_hidden()
                                 .child(
                                     video_surface(pb)
-                                        .object_fit(ObjectFit::None)
+                                        .object_fit(ObjectFit::Contain)
                                         .w(px(w as f32))
                                         .h(px(h as f32)),
                                 )

@@ -859,6 +859,7 @@ impl HostSessionClient {
                     desktop_input: true,
                     hevc_recovery: true,
                     video_policy: true,
+                    adaptive_encoding: cfg!(target_os = "macos"),
                     virtual_display: true,
                     // This asks the hardware decoder, which unit tests leave alone.
                     office_chroma_444: !cfg!(test) && NativeBridge::supports_hevc_444_decode(),

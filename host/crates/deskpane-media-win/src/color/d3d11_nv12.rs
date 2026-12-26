@@ -50,7 +50,7 @@ struct ConvertParamsCBuffer {
     cursor_pos: [i32; 2],
     cursor_size: [u32; 2],
     cursor_enabled: u32,
-    _pad: u32,
+    half_size: u32,
 }
 
 const HLSL_BGRA_TO_NV12: &str = r#"
@@ -62,7 +62,7 @@ cbuffer ConvertParams : register(b0) {
     int2   cursor_pos;
     uint2  cursor_size;
     uint   cursor_enabled;
-    uint   _pad;
+    uint   half_size;
 };
 
 Texture2D<float4> src_bgra : register(t0);
@@ -70,8 +70,7 @@ Texture2D<float4> cursor_bgra : register(t1);
 RWTexture2D<unorm float> dst_y : register(u0);
 RWTexture2D<unorm float2> dst_uv : register(u1);
 
-float3 sample_composited(uint2 coord) {
-    uint2 clamped = min(coord, frame_size - uint2(1, 1));
+float3 composite(uint2 clamped) {
     float3 rgb = src_bgra.Load(int3(clamped, 0)).rgb;
     if (cursor_enabled != 0) {
         int2 rel = int2(clamped) - cursor_pos;
@@ -81,6 +80,15 @@ float3 sample_composited(uint2 coord) {
         }
     }
     return rgb;
+}
+
+float3 sample_composited(uint2 coord) {
+    coord = min(coord, frame_size - uint2(1, 1));
+    if (half_size == 0) return composite(coord);
+    // Composite in desktop pixels before averaging each 2x2 block.
+    uint2 p = coord * 2;
+    return 0.25 * (composite(p) + composite(p + uint2(1, 0)) +
+                   composite(p + uint2(0, 1)) + composite(p + uint2(1, 1)));
 }
 
 [numthreads(16, 16, 1)]
@@ -149,6 +157,7 @@ pub struct D3d11Nv12Converter {
     nv12_output: ID3D11Texture2D,
     backend: ConverterBackend,
     has_converted: bool,
+    half_size: bool,
 }
 
 unsafe impl Send for D3d11Nv12Converter {}
@@ -185,6 +194,7 @@ impl D3d11Nv12Converter {
                 nv12_output,
                 backend,
                 has_converted: false,
+                half_size: false,
             });
         }
 
@@ -207,7 +217,16 @@ impl D3d11Nv12Converter {
             nv12_output,
             backend,
             has_converted: false,
+            half_size: false,
         })
+    }
+
+    pub(crate) fn enable_half_size(&mut self) -> Result<(), String> {
+        if !matches!(self.backend, ConverterBackend::ComputeShader { .. }) {
+            return Err("half-size encoding requires a compute converter".into());
+        }
+        self.half_size = true;
+        Ok(())
     }
 
     pub fn color_matrix(&self) -> ColorMatrix {
@@ -291,7 +310,7 @@ impl D3d11Nv12Converter {
                     cursor_pos: cur_pos,
                     cursor_size: cur_size,
                     cursor_enabled,
-                    _pad: 0,
+                    half_size: u32::from(self.half_size),
                 };
                 unsafe {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();

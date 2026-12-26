@@ -215,6 +215,8 @@ pub(super) struct Stream {
     pub legacy: bool,
     pub desktop_input: bool,
     pub hevc_recovery: bool,
+    pub adaptive_encoding: bool,
+    pub desktop_size: Option<(u32, u32)>,
     pub holding: bool,
     pub stats: crate::model::stats_overlay::StatsSnapshot,
     pub frame_rates: Option<FrameRates>,
@@ -260,6 +262,8 @@ impl Default for Stream {
             legacy: false,
             desktop_input: false,
             hevc_recovery: false,
+            adaptive_encoding: false,
+            desktop_size: None,
             holding: false,
             stats: Default::default(),
             frame_rates: None,
@@ -295,6 +299,7 @@ impl Stream {
             legacy: self.legacy,
             desktop_input: self.desktop_input,
             hevc_recovery: self.hevc_recovery,
+            adaptive_encoding: self.adaptive_encoding,
             visibility: Visibility {
                 hidden: self.visibility.hidden,
                 stopping: false,
@@ -376,7 +381,17 @@ impl Stream {
         }
     }
 
+    /// Only a negotiated, exact half-size frame shares the desktop's
+    /// geometry. Never stretch an unrelated frame during a display change.
+    pub fn display_size(&self, decoded: (u32, u32)) -> (u32, u32) {
+        self.desktop_size.filter(|&(w, h)| {
+            self.adaptive_encoding && decoded.0.checked_mul(2) == Some(w)
+                && decoded.1.checked_mul(2) == Some(h)
+        }).unwrap_or(decoded)
+    }
+
     pub fn clear_source(&mut self) {
+        self.desktop_size = None;
         self.game_draw.clear();
         self.health = None;
         self.display.lock().recovering = None;
@@ -1427,4 +1442,15 @@ mod tests {
         assert_eq!(next["present_fps"], 0.);
         assert!(next["send_mbps"].is_null());
     }
+}
+
+#[test]
+fn reduced_pictures_keep_the_desktop_geometry_only_when_negotiated() {
+    let mut stream = Stream { desktop_size: Some((3840, 2160)), ..Default::default() };
+    assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
+    stream.adaptive_encoding = true;
+    assert_eq!(stream.display_size((1920, 1080)), (3840, 2160));
+    assert_eq!(stream.display_size((2560, 1440)), (2560, 1440));
+    stream.clear_source();
+    assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
 }

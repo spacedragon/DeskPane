@@ -96,7 +96,7 @@ impl Rig {
             true,
             self.tx.clone(),
             status_tx,
-            (true, false),
+            (true, false, false),
         )
         .unwrap();
         let sink = provider.0.lock().unwrap().take().unwrap();

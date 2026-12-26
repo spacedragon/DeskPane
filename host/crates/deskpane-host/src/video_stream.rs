@@ -1756,7 +1756,7 @@ impl ActiveVideoStream {
         gpui_bt601_surface: bool,
         conn: Connection,
         status_tx: StatusSender,
-        (visibility, recovery): (bool, bool),
+        (visibility, recovery, adaptive_encoding): (bool, bool, bool),
     ) -> Result<Self, String> {
         let display_id = match &req.target {
             CaptureTarget::Display { display_id } => {
@@ -1792,6 +1792,7 @@ impl ActiveVideoStream {
             max_fps,
             cursor_mode: req.cursor_mode,
             color_matrix,
+            adaptive_encoding: adaptive_encoding && recovery,
             chroma_444: initial_policy.office_chroma_444 && !initial_policy.game,
         };
 
