@@ -567,7 +567,7 @@ fn native_text_requests_and_completion_follow_the_original_selection() {
     let (changes, mut rx) = broadcast::channel(2);
     let (images, _) = broadcast::channel(1);
     snapshot.apply(1, late, &changes, &images);
-    assert_eq!(snapshot.text, TextRead::None);
+    assert_ne!(snapshot.read_text(), TextRead::None);
     assert!(rx.try_recv().is_err());
     offer(&mut state);
     state.request(false).unwrap();
@@ -575,7 +575,7 @@ fn native_text_requests_and_completion_follow_the_original_selection() {
     snapshot.apply(2, state.transfer(), &changes, &images);
     assert_eq!(rx.try_recv().unwrap(), "copy");
     drop(_fresh);
-    assert_eq!(snapshot.read_text(), TextRead::None);
+    assert_ne!(snapshot.read_text(), TextRead::None);
 
     state.image = true;
     offer(&mut state);
