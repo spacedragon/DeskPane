@@ -15,7 +15,10 @@ pub(in crate::transport::client) fn before_write() {
 fn busy(path: &Path) -> bool {
     let file = File::options().read(true).write(true).open(path).unwrap();
     match file.try_lock() {
-        Ok(()) => false,
+        Ok(()) => {
+            file.unlock().unwrap();
+            false
+        }
         Err(std::fs::TryLockError::WouldBlock) => true,
         Err(err) => panic!("could not check lock: {err:?}"),
     }
@@ -178,7 +181,7 @@ fn contention() {
     let file = sessions._dir.path().join("clipboard-owner");
     let focus = file.with_extension("focus");
     let locked = File::options().read(true).write(true).open(&focus).unwrap();
-    locked.try_lock().unwrap();
+    let locked = crate::model::clipboard_owner::hold_record(locked);
     thread::scope(|scope| {
         scope
             .spawn(|| {

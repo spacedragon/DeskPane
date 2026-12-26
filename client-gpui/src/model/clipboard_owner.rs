@@ -108,7 +108,13 @@ fn read_record(path: &Path) -> io::Result<Vec<u8>> {
 /// unlock it: a process that is being started at this moment has a copy of it
 /// until its own program runs, and the lock lasts as long as any copy.
 #[derive(Debug)]
-struct Locked(File);
+pub(crate) struct Locked(File);
+
+#[cfg(test)]
+pub(crate) fn hold_record(file: File) -> Locked {
+    file.try_lock().unwrap();
+    Locked(file)
+}
 
 impl Drop for Locked {
     fn drop(&mut self) {

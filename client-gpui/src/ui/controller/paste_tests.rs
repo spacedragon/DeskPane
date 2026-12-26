@@ -1130,7 +1130,7 @@ fn busy_during_paste(app: &mut TestAppContext) {
         });
         let focus = std::fs::File::options().read(true).write(true)
             .open(crate::platform::profile_dir().join("clipboard-owner.focus")).unwrap();
-        focus.try_lock().unwrap();
+        let focus = crate::model::clipboard_owner::hold_record(focus);
         assert!(matches!(claim.try_hold(), crate::model::clipboard_owner::Attempt::Busy));
         let mut expired = crate::transport::client::shutdown::observe_timeout(&client);
         let start = Instant::now();
@@ -1282,18 +1282,17 @@ fn assert_no_copy_bytes(s: &mut Session) {
 }
 
 #[cfg(deskpane_isolated_tests)]
-fn busy_focus() -> std::fs::File {
+fn busy_focus() -> crate::model::clipboard_owner::Locked {
     let file = std::fs::File::options().read(true).write(true)
         .open(crate::platform::profile_dir().join("clipboard-owner.focus")).unwrap();
-    file.try_lock().unwrap();
-    file
+    crate::model::clipboard_owner::hold_record(file)
 }
 
 // The first poll fails verification. Release exactly when hold returns,
 // before the second check in settle_paste on the same controller tick.
 #[cfg(deskpane_isolated_tests)]
 thread_local! {
-    static BETWEEN_HOLDS: std::cell::RefCell<Option<(Option<std::fs::File>, Vec<(bool, bool)>)>> =
+    static BETWEEN_HOLDS: std::cell::RefCell<Option<(Option<crate::model::clipboard_owner::Locked>, Vec<(bool, bool)>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1619,7 +1618,7 @@ fn busy_at_pop(app: &mut TestAppContext) {
         assert!(grant.is_live());
         let focus = std::fs::File::options().read(true).write(true)
             .open(crate::platform::profile_dir().join("clipboard-owner.focus")).unwrap();
-        focus.try_lock().unwrap();
+        let focus = crate::model::clipboard_owner::hold_record(focus);
         assert!(matches!(claim.try_hold(), crate::model::clipboard_owner::Attempt::Busy));
         let mut expired = s.ctrl.read_with(s.app, |c, _| {
             crate::transport::client::shutdown::observe_timeout(&c.host_client)

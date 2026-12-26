@@ -616,7 +616,7 @@ async fn sync_continues_while_the_window_is_in_the_background() {
     let grant = rig.access.grant.as_ref().unwrap().clone();
     for record in ["focus", "intent"] {
         let busy = std::fs::File::options().read(true).write(true).open(file.with_extension(record)).unwrap();
-        busy.try_lock().unwrap();
+        let busy = crate::model::clipboard_owner::hold_record(busy);
         rig.owner.expire();
         assert!(rig.hold().is_none());
         assert!(!rig.access.lease.permitted());
@@ -1044,8 +1044,7 @@ async fn first_focus_keeps_new_copies_off_the_old_host() {
         let alias = profile.path().join("temporary-alias");
         let busy = mode.starts_with("busy").then(|| {
             let f = std::fs::File::options().read(true).write(true).open(&path).unwrap();
-            f.try_lock().unwrap();
-            f
+            crate::model::clipboard_owner::hold_record(f)
         });
         if mode.starts_with("invalid") {
             // The guard must refuse to open a multiply linked record.
