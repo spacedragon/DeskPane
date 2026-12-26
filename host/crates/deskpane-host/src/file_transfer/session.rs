@@ -166,7 +166,7 @@ pub async fn handle_file_transfer_session<S>(
     }
 
     #[cfg(windows)]
-    if runtime.service_file_user {
+    if runtime.system_service {
         let Ok(user) = crate::terminal::FileUser::console() else {
             let _ = write_error(
                 stream,

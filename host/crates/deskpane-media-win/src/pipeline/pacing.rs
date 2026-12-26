@@ -32,6 +32,7 @@ pub struct ResolvedFrame<T> {
 pub struct FramePacer<T> {
     sampler: Sampler,
     waiting: Option<T>,
+    retry: bool,
     game: bool,
     last_real_frame_at: Option<Instant>,
     /// Newest pointer-only update that no emitted frame has shown yet.
@@ -43,6 +44,7 @@ impl<T> FramePacer<T> {
         Self {
             sampler: Sampler::new(fps),
             waiting: None,
+            retry: false,
             game: false,
             last_real_frame_at: None,
             held_pointer: None,
@@ -64,13 +66,26 @@ impl<T> FramePacer<T> {
     /// Discards any parked frame when the desktop changes or becomes masked.
     pub fn clear_waiting(&mut self) {
         self.waiting = None;
+        self.retry = false;
         self.last_real_frame_at = None;
         self.held_pointer = None;
     }
 
+    /// This slot never reached the encoder. Keep polling DXGI for a newer
+    /// image, then consume just one replacement when the sender releases it.
+    #[cfg(any(windows, test))]
+    pub(super) fn pressure_skip(&mut self) {
+        self.retry = true;
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn release_pressure(&mut self, blocked: bool) -> bool {
+        !blocked && std::mem::take(&mut self.retry)
+    }
+
     /// Remaining time until the parked frame becomes due.
     pub fn wait_until_due(&self, now: Instant) -> Option<Duration> {
-        self.waiting.as_ref().and_then(|_| self.sampler.wait(now))
+        self.waiting.as_ref().filter(|_| !self.retry).and_then(|_| self.sampler.wait(now))
     }
 
     /// Timeout to pass to `CaptureBackend::acquire_frame`.
@@ -90,6 +105,9 @@ impl<T> FramePacer<T> {
     ) -> u32 {
         if immediate {
             return 0;
+        }
+        if self.retry {
+            return 2;
         }
         let idle_timeout = (1000 / target_fps.max(1)).clamp(4, 33);
         if self.waiting.is_some() {
@@ -354,7 +372,6 @@ impl Drop for DueTimer {
 mod tests {
     use super::*;
     use crate::pipeline::cadence::Cadence;
-    use deskpane_protocol::VideoCodec;
 
     struct SimStats {
         encoded: u32,
@@ -547,8 +564,7 @@ mod tests {
     #[test]
     fn game_below_requested_fps_follows_source_without_dropping_or_duplicating() {
         for (source_hz, requested) in [(80.0, 120), (81.0, 120), (50.0, 60), (91.0, 120)] {
-            let mut cadence = Cadence::new(requested, VideoCodec::Hevc, 3840, 2160, Some(60));
-            cadence.set_game(true);
+            let cadence = Cadence::new(requested);
             assert_eq!(cadence.fps(), requested);
             let stats = replay(
                 source_hz,
@@ -632,6 +648,52 @@ mod tests {
                 "source={source_hz} target={target_fps} p50_age_ms={}",
                 stats.p50_age_ms
             );
+        }
+    }
+
+    #[test]
+    fn every_mode_immediately_recovers_from_encoder_overload() {
+        use super::super::cadence::Cadence;
+        for (mode, game) in [("office", false), ("game", true), ("media", false)] {
+            let mut cadence = Cadence::new(60);
+            let mut pacer = FramePacer::new(cadence.fps());
+            pacer.set_game(game);
+            let start = Instant::now();
+            let mut now = start;
+            let mut next = 0u32;
+            let mut output = [0u32; 10];
+            while now < start + Duration::from_secs(10) {
+                // DXGI coalesces presents during the synchronous encode.
+                let vsync = |n: u32| start + Duration::from_secs_f64(f64::from(n) / 60.);
+                now = now.max(vsync(next));
+                while vsync(next + 1) <= now {
+                    next += 1;
+                }
+                let frame = pacer.resolve(now, false, Some(next), Some(vsync(next)), false, |_| false);
+                next += 1;
+                if frame.frame.is_some() {
+                    cadence.sampled(now);
+                    pacer.set_fps(cadence.fps());
+                    let busy = if now < start + Duration::from_secs(4) { 20 } else { 13 };
+                    now += Duration::from_millis(busy);
+                    if let Some(count) = output.get_mut((now - start).as_secs() as usize) {
+                        *count += 1;
+                    }
+                }
+            }
+            for (sec, count) in output.into_iter().enumerate() {
+                let expected = if sec < 4 { 48..=51 } else { 58..=61 };
+                assert!(expected.contains(&count), "{mode} second {sec}: {output:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_wakeups_keep_the_phase_at_fractional_source_ratios() {
+        for (source, cap) in [(90., 75), (120., 75), (120., 90), (144., 120)] {
+            let stats = replay(source, cap, 60., PacingMode::PacerFallbackNoHighRes, 4., 0., 0.);
+            let rate = f64::from(stats.encoded) / 60.;
+            assert!((rate / f64::from(cap) - 1.).abs() < 0.05, "{source} -> {cap}: {rate}");
         }
     }
 
@@ -993,6 +1055,29 @@ mod tests {
         assert_eq!(fresher.frame, Some(6));
         assert!(!fresher.waited);
         assert!(!pacer.has_waiting());
+    }
+
+    #[test]
+    fn a_released_send_slot_consumes_the_latest_image_without_a_full_period_wait() {
+        let mut p = FramePacer::new(30);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let resolve = |p: &mut FramePacer<u32>, dt, image, immediate| {
+            p.resolve(t + ms(dt), immediate, image, None, false, |_| false).frame
+        };
+        assert_eq!(resolve(&mut p, 0, Some(1), false), Some(1));
+        p.pressure_skip();
+        assert!(!p.release_pressure(true));
+        assert_eq!(resolve(&mut p, 8, Some(2), false), None);
+        assert!(p.next_acquire_timeout_ms(t + ms(9), false, 30, true) <= 2);
+        let resume = p.release_pressure(false);
+        assert_eq!(resolve(&mut p, 10, Some(3), resume), Some(3));
+        assert!(!p.has_waiting());
+        assert!(!p.release_pressure(false));
+        assert_eq!(resolve(&mut p, 16, Some(4), false), None);
+        p.pressure_skip();
+        p.clear_waiting();
+        assert!(!p.release_pressure(false));
     }
 
     #[test]

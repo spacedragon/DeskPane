@@ -147,7 +147,7 @@ impl ClipboardCoordinator {
             self.pending_echo_suppression = None;
         }
 
-        if !clipboard_enabled {
+        if !clipboard_enabled || crate::local::is_pairing_info(&text) {
             return None;
         }
 

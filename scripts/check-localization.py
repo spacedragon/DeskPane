@@ -11,6 +11,24 @@ FIXTURES = {
     "host/crates/deskpane-host/src/service_clipboard.rs": {"本地"},
 }
 
+# Names of components that mean nothing to the user. The command line and
+# strings of earlier versions may contain them.
+INTERNAL = re.compile("iroh", re.I)
+CONSOLE = {
+    "host/crates/deskpane-host/src/capabilities.rs",
+    "host/crates/deskpane-host/src/cli.rs",
+    "host/crates/deskpane-i18n/src/lib.rs",
+}
+
+
+def internal_prose(line):
+    # A sentence that names a component, for example in an error. Identifiers,
+    # file names and log messages do not reach the interface.
+    if re.match(r"\s*//|\s*#", line) or re.search(r"\b(tracing::|eprintln!|println!)", line):
+        return False
+    strings = re.findall(r'"((?:[^"\\]|\\.)*)"', line)
+    return any(INTERNAL.search(s) and " " in s for s in strings)
+
 
 def check_sources():
     for directory in (
@@ -25,7 +43,11 @@ def check_sources():
             name = path.relative_to(ROOT).as_posix()
             if "/tests/" in name:
                 continue
-            for n, line in enumerate(path.read_text().splitlines(), 1):
+            text = path.read_text()
+            shipped = path.suffix == ".rs" and name not in CONSOLE and path.name != "tests.rs"
+            for n, line in enumerate(text.splitlines(), 1):
+                if shipped and internal_prose(line):
+                    raise SystemExit(f"{name}:{n}: do not name internal components in a message")
                 han = set(re.findall(r"[\u3400-\u9fff]+", line))
                 if han - FIXTURES.get(name, set()):
                     raise SystemExit(f"{name}:{n}: move Chinese text into the catalog")
@@ -42,6 +64,8 @@ def check_catalog():
         translations = re.findall(r'"((?:[^"\\]|\\.)*)"', entry)
         if len(translations) != 3 or not all(t.strip() for t in translations):
             raise SystemExit(f"{key}: expected three nonempty translations")
+        if any(INTERNAL.search(t) for t in translations):
+            raise SystemExit(f"{key}: do not name internal components in the interface")
         fields = [sorted(re.findall(r"\{[^}]+\}", t)) for t in translations]
         if fields[0] != fields[1] or fields[0] != fields[2]:
             raise SystemExit(f"{key}: inconsistent placeholders")

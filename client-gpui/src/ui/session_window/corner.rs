@@ -346,6 +346,7 @@ impl SessionWindowView {
     pub(super) fn sync_fullscreen(&mut self, window: &Window, cx: &mut Context<Self>) {
         let active = fullscreen(window);
         if self.controller.read(cx).fullscreen_chrome.is_fullscreen != active {
+            self.stats_cache.invalidate_screen();
             self.corner = Corner::default();
             self.controller.update(cx, |ctrl, cx| {
                 if active {

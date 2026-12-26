@@ -41,12 +41,14 @@ impl AppController {
     }
 
     pub(in crate::ui) fn set_keeps_last_picture(&mut self, keep: bool) -> std::io::Result<()> {
+        let read = self.prepare_preferences();
         if !keep {
             // Hide immediately even if the preference cannot be persisted.
             self.preview.clear();
             self.desktop_access.frosted_preview = false;
             self.prefs.skip_last_picture = true;
         }
+        read?;
         self.prefs_store
             .update(&mut self.prefs, |prefs| prefs.skip_last_picture = !keep)
     }

@@ -94,7 +94,7 @@ async fn text_pipe_round_trip_in_memory() {
 unsafe fn read_text(hwnd: HWND, ordinary: fn() -> bool) -> Result<Option<String>> {
     checked(OpenClipboard(hwnd))?;
     let text = (|| {
-        if !ordinary() || GetClipboardOwner() == hwnd {
+        if !ordinary() || GetClipboardOwner() == hwnd || crate::desktop::windows::pairing_clipboard() {
             return None;
         }
         let mem = GetClipboardData(13); // CF_UNICODETEXT
@@ -161,7 +161,7 @@ async fn poll(
         // for one that is already replacing the clipboard.
         helper.give_way().await;
         unsafe {
-            applied = ui::copy_on(hwnd, text, ordinary).is_ok();
+            applied = ui::copy_on(hwnd, text, false, ordinary).is_ok();
             *baseline = (id, GetClipboardSequenceNumber());
         }
         if applied {
@@ -754,6 +754,43 @@ mod tests {
     }
 
     #[test]
+    fn private_pairing_copies_stay_out_of_both_clipboard_pipes() {
+        run_in_child("winsvc::clipboard::tests::private_copies_child");
+    }
+
+    #[test]
+    #[ignore = "started by private_pairing_copies_stay_out_of_both_clipboard_pipes"]
+    fn private_copies_child() {
+        use crate::desktop::windows::{clipboard_image_private_station_tests::copy_png, copy_pairing_text};
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let desktop = enter_private_station();
+        let window = ReaderWindow::new();
+        let mut baseline = (0, 0);
+        let mut text = || unsafe { local_text(window.handle(), 7, &mut baseline, || true) };
+        set_win32_clipboard_text("before").unwrap();
+        assert_eq!(text(), None);
+        copy_pairing_text("482913").unwrap();
+        assert_eq!(text(), None);
+        set_win32_clipboard_text("after").unwrap();
+        assert_eq!(text().as_deref(), Some("after"));
+
+        station_runtime(desktop).block_on(async {
+            let mut rig = Rig::new();
+            rig.settle().await;
+            // No text format to hide the PNG by taking precedence over it.
+            let (_, png) = sample(42);
+            copy_png(png.png(), true);
+            rig.settle().await;
+            rig.no_copy();
+            copy_png(png.png(), false);
+            rig.settle().await;
+            assert_eq!(rig.copies.try_recv().unwrap().1, LocalCopy::Image(png));
+        });
+    }
+
+    #[test]
     fn helper_reads_a_copy_again_that_another_program_was_reading() {
         run_in_child("winsvc::clipboard::tests::busy_child");
     }
@@ -768,7 +805,26 @@ mod tests {
         let window = ReaderWindow::new();
         let look = |baseline: &mut _| unsafe { local_text(window.handle(), 7, baseline, || true) };
 
+        // A different owner, e.g. the review window, can publish a local
+        // secret. A normal copy must still work immediately afterwards.
+        crate::desktop::windows::copy_pairing_text("482913").unwrap();
+        assert_eq!(get_win32_clipboard_text().unwrap(), None);
+        unsafe {
+            assert_ne!(OpenClipboard(window.handle()), 0);
+            assert!(!GetClipboardData(13).is_null());
+            for name in ["DeskPane.PrivatePairing.v1", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+                let format = RegisterClipboardFormatW(wide(name).as_ptr());
+                let mem = GetClipboardData(format);
+                assert!(!mem.is_null(), "{name}");
+                let value = GlobalLock(mem).cast::<u32>();
+                assert!(!value.is_null());
+                assert_eq!(*value, 0);
+                GlobalUnlock(mem);
+            }
+            CloseClipboard();
+        }
         set_win32_clipboard_text("before").unwrap();
+        assert_eq!(get_win32_clipboard_text().unwrap().as_deref(), Some("before"));
         let mut baseline = (0, 0);
         assert_eq!(look(&mut baseline), None);
         let first = (7, clipboard_sequence());

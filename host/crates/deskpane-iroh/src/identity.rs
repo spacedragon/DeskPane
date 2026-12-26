@@ -34,7 +34,7 @@ pub fn load_secret(path: &Path) -> io::Result<SecretKey> {
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "iroh key must be owner-only (0600)",
+                "the device key must be owner-only (0600)",
             ));
         }
     }

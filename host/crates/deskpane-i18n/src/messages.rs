@@ -908,6 +908,10 @@ message!(pairing_busy,
     "The Host is busy, already trusts this device, or received too many requests. Check its device list and try again later",
     "主机忙、已信任此设备或申请过于频繁，请先检查设备列表，稍后再试",
     "主機忙碌中、已信任此裝置或要求過於頻繁，請先檢查裝置清單，稍後再試");
+message!(pairing_device_limit,
+    "32 devices paired. Revoke one on the Host and retry.",
+    "已配对 32 台，请先在主机上撤销一台再重试。",
+    "已配對 32 部，請先在主機上撤銷一部再重試。");
 message!(pairing_save_failed,
     "The Host could not save the pairing. Check the Host and try again",
     "主机未能保存配对，请检查主机状态后重试",
@@ -1057,9 +1061,9 @@ message!(unsupported_detail,
     "此系统还没有画面采集和输入支持，只能控制其他设备。",
     "此系統尚不支援畫面擷取和輸入，只能控制其他裝置。");
 message!(service_detail,
-    "System service · Starts with Windows · Windows asks an administrator to approve new devices",
-    "系统服务 · 开机自启 · 配对新设备时由 Windows 请求管理员确认",
-    "系統服務 · 開機自動啟動 · 配對新裝置時由 Windows 要求系統管理員確認");
+    "Starts with Windows · An administrator creates codes or approves nearby requests",
+    "开机自启 · 由管理员取码或批准附近请求",
+    "開機自動啟動 · 由管理員取碼或核准附近要求");
 message!(foreground_detail,
     "Runs with your user rights · Cannot operate administrator windows, the lock screen or the sign-in screen · Stops when you quit",
     "以当前用户权限运行 · 不能操作管理员窗口、锁屏和登录界面 · 退出应用即停止",
@@ -1128,6 +1132,38 @@ message!(expires_in(minutes: Display, seconds: Display),
     "Expires in {minutes}:{seconds:02}",
     "{minutes}:{seconds:02} 后失效",
     "{minutes}:{seconds:02} 後失效");
+message!(paired_with(name: Display),
+    "Paired with {name}",
+    "已与 {name} 配对",
+    "已與 {name} 配對");
+message!(service_code_warning,
+    "Once paired, this device can control the entire computer, including the lock screen and administrator windows.",
+    "配对后，对方可控制整台电脑，包括锁屏和管理员窗口。",
+    "配對後，對方可控制整台電腦，包括鎖定畫面和系統管理員視窗。");
+message!(code_secret,
+    "Anyone with this code can pair. Keep it private.",
+    "拿到配对码即可配对，请勿泄露。",
+    "取得配對碼即可配對，請勿外洩。");
+message!(code_unavailable,
+    "Cannot create a code. Check remote access and try again in a minute.",
+    "无法生成配对码。请检查本机被控开关，一分钟后重试。",
+    "無法產生配對碼。請檢查本機被控開關，一分鐘後重試。");
+message!(approve_on_host,
+    "If the Host shows a request, approve it there",
+    "如果主机弹出请求，请在主机上批准",
+    "如果主機顯示要求，請在主機上核准");
+message!(code_retry(seconds: Display),
+    "Too many attempts. Retry in {seconds}s",
+    "尝试过多，{seconds} 秒后重试",
+    "嘗試過多，{seconds} 秒後重試");
+message!(code_still_valid,
+    "Pairing code still valid",
+    "配对码仍有效",
+    "配對碼仍有效");
+message!(cancel_code,
+    "Invalidate code",
+    "作废配对码",
+    "作廢配對碼");
 message!(pair_hint,
     "Create a one-time pairing code, or choose this computer in the LAN list of the other device and approve it here.",
     "生成一次性配对码，或在另一台设备的局域网列表中选择本机后在此批准。",
@@ -1429,9 +1465,9 @@ message!(search_devices,
     "搜索设备",
     "搜尋裝置");
 message!(paste_ticket,
-    "Paste the Host connection code",
-    "粘贴主机的连接码",
-    "貼上主機的連線碼");
+    "Paste connection code or pairing info",
+    "粘贴连接码或配对信息",
+    "貼上連線碼或配對資訊");
 message!(address_hint,
     "e.g. 192.168.1.20 or 100.64.0.20",
     "例如 192.168.1.20 或 100.64.0.20",
@@ -1496,6 +1532,14 @@ message!(keep_last_picture_hint,
     "The Host blurs the preview before sending it. Turning this off hides it immediately. Turn it on for the next connection.",
     "主机会在发送前模糊处理预览。关闭后立即隐藏，开启后下次连接时生效。",
     "主機會在傳送前模糊處理預覽。關閉後立即隱藏，開啟後下次連線時生效。");
+message!(preferences_recovered,
+    "The settings file was damaged. A backup was saved and defaults were restored.",
+    "设置文件损坏，已备份并恢复默认",
+    "設定檔損毀，已備份並還原為預設值");
+message!(session_window_failed,
+    "Couldn’t open the session window. Try again.",
+    "无法打开会话窗口，请重试",
+    "無法開啟工作階段視窗，請再試一次");
 message!(preferences_save_failed,
     "Couldn’t save the setting",
     "无法保存设置",
@@ -2449,9 +2493,9 @@ message!(not_enabled,
     "未启用",
     "未啟用");
 message!(share_securely,
-    "Share pairing details privately. Verify before approving.",
-    "请通过可信渠道分享配对信息，核对后再批准。",
-    "請透過可信任的管道分享配對資訊，核對後再核准。");
+    "Share pairing details only through a trusted channel.",
+    "请仅通过可信渠道分享配对信息。",
+    "請僅透過可信任的管道分享配對資訊。");
 message!(windows_service,
     "Windows service",
     "Windows 服务",
@@ -2808,22 +2852,50 @@ message!(frame_rate_label(label: Display),
     "Frame rate {label}",
     "帧率 {label}",
     "影格速率 {label}");
+message!(follow_display,
+    "Follow display",
+    "跟随屏幕",
+    "跟隨螢幕");
+message!(frame_rate_custom,
+    "Custom",
+    "自定义",
+    "自訂");
+message!(frame_rate_custom_range_error(min: Display, max: Display),
+    "Enter a value between {min} and {max} fps",
+    "请输入 {min}–{max} 之间的帧率",
+    "請輸入 {min}–{max} 之間的影格速率");
 message!(fps_value(fps: Display),
     "{fps} fps",
     "{fps} fps",
     "{fps} fps");
 message!(effective_fps(fps: Display),
-    "Now {fps} fps",
-    "当前 {fps} fps",
-    "目前 {fps} fps");
+    "Active {fps} fps",
+    "生效 {fps} fps",
+    "生效 {fps} fps");
 message!(frame_rate_hint(hz: Display),
-    "Per Host · Auto follows this display ({hz} Hz)",
-    "按主机保存 · 自动跟随当前显示器（{hz} Hz）",
-    "依主機儲存 · 自動跟隨目前顯示器（{hz} Hz）");
-message!(frame_rate_unsupported,
-    "Host version cannot change its frame rate",
-    "主机版本不支持调整帧率",
-    "主機版本不支援調整影格速率");
+    "Per Host · Follow display ({hz} Hz)",
+    "按主机保存 · 跟随当前屏幕（{hz} Hz）",
+    "依主機儲存 · 跟隨目前螢幕（{hz} Hz）");
+message!(frame_rate_fixed(fps: Display),
+    "Per Host · Fixed at {fps} fps",
+    "按主机保存 · 固定 {fps} fps",
+    "依主機儲存 · 固定 {fps} fps");
+message!(frame_rate_minimum(fps: Display),
+    "Follow display · Minimum {fps} fps",
+    "跟随屏幕 · 最低 {fps} fps",
+    "跟隨螢幕 · 最低 {fps} fps");
+message!(frame_rate_requested(fps: Display),
+    "Requested {fps} fps",
+    "请求 {fps} fps",
+    "請求 {fps} fps");
+message!(frame_rate_start_request(fps: Display),
+    "Start request {fps} fps",
+    "开流请求 {fps} fps",
+    "啟動串流時請求 {fps} fps");
+message!(frame_rate_restart,
+    "Changes apply at the next stream start",
+    "更改将在下次开流时应用",
+    "變更將於下次啟動串流時套用");
 message!(input,
     "Input",
     "输入",
@@ -2869,21 +2941,29 @@ message!(stats_pos_top_left,
     "左上",
     "左上");
 message!(stats_pos_top_center,
-    "Top Center",
-    "顶部居中",
-    "頂部置中");
+    "Top",
+    "顶部",
+    "頂部");
 message!(stats_pos_top_right,
     "Top Right",
     "右上",
     "右上");
+message!(stats_pos_left_center,
+    "Left",
+    "左侧",
+    "左側");
+message!(stats_pos_right_center,
+    "Right",
+    "右侧",
+    "右側");
 message!(stats_pos_bottom_left,
     "Bottom Left",
     "左下",
     "左下");
 message!(stats_pos_bottom_center,
-    "Bottom Center",
-    "底部居中",
-    "底部置中");
+    "Bottom",
+    "底部",
+    "底部");
 message!(stats_pos_bottom_right,
     "Bottom Right",
     "右下",
@@ -2896,36 +2976,44 @@ message!(stats_latency_pending,
     "Latency —",
     "延迟 —",
     "延遲 —");
-message!(stats_mode_fps(mode: Display, fps: Display),
-    "{mode} · {fps} fps",
-    "{mode} · {fps} fps",
-    "{mode} · {fps} fps");
-message!(stats_detail_target(fps: Display, rate: Display),
-    "Target {fps} fps · {rate} Mbps",
-    "目标 {fps} fps · {rate} Mbps",
-    "目標 {fps} fps · {rate} Mbps");
-message!(stats_detail_target_unknown,
-    "Target —",
-    "目标 —",
-    "目標 —");
-message!(stats_detail_send(mbps: Display, peak: Display),
-    "Sent {mbps} · Peak {peak} Mbps",
-    "发送 {mbps} · 峰值 {peak} Mbps",
-    "傳送 {mbps} · 峰值 {peak} Mbps");
-message!(stats_detail_send_unknown,
-    "Sent —",
-    "发送 —",
-    "傳送 —");
+message!(stats_minimal_display(fps: Display),
+    "Display {fps} fps",
+    "显示 {fps} fps",
+    "顯示 {fps} fps");
+message!(stats_normal_cap(mode: Display, cap: Display),
+    "{mode} · Cap {cap} fps",
+    "{mode} · 上限 {cap} fps",
+    "{mode} · 上限 {cap} fps");
+message!(stats_normal_rates(host: Display, sent: Display, displayed: Display),
+    "Host {host} · Sent {sent} · Display {displayed} fps",
+    "主机画面 {host} · 发送 {sent} · 显示 {displayed} fps",
+    "主機畫面 {host} · 傳送 {sent} · 顯示 {displayed} fps");
+message!(stats_detail_cap(fps: Display, rate: Display),
+    "Cap {fps} fps · Enc {rate} Mbps",
+    "上限 {fps} fps · 当前编码 {rate} Mbps",
+    "上限 {fps} fps · 目前編碼 {rate} Mbps");
+message!(stats_detail_cap_unknown,
+    "Cap —",
+    "上限 —",
+    "上限 —");
+message!(stats_detail_host_sent(host: Display, sent: Display),
+    "Host {host} · Sent {sent} fps",
+    "主机画面 {host} · 发送 {sent} fps",
+    "主機畫面 {host} · 傳送 {sent} fps");
+message!(stats_detail_bitrate(send: Display, peak: Display, recv: Display),
+    "Tx {send} (Peak {peak}) · Rx {recv} Mbps",
+    "发 {send}（峰 {peak}）· 收 {recv} Mbps",
+    "傳 {send}（峰 {peak}）· 收 {recv} Mbps");
+message!(stats_detail_bitrate_recv_only(recv: Display),
+    "Tx — · Rx {recv} Mbps",
+    "发 — · 收 {recv} Mbps",
+    "傳 — · 收 {recv} Mbps");
 message!(stats_detail_skips(skips: Display, drops: Display),
     "Skip {skips} · Drop {drops}",
     "跳过 {skips} · 丢弃 {drops}",
     "跳過 {skips} · 捨棄 {drops}");
-message!(stats_detail_receive(rate: Display),
-    "Received {rate} Mbps",
-    "接收 {rate} Mbps",
-    "接收 {rate} Mbps");
 message!(stats_detail_fps(decoded: Display, submitted: Display, displayed: Display),
-    "Dec {decoded} · Sub {submitted} · Out {displayed} fps",
+    "Dec {decoded} · Sub {submitted} · Display {displayed} fps",
     "解码 {decoded} · 提交 {submitted} · 显示 {displayed} fps",
     "解碼 {decoded} · 提交 {submitted} · 顯示 {displayed} fps");
 message!(stats_detail_gap(max: Display, long: Display),
@@ -2964,10 +3052,10 @@ message!(video_receive_rate(rate: Display),
     "Received {rate:.1} Mbps",
     "接收 {rate:.1} Mbps",
     "接收 {rate:.1} Mbps");
-message!(stream_frame_rates(capture: Display, decode: Display, display: Display),
-    "Capture {capture}  ·  Decode {decode:.1}  ·  Display {display} fps",
-    "采集 {capture}  ·  解码 {decode:.1}  ·  呈现 {display} fps",
-    "擷取 {capture}  ·  解碼 {decode:.1}  ·  顯示 {display} fps");
+message!(stream_frame_rates(host: Display, sent: Display, decode: Display, display: Display),
+    "Host {host}  ·  Sent {sent}  ·  Decode {decode:.1}  ·  Display {display} fps",
+    "主机画面 {host}  ·  发送 {sent}  ·  解码 {decode:.1}  ·  显示 {display} fps",
+    "主機畫面 {host}  ·  傳送 {sent}  ·  解碼 {decode:.1}  ·  顯示 {display} fps");
 message!(rtt_change(ms: Display),
     "Latency change {ms} ms",
     "延迟波动 {ms} ms",
@@ -3052,10 +3140,170 @@ message!(language_save_failed,
     "Couldn’t save the language setting",
     "无法保存语言设置",
     "無法儲存語言設定");
-message!(terminal_only_host,
-    "Terminal access only. Desktop sharing requires the Host CLI.",
-    "仅提供终端。请通过主机的命令行界面共享桌面。",
-    "僅提供終端機。請透過主機的命令列介面分享桌面。");
+message!(linux_host_detail,
+    "Runs with your user rights · Stops when you quit DeskPane",
+    "以当前用户权限运行 · 退出 DeskPane 即停止",
+    "以目前使用者權限執行 · 結束 DeskPane 即停止");
+message!(system_sharing,
+    "System sharing",
+    "系统共享",
+    "系統分享");
+message!(system_sharing_set_up,
+    "Set up",
+    "设置",
+    "設定");
+message!(system_sharing_set_up_again,
+    "Set up again",
+    "重新设置",
+    "重新設定");
+message!(system_sharing_checking,
+    "Checking…",
+    "正在检查…",
+    "正在檢查…");
+message!(system_sharing_busy,
+    "Setting up system sharing…",
+    "正在设置系统共享…",
+    "正在設定系統分享…");
+message!(system_sharing_missing_status,
+    "Not set up",
+    "未设置",
+    "未設定");
+message!(system_sharing_done_status,
+    "Set up",
+    "已设置",
+    "已設定");
+message!(system_sharing_unsupported_status,
+    "Not supported",
+    "不支持",
+    "不支援");
+message!(system_sharing_missing_detail,
+    "Allow paired devices to see and control all screens without another prompt. This applies to all DeskPane profiles in this KDE account.",
+    "允许已配对设备直接查看和控制所有屏幕，不再弹窗确认。此 KDE 账户的所有 DeskPane 配置共用授权。",
+    "允許已配對裝置直接檢視和控制所有螢幕，不再彈出視窗確認。此 KDE 帳號的所有 DeskPane 設定共用授權。");
+message!(system_sharing_done_detail,
+    "Paired devices can see and control this desktop, including all screens. Reconnect if the display layout changes.",
+    "已配对设备可直接查看和控制桌面，包括所有屏幕。显示布局变化后请重新连接。",
+    "已配對裝置可直接檢視和控制桌面，包括所有螢幕。顯示配置變更後請重新連線。");
+message!(sharing_revoke,
+    "Revoke access",
+    "撤销授权",
+    "撤銷授權");
+message!(sharing_retry_revoke,
+    "Retry revocation",
+    "重试撤销",
+    "重試撤銷");
+message!(sharing_incomplete,
+    "Sharing setup was interrupted or KDE could not confirm revocation. Revoke access or set up System sharing again on the Linux computer.",
+    "设置中断或 KDE 未确认撤销。请在 Linux 电脑上撤销授权或重新设置系统共享。",
+    "設定中斷或 KDE 未確認撤銷。請在 Linux 電腦上撤銷授權或重新設定系統分享。");
+message!(sharing_busy_elsewhere,
+    "Another DeskPane instance is using the sharing settings. Try again shortly.",
+    "另一个 DeskPane 正在使用共享设置，请稍后重试。",
+    "另一個 DeskPane 正在使用分享設定，請稍後再試。");
+message!(sharing_identity_error,
+    "KDE could not identify DeskPane. Set up System sharing again on the Linux computer.",
+    "KDE 无法识别 DeskPane，请在 Linux 电脑上重新设置系统共享。",
+    "KDE 無法識別 DeskPane，請在 Linux 電腦上重新設定系統分享。");
+message!(sharing_portal_error,
+    "The KDE portal is unavailable. Check xdg-desktop-portal and its KDE backend on the Linux computer, then retry setup.",
+    "KDE 门户不可用，请在 Linux 电脑上检查 xdg-desktop-portal 和 KDE 后端，然后重试设置。",
+    "KDE 入口無法使用，請在 Linux 電腦上檢查 xdg-desktop-portal 和 KDE 後端，然後重試設定。");
+message!(sharing_timeout,
+    "The KDE portal timed out. Retry System sharing setup on the Linux computer.",
+    "KDE 门户响应超时，请在 Linux 电脑上重试系统共享设置。",
+    "KDE 入口回應逾時，請在 Linux 電腦上重試系統分享設定。");
+message!(sharing_no_frame,
+    "No desktop frame arrived. Check PipeWire on the Linux computer and set up System sharing again.",
+    "没有收到桌面画面。请在 Linux 电脑上检查 PipeWire 并重新设置系统共享。",
+    "沒有收到桌面畫面。請在 Linux 電腦上檢查 PipeWire 並重新設定系統分享。");
+message!(system_sharing_wanted,
+    "A paired device tried to open this desktop. Set up system sharing so it can connect.",
+    "有已配对设备尝试打开此桌面，请先设置系统共享。",
+    "有已配對裝置嘗試開啟此桌面，請先設定系統分享。");
+message!(system_sharing_last_failed,
+    "The last attempt to share the desktop failed. Set up system sharing again to fix it.",
+    "上次共享桌面失败，请重新设置系统共享。",
+    "上次分享桌面失敗，請重新設定系統分享。");
+message!(sharing_without_network_video,
+    "Network video is unavailable right now, so the desktop cannot be shared.",
+    "当前网络视频不可用，无法共享桌面。",
+    "目前網路視訊不可用，無法分享桌面。");
+message!(sharing_gaming_mode,
+    "The desktop cannot be shared in Gaming Mode. Switch to Desktop Mode and start DeskPane there.",
+    "游戏模式下不能共享桌面。请切换到桌面模式，并在那里启动 DeskPane。",
+    "遊戲模式下無法分享桌面。請切換到桌面模式，並在那裡啟動 DeskPane。");
+message!(sharing_x11,
+    "The desktop cannot be shared in an X11 session. Sign in to a KDE Plasma session on Wayland.",
+    "X11 会话不能共享桌面。请登录 KDE Plasma 的 Wayland 会话。",
+    "X11 工作階段無法分享桌面。請登入 KDE Plasma 的 Wayland 工作階段。");
+message!(sharing_other_desktop,
+    "The desktop can only be shared from a KDE Plasma session on Wayland.",
+    "只有 KDE Plasma 的 Wayland 会话可以共享桌面。",
+    "只有 KDE Plasma 的 Wayland 工作階段可以分享桌面。");
+message!(sharing_root,
+    "The desktop cannot be shared as root. Start DeskPane as an ordinary user.",
+    "不能以 root 身份共享桌面。请以普通用户启动 DeskPane。",
+    "無法以 root 身分分享桌面。請以一般使用者啟動 DeskPane。");
+message!(earlier_pairings(names: Display, dir: Display),
+    "Paired with an earlier version and not known here: {names}. Pair them again to use them. Their old records in {dir} were not changed.",
+    "以下设备是与旧版本配对的，这里没有它们的记录：{names}。需要重新配对才能使用。{dir} 中的旧记录没有改动。",
+    "以下裝置是與舊版本配對的，這裡沒有它們的記錄：{names}。需要重新配對才能使用。{dir} 中的舊記錄沒有變更。");
+message!(sharing_terminals_work,
+    "Terminals and file transfer still work.",
+    "终端和文件传输仍可使用。",
+    "終端機和檔案傳輸仍可使用。");
+message!(desktop_needs_connection_code,
+    "Pair again with a connection code to share the desktop",
+    "用连接码重新配对后才能共享桌面",
+    "使用連線碼重新配對後才能分享桌面");
+message!(another_host_runs,
+    "Another DeskPane Host is already running on this computer. Quit it first.",
+    "本机已有另一个 DeskPane 主机在运行，请先退出它。",
+    "本機已有另一個 DeskPane 主機在執行，請先結束它。");
+message!(pairings_unreadable(dir: Display, error: Display),
+    "The pairings in {dir} cannot be read, so remote access was not started: {error}",
+    "无法读取 {dir} 中的配对记录，因此没有开启本机被控：{error}",
+    "無法讀取 {dir} 中的配對記錄，因此沒有開啟本機受控：{error}");
+message!(kde_permission_failed,
+    "KDE did not confirm the change. Try again.",
+    "KDE 没有确认这项更改，请重试。",
+    "KDE 沒有確認這項變更，請再試一次。");
+message!(kde_entry_refused(file: Display),
+    "KDE does not recognize DeskPane, so it cannot be told to always allow sharing. Rename or remove {file}, then turn remote access off and on again.",
+    "KDE 无法识别 DeskPane，因此不能设置始终允许。请重命名或删除 {file}，然后停止本机被控并重新开启。",
+    "KDE 無法識別 DeskPane，因此不能設定一律允許。請重新命名或刪除 {file}，然後停止本機受控並重新開啟。");
+message!(kde_entry_missing(file: Display),
+    "KDE does not recognize DeskPane, because {file} could not be created. Allow DeskPane to write there, then turn remote access off and on again.",
+    "无法创建 {file}，因此 KDE 不能识别 DeskPane。请允许 DeskPane 写入该位置，然后停止本机被控并重新开启。",
+    "無法建立 {file}，因此 KDE 不能識別 DeskPane。請允許 DeskPane 寫入該位置，然後停止本機受控並重新開啟。");
+message!(sharing_components,
+    "The screen could not be captured. Install Python GObject, the GStreamer PipeWire plugin and FFmpeg.",
+    "无法采集屏幕。请安装 Python GObject、GStreamer 的 PipeWire 插件和 FFmpeg。",
+    "無法擷取螢幕。請安裝 Python GObject、GStreamer 的 PipeWire 外掛程式和 FFmpeg。");
+message!(sharing_setup_failed,
+    "The desktop could not be shared. Try again.",
+    "无法共享桌面，请重试。",
+    "無法分享桌面，請再試一次。");
+message!(sharing_old_portal,
+    "The desktop portal of this system is too old for system sharing. Update the system.",
+    "本机的桌面门户版本过旧，不支持系统共享。请更新系统。",
+    "本機的桌面入口版本過舊，不支援系統分享。請更新系統。");
+message!(system_sharing_required,
+    "Set up “System sharing” on the Linux computer first. It is under “Remote access” in DeskPane there",
+    "需要先在这台 Linux 电脑的“本机被控”里设置“系统共享”",
+    "需要先在這台 Linux 電腦的「本機受控」裡設定「系統分享」");
+message!(system_sharing_failed,
+    "The Linux desktop could not be shared. Set up “System sharing” again under “Remote access” there",
+    "无法共享这台 Linux 电脑的桌面，请在它的“本机被控”里重新设置“系统共享”",
+    "無法分享這台 Linux 電腦的桌面，請在它的「本機受控」裡重新設定「系統分享」");
+message!(system_sharing_unsupported,
+    "This Linux desktop cannot be shared. It needs KDE Plasma on Wayland. Terminals and files still work",
+    "这台 Linux 电脑的当前桌面不支持共享，需要 KDE Plasma 的 Wayland 会话。终端和文件仍可使用",
+    "這台 Linux 電腦的目前桌面不支援分享，需要 KDE Plasma 的 Wayland 工作階段。終端機和檔案仍可使用");
+message!(system_sharing_connection_code,
+    "This device was paired by address, which cannot show a Linux desktop. Unpair it and pair again with a connection code",
+    "这台设备是用地址配对的，不能查看 Linux 桌面。请取消配对，再用连接码重新配对",
+    "這台裝置是用位址配對的，無法檢視 Linux 桌面。請取消配對，再用連線碼重新配對");
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",
@@ -3109,9 +3357,9 @@ message!(invalid_token,
     "配对已失效或已删除，请重新配对",
     "配對已失效或已刪除，請重新配對");
 message!(only_terminals,
-    "This Host only accepts terminals",
-    "此主机仅允许终端连接",
-    "此主機僅允許終端機連線");
+    "This Host only accepts terminals. Update DeskPane on that computer and set up “System sharing” under “Remote access”",
+    "此主机仅允许终端连接。请更新对方电脑上的 DeskPane，并在“本机被控”里设置“系统共享”",
+    "此主機僅允許終端機連線。請更新對方電腦上的 DeskPane，並在「本機受控」裡設定「系統分享」");
 message!(control_busy,
     "Another device has control",
     "其他设备正在控制",

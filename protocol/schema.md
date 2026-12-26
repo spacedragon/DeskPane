@@ -3,7 +3,7 @@
 ## Transport & Framing
 
 - **Transport**: TCP + TLS 1.2/1.3 or one reliable bidirectional iroh QUIC stream per connection (ALPN `deskpane/control/1`). Both transports use the same frames.
-- **iroh identity**: The client verifies the ticket's EndpointId during QUIC establishment. For both `pair_request` and `hello`, the Host requires `client_id` to equal `iroh:` followed by the verified remote EndpointId in lowercase hex. TLS cannot use this namespace. Discovery and tickets convey no authorization. Pairing still requires a valid code and approval, and control requires the saved token for that identity.
+- **iroh identity**: The client verifies the ticket's EndpointId during QUIC establishment. For both `pair_request` and `hello`, the Host requires `client_id` to equal `iroh:` followed by the verified remote EndpointId in lowercase hex. TLS cannot use this namespace. Discovery and tickets convey no authorization. Pairing requires a valid one-time code or the separate nearby approval exchange. Earlier Hosts may also request approval after code entry. Control requires the saved token for that identity.
 - **TLS certificate verification**: Host presents a self-signed X.509 certificate. Client pins the SHA-256 fingerprint of the leaf certificate DER bytes (canonicalized as 64 lowercase hexadecimal characters).
 - **Framing**: Every message is framed as:
   - 4-byte unsigned big-endian integer `length` (byte length of payload).

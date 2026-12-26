@@ -1,7 +1,9 @@
 mod app_settings;
+mod pairing;
 mod presence;
 mod unpair;
 
+use pairing::pasted_pairing;
 use unpair::UnpairDialog;
 
 use deskpane_i18n as tr;
@@ -463,7 +465,7 @@ impl MainWindowView {
     }
 
     fn submit_pairing(&mut self, cx: &mut Context<Self>) {
-        let code = self
+        let mut code = self
             .pair_code_input
             .read(cx)
             .value()
@@ -480,9 +482,14 @@ impl MainWindowView {
                 .ok_or(tr::choose_lan()),
             PairMethod::Ticket => {
                 let raw = self.pair_ticket_input.read(cx).value().trim().to_string();
-                deskpane_iroh::parse_ticket(&raw)
-                    .map(|_| (format!("iroh:{raw}"), 0, None))
-                    .map_err(|_| tr::invalid_ticket())
+                if let Some(info) = pasted_pairing(&raw) {
+                    code = info.code;
+                    Ok((info.address, info.port, Some(info.pin)))
+                } else {
+                    deskpane_iroh::parse_ticket(&raw)
+                        .map(|peer| (format!("iroh:{raw}"), 0, Some(peer.id.to_string())))
+                        .map_err(|_| tr::invalid_ticket())
+                }
             }
             PairMethod::Manual => {
                 let addr = self.pair_addr_input.read(cx).value().trim().to_string();
@@ -801,8 +808,9 @@ impl MainWindowView {
             missing
         } else if selected_host.is_none() {
             tr::pair_for_desktop().to_string()
-        } else if last_error.is_some() && !host_link.is_connected() && !host_link.is_connecting() {
-            tr::check_online().to_string()
+        } else if let Some(reason) = &last_error
+            && !host_link.is_connected() && !host_link.is_connecting() {
+            reason.clone()
         } else if network_selected && !network_active {
             format!("{display_label} · {source}")
         } else if let VideoSignal::Signal {
@@ -1023,7 +1031,7 @@ impl MainWindowView {
                                                 div()
                                                     .text_size(px(13.0))
                                                     .text_color(rgb(0xD4D4D8))
-                                                    .px(px(18.)).max_w_full().truncate().child(video_spec_line),
+                                                    .px(px(18.)).max_w_full().child(video_spec_line),
                                             ),
                                     ),
                             )
@@ -1169,19 +1177,20 @@ impl MainWindowView {
                         .text_size(px(12.0))
                         .text_color(rgb(tokens::DANGER_FG))
                         .flex()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
                                 .child(tr::last_failure(&err_msg)),
                         )
                         .child(
                             div()
                                 .id("btn-dismiss-last-connect-err")
+                                .flex_shrink_0()
+                                .pt(px(2.0))
                                 .cursor_pointer()
                                 .text_color(rgb(tokens::DANGER_FG))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2239,6 +2248,8 @@ impl MainWindowView {
         let ctrl = self.controller.read(cx);
         let in_progress = ctrl.pairing_in_progress;
         let status = ctrl.pairing_status.clone();
+        let has_info = self.pair_method == PairMethod::Ticket
+            && pasted_pairing(&self.pair_ticket_input.read(cx).value()).is_some();
 
         Some(
             div()
@@ -2359,7 +2370,7 @@ impl MainWindowView {
                                 ),
                         )
                         })
-                        .when(self.pair_method != PairMethod::Lan, |modal| modal.child(
+                        .when(self.pair_method != PairMethod::Lan && !has_info, |modal| modal.child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -2493,14 +2504,29 @@ impl Render for MainWindowView {
             SidebarNav::AppSettings => self.render_app_settings(cx).into_any_element(),
         };
 
-        let content = if let Some(banner) = LocalHostPanel::render_banner(&self.local_host, cx) {
+        let notice = self.controller.read(cx).main_notice;
+        let banner = LocalHostPanel::render_banner(&self.local_host, cx);
+        let content = if banner.is_some() || notice.is_some() {
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(banner)
+                .when_some(notice, |col, text| col.child(
+                    div().flex().items_center().justify_between()
+                        .px(px(14.)).py(px(8.))
+                        .bg(rgb(tokens::WARNING_BG)).text_color(rgb(tokens::WARNING_FG))
+                        .child(text)
+                        .child(Button::new("dismiss-main-notice").small().ghost()
+                            .label(tr::close()).on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |ctrl, cx| {
+                                    ctrl.main_notice = None;
+                                    cx.notify();
+                                });
+                            })))
+                ))
+                .children(banner)
                 .child(div().flex_1().min_h_0().flex().child(content))
                 .into_any_element()
         } else {

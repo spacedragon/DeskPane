@@ -19,7 +19,7 @@ pub fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-/// Pairs with a one-time code and the local user's approval.
+/// Pairs with a one-time code.
 pub fn pair(
     runtime: &tokio::runtime::Runtime,
     dir: &std::path::Path,
@@ -43,14 +43,11 @@ pub fn pair(
         name.into(),
         code,
     ));
-    // A correct code alone is not enough. Nobody is paired until approval.
-    let (id, asked) = until("pairing request", || status().pending);
-    assert_eq!(asked, name);
-    assert!(!status().devices.iter().any(|d| d.name == name));
-    call(Request::Review { id: id.clone() });
-    call(Request::Approve { id });
     let outcome = runtime.block_on(pairing).unwrap().unwrap();
     assert!(outcome.approved);
+    let paired = status();
+    assert!(paired.pending.is_none() && paired.code.is_none());
+    assert!(paired.devices.iter().any(|d| d.name == name));
     let record = PairedHostRecord {
         host_id: outcome.host_id,
         host_name: outcome.host_name,

@@ -441,6 +441,78 @@ impl Failure {
     }
 }
 
+fn disconnected(c: &mut AppController, cx: &mut Cx<AppController>, net: &Net) {
+    loop {
+        let event = wait(net.events.recv()).unwrap();
+        let end = matches!(event, HostClientEvent::Disconnected { .. });
+        c.handle_host_event(event, cx);
+        if end {
+            assert!(matches!(c.host_link(), HostLink::Error(_)));
+            return;
+        }
+    }
+}
+
+fn advance_retry(c: &mut AppController, seconds: u64) {
+    c.last_disconnect_at = Some(Instant::now() - Duration::from_secs(seconds));
+    c.on_periodic_tick(1);
+}
+
+#[test]
+fn automatic_redial_stops_after_one_refusal_in_an_open_window() {
+    offline(|c, cx, net| {
+        c.auto_reconnect = true;
+        c.retry_host_connection();
+        let (link, _) = net.accept(c, cx, Host::new(), 120_000);
+        drop(link);
+        disconnected(c, cx, net);
+        advance_retry(c, 4);
+        let mut peer = wait(net.peers.recv()).unwrap();
+        assert!(matches!(wait(read_message(&mut peer)).unwrap().unwrap().body, MessageBody::Hello(_)));
+        let error = ErrorMessage {
+            code: ErrorCode::Unauthorized, message: "local setup required".into(), fatal: true,
+        };
+        wait(write_message(&mut peer, &WireMessage::v1(MessageBody::Error(error)))).unwrap();
+        disconnected(c, cx, net);
+        for _ in 0..100 {
+            advance_retry(c, 120);
+            assert!(matches!(c.host_link(), HostLink::Error(_)));
+            assert!(net.peers.is_empty());
+        }
+        assert!(c.lifecycle.session_open);
+        assert!(c.last_connect_error.as_ref().unwrap().1.contains("local setup required"));
+        c.retry_host_connection();
+        let (_link, _) = net.accept(c, cx, Host::new(), 120_000);
+    });
+}
+
+#[test]
+fn automatic_redial_backs_off_and_stops_after_four_link_failures() {
+    offline(|c, cx, net| {
+        c.auto_reconnect = true;
+        c.retry_host_connection();
+        let (link, _) = net.accept(c, cx, Host::new(), 120_000);
+        drop(link);
+        for delay in [4, 8, 16, 32] {
+            disconnected(c, cx, net);
+            advance_retry(c, delay - 2);
+            assert!(matches!(c.host_link(), HostLink::Error(_)));
+            advance_retry(c, delay);
+            assert!(c.host_link().is_connecting());
+            drop(wait(net.peers.recv()).unwrap());
+        }
+        disconnected(c, cx, net);
+        advance_retry(c, 120);
+        assert!(matches!(c.host_link(), HostLink::Error(_)));
+        c.retry_host_connection();
+        let (link, _) = net.accept(c, cx, Host::new(), 120_000);
+        drop(link);
+        disconnected(c, cx, net);
+        advance_retry(c, 4);
+        let (_link, _) = net.accept(c, cx, Host::new(), 120_000);
+    });
+}
+
 #[test]
 fn a_late_failure_ends_only_the_connection_it_came_from() {
     offline(|c, cx, net| {

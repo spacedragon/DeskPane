@@ -624,6 +624,76 @@ pub(crate) fn set_win32_clipboard_text(text: &str) -> Result<(), String> {
     }
 }
 
+// Registered names are common to all processes on the window station.
+// Publish the opt-outs *before* the secret under the same OpenClipboard.
+fn pairing_formats() -> [u32; 3] {
+    static FORMATS: OnceLock<[u32; 3]> = OnceLock::new();
+    *FORMATS.get_or_init(|| {
+        [
+            "DeskPane.PrivatePairing.v1",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ].map(|name| {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+        })
+    })
+}
+
+/// Called with the clipboard open, before reading synchronized text or images.
+/// Presence alone is enough, even if the marker data cannot be read.
+pub fn pairing_clipboard() -> bool {
+    let marker = pairing_formats()[0];
+    if marker == 0 {
+        return true;
+    }
+    // Distinguish a missing marker from a failed lookup. Only a complete
+    // enumeration without the marker permits sharing this copy.
+    unsafe {
+        use windows_sys::Win32::{Foundation::SetLastError, System::DataExchange::EnumClipboardFormats};
+        let mut format = 0;
+        loop {
+            SetLastError(0);
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                return GetLastError() != 0;
+            }
+            if format == marker {
+                return true;
+            }
+        }
+    }
+}
+
+pub(crate) unsafe fn mark_pairing_clipboard() -> Result<(), String> {
+    for format in pairing_formats() {
+        if format == 0 {
+            return Err("RegisterClipboardFormatW failed".into());
+        }
+        set_clipboard_bytes(format, &0u32.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// The application may not have a running listener. Supply a real owner
+/// and never fall back to an unmarked copy on error.
+pub fn copy_pairing_text(text: &str) -> Result<(), String> {
+    let owner = ReaderWindow::new();
+    let bytes: Vec<_> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    unsafe {
+        if owner.handle().is_null() || OpenClipboard(owner.handle()) == 0 {
+            return Err("OpenClipboard failed".into());
+        }
+        let result = if EmptyClipboard() == 0 {
+            Err("EmptyClipboard failed".into())
+        } else {
+            mark_pairing_clipboard().and_then(|()| set_clipboard_bytes(CF_UNICODETEXT, &bytes))
+        };
+        CloseClipboard();
+        result
+    }
+}
+
 pub(crate) fn get_win32_clipboard_text() -> Result<Option<String>, String> {
     let _open = OpenClipboardGuard::try_read().ok_or("OpenClipboard failed")?;
     Ok(read_open_text())
@@ -631,6 +701,9 @@ pub(crate) fn get_win32_clipboard_text() -> Result<Option<String>, String> {
 
 // The caller holds the clipboard open for the entire copy.
 fn read_open_text() -> Option<String> {
+    if pairing_clipboard() {
+        return None;
+    }
     unsafe {
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() {
@@ -1113,6 +1186,9 @@ fn read_image_within(
         return Ok(None);
     }
     let _open = OpenClipboardGuard::read(attempts, pause_ms)?;
+    if pairing_clipboard() {
+        return Ok(None);
+    }
     Ok(clipboard_image_win32::take_raw_image(
         &Win32ClipboardFormats,
         &png_clipboard_formats(),
@@ -2166,6 +2242,20 @@ pub(crate) mod clipboard_image_private_station_tests {
             "{original} -> {name}"
         );
         desktop
+    }
+
+    pub(crate) fn copy_png(png: &[u8], private: bool) {
+        let _open = OpenClipboardGuard::write(5, 4, &|| true).unwrap();
+        unsafe {
+            assert_ne!(EmptyClipboard(), 0);
+            if private {
+                // Even an incomplete marker without the usual DWORD is private.
+                let marker = pairing_formats()[0];
+                assert_ne!(marker, 0);
+                set_clipboard_bytes(marker, &[1]).unwrap();
+            }
+            set_clipboard_bytes(png_clipboard_formats()[0], png).unwrap();
+        }
     }
 
     fn structural_png(width: u32, height: u32) -> Vec<u8> {

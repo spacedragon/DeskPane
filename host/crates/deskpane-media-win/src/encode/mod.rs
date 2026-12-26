@@ -66,7 +66,7 @@ impl EncoderTier {
     }
 }
 
-/// HEVC level 5.2 High tier: 4K at 120 fps, the largest format the Host offers.
+/// Keep the path ceiling at the HEVC level 5.2 High tier bitrate.
 pub const MAX_BITRATE_BPS: u32 = 240_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +85,82 @@ pub struct EncoderConfig {
     pub bitrate_bps: u32,
     pub color_matrix: ColorMatrix,
     pub chroma: VideoChroma,
+}
+
+/// A driver may only accept a nominal 60 Hz clock. Try the actual rate
+/// first, then preserve the sample budget and delivered level on one retry.
+#[cfg(any(windows, test))]
+fn open_at_rate<T, E>(mut cfg: EncoderConfig, mut open: impl FnMut(EncoderConfig) -> Result<T, E>) -> Result<T, E> {
+    if cfg.fps <= 60 {
+        return open(cfg);
+    }
+    open(cfg.clone()).or_else(|_| {
+        cfg.bitrate_bps = crate::pipeline::programmed_bps(cfg.bitrate_bps, 60, cfg.fps).max(1_000_000);
+        cfg.fps = 60;
+        open(cfg)
+    })
+}
+
+/// Only client cap changes can reselect the format. Measured sample demand
+/// never enters this decision. Coalesce rapid changes and remember failures.
+#[cfg(any(windows, test))]
+pub(crate) struct FormatRate {
+    active: u32,
+    attempted: u32,
+    attempts: u8,
+    retry: Option<std::time::Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl FormatRate {
+    pub(crate) fn new(fps: u32) -> Self {
+        Self { active: fps, attempted: fps, attempts: 0, retry: None }
+    }
+
+    pub(crate) fn change(&mut self, fps: u32, now: std::time::Instant) -> bool {
+        if fps == self.active || self.retry.is_some_and(|at| now < at) {
+            return false;
+        }
+        if fps != self.attempted {
+            self.attempted = fps;
+            self.attempts = 0;
+        }
+        if self.attempts >= 2 {
+            return false;
+        }
+        self.attempts += 1;
+        self.retry = Some(now + std::time::Duration::from_secs(1));
+        true
+    }
+
+    pub(crate) fn confirm(&mut self, fps: u32) {
+        self.active = fps;
+        self.attempts = 0;
+    }
+}
+
+/// Prefer HEVC when H.264 would exceed level 5.2. Keep every negotiated
+/// fallback, including H.264 alone for clients without HEVC.
+#[cfg(any(windows, test))]
+fn codecs_for_rate(prefs: &[VideoCodec], width: u32, height: u32, fps: u32) -> Vec<VideoCodec> {
+    let mut codecs = prefs.to_vec();
+    let blocks = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    if blocks > 36_864 || blocks.saturating_mul(u64::from(fps)) > 2_073_600 {
+        if let Some(index) = codecs.iter().position(|c| *c == VideoCodec::Hevc) {
+            codecs[..=index].rotate_right(1);
+        }
+    }
+    codecs
+}
+
+#[test]
+fn high_rates_prefer_a_negotiated_format_without_removing_fallbacks() {
+    use VideoCodec::{H264, Hevc};
+    let codecs = |prefs: &[VideoCodec], fps| codecs_for_rate(prefs, 3840, 2160, fps);
+    assert_eq!(codecs(&[H264, Hevc], 60), [H264, Hevc]);
+    assert_eq!(codecs(&[H264, Hevc], 90), [Hevc, H264]);
+    assert_eq!(codecs(&[H264], 120), [H264]);
+    assert!(codecs(&[], 120).is_empty());
 }
 
 impl EncoderConfig {
@@ -334,9 +410,6 @@ pub(crate) fn create_encoder_with_diagnostics(
     let config = |codec, tier| {
         let mut cfg = EncoderConfig::for_display(codec, width, height, fps, color_matrix);
         cfg.bitrate_bps = cfg.bitrate_bps.min(initial_bps(tier).max(2_000_000));
-        // Not every driver opens above 60 fps, and none needs to know: the
-        // programmed bitrate gives each sample its share at the real rate.
-        cfg.fps = cfg.fps.min(60);
         cfg.chroma = pixel_format.chroma();
         cfg.recovery = recovery && codec == VideoCodec::Hevc && cfg.chroma == VideoChroma::Yuv420;
         cfg
@@ -346,7 +419,7 @@ pub(crate) fn create_encoder_with_diagnostics(
     let result = policy::with_global_state(pixel_format, |tracker, limiter| {
         policy::select_encoder_with(
             &adapter,
-            codec_prefs,
+            &codecs_for_rate(codec_prefs, width, height, fps),
             preference,
             pixel_format,
             last_runtime_failure,
@@ -354,8 +427,7 @@ pub(crate) fn create_encoder_with_diagnostics(
             limiter,
             now,
             |backend, codec| {
-                let cfg = config(codec, backend);
-                match backend {
+                open_at_rate(config(codec, backend), |cfg| match backend {
                     EncoderTier::Nvenc => nvenc::NvencEncoder::new_with_diagnostics(device, cfg)
                         .map(|enc| policy::CandidateOpenSuccess {
                             encoder: Box::new(enc) as Box<dyn HardwareVideoEncoder>,
@@ -399,7 +471,7 @@ pub(crate) fn create_encoder_with_diagnostics(
                             })
                             .map_err(|err| policy::classify_init_error(backend, codec, err))
                     }
-                }
+                })
             },
         )
     });
@@ -892,4 +964,52 @@ fn codec_support_and_set_failures_are_not_success() {
         assert!(set_codec_property(0, || hr).is_err());
     }
     assert!(set_codec_property(0, || 0).is_ok());
+}
+
+#[test]
+fn both_picture_size_and_live_rate_change_the_negotiated_format() {
+    use VideoCodec::{H264, Hevc};
+    let prefs = [H264, Hevc];
+    assert_eq!(codecs_for_rate(&prefs, 5120, 2880, 30), [Hevc, H264]);
+    assert_eq!(codecs_for_rate(&[H264], 5120, 2880, 30), [H264]);
+    let cfg = EncoderConfig::for_display(Hevc, 3840, 2160, 90, ColorMatrix::Bt601FullRange);
+    assert_eq!(cfg.delivered_fps, 90);
+    assert_eq!(codecs_for_rate(&prefs, cfg.width, cfg.height, cfg.delivered_fps), [Hevc, H264]);
+}
+
+#[test]
+fn live_format_refresh_is_bounded_and_cold_open_can_fall_back() {
+    use std::time::{Instant, Duration};
+    let t = Instant::now();
+    let mut rate = FormatRate::new(30);
+    assert!(!rate.change(30, t));
+    assert!(rate.change(75, t));
+    rate.confirm(75);
+    assert!(!rate.change(75, t + Duration::from_secs(1)));
+    assert!(rate.change(90, t + Duration::from_secs(1)));
+    assert!(!rate.change(120, t + Duration::from_millis(1110)));
+    assert!(rate.change(120, t + Duration::from_secs(2)));
+    let mut attempts = Vec::new();
+    let config = EncoderConfig::for_display(VideoCodec::Hevc, 3840, 2160, 120, ColorMatrix::Bt601FullRange);
+    let result = open_at_rate(config, |cfg| {
+        attempts.push((cfg.fps, cfg.delivered_fps, cfg.bitrate_bps));
+        if cfg.fps > 60 { Err(()) } else { Ok(()) }
+    });
+    assert!(result.is_ok());
+    assert_eq!(attempts, [(120,120,45_000_000), (60,120,22_500_000)]);
+}
+
+#[test]
+fn failed_live_formats_are_retried_but_never_become_active_by_attempt() {
+    let t = std::time::Instant::now();
+    let mut rate = FormatRate::new(30);
+    assert!(rate.change(75,t));
+    assert!(!rate.change(30,t));
+    assert!(rate.change(75,t+std::time::Duration::from_secs(2)));
+    assert!(!rate.change(75,t+std::time::Duration::from_secs(5)));
+    assert_eq!(rate.active,30);
+    assert!(rate.change(90,t+std::time::Duration::from_secs(6)));
+    rate.confirm(90);
+    assert_eq!(rate.active,90);
+    assert!(!rate.change(90,t+std::time::Duration::from_secs(9)));
 }
