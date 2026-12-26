@@ -17,13 +17,8 @@ pub(super) struct EncodeLoad {
 
 impl EncodeLoad {
     pub fn arrival(&mut self, now: Instant) {
-        if self
-            .arrivals
-            .back()
-            .is_some_and(|last| now.duration_since(*last) >= Duration::from_secs(1))
-        {
-            *self = Self::default();
-        }
+        // Keep the previous arrival even across sparse updates. record()
+        // resets stale work separately from measuring the source period.
         self.arrivals.push_back(now);
         while self.arrivals.len() > 2
             && now.duration_since(self.arrivals[0]) > Duration::from_millis(500)
