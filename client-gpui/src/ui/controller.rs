@@ -2945,13 +2945,20 @@ impl AppController {
     fn finish_desktop_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
         self.manual_disconnect = true;
         let layout = self.virtual_display_layout();
+        // Media stops need a live link. on_exit clears it, and the gamepad
+        // relay will not get another poll to send its unplug snapshot.
+        self.stop_network_video_stream(reason);
+        if self.host_gamepad {
+            self.host_client.send(WireMessage::v1(MessageBody::Gamepad(
+                deskpane_protocol::GamepadMessage { state: None, video_epoch: None },
+            )));
+        }
         let (cmd, remove) = crate::model::virtual_display::on_exit(
             &mut self.lifecycle,
             reason,
             self.host_virtual_display && self.host_control_enabled,
             self.virtual_display.as_ref(),
         );
-        self.stop_network_video_stream(reason);
         self.host_client.send_batch(self.input_controller.release_all(reason));
         if remove {
             self.host_client.disconnect_after_sending(WireMessage::v1(

@@ -66,21 +66,32 @@ pub(crate) async fn connect_with_epoch(
     heartbeat_interval_ms: u32,
     text_control_epoch: Option<u64>,
 ) -> DuplexStream {
-    client.connect(
-        PairedHostRecord {
-            host_id: id.into(),
-            host_name: id.into(),
-            address: "fixture".into(),
-            port: 1,
-            cert_fingerprint: "test".into(),
-            auth_token: "test".into(),
-            clipboard_enabled: true,
-            selected_display_id: None,
-        },
-        "client".into(),
-        "client".into(),
-    );
+    client.connect(record(id), "client".into(), "client".into());
     let mut peer = peers.recv().await.unwrap();
+    welcome(&mut peer, id, policy, heartbeat_interval_ms, text_control_epoch).await;
+    peer
+}
+
+fn record(id: &str) -> PairedHostRecord {
+    PairedHostRecord {
+        host_id: id.into(),
+        host_name: id.into(),
+        address: "fixture".into(),
+        port: 1,
+        cert_fingerprint: "test".into(),
+        auth_token: "test".into(),
+        clipboard_enabled: true,
+        selected_display_id: None,
+    }
+}
+
+async fn welcome(
+    mut peer: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    id: &str,
+    policy: Option<u64>,
+    heartbeat_interval_ms: u32,
+    text_control_epoch: Option<u64>,
+) {
     assert!(matches!(
         read_message(&mut peer).await.unwrap().unwrap().body,
         MessageBody::Hello(_)
@@ -115,7 +126,6 @@ pub(crate) async fn connect_with_epoch(
         read_message(&mut peer).await.unwrap().unwrap().body,
         MessageBody::Ping(_)
     ));
-    peer
 }
 
 /// The grant for copied text, once the client has read the Welcome. A stream
@@ -137,6 +147,72 @@ fn remove() -> WireMessage {
         layout: Default::default(),
         exit: true,
     }))
+}
+
+#[tokio::test]
+async fn explicit_exit_reaches_the_host_before_quic_close() {
+    use crate::transport::IrohTransport;
+    use deskpane_iroh::{ALPN_V2, Endpoint, EndpointAddr, EndpointTicket, RelayMode, iroh::endpoint::presets};
+    if !deskpane_iroh::loopback_only() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "transport::client::shutdown::explicit_exit_reaches_the_host_before_quic_close"])
+            .env(deskpane_iroh::LOOPBACK_VAR, "1")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&result.stdout) + String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success() && output.contains("1 passed"), "{output}");
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let host = deskpane_iroh::confine(
+            Endpoint::builder(presets::Minimal).alpns(vec![ALPN_V2.to_vec()]),
+            RelayMode::Disabled, 0,
+        ).unwrap().bind().await.unwrap();
+        let addr = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let id = format!("iroh:{}", host.id());
+        let (client, _events) = HostSessionClient::new(Arc::new(IrohTransport::new(dir.path().join("client.key"))));
+        client.connect(PairedHostRecord {
+            address: format!("iroh:{}", EndpointTicket::new(addr)),
+            port: 0,
+            cert_fingerprint: host.id().to_string(),
+            ..record(&id)
+        }, "client".into(), "client".into());
+        let connection = host.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        welcome(tokio::io::join(&mut recv, &mut send), &id, None, 60000, None).await;
+        client.disconnect_after_sending(remove());
+        assert_eq!(read_message(&mut recv).await.unwrap(), Some(remove()));
+        assert_eq!(read_message(&mut recv).await.unwrap(), None);
+        assert!(connection.close_reason().is_none());
+        send.finish().unwrap();
+        connection.closed().await;
+        host.close().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_exit_reaches_the_host_before_tls_close() {
+    use deskpane_host::{config::HostStore, server::build_tls_acceptor};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let tls = HostStore::new(dir.path()).unwrap().load_or_generate_tls("fixture").unwrap();
+        let acceptor = build_tls_acceptor(&tls).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, _events) = HostSessionClient::with_default_tls();
+        client.connect(PairedHostRecord {
+            address: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            cert_fingerprint: tls.fingerprint_sha256,
+            ..record("tls")
+        }, "client".into(), "client".into());
+        let mut peer = acceptor.accept(listener.accept().await.unwrap().0).await.unwrap();
+        welcome(&mut peer, "tls", None, 60000, None).await;
+        client.disconnect_after_sending(remove());
+        assert_eq!(read_message(&mut peer).await.unwrap(), Some(remove()));
+        // A bare TCP close without TLS close_notify is an unexpected EOF.
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }).await.unwrap();
 }
 
 /// Observe the writer without moving any queued messages.
@@ -178,6 +254,13 @@ async fn blocked_desktop_shutdown() {
                 seq: 42,
                 sent_at_ms: 0,
             })));
+            let cleanup = [
+                MessageBody::StopAudioStream(deskpane_protocol::StopAudioStream { stream_id: 1 }),
+                MessageBody::StopStream(deskpane_protocol::StopStream { stream_id: 0 }),
+                MessageBody::ReleaseAllInput(deskpane_protocol::ReleaseAllInput { reason: "exit".into() }),
+                MessageBody::Gamepad(deskpane_protocol::GamepadMessage { state: None, video_epoch: None }),
+            ].map(WireMessage::v1);
+            client.send_batch(cleanup.to_vec());
             if explicit {
                 client.disconnect_after_sending(remove());
             } else {
@@ -188,6 +271,9 @@ async fn blocked_desktop_shutdown() {
             let mut payload = vec![0; frame.len() - 4];
             old.read_exact(&mut payload).await.unwrap();
             assert_eq!(payload, frame[4..]);
+            for msg in cleanup {
+                assert_eq!(read_message(&mut old).await.unwrap(), Some(msg));
+            }
             let mut tail = Vec::new();
             old.read_to_end(&mut tail).await.unwrap();
             assert_eq!(
@@ -232,10 +318,17 @@ async fn failed_or_stalled_write_cannot_hold_a_closing_session() {
             }
         }
         let mut new = connect(&client, &peers, "new", true).await;
+        let closed = client.active.lock().as_ref().unwrap().cancel_tx.clone();
         client.disconnect_after_sending(remove());
         let mut tail = vec![];
         new.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, encode_frame(&remove()).unwrap());
+        // The Host can still report a status after our FIN. Leaving its
+        // side open forever must not keep this connection alive.
+        write_message(&mut new, &WireMessage::v1(MessageBody::Ping(Ping {
+            seq: 42, sent_at_ms: 0,
+        }))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), closed.closed()).await.unwrap();
     })
     .await
     .unwrap();

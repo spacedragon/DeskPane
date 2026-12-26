@@ -72,7 +72,7 @@ impl Link {
     /// Copies something new on the Host. Returns the texts that it sent.
     fn copy_on_host(&mut self, text: &str) -> Vec<String> {
         match &self.wire.host.runtime.service_clipboard {
-            Some(relay) => relay.publish(relay.generation(), text.into()),
+            Some(relay) => { relay.publish(relay.generation(), text.into()); }
             None => self.wire.host.desktop.simulate_local_clipboard_copy(text),
         }
         self.wire.exchange([]).into_iter().filter_map(|frame| match frame {
@@ -160,6 +160,30 @@ fn offline(run: impl FnOnce(&mut AppController, &mut Cx<AppController>, &Net)) {
 
 fn off() -> MessageBody {
     MessageBody::ClipboardToggle(ClipboardToggle { enabled: false })
+}
+
+#[test]
+fn desktop_exit_stops_media_and_releases_input_before_display_removal() {
+    offline(|c, cx, net| {
+        c.retry_host_connection();
+        let (mut link, _) = net.accept(c, cx, Host::new(), 120_000);
+        link.take_control();
+        c.video_router.network_video_active = true;
+        c.video_router.network_audio_active = true;
+        c.host_gamepad = true;
+        c.host_virtual_display = true;
+        c.virtual_display = Some(serde_json::from_str(r#"{"state":"active","alone":true}"#).unwrap());
+        c.exit_desktop_session("exit", cx);
+        let mut frames = Vec::new();
+        while let Some(msg) = wait(read_message(&mut link.peer)).unwrap() {
+            frames.push(msg.body);
+        }
+        assert!(frames.iter().any(|m| matches!(m, MessageBody::StopAudioStream(_))), "{frames:?}");
+        assert!(frames.iter().any(|m| matches!(m, MessageBody::StopStream(_))), "{frames:?}");
+        assert!(frames.iter().any(|m| matches!(m, MessageBody::ReleaseAllInput(_))), "{frames:?}");
+        assert!(frames.iter().any(|m| matches!(m, MessageBody::Gamepad(p) if p.state.is_none())), "{frames:?}");
+        assert!(matches!(frames.last(), Some(MessageBody::VirtualDisplay(r)) if r.exit && r.mode.is_none()), "{frames:?}");
+    });
 }
 
 #[test]

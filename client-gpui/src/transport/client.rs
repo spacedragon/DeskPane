@@ -680,7 +680,7 @@ struct ActiveSessionHandle {
     input_times: Arc<Mutex<InputTimes>>,
     outbound: Arc<Mutex<DesktopOutbound>>,
     outbound_notify: Arc<Notify>,
-    cancel_tx: mpsc::UnboundedSender<Option<WireMessage>>,
+    cancel_tx: mpsc::UnboundedSender<Vec<WireMessage>>,
 }
 
 /// A writer can be awake already. Fence dequeue itself until the UI has
@@ -775,7 +775,7 @@ impl HostSessionClient {
         let outbound = Arc::new(Mutex::new(DesktopOutbound::default()));
         let overload = outbound.lock().delivery.overload.clone();
         let outbound_notify = Arc::new(Notify::new());
-        let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<Option<WireMessage>>();
+        let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
 
         let input_times = Arc::new(Mutex::new(InputTimes::default()));
         *self.active.lock() = Some(ActiveSessionHandle {
@@ -1060,7 +1060,7 @@ impl HostSessionClient {
                     }
                 }
             }
-            let _media_guard = AbortOnDrop(media_task);
+            let media_guard = AbortOnDrop(media_task);
 
             let mut ping_seq: u64 = 0;
             let mut probes = Heartbeats::default();
@@ -1119,11 +1119,11 @@ impl HostSessionClient {
                             tokio::pin!(write);
                             tokio::select! {
                                 biased;
-                                final_msg = cancel_rx.recv() => {
+                                cleanup = cancel_rx.recv() => {
                                     if !matches!(tokio::time::timeout(CLOSE_TIMEOUT, write).await, Ok(Ok(_))) {
                                         break Ok(None);
                                     }
-                                    break Ok(final_msg.flatten());
+                                    break Ok(cleanup);
                                 }
                                 result = &mut write => {
                                     match result {
@@ -1156,7 +1156,7 @@ impl HostSessionClient {
                         }
                         None => tokio::select! {
                             biased;
-                            final_msg = cancel_rx.recv() => break Ok(final_msg.flatten()),
+                            cleanup = cancel_rx.recv() => break Ok(cleanup),
                             _ = outbound_notify.notified() => {}
                         },
                     }
@@ -1328,6 +1328,7 @@ impl HostSessionClient {
                 }
             };
             drop(send);
+            drop(media_guard);
             // Retire clipboard work before the UI can observe a disconnect.
             drop(revoke);
 
@@ -1340,8 +1341,24 @@ impl HostSessionClient {
                 }
             }));
             match shutdown {
-                Ok(Some(msg)) => {
-                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, write_message(&mut writer, &msg)).await;
+                Ok(Some(cleanup)) => {
+                    // A flush only submits bytes locally. Keep EndpointGuard alive
+                    // until the Host ends its reply stream, even if it sends more
+                    // status frames first. Older Hosts need no new acknowledgement.
+                    // Allow 500 ms after up to 250 ms finishing an in-flight frame.
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        use tokio::io::AsyncWriteExt;
+                        for msg in cleanup {
+                            write_message(&mut writer, &msg).await?;
+                        }
+                        writer.shutdown().await?;
+                        while let (reader, Ok(Some(_))) = (&mut next).await {
+                            next.set(deskpane_protocol::framing::read_next(reader));
+                            // A continuously ready peer must not starve the timer.
+                            tokio::task::yield_now().await;
+                        }
+                        Ok::<_, deskpane_protocol::FrameError>(())
+                    }).await;
                 }
                 Ok(None) => {}
                 Err(reason) => emit(HostClientEvent::Disconnected { session_id, reason }).await,
@@ -1617,7 +1634,19 @@ impl HostSessionClient {
             let mut out = handle.outbound.lock();
             self.active_session_id.store(0, Ordering::SeqCst);
             out.close();
-            let _ = handle.cancel_tx.send(final_msg);
+            // Cancellation bypasses the normal queue. Preserve only teardown
+            // messages, never stale input, clipboard data or a new stream.
+            let mut cleanup = Vec::new();
+            while let Some(msg) = out.queue.pop() {
+                if matches!(&msg.body, MessageBody::ReleaseAllInput(_)
+                    | MessageBody::StopStream(_) | MessageBody::StopAudioStream(_)
+                    | MessageBody::Gamepad(deskpane_protocol::GamepadMessage { state: None, .. }))
+                {
+                    cleanup.push(msg);
+                }
+            }
+            cleanup.extend(final_msg);
+            let _ = handle.cancel_tx.send(cleanup);
         }
     }
 
