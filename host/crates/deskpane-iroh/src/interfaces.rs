@@ -92,8 +92,29 @@ fn choose(listen: SocketAddr, addresses: impl Iterator<Item = (u8, IpAddr)>) -> 
 // A bridge can own the only usable listener address. Prefer an uplink to
 // an isolated virtual switch even when the latter has a lower address.
 fn uplink(i: &Interface) -> bool {
-    if i.default || i.gateway.is_some() {
-        return true;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2},
+            Networking::WinSock::AF_UNSPEC,
+        };
+        // A management adapter on an external switch can own a default route
+        // even while another interface is preferred. Only use this for ranking.
+        let mut table = std::ptr::null_mut();
+        unsafe {
+            if GetIpForwardTable2(AF_UNSPEC, &mut table) != 0 || table.is_null() {
+                return false;
+            }
+            let rows = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+                (*table).NumEntries as usize,
+            );
+            let found = rows
+                .iter()
+                .any(|r| r.InterfaceIndex == i.index && r.DestinationPrefix.PrefixLength == 0);
+            FreeMibTable(table.cast());
+            found
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -103,14 +124,20 @@ fn uplink(i: &Interface) -> bool {
                 .flatten()
                 .any(|p| net.join(p.file_name()).join("device").exists());
         }
+        false
     }
-    false
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = i;
+        false
+    }
 }
 
 fn display(
     listen: SocketAddr,
     adapters: &[Interface],
     is_physical: impl Fn(&Interface) -> bool,
+    has_uplink: impl Fn(&Interface) -> bool,
 ) -> Option<SocketAddr> {
     use InterfaceType::*;
     if adapters
@@ -137,7 +164,7 @@ fn display(
             .flat_map(|i| {
                 let rank = if is_physical(i) {
                     0
-                } else if uplink(i) {
+                } else if has_uplink(i) {
                     1
                 } else {
                     2
@@ -148,7 +175,7 @@ fn display(
 }
 
 pub fn lan_address(listen: SocketAddr) -> Option<String> {
-    display(listen, &netdev::get_interfaces(), physical).map(|a| a.to_string())
+    display(listen, &netdev::get_interfaces(), physical, uplink).map(|a| a.to_string())
 }
 
 fn on_link(net: Ipv4Net, peer: Ipv4Addr) -> bool {
@@ -250,32 +277,37 @@ mod tests {
     #[test]
     fn wildcard_listener_falls_back_to_an_external_switch_but_never_a_tunnel() {
         let listen = "0.0.0.0:42".parse().unwrap();
-        let adapter = |kind, addr: &str, default| {
+        let adapter = |kind, addr: &str, index| {
             let mut i = Interface::dummy();
             i.flags = 0x41; // IFF_UP | IFF_RUNNING
             i.if_type = kind;
-            i.default = default;
+            i.index = index;
             i.ipv4.push(addr.parse().unwrap());
             i
         };
         let mut all = vec![
-            adapter(Tunnel, "10.0.0.1/24", true),
-            adapter(Ethernet, "198.18.1.1/24", true),
+            adapter(Tunnel, "10.0.0.1/24", 1),
+            adapter(Ethernet, "198.18.1.1/24", 2),
         ];
-        assert_eq!(display(listen, &all, |_| false), None);
-        all.push(adapter(Bridge, "10.1.1.1/24", false));
+        assert_eq!(display(listen, &all, |_| false, |i| i.index == 4), None);
+        all.push(adapter(Bridge, "10.1.1.1/24", 3));
         assert_eq!(
-            display(listen, &all, |_| false),
+            display(listen, &all, |_| false, |i| i.index == 4),
             Some("10.1.1.1:42".parse().unwrap())
         );
-        all.push(adapter(Ethernet, "192.168.10.4/24", true));
+        all.push(adapter(Ethernet, "192.168.10.4/24", 4));
         assert_eq!(
-            display(listen, &all, |_| false),
+            display(listen, &all, |_| false, |i| i.index == 4),
             Some("192.168.10.4:42".parse().unwrap())
         );
-        all.push(adapter(Wireless80211, "192.168.20.4/24", false));
+        all.push(adapter(Wireless80211, "192.168.20.4/24", 5));
         assert_eq!(
-            display(listen, &all, |i| i.if_type == Wireless80211),
+            display(
+                listen,
+                &all,
+                |i| i.if_type == Wireless80211,
+                |i| i.index == 4
+            ),
             Some("192.168.20.4:42".parse().unwrap())
         );
     }
