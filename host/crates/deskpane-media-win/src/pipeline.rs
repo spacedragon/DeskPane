@@ -667,6 +667,7 @@ fn run_windows_display_pipeline<F>(
                     pacer.set_game(game_mode);
                     pacer.set_fps(cadence.fps());
                     if cadence.budget_fps() != fps {
+                        resolution.interrupt();
                         quality.set_fps(fps, cadence.budget_fps());
                         fps = cadence.budget_fps();
                         budget.set_fps(before, fps);
@@ -884,6 +885,7 @@ fn run_windows_display_pipeline<F>(
                     let mut blocked = false;
                     let reuse_latest = idle && still.can_reuse(pacer.has_waiting());
                     let mut improve = false;
+                    let mut restored = false;
                     if let Some(ctrl) = &config.recovery {
                         let target = ctrl.target_bps.load(Ordering::Acquire).clamp(2_000_000, ceiling);
                         let media = ctrl.media.load(Ordering::Acquire);
@@ -902,16 +904,26 @@ fn run_windows_display_pipeline<F>(
                         let mut desired = quality.target(target, coded_ceiling, tier, now);
                         let normal = started && !restarted && !request && !masked && capture.ordinary()
                             && !held && plan == Recovery::Normal && !conversion.awaiting_nv12_key;
-                        if normal && resolution.observe(now, target, native, desired, (!idle).then_some(pressure || blocked))
+                        if !normal || acquire.missing_texture {
+                            resolution.interrupt();
+                        } else if resolution.observe(now, target, native, quality.exhausted(desired),
+                            (!idle && !acquire.pointer_only).then_some(blocked || (resolution.half() && pressure)))
                             && !pressure && !blocked && (!idle || reuse_latest && last_bgra.is_some())
                         {
                             let half = !resolution.half();
-                            let initial = if half { desired } else { quality::initial_target(target, tier) };
+                            let initial = if half {
+                                desired
+                            } else if idle && target >= native {
+                                native
+                            } else {
+                                quality::initial_target(target, tier)
+                            };
                             match resize(&capture, encoder.as_ref(), (width, height), half, initial, fps) {
                                 Ok((next_converter, next_encoder)) => {
                                     converter = next_converter;
                                     encoder = next_encoder;
                                     resolution.applied(now, target);
+                                    restored = !half;
                                     intel_change = quality::IntelRateChange::default();
                                     quality = quality::Quality::for_session(encoder.config(), fps, now);
                                     key.replacing(created.elapsed());
@@ -919,7 +931,8 @@ fn run_windows_display_pipeline<F>(
                                     healthy_recorded = false;
                                     // The new IDR seeds the same desktop. Keep the
                                     // transport estimate and input epoch unchanged.
-                                    tracing::info!(half, target, "changed coded picture size");
+                                    tracing::info!(half, target, width = encoder.config().width, height = encoder.config().height,
+                                        open_ms = now.elapsed().as_millis() as u64, "changed coded picture size");
                                 }
                                 Err(error) => {
                                     resolution.failed(now);
@@ -1051,7 +1064,7 @@ fn run_windows_display_pipeline<F>(
                     } else if let Some((_, ts)) = &sample {
                         if refine {
                             still.refining(*ts);
-                        } else if !idle || (refresh && reuse_latest) {
+                        } else if !idle || restored || (refresh && reuse_latest) {
                             still.submitted(now, sample_bits, native / fps);
                         }
                         refresh = compatibility || matches!(plan, Recovery::Compact | Recovery::Ltr(_));
@@ -1154,6 +1167,11 @@ fn run_windows_display_pipeline<F>(
                                 None => StreamPipelineEvent::Frame(encoded),
                             };
                             if let StreamPipelineEvent::Frame(frame) = &event {
+                                if frame.is_idr || !matches!(frame.recovery, Recovery::Normal | Recovery::Mark) {
+                                    resolution.interrupt();
+                                } else {
+                                    resolution.delta(frame.annex_b.len(), fps);
+                                }
                                 still.output(frame.capture_ts_us);
                             }
                             local_cut |= matches!(event, StreamPipelineEvent::OversizeDelta { .. });
