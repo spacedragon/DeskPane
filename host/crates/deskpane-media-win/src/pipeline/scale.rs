@@ -23,6 +23,8 @@ pub(super) struct Resolution {
     consecutive: u32,
     probes: u32,
     failures: u32,
+    recovered_since: Option<Instant>,
+    native_retry_used: bool,
 }
 
 impl Resolution {
@@ -45,6 +47,7 @@ impl Resolution {
         self.window = Window::default();
         self.consecutive = 0;
         self.last_sample = None;
+        self.recovered_since = None;
     }
 
     /// Only ordinary deltas enter the size estimate. Discard the largest
@@ -72,23 +75,46 @@ impl Resolution {
         if !self.enabled {
             return false;
         }
+        let recovered = self
+            .reduced_at_bps
+            .is_some_and(|entry| path >= entry.saturating_mul(2) || path >= native);
         if self.path.abs_diff(path) > self.path / 4 {
-            self.interrupt();
             self.path = path;
-            self.failures = 0;
+            if !recovered || self.recovered_since.is_none() {
+                self.interrupt();
+            }
+            if !self.half() {
+                self.failures = 0;
+            }
         }
+        // A failed speculative restore must not keep a genuinely recovered
+        // path waiting. Do this at most once per reduced-size session.
+        let early_retry = recovered && self.failures > 0 && !self.native_retry_used;
         let last = *self.last_sample.get_or_insert(now);
         if debt.is_some() {
             self.last_sample = Some(now);
         }
-        if self.cooldown.is_some_and(|until| now < until) || self.failures >= 3 {
+        if !early_retry && (self.cooldown.is_some_and(|until| now < until) || self.failures >= 3) {
             return false;
         }
         if now.duration_since(last) >= Duration::from_secs(1) {
             self.interrupt();
             self.last_sample = Some(now);
+            self.recovered_since = recovered.then_some(now);
             return self.half() && debt.is_none();
         }
+        // Once the path can fund native detail, count time, not frames.
+        // Repairs interrupt observation. An isolated blocked slot delays
+        // the switch to the next safe picture without restarting the clock.
+        if recovered {
+            if self.recovered_since.is_none() {
+                self.window = Window::default();
+                self.consecutive = 0;
+            }
+            let since = *self.recovered_since.get_or_insert(now);
+            return debt == Some(false) && now.duration_since(since) >= Duration::from_secs(4);
+        }
+        self.recovered_since = None;
         if !self.half() && (!exhausted || path >= native) {
             self.interrupt();
             return false;
@@ -99,7 +125,7 @@ impl Resolution {
         w.samples += 1;
         w.blocked += u32::from(blocked);
         if elapsed < Duration::from_secs(1) {
-            return self.ready(path, native);
+            return self.ready();
         }
         let w = std::mem::replace(
             w,
@@ -110,14 +136,13 @@ impl Resolution {
         );
         let rate = u64::from(path);
         let steady = elapsed < Duration::from_secs(2) && w.frames >= 3;
-        let qualifies = if let Some(entry) = self.reduced_at_bps {
+        let qualifies = if self.half() {
             // Try native detail even at the same limit when the content
             // becomes easier. Back off if that trial later had to be undone.
-            let recovered = path >= entry.saturating_mul(2) || path >= native;
             // Smooth delivery at the cap is not spare capacity. Require
             // a quarter of the budget free throughout a same-path trial.
             let spare = w.total <= rate * u64::from(w.frames) * 3 / 4;
-            w.blocked == 0 && (recovered || spare)
+            w.blocked == 0 && spare
         } else {
             w.blocked >= 2
                 && w.blocked * 20 >= w.samples
@@ -128,13 +153,14 @@ impl Resolution {
         } else {
             0
         };
-        self.ready(path, native)
+        self.ready()
     }
-    fn ready(&self, path: u32, native: u32) -> bool {
-        let seconds = match self.reduced_at_bps {
-            None => 2,
-            Some(entry) if path >= entry.saturating_mul(2) || path >= native => 4,
-            Some(_) => 6 << self.probes.min(3),
+
+    fn ready(&self) -> bool {
+        let seconds = if self.half() {
+            6 << self.probes.min(3)
+        } else {
+            2
         };
         self.consecutive >= seconds
     }
@@ -160,6 +186,7 @@ impl Resolution {
     }
 
     pub(super) fn failed(&mut self, now: Instant) {
+        self.native_retry_used |= self.recovered_since.is_some();
         self.interrupt();
         self.failures += 1;
         self.cooldown = Some(now + Duration::from_secs(30 << self.failures.min(3)));
@@ -254,7 +281,7 @@ mod tests {
         c.applied(t, path);
         // 4K60 at the minimum path: 1080p is smooth at about 1.91 Mbps,
         // but an early 4K trial dropped the stream back to 12 fps.
-        for i in 0..3600 {
+        for i in 0..36_000 {
             let now = t + Duration::from_secs_f64(i as f64 / 60.);
             assert!(
                 !c.observe(now, path, NATIVE, false, Some(false)),
@@ -264,9 +291,114 @@ mod tests {
         }
         assert!(run(
             &mut c,
-            t + Duration::from_secs(60),
+            t + Duration::from_secs(600),
             6,
             NATIVE,
+            false,
+            false
+        ));
+    }
+
+    fn restored_at(interval_ms: u64, jitter: bool, stall: bool) -> u64 {
+        let t = Instant::now();
+        let mut c = Resolution::new(true, 3840, 2160);
+        c.applied(t, 2_000_000);
+        let start = t + Duration::from_secs(5);
+        for i in 0..36_000 {
+            let ms = if interval_ms == 0 {
+                i * 1000 / 60
+            } else {
+                i * interval_ms + if jitter && i % 2 == 1 { 11 } else { 0 }
+            };
+            let pressure = stall && (i % 180 == 0 || i == 240);
+            let now = start + Duration::from_millis(ms);
+            if c.observe(now, 75_000_000, NATIVE, false, Some(pressure)) {
+                assert!(!pressure);
+                return ms;
+            }
+            if !pressure {
+                c.delta(10_000, 60);
+            }
+        }
+        panic!("native resolution never restored");
+    }
+
+    #[test]
+    fn sparse_updates_restore_on_the_first_safe_frame_after_four_seconds() {
+        assert_eq!(restored_at(500, false, false), 4000);
+        assert_eq!(restored_at(550, false, false), 4400);
+        assert_eq!(restored_at(500, true, false), 4000);
+        assert_eq!(restored_at(550, true, false), 4400);
+    }
+
+    #[test]
+    fn isolated_pressure_delays_only_the_unsafe_frame() {
+        assert_eq!(restored_at(0, false, true), 4016);
+    }
+
+    #[test]
+    fn spare_windows_do_not_prequalify_a_new_recovery() {
+        let t = Instant::now();
+        let mut c = Resolution::new(true, 3840, 2160);
+        c.applied(t, 2_000_000);
+        let t = t + Duration::from_secs(5);
+        for i in 0..=540 {
+            let at = t + Duration::from_secs_f64(i as f64 / 60.);
+            let rising = i >= 300;
+            let path = if rising { 4_000_000 } else { 3_800_000 };
+            assert_eq!(
+                c.observe(at, path, NATIVE, false, Some(false)),
+                i == 540,
+                "slot {i}"
+            );
+            c.delta(if rising { 7700 } else { 4000 }, 60);
+        }
+    }
+
+    #[test]
+    fn a_budget_jump_unlocks_only_one_early_native_retry() {
+        let t = Instant::now();
+        let mut c = Resolution::new(true, 3840, 2160);
+        c.applied(t, 2_000_000);
+        c.failed(t + Duration::from_secs(10));
+        assert!(!run(
+            &mut c,
+            t + Duration::from_secs(10),
+            1,
+            75_000_000,
+            false,
+            false
+        ));
+        assert!(!run(
+            &mut c,
+            t + Duration::from_secs(11),
+            1,
+            2_000_000,
+            false,
+            false
+        ));
+        assert!(run(
+            &mut c,
+            t + Duration::from_secs(12),
+            5,
+            75_000_000,
+            false,
+            false
+        ));
+        c.failed(t + Duration::from_secs(17));
+        assert!(!run(
+            &mut c,
+            t + Duration::from_secs(18),
+            5,
+            2_000_000,
+            false,
+            false
+        ));
+        assert!(!run(
+            &mut c,
+            t + Duration::from_secs(23),
+            10,
+            75_000_000,
             false,
             false
         ));
