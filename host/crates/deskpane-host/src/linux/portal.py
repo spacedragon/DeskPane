@@ -2,6 +2,7 @@
 import json
 import os
 import secrets
+import select
 import struct
 import subprocess
 import sys
@@ -351,6 +352,46 @@ KEYS.update(escape=1, minus=12, equal=13, backspace=14, tab=15, bracket_left=26,
 # One picture being encoded and one in transport can fill both slots.
 # Only an unencoded picture may be replaced without breaking the chain.
 WINDOW = 2
+PACKET_TIMEOUT = 2.0
+
+
+def read_packet(encoder):
+    # A single deadline covers comments, the length line and every partial
+    # payload read, including the first picture of a motionless desktop.
+    deadline = time.monotonic() + PACKET_TIMEOUT
+
+    def read(pipe, count):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([pipe], [], [], left)[0]:
+            raise TimeoutError('encoder packet')
+        part = os.read(pipe.fileno(), count)
+        if not part:
+            raise EOFError('encoder packet')
+        return part
+
+    # Only one picture is submitted at a time. There can be no following
+    # packet header in this pipe until the worker writes another picture.
+    header = bytearray()
+    while True:
+        header.extend(read(encoder.stderr, 1024))
+        if len(header) > 4096:
+            raise RuntimeError('invalid packet header')
+        if header.endswith(b'\n') and not header.splitlines()[-1].startswith(b'#'):
+            break
+    size = int(header.splitlines()[-1].split(b',')[4])
+    if not 0 < size <= 2_000_000:
+        raise RuntimeError('invalid packet size')
+    data = bytearray()
+    while len(data) < size:
+        data.extend(read(encoder.stdout, size - len(data)))
+    return bytes(data)
+
+
+def same_picture(previous, current):
+    # The fourth byte of packed BGRx is padding, not a color channel.
+    a = previous.extract_dup(0, previous.get_size())
+    b = current.extract_dup(0, current.get_size())
+    return a == b or all(a[i::4] == b[i::4] for i in range(3))
 
 
 class Media:
@@ -372,13 +413,16 @@ class Media:
         self.unsent = 0
         self.worker = None
         self.latest = None
+        self.pending_picture = False
         self.running = False
         w, h = portal.size if portal else (320, 200)
         # Keep the original logical bounds for input. Only the encoder needs
         # even dimensions. Reject ultrathin streams instead of distorting them.
         self.size = (min(w, 1280, 800 * w // h) & ~1,
                      min(h, 800, 1280 * h // w) & ~1)
-        if min(self.size) < 2:
+        # Require at least one macroblock in each direction. Tiny raw
+        # inputs can leave FFmpeg probing until a second frame arrives.
+        if min(self.size) < 16:
             raise InvalidStream('geometry')
 
     def emit(self, kind, generation, payload):
@@ -393,12 +437,18 @@ class Media:
         with self.credit:
             if not self.running or generation != self.generation:
                 return
-            # pipewiresrc keepalives retain the sequence and lose the PTS.
-            # They prove liveness but never consume a sampling slot.
-            repeat = (self.offset == buf.offset and buf.pts == Gst.CLOCK_TIME_NONE)
+            # A new sequence counts even when the pixels happen to match.
+            # Only compare pixels when neither sequence nor PTS is known.
+            repeat = False
+            if self.latest is not None and buf.pts == Gst.CLOCK_TIME_NONE:
+                if buf.offset == Gst.BUFFER_OFFSET_NONE:
+                    repeat = same_picture(self.latest.get_buffer(), buf)
+                else:
+                    repeat = self.offset == buf.offset
             if not repeat:
                 self.offset = buf.offset
                 self.latest = sample
+                self.pending_picture = True
                 self.credit.notify()
             report = struct.pack('!II', int(not repeat), self.fps)
         self.emit(b'S', generation, report)
@@ -406,7 +456,13 @@ class Media:
     def rate(self, generation, fps):
         with self.credit:
             if generation == self.generation and self.running:
-                self.fps = self.start_fps if fps is None else min(480, max(15, fps))
+                requested = self.start_fps if fps is None else min(480, max(15, fps))
+                if requested == self.fps:
+                    return
+                self.fps = requested
+                # Sampling follows immediately. Let a rapid series of caps
+                # settle before replacing the running FFmpeg process.
+                self.reconfigure_at = time.monotonic() + 0.12
                 self.credit.notify()
 
     def sent(self, generation):
@@ -458,15 +514,7 @@ class Media:
             encoder.stdin.flush()
         finally:
             buf.unmap(mapped)
-        line = encoder.stderr.readline(1024)
-        while line.startswith(b'#'):
-            line = encoder.stderr.readline(1024)
-        size = int(line.split(b',')[4])
-        if not 0 < size <= 2_000_000:
-            raise RuntimeError('invalid packet size')
-        data = encoder.stdout.read(size)
-        if len(data) != size:
-            raise RuntimeError('incomplete packet')
+        data = read_packet(encoder)
         # libx264 emits IDR slices with nal_ref_idc=3. Three-byte start
         # codes also match the suffix of four-byte Annex B start codes.
         key = b'\x00\x00\x01\x65' in data
@@ -480,22 +528,23 @@ class Media:
                 with self.credit:
                     if not self.running:
                         return
-                    if self.latest is None or self.unsent >= WINDOW:
+                    if not self.pending_picture or self.unsent >= WINDOW:
                         self.credit.wait()
                         continue
                     fps = self.fps
-                    if active != fps:
-                        self.close_encoder()
-                        self.encoder = self.open_encoder(fps, matrix)
-                        active = fps
                     now = time.monotonic()
                     due = now if slot is None else slot + 1 / fps
                     if now < due:
                         self.credit.wait(due - now)
                         continue
+                    if active is None or (active != fps and now >= self.reconfigure_at):
+                        self.close_encoder()
+                        self.encoder = self.open_encoder(fps, matrix)
+                        active = fps
                     # Keep the phase through jitter without banking idle time.
                     slot = due if now < due + 1 / fps else now
-                    picture, self.latest = self.latest, None
+                    picture = self.latest
+                    self.pending_picture = False
                 kind, data = self.encode(self.encoder, picture)
                 del picture
                 with self.credit:
@@ -545,6 +594,7 @@ class Media:
                 self.unsent = 0
             self.running = True
             self.offset = None
+            self.reconfigure_at = 0
             self.fps = fps
             self.start_fps = start_fps or fps
         self.first_video = True
@@ -607,6 +657,7 @@ class Media:
             with self.credit:
                 self.running = False
                 self.latest = None
+                self.pending_picture = False
                 self.credit.notify()
                 if self.encoder:
                     self.encoder.kill()

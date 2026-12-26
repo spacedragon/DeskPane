@@ -11,6 +11,27 @@ use deskpane_protocol::{
 };
 
 #[tokio::test]
+async fn rapid_caps_leave_room_for_input_and_follow_start() {
+    let (commands, rx) = mpsc::channel(2);
+    let (caps, changes) = watch::channel((0, None));
+    let (mut input, mut output) = tokio::io::duplex(64);
+    let writer = tokio::spawn(async move { write_commands(&mut output, rx, changes).await });
+    commands.try_send("start\n".into()).unwrap();
+    for i in 0..1000 {
+        caps.send_replace((7, Some(15 + i % 120)));
+    }
+    caps.send_replace((7, Some(120)));
+    commands.try_send("release\n".into()).unwrap();
+    let expected = b"start\nrelease\n[\"fps\",7,120]\n";
+    let mut bytes = vec![0; expected.len()];
+    tokio::time::timeout(Duration::from_secs(2), input.read_exact(&mut bytes))
+        .await.unwrap().unwrap();
+    assert_eq!(bytes, expected);
+    drop(commands);
+    writer.await.unwrap();
+}
+
+#[tokio::test]
 async fn startup_packet_classifies_failures_without_echoing_payloads() {
     fn frame(kind: u8, bytes: &[u8]) -> Vec<u8> {
         let mut data = vec![kind, 0, 0, 0, 0];

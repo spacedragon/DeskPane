@@ -6,6 +6,7 @@ import runpy
 import struct
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import threading
 import queue
 import time
@@ -417,6 +418,8 @@ def check(home):
         check_always(permissions, offer)
 
         check_video()
+        check_timing()
+        check_encoder_timeout()
     finally:
         loop.quit()
         thread.join(timeout=2)
@@ -437,11 +440,18 @@ def check_video():
         else:
             frames.put((generation, data))
 
-    def picture(number, generation=7, repeat=False):
+    def picture(number, generation=7, repeat=False, unknown=False, padding=0):
         row = b''.join(bytes([255 if number & (1 << i) else 0]) * 160 for i in range(8))
+        if unknown:
+            row = bytearray(row)
+            row[3::4] = bytes([padding]) * 320
+            row = bytes(row)
         buf = gst.Buffer.new_wrapped(row * 200)
         buf.pts = gst.CLOCK_TIME_NONE if repeat else number
         buf.offset = number
+        if unknown:
+            buf.offset = gst.BUFFER_OFFSET_NONE
+            buf.pts = gst.CLOCK_TIME_NONE
         media.offer(gst.Sample.new(buf, None, None, None), generation)
 
     def receive(generation=7):
@@ -502,7 +512,37 @@ def check_video():
             picture(21, generation=8)
             receive(8)
             assert reports[-1] == (8, 1, 60)
+            media.sent(8)
+            picture(22, 8, unknown=True)
+            receive(8)
+            media.sent(8)
+            picture(22, 8, unknown=True, padding=255)
+            assert reports[-1] == (8, 0, 60)
+            picture(23, 8, unknown=True)
+            assert reports[-1] == (8, 1, 60)
+            receive(8)
+            media.sent(8)
+            picture(23, 8, unknown=True)
+            assert reports[-1] == (8, 0, 60)
+            time.sleep(.05)
             assert frames.empty()
+
+            # A static restart uses the latest cap and the new source's
+            # initial picture. Revocation fences both the old and new input.
+            media.rate(8, 90)
+            media.last_start = 0
+            media.first_video = False
+            media.pending.acquire()
+            media.command(b'["idr"]')
+            assert media.fps == 90 and media.latest is None
+            picture(24, 8)
+            receive(8)
+            media.stop(b'V')
+            media.rate(8, 120)
+            picture(25, 8)
+            media.pending.acquire()
+            media.command(b'["idr"]')
+            assert not media.running and media.latest is None and frames.empty()
         finally:
             media.stop(b'V')
 
@@ -512,7 +552,81 @@ def check_video():
         input=b''.join(packets), timeout=5)
     ids = [sum(1 << i for i in range(8) if raw[start + 40 * i + 20] > 128)
            for start in range(0, len(raw), 320 * 200)]
-    assert ids == [1, 2, 10, 11, 19, 21], ids
+    assert ids == [1, 2, 10, 11, 19, 21, 22, 23, 24], ids
+
+
+def check_timing():
+    # Run the actual worker synchronously. No repaint after the burst can
+    # wake it, so the final picture must be released by its own deadline.
+    media = module['Media'](None, False)
+    media.running = True
+    media.generation = 7
+    media.fps = media.start_fps = 30
+    media.reconfigure_at = 0
+    clock = [10.]
+    sent = []
+    opened = []
+
+    def offer(n):
+        buf = SimpleNamespace(pts=n, offset=n)
+        media.offer(SimpleNamespace(get_buffer=lambda: buf), 7)
+
+    def wait(delay=None):
+        assert delay is not None and 0 < delay < .04
+        clock[0] += delay
+
+    def emit(kind, generation, n):
+        if kind == b'S':
+            return
+        sent.append((n, clock[0]))
+        media.sent(generation)
+        if n == 1:
+            clock[0] += .001
+            offer(2)
+            offer(3)
+        elif n == 3:
+            for fps in range(40, 121):
+                media.rate(7, fps)
+            offer(4)
+        elif n < 20:
+            offer(n + 1)
+        else:
+            media.running = False
+
+    media.emit = emit
+    media.open_encoder = lambda fps, matrix: opened.append(fps)
+    media.encode = lambda encoder, sample: (b'V', sample.get_buffer().offset)
+    offer(1)
+    with patch.object(module['time'], 'monotonic', side_effect=lambda: clock[0]), \
+            patch.object(media.credit, 'wait', wait):
+        media.encode_loop(7, 'bt709')
+    assert not media.failed and opened == [30, 120], opened
+    assert [n for n, _ in sent] == [1, *range(3, 21)]
+    for index, (_, at) in enumerate(sent[1:]):
+        assert abs(at - (10 + 1 / 30 + index / 120)) < 1e-7, sent
+
+
+def check_encoder_timeout():
+    read = module['read_packet']
+    with subprocess.Popen(['/usr/bin/python3', '-c', 'import time; time.sleep(5)'],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as encoder:
+        try:
+            with patch.dict(read.__globals__, PACKET_TIMEOUT=.05):
+                for header in (b'', b'0,0,0,1,7,0\n'):
+                    # Missing first header and a later truncated payload.
+                    with tempfile.TemporaryFile() as meta:
+                        if header:
+                            meta.write(header)
+                            meta.seek(0)
+                        pipes = SimpleNamespace(stderr=meta if header else encoder.stderr,
+                                                stdout=encoder.stdout)
+                        try:
+                            read(pipes)
+                        except TimeoutError:
+                            continue
+                        raise AssertionError('missing deadline')
+        finally:
+            encoder.kill()
 
 
 if __name__ == '__main__':
