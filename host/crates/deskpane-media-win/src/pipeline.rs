@@ -10,8 +10,8 @@ use crate::{ColorMatrix, EncodedVideoFrame, EncoderTier};
 mod budget;
 mod cadence;
 mod pacing;
-#[cfg(any(windows, test))]
-mod scale;
+#[cfg(any(windows, target_os = "linux", test))]
+pub mod scale;
 pub mod quality;
 pub use budget::Budget as EncodeBudget;
 pub use cadence::{programmed_bps, rates, Cadence, Sampler, MAX_FPS, MIN_FPS};
@@ -90,6 +90,7 @@ pub struct StreamPipelineConfig {
     pub chroma_444: bool,
     /// Both peers can preserve native desktop geometry during a coding size change.
     pub adaptive_encoding: bool,
+    pub adaptive_encoding_steps: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

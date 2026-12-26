@@ -434,6 +434,7 @@ def check(home):
         check_fallback()
         check_i420()
         check_slow_native()
+        check_coding_switch()
         check_encoder_timeout()
     finally:
         loop.quit()
@@ -490,7 +491,7 @@ def check_video():
             picture(1)
             receive()
             sps = packets[0].index(b'\x00\x00\x01\x67')
-            assert packets[0][sps + 6] == 52
+            assert packets[0][sps + 6] == 40
             media.rate(7, 30)
             picture(2)
             receive()
@@ -578,6 +579,25 @@ def check_video():
         ids = [sum(1 << i for i in range(8) if raw[start + y * 320 + 40 * i + 20] > 128)
                for start in range(0, len(raw), 320 * 200)]
         assert ids == [1, 2, 10, 11, 19, 21, 22, 23, 24], ids
+
+
+    # FFmpeg never exceeds 1280x800. Cross a level boundary inside
+    # the cap debounce interval and inspect the actual replacement IDR.
+    media.set_size((1280, 800))
+    with patch.object(media, 'play'):
+        try:
+            media.video(9, 60, 'bt709')
+            for cap, level in [(60, 40), (120, 42)]:
+                media.rate(9, cap)
+                buf = gst.Buffer.new_wrapped(bytes(1280 * 800 * 4))
+                buf.offset = cap
+                media.offer(gst.Sample.new(buf, None, None, None), 9)
+                receive(9)
+                sps = packets[-1].index(b'\x00\x00\x01\x67')
+                assert packets[-1][sps + 6] == level
+                assert b'\x00\x00\x01\x65' in packets[-1]
+        finally:
+            media.stop(b'V')
 
 
 def check_resize():
@@ -744,6 +764,62 @@ def check_congestion():
         media.encode_loop(7, 'bt709')
     assert not media.failed and opened == [60]
     assert frames == list(range(59, 1200, 60))
+
+
+def check_coding_switch():
+    # No portal calls leave this mock. A coded resize never calls video()
+    # or changes the input coordinate space, even during the trial.
+    events = []
+    portal = SimpleNamespace(node=42, size=(2560, 1440), canvas_only=False,
+                             notify=lambda op, args: events.append((op, args)),
+                             pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
+    media = module['Media'](portal, False)
+    media.emit = lambda *args: None
+    media.try_native = 'vaapi'
+
+    def send(*args):
+        media.pending.acquire()
+        media.command(json.dumps(args))
+        assert not media.failed
+
+    def click():
+        send('move', 1280, 720)
+        send('button', 272, 1)
+        send('button', 272, 0)
+
+    class Trial:
+        def __init__(self, backend, coded=None):
+            self.coded = coded
+
+        def encode(self, picture, fps, bps, matrix, key):
+            assert key and fps == 120
+            click()
+            return b'K', b'key'
+
+        def close(self):
+            pass
+
+        def kill(self):
+            pass
+
+    with patch.object(media, 'play'), patch.dict(media.encode_loop.__globals__, Native=Trial):
+        try:
+            send('video', 7, 120, 'bt709')
+            send('presented', 7, 0, 1)
+            media.encoder = Trial('vaapi')
+            media.mode = (2560, 1440, None)
+            click()
+            for target in [(1920, 1080), (1280, 720), (2560, 1440)]:
+                assert media.replace_encoder(target, None, 120, 16_000_000, 'bt709') == (b'Z', b'key')
+                click()
+            previous = media.encoder
+            with patch.object(Trial, 'encode', side_effect=TimeoutError):
+                assert media.replace_encoder((1920, 1080), None, 120, 16_000_000, 'bt709') is None
+            assert media.trial is None and media.encoder is previous and media.key
+            assert media.open_id == 1 and not media.awaiting_display
+            assert events == [('move', [1280, 720]), ('button', [272, 1]), ('button', [272, 0])] * 7
+        finally:
+            media.stop(b'V')
 
 
 def check_slow_native():

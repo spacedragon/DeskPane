@@ -27,6 +27,7 @@ mod encode_load;
 pub mod clipboard;
 pub(crate) mod image;
 mod resume;
+mod scale;
 mod system;
 #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
 pub(crate) mod vaapi;
@@ -62,6 +63,11 @@ struct Routes {
     awaiting_display: Option<(u32, u32)>,
     software_size: Option<(u32, u32)>,
     native_size: Option<(u32, u32)>,
+    coded_size: Option<(u32, u32)>,
+    adaptive: bool,
+    steps: bool,
+    open_id: u32,
+    scale: Option<scale::Scale>,
     requested_bps: u32,
     encode_load: encode_load::EncodeLoad,
     timing: Option<(u32, u32, u32)>,
@@ -649,13 +655,33 @@ impl Routes {
                         if updates != 0 {
                             self.encode_load.arrival(Instant::now());
                         }
-                        let bps = sink.portal_updates(updates, fps);
+                        let path = sink.portal_updates(updates, fps);
+                        let now = Instant::now();
+                        let (bps, resize) = self.scale.as_mut().map_or((path, None), |controller|
+                            controller.poll(now, path, fps, updates != 0));
                         if self.native_size.is_some() && self.requested_bps != bps {
                             let line = format!("{}\n", json!(["bps", generation, bps]));
                             if self.feedback.as_ref().is_some_and(|tx| tx.try_send(line).is_ok()) {
                                 self.requested_bps = bps;
                             }
                         }
+                        if let Some((w, h)) = resize {
+                            let line = format!("{}\n", json!(["scale", generation, self.open_id, w, h]));
+                            if !self.feedback.as_ref().is_some_and(|tx| tx.try_send(line).is_ok()) {
+                                if let Some(controller) = self.scale.as_mut() {
+                                    controller.failed(now);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b'F' if bytes.len() == 4 => {
+                if self.video.as_ref().is_some_and(|(id, _)| *id == generation)
+                    && self.open_id == u32::from_be_bytes(bytes[..].try_into().unwrap())
+                {
+                    if let Some(controller) = self.scale.as_mut() {
+                        controller.failed(Instant::now());
                     }
                 }
             }
@@ -688,7 +714,10 @@ impl Routes {
                         self.layout_pending = false;
                         self.unmapped = bytes[20] == 0;
                         self.awaiting_display = (bytes[21] != 0).then_some((layout, open_id));
+                        self.open_id = open_id;
                         self.native_size = None;
+                        self.coded_size = None;
+                        self.scale = None;
                         self.software_size = Some((width, height));
                         // Fence outstanding writes after the old worker joined.
                         sink.portal_boundary();
@@ -699,7 +728,7 @@ impl Routes {
                     }
                 }
             }
-            b'I' | b'V' | b'K' | b'O' => {
+            b'I' | b'V' | b'K' | b'O' | b'Z' => {
                 let Some((id, sink)) = &self.video else {
                     return;
                 };
@@ -707,7 +736,19 @@ impl Routes {
                     return;
                 }
                 let mut bytes = bytes;
-                if matches!(kind, b'K' | b'O') {
+                if kind == b'Z' {
+                    let Some((header, payload)) = bytes.split_at_checked(16) else { return };
+                    let width = u32::from_be_bytes(header[..4].try_into().unwrap());
+                    let height = u32::from_be_bytes(header[4..8].try_into().unwrap());
+                    let size = (width, height);
+                    if payload.is_empty() || !self.scale.as_mut().is_some_and(|controller|
+                        controller.applied(Instant::now(), size)) {
+                        return;
+                    }
+                    bytes.drain(..16);
+                    self.coded_size = Some(size);
+                    sink.portal_coding_boundary();
+                } else if matches!(kind, b'K' | b'O') {
                     // A new helper session always starts with an independently
                     // decodable packet. Never advertise an untested format.
                     let Some((header, payload)) = bytes.split_at_checked(16) else {
@@ -726,21 +767,30 @@ impl Routes {
                         sink.portal_boundary();
                     }
                     self.native_size = Some((width, height));
+                    self.coded_size = None;
+                    let tier = if kind == b'O' { EncoderTier::OpenH264 } else { EncoderTier::Vaapi };
+                    self.scale = scale::Scale::new(self.adaptive, self.steps, tier,
+                        (width, height), fps, bps, Instant::now());
                     self.requested_bps = bps;
                     self.pending_video = Some(StreamPipelineEvent::Started {
                         stream_id: self.video_id, codec: VideoCodec::H264,
-                        tier: if kind == b'O' { EncoderTier::OpenH264 } else { EncoderTier::Vaapi },
+                        tier,
                         width, height, fps,
                     });
                 }
-                let size = self.native_size.or(self.software_size).unwrap_or(size);
+                let size = self.coded_size.or(self.native_size).or(self.software_size).unwrap_or(size);
                 if let Some(started) = self.pending_video.take() {
                     sink.push(started);
                 }
                 let (fps, us, convert) = self.timing.take().unwrap_or_default();
                 let encode_us = u64::from(us);
                 let convert_us = u64::from(convert);
-                if self.encode_load.record(Instant::now(), fps, encode_us + convert_us, kind != b'V') {
+                let now = Instant::now();
+                let slow = self.encode_load.record(now, fps, encode_us, convert_us, kind != b'V');
+                if let Some(controller) = self.scale.as_mut() {
+                    controller.output(now, bytes.len(), kind != b'V', slow);
+                }
+                if slow {
                     tracing::trace!(fps, encode_us, "sustained portal encoder overload");
                 }
                 sink.push(StreamPipelineEvent::Capture {
@@ -854,6 +904,10 @@ impl VideoStreamProvider for Portal {
         let bps = sink.portal_start_bps(self.logical, fps);
         self.send(json!(["video", id, fps, matrix, config.max_fps, bps]))?;
         routes.video_id = config.stream_id;
+        routes.adaptive = config.adaptive_encoding;
+        routes.steps = config.adaptive_encoding_steps;
+        routes.scale = None;
+        routes.coded_size = None;
         routes.native_size = None;
         routes.layout_pending = false;
         let size = routes.software_size.unwrap_or(self.size);

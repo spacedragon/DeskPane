@@ -96,7 +96,7 @@ impl Rig {
             true,
             self.tx.clone(),
             status_tx,
-            (true, false, false),
+            (true, false, false, false),
         )
         .unwrap();
         let sink = provider.0.lock().unwrap().take().unwrap();
@@ -946,4 +946,28 @@ async fn portal_format_switch_fences_old_video_and_keeps_the_rate_controller() {
     assert!(!live.sink.portal_presented());
     live.ack(&next_key);
     assert!(live.sink.portal_presented());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn coding_boundary_keeps_confirmed_input_and_desktop_geometry() {
+    let rig = Rig::new().await;
+    let live = rig.start();
+    live.push(true, KEY);
+    let (first, _) = next(&rig.rx).await.unwrap();
+    live.ack(&first);
+    let token = live.video.gate.lock().unwrap().input_epoch;
+    assert!(token.is_some());
+    live.sink.portal_coding_boundary();
+    {
+        let g = live.video.gate.lock().unwrap();
+        assert!(g.accepts_input(token, true));
+        let status = g.format.as_ref().unwrap();
+        assert_eq!((status.width, status.height), (Some(1280), Some(800)));
+    }
+    live.push(true, KEY);
+    let (new, _) = next(&rig.rx).await.unwrap();
+    assert!(new.is_idr());
+    assert_ne!(first.video_epoch(), new.video_epoch());
+    assert!(live.video.gate.lock().unwrap().accepts_input(token, true));
 }

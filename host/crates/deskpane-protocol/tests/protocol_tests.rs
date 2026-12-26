@@ -523,9 +523,15 @@ fn limit_negotiation_and_validation() {
             && !legacy.contains("adaptive_encoding")
     );
     assert!(!serde_json::from_str::<Capabilities>(&legacy).unwrap().adaptive_encoding);
-    let adaptive = Capabilities { adaptive_encoding: true, ..Default::default() };
+    assert!(!legacy.contains("adaptive_encoding_steps"));
+    let adaptive = Capabilities { adaptive_encoding: true, adaptive_encoding_steps: true, ..Default::default() };
     let json = serde_json::to_string(&adaptive).unwrap();
-    assert!(serde_json::from_str::<Capabilities>(&json).unwrap().adaptive_encoding);
+    let current = serde_json::from_str::<Capabilities>(&json).unwrap();
+    assert!(current.adaptive_encoding && current.adaptive_encoding_steps);
+    use deskpane_protocol::messages::coding_step;
+    assert_eq!(coding_step((3840, 2160), 1440), Some((2560, 1440)));
+    assert_eq!(coding_step((1440, 2560), 1080), Some((1080, 1920)));
+    assert_eq!(coding_step((1280, 800), 1080), None);
     assert!(!serde_json::from_str::<Capabilities>(&legacy).unwrap().video_policy);
     for game in [true, false] {
         for max_mbps in [None, Some(2), Some(45), Some(0), Some(1), Some(46), Some(240), Some(u16::MAX)] {

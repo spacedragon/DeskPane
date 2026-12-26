@@ -40,6 +40,7 @@ pub(super) struct Encoder {
     timestamp_us: i64,
     fps: u32,
     actual: f32,
+    level: u8,
 }
 
 impl Encoder {
@@ -73,6 +74,7 @@ impl Encoder {
             timestamp_us: 0,
             fps: 0,
             actual: 0.0,
+            level: first.level(),
         };
         encoder.initialize(first)?;
         Some(encoder)
@@ -115,9 +117,8 @@ impl Encoder {
         layer.fFrameRate = config.fMaxFrameRate;
         layer.iSpatialBitrate = config.iTargetBitrate;
         layer.uiProfileIdc = PRO_HIGH;
-        // Request::parse enforces the High 5.2 picture and MB/s limits on
-        // every cap change. Auto level only sees the library's 60 Hz clock.
-        layer.uiLevelIdc = LEVEL_5_2;
+        // Auto level only sees the library's 60 Hz clock.
+        layer.uiLevelIdc = self.level.into();
         layer.sSliceArgument.uiSliceMode = if count == 1 {
             SM_SINGLE_SLICE
         } else {
@@ -181,7 +182,11 @@ impl Encoder {
         index: u32,
         changed: bool,
     ) -> Option<Vec<u8>> {
-        if changed {
+        if r.level() > self.level {
+            // Sequence starts an IDR on upgrade. Reinitialize the software
+            // encoder so it cannot reuse an SPS from a lower cap.
+            *self = Self::open(r)?;
+        } else if changed {
             self.rate(r)?;
         }
         if index == 0 && self.timestamp_us != 0 {
@@ -283,11 +288,22 @@ mod tests {
             return;
         };
         let pixels = File::open("/dev/zero").unwrap();
-        for initial in [30, 120] {
-            let mut r = Request::parse([1920, 1080, 0, 0, initial, 16_000_000, 1, 1]).unwrap();
+        for (w, h, initial, level) in [
+            (1280, 800, 60, 40),
+            (1920, 1080, 30, 40),
+            (1920, 1080, 60, 42),
+            (1920, 1080, 120, 51),
+            (2560, 1440, 60, 51),
+            (2560, 1440, 120, 52),
+            (3840, 2160, 60, 52),
+        ] {
+            let mut r = Request::parse([w, h, 0, 0, initial, 16_000_000, 1, 1]).unwrap();
             let mut encoder = Encoder::open(r).unwrap();
             for changed in [false, true] {
                 if changed {
+                    if w != 1920 {
+                        break;
+                    }
                     r.fps = 120;
                 }
                 let bytes = encoder.encode(&pixels, r, 0, changed).unwrap();
@@ -295,7 +311,7 @@ mod tests {
                     .windows(7)
                     .find(|n| n[..4] == [0, 0, 1, 0x67])
                     .unwrap();
-                assert_eq!((sps[4], sps[6]), (100, 52));
+                assert_eq!((sps[4], sps[6]), (100, if changed { 51 } else { level }));
             }
         }
     }

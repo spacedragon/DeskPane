@@ -217,6 +217,7 @@ pub(super) struct Stream {
     pub desktop_input: bool,
     pub hevc_recovery: bool,
     pub adaptive_encoding: bool,
+    pub adaptive_encoding_steps: bool,
     pub desktop_size: Option<(u32, u32)>,
     pub holding: bool,
     pub stats: crate::model::stats_overlay::StatsSnapshot,
@@ -268,6 +269,7 @@ impl Default for Stream {
             desktop_input: false,
             hevc_recovery: false,
             adaptive_encoding: false,
+            adaptive_encoding_steps: false,
             desktop_size: None,
             holding: false,
             stats: Default::default(),
@@ -312,6 +314,7 @@ impl Stream {
             desktop_input: self.desktop_input,
             hevc_recovery: self.hevc_recovery,
             adaptive_encoding: self.adaptive_encoding,
+            adaptive_encoding_steps: self.adaptive_encoding_steps,
             visibility: Visibility {
                 hidden: self.visibility.hidden,
                 stopping: false,
@@ -418,12 +421,15 @@ impl Stream {
         }
     }
 
-    /// Only a negotiated, exact half-size frame shares the desktop's
+    /// Only a negotiated, exact coding size shares the desktop's
     /// geometry. Never stretch an unrelated frame during a display change.
     pub fn display_size(&self, decoded: (u32, u32)) -> (u32, u32) {
         self.desktop_size.filter(|&(w, h)| {
-            self.adaptive_encoding && decoded.0.checked_mul(2) == Some(w)
-                && decoded.1.checked_mul(2) == Some(h)
+            let half = decoded.0.checked_mul(2) == Some(w) && decoded.1.checked_mul(2) == Some(h);
+            self.adaptive_encoding && (half || self.adaptive_encoding_steps
+                && [1080, 1440].into_iter().any(|short| {
+                    deskpane_protocol::messages::coding_step((w, h), short) == Some(decoded)
+                }))
         }).unwrap_or(decoded)
     }
 
@@ -1589,6 +1595,9 @@ mod tests {
         stream.adaptive_encoding = true;
         assert_eq!(stream.display_size((1920, 1080)), (3840, 2160));
         assert_eq!(stream.display_size((2560, 1440)), (2560, 1440));
+        stream.adaptive_encoding_steps = true;
+        assert_eq!(stream.display_size((2560, 1440)), (3840, 2160));
+        assert_eq!(stream.display_size((2558, 1440)), (2558, 1440));
         stream.clear_source();
         assert_eq!(stream.display_size((1920, 1080)), (1920, 1080));
     }
@@ -1601,10 +1610,11 @@ mod tests {
         let stream = Stream {
             desktop_size: Some((3840, 2160)),
             adaptive_encoding: true,
+            adaptive_encoding_steps: true,
             ..Default::default()
         };
         let canvas = SizeF { width: 1440., height: 900. };
-        for decoded in [(1920, 1080), (3840, 2160)] {
+        for decoded in [(1920, 1080), (2560, 1440), (3840, 2160)] {
             let (w, h) = stream.display_size(decoded);
             for (mode, expected) in [
                 (ScaleMode::Original1to1, RectF { x: -1200., y: -630., width: 3840., height: 2160. }),
