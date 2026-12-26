@@ -756,9 +756,9 @@ message!(chroma_reason_client_unsupported,
     "当前设备不支持 HEVC 4:4:4 硬件解码",
     "目前裝置不支援 HEVC 4:4:4 硬體解碼");
 message!(chroma_reason_host_unsupported,
-    "Host does not support HEVC 4:4:4 (older version or GPU)",
-    "远端不支持 HEVC 4:4:4（旧版本或显卡不支持）",
-    "遠端不支援 HEVC 4:4:4（舊版本或顯示卡不支援）");
+    "Host version or GPU lacks HEVC 4:4:4",
+    "远端版本或显卡不支持 HEVC 4:4:4",
+    "遠端版本或顯示卡不支援 HEVC 4:4:4");
 message!(chroma_reason_decode_fallback,
     "Decoder fell back to 4:2:0",
     "解码器已回退到 4:2:0",
