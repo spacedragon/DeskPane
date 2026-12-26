@@ -223,6 +223,24 @@ impl Link {
             .update(&mut self.app, |ctrl, cx| ctrl.handle_host_event(event, cx));
     }
 
+    // Take what arrived while the Host changed its permissions. As in the
+    // application, the controller learns of the new permission from these.
+    fn settle(&mut self, check: impl Fn(&Event)) {
+        sleep(Duration::from_millis(200));
+        while let Ok(event) = self.events.try_recv() {
+            check(&event);
+            if matches!(
+                event,
+                Event::ClipboardPolicyChanged(_)
+                    | Event::ClipboardImageAck(..)
+                    | Event::ClipboardImageFailed(..)
+                    | Event::FileClipboardState(..)
+            ) {
+                self.dispatch(event);
+            }
+        }
+    }
+
     fn receive(&mut self, accept: impl Fn(&Event) -> bool) -> Event {
         let event = self.next(accept);
         self.dispatch(event.clone());
@@ -736,10 +754,8 @@ fn isolated_quic_png() {
     link.host.check(&format!("png {}", seed.wrapping_add(3)));
     link.host.check("unlock");
     wait(&mut link, &granted);
-    sleep(Duration::from_millis(200));
-    while let Ok(event) = link.events.try_recv() {
-        assert!(!matches!(event, Event::ClipboardImageOffer(..)));
-    }
+    link.settle(|event| assert!(!matches!(event, Event::ClipboardImageOffer(..))));
+    assert!(link.authorized());
     upload(&mut link, seed.wrapping_add(4), false);
     println!("CHECK locked_no_replay=true regrant_fresh=true");
     // Stop after a real prefix has crossed the stream. The client and
@@ -767,13 +783,13 @@ fn isolated_quic_png() {
     link.host.check(&format!("png {private}"));
     link.host.check("restore");
     wait(&mut link, &granted);
-    sleep(Duration::from_millis(200));
-    while let Ok(event) = link.events.try_recv() {
+    link.settle(|event| {
         assert!(!matches!(event, Event::ClipboardImageOffer(..)));
         assert!(
-            !matches!(event,Event::ClipboardImageAck(_,ref a) if a.update_id==old && a.stage==Applied)
+            !matches!(event, Event::ClipboardImageAck(_, a) if a.update_id == old && a.stage == Applied)
         );
-    }
+    });
+    assert!(link.authorized());
     // Reading through another native connection confirms the private
     // selection survived a partially transmitted upload.
     link.host.check(&format!("verify {private}"));

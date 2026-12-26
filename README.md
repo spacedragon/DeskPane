@@ -10,7 +10,8 @@ First release (**v1 MVP**) targets **Windows Host (Rust)** + **macOS Client (Swi
 - [Glossary](CONTEXT.md) and architecture decisions — [graphical input control](docs/adr/0001-concurrent-host-sessions.md), [one connection per session](docs/adr/0002-connection-per-session.md)
 - [Windows unified client](docs/windows-client.md) — One application controls other devices and manages control of this computer: run modes, privilege boundaries, building and verification
 - [Releasing](docs/releasing.md) — Cut a release candidate or a final release
-- [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: permission, usage, reconnecting and security boundaries
+- [What pairing allows](docs/pairing.md) — A paired device can view and control the computer, including its files and terminal
+- [Independent terminal](docs/terminal.md) — Open the command line of a paired Windows computer from the Mac: usage, reconnecting and security boundaries
 - `protocol/` — Versioned v1 wire protocol specification (`schema.md`) and shared cross-language golden test vectors (`test-vectors/v1-messages.json`)
 - `host/` — Rust workspace:
   - `crates/deskpane-protocol` — Wire messages, 4-byte length-prefixed framing, multi-monitor virtual desktop coordinate mapping, bounded prioritized outbound queue
@@ -73,7 +74,7 @@ cargo check --target x86_64-pc-windows-msvc
 
 Run `./deskpane` on a desktop or `./deskpane --host capabilities` without one. The packaged `deskpane-host` link selects the same Host CLI. See the [Linux client guide](docs/linux-client.md) for Wayland, X11, video, audio and input.
 
-The Linux Host runs as an ordinary user and supports headless independent terminals with per-device grants, pairing, TLS, iroh, discovery and reconnect. Experimental KDE Wayland sharing requires a locally selected paired iroh device and portal consent. Audio and input are separate opt-ins. Only synthetic media and a private test portal have been verified. See [Linux Host](docs/linux-host.md) for the build, loopback tests, and SteamOS Desktop Mode limits.
+The Linux Host runs as an ordinary user and supports headless independent terminals, pairing, TLS, iroh, discovery and reconnect. Experimental KDE Wayland sharing requires a locally selected paired iroh device and portal consent. Audio and input are separate opt-ins. Only synthetic media and a private test portal have been verified. See [Linux Host](docs/linux-host.md) for the build, loopback tests, and SteamOS Desktop Mode limits.
 
 ```bash
 cd host
@@ -89,7 +90,7 @@ cargo run -p deskpane-host -- serve --listen 0.0.0.0:39450 --open-pairing
 ```
 
 Interactive console commands while serving:
-`ticket` | `pair` | `approve` | `deny` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `terminal allow|deny <id>` | `quit`
+`ticket` | `pair` | `approve` | `deny` | `displays` | `select <id>` | `control on|off` | `devices` | `revoke <id>` | `quit`
 
 #### GPUI pairing over iroh or TLS
 

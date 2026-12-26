@@ -109,7 +109,7 @@
 
 #### Clipboard permission and updates
 
-- Desktop clients request live Host permission with `capabilities.clipboard_policy = 0` in `hello`. When negotiated, `welcome` returns this optional u64 with zero for blocked or a positive generation for allowed. The Host switch applies to all devices. The existing `clipboard_enabled` reports effective sync and can be false even when this device prefers sync on.
+- Desktop clients request live Host permission with `capabilities.clipboard_policy = 0` in `hello`. When negotiated, `welcome` returns this optional u64 with zero for blocked or a positive generation for allowed. Current Hosts always allow it. The switch of earlier Hosts applies to all devices. The existing `clipboard_enabled` reports effective sync and can be false even when this device prefers sync on.
 - Only peers that negotiated this field exchange `clipboard_policy` messages with `{ generation }`. The Host changes the generation on withdrawal, including a close and reopen observed together. The client discards queued copies, ends previous grants and echoes the generation on the same ordered stream before new copies. The Host rejects old echoes and accepts text after reopening only once it has the matching echo. A new grant starts with the current clipboard as its baseline. The generation never authorizes file or image metadata by itself.
 - A withdrawal takes effect at the client when its transport processes the notification. Bytes already sent cannot be recalled. An older Host cannot notify clients. An older client may keep sending after withdrawal. The updated Host suppresses text support for a blocked legacy connection and requires legacy peers to reconnect after withdrawal to resume text sync.
 - `clipboard_toggle`: Client notifies Host of per-device clipboard sync enable/disable.
@@ -152,7 +152,7 @@ Each terminal uses its own connection. It carries no media, does not count as a 
 
 Rules:
 
-- The Host checks the saved device token, the per-device terminal permission and the remote control switch on every `hello`, including resumes. It checks them again while connected when any of them changes, and ends the shell if one is withdrawn.
+- The Host checks the saved device token, the per-device terminal permission and the remote control switch on every `hello`, including resumes. Current Hosts give the terminal permission to every paired device, see [What Pairing Allows](../docs/pairing.md). Earlier ones can withhold it. It checks them again while connected when any of them changes, and ends the shell if one is withdrawn.
 - A shell belongs to the `client_id` that opened it. Resuming from another device reports `terminal_session_not_found`.
 - A shell has one connection. Resuming it replaces the previous one, which receives `terminal_closed`.
 - Input is written only while its connection owns the shell. Clients do not queue input while offline or send it again.
@@ -276,7 +276,7 @@ Both `file_transfer` and `file_clipboard` are optional capabilities in `Capabili
 
 - **Independent File Transfer Session**: Uses its own authenticated connection (`hello.session = { "kind": "file_transfer", "root_hint": optional string }`) and never occupies the desktop control slot or requires video/audio streams.
   - `welcome.file_transfer`: `{ "session_id", "default_dir", "max_chunk_bytes", "max_concurrent_transfers", "supports_resume", "platform_separator" }`. Older Hosts omit `welcome.file_transfer` or respond with `session_busy`; clients treat both as unsupported and disconnect cleanly.
-  - **Permissions**: Paired devices default to `file_transfer_enabled = false`. The Host checks the device token, per-device file transfer permission, and remote control switch on open and whenever policy changes. Revocation immediately aborts active sessions and clears file clipboard offers.
+  - **Permissions**: Current Hosts set `file_transfer_enabled = true` for every paired device. Earlier ones default to `false`. The Host checks the device token, per-device file transfer permission, and remote control switch on open and whenever policy changes. Revocation immediately aborts active sessions and clears file clipboard offers.
   - **Directory browsing**: `file_transfer_list_dir` / `file_transfer_dir_listing`, `file_transfer_mkdir` / `file_transfer_mkdir_result`.
   - **Bidirectional transfer**: `file_transfer_start` (`direction`: `upload` | `download`, `conflict_policy`: `ask` [default] | `keep_both` | `skip` | `overwrite`, optional `resume_token`), `file_transfer_manifest`, `file_transfer_accept` (`action`: `write` | `resume` | `rename` | `skip` | `conflict_pending`, optional `resume_offset` + `resume_prefix_sha256`), `file_transfer_conflict_resolve`, `file_transfer_chunk` (bounded to `<= 48 KiB` raw bytes, with `chunk_sha256` and `file_sha256` on `eof`), `file_transfer_ack`, `file_transfer_cancel`, `file_transfer_complete`.
   - **Safety**: Relative paths use forward slashes, preserve full UTF-8 (including CJK/Chinese paths), and reject `..`, `.`, drive prefixes, control chars, and Windows reserved names. Symbolic links are never followed or overwritten. Destinations are never overwritten automatically unless explicitly resolved with `overwrite`.

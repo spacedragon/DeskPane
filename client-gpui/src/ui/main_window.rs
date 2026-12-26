@@ -621,7 +621,6 @@ impl MainWindowView {
                             selected_id == Some(host.host_id.as_str()),
                             cx,
                             Self::select_device,
-                            Self::request_unpair,
                         )
                     }))
                     .children(self.render_nearby(&query, cx)),
@@ -854,6 +853,7 @@ impl MainWindowView {
                     .child(
                         div()
                             .h(px(22.0))
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .rounded(px(11.0))
                             .bg(rgb(status_bg))
@@ -1875,8 +1875,8 @@ impl MainWindowView {
                                         .gap(px(16.))
                                         .child(div().w(px(100.)).child(tr::sync_clipboard()))
                                         .child(setting_hint(
-                                            if ctrl.is_host_connected_for(&host.host_id) && !ctrl.desktop_access.clipboard {
-                                                tr::no_clipboard()
+                                            if let Some(problem) = preferences::clipboard_problem(ctrl, host) {
+                                                problem
                                             } else if ctrl.is_host_connected_for(&host.host_id) {
                                                 tr::sync_text()
                                             } else {
@@ -2056,6 +2056,13 @@ impl MainWindowView {
                                             })),
                                     ),
                             )
+                            .children(ctrl.selected_host().and_then(|host| {
+                                preferences::gamepad_row(&self.controller, host, Surface::Settings, cx)
+                            }).map(|row| {
+                                row.py(px(12.0))
+                                    .border_t_1()
+                                    .border_color(rgb(tokens::BORDER_SUBTLE))
+                            }))
                             .child(
                                 div()
                                     .py(px(12.0))

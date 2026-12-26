@@ -2,13 +2,15 @@ Update both devices to get every change in this release.
 
 ## Before you update
 
+- **Pairing now covers everything.** A paired device can view and control this computer, including its files and terminal. The separate switches for terminal, files, gamepad and clipboard on the Host are gone, also for devices you paired earlier. Unpair devices that should not have this access. See [what pairing allows](https://github.com/spacedragon/DeskPane/blob/main/docs/pairing.md).
+- **Remote access is on by default.** DeskPane now accepts paired devices as soon as it runs. If you turned remote access off before, it stays off. Windows may ask once whether DeskPane may use the network.
 - **Performance stats.** If you had them on, they now appear as **Normal** at **Bottom Right**. Choose **Detailed** in the control center to see all values again.
-- **Clipboard sync now includes images.** The existing switch covers text and images. On a Linux Host, so does `--share-clipboard`.
+- **Clipboard sync now includes images.** The client’s **Clipboard sync** switch covers text and images. On a Linux Host, so does `--share-clipboard`.
 - **Closing the window on Linux.** Where the new tray icon is available, closing the main window keeps DeskPane running. Choose **Quit DeskPane** in the tray menu to end it.
 
 ## Copy text and images between computers
 
-Copy on one computer and paste on the other, in both directions. Turn on **Clipboard sync** for the Host and take control. The Host must allow clipboard sync too.
+Copy on one computer and paste on the other, in both directions. On the client, turn on **Clipboard sync** for the paired device and take control. The Windows Host has no separate clipboard switch.
 
 **The installed Windows service now syncs images too.** Update the service on the Host and keep its tray icon running. A user must be signed in and the screen unlocked. A service from rc.5 or earlier still syncs text only.
 
@@ -28,7 +30,7 @@ Mac and Windows clients support text and images. Linux clients support text and 
 
 ## Drop files from Finder
 
-On a Mac, you can now drag files and folders from Finder to a Host. The Host must grant file access with **Allow files**.
+On a Mac, you can now drag files and folders from Finder to a Host. The device must be paired with the Host.
 
 - **On the remote desktop.** The file transfer window opens. Choose a remote folder and click **Save here**. Nothing is sent before that, because DeskPane cannot tell which remote folder is under the pointer.
 - **In the file transfer window.** Drop on a folder in the remote list to send files there, or elsewhere in the list to use the open folder.
@@ -58,7 +60,7 @@ The slider appears only if the Host has this update too.
 
 ## Manage saved devices
 
-- **Remove a device that is offline.** Every saved device in the sidebar now has its own **Unpair** button. It also works when the device is offline or its status is unknown.
+- **Remove a device that is offline.** Select any saved device and choose **Unpair…** from the **…** menu next to the device title. It works even when the device is not found, a connection failed, or its status is unknown.
 - **What is removed.** Unpairing deletes the pairing and all settings for that device from this computer. It does not change the Host, where you can remove this computer separately.
 - **Safer removal.** Devices with the same name are numbered. If the change cannot be saved, DeskPane tells you and leaves your sessions open.
 
@@ -68,7 +70,7 @@ On desktops that support it, such as KDE Plasma, DeskPane now shows a tray icon 
 
 ## Known limitations
 
-- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Images in service mode passed tests with a separate tray process on a private clipboard, but not yet with the installed service, a real lock screen or a switch between users. Tests on a single Windows computer passed, but did not cover the final change to the sync switch. On Linux we tested only with virtual desktops and simulated permissions.
+- **Clipboard.** We have not yet tested copying and pasting between two physical computers, or sync through an installed Windows service. Images in service mode passed tests with a separate tray process on a private clipboard, but not yet with the installed service, a real lock screen or a switch between users. Earlier single-PC tests on Windows did not cover the current clipboard controls. On Linux we tested only with virtual desktops and simulated permissions.
 - **Older copies can be sent.** Some apps supply copied text only when they exit. If that happens after you turn sync back on, text copied while it was off can reach the other computer.
 - **Updating.** We have not yet tried the in-app update from rc.4 to rc.5, or upgrading an installed Windows service and rolling it back on a physical PC.
 - **AMD Hosts.** We tested one graphics card. A 120-second 4K60 stream averaged 59.6 fps, with no gap longer than 69 ms. We have not found the cause of two earlier pauses of about 0.5 and 1.7 seconds, so pauses can still occur.

@@ -737,7 +737,14 @@ impl HostRuntime {
     /// Returns whether the device was paired. After an error the device stays
     /// locked out of this Host, and calling this again retries the save.
     pub async fn revoke_client(&self, client_id: &str) -> Result<bool, String> {
-        let mut st = self.state.lock().await;
+        self.revoke_locked(client_id, self.state.lock().await)
+    }
+
+    pub(crate) fn revoke_locked(
+        &self,
+        client_id: &str,
+        mut st: tokio::sync::MutexGuard<'_, HostState>,
+    ) -> Result<bool, String> {
         // The device may have been paired again by another process.
         let refreshed = self.refresh_state(&mut st);
         let mut revocations = self.unsaved_revocations(client_id);
@@ -756,8 +763,8 @@ impl HostRuntime {
         result
     }
 
-    /// Terminal permission is granted per paired device on the Host, and is
-    /// separate from pairing. Returns whether the device is paired.
+    /// Withholds terminals from a paired device, as earlier Hosts could. No
+    /// switch does. Returns whether the device is paired.
     pub async fn set_terminal_enabled(
         &self,
         client_id: &str,
@@ -777,8 +784,7 @@ impl HostRuntime {
         self.withdraw(&mut st, withdrawal).map(|()| true)
     }
 
-    /// File transfer permission is granted per paired device on the Host, and is
-    /// separate from pairing. Returns whether the device is paired.
+    /// The same for file transfer.
     pub async fn set_file_transfer_enabled(
         &self,
         client_id: &str,
@@ -798,6 +804,7 @@ impl HostRuntime {
         self.withdraw(&mut st, withdrawal).map(|()| true)
     }
 
+    /// The same for the gamepad.
     pub async fn set_gamepad_enabled(
         &self,
         client_id: &str,
@@ -1046,7 +1053,7 @@ impl HostRuntime {
         self.clipboard_policy(&*self.state.lock().await, client_id)
     }
 
-    /// Service and foreground Host only: the local switch for every device.
+    /// The same for the clipboard, for every device.
     pub async fn set_clipboard_allowed(&self, allowed: bool) -> Result<(), String> {
         let mut st = self.state.lock().await;
         if allowed {
@@ -1474,11 +1481,12 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             client_id: client_id.clone(),
             client_name: client_name.clone(),
             auth_token: token.clone(),
+            // The client reports its own choice when it connects.
             clipboard_enabled: false,
-            gamepad_enabled: false,
+            gamepad_enabled: true,
             gamepad_revision: 0,
-            terminal_enabled: false,
-            file_transfer_enabled: false,
+            terminal_enabled: true,
+            file_transfer_enabled: true,
             paired_at_unix: now_unix_secs(),
         };
         // Replacing a credential ends the sessions that used the old one.

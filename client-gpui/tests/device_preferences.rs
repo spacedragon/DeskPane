@@ -4,7 +4,7 @@ use deskpane_gpui::{
             ControlState, HostConnectedVideoAction, NETWORK_VIDEO_DEVICE_ID, SessionCommand,
             SessionLifecycle, TransportKind, VideoSourcePreference, VideoSourceRouter,
         },
-        store::{CaptureInput, ClientPrefsStore, DeviceAudio, PairedHostRecord},
+        store::{CaptureInput, ClientPrefsStore, DeviceAudio, DevicePreferences, PairedHostRecord},
     },
     sync::SyncModePolicy,
 };
@@ -190,4 +190,13 @@ fn network_fallback_keeps_the_remembered_card_but_does_not_auto_switch_on_replug
         router.active_video_device_id.as_deref(),
         Some(NETWORK_VIDEO_DEVICE_ID)
     );
+}
+
+#[test]
+fn a_gamepad_is_used_unless_this_client_turned_it_off() {
+    let saved: DevicePreferences = serde_json::from_str("{}").unwrap();
+    assert!(saved.gamepad, "a file of an earlier version has no such choice");
+    let off = DevicePreferences { gamepad: false, ..saved };
+    let json = serde_json::to_string(&off).unwrap();
+    assert!(!serde_json::from_str::<DevicePreferences>(&json).unwrap().gamepad);
 }

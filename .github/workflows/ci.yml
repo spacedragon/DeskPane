@@ -50,6 +50,27 @@ jobs:
           PATH="$RUNNER_TEMP/about:$PATH" python3 scripts/third-party-notices.py
           git diff --exit-code --stat
 
+  # Granting a permission and saving it work differently on Linux. These tests
+  # use a mock desktop, so they need no display or portal.
+  linux-host-integration:
+    name: Linux (Host integration)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Rust tests
+        working-directory: host
+        run: cargo test --locked -p deskpane-host --test host_integration
+
   macos:
     name: macOS (Rust + Swift + Smoke)
     runs-on: macos-26
@@ -217,6 +238,8 @@ jobs:
         include:
           - name: macOS
             os: macos-26
+            # These runners are too slow for the send and read limits of its large frames.
+            skip: --skip transport::media::held::stalled_reader_cannot_let_deltas_pass_the_repair
           - name: Windows
             os: windows-2025
             # Windows Server has no HEVC encoder to make the test picture with.
@@ -269,7 +292,6 @@ jobs:
           DESKPANE_PROFILE_DIR: ${{ runner.temp }}/deskpane-profile
         run: >-
           cargo test --locked --no-fail-fast --
-          --skip transport::media::held::stalled_reader_cannot_let_deltas_pass_the_repair
           --skip transport::media::held::live_gate_recovers_after_the_missing_delta_then_resumes_on_same_connection
           --skip transport::media::resume::a_hole_must_not_hide_recovery_progress
           --skip transport::media::resume::missing_delta_expires_even_with_a_buffered_suffix

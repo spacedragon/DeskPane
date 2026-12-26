@@ -226,7 +226,7 @@ unsafe fn review_font(size: i32, bold: bool) -> HFONT {
     )
 }
 
-unsafe fn paragraph(
+pub(super) unsafe fn paragraph(
     dc: HDC,
     mut r: RECT,
     value: &str,
@@ -285,7 +285,8 @@ unsafe fn content(dc: HDC, s: &Snapshot, scale: i32, draw: bool) -> i32 {
     } else {
         row(y, 65, tr::verified_code(), 15, BLUE, true)
     };
-    y = row(y + px(6), 24, tr::all_users(), 14, RED, false);
+    y = row(y + px(6), 24, tr::pairing_is_trust(), 14, INK, false);
+    y = row(y, 24, tr::all_users(), 14, RED, false);
     y = row(y, 22, tr::remember_device(), 14, MUTED, false);
     y = row(
         y + px(2),

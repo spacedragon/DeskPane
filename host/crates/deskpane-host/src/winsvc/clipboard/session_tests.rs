@@ -376,7 +376,12 @@ fn service_child() {
         file_transfer_enabled: false,
         paired_at_unix: 1,
     }];
+    // Upgrade a service whose old Host switch was off. The paired client
+    // wants sync, so both text and images should work immediately.
+    state.pairing_is_trust = false;
+    state.clipboard_blocked = true;
     store.save_state(&state).unwrap();
+    let state = store.load_state().unwrap();
     let backend = Arc::new(WindowsDesktopBackend::for_console(1));
     let mut host = HostRuntime::new(store, state, backend, false, None);
     // The client here sends no heartbeats.

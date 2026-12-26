@@ -4,7 +4,7 @@
 
 ## Two Roles
 
-- When idle it shows the device home page. “Remote access” (本机被控) in the sidebar is for pairing, granting terminals, revoking devices, the clipboard switch and managing the service.
+- When idle it shows the device home page. “Remote access” (本机被控) in the sidebar is for turning remote access on and off, pairing, unpairing devices and managing the service.
 - A visitor never launches, activates or replaces the main window on Windows. A strip at the top shows the controller for three seconds each time control begins, including after a period of viewing. It does not take focus. A desktop disconnect applies only to that visit and leaves independent terminals open. The tray badge and tooltip remain active. Open the visitor banner to inspect the visit or disconnect.
 - Minimize the main window during a desktop visit to hide its taskbar button. Double-click the tray icon or choose “Open DeskPane” to restore the same window. Outgoing sessions and terminal windows keep their own taskbar buttons. The main window stays minimized or hidden across status updates, changes of input mode and reconnections.
 - If the icon is unavailable, minimizing keeps a taskbar button. If Explorer loses the icon, DeskPane retries registration and returns a minimized window if necessary. Restarting the application also asks the running copy to open.
@@ -16,13 +16,13 @@
 | --- | --- | --- |
 | Privileges | Current user | LocalSystem service and agent, the interface still runs as an ordinary user |
 | Lock screen, login screen, administrator windows | Not supported | Supported as far as system policy allows |
-| Start | Enabled by hand in the application, stops when it quits | Starts at boot |
-| Approving pairings, granting terminals, resuming control | Confirmed in the application | Confirmed each time through UAC by the protected program |
+| Start | Starts with the application unless remote access was turned off, stops when it quits | Starts at boot |
+| Approving pairings, turning remote access on again | Confirmed in the application | Confirmed each time through UAC by the protected program |
 | Tray icon | The application's own icon, hidden to the tray when the window is closed | The service's user tray, a double-click opens this application |
 
 On Windows the application, the service, its agent and tray and the elevated helper are one program, `deskpane.exe`. The first argument picks the role (`--service`, `--agent`, `--tray`, `--install`, `--upgrade` and so on). Without one it is the application. The application never elevates itself. Installing and updating the service run the started program elevated, the other operations that need an administrator run the copy in the installation directory. Identities and pairings of the two modes are not shared. When the service is installed, the application does not run a second Host of its own. Both trays share one mutex, so two icons never appear at the same time. Each user runs only one instance of the application. Starting it again brings up the existing window.
 
-Graphical control, view only and the [terminal](terminal.md) are authorized separately. A device that is allowed to control cannot open a terminal by default.
+[Pairing](pairing.md) covers graphical control, the [terminal](terminal.md), files, the clipboard and the gamepad.
 
 ## Image clipboard
 
@@ -30,7 +30,7 @@ A macOS or Windows client can sync still images both ways with a Windows Host, w
 
 In service mode a user must be signed in at the physical console, and the tray must be running. The tray reads and writes the clipboard as that user. Nothing syncs while the screen is locked, a UAC prompt is on the secure desktop or nobody is signed in. If the tray has quit, an image from the client fails after about 15 seconds.
 
-Allow clipboard sync on the Host and enable **Clipboard sync** for the paired device on the client. The same switch covers images even if the hint mentions only text. Control the ordinary, unlocked desktop. Both ends must support images and confirm the current clipboard permissions. File transfer permission is separate. Older versions without image support can still sync text if permitted. Pasting after copying an unsupported image may insert whatever is already on the destination clipboard.
+Enable **Clipboard sync** for the paired device on the client. The same switch covers text and images. The Windows Host has no separate clipboard switch. Control the ordinary, unlocked desktop. Both ends must support images and agree that sync is enabled. Older versions without image support can still sync text. Pasting after copying an unsupported image may insert whatever is already on the destination clipboard.
 
 ### What to copy
 

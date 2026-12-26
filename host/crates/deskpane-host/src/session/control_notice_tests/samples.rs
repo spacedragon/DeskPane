@@ -417,3 +417,47 @@ async fn a_refused_text_does_not_hold_back_an_image() {
         visit.barrier(3, &[("X", 2)]).await;
     }).await.expect("session did not drain");
 }
+
+#[tokio::test]
+async fn pausing_or_unpairing_invalidates_service_images_before_the_session_drains() {
+    use crate::{
+        clipboard_image::{ClipboardImage, EncodedImage},
+        local::{LocalHost, Request},
+        service_clipboard::ServiceClipboard,
+    };
+    for request in [Request::Pause {}, Request::Revoke { id: "visitor".into() }] {
+        let (mut visit, welcome) = Visit::configured(
+            Capabilities { clipboard_text: true, clipboard_image: true, ..negotiated() },
+            false, true, Arc::new(MockDesktopBackend::default()),
+            |runtime| {
+                runtime.service_gate = Some(tokio::sync::watch::channel(true).0);
+                runtime.service_clipboard = Some(ServiceClipboard::new(true, || true));
+            },
+        ).await;
+        assert!(welcome.capabilities.clipboard_image);
+        visit.confirm(1).await;
+        visit.barrier(1, &[]).await;
+        let host = LocalHost::new(visit.runtime.clone(), String::new(), None, || None);
+        let relay = visit.runtime.service_clipboard.as_ref().unwrap();
+        let mut copies = relay.subscribe();
+        let generation = relay.image_generation();
+        assert_ne!(generation, 0);
+        let image = ClipboardImage::new(1, 1, vec![1, 2, 3, 255]).unwrap();
+        let png = EncodedImage::encode(&image).unwrap();
+        // Poll once and let the tray take the write while it is still valid.
+        let pending = relay.write_image(png.clone());
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("unexpected write result {result:?}"),
+            () = std::future::ready(()) => (),
+        }
+        let write = relay.take_image_write().unwrap();
+        assert!(write.grant.holds());
+        host.apply(request).await.unwrap();
+        assert!(!write.grant.holds());
+        assert_eq!(relay.image_generation(), 0);
+        relay.publish_image(generation, png);
+        assert!(copies.try_recv().is_err());
+    }
+}

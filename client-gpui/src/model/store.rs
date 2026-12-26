@@ -712,6 +712,8 @@ pub struct DevicePreferences {
     pub audio_quality: NetworkAudioQuality,
     pub hide_cursor: bool,
     pub forward_shortcuts: bool,
+    /// Pass on a gamepad connected to this computer while controlling.
+    pub gamepad: bool,
     pub relative_mouse: bool,
     pub auto_reconnect: bool,
     pub original_scale: bool,
@@ -734,6 +736,7 @@ impl Default for DevicePreferences {
             audio_quality: NetworkAudioQuality::Auto,
             hide_cursor: true,
             forward_shortcuts: true,
+            gamepad: true,
             relative_mouse: false,
             auto_reconnect: false,
             original_scale: false,

@@ -232,13 +232,13 @@ message!(terminal_unauthorized,
     "配对已失效或已被撤销，请重新配对此设备",
     "配對已失效或已被撤銷，請重新配對此裝置");
 message!(terminal_not_permitted,
-    "This device has no terminal permission yet. Allow it for this device on the Host",
-    "此设备尚未获得终端权限，请在主机上为此设备单独授权",
-    "此裝置尚未取得終端機權限，請在主機上為此裝置單獨授權");
+    "This Host still limits terminals. Allow them for this device on the Host, or update DeskPane there",
+    "此主机仍限制终端使用。请在主机上允许此设备使用终端，或更新主机上的 DeskPane",
+    "此主機仍限制使用終端機。請在主機上允許此裝置使用終端機，或更新主機上的 DeskPane");
 message!(terminal_control_paused,
-    "The Host has paused remote control",
-    "主机已暂停远程控制",
-    "主機已暫停遠端控制");
+    "Remote access is turned off on the Host",
+    "主机已关闭本机被控",
+    "主機已關閉本機受控");
 message!(terminal_expired,
     "The previous terminal has expired or was closed and cannot be resumed",
     "原终端已过期或已关闭，无法恢复",
@@ -1021,9 +1021,9 @@ message!(tip_waiting,
     "DeskPane · 等待连接",
     "DeskPane · 等待連線");
 message!(tip_paused,
-    "DeskPane · Remote control is paused",
-    "DeskPane · 远程控制已暂停",
-    "DeskPane · 遠端控制已暫停");
+    "DeskPane · Remote access is off",
+    "DeskPane · 本机被控已关闭",
+    "DeskPane · 本機受控已關閉");
 message!(unsupported_here,
     "Not supported on this system",
     "此系统暂不支持",
@@ -1032,18 +1032,18 @@ message!(service_stopped,
     "Service stopped",
     "服务已停止",
     "服務已停止");
+message!(remote_access_starting,
+    "Starting…",
+    "正在启动…",
+    "正在啟動…");
 message!(turned_off,
     "Off",
-    "未开启",
-    "未開啟");
+    "已关闭",
+    "已關閉");
 message!(connecting_dots,
     "Connecting…",
     "正在连接…",
     "正在連線…");
-message!(paused,
-    "Paused",
-    "已暂停",
-    "已暫停");
 message!(service_running,
     "Service running",
     "服务运行中",
@@ -1057,9 +1057,9 @@ message!(unsupported_detail,
     "此系统还没有画面采集和输入支持，只能控制其他设备。",
     "此系統尚不支援畫面擷取和輸入，只能控制其他裝置。");
 message!(service_detail,
-    "System service · Starts with Windows · Windows asks an administrator to approve new devices and terminals",
-    "系统服务 · 开机自启 · 授权新设备和终端时由 Windows 请求管理员确认",
-    "系統服務 · 開機自動啟動 · 授權新裝置和終端機時由 Windows 要求系統管理員確認");
+    "System service · Starts with Windows · Windows asks an administrator to approve new devices",
+    "系统服务 · 开机自启 · 配对新设备时由 Windows 请求管理员确认",
+    "系統服務 · 開機自動啟動 · 配對新裝置時由 Windows 要求系統管理員確認");
 message!(foreground_detail,
     "Runs with your user rights · Cannot operate administrator windows, the lock screen or the sign-in screen · Stops when you quit",
     "以当前用户权限运行 · 不能操作管理员窗口、锁屏和登录界面 · 退出应用即停止",
@@ -1068,22 +1068,22 @@ message!(remote_access,
     "Remote access",
     "本机被控",
     "本機受控");
-message!(allow_remote_control,
-    "Allow remote control",
-    "允许远程控制",
-    "允許遠端控制");
+message!(turn_on_remote_access,
+    "Turn on remote access",
+    "开启本机被控",
+    "開啟本機受控");
 message!(pause_question,
-    "Pause remote control?",
-    "暂停远程控制？",
-    "暫停遠端控制？");
+    "Turn off remote access?",
+    "关闭本机被控？",
+    "關閉本機受控？");
 message!(pause_detail,
-    "All control, viewing and terminals end at once, and new connections are refused.",
-    "所有正在进行的控制、观看和终端会立即断开，并拒绝新的连接。",
-    "所有進行中的控制、觀看和終端機會立即中斷，並拒絕新的連線。");
+    "All control, viewing and terminals end at once, and nobody can connect until you turn it on again.",
+    "所有正在进行的控制、观看和终端会立即断开。重新开启前，其他设备无法连接。",
+    "所有進行中的控制、觀看和終端機會立即中斷。重新開啟前，其他裝置無法連線。");
 message!(disconnect_and_pause,
-    "Disconnect and pause",
-    "断开并暂停",
-    "中斷並暫停");
+    "Turn off",
+    "关闭",
+    "關閉");
 message!(wants_to_pair(name: Display),
     "“{name}” wants to pair with this computer",
     "「{name}」请求与本机配对",
@@ -1132,6 +1132,18 @@ message!(pair_hint,
     "Create a one-time pairing code, or choose this computer in the LAN list of the other device and approve it here.",
     "生成一次性配对码，或在另一台设备的局域网列表中选择本机后在此批准。",
     "產生一次性配對碼，或在另一台裝置的區域網路清單中選擇本機，然後在此核准。");
+message!(pairing_is_trust,
+    "Once paired, a device can view and control this computer, including its files and terminal.",
+    "配对后，对方可以查看和控制这台电脑，包括文件和终端。",
+    "配對後，對方可以查看和控制這台電腦，包括檔案和終端機。");
+message!(pairing_covers_everything,
+    "Nothing to allow here any more. A paired device can already use the gamepad, terminals and files. To end its access, unpair it.",
+    "这里不再需要授权。已配对的设备可以直接使用手柄、终端和文件；要停止访问，请撤销配对。",
+    "這裡不再需要授權。已配對的裝置可以直接使用手把、終端機和檔案；要停止存取，請撤銷配對。");
+message!(service_withholds,
+    "The installed service is an earlier version that still limits some paired devices. Update it to give paired devices full access.",
+    "已安装的服务是旧版本，仍限制了部分已配对设备。更新服务后，已配对的设备即可使用全部功能。",
+    "已安裝的服務是舊版本，仍限制了部分已配對裝置。更新服務後，已配對的裝置即可使用全部功能。");
 message!(copy_pairing_info,
     "Copy pairing info",
     "复制配对信息",
@@ -1152,30 +1164,14 @@ message!(certificate_fingerprint,
     "Certificate fingerprint",
     "证书指纹",
     "憑證指紋");
-message!(permissions_and_devices,
-    "Permissions and paired devices",
-    "权限与已配对设备",
-    "權限與已配對裝置");
-message!(allow_clipboard,
-    "Allow clipboard sync",
-    "允许剪贴板同步",
-    "允許同步剪貼簿");
-message!(clipboard_hint,
-    "Sync text and, if the client supports them, images during remote control.",
-    "仅在对方控制期间同步文本，客户端支持时也同步图片。",
-    "僅在對方控制期間同步文字，用戶端支援時也同步圖片。");
+message!(paired_devices,
+    "Paired devices",
+    "已配对设备",
+    "已配對裝置");
 message!(no_paired_devices,
     "No paired devices yet",
     "还没有配对的设备",
     "尚無已配對的裝置");
-message!(can_open_terminal,
-    "May open terminals",
-    "可打开终端",
-    "可開啟終端機");
-message!(deny_terminal,
-    "Remove terminal permission",
-    "取消终端权限",
-    "取消終端機權限");
 message!(gamepad_driver_title,
     "Virtual gamepad driver",
     "虚拟手柄驱动",
@@ -1197,9 +1193,9 @@ message!(gamepad_installing,
     "正在安装 ViGEmBus… 请按 Windows 和安装程序的提示操作。",
     "正在安裝 ViGEmBus… 請依照 Windows 與安裝程式的提示操作。");
 message!(gamepad_installed,
-    "ViGEmBus is installed. Choose Allow gamepad for a trusted device, then reconnect.",
-    "已安装 ViGEmBus。请为受信任的设备选择「允许手柄」，然后重新连接。",
-    "已安裝 ViGEmBus。請為信任的裝置選擇「允許手把」，然後重新連線。");
+    "ViGEmBus is installed. Paired devices can use their gamepad here.",
+    "已安装 ViGEmBus，已配对的设备可以直接使用手柄。",
+    "已安裝 ViGEmBus，已配對的裝置可以直接使用手把。");
 message!(gamepad_restart,
     "Restart Windows to finish installing ViGEmBus.",
     "请重启 Windows 以完成 ViGEmBus 安装。",
@@ -1216,34 +1212,6 @@ message!(gamepad_unknown,
     "Unable to check whether ViGEmBus is installed.",
     "无法确认是否已安装 ViGEmBus。",
     "無法確認是否已安裝 ViGEmBus。");
-message!(allow_gamepad,
-    "Allow gamepad",
-    "允许手柄",
-    "允許手把");
-message!(deny_gamepad,
-    "Disable gamepad",
-    "禁用手柄",
-    "停用手把");
-message!(allow_gamepad_question(name: Display, id: Display),
-    "Allow “{name}” ({id}) to control a virtual gamepad?",
-    "允许「{name}」（{id}）控制虚拟手柄？",
-    "允許「{name}」（{id}）控制虛擬手把？");
-message!(allow_gamepad_detail,
-    "Reconnect to use one gamepad while controlling the desktop. Windows requires ViGEmBus.",
-    "重新连接后，控制桌面时可使用一个手柄。Windows 需要安装 ViGEmBus。",
-    "重新連線後，控制桌面時可使用一個手把。Windows 需要安裝 ViGEmBus。");
-message!(allow_terminal,
-    "Allow terminal",
-    "允许终端",
-    "允許終端機");
-message!(allow_terminal_question(name: Display, id: Display),
-    "Allow “{name}” ({id}) to open terminals?",
-    "允许「{name}」（{id}）打开终端？",
-    "允許「{name}」（{id}）開啟終端機？");
-message!(allow_terminal_detail,
-    "The device can run commands with your user rights at any time, without opening the desktop.",
-    "该设备可随时以当前用户的权限运行命令，不需要打开桌面。",
-    "該裝置可隨時以目前使用者的權限執行命令，不需要開啟桌面。");
 message!(revoke_pairing,
     "Unpair",
     "撤销配对",
@@ -1300,10 +1268,6 @@ message!(install_service,
     "Install as system service",
     "安装为系统服务",
     "安裝為系統服務");
-message!(stop_local_host,
-    "Stop remote access",
-    "停止本机被控",
-    "停止本機受控");
 message!(how_it_runs,
     "How it runs",
     "运行方式",
@@ -1385,9 +1349,9 @@ message!(back_to_client_hint,
     "返回客户端不会断开对方，也不影响本机正在控制的其他设备。",
     "返回用戶端不會中斷對方連線，也不影響本機正在控制的其他裝置。");
 message!(disconnect_and_pause_control,
-    "Disconnect and pause remote control",
-    "断开并暂停远程控制",
-    "中斷並暫停遠端控制");
+    "Disconnect and turn off remote access",
+    "断开并关闭本机被控",
+    "中斷並關閉本機受控");
 message!(back_to_client,
     "Back to my devices",
     "返回客户端",
@@ -1864,6 +1828,26 @@ message!(clipboard_on_unsaved,
     "The clipboard setting wasn’t saved. Sync will be off the next time you connect.",
     "剪贴板设置未能保存。下次连接时，剪贴板同步仍会关闭。",
     "剪貼簿設定未能儲存。下次連線時，剪貼簿同步仍會關閉。");
+message!(clipboard_off_on_host,
+    "Clipboard sync is off on the Host",
+    "主机上的剪贴板同步已关闭",
+    "主機上的剪貼簿同步已關閉");
+message!(use_gamepad,
+    "Use my gamepad",
+    "使用本机手柄",
+    "使用本機手把");
+message!(use_gamepad_hint,
+    "A gamepad connected here also works on the other computer while you control it",
+    "控制对方电脑时，接在本机上的手柄也能使用",
+    "控制對方電腦時，接在本機上的手把也能使用");
+message!(gamepad_refused,
+    "This Host does not take a gamepad now. If it runs an earlier version, allow it for this device there or update DeskPane.",
+    "此主机目前不接收手柄。如果它是旧版本，请在主机上允许此设备使用手柄，或更新主机上的 DeskPane。",
+    "此主機目前不接收手把。如果它是舊版本，請在主機上允許此裝置使用手把，或更新主機上的 DeskPane。");
+message!(gamepad_needs_network_video,
+    "Gamepad forwarding needs the network video stream and is not available with a capture card connection.",
+    "手柄转发需要使用网络画面，采集卡连接暂不支持。",
+    "手把轉發需要使用網路畫面，擷取卡連線暫不支援。");
 message!(no_clipboard,
     "Host does not support clipboard sync",
     "主机不支持剪贴板同步",
@@ -2008,10 +1992,6 @@ message!(unpair_warning,
     "This removes the pairing from this computer and closes any sessions with this device. You’ll need to pair again to reconnect.",
     "将从本机移除此配对，并关闭与这台设备的所有会话。下次连接前需要重新配对。",
     "將從本機移除此配對，並關閉與這台裝置的所有工作階段。下次連線前需要重新配對。");
-message!(unpair_device(name: Display, status: Display),
-    "Unpair {name} ({status})…",
-    "取消配对 {name}（{status}）…",
-    "取消配對 {name}（{status}）…");
 message!(unpair_changed,
     "This pairing has changed. Cancel and select the device again before unpairing.",
     "此配对已更改。请先取消，再重新选择设备并确认要移除的新配对。",
@@ -2240,6 +2220,10 @@ message!(yesterday(time: Display),
     "Yesterday {time}",
     "昨天 {time}",
     "昨天 {time}");
+message!(host_state_unreadable(reason: Display),
+    "Could not read the remote access settings ({reason})",
+    "无法读取本机被控设置（{reason}）",
+    "無法讀取本機被控設定（{reason}）");
 message!(local_start_failed,
     "Could not start remote access",
     "本机被控功能未能启动",
@@ -2316,14 +2300,6 @@ message!(already_removed,
     "Service already removed. No changes made.",
     "系统服务已不存在，没有做任何更改。",
     "系統服務已不存在，沒有做任何更改。");
-message!(already_unpaired,
-    "This device has been unpaired",
-    "该设备已取消配对",
-    "該裝置已取消配對");
-message!(terminal_question(name: Display, id: Display),
-    "Allow “{name}” to open independent terminals?\nIt can run commands at any time as the signed-in user without opening the desktop.\nDevice ID {id}",
-    "允许设备「{name}」打开独立终端？\n该设备可随时以当前登录用户的普通权限运行命令，无需打开桌面。\n设备标识 {id}",
-    "允許裝置「{name}」開啟獨立終端機？\n該裝置可隨時以目前登入使用者的一般權限執行命令，無需開啟桌面。\n裝置識別碼 {id}");
 message!(query_failed,
     "Cannot check service",
     "无法查询服务",
@@ -2337,9 +2313,9 @@ message!(waiting_agent,
     "等待桌面代理",
     "等待桌面代理");
 message!(control_paused,
-    "Remote control paused",
-    "远程控制已暂停",
-    "遠端控制已暫停");
+    "Remote access is off",
+    "本机被控已关闭",
+    "本機受控已關閉");
 message!(terminal_active,
     "Remote terminal active",
     "远程终端使用中",
@@ -2353,17 +2329,13 @@ message!(copy_ticket_tray,
     "复制 Ticket",
     "複製 Ticket");
 message!(disconnect_pause,
-    "Disconnect and pause",
-    "断开并暂停控制",
-    "中斷並暫停控制");
+    "Turn off remote access",
+    "关闭本机被控",
+    "關閉本機受控");
 message!(minimize_to_tray,
     "Hide in tray",
     "收起到托盘",
     "收起到系統匣");
-message!(disable_clipboard,
-    "Disable clipboard sync",
-    "关闭剪贴板同步",
-    "關閉剪貼簿同步");
 message!(install_start,
     "Install and start service",
     "安装并启动服务",
@@ -2372,10 +2344,6 @@ message!(review_request,
     "Review request",
     "查看申请",
     "檢視要求");
-message!(terminal_permission,
-    "Terminal access",
-    "终端权限",
-    "終端機權限");
 message!(pair_request_title,
     "DeskPane · Pairing request",
     "DeskPane · 配对请求",
@@ -2400,26 +2368,18 @@ message!(disconnect_all,
     "Disconnect all",
     "断开所有连接",
     "中斷所有連線");
-message!(independent_terminal_access,
-    "Terminal permissions",
-    "独立终端权限",
-    "獨立終端機權限");
 message!(quit_tray,
     "Quit tray",
     "退出托盘",
     "結束系統匣");
-message!(revoke_terminal(name: Display),
-    "Revoke terminal access for “{name}”? Open terminals will close immediately.",
-    "取消设备「{name}」的终端权限？它已打开的终端会立即关闭。",
-    "取消裝置「{name}」的終端機權限？它已開啟的終端機會立即關閉。");
 message!(quit_tray_warning,
     "Quitting the tray stops clipboard sync and control alerts. The service stays on. Current connections will close.",
     "退出托盘将停止剪贴板同步和被控提示。已安装的服务会继续运行，当前连接将断开。",
     "結束系統匣將停止剪貼簿同步和被控提示。已安裝的服務會繼續執行，目前連線將中斷。");
 message!(pause_warning,
-    "Disconnect everyone and pause control? Resuming requires administrator approval.",
-    "立即断开所有远控并暂停？恢复时需要管理员授权。",
-    "立即中斷所有遠端控制並暫停？還原時需要系統管理員授權。");
+    "Disconnect everyone and turn off remote access? Turning it on again requires administrator approval.",
+    "立即断开所有远控并关闭本机被控？重新开启时需要管理员授权。",
+    "立即中斷所有遠端控制並關閉本機受控？重新開啟時需要系統管理員授權。");
 message!(stop_warning,
     "Stop the service and disconnect everyone? The service will start at next boot.",
     "停止服务并断开所有远控？下次开机将自动启动。",
@@ -2469,9 +2429,9 @@ message!(check_port(port: Display),
     "请检查当前控制台会话及 TCP {port} 端口占用",
     "請檢查目前主控台工作階段及 TCP {port} 連線埠佔用");
 message!(start_to_pair,
-    "Start the service and allow control to pair using a code",
-    "启动服务并允许控制后，使用配对码连接本机",
-    "啟動服務並允許控制後，使用配對碼連線本機");
+    "Start the service and turn on remote access to pair using a code",
+    "启动服务并开启本机被控后，使用配对码连接本机",
+    "啟動服務並開啟本機受控後，使用配對碼連線本機");
 message!(no_address,
     "No address",
     "暂无地址",
@@ -2512,26 +2472,6 @@ message!(expires_seconds(seconds: Display),
     "Expires in {seconds} s",
     "剩余 {seconds} 秒 · 超时后申请失效",
     "剩餘 {seconds} 秒 · 逾時後要求失效");
-message!(access_policy,
-    "Access policy",
-    "访问策略",
-    "存取原則");
-message!(admin_required,
-    "Admin approval",
-    "新设备需管理员批准",
-    "新裝置需系統管理員核准");
-message!(syncing,
-    "Syncing",
-    "同步中",
-    "同步中");
-message!(waiting_device,
-    "Waiting for device",
-    "等待设备启用",
-    "等待裝置啟用");
-message!(disabled,
-    "Disabled",
-    "已禁用",
-    "已停用");
 message!(tray_hint,
     "Reopen from the system tray",
     "关闭窗口后可从系统托盘打开",
@@ -3116,18 +3056,10 @@ message!(terminal_only_host,
     "Terminal access only. Desktop sharing requires the Host CLI.",
     "仅提供终端。请通过主机的命令行界面共享桌面。",
     "僅提供終端機。請透過主機的命令列介面分享桌面。");
-message!(foreground_host,
-    "Foreground Host",
-    "前台主机",
-    "前景主機");
 message!(close_ends_sessions,
     "Quitting DeskPane ends all sessions and terminals. With a system tray, closing the window keeps them running.",
     "退出 DeskPane 将结束所有会话和终端。有系统托盘时，关闭窗口后仍会继续运行。",
     "結束 DeskPane 將結束所有工作階段和終端機。有系統匣時，關閉視窗後仍會繼續執行。");
-message!(stop_host,
-    "Stop Host",
-    "停止前台主机",
-    "停止前景主機");
 message!(capture_audio_failed,
     "Cannot capture audio. Check your input device",
     "无法采集音频，请检查输入设备",
@@ -3846,26 +3778,6 @@ message!(pair_before_file_transfer,
     "Pair a device before transferring files.",
     "请先配对设备后再使用文件传输。",
     "請先配對裝置後再使用檔案傳輸。");
-message!(can_transfer_files,
-    "File transfer allowed",
-    "已允许文件传输",
-    "已允許檔案傳輸");
-message!(allow_file_transfer,
-    "Allow files",
-    "允许传文件",
-    "允許傳檔案");
-message!(deny_file_transfer,
-    "Deny files",
-    "关闭传文件",
-    "停用傳檔案");
-message!(allow_file_transfer_question(name: Display, id: Display),
-    "Allow “{name}” ({id}) to transfer files with this computer?",
-    "允许「{name}」（{id}）与本机双向传输文件？",
-    "允許「{name}」（{id}）與本機雙向傳輸檔案？");
-message!(allow_file_transfer_detail,
-    "This device will be able to browse folders, upload and download files, and sync copied files when clipboard sync is on. Existing files are never overwritten automatically.",
-    "此设备将可以浏览目录、双向收发文件与文件夹，并在开启剪贴板同步时同步复制的文件。目标目录的同名文件绝不会自动覆盖。",
-    "此裝置將可以瀏覽資料夾、雙向收發檔案與資料夾，並在開啟剪貼簿同步時同步複製的檔案。目標資料夾的同名檔案絕不會自動覆寫。");
 message!(ft_connecting,
     "Connecting to Host…",
     "正在连接主机…",
@@ -3879,9 +3791,9 @@ message!(ft_disconnected,
     "已断开",
     "已中斷");
 message!(ft_permission_denied,
-    "File transfer permission is not granted on this Host yet. Allow this device under Remote access on the Host.",
-    "此设备尚未获得文件传输权限。请在主机的「本机被控」中为此设备开启文件传输权限。",
-    "此裝置尚未獲得檔案傳輸權限。請在主機的「本機受控」中為此裝置開啟檔案傳輸權限。");
+    "This Host still limits file transfer. Allow it for this device on the Host, or update DeskPane there.",
+    "此主机仍限制文件传输。请在主机上允许此设备传输文件，或更新主机上的 DeskPane。",
+    "此主機仍限制檔案傳輸。請在主機上允許此裝置傳輸檔案，或更新主機上的 DeskPane。");
 message!(ft_host_unsupported,
     "This Host version does not support file transfer. Update DeskPane on the Host, then reconnect.",
     "此主机版本不支持文件传输。请更新主机上的 DeskPane，然后重新连接。",
