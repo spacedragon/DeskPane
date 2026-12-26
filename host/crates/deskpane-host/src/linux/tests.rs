@@ -810,6 +810,8 @@ async fn system_sharing_lifecycle_refusals_and_setup() {
     let status = rt.sharing_status().unwrap();
     assert_eq!(status.setup, SharingSetup::Missing);
     assert!(status.wanted && !status.failed);
+    assert_eq!(rt.system_sharing.as_ref().unwrap().request(&rt, &no_desktop).await.err(),
+               Some("deskpane:system_sharing_required"));
 
     // Setup rolls back KDE permission when portal preflight fails.
     let mut sharing = Sharing::new(None);
@@ -1120,7 +1122,12 @@ async fn system_sharing_turns() {
         });
         let conn = client.connect(addr.clone(), ALPN_V2).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-        write_message(&mut tx, &WireMessage::v1(MessageBody::Hello(desktop_hello(id))))
+        let mut hello = desktop_hello(id);
+        if id == &ids[1] {
+            // A background reconnect never requests interactive consent.
+            hello.session = None;
+        }
+        write_message(&mut tx, &WireMessage::v1(MessageBody::Hello(hello)))
             .await
             .unwrap();
         let reply = loop {
@@ -1297,10 +1304,11 @@ async fn isolated_kde_consent() {
     let denied = always::run(always::command("deny")).await.unwrap();
     assert!(!denied.allowed);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while active.live() {
+        // Session closure can beat the Host's periodic status refresh.
+        while active.live() || live.sharing_status().unwrap().setup != SharingSetup::Missing {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }).await.expect("revocation did not end the active share");
+    }).await.expect("revocation did not end the share and update the panel");
     let after_revoke = live;
     assert_eq!(
         wait_known(after_revoke.clone()).await.setup,
