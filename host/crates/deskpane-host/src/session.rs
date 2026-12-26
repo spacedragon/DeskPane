@@ -19,9 +19,7 @@ use crate::config::{now_unix_secs, HostState, HostStore, PairedClient};
 use crate::desktop::{text_samples::{TextQueue, TextSamples}, DesktopBackend};
 use crate::input_state::InputStateTracker;
 use crate::pairing::Decision;
-use crate::pairing::{
-    constant_time_eq, generate_auth_token, ActivePairingWindow, PendingPairingApproval,
-};
+use crate::pairing::{constant_time_eq, generate_auth_token, PairingCodes, PendingPairingApproval};
 use crate::policy::{Credential, Withdrawal};
 use crate::video_stream::{default_video_stream_provider, ActiveVideoStream, VideoStreamProvider};
 
@@ -610,7 +608,9 @@ pub struct HostRuntime {
     pub state: Mutex<HostState>,
     pub(crate) unsaved: std::sync::Mutex<Vec<Withdrawal>>,
     pub desktop: Arc<dyn DesktopBackend>,
-    pub active_pairing: Mutex<Option<ActivePairingWindow>>,
+    pub(crate) pairing_codes: std::sync::Mutex<PairingCodes>,
+    pub(crate) last_pair: tokio::sync::watch::Sender<Option<(Instant, String)>>,
+    /// Legacy unattended mode disables nearby prompts. Codes never use them.
     pub auto_approve_pairing: bool,
     /// Permanent revocation independent of the pause/resume service switch.
     pub panel_closed: Option<tokio::sync::watch::Receiver<bool>>,
@@ -648,8 +648,8 @@ pub struct HostRuntime {
     #[cfg(target_os = "linux")]
     pub(crate) pairing_lock: Option<crate::config::FileLock>,
     pub terminals: crate::terminal::TerminalRegistry,
-    #[cfg(windows)]
-    pub(crate) service_file_user: bool,
+    /// The SYSTEM agent uses bounded pipe replies and impersonates the file user.
+    pub(crate) system_service: bool,
     pub file_transfers: crate::file_transfer::FileTransferRegistry,
     pub file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore,
     pub image_transfers: crate::image_transfer::ImageTransfers,
@@ -672,7 +672,8 @@ impl HostRuntime {
             state: Mutex::new(state),
             unsaved: Default::default(),
             desktop,
-            active_pairing: Mutex::new(None),
+            pairing_codes: Default::default(),
+            last_pair: tokio::sync::watch::channel(None).0,
             lan_prompts: Default::default(),
             lan_slot: tokio::sync::Semaphore::new(1),
             auto_approve_pairing,
@@ -709,8 +710,7 @@ impl HostRuntime {
             terminals: crate::terminal::TerminalRegistry::new(Duration::from_millis(
                 deskpane_protocol::TERMINAL_RETENTION_MS,
             )),
-            #[cfg(windows)]
-            service_file_user: false,
+            system_service: false,
             file_transfers: crate::file_transfer::FileTransferRegistry::new(),
             file_clipboard_offers: crate::file_transfer::FileClipboardOfferStore::new(),
             image_transfers: Default::default(),
@@ -727,14 +727,26 @@ impl HostRuntime {
         *PROBED.get_or_init(deskpane_media_win::probe_hevc_444_support)
     }
 
+    fn code_active(&self) -> bool {
+        self.pairing_codes
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|w| w.remaining_secs() > 0)
+    }
+
+    /// An empty result means access is paused or too many guesses failed.
     pub async fn start_pairing_window(&self, code: Option<String>, ttl: Duration) -> String {
-        let window = match code {
-            Some(c) => ActivePairingWindow::new(c, ttl),
-            None => ActivePairingWindow::generate(ttl),
-        };
-        let code_out = window.code.clone();
-        *self.active_pairing.lock().await = Some(window);
-        code_out
+        let state = self.state.lock().await;
+        if !state.control_enabled {
+            return String::new();
+        }
+        self.pairing_codes
+            .lock()
+            .unwrap()
+            .open(code, ttl)
+            .unwrap_or_default()
     }
 
     /// Returns whether the device was paired. After an error the device stays
@@ -1217,7 +1229,14 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
 
     match first_msg.body {
         MessageBody::PairRequest(req) => {
-            handle_pairing(&mut stream, runtime, req).await;
+            complete_pairing(
+                &mut stream,
+                &runtime,
+                req.client_id,
+                req.client_name,
+                Pairing::Code(req.pairing_code),
+            )
+            .await;
         }
         MessageBody::Hello(hello) => {
             let independent_session = matches!(
@@ -1251,66 +1270,13 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn handle_pairing<S>(
-    stream: &mut S,
-    runtime: Arc<HostRuntime>,
-    req: deskpane_protocol::PairRequest,
-) where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let code_valid = {
-        let mut guard = runtime.active_pairing.lock().await;
-        match guard.as_mut() {
-            Some(win) if win.is_valid(&req.pairing_code) => {
-                // One-time credential: consume immediately once matched.
-                *guard = None;
-                true
-            }
-            Some(win) => {
-                win.attempts_left -= 1;
-                if win.attempts_left == 0 {
-                    *guard = None;
-                }
-                false
-            }
-            None => false,
-        }
-    };
-
-    let (host_id, host_name) = {
-        let st = runtime.state.lock().await;
-        (st.host_id.clone(), st.host_name.clone())
-    };
-
-    if !code_valid {
-        let _ = write_message(
-            stream,
-            &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
-                approved: false,
-                host_id,
-                host_name,
-                auth_token: None,
-                reason: Some("pairing_code_invalid_or_expired".to_string()),
-            })),
-        )
-        .await;
-        return;
-    }
-
-    let decision = if runtime.auto_approve_pairing {
-        Decision::Allow
-    } else {
-        ask(&runtime, &req.client_id, &req.client_name, None).await
-    };
-    complete_pairing(
-        stream,
-        &runtime,
-        req.client_id,
-        req.client_name,
-        decision,
-        None,
-    )
-    .await;
+enum Pairing<'a> {
+    Code(String),
+    Nearby(
+        Decision,
+        &'a deskpane_iroh::Connection,
+        std::net::SocketAddr,
+    ),
 }
 
 async fn ask(runtime: &HostRuntime, id: &str, name: &str, comparison: Option<String>) -> Decision {
@@ -1405,12 +1371,7 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     let slot = rt.lan_slot.try_acquire();
     let decision = if slot.is_err()
         || rt.active_session_client_id.lock().await.is_some()
-        || rt
-            .active_pairing
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|w| w.remaining_secs() > 0)
+        || rt.code_active()
         || rt
             .state
             .lock()
@@ -1435,7 +1396,7 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     if approval::direct(conn) != Some(addr) || conn.close_reason().is_some() {
         return reject_lan(stream, approval::ROUTE_CHANGED).await;
     }
-    complete_pairing(stream, rt, id, name, decision, Some((conn, addr))).await
+    complete_pairing(stream, rt, id, name, Pairing::Nearby(decision, conn, addr)).await
 }
 
 async fn complete_pairing<S: AsyncWrite + Unpin>(
@@ -1443,14 +1404,29 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
     runtime: &HostRuntime,
     client_id: String,
     client_name: String,
-    decision: Decision,
-    lan: Option<(&deskpane_iroh::Connection, std::net::SocketAddr)>,
+    method: Pairing<'_>,
 ) {
-    let (host_id, host_name) = {
-        let st = runtime.state.lock().await;
-        (st.host_id.clone(), st.host_name.clone())
+    // Serialize redemption and persistence with pause and regeneration. Never
+    // hold the policy lock while waiting for a network write.
+    let mut current = runtime.state.lock().await;
+    let host_id = current.host_id.clone();
+    let host_name = current.host_name.clone();
+    let full = runtime.device_limit_reached(&current, &client_id);
+    let reason = match &method {
+        Pairing::Code(code) => runtime.pairing_codes.lock().unwrap().redeem(code, full).err(),
+        Pairing::Nearby(decision, conn, addr) => {
+            if conn.close_reason().is_some()
+                || deskpane_iroh::approval::direct(conn) != Some(*addr)
+                || !deskpane_iroh::approval::nearby(addr.ip())
+            {
+                drop(current);
+                return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
+            }
+            decision.reason().or_else(|| full.then_some("pairing_device_limit"))
+        }
     };
-    if let Some(reason) = decision.reason() {
+    if let Some(reason) = reason {
+        drop(current);
         let _ = write_message(
             stream,
             &WireMessage::v1(MessageBody::PairResponse(deskpane_protocol::PairResponse {
@@ -1465,21 +1441,11 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
         return;
     }
 
+    if !current.control_enabled || runtime.service_gate.as_ref().is_some_and(|s| !*s.borrow()) {
+        return;
+    }
     let token = generate_auth_token();
     let saved = {
-        let mut current = runtime.state.lock().await;
-        if let Some((conn, addr)) = lan {
-            if conn.close_reason().is_some()
-                || deskpane_iroh::approval::direct(conn) != Some(addr)
-                || !deskpane_iroh::approval::nearby(addr.ip())
-            {
-                drop(current);
-                return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
-            }
-            if !runtime.service_gate.as_ref().is_some_and(|s| *s.borrow()) {
-                return;
-            }
-        }
         let client = PairedClient {
             client_id: client_id.clone(),
             client_name: client_name.clone(),
@@ -1493,15 +1459,23 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
             paired_at_unix: now_unix_secs(),
         };
         // Replacing a credential ends the sessions that used the old one.
-        match runtime.pair(&mut current, client, lan.is_some()) {
-            Ok(true) => true,
-            Ok(false) => return,
+        match runtime.pair(&mut current, client, matches!(method, Pairing::Nearby(..))) {
+            Ok(true) => {
+                if matches!(method, Pairing::Code(_)) {
+                    runtime
+                        .last_pair
+                        .send_replace(Some((Instant::now(), crate::local::label(&client_name))));
+                }
+                true
+            }
+            Ok(false) => false,
             Err(e) => {
                 tracing::error!("failed to save paired client: {e}");
                 false
             }
         }
     };
+    drop(current);
     if !saved {
         let _ = write_message(
             stream,

@@ -243,7 +243,7 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
     let identity = store.load_or_generate_tls(&state.host_name).unwrap();
 
     let mock_desktop = Arc::new(MockDesktopBackend::default());
-    let mut rt = HostRuntime::new(store, state, mock_desktop.clone(), true, None);
+    let mut rt = HostRuntime::new(store, state, mock_desktop.clone(), false, None);
     rt.heartbeat_timeout = Duration::from_millis(800);
     let runtime = Arc::new(rt);
 
@@ -891,6 +891,22 @@ mod processes {
                 .unwrap();
             assert!(matches!(self.next(WAIT).await, MessageBody::Pong(p) if p.seq == 7));
         }
+    }
+
+    #[tokio::test]
+    async fn console_revokes_the_exact_legacy_id_and_disconnects_only_its_session() {
+        let dir = state_dir(&["a", "a old"]);
+        let mut cmd = command(&dir);
+        cmd.args(["--mock-desktop", "serve"]);
+        let mut host = Host::start(cmd).await;
+        let mut prefix = host.terminal("a").await.opened().await;
+        let mut legacy = host.terminal("a old").await.opened().await;
+        host.console(r#"revoke "a old""#, "Revoked a old").await;
+        legacy.ends(Duration::from_secs(5)).await;
+        host.refuses("a old").await;
+        prefix.works().await;
+        assert_eq!(devices(&dir), ["a"]);
+        host.quit().await;
     }
 
     #[tokio::test]

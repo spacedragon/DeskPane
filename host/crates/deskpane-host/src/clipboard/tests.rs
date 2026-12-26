@@ -337,3 +337,15 @@ mod regrant {
 
 #[cfg(windows)]
 mod native_echo;
+
+#[test]
+fn pairing_details_are_not_sent_even_if_a_clipboard_manager_drops_metadata() {
+    let mut clip = ClipboardCoordinator::default();
+    let details = crate::local::Snapshot {
+        code: Some("482913".into()),
+        fingerprint: "ab".repeat(32),
+        ..Default::default()
+    }.pairing_info();
+    assert!(clip.handle_local_change("host", details, true).is_none());
+    assert!(clip.handle_local_change("host", "482913\r\nordinary text".into(), true).is_some());
+}

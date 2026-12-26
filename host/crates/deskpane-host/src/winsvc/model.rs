@@ -3,6 +3,31 @@
 #[cfg(windows)]
 pub use crate::local::*;
 
+pub fn pairing_hint(s: &crate::local::Snapshot) -> String {
+    use deskpane_i18n as tr;
+    s.retry_seconds.map(tr::code_retry).unwrap_or_else(|| {
+        if s.seconds > 0 {
+            tr::code_still_valid().into()
+        } else if let Some(name) = &s.paired {
+            tr::paired_with(name)
+        } else if s.devices.len() >= crate::local::MAX_DEVICES {
+            tr::pairing_device_limit().into()
+        } else {
+            "------".into()
+        }
+    })
+}
+
+#[test]
+fn pairing_receipt_uses_the_code_area_during_a_visit() {
+    let s = crate::local::Snapshot {
+        controller: Some("Current".into()),
+        paired: Some("New".into()),
+        ..Default::default()
+    };
+    assert_eq!(pairing_hint(&s), deskpane_i18n::paired_with("New"));
+}
+
 // Ignore only session zero and listener entries (which have no user).
 // A disconnected interactive session can still contribute to the mix.
 pub fn sole_audio_session(id: u32, sessions: impl Iterator<Item = (u32, bool)>) -> bool {

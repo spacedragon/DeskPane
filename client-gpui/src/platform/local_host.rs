@@ -171,12 +171,18 @@ impl LocalHostControl {
         )
         .then(|| {
             // Older services reject new request types. Never infer a desktop ID.
-            let query = if upgrade {
-                Request::Status {}
+            let query = Request::PanelStatus {};
+            #[cfg(windows)]
+            let query = if matches!(owner, HostOwner::Service(_)) {
+                deskpane_host::local::windows::panel_request()
             } else {
-                Request::TrayStatus {}
+                query
             };
-            self.direct(owner, query).ok()
+            self.direct(owner, query).ok().or_else(|| {
+                upgrade
+                    .then(|| self.direct(owner, Request::Status {}).ok())
+                    .flatten()
+            })
         })
         .flatten();
         let (starting, port_busy) = {

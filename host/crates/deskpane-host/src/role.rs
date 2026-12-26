@@ -39,6 +39,8 @@ pub enum Role {
     /// Approval of one pairing request, in a window that only the
     /// administrator's click can confirm.
     Review(String),
+    /// Opens the administrator review window. Never grants from argv.
+    Generate,
     /// The whole argument of a grant that no longer exists. An application of
     /// an earlier version may still ask the installed program for one.
     Grant(String),
@@ -64,6 +66,7 @@ impl Role {
             "--start" => Self::Start,
             "--stop" => Self::Stop,
             "--resume" => Self::Resume,
+            "--review-code" => Self::Generate,
             _ => {
                 if let Some(id) = arg.strip_prefix(REVIEW) {
                     Self::Review(id.into())
@@ -99,6 +102,7 @@ impl Role {
             Self::Start => "--start".into(),
             Self::Stop => "--stop".into(),
             Self::Resume => "--resume".into(),
+            Self::Generate => "--review-code".into(),
             Self::Review(id) => format!("{REVIEW}{id}"),
             Self::Grant(argument) => argument.clone(),
             Self::DisplayDriver(path) => format!("{DISPLAY_DRIVER}{path}"),
@@ -186,6 +190,7 @@ mod tests {
             Role::Start,
             Role::Stop,
             Role::Resume,
+            Role::Generate,
             Role::Review(id.clone()),
             Role::Grant(format!("--allow-gamepad={id}")),
             Role::Grant(format!("--allow-terminal={id}")),

@@ -88,7 +88,7 @@ async fn text_pipe_round_trip_in_memory() {
 unsafe fn read_text(hwnd: HWND) -> Result<Option<String>> {
     checked(OpenClipboard(hwnd))?;
     let text = (|| {
-        if !ordinary() || GetClipboardOwner() == hwnd {
+        if !ordinary() || GetClipboardOwner() == hwnd || crate::desktop::windows::pairing_clipboard() {
             return None;
         }
         let mem = GetClipboardData(13); // CF_UNICODETEXT
@@ -147,7 +147,7 @@ async fn poll(hwnd: HWND, baseline: &mut (u64, u32), helper: &Helper) -> Result<
         // for one that is already replacing the clipboard.
         helper.give_way().await;
         unsafe {
-            applied = ui::copy(hwnd, text).is_ok();
+            applied = ui::copy(hwnd, text, false).is_ok();
             *baseline = (id, GetClipboardSequenceNumber());
         }
     } else {
@@ -589,10 +589,30 @@ mod tests {
         let window = ReaderWindow::new();
         let look = |baseline: &mut _| unsafe { local_text(window.handle(), 7, baseline) };
 
+        // A different owner, e.g. the review window, can publish a local
+        // secret. A normal copy must still work immediately afterwards.
+        crate::desktop::windows::copy_pairing_text("482913").unwrap();
+        assert_eq!(get_win32_clipboard_text().unwrap(), None);
+        unsafe {
+            assert_ne!(OpenClipboard(window.handle()), 0);
+            assert!(!GetClipboardData(13).is_null());
+            for name in ["DeskPane.PrivatePairing.v1", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+                let format = RegisterClipboardFormatW(wide(name).as_ptr());
+                let mem = GetClipboardData(format);
+                assert!(!mem.is_null(), "{name}");
+                let value = GlobalLock(mem).cast::<u32>();
+                assert!(!value.is_null());
+                assert_eq!(*value, 0);
+                GlobalUnlock(mem);
+            }
+            CloseClipboard();
+        }
+        set_win32_clipboard_text("before").unwrap();
+        assert_eq!(get_win32_clipboard_text().unwrap().as_deref(), Some("before"));
+
         // The private station has no input desktop, so it never counts as the
         // ordinary one and no text comes out. The baseline tells whether the
         // copy was read.
-        set_win32_clipboard_text("before").unwrap();
         let mut baseline = (0, 0);
         assert_eq!(look(&mut baseline), None);
         let first = (7, clipboard_sequence());
