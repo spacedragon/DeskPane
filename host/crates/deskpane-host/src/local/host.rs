@@ -129,12 +129,15 @@ pub fn revoke_offline(dir: &Path, client_id: &str) -> Result<bool> {
         runtime.lock_offline().map_err(io::Error::other)?;
         runtime
     };
-    // This private runtime has no tasks. Reuse the live policy path (including
-    // Linux portal cleanup) without running an executor or starting a server.
-    let state = runtime.state.try_lock().expect("unshared offline Host");
-    runtime
-        .revoke_locked(client_id, state)
-        .map_err(io::Error::other)
+    // No executor or live sessions. The offline pairing lock above also
+    // covers consent cleanup.
+    let (_, removed) = runtime.store.update_state(|state| {
+        let device = crate::policy::Credential::of(state, client_id)?;
+        crate::policy::Withdrawal::Pairing(device).apply(state).then_some(())
+    }).map_err(io::Error::other)?;
+    #[cfg(target_os = "linux")]
+    runtime.store.forget_consent(client_id).map_err(io::Error::other)?;
+    Ok(removed.is_some())
 }
 
 impl LocalHost {
@@ -158,6 +161,8 @@ impl LocalHost {
     /// Cancels every session and shell, then closes the QUIC endpoint.
     pub async fn stop(&mut self) {
         if let Some(gate) = &self.runtime.service_gate {
+            let _state = self.runtime.state.lock().await;
+            self.runtime.saves.invalidate(&crate::policy::Withdrawal::Control);
             gate.send_replace(false);
         }
         clear(&mut *self.pending.lock().await, Decision::Cancelled);
@@ -194,7 +199,15 @@ impl LocalHost {
         } else if matches!(req, Request::Disconnect {}) {
             // Cancel every stream from the current generation. Do not turn
             // the global permission on when a stale button is clicked.
-            gate.send_modify(|_| {});
+            {
+                // Fence pending saves before waking their connections. The
+                // disk worker may run first after the gate changes.
+                let _state = rt.state.lock().await;
+                for candidate in rt.pending_pairings() {
+                    rt.saves.invalidate(&crate::policy::Withdrawal::Pairing(candidate));
+                }
+                gate.send_modify(|_| {});
+            }
             // Otherwise a client could resume its shell right after the local
             // user ended the connection.
             rt.terminals.close_all();
@@ -215,10 +228,26 @@ impl LocalHost {
                     .map_err(io::Error::other)?;
             }
             Request::Resume {} => {
-                rt.set_control_enabled(true)
-                    .await
-                    .map_err(io::Error::other)?;
-                gate.send_replace(true);
+                // A pipe timeout before commit cancels the grant. Once the
+                // rename starts, finish publication even if the caller leaves.
+                let request = Arc::new(());
+                let generation = rt.saves.register(
+                    crate::policy::Withdrawal::Control, Some(Arc::downgrade(&request)),
+                );
+                let host = rt.clone();
+                tokio::spawn(async move {
+                    let saved = host.change_state(Some(generation.clone()), |state| {
+                        state.control_enabled = true;
+                        Some(())
+                    }).await.map_err(io::Error::other)?;
+                    let state = host.state.lock().await;
+                    if !saved || generation.revoked() || !state.control_enabled {
+                        return Err(denied());
+                    }
+                    host.service_gate.as_ref().unwrap().send_replace(true);
+                    Ok(())
+                }).await.map_err(io::Error::other)??;
+                drop(request);
             }
             Request::Generate {} if *gate.borrow() => {
                 if !rt
@@ -413,6 +442,7 @@ impl LocalHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod slow_saves;
     fn managed(dir: &Path) -> LocalHost {
         let store = HostStore::new(dir).unwrap();
         let state = store.load_state().unwrap();
@@ -484,6 +514,45 @@ mod tests {
         };
         assert_eq!(reply.approved, reply.auth_token.is_some());
         reply
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_never_returns_a_pairing_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        host.runtime.store.fail_next_write();
+        let reply = response(&host, "visitor", &code).await;
+        assert_eq!(reply.reason.as_deref(), Some("pairing_save_failed"));
+        assert!(!reply.approved && reply.auth_token.is_none());
+        assert!(host.runtime.state.lock().await.paired_clients.is_empty());
+        assert!(host.runtime.store.load_state().unwrap().paired_clients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revoking_a_device_also_stops_its_pending_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = managed(dir.path());
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        assert!(submit(&host, "visitor", &code).await);
+        let code = host.apply(Request::Generate {}).await.unwrap().code.unwrap();
+        let started = host.runtime.store.stall_next_save();
+        let mut events = host.runtime.control_tx.subscribe();
+        let (paused, go) = tokio::sync::oneshot::channel();
+        let (paired, revoked, ()) = tokio::join!(
+            submit(&host, "visitor", &code),
+            async {
+                paused.send(started.await.unwrap()).unwrap();
+                host.runtime.revoke_client("visitor").await.unwrap()
+            },
+            async {
+                let resume = go.await.unwrap();
+                assert!(matches!(events.recv().await.unwrap(), crate::session::HostControlCommand::RevokeClient(_)));
+                drop(resume);
+            }
+        );
+        assert!(!paired && revoked);
+        assert!(host.runtime.store.load_state().unwrap().paired_clients.is_empty());
     }
 
     #[tokio::test]

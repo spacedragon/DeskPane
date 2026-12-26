@@ -73,7 +73,7 @@ impl Visit {
         }, "client".into(), "client".into());
         let (mut to_host, server) = tokio::io::duplex(64 * 1024);
         let (to_client, session, epoch) = wait(async {
-            tokio::spawn(handle_connection(server, host.runtime.clone()));
+            crate::transport::client::host_runtime().spawn(handle_connection(server, host.runtime.clone()));
             let mut peer = peers.recv().await.unwrap();
             let hello = read_message(&mut peer).await.unwrap().unwrap();
             write_message(&mut to_host, &hello).await.unwrap();

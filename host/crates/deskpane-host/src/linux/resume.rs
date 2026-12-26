@@ -326,9 +326,9 @@ impl OnDemand {
             _ = disabled.changed() => return Err(CLOSED.into()),
             result = Portal::launch(cmd, &self.client, self.input, self.audio, Consent::Remember(old.as_deref())) => result?,
         };
-        let mut state = runtime.state.lock().await;
         // Consent can take a while. A revocation saved meanwhile disables this.
-        let current = runtime.refresh_state(&mut state).is_ok();
+        let current = runtime.refresh_state().await.is_ok();
+        let state = runtime.state.lock().await;
         if !current || !state.control_enabled || !self.allows(hello) || !portal.live() {
             portal.close();
             return Err(CLOSED.into());
@@ -349,18 +349,7 @@ impl HostRuntime {
     /// already holds the lock. Anyone else must not report a revocation that a
     /// running on-demand Host has not seen.
     pub(crate) fn lock_pairings(&self) -> Result<Option<FileLock>, String> {
-        if self.on_demand.is_some() || self.pairing_lock.is_some() {
-            return Ok(None);
-        }
-        match lock(self.store.dir()) {
-            Ok(file) => Ok(Some(file)),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(
-                "another Host is sharing on demand from this state directory. Nothing was saved. \
-                 Make the change in its console or stop it first"
-                    .into(),
-            ),
-            Err(e) => Err(format!("could not lock the pairing state: {e}")),
-        }
+        self.store.lock_pairings(self.on_demand.is_some() || self.pairing_lock.is_some())
     }
 
     /// For one-shot commands. Locks first and then reads the pairings again, so
@@ -407,27 +396,44 @@ impl HostRuntime {
             }
         }
         if forget {
-            self.forget_consent(client.ok_or("forget requires an on-demand Host")?)?;
+            self.store.forget_consent(client.ok_or("forget requires an on-demand Host")?)?;
         }
         Ok(())
     }
+}
+
+impl HostStore {
+    pub(crate) fn lock_pairings(&self, held: bool) -> Result<Option<FileLock>, String> {
+        if held {
+            return Ok(None);
+        }
+        match lock(self.dir()) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(
+                "another Host is sharing on demand from this state directory. Nothing was saved. \
+                 Make the change in its console or stop it first"
+                    .into(),
+            ),
+            Err(e) => Err(format!("could not lock the pairing state: {e}")),
+        }
+    }
 
     /// Finishes consent cleanup that an earlier process could not. Newer consent
-    /// is kept. The caller holds the state lock, so none is being saved.
-    pub(crate) fn sweep_consent(&self) -> Result<(), String> {
-        let _lock = self.lock_pairings()?;
-        sweep(&self.store).map_err(|e| e.to_string())
+    /// is kept. The pairing lock excludes other processes during the sweep.
+    pub(crate) fn sweep_consent(&self, held: bool) -> Result<(), String> {
+        let _lock = self.lock_pairings(held)?;
+        sweep(self).map_err(|e| e.to_string())
     }
 
     /// Finishes the cleanup for a device that is no longer paired. Another
     /// process may have paired it again since the caller looked.
-    pub(crate) fn forget_unpaired(&self, client: &str) -> Result<(), String> {
-        match filename(self.store.dir(), client).symlink_metadata() {
+    pub(crate) fn forget_unpaired(&self, client: &str, held: bool) -> Result<(), String> {
+        match filename(self.dir(), client).symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             _ => (),
         }
-        let _lock = self.lock_pairings()?;
-        let saved = self.store.read_current().map_err(|e| e.to_string())?;
+        let _lock = self.lock_pairings(held)?;
+        let saved = self.read_current().map_err(|e| e.to_string())?;
         if saved.paired_clients.iter().any(|c| c.client_id == client) {
             return Err("this device was paired again. Try again to revoke it".into());
         }
@@ -436,7 +442,7 @@ impl HostRuntime {
 
     /// Removes the saved consent of one device. The caller holds the pairing lock.
     pub(crate) fn forget_consent(&self, client: &str) -> Result<(), String> {
-        let path = filename(self.store.dir(), client);
+        let path = filename(self.dir(), client);
         let dir = path.parent().unwrap();
         match dir.symlink_metadata() {
             Ok(meta) if meta.is_dir() && private(&meta) => (),
@@ -816,7 +822,7 @@ mod tests {
         let mut state = rt.store.load_state().unwrap();
         let devices = std::mem::take(&mut state.paired_clients);
         rt.store.save_state(&state).unwrap();
-        rt.refresh_state(&mut *rt.state.lock().await).unwrap();
+        rt.refresh_state().await.unwrap();
 
         // Another process pairs one again and gets its consent, while this one
         // still knows it as revoked. Neither cleanup may touch that.
@@ -827,7 +833,7 @@ mod tests {
         rt.store.save_state(&state).unwrap();
         vault("iroh:a").save("newer".into()).unwrap();
         assert!(rt.state.lock().await.paired_clients.is_empty());
-        assert!(rt.forget_unpaired("iroh:a").is_err());
+        assert!(rt.store.forget_unpaired("iroh:a", false).is_err());
 
         // Not records of this application, or not certain to be.
         let portal = rt.store.dir().join("portal");
@@ -839,10 +845,10 @@ mod tests {
         symlink(path("iroh:b"), name("e")).unwrap();
         // A read error is not a reason to remove it, but to try again.
         mode(&path("iroh:b"), 0o000);
-        assert!(rt.sweep_consent().is_err());
+        assert!(rt.store.sweep_consent(false).is_err());
         assert!(path("iroh:b").exists());
         mode(&path("iroh:b"), 0o600);
-        assert!(rt.sweep_consent().is_err());
+        assert!(rt.store.sweep_consent(false).is_err());
         assert!(!path("iroh:b").exists());
         for kept in [portal.join("notes.txt"), name("c"), name("d"), name("e")] {
             assert!(kept.symlink_metadata().is_ok(), "{kept:?}");
@@ -930,7 +936,7 @@ mod tests {
         let running = OnDemand::new(&rt.store, &mut state, "tls", false, false).unwrap();
         running.vault.save("newer".into()).unwrap();
         drop(running);
-        rt.refresh_state(&mut *rt.state.lock().await).unwrap();
+        rt.refresh_state().await.unwrap();
         assert!(consent.exists() && rt.unsaved.lock().unwrap().is_empty());
     }
 
