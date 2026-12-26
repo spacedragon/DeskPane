@@ -35,7 +35,7 @@ use crate::sync::{
     AvSyncEngine, AvSyncSnapshot, EffectiveSyncMode, ModeClassifier, SyncModePolicy,
     VideoPacingQueue,
 };
-use crate::model::frame_rate::{DEFAULT_HZ, DecoderLimit, FrameRate, HostLimits};
+use crate::model::frame_rate::{DEFAULT_HZ, FrameRate, HostLimits};
 use crate::model::clipboard::{ClipboardSyncController, LocalClipboard, News};
 use crate::model::clipboard_owner::{ClipboardOwner, Held};
 use crate::model::file_clipboard::{Fetch, Upload};
@@ -200,7 +200,6 @@ pub struct AppController {
     pub host_limits: HostLimits,
     /// Refresh rate of the display that shows the session window.
     display_hz: u32,
-    decoder_limit: DecoderLimit,
     /// The connected Host detects scenes. Otherwise Auto uses local signals.
     pub host_scene: bool,
     /// Foreground application on the Host, while its rule can be edited.
@@ -557,7 +556,6 @@ impl AppController {
             host_video_policy: false,
             host_limits: HostLimits::default(),
             display_hz: DEFAULT_HZ,
-            decoder_limit: DecoderLimit::default(),
             host_scene: false,
             app_scene: None,
             host_virtual_display: false,
@@ -692,7 +690,7 @@ impl AppController {
         let wake = self.stream.game_draw.after_update(cx, game, changed)?;
         // A faster stream than the display cannot show every picture anyway.
         #[cfg(target_os = "macos")]
-        let pair = self.target_fps() <= self.display_hz;
+        let pair = self.requested_fps() <= self.display_hz;
         Some(move || {
             #[cfg(target_os = "macos")]
             if pair {
@@ -973,7 +971,7 @@ impl AppController {
         }
     }
 
-    fn session_host_id(&self) -> Option<&str> {
+    pub(super) fn session_host_id(&self) -> Option<&str> {
         self.media_host_id.as_deref()
     }
 
@@ -1063,7 +1061,7 @@ impl AppController {
         let ctx = crate::model::bitrate::BitrateContext {
             width,
             height,
-            fps: self.target_fps(),
+            fps: self.requested_fps(),
             codec,
             ten_bit: false,
             chroma,
@@ -1079,7 +1077,7 @@ impl AppController {
             self.mode_classifier.effective_mode() == EffectiveSyncMode::Game,
             bitrate.manual_limit_mbps,
             bitrate.wire_start_mbps(),
-            self.decoder_limit.current(self.target_fps()),
+            self.stream.decoder_limit.current(self.requested_fps()),
         );
         policy.office_chroma_444 = self
             .session_host_id()
@@ -1101,25 +1099,9 @@ impl AppController {
         self.frame_rate().on(self.display_hz)
     }
 
-    fn target_fps(&self) -> u32 {
-        self.requested_fps()
-    }
-
     /// The rate the Host reports for the running stream.
     pub fn effective_fps(&self) -> Option<u32> {
         self.stream.target_fps().filter(|_| self.network_video_active())
-    }
-
-    /// The actual cap currently taking effect (Host ceiling or reported rate if lower).
-    pub fn applied_fps(&self) -> u32 {
-        self.effective_fps().unwrap_or_else(|| {
-            let requested = self.requested_fps();
-            if self.network_video_active() {
-                self.host_limits.start_fps(requested)
-            } else {
-                requested
-            }
-        })
     }
 
     pub fn set_frame_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
@@ -1132,20 +1114,29 @@ impl AppController {
 
     /// The session window moved to another display, or its mode changed.
     pub fn set_display_hz(&mut self, hz: u32) {
-        if hz != self.display_hz {
+        let changed = hz != self.display_hz;
+        if changed {
             self.display_hz = hz;
             self.video_pacer.set_refresh(Duration::from_secs(1) / hz);
+        }
+        if std::mem::take(&mut self.stream.waiting_for_display) {
+            if self.network_video_active() && !self.stream.visibility.suspended() {
+                self.request_network_video();
+            }
+        } else if changed {
             self.follow_frame_rate();
         }
     }
 
     fn follow_frame_rate(&mut self) {
-        self.decoder_limit.target(self.target_fps());
+        self.stream.decoder_limit.target(self.requested_fps());
         self.send_video_policy();
     }
 
     fn send_video_policy(&self) {
-        if self.host_video_policy && self.network_video_active() && !self.stream.visibility.suspended() {
+        if self.host_video_policy && self.network_video_active()
+            && !self.stream.waiting_for_display && !self.stream.visibility.suspended()
+        {
             self.host_client.send(WireMessage::v1(MessageBody::SetVideoPolicy(self.video_policy())));
         }
     }
@@ -1616,7 +1607,7 @@ impl AppController {
     }
 
     pub(super) fn set_session_visible(&mut self, visible: bool) {
-        let active = self.network_video_active();
+        let active = self.network_video_active() && !self.stream.waiting_for_display;
         self.av_sync.lock().set_window_hidden(!visible);
         if !visible {
             self.video_pacer.clear();
@@ -1733,7 +1724,7 @@ impl AppController {
                     self.sync_snapshot,
                 );
                 if let Some((received, decoded)) = self.stream.decoder_load()
-                    && self.decoder_limit.observe(received, decoded)
+                    && self.stream.decoder_limit.observe(received, decoded)
                 {
                     self.send_video_policy();
                 }
@@ -2444,7 +2435,7 @@ impl AppController {
                             }
                         }
                         VideoStreamState::Running => {
-                            self.stream.running();
+                            self.stream.running(status.fps);
                             {
                                 let mut sync = self.av_sync.lock();
                                 sync.set_protected_desktop(false);
@@ -3617,14 +3608,17 @@ impl AppController {
         if self.host_without_display() {
             return;
         }
+        // Headless connections have no viewer to wait for and use the fallback Hz.
+        let display = (!self.awaiting_desktop).then_some(self.display_hz);
+        let Some(max_fps) = self.stream.prepare_start_fps(display, self.frame_rate(), self.host_limits) else {
+            return;
+        };
         self.send_scene_lock();
-        self.stream.begin_video_request();
         let display_id = self
             .selected_display_id
             .clone()
             .or_else(|| self.remote_displays.first().map(|d| d.id.clone()))
             .unwrap_or_else(|| "DISPLAY1".to_string());
-        self.decoder_limit.target(self.target_fps());
         self.host_client
             .send(WireMessage::v1(MessageBody::StartStream(StartStream {
                 stream_id: 0,
@@ -3633,7 +3627,7 @@ impl AppController {
                 max_width: 3840,
                 max_height: 2160,
                 scale_factor: 2.0,
-                max_fps: self.host_limits.start_fps(self.target_fps()),
+                max_fps,
                 policy: self.host_video_policy.then(|| self.video_policy()),
                 cursor_mode: StreamCursorMode::RemoteOnly,
             })));
@@ -4359,12 +4353,16 @@ impl AppController {
             self.focus_session_window(cx);
             return;
         }
+        // A connection that is already established can start video synchronously
+        // below, before show_session_window creates the viewer.
+        self.awaiting_desktop = self.session_window.is_none();
         let selected_id = self.selected_host_id.clone();
         self.resume_on_canvas_click = false;
         match control_mode {
             ControlState::Controlling => {
                 match self.lifecycle.enter_desktop(selected_id.as_deref()) {
                     Some(SessionCommand::PromptPairing) => {
+                        self.awaiting_desktop = false;
                         self.push_notice(
                             NoticeLevel::Info,
                             tr::pair_or_view().to_string(),
@@ -4423,11 +4421,11 @@ impl AppController {
 
         // Only a new remote session needs Welcome. Local previews and existing
         // windows (including a reconnect) keep their own lifecycle.
-        if self.session_window.is_none() && self.host_link().is_connecting() {
-            self.awaiting_desktop = true;
+        if self.awaiting_desktop && self.host_link().is_connecting() {
             cx.notify();
             return;
         }
+        self.awaiting_desktop = false;
         self.show_session_window(cx);
     }
 

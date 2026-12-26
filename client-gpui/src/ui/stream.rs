@@ -1,6 +1,7 @@
 //! Local monotonic timings only. Metal times are differenced only against Metal times.
 use deskpane_i18n as tr;
 use crate::bridge::NativeBridge;
+use crate::model::frame_rate::{DecoderLimit, FrameRate, HostLimits};
 use crate::sync::{AvSyncEngine, AvSyncSnapshot};
 use crate::transport::NetworkVideoMetrics;
 use deskpane_protocol::{HostWindow, VideoHealth, VideoPresented};
@@ -226,6 +227,9 @@ pub(super) struct Stream {
     picked_at: Option<Instant>,
     waiting: Option<Instant>,
     behind: Option<(u16, Instant)>,
+    pub decoder_limit: DecoderLimit,
+    pub waiting_for_display: bool,
+    pub start_fps: Option<u32>,
     target: Option<(u32, u32)>,
     display: Arc<Mutex<Display>>,
     start: Instant,
@@ -271,6 +275,9 @@ impl Default for Stream {
             picked_at: None,
             waiting: None,
             behind: None,
+            decoder_limit: Default::default(),
+            waiting_for_display: false,
+            start_fps: None,
             target: None,
             display: Default::default(),
             start: Instant::now(),
@@ -305,7 +312,28 @@ impl Stream {
         };
     }
 
-    pub fn begin_video_request(&mut self) {
+    fn reset_rates(&mut self) {
+        self.start_fps = None;
+        self.target = None;
+        self.frame_rates = None;
+        self.host = None;
+        self.stats = Default::default();
+    }
+
+    /// Welcome can arrive before the viewer exists. Legacy hosts cannot
+    /// correct a guessed refresh rate once StartStream has been sent.
+    pub fn prepare_start_fps(&mut self, display: Option<u32>, rate: FrameRate, limits: HostLimits) -> Option<u32> {
+        self.waiting_for_display = display.is_none();
+        let requested = rate.on(display?);
+        self.decoder_limit.target(requested);
+        let fps = limits.start_fps(self.decoder_limit.current(requested));
+        self.begin_video_request(fps);
+        Some(fps)
+    }
+
+    fn begin_video_request(&mut self, fps: u32) {
+        self.reset_rates();
+        self.start_fps = Some(fps);
         self.request_number += 1;
         self.request_at = Some(Instant::now());
         self.written = None;
@@ -377,6 +405,7 @@ impl Stream {
     }
 
     pub fn clear_source(&mut self) {
+        self.reset_rates();
         self.game_draw.clear();
         self.health = None;
         self.display.lock().recovering = None;
@@ -394,7 +423,10 @@ impl Stream {
         category
     }
 
-    pub fn running(&mut self) {
+    pub fn running(&mut self, fps: Option<u32>) {
+        if let Some(fps) = fps.filter(|v| *v > 0) {
+            self.target = Some((fps, 0));
+        }
         // The host has sent its first frame; it has not necessarily been shown.
         self.capture_blocked = false;
     }
@@ -430,7 +462,9 @@ impl Stream {
         }
         self.health = Some((h, at));
         if let Some(w) = h.window {
-            self.target = Some((w.target_fps, w.target_bps));
+            if w.target_fps > 0 {
+                self.target = Some((w.target_fps, w.encoder_bps));
+            }
             self.host = h.window;
         }
         self.input_peak = self.input_peak.max(input);
@@ -899,6 +933,65 @@ mod tests {
     }
 
     #[test]
+    fn first_request_waits_for_the_viewer_and_reconnect_uses_current_display() {
+        let mut s = Stream::default();
+        let old = HostLimits::default();
+        let new = HostLimits { max_fps: Some(90), ..old };
+        assert_eq!(s.prepare_start_fps(None, FrameRate::Half, old), None);
+        assert!(s.waiting_for_display);
+        assert_eq!(s.request_number, 0);
+        assert_eq!(s.prepare_start_fps(Some(120), FrameRate::Half, old), Some(60));
+        assert!(!s.waiting_for_display);
+        assert_eq!(s.request_number, 1);
+        // Changing the preference cannot retroactively change the legacy request.
+        assert_eq!(old.policy(false, None, 240).max_fps, None);
+        assert_eq!(s.start_fps, Some(60));
+        assert_eq!(s.target_fps(), None);
+        s.start(0, 0);
+        assert_eq!(s.prepare_start_fps(Some(165), FrameRate::Half, new), Some(83));
+        for (choice, hz, expected) in [
+            (FrameRate::Half, 24, 15), (FrameRate::Half, 75, 38),
+            (FrameRate::Higher, 120, 90), (FrameRate::Custom(75), 144, 75),
+        ] {
+            let requested = choice.on(hz);
+            s.decoder_limit.target(requested);
+            let policy = new.policy(false, None, s.decoder_limit.current(requested));
+            assert_eq!(policy.max_fps, Some(expected));
+            assert_eq!(s.prepare_start_fps(Some(hz), choice, new), Some(u32::from(expected)));
+        }
+    }
+
+    #[test]
+    fn stream_rate_is_reported_not_inferred_and_restarts_cleanly() {
+        let mut s = Stream::default();
+        s.begin_video_request(120);
+        assert_eq!(s.start_fps, Some(120));
+        assert_eq!(s.target_fps(), None);
+        s.running(None);
+        assert_eq!(s.target_fps(), None);
+        s.running(Some(90));
+        assert_eq!(s.target_fps(), Some(90));
+        let mut h = health(1, 1);
+        h.window = Some(HostWindow {
+            target_fps: 60, target_bps: 45_000_000, encoder_bps: 20_000_000,
+            ..Default::default()
+        });
+        s.update(h, Instant::now(), 0);
+        assert_eq!(s.target, Some((60, 20_000_000)));
+        s.begin_video_request(75);
+        assert_eq!(s.target_fps(), None);
+        assert!(s.host.is_none());
+        s.decoder_limit.target(120);
+        for _ in 0..3 {
+            s.decoder_limit.observe(120., 80.);
+        }
+        assert_eq!(s.decoder_limit.current(120), 60);
+        s.start(0, 0);
+        assert_eq!(s.decoder_limit.current(120), 120);
+        assert_eq!(s.start_fps, None);
+    }
+
+    #[test]
     fn absent_source_count_never_uses_sampled_capture() {
         for (duration_ms, source_updates, expected) in [
             (1000, None, None),
@@ -1166,7 +1259,7 @@ mod tests {
         assert_eq!(row["rebuild_active"], "desktop_access");
         assert_eq!(row["present"], 1);
         assert!(row["present_seq"].is_null());
-        s.running();
+        s.running(None);
         assert!(s.receipt().is_none());
         assert!(!s.request(Request::Gap(4)));
         let fresh = VideoPresented { epoch: 5, seq: 1 };
@@ -1320,7 +1413,7 @@ mod tests {
             log: Some(tx),
             ..Default::default()
         };
-        s.begin_video_request();
+        s.begin_video_request(60);
         let at = Instant::now();
         s.request_written(at, at, 27);
         s.first_decode = Some(Instant::now());
@@ -1336,7 +1429,7 @@ mod tests {
         assert!(row["client_startup"]["write_to_present_callback_us"].is_number());
         assert_eq!(row["client_startup"]["present_epoch_seq"], json!([1, 1]));
         s.invalidate();
-        s.begin_video_request();
+        s.begin_video_request(60);
         s.window -= Duration::from_secs(1);
         s.sample(1, 0, (0, 0), None, None, AvSyncSnapshot::default());
         let row: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
@@ -1351,10 +1444,10 @@ mod tests {
             log: Some(tx),
             ..Default::default()
         };
-        s.begin_video_request();
+        s.begin_video_request(60);
         let old = Instant::now();
         s.invalidate();
-        s.begin_video_request();
+        s.begin_video_request(60);
         s.request_written(old, old, 999);
         assert!(s.written.is_none());
         let start = Instant::now();

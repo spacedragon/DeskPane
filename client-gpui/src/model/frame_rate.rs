@@ -98,7 +98,7 @@ impl FrameRate {
     pub fn on(self, hz: u32) -> u32 {
         match self {
             // 0.5x rounds half up (e.g. 75 Hz -> 38, 165 Hz -> 83).
-            Self::Half => hz.div_ceil(2),
+            Self::Half => hz.div_ceil(2).max(u32::from(CUSTOM_MIN_FPS)),
             Self::Auto => hz,
             Self::Higher => (hz * 3).div_ceil(2),
             Self::Double => hz * 2,
@@ -251,13 +251,17 @@ mod tests {
     #[test]
     fn choices_follow_the_display() {
         let on = |hz| FrameRate::MULTIPLIERS.map(|r| r.on(hz));
+        for hz in 24..=29 {
+            assert_eq!(on(hz)[0], 15);
+        }
+        assert_eq!(on(90), [45, 90, 135, 180]);
         assert_eq!(on(60), [30, 60, 90, 120]);
         assert_eq!(on(75), [38, 75, 113, 150]);
         assert_eq!(on(120), [60, 120, 180, 240]);
         assert_eq!(on(144), [72, 144, 216, 288]);
         assert_eq!(on(165), [83, 165, 248, 330]);
         // Custom value stays fixed regardless of which display the window moves to.
-        for hz in [60, 120, 144, 165, 240] {
+        for hz in [24, 60, 75, 90, 120, 144, 165, 240] {
             assert_eq!(FrameRate::Custom(75).on(hz), 75);
         }
         assert_eq!(FrameRate::parse_custom("15"), Ok(15));
