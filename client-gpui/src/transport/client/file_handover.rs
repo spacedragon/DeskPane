@@ -174,9 +174,18 @@ fn record() -> PairedHostRecord {
     }
 }
 
-fn turn_to(owner: &mut ClipboardOwner) {
+async fn turn_to(owner: &mut ClipboardOwner) {
     let _ = owner.check(|| true, None, false);
-    assert!(matches!(owner.check(|| true, None, true), Turn::Taken { .. }));
+    // Tapped signals from inside poll_write, before the send releases its
+    // claim lock. Poll the same focus as the UI does, within the case timeout.
+    loop {
+        match owner.check(|| true, None, true) {
+            Turn::Taken { .. } => return,
+            Turn::Ours => panic!("expected a new clipboard turn"),
+            Turn::Theirs => {}
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// Bytes of all files below, finished or not. One that gets its final name
@@ -282,7 +291,7 @@ impl Files {
         lease.update(true, true);
         let owner = || ClipboardOwner::new(Some(root.path().join("clipboard-owner")));
         let (mut a, b) = (owner(), owner());
-        turn_to(&mut a);
+        turn_to(&mut a).await;
         Self { line, client, clip, lease, a, b, ours, theirs, there, here, _root: root }
     }
 
@@ -388,7 +397,7 @@ async fn blocked_write(upload: bool, prefix: usize, event: &str) -> usize {
             files.client.send(WireMessage::v1(MessageBody::ClipboardToggle(ClipboardToggle { enabled: false })));
             assert!(!files.clip.is_authorized());
         }
-        "owner" | "picked" => turn_to(&mut files.b),
+        "owner" | "picked" => turn_to(&mut files.b).await,
         "busy" | "timeout" => {}
         _ => unreachable!(),
     }
@@ -484,9 +493,9 @@ async fn transfer(upload: bool, ready: bool, picked: bool, event: &str) {
             true
         }
         _ => {
-            turn_to(&mut files.b);
+            turn_to(&mut files.b).await;
             if event == "taken and taken back" {
-                turn_to(&mut files.a);
+                turn_to(&mut files.a).await;
             }
             true
         }
