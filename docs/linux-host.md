@@ -144,7 +144,7 @@ Use this only on a dedicated test desktop, after iroh pairing and with permissio
 
 - By default only one display is requested. It must be chosen and approved in the local portal. Denial, timeout, a missing pairing, a global pause, a mock backend, root or an environment other than KDE Wayland prevents sharing. Remote messages cannot start local consent. For terminals only, use an ordinary `serve`.
 - `--share-input` requests keyboard and pointer permission from RemoteDesktop. Input is enabled only if both are granted and an explicit display source with a valid logical size is returned. It uses the portal's logical coordinates and evdev key codes. Device token checks, video visibility and the input release mechanism stay in place. Single windows and relative mouse are not supported.
-- `--share-clipboard` allows **bidirectional plain text and PNG from the whole desktop** for this device. Add it alongside `--share-input` to either the launcher or the Host CLI. Input alone leaves sync off. There is no separate clipboard consent dialog. The peer must enable sync and both global and device permissions must allow it. Copies from other applications can expose secrets.
+- `--share-clipboard` allows **bidirectional plain text and PNG from the whole desktop** for this device. Add it alongside `--share-input` to either the launcher or the Host CLI. Input alone leaves sync off. There is no separate clipboard consent dialog. The paired client must enable sync and have control of the desktop. Copies from other applications can expose secrets.
 - The Portal Host needs active video, control, an unlocked KDE Wayland desktop, exactly one seat and a supported Wayland data-control manager. Terminal-only, headless, X11 Host and Gaming Mode sessions do not offer sync. An [X11 or Wayland client](linux-client.md#clipboard) can connect to the Wayland Host. Unavailable Wayland access leaves sync off.
 - **Text** must be valid UTF-8, at most 64 KiB, without NUL. When sending text to the client, the Portal Host skips an update if its full JSON payload exceeds 128 KiB after escaping. The session stays open. This applies only to outgoing clipboard text.
 - **PNG** requires both peers to negotiate image support, live clipboard permission updates and control state. A current image grant is also required. The limits are 32 MiB per PNG, 33,177,600 pixels total and 16,384 pixels per side. Use **Copy Image** to offer `image/png` without a text alternative. See [format selection on X11 and Wayland](linux-client.md#clipboard). The Host ignores file lists and the primary selection. Clipboard sync does not transfer files.
@@ -183,16 +183,18 @@ Set `DESKPANE_PORTAL_DIAGNOSTICS=1` for the Host process only in the next test t
 
 ### Verification Without Touching a Real Desktop
 
-Run the following tests in `host/`. The first uses only a new private D-Bus and a mock portal. The other two explicitly select multimedia cases that are normally skipped. They use temporary identities, an isolated HOME, synthetic GStreamer data and loopback QUIC without a relay. Do not run the portal helper script directly.
+Run the following tests in `host/`. The first uses only a new private D-Bus and a mock portal. The other three explicitly select multimedia cases that are normally skipped. They use temporary identities, an isolated HOME, synthetic GStreamer data and loopback QUIC without a relay. Do not run the portal helper script directly.
 
 ```bash
-timeout 15 env -i PATH=/usr/bin:/bin /usr/bin/python3 -I crates/deskpane-host/tests/linux_portal.py
+timeout 60 env -i PATH=/usr/bin:/bin /usr/bin/python3 -I crates/deskpane-host/tests/linux_portal.py
 cargo test -p deskpane-host --lib --locked linux::tests::synthetic_portal_media_over_local_quic -- --ignored --exact
 cargo test -p deskpane-host --lib --locked linux::tests::on_demand_reconnects_show_a_first_picture_each_time -- --ignored --exact
 cargo test -p deskpane-host --lib --locked linux::tests::system_sharing_serves_multiple_paired_devices_in_turn -- --ignored --exact
 ```
 
-To verify real KDE portal consent across reconnects, app restarts and a simulated reboot on a private bus with a virtual KWin compositor (without touching your real `~/.deskpane` or KDE permission store), run `scripts/test-linux-consent.sh`.
+From the repository root, run `scripts/test-linux-consent.sh` to check the real KDE portal on a private bus with a virtual KWin output and a temporary home. It tests two paired devices, reconnects, revocation and setup again. To simulate a reboot, it restarts the bus, compositor and portal with the same temporary home.
+
+We also tested two copies of the application on separate virtual KDE desktops in an isolated network. Starting with fresh profiles, we paired with a connection code, verified the refusal before setup, clicked **Set up** once and used the remote keyboard and mouse. The client reconnected without another prompt after disconnecting, restarting the application and recreating both desktop sessions. A physical screen, a separate client computer and a hardware reboot still need a manual check.
 
 The mock portal covers consent, partial consent, cancellation, other endings, a missing optional size, an invalid size, passing file descriptors, a simulated pipeline startup failure and the method parameters for keyboard and mouse. The GStreamer and FFmpeg components listed above are required. The synthetic media test checks H.264 IDR frames, embedded parameter sets, Opus datagrams, revocation and stream states. The on-demand test checks that the first and the following frames of every reconnect belong to the same generation and that background requests do not start the helper. None of these tests read a real screen, audio or clipboard or inject events into the user's desktop.
 
