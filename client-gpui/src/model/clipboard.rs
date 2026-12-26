@@ -204,6 +204,8 @@ pub struct ClipboardSyncController {
     pub last_confirmed_host_seq: u64,
     pub last_synced_at: Option<Instant>,
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) last_revoked_count: Option<i64>,
     last_observed_change_count: i64,
     suppressed_change_count: Option<i64>,
     /// The newest copy, whether the Host has it, and what a paste does.
@@ -232,6 +234,8 @@ impl ClipboardSyncController {
             connected: false,
             last_confirmed_host_seq: 0,
             last_synced_at: None,
+            #[cfg(all(test, target_os = "linux"))]
+            last_revoked_count: None,
             last_observed_change_count: initial_change_count,
             suppressed_change_count: None,
             paste: PasteGate::default(),
@@ -605,6 +609,10 @@ impl ClipboardSyncController {
             }
             #[cfg(target_os = "linux")]
             ClipboardText::Revoked => {
+                #[cfg(test)]
+                {
+                    self.last_revoked_count = Some(current_change_count);
+                }
                 self.paste.refused(current_change_count, Undelivered::Failed, false);
                 return None;
             }

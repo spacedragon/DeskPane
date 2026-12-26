@@ -60,7 +60,28 @@ struct Peer {
 
 impl Peer {
     fn drain(&mut self, s: &mut Session<'_>) {
-        let presses = s.pasted();
+        let mut ctrl = false;
+        let mut v = false;
+        let mut keys = Vec::new();
+        let presses = s.observe_input(|event| {
+            let InputEvent::Key { key, pressed, repeat } = *event else {
+                return;
+            };
+            keys.push((key, pressed, repeat));
+            assert!(!repeat, "repeated key: {keys:?}");
+            let down = match key {
+                KeyCode::ControlLeft => &mut ctrl,
+                KeyCode::KeyV => {
+                    assert!(ctrl, "V outside Ctrl: {keys:?}");
+                    &mut v
+                }
+                _ => panic!("unexpected key: {keys:?}"),
+            };
+            assert_ne!(*down, pressed, "unbalanced key: {keys:?}");
+            *down = pressed;
+        });
+        println!("wire keys={keys:?}");
+        assert!(!ctrl && !v, "key left down: {keys:?}");
         assert!(
             presses == 0 || self.writes == s.updates.len(),
             "paste raced a write"
@@ -175,8 +196,20 @@ fn isolated_cached_copy() {
     host.drain(&mut s);
     assert_eq!((host.writes, host.acks, host.pasted.len()), (0, 0, 0));
 
+    // Only a positive revoked read for B can pass, never a Busy timeout.
     poll_copy(&mut s);
+    s.ctrl.read_with(s.app, |c, _| {
+        assert_eq!(c.clipboard_controller.last_revoked_count, Some(b));
+        assert!(!c.clipboard_controller.paste.is_unread());
+    });
     s.shortcut();
+    s.ctrl.read_with(s.app, |c, _| {
+        assert_eq!(
+            c.clipboard_controller.paste.outcome(),
+            Some(Paste::Refuse(Undelivered::Failed))
+        );
+        assert!(c.input_controller.paste_waiting_since().is_none());
+    });
     s.tick();
     host.drain(&mut s);
     assert!(s.updates.is_empty());

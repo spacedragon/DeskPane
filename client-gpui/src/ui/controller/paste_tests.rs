@@ -210,6 +210,10 @@ impl<'a> Session<'a> {
 
     /// Reads everything sent so far. Returns how often V was pressed.
     fn pasted(&mut self) -> usize {
+        self.observe_input(|_| {})
+    }
+
+    fn observe_input(&mut self, mut observe: impl FnMut(&InputEvent)) -> usize {
         // Lowest priority, so nothing sent earlier follows it.
         let marker = ClipboardAck {
             update_id: "marker".into(),
@@ -237,6 +241,7 @@ impl<'a> Session<'a> {
                     self.updates.push((update.update_id, update.text, self.session_id))
                 }
                 MessageBody::InputEvent(event) => {
+                    observe(&event.event);
                     let paste = InputEvent::Key {
                         key: KeyCode::KeyV,
                         pressed: true,
