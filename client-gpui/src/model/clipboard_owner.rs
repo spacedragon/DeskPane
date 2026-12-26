@@ -104,12 +104,38 @@ fn read_record(path: &Path) -> io::Result<Vec<u8>> {
     read_open(&open_record(path, false)?)
 }
 
+/// A record that this process has locked. Closing it would not be enough to
+/// unlock it: a process that is being started at this moment has a copy of it
+/// until its own program runs, and the lock lasts as long as any copy.
+#[derive(Debug)]
+struct Locked(File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+impl std::ops::Deref for Locked {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
 // On Windows an exclusive lock also denies reads through another handle.
 // Only contention on the lock itself is retryable.
-fn shared(file: &Path, extension: &str) -> Result<File, TryLockError> {
+fn shared(file: &Path, extension: &str) -> Result<Locked, TryLockError> {
     let record = open_record(&file.with_extension(extension), false).map_err(TryLockError::Error)?;
     record.try_lock_shared()?;
-    Ok(record)
+    Ok(Locked(record))
 }
 
 fn read_open(file: &File) -> io::Result<Vec<u8>> {
@@ -147,8 +173,8 @@ pub struct Claim {
 #[must_use]
 pub struct Held {
     // Only for one nonblocking transport submission. Drop before the main lock.
-    focus: Option<(File, File)>,
-    lock: File,
+    focus: Option<(Locked, Locked)>,
+    lock: Locked,
     _stays_here: std::marker::PhantomData<*const ()>,
 }
 
@@ -175,7 +201,7 @@ impl Claim {
     // Lock order: clipboard (if needed), intent, focus. Never wait while
     // holding another lock. A transport writer keeps both shared handles
     // until its single nonblocking submission returns.
-    fn verified_focus(&self) -> Result<(File, File), Attempt> {
+    fn verified_focus(&self) -> Result<(Locked, Locked), Attempt> {
         if self.ended.load(Ordering::Acquire) {
             return Err(Attempt::Lost);
         }
@@ -386,7 +412,7 @@ fn try_lock(file: &Path, extension: &str) -> Attempt {
     let lock = open_record(&file.with_extension(extension), true);
     let Ok(lock) = lock else { return Attempt::Lost };
     match lock.try_lock() {
-        Ok(()) => Attempt::Held(Held { focus: None, lock, _stays_here: Default::default() }),
+        Ok(()) => Attempt::Held(Held { focus: None, lock: Locked(lock), _stays_here: Default::default() }),
         Err(TryLockError::WouldBlock) => Attempt::Busy,
         Err(TryLockError::Error(_)) => Attempt::Lost,
     }
@@ -937,6 +963,32 @@ mod tests {
         assert_eq!(look(&mut a, true, "a", false), "theirs");
         assert_eq!(look(&mut a, true, "a", true), "again");
         assert!(!claim.holds());
+    }
+
+    /// A process that is being started has copies of all open files until its
+    /// own program runs. Such a copy shares the lock with the original.
+    #[test]
+    fn a_lock_ends_with_its_owner_and_not_with_a_starting_process() {
+        #[cfg(target_os = "macos")]
+        crate::bridge::NativeBridge::isolate_test_process();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clipboard-owner");
+        let (mut a, _) = two(&file);
+        assert_eq!(look(&mut a, true, "a", true), "taken");
+        let claim = a.claim().unwrap().clone();
+
+        let Attempt::Held(write) = claim.try_hold() else { panic!("no claim") };
+        let (focus, intent) = write.focus.as_ref().unwrap();
+        let copies = [&write.lock, focus, intent].map(|record| record.try_clone().unwrap());
+        for record in ["lock", "focus", "intent"] {
+            assert!(matches!(try_lock(&file, record), Attempt::Busy), "{record}");
+        }
+        drop(write);
+        for record in ["lock", "focus", "intent"] {
+            assert!(matches!(try_lock(&file, record), Attempt::Held(_)), "{record}");
+        }
+        assert!(claim.holds() && claim.hold().is_some());
+        drop(copies);
     }
 
     #[test]

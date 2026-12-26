@@ -90,6 +90,23 @@ async fn connect_tls(
     connector.connect(server_name, tcp).await.unwrap()
 }
 
+/// A grant on Linux carries a new generation for this device. Clients without
+/// live permission updates only have the one from their Welcome, so they must
+/// reconnect to use it. See docs/linux-host.md.
+const RECONNECT_AFTER_GRANT: bool = cfg!(target_os = "linux");
+
+/// The Host has one control session at a time and refuses the next one until
+/// it has noticed that the last one is gone.
+async fn session_over(host: &HostRuntime) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.active_session_client_id.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn managed_gate_drops_stalled_sessions_releases_inputs_and_rejects_reconnect() {
     use deskpane_host::{config::PairedClient, session::handle_connection};
@@ -284,18 +301,14 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
 
     // 3. Connect authenticated control session.
     let mut sess = connect_tls(server.local_addr, &identity.fingerprint_sha256).await;
-    write_message(
-        &mut sess,
-        &WireMessage::v1(MessageBody::Hello(Hello {
-            client_id: "mac-test-1".into(),
-            client_name: "Test Mac".into(),
-            auth_token: auth_token.clone(),
-            capabilities: Capabilities::default(),
-            session: None,
-        })),
-    )
-    .await
-    .unwrap();
+    let hello = WireMessage::v1(MessageBody::Hello(Hello {
+        client_id: "mac-test-1".into(),
+        client_name: "Test Mac".into(),
+        auth_token: auth_token.clone(),
+        capabilities: Capabilities::default(),
+        session: None,
+    }));
+    write_message(&mut sess, &hello).await.unwrap();
 
     match read_message(&mut sess).await.unwrap().unwrap().body {
         MessageBody::Welcome(w) => {
@@ -398,6 +411,31 @@ async fn pairing_input_release_clipboard_and_revoke_flow() {
     )
     .await
     .unwrap();
+    if RECONNECT_AFTER_GRANT {
+        write_message(
+            &mut sess,
+            &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
+                update_id: "u-mac-0".into(),
+                source_device_id: "mac-test-1".into(),
+                host_seq: None,
+                text: "too early".into(),
+            })),
+        )
+        .await
+        .unwrap();
+        match read_message(&mut sess).await.unwrap().unwrap().body {
+            MessageBody::ClipboardAck(ack) => assert!(!ack.applied),
+            other => panic!("expected clipboard_ack, got {:?}", other),
+        }
+        drop(sess);
+        session_over(&runtime).await;
+        sess = connect_tls(server.local_addr, &identity.fingerprint_sha256).await;
+        write_message(&mut sess, &hello).await.unwrap();
+        match read_message(&mut sess).await.unwrap().unwrap().body {
+            MessageBody::Welcome(w) => assert!(w.control_enabled && w.clipboard_enabled),
+            other => panic!("expected welcome, got {:?}", other),
+        }
+    }
     write_message(
         &mut sess,
         &WireMessage::v1(MessageBody::ClipboardUpdate(ClipboardUpdate {
@@ -530,8 +568,6 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
     let server = start_tls_server("127.0.0.1:0", &identity, running.clone())
         .await
         .unwrap();
-    let (mut client, stream) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(handle_connection(stream, running.clone()));
     let hello = Hello {
         client_id: "a".into(),
         client_name: "a".into(),
@@ -542,13 +578,22 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
         },
         session: None,
     };
-    write_message(&mut client, &WireMessage::v1(MessageBody::Hello(hello)))
+    let connect = || async {
+        let (mut client, stream) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(handle_connection(stream, running.clone()));
+        write_message(
+            &mut client,
+            &WireMessage::v1(MessageBody::Hello(hello.clone())),
+        )
         .await
         .unwrap();
-    assert!(matches!(
-        read_message(&mut client).await.unwrap().unwrap().body,
-        MessageBody::Welcome(w) if w.clipboard_enabled
-    ));
+        assert!(matches!(
+            read_message(&mut client).await.unwrap().unwrap().body,
+            MessageBody::Welcome(w) if w.clipboard_enabled
+        ));
+        client
+    };
+    let mut client = connect().await;
     let mut seq = 0;
     // Whether the session accepts clipboard text right now.
     macro_rules! accepts {
@@ -613,8 +658,20 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
     // A failure to save withdraws at once, is saved later, and never grants.
     let toggle =
         |enabled| WireMessage::v1(MessageBody::ClipboardToggle(ClipboardToggle { enabled }));
-    write_message(&mut client, &toggle(true)).await.unwrap();
-    assert!(accepts!() && saved("a"));
+    // Turns it back on for the client that was refused.
+    macro_rules! granted {
+        () => {{
+            write_message(&mut client, &toggle(true)).await.unwrap();
+            if RECONNECT_AFTER_GRANT {
+                assert!(!accepts!());
+                drop(client);
+                session_over(&running).await;
+                client = connect().await;
+            }
+            assert!(accepts!() && saved("a"));
+        }};
+    }
+    granted!();
     let path = tmp.path().join("host_state.json");
     let kept = tmp.path().join("kept.json");
     std::fs::rename(&path, &kept).unwrap();
@@ -640,8 +697,7 @@ async fn clipboard_permission_follows_the_saved_state_of_each_device() {
             let mode = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(tmp.path(), mode).unwrap()
         };
-        write_message(&mut client, &toggle(true)).await.unwrap();
-        assert!(accepts!() && saved("a"));
+        granted!();
         writable(0o500);
         write_message(&mut client, &toggle(false)).await.unwrap();
         assert!(!accepts!());

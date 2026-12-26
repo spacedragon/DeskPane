@@ -69,6 +69,22 @@ pub(crate) fn shared_runtime() -> &'static Runtime {
     })
 }
 
+/// For a Host in the same process as the client. It saves its settings with a
+/// disk sync, and a slow disk must not stop the two threads above, which serve
+/// the connections of all other tests as well.
+#[cfg(test)]
+pub(crate) fn host_runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("test-host")
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
