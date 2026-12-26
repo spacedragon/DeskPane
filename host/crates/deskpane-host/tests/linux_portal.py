@@ -432,6 +432,8 @@ def check(home):
         check_resize()
         check_layout_interleaving()
         check_fallback()
+        check_i420()
+        check_slow_native()
         check_encoder_timeout()
     finally:
         loop.quit()
@@ -487,6 +489,8 @@ def check_video():
             media.video(7, 120, 'bt709')
             picture(1)
             receive()
+            sps = packets[0].index(b'\x00\x00\x01\x67')
+            assert packets[0][sps + 6] == 52
             media.rate(7, 30)
             picture(2)
             receive()
@@ -582,7 +586,7 @@ def check_resize():
                              notify=lambda op, args: events.append((op, args)),
                              pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
     media = module['Media'](portal, False)
-    media.try_hardware = True
+    media.try_native = 'openh264'
     packets = []
     media.emit = lambda *args: packets.append(args)
 
@@ -624,13 +628,13 @@ def check_resize():
 
 def check_layout_interleaving():
     rng = random.Random(71)
-    for hardware in (False, True):
+    for backend in (None, 'vaapi', 'openh264'):
         events, packets = [], []
         portal = SimpleNamespace(node=42, size=(1280, 800), canvas_only=False,
                                  notify=lambda op, args: events.append((op, args)),
                                  pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
         media = module['Media'](portal, False)
-        media.try_hardware = hardware
+        media.try_native = backend
         media.emit = lambda *args: packets.append(args)
 
         def send(*args):
@@ -665,7 +669,7 @@ def check_layout_interleaving():
                 assert snapshot() == (8, 1, 2)
                 send('presented', 7, 1, 1)
                 click(False)
-                if hardware:
+                if backend:
                     media.video_error(media.worker)
                     send('presented', 8, 1, 2)
                     click(False)
@@ -683,7 +687,7 @@ def check_layout_interleaving():
                             send('stop_video')
                         elif action == 'late':
                             send('presented', *late)
-                        elif action == 'fail' and media.running and media.hardware:
+                        elif action == 'fail' and media.running and media.native:
                             media.video_error(media.worker)
                         elif action == 'idr' and media.running:
                             media.last_start = 0
@@ -742,6 +746,69 @@ def check_congestion():
     assert frames == list(range(59, 1200, 60))
 
 
+def check_slow_native():
+    media = module['Media'](None, False)
+    media.native = 'openh264'
+    media.generation = 7
+    media.running = True
+    media.fps = media.start_fps = 120
+    clock, frames = [0.], []
+
+    def offer(n):
+        buf = SimpleNamespace(pts=n, offset=n)
+        media.offer(SimpleNamespace(get_buffer=lambda: buf), 7)
+
+    class Slow:
+        def __init__(self, backend):
+            assert backend == 'openh264'
+
+        def encode(self, sample, fps, bps, matrix, key):
+            n = sample.get_buffer().offset
+            for i in range(1, 5):
+                clock[0] += 1 / fps
+                offer(n + i)
+            return b'V', n
+
+    def emit(kind, generation, data):
+        if kind == b'V':
+            frames.append(data)
+            media.sent(generation)
+            if len(frames) == 50:
+                media.running = False
+
+    media.emit = emit
+    with patch.dict(media.encode_loop.__globals__, Native=Slow,
+                    sample_format=lambda _: (320, 200, None)), patch.object(
+            module['time'], 'monotonic', side_effect=lambda: clock[0]):
+        offer(0)
+        media.encode_loop(7, 'bt709')
+    assert frames == list(range(0, 200, 4))
+
+
+def check_i420():
+    gst, video = module['Gst'], module['GstVideo']
+    caps = gst.Caps.from_string('video/x-raw,format=I420,width=320,height=200,framerate=60/1')
+    media = module['Media'](None, False)
+    media.running = True
+    media.native = 'openh264'
+    media.fps = 60
+    media.generation = 1
+    reports = []
+    media.emit = lambda _, gen, data: reports.append(struct.unpack('!II', data))
+    for pad, chroma in [(0, 128), (99, 128), (99, 127)]:
+        rows = [(bytes([val]) * width + bytes([pad]) * 8) * height
+                for val, width, height in [(16, 320, 200), (128, 160, 100), (chroma, 160, 100)]]
+        buf = gst.Buffer.new_wrapped(b'prefix00' + b''.join(rows))
+        video.buffer_add_video_meta_full(
+            buf, video.VideoFrameFlags.NONE, video.VideoFormat.I420, 320, 200, 3,
+            [8, 65608, 82408, 0], [328, 168, 168, 0])
+        sample = gst.Sample.new(buf, caps, None, None)
+        with module['i420'](sample) as raw:
+            assert raw == bytes([16]) * 64000 + bytes([128]) * 16000 + bytes([chroma]) * 16000
+        media.offer(sample, 1)
+    assert reports == [(1, 60), (0, 60), (1, 60)]
+
+
 def check_fallback():
     # No display or GPU. Drive the real state transitions for failed open,
     # failed trial and loss after startup. Keep the original grant and credit.
@@ -749,13 +816,18 @@ def check_fallback():
         portal = SimpleNamespace(node=42, size=(1920, 1080), canvas_only=False,
                                  pipewire_fd=lambda: os.open('/dev/null', os.O_RDONLY))
         media = module['Media'](portal, False)
-        media.try_hardware = True
+        media.try_native = 'vaapi'
         packets = []
         media.emit = lambda *args: packets.append(args)
         with patch.object(media, 'play'):
             try:
                 media.video(7, 120, 'bt709', 60, 16_000_000)
-                assert media.hardware
+                assert media.native == 'vaapi'
+                old = media.worker
+                media.video_error(old)
+                assert media.native == 'openh264' and media.running
+                media.video_error(old)
+                assert media.native == 'openh264'
                 worker = media.worker
                 if started:
                     media.first_video = False
@@ -767,30 +839,30 @@ def check_fallback():
                     media.command(b'["bps",6,16000000]')
                     assert media.bps == 4_000_000
                 media.video_error(worker)
-                assert media.portal is portal and media.running and not media.hardware
+                assert media.portal is portal and media.running and not media.native
                 assert media.unsent == int(started)
                 assert not worker.is_alive() and media.fps == 120 and media.generation == 7
                 assert packets == [
                     (b'B', 7, struct.pack('!IIIII??', 120, 1280, 720, 0, n, True, True))
-                    for n in (1, 2)]
+                    for n in (1, 2, 3)]
                 replacement = media.worker
                 media.video_error(worker)
                 media.check_first(worker)
                 assert not media.failed and media.worker is replacement
                 media.video(8, 60, 'bt709')
-                assert not media.hardware and not media.unsent
+                assert not media.native and not media.unsent
                 media.video_error(replacement)
                 assert not media.failed
             finally:
                 media.stop(b'V')
 
     media = module['Media'](portal, False)
-    media.try_hardware = True
+    media.try_native = 'openh264'
     media.emit = lambda *_: None
     with patch.object(media, 'play', side_effect=[OSError('open'), None]):
         try:
             media.video(7, 60, 'bt709')
-            assert media.running and not media.hardware and not media.failed
+            assert media.running and not media.native and not media.failed
         finally:
             media.stop(b'V')
 

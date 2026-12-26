@@ -3,6 +3,7 @@
 //! The portal owns the pool and retains each sample until the reply.
 mod driver;
 mod h264;
+mod openh264;
 
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -32,7 +33,7 @@ impl Request {
             .iter()
             .all(|n| (16..=4096).contains(n) && n % 2 == 0)
             || width.div_ceil(16) * height.div_ceil(16) > 36864
-            || !(width * 4..=65536).contains(&pitch)
+            || !(pitch == 0 && offset == 0 || (width * 4..=65536).contains(&pitch))
             || !(1..=480).contains(&fps)
             // High 5.2 limits both frame size and macroblocks per second.
             || width.div_ceil(16) * height.div_ceil(16) * fps > 2_073_600
@@ -87,14 +88,13 @@ fn bounded_frame(
     for compact in [false, true] {
         let (index, changed) = sequence.advance(r);
         let data = encode(r, index, changed)?;
-        let expected = if index == 0 { 5 } else { 1 };
-        if !data
-            .windows(4)
-            .any(|n| n[..3] == [0, 0, 1] && n[3] & 31 == expected)
-        {
+        let slice = data.windows(4).find_map(|n| {
+            (n[..3] == [0, 0, 1] && matches!(n[3] & 31, 1 | 5)).then_some(n[3] & 31)
+        })?;
+        if index == 0 && slice != 5 {
             return None;
         }
-        if index != 0
+        if slice != 5
             || (data.len() + deskpane_protocol::MEDIA_HEADER_LEN) as u64
                 <= crate::video_stream::LEGACY_KEY_BYTES
         {
@@ -111,34 +111,51 @@ fn bounded_frame(
     None
 }
 
-fn run(first: Request, dma: OwnedFd) -> Option<()> {
+fn run(first: Request, dma: OwnedFd, software: bool) -> Option<()> {
+    enum Encoder {
+        Va(Box<driver::Device>),
+        Open(Box<openh264::Encoder>),
+    }
     let mut output = io::stdout().lock();
-    let mut device = driver::Device::open(first.format)?;
+    let mut device = if software {
+        Encoder::Open(Box::new(openh264::Encoder::open(first)?))
+    } else {
+        Encoder::Va(Box::new(driver::Device::open(first.format)?))
+    };
     let mut sequence = Sequence::default();
     let mut current = Some((first, dma));
     while let Some((request, fd)) = current {
-        if request.format != first.format {
+        if request.format != first.format || (request.pitch == 0) != software {
             return None;
         }
-        let data = bounded_frame(&mut sequence, request, |r, i, changed| {
-            device.encode(fd.as_fd(), r, i, changed)
+        let file = std::fs::File::from(fd);
+        let data = bounded_frame(&mut sequence, request, |r, i, changed| match &mut device {
+            Encoder::Va(va) => va.encode(file.as_fd(), r, i, changed),
+            Encoder::Open(open) => open.encode(&file, r, i, changed),
         })?;
+        drop(file);
         output.write_all(&(data.len() as u32).to_be_bytes()).ok()?;
         output.write_all(&data).ok()?;
         output.flush().ok()?;
-        drop(fd);
         current = driver::receive();
     }
     Some(())
 }
 
 pub(crate) fn dispatch() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--portal-vaapi")) {
-        let result = driver::bind_parent()
-            .and_then(|_| driver::receive())
-            .and_then(|(request, fd)| run(request, fd));
-        std::process::exit(if result.is_some() { 0 } else { 1 });
-    }
+    let software = match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|v| v.to_str())
+    {
+        Some("--portal-vaapi") => false,
+        Some("--portal-openh264") => true,
+        _ => return,
+    };
+    let result = driver::bind_parent()
+        .and_then(|_| driver::receive())
+        .and_then(|(request, fd)| run(request, fd, software));
+    std::process::exit(if result.is_some() { 0 } else { 1 });
 }
 
 #[cfg(test)]

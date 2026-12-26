@@ -52,6 +52,8 @@ pub enum EncoderTier {
     X264,
     #[cfg(target_os = "linux")]
     Vaapi,
+    #[cfg(target_os = "linux")]
+    OpenH264,
 }
 
 impl EncoderTier {
@@ -66,6 +68,8 @@ impl EncoderTier {
             Self::X264 => "libx264",
             #[cfg(target_os = "linux")]
             Self::Vaapi => "VA-API",
+            #[cfg(target_os = "linux")]
+            Self::OpenH264 => "OpenH264",
         }
     }
 }

@@ -444,18 +444,50 @@ def same_picture(previous, current, size):
         return a == b or all(a[i::4] == b[i::4] for i in range(3))
 
 
-def dma_format(sample):
+def sample_format(sample):
     caps = sample.get_caps().get_structure(0)
     return (caps.get_value('width'), caps.get_value('height'), caps.get_fraction('max-framerate'))
 
 
-class Hardware:
-    def __init__(self):
+@contextmanager
+def i420(sample):
+    buf = sample.get_buffer()
+    info = GstVideo.buffer_get_video_meta(buf) or GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+    w, h, _ = sample_format(sample)
+    if w % 2 or h % 2 or not (16 <= w <= 4096 and 16 <= h <= 4096):
+        raise RuntimeError('unsupported I420 dimensions')
+    ok, mapped = buf.map(Gst.MapFlags.READ)
+    if not ok:
+        raise RuntimeError('unreadable I420')
+    try:
+        data = memoryview(mapped.data)
+        n = w * h
+        if (list(info.stride[:3]) == [w, w // 2, w // 2]
+                and list(info.offset[:3]) == [0, n, n + n // 4] and len(data) >= n * 3 // 2):
+            yield data[:n * 3 // 2]
+            return
+        rows = []
+        for i, scale in enumerate([1, 2, 2]):
+            width, height = w // scale, h // scale
+            start, step = info.offset[i], info.stride[i]
+            last = start + (height - 1) * step
+            if abs(step) < width or min(start, last) < 0 or max(start, last) + width > len(data):
+                raise RuntimeError('invalid I420 plane')
+            rows.extend(data[j:j + width] for j in range(start, last + step, step))
+        yield b''.join(rows)
+    finally:
+        buf.unmap(mapped)
+
+
+class Native:
+    def __init__(self, backend):
+        self.raw = None
+        self.backend = backend
         self.socket, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with child:
             # Execute the same inode even when an update replaced the installed file.
             self.process = subprocess.Popen(
-                [f'/proc/{os.getppid()}/exe', '--portal-vaapi', str(os.getpid())],
+                [f'/proc/{os.getppid()}/exe', f'--portal-{backend}', str(os.getpid())],
                 stdin=child, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.fresh = True
 
@@ -467,8 +499,18 @@ class Hardware:
         self.process.wait()
         self.process.stdout.close()
         self.socket.close()
+        if self.raw is not None:
+            os.close(self.raw)
 
-    def encode(self, sample, fps, bps, matrix, key):
+    def surface(self, sample):
+        if self.backend == 'openh264':
+            # The encoder replies before this anonymous file can be reused.
+            if self.raw is None:
+                self.raw = os.memfd_create('deskpane-i420')
+            with i420(sample) as data:
+                if os.pwrite(self.raw, data, 0) != len(data):
+                    raise RuntimeError('short I420 write')
+            return self.raw, 0, 0
         from gi.repository import GstAllocators
         buf = sample.get_buffer()
         meta = GstVideo.buffer_get_video_meta(buf)
@@ -476,8 +518,12 @@ class Hardware:
         if buf.n_memory() != 1 or not GstAllocators.is_dmabuf_memory(mem) or not meta:
             raise RuntimeError('unsupported surface')
         fd = GstAllocators.dmabuf_memory_get_fd(mem)
-        w, h, _ = dma_format(sample)
-        args = struct.pack('<8I', w, h, mem.offset + meta.offset[0], meta.stride[0],
+        return fd, mem.offset + meta.offset[0], meta.stride[0]
+
+    def encode(self, sample, fps, bps, matrix, key):
+        w, h, _ = sample_format(sample)
+        fd, offset, pitch = self.surface(sample)
+        args = struct.pack('<8I', w, h, offset, pitch,
                            fps, bps, matrix == 'bt709', key)
         deadline = time.monotonic() + (START_TIMEOUT if self.fresh else PACKET_TIMEOUT)
         socket.send_fds(self.socket, [args], [fd])
@@ -500,7 +546,8 @@ class Hardware:
         data = read(length)
         if self.fresh:
             self.fresh = False
-            return b'K', struct.pack('!IIII', w, h, fps, bps) + data
+            kind = b'O' if self.backend == 'openh264' else b'K'
+            return kind, struct.pack('!IIII', w, h, fps, bps) + data
         return (b'I' if b'\x00\x00\x01\x65' in data else b'V'), data
 
 
@@ -511,14 +558,15 @@ class Media:
         self.output = threading.Lock()
         self.pipelines = {}
         self.encoder = None
-        self.hardware = False
-        self.try_hardware = bool(portal and 'vaapi' in sys.argv and not portal.canvas_only)
+        self.native = None
+        self.try_native = 'vaapi' if portal and 'vaapi' in sys.argv and not portal.canvas_only else None
         self.bps = 0
         self.key = False
         self.mode = None
         self.resizing = False
         self.layout = 0
         self.open_id = 0
+        self.convert_start = None
         self.awaiting_display = False
         self.held = set()
         self.revision = 0
@@ -553,7 +601,7 @@ class Media:
     def emit(self, kind, generation, payload):
         with self.output:
             packet(kind, generation, payload)
-            if kind in (b'I', b'V', b'K') and self.first_video:
+            if kind in (b'I', b'V', b'K', b'O') and self.first_video:
                 self.first_video = False
                 trace('video', 'first_packet')
 
@@ -564,8 +612,8 @@ class Media:
                 return
             if self.resizing:
                 return
-            if self.hardware:
-                mode = dma_format(sample)
+            if self.native:
+                mode = sample_format(sample)
                 if self.mode and mode[:2] != self.mode[:2]:
                     # A DMA format alone says nothing about logical coordinates.
                     self.resizing = True
@@ -580,7 +628,12 @@ class Media:
             repeat = False
             if self.latest is not None and buf.pts == Gst.CLOCK_TIME_NONE:
                 if buf.offset == Gst.BUFFER_OFFSET_NONE:
-                    repeat = same_picture(self.latest.get_buffer(), buf, self.mode[:2] if self.hardware else self.size)
+                    if self.native == 'openh264':
+                        with i420(self.latest) as old, i420(sample) as new:
+                            repeat = old == new
+                    else:
+                        size = self.mode[:2] if self.native else self.size
+                        repeat = same_picture(self.latest.get_buffer(), buf, size)
                 else:
                     repeat = self.offset == buf.offset
             if not repeat:
@@ -609,18 +662,29 @@ class Media:
                 self.unsent = max(0, self.unsent - 1)
                 self.credit.notify()
 
+    def converting(self, pad, info):
+        # videoconvert pushes synchronously on the same streaming thread.
+        self.convert_start = time.monotonic_ns()
+        return Gst.PadProbeReturn.OK
+
     def sample(self, sink, kind, generation):
         sample = sink.emit('pull-sample')
         if not sample:
             return Gst.FlowReturn.EOS
         try:
             if kind == b'R':
+                if self.convert_start is not None:
+                    sample.convert_us = (time.monotonic_ns() - self.convert_start) // 1000
+                    self.convert_start = None
                 self.offer(sample, generation)
             else:
                 buf = sample.get_buffer()
                 self.emit(kind, generation, buf.extract_dup(0, buf.get_size()))
         except BrokenPipeError:
             self.loop.quit()
+            return Gst.FlowReturn.ERROR
+        except Exception:
+            GLib.idle_add(self.video_error, self.worker)
             return Gst.FlowReturn.ERROR
         return Gst.FlowReturn.OK
 
@@ -635,7 +699,7 @@ class Media:
             '-s', f'{w}x{h}', '-r', str(fps), '-i', 'pipe:0', '-map', '0:v',
             '-vf', f'scale=out_range=full:out_color_matrix={matrix},format=yuv420p',
             '-colorspace', matrix, '-color_range', 'pc', '-c:v', 'libx264', '-threads', '3',
-            '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
+            '-level:v', '5.2', '-preset', 'ultrafast', '-tune', 'zerolatency', '-b:v', '3500k', '-maxrate', '4M',
             '-bufsize', '1M', '-g', str(fps), '-x264-params', 'repeat-headers=1:aud=1',
             '-f', 'tee', '[f=framecrc:flush_packets=1]pipe:2|[f=h264:flush_packets=1]pipe:1'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -670,10 +734,10 @@ class Media:
                     if now < due:
                         self.credit.wait(due - now)
                         continue
-                    if self.hardware:
+                    if self.native:
                         if revision != self.revision:
                             self.close_encoder()
-                            self.encoder = Hardware()
+                            self.encoder = Native(self.native)
                             revision = self.revision
                         key, self.key = self.key, False
                         bps = self.bps
@@ -686,7 +750,8 @@ class Media:
                     slot = due if now < due + 1 / fps else now
                     picture = self.latest
                     self.pending_picture = False
-                if self.hardware:
+                began = time.monotonic_ns()
+                if self.native:
                     # The sample (not just its FD) must outlive VPP synchronization.
                     try:
                         kind, data = self.encoder.encode(picture, fps, bps, matrix, key)
@@ -698,17 +763,21 @@ class Media:
                         raise
                 else:
                     kind, data = self.encode(self.encoder, picture)
+                elapsed = (time.monotonic_ns() - began) // 1000
+                convert = getattr(picture, 'convert_us', 0)
                 del picture
                 with self.credit:
                     if not self.running:
                         return
-                    if self.hardware and revision != self.revision:
+                    if self.native and revision != self.revision:
                         continue
                     self.unsent += 1
+                if self.native:
+                    self.emit(b'T', generation, struct.pack('!III', fps, elapsed, convert))
                 self.emit(kind, generation, data)
         except Exception:
             if self.running:
-                if self.hardware:
+                if self.native:
                     GLib.idle_add(self.video_error, self.worker)
                 else:
                     self.failed_stream()
@@ -761,15 +830,15 @@ class Media:
     def video_error(self, worker, *_):
         if worker is not self.worker or not self.running:
             return False
-        if self.hardware:
-            trace('hardware', 'fallback')
-            self.try_hardware = False
+        if self.native:
+            trace(self.native, 'fallback')
+            self.try_native = 'openh264' if self.native == 'vaapi' else None
             return self.reopen(worker, self.revision)
         self.failed_stream()
         return False
 
     def close_encoder(self):
-        if isinstance(self.encoder, Hardware):
+        if isinstance(self.encoder, Native):
             self.encoder.close()
             self.encoder = None
         if self.encoder:
@@ -827,7 +896,7 @@ class Media:
                 self.unsent = 0
                 self.bps = bps or 8_000_000
             self.resizing = False
-            self.hardware = self.try_hardware
+            self.native = self.try_native
             self.mode = None
             self.key = False
             self.running = True
@@ -854,13 +923,22 @@ class Media:
         self.last_start = time.monotonic()
         self.video_args = (generation, matrix)
         w, h = self.size
-        if self.hardware:
+        if self.native:
             try:
-                gi.require_version('GstAllocators', '1.0')
-                from gi.repository import GstAllocators
+                if self.native == 'vaapi':
+                    gi.require_version('GstAllocators', '1.0')
+                    from gi.repository import GstAllocators
+                    raw = 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24'
+                else:
+                    color = '1:3:5:1' if matrix == 'bt709' else '1:4:16:4'
+                    raw = f'videoconvert name=convert n-threads=1 ! video/x-raw,format=I420,colorimetry={color}'
                 pipeline = Gst.parse_launch(
-                    f'{source} ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24 ! '
+                    f'{source} ! {raw} ! '
                     'appsink name=out emit-signals=true sync=false enable-last-sample=false')
+                self.convert_start = None
+                if self.native == 'openh264':
+                    pad = pipeline.get_by_name('convert').get_static_pad('sink')
+                    pad.add_probe(Gst.PadProbeType.BUFFER, self.converting)
                 pipeline.use_clock(None)
                 self.worker = threading.Thread(target=self.encode_loop, args=(generation, matrix), daemon=True)
                 self.worker.start()
@@ -948,7 +1026,7 @@ class Media:
                 self.stop(b'A')
             elif op == 'idr' and self.resizing:
                 return False
-            elif op == 'idr' and self.hardware:
+            elif op == 'idr' and self.native:
                 with self.credit:
                     self.key = True
                     self.pending_picture = self.latest is not None
