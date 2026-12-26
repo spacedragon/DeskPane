@@ -269,9 +269,12 @@ impl VideoStreamProvider for Encoder {
                 }
                 let plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
                 let explicit = plan != Recovery::Normal;
-                let skip = ctrl.hold.load(Ordering::Acquire)
-                    || ctrl.backpressure.load(Ordering::Acquire)
-                    || budget.blocked(now);
+                let held = ctrl.hold.load(Ordering::Acquire);
+                let pressure = ctrl.backpressure.load(Ordering::Acquire);
+                if !explicit && !held {
+                    quality.sender_sample(now, pressure);
+                }
+                let skip = held || pressure || budget.blocked(now);
                 if !explicit && !ctrl.hold.load(Ordering::Acquire)
                     && budget.under_pressure(now)
                 {

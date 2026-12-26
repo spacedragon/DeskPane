@@ -154,7 +154,7 @@ impl Budget {
     // The normalized rate deliberately excludes IDRs and skipped captures.
     // Actual bytes per encoded sample expose a driver ignoring SetValue even
     // when the input gate is already reducing FPS to meet the network budget.
-    fn charge(&mut self, now: Instant, bytes: usize) -> Option<u64> {
+    pub(super) fn charge(&mut self, now: Instant, bytes: usize) -> Option<u64> {
         // At 2 Mbps a single 278 KB software P frame costs >1 s.
         // Do not silently forgive debt after 500 ms.
         self.charge_bytes(now, bytes);
