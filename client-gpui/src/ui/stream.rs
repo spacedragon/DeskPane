@@ -999,8 +999,10 @@ mod tests {
             (1000, Some(0), Some(0.)),
             (500, Some(60), Some(120.)),
         ] {
-            let mut s = Stream::default();
-            s.host = Some(HostWindow { source_updates, captured: 30, duration_ms, ..Default::default() });
+            let mut s = Stream {
+                host: Some(HostWindow { source_updates, captured: 30, duration_ms, ..Default::default() }),
+                ..Default::default()
+            };
             s.window -= Duration::from_secs(1);
             s.sample(0, 0, (0, 0), None, None, AvSyncSnapshot::default());
             assert_eq!(s.frame_rates.unwrap().source, expected);

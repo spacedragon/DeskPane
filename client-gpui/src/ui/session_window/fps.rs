@@ -100,7 +100,7 @@ impl Editor {
             return None;
         }
         let raw = self.input.read(cx).value();
-        let Ok(fps) = FrameRate::parse_custom(&raw) else {
+        let Some(fps) = FrameRate::parse_custom(&raw) else {
             self.rejected = Some(raw.to_string());
             return None;
         };
