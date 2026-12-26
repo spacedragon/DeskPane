@@ -18,65 +18,45 @@ pub(super) fn device_row<V: 'static>(
     selected: bool,
     cx: &Context<V>,
     select: fn(&mut V, String, &mut Context<V>),
-    unpair: fn(&mut V, String, &mut Context<V>),
-) -> Div {
+) -> Stateful<Div> {
     let select_id = host_id.to_owned();
-    let unpair_id = host_id.to_owned();
-    let action = tr::unpair_device(&label, status.label());
     div()
+        .id(SharedString::from(format!("sidebar-host-{host_id}")))
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_description(status.label())
+        .tab_index(0)
+        .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
         .flex_shrink_0()
         .h(px(36.))
-        .pr(px(4.))
+        .px(px(10.))
         .rounded(px(6.))
         .flex()
         .items_center()
-        .when(selected, |row| row.bg(rgb(tokens::LIST_ACTIVE)))
+        .gap(px(10.))
+        .cursor_pointer()
+        .text_color(rgb(if selected || status.reachable() {
+            tokens::FG
+        } else {
+            tokens::SECONDARY_FG
+        }))
+        .when(selected, |row| {
+            row.bg(rgb(tokens::LIST_ACTIVE))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
         .hover(|row| row.bg(rgb(tokens::LIST_ACTIVE)))
+        .on_click(cx.listener(move |view, _, _, cx| select(view, select_id.clone(), cx)))
         .child(
-            div()
-                .id(SharedString::from(format!("sidebar-host-{host_id}")))
-                .role(Role::Button)
-                .aria_label(label.clone())
-                .aria_description(status.label())
-                .tab_index(0)
-                .focus_visible(|s| s.bg(rgb(tokens::CONTROL_TAG_BG)))
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .pl(px(10.))
-                .pr(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .text_color(rgb(if selected || status.reachable() {
+            Icon::new(LucideIcon::Monitor)
+                .size(px(16.))
+                .text_color(rgb(if selected {
                     tokens::FG
                 } else {
                     tokens::SECONDARY_FG
-                }))
-                .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
-                .on_click(cx.listener(move |view, _, _, cx| select(view, select_id.clone(), cx)))
-                .child(
-                    Icon::new(LucideIcon::Monitor)
-                        .size(px(16.))
-                        .text_color(rgb(if selected {
-                            tokens::FG
-                        } else {
-                            tokens::SECONDARY_FG
-                        })),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(label))
-                .child(status_badge(status)),
+                })),
         )
-        .child(
-            Button::new(SharedString::from(format!("sidebar-unpair-{host_id}")))
-                .accessibility_label(action.clone())
-                .tooltip(action)
-                .icon(Icon::new(LucideIcon::Unlink).size(px(14.)))
-                .ghost()
-                .with_size(px(28.))
-                .on_click(cx.listener(move |view, _, _, cx| unpair(view, unpair_id.clone(), cx))),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .child(status_badge(status))
 }
 
 pub(super) fn device_more<V: 'static>(
@@ -328,8 +308,8 @@ mod tests {
     use crate::model::store::{ClientStoreData, PairedHostRecord, PairingStore};
     use deskpane_i18n as tr;
     use gpui_kit::{
-        Context, IntoElement, Modifiers, ParentElement, Render, Styled, TestAppContext, Window,
-        div, point, px, size,
+        Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ParentElement,
+        Render, Styled, TestAppContext, Window, div, point, px, size,
     };
     use std::fs;
 
@@ -396,7 +376,6 @@ mod tests {
                                     p.selected = id;
                                     cx.notify();
                                 },
-                                Self::request,
                             )
                         })),
                 )
@@ -451,7 +430,98 @@ mod tests {
     }
 
     #[test]
-    fn unpair_from_sidebar_is_local_and_bound_to_the_clicked_twin() {
+    fn sidebar_row_has_no_unpair_button_and_supports_full_width_and_keyboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client_hosts.json");
+        let mut data = twins();
+        data.hosts.push(PairedHostRecord {
+            host_id: "long".into(),
+            host_name: "Very Long Engineering Workstation Name 2026".into(),
+            address: "192.0.2.2".into(),
+            port: 1,
+            cert_fingerprint: String::new(),
+            auth_token: "fixture".into(),
+            clipboard_enabled: false,
+            selected_display_id: None,
+        });
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut app = TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (view, cx) = app.add_window_view(|_, _| Probe {
+            store: PairingStore::new(path),
+            data,
+            selected: "live".into(),
+            menu: OpenPopover::None,
+            dialog: None,
+            status: HostStatus::NotFound,
+        });
+        cx.simulate_resize(size(px(900.), px(640.)));
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree_json = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree: serde_json::Value = serde_json::from_str(&tree_json).unwrap();
+        let buttons: Vec<_> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|node| node["aria"]["role"] == "Button")
+            .collect();
+        // Only the 3 sidebar rows and the header "…" button exist; no per-row unpair button.
+        assert_eq!(buttons.len(), 4, "{tree_json}");
+        assert!(buttons.iter().any(|n| n["aria"]["label"] == "#1 · Twin"));
+        assert!(buttons.iter().any(|n| n["aria"]["label"] == "#2 · Twin"));
+        assert!(
+            buttons
+                .iter()
+                .any(|n| n["aria"]["label"] == "Very Long Engineering Workstation Name 2026")
+        );
+        assert!(buttons.iter().any(|n| n["aria"]["label"] == tr::device_actions()));
+
+        // Clicking near the right edge of a row selects it instead of opening an unpair dialog.
+        cx.simulate_click(point(px(214.), px(18.)), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |p, _| {
+            assert_eq!(p.selected, "idle");
+            assert!(p.dialog.is_none());
+        });
+
+        // Keyboard focus + Enter/Space activates sidebar rows (click above focused row 0).
+        for (key, expected) in [("space", "live"), ("enter", "long")] {
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            let keystroke =
+                cx.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(KeyUpEvent { keystroke });
+            cx.run_until_parked();
+            view.read_with(cx, |p, _| {
+                assert_eq!(p.selected, expected);
+                assert!(p.dialog.is_none());
+            });
+        }
+        // Next tab stop is the header "…" menu button for the newly selected long-named device.
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        let enter =
+            cx.update(|_, cx| Keystroke::parse_with_os("enter", cx.platform_info().os).unwrap());
+        cx.simulate_event(KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke: enter });
+        cx.run_until_parked();
+        view.read_with(cx, |p, _| {
+            assert_eq!(p.menu, OpenPopover::DeviceMore("long".into()));
+        });
+    }
+
+    #[test]
+    fn unpair_from_device_menu_works_for_not_found_and_failed_devices() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client_hosts.json");
         let store = PairingStore::new(path.clone());
@@ -465,37 +535,26 @@ mod tests {
             selected: "live".into(),
             menu: OpenPopover::None,
             dialog: None,
-            status: HostStatus::Unknown,
+            status: HostStatus::NotFound,
         });
         cx.simulate_resize(size(px(900.), px(640.)));
         cx.simulate_accessibility_activation();
         cx.run_until_parked();
-        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
-        for (label, status) in [
-            ("#1 · Twin", HostStatus::Unknown),
-            ("#2 · Twin", HostStatus::Online),
-        ] {
-            assert!(tree.contains(&tr::unpair_device(label, status.label())));
-        }
-        // The four corners span 26 x 26 pixels inside the 28 px button.
-        for (x, y) in [(193., 5.), (219., 5.), (193., 31.), (219., 31.)] {
-            cx.simulate_click(point(px(x), px(y)), Modifiers::none());
-            view.update(cx, |p, cx| {
-                assert_eq!(p.dialog.take().unwrap().host_id(), "idle");
-                assert_eq!(p.selected, "live");
-                cx.notify();
-            });
-            cx.run_until_parked();
-        }
-        let unlink = point(px(208.), px(18.));
-        cx.simulate_click(unlink, Modifiers::none());
+
+        // Select the offline (NotFound) twin and open the "…" menu to unpair.
+        cx.simulate_click(point(px(40.), px(18.)), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |p, _| assert_eq!(p.selected, "idle"));
+        cx.simulate_click(point(px(425.), px(25.)), Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(point(px(480.), px(96.)), Modifiers::none());
         cx.run_until_parked();
         let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
         assert!(tree.contains(&tr::confirm_unpair("#1 · Twin")));
         // The modal must also intercept clicks over the row underneath it.
-        cx.simulate_click(point(px(40.), px(18.)), Modifiers::none());
+        cx.simulate_click(point(px(40.), px(54.)), Modifiers::none());
         view.read_with(cx, |p, _| {
-            assert_eq!(p.selected, "live");
+            assert_eq!(p.selected, "idle");
             let dialog = p.dialog.as_ref().unwrap();
             assert_eq!(dialog.host_id(), "idle");
             assert_eq!(dialog.label, "#1 · Twin");
@@ -509,13 +568,15 @@ mod tests {
         view.read_with(cx, |p, _| assert!(p.dialog.is_none()));
         assert_eq!(fs::read(&path).unwrap(), saved);
 
+        // Repeat when the device is in Failed state, covering wrong-target guard and save failure.
         view.update(cx, |p, cx| {
-            p.status = HostStatus::NotFound;
+            p.status = HostStatus::Failed;
             cx.notify();
         });
-        cx.simulate_click(point(px(40.), px(18.)), Modifiers::none());
-        view.read_with(cx, |p, _| assert_eq!(p.selected, "idle"));
-        cx.simulate_click(unlink, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(point(px(425.), px(25.)), Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(point(px(480.), px(96.)), Modifiers::none());
         view.update(cx, |p, cx| {
             p.selected = "live".into();
             let other = UnpairTarget::new(&p.data.hosts[1]);

@@ -621,7 +621,6 @@ impl MainWindowView {
                             selected_id == Some(host.host_id.as_str()),
                             cx,
                             Self::select_device,
-                            Self::request_unpair,
                         )
                     }))
                     .children(self.render_nearby(&query, cx)),
@@ -854,6 +853,7 @@ impl MainWindowView {
                     .child(
                         div()
                             .h(px(22.0))
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .rounded(px(11.0))
                             .bg(rgb(status_bg))
