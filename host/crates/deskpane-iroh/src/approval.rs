@@ -1,40 +1,45 @@
-use deskpane_i18n as tr;
-use n0_future::StreamExt;
 // Opt-in ALPN, no fallback to the code protocol. The comparison words and
 // proof are disjoint parts of a TLS exporter on this authenticated connection.
-use crate::{iroh::TransportAddr, Connection};
-use std::net::{IpAddr, SocketAddr};
+use crate::{interfaces, iroh::TransportAddr, Connection};
+use deskpane_i18n as tr;
+use iroh::endpoint::{Builder, LocalTransportAddr};
+use n0_future::StreamExt;
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const ALPN: &[u8] = b"deskpane/lan-approval/1";
 
-pub fn nearby(ip: IpAddr) -> bool {
-    use netdev::interface::types::InterfaceType;
-    let IpAddr::V4(ip) = ip.to_canonical() else {
-        return false;
-    };
-    if !ip.is_private() {
-        return false;
+/// Keep the approval endpoint off unrelated interfaces. Ordinary sessions
+/// still use the full ticket, including any relay and routed addresses.
+pub fn bind_lan(builder: Builder, addr: &mut crate::EndpointAddr) -> Option<Builder> {
+    if crate::loopback_only() {
+        return None;
     }
-    netdev::get_interfaces().iter().any(|i| {
-        i.is_up()
-            && !i.is_point_to_point()
-            && !i.is_loopback()
-            && matches!(
-                i.if_type,
-                InterfaceType::Ethernet
-                    | InterfaceType::Wireless80211
-                    | InterfaceType::GigabitEthernet
-            )
-            && i.ipv4.iter().any(|a| {
-                a.addr() != ip
-                    && a.addr().is_private()
-                    && a.prefix_len() >= 16
-                    && a.contains(&ip)
-                    && a.broadcast() != ip
-                    && a.network() != ip
-            })
-    })
+    let networks: Vec<_> = interfaces::networks().collect();
+    let mut sources = std::collections::BTreeSet::new();
+    addr.addrs.retain(|route| {
+        let TransportAddr::Ip(peer) = route else {
+            return false;
+        };
+        let Some(net) = interfaces::source(*peer, &networks) else {
+            return false;
+        };
+        sources.insert(net);
+        true
+    });
+    if sources.is_empty() {
+        return None;
+    }
+    let mut builder = builder.clear_ip_transports();
+    for net in sources {
+        let opts = crate::BindOpts::default().set_prefix_len(net.prefix_len());
+        builder = builder.bind_addr_with_opts((net.addr(), 0), opts).ok()?;
+    }
+    Some(builder)
 }
+
 /// Only this pre-review response permits one fresh dial. A path shared with
 /// a draining connection may never become selected on the new connection.
 pub const ROUTE_PENDING: &str = "pairing_route_pending";
@@ -81,12 +86,85 @@ pub async fn wait_direct(c: &Connection) -> Result<SocketAddr, &'static str> {
     .unwrap_or(Err(ROUTE_PENDING))
 }
 
-/// A review is bound to one selected socket, including its port.
-pub async fn path_lost(c: &Connection, addr: SocketAddr) {
+fn current(c: &Connection) -> Option<(SocketAddr, IpAddr)> {
+    let paths = c.paths();
+    let path = paths.iter().find(|p| p.is_selected())?;
+    match (path.remote_addr(), path.local_addr()) {
+        (TransportAddr::Ip(peer), LocalTransportAddr::Ip(Some(local))) => Some((*peer, *local)),
+        _ => None,
+    }
+}
+
+/// Only the selected path can authorize a request. Re-read it after the
+/// interface lookup and require the local address reported by QUIC.
+pub fn verified(c: &Connection) -> Option<SocketAddr> {
+    let (peer, local) = current(c)?;
+    let nets: Vec<_> = interfaces::networks().collect();
+    let net = interfaces::source(peer, &nets)?;
+    if local.to_canonical() != IpAddr::V4(net.addr())
+        || current(c) != Some((peer, local))
+        || c.close_reason().is_some()
+    {
+        return None;
+    }
+    Some(peer)
+}
+
+const GRACE: Duration = Duration::from_secs(3);
+
+/// Give initial path selection a bounded chance to settle before review.
+pub async fn wait_lan(c: &Connection) -> Result<SocketAddr, &'static str> {
     let mut paths = c.paths_stream();
-    while let Some(snapshot) = paths.next().await {
-        if selection(&snapshot) != Ok(addr) {
-            break;
+    let mut reason = ROUTE_PENDING;
+    tokio::time::timeout(RESPONSE_DRAIN + Duration::from_secs(1), async {
+        while let Some(snapshot) = paths.next().await {
+            if let Some(peer) = verified(c) {
+                return Ok(peer);
+            }
+            if snapshot.iter().any(|p| p.is_selected()) {
+                reason = ROUTE_INVALID;
+            }
+        }
+        Err(ROUTE_CHANGED)
+    })
+    .await
+    .unwrap_or(Err(reason))
+}
+
+#[derive(Default)]
+struct Review {
+    deadline: Option<Instant>,
+    gaps: u8,
+}
+
+impl Review {
+    // Waiting is allowed during an outage. Approving is never allowed.
+    fn lost(&mut self, now: Instant, selected_lan: Option<SocketAddr>) -> bool {
+        if self.deadline.is_some_and(|end| now >= end) {
+            return true;
+        }
+        if selected_lan.is_some() {
+            self.deadline = None;
+        } else if self.deadline.is_none() {
+            self.gaps += 1;
+            self.deadline = Some(now + GRACE);
+        }
+        self.gaps > 3
+    }
+}
+
+pub async fn path_lost(c: &Connection) {
+    let mut paths = c.paths_stream();
+    let mut review = Review::default();
+    loop {
+        // Recheck the route even when QUIC sees no socket change.
+        tokio::select! {
+            _ = c.closed() => return,
+            snapshot = paths.next() => if snapshot.is_none() { return; },
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        if review.lost(Instant::now(), verified(c)) {
+            return;
         }
     }
 }
@@ -119,7 +197,9 @@ pub async fn send<W: AsyncWrite + Unpin>(
     let mut frame = Vec::from(proof);
     frame.push(name.len() as u8);
     frame.extend_from_slice(name.as_bytes());
-    w.write_all(&frame).await.map_err(|_| tr::request_failed())?;
+    w.write_all(&frame)
+        .await
+        .map_err(|_| tr::request_failed())?;
     Ok(tag)
 }
 pub async fn receive<R: AsyncRead + Unpin>(r: &mut R, c: &Connection) -> Option<(String, String)> {
@@ -146,6 +226,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_survives_lan_migration() {
+        let first = "192.168.10.5:40000".parse().unwrap();
+        let mut review = Review::default();
+        let now = Instant::now();
+        assert!(!review.lost(now, Some(first)));
+        let other = TransportAddr::Ip("192.168.10.5:40001".parse().unwrap());
+        let wifi = TransportAddr::Ip("192.168.10.6:40002".parse().unwrap());
+        for snapshot in [
+            [(true, false, &other), (false, false, &wifi)],
+            [(false, false, &other), (true, false, &wifi)],
+        ] {
+            assert!(!review.lost(now, selected(snapshot.into_iter()).ok()));
+            assert!(review.deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn review_survives_a_brief_selection_gap() {
+        let first = "192.168.10.5:40000".parse().unwrap();
+        let mut now = Instant::now();
+        let mut review = Review::default();
+        for _ in 0..3 {
+            assert!(!review.lost(now, None));
+            now += Duration::from_millis(100);
+            assert!(!review.lost(now, Some(first)));
+        }
+        assert!(review.lost(now, None));
+        let mut review = Review::default();
+        assert!(!review.lost(now, None));
+        assert!(!review.lost(now + GRACE / 2, None));
+        assert!(review.lost(now + GRACE, None));
+    }
+
+    #[test]
     fn only_the_open_selected_ip_can_bind_a_review() {
         let first = "192.168.10.5:40000".parse().unwrap();
         let second = "192.168.10.5:40001".parse().unwrap();
@@ -170,7 +284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_watcher_binds_the_socket_and_proofs_cannot_be_replayed() {
+    async fn review_ends_on_close_and_proofs_cannot_be_replayed() {
         use crate::{Endpoint, EndpointAddr, RelayMode};
         use iroh::endpoint::presets;
         use std::time::Duration;
@@ -193,17 +307,10 @@ mod tests {
             });
             let outgoing = outgoing.unwrap();
             assert_eq!(wait_direct(&outgoing).await, Ok(socket));
-            assert!(!nearby(socket.ip()));
-            let mut changed = socket;
-            changed.set_port(socket.port() ^ 1);
-            timeout(Duration::from_secs(1), path_lost(&outgoing, changed))
+            assert_eq!(verified(&outgoing), None);
+            assert!(timeout(Duration::from_millis(30), path_lost(&outgoing))
                 .await
-                .unwrap();
-            assert!(
-                timeout(Duration::from_millis(30), path_lost(&outgoing, socket))
-                    .await
-                    .is_err()
-            );
+                .is_err());
             if !previous.is_empty() {
                 assert!(receive(&mut previous.as_slice(), &incoming).await.is_none());
             }
@@ -211,9 +318,9 @@ mod tests {
             let tag = send(&mut previous, &outgoing, "fixture").await.unwrap();
             let (_, check) = receive(&mut previous.as_slice(), &incoming).await.unwrap();
             assert!(tag == check);
-            let peer = wait_direct(&incoming).await.unwrap();
+            wait_direct(&incoming).await.unwrap();
             outgoing.close(0u32.into(), b"");
-            timeout(Duration::from_secs(2), path_lost(&incoming, peer))
+            timeout(Duration::from_secs(2), path_lost(&incoming))
                 .await
                 .unwrap();
         }
@@ -230,7 +337,8 @@ mod tests {
             "169.254.1.1",
             "::",
         ] {
-            assert!(!super::nearby(ip.parse().unwrap()))
+            let peer = SocketAddr::new(ip.parse().unwrap(), 42);
+            assert!(interfaces::source(peer, &["192.168.10.4/24".parse().unwrap()]).is_none())
         }
     }
 }

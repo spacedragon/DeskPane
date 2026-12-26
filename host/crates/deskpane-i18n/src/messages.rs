@@ -428,9 +428,9 @@ message!(pair_send_failed(e: Display),
     "发送配对请求失败: {e}",
     "傳送配對要求失敗：{e}");
 message!(lan_path_lost,
-    "The direct LAN connection was lost or changed before the pairing result arrived. Check the Host and the network, then search again",
-    "局域网直连已中断或变化，未收到配对结果，请检查主机和网络后重新发现",
-    "區域網路直接連線已中斷或變更，未收到配對結果，請檢查主機和網路後重新探索");
+    "The direct LAN connection was lost. Reconnect both devices to the same network and try again",
+    "局域网直连已中断，请将两台设备接入同一局域网后重试",
+    "區域網路直接連線已中斷，請將兩台裝置接入同一區域網路後重試");
 message!(pair_confirm_timeout,
     "The Host did not confirm the pairing in time",
     "等待主机确认配对超时",
@@ -881,9 +881,9 @@ message!(route_invalid,
     "无法验证同网段直连，申请未送审，请检查两台设备的网络",
     "無法驗證同網段直接連線，要求未送審，請檢查兩台裝置的網路");
 message!(route_changed,
-    "The direct address changed and pairing was cancelled. Search for the device again",
-    "直连地址已变化，配对已取消，请重新发现设备",
-    "直接連線位址已變更，配對已取消，請重新探索裝置");
+    "Pairing stopped because the direct LAN connection was lost. Reconnect both devices to the same network and try again",
+    "局域网直连已中断，配对已取消，请将两台设备接入同一局域网后重试",
+    "區域網路直接連線已中斷，配對已取消，請將兩台裝置接入同一區域網路後重試");
 message!(request_invalid,
     "The Host did not receive a valid pairing request. Check the network and try again",
     "主机未收到有效的配对申请，请检查网络后重新申请",
@@ -2477,9 +2477,9 @@ message!(start_to_pair,
     "启动服务并开启本机被控后，使用配对码连接本机",
     "啟動服務並開啟本機受控後，使用配對碼連線本機");
 message!(no_address,
-    "No address",
-    "暂无地址",
-    "目前沒有位址");
+    "No LAN address available",
+    "没有可用的局域网地址",
+    "沒有可用的區域網路位址");
 message!(network,
     "Network",
     "网络连接",

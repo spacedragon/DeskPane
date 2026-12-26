@@ -1,7 +1,7 @@
 //! LAN announcements are IP hints only. Never install the raw legacy resolver:
 //! it accepts relay URLs supplied by untrusted multicast peers.
 use deskpane_i18n as tr;
-use crate::{EndpointAddr, EndpointId, EndpointTicket, SecretKey, SERVICE};
+use crate::{interfaces, EndpointAddr, EndpointId, EndpointTicket, SecretKey, SERVICE};
 use iroh::{
     address_lookup::{AddrFilter, AddressLookup, Error, Item},
     TransportAddr,
@@ -44,6 +44,16 @@ fn link_local(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local())
 }
 
+fn announcement_ips() -> BTreeSet<IpAddr> {
+    interfaces::adapters()
+        .flat_map(|i| {
+            let v4 = i.ipv4.into_iter().filter(interfaces::private).map(|n| IpAddr::V4(n.addr()));
+            let v6 = i.ipv6.into_iter().map(|n| IpAddr::V6(n.addr())).filter(|ip| usable(*ip));
+            v4.chain(v6)
+        })
+        .collect()
+}
+
 /// Automatic, portable Host tickets only. Do not filter user-entered tickets.
 pub fn public_routes(mut addr: EndpointAddr) -> EndpointAddr {
     if crate::loopback_only() {
@@ -60,7 +70,7 @@ fn daemon() -> mdns_sd::Result<ServiceDaemon> {
     let daemon = ServiceDaemon::new()?;
     // The predicate is evaluated for new interfaces too. Never select by default route.
     daemon.disable_interface(IfKind::Predicate(IfPredicate::new(|i| {
-        i.name == "lo0" || !usable(i.ip())
+        !announcement_ips().contains(&i.ip())
     })))?;
     daemon.set_ip_check_interval(REFRESH.as_secs() as u32)?;
     Ok(daemon)
@@ -71,8 +81,9 @@ fn legacy(id: EndpointId, advertise: bool) -> Result<MdnsAddressLookup, String> 
         .service_name(SERVICE)
         .advertise(advertise)
         .addr_filter(AddrFilter::new(|routes| {
+            let local = announcement_ips();
             let ips = routes.iter().filter(
-                |a| matches!(a, TransportAddr::Ip(sa) if usable(sa.ip()) && !link_local(sa.ip())),
+                |a| matches!(a, TransportAddr::Ip(sa) if local.contains(&sa.ip()) && !link_local(sa.ip())),
             );
             Cow::Owned(ips.cloned().collect())
         }))
@@ -180,7 +191,7 @@ struct Hint {
 type Change = (EndpointId, Source, Option<Hint>);
 
 fn scoped(ip: IpAddr, port: u16, index: u32) -> Option<SocketAddr> {
-    if !usable(ip) || port == 0 {
+    if !usable(ip) || matches!(ip.to_canonical(), IpAddr::V4(v) if !v.is_private()) || port == 0 {
         return None;
     }
     match ip {
@@ -329,6 +340,12 @@ pub async fn browse(mut update: impl FnMut(EndpointId, Option<LanHost>)) -> Resu
     let mut events = changes(SecretKey::generate().public(), None);
     while let Some(event) = events.next().await {
         let (id, h) = event?;
+        // A partial IPv6 or legacy record can arrive before DNS-SD IPv4.
+        // Do not offer a nearby pairing until there is an on-link IPv4 hint.
+        let h = h.filter(|hint| {
+            let nets: Vec<_> = interfaces::networks().collect();
+            hint.addresses.iter().any(|sa| interfaces::source(*sa, &nets).is_some())
+        });
         update(
             id,
             h.map(|hint| {
@@ -396,6 +413,12 @@ mod tests {
     }
 
     #[test]
+    fn mixed_interfaces_do_not_publish_overlay_addresses_as_lan() {
+        let mixed = hint(&["198.19.1.2", "100.64.1.2", "192.168.10.6"]).unwrap();
+        assert_eq!(mixed.addresses, hint(&["192.168.10.6"]).unwrap().addresses);
+    }
+
+    #[test]
     fn ethernet_wifi_tun_switch_and_expiry() {
         let id = SecretKey::generate().public();
         let mut seen = Hosts::default();
@@ -446,10 +469,8 @@ mod tests {
         let (_, _, Some(h)) = legacy_change(event).unwrap() else {
             panic!()
         };
-        assert_eq!(
-            h.addresses,
-            BTreeSet::from(["100.90.1.1:39450".parse().unwrap()])
-        );
+        assert!(h.addresses.is_empty());
+        assert_eq!(public_routes(addr.clone()).ip_addrs().count(), 1);
         assert_eq!(public_routes(addr).relay_urls().count(), 1);
     }
 

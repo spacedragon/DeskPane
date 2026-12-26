@@ -60,12 +60,9 @@ pub struct LocalHost {
     pending: Mutex<Option<Pending>>,
 }
 
-/// The address other computers on this network can use. Route lookup only: no
-/// datagram leaves this machine.
+/// The address other computers on this network can use.
 pub fn lan_route(port: u16) -> Option<String> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?;
-    Some(format!("{}:{port}", socket.local_addr().ok()?.ip()))
+    deskpane_iroh::lan_address((std::net::Ipv4Addr::UNSPECIFIED, port).into())
 }
 
 /// QUIC is an addition to TLS. Without it the Host still works on the LAN.

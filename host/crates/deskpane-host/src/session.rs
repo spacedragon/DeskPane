@@ -1272,11 +1272,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
 
 enum Pairing<'a> {
     Code(String),
-    Nearby(
-        Decision,
-        &'a deskpane_iroh::Connection,
-        std::net::SocketAddr,
-    ),
+    Nearby(Decision, &'a deskpane_iroh::Connection),
 }
 
 async fn ask(runtime: &HostRuntime, id: &str, name: &str, comparison: Option<String>) -> Decision {
@@ -1350,12 +1346,10 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
     {
         return;
     }
-    let addr = match approval::wait_direct(conn).await {
-        Ok(addr) if approval::nearby(addr.ip()) => addr,
-        Ok(_) => return reject_lan(stream, approval::ROUTE_INVALID).await,
-        Err(reason) => return reject_lan(stream, reason).await,
-    };
-    let lost = approval::path_lost(conn, addr);
+    if let Err(reason) = approval::wait_lan(conn).await {
+        return reject_lan(stream, reason).await;
+    }
+    let lost = approval::path_lost(conn);
     tokio::pin!(lost);
     let (name, tag) = tokio::select! {
         biased;
@@ -1393,10 +1387,10 @@ async fn handle_lan<S: AsyncRead + AsyncWrite + Unpin>(
             result = &mut pending => result,
         }
     };
-    if approval::direct(conn) != Some(addr) || conn.close_reason().is_some() {
+    if approval::verified(conn).is_none() {
         return reject_lan(stream, approval::ROUTE_CHANGED).await;
     }
-    complete_pairing(stream, rt, id, name, Pairing::Nearby(decision, conn, addr)).await
+    complete_pairing(stream, rt, id, name, Pairing::Nearby(decision, conn)).await
 }
 
 async fn complete_pairing<S: AsyncWrite + Unpin>(
@@ -1414,11 +1408,8 @@ async fn complete_pairing<S: AsyncWrite + Unpin>(
     let full = runtime.device_limit_reached(&current, &client_id);
     let reason = match &method {
         Pairing::Code(code) => runtime.pairing_codes.lock().unwrap().redeem(code, full).err(),
-        Pairing::Nearby(decision, conn, addr) => {
-            if conn.close_reason().is_some()
-                || deskpane_iroh::approval::direct(conn) != Some(*addr)
-                || !deskpane_iroh::approval::nearby(addr.ip())
-            {
+        Pairing::Nearby(decision, conn) => {
+            if deskpane_iroh::approval::verified(conn).is_none() {
                 drop(current);
                 return reject_lan(stream, deskpane_iroh::approval::ROUTE_CHANGED).await;
             }
