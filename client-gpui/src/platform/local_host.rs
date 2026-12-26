@@ -94,6 +94,7 @@ struct AutoStart {
     /// Active operations during which background auto-start is forbidden.
     suppressed: usize,
     pending: bool,
+    port_busy: bool,
 }
 
 impl AutoStart {
@@ -178,7 +179,11 @@ impl LocalHostControl {
             self.direct(owner, query).ok()
         })
         .flatten();
-        let starting = owner == HostOwner::Application(false) && self.auto_start.lock().pending;
+        let (starting, port_busy) = {
+            let state = self.auto_start.lock();
+            let starting = owner == HostOwner::Application(false) && state.pending;
+            (starting, starting && state.port_busy)
+        };
         let (saved_devices, earlier, state_error) =
             if owner == HostOwner::Application(false) && !starting {
                 let saved = host_dir().and_then(|(dir, earlier)| {
@@ -195,7 +200,11 @@ impl LocalHostControl {
                 let earlier = snapshot
                     .as_ref()
                     .and_then(|s| self.earlier.lock().as_ref()?.unknown_to(&s.devices));
-                (Vec::new(), earlier, None)
+                (
+                    Vec::new(),
+                    earlier,
+                    port_busy.then(|| tr::another_host_runs().into()),
+                )
             };
         Status {
             earlier,
@@ -376,6 +385,7 @@ impl LocalHostControl {
                 return Ok(());
             }
             state.pending = true;
+            state.port_busy = false;
             state.generation
         };
         let result = self.try_default_start(generation, delay, start);
@@ -415,7 +425,13 @@ impl LocalHostControl {
                 return Ok(());
             }
             match result {
-                Err(error) if retries > 0 && error.kind() != io::ErrorKind::AddrInUse => {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    // Keep the switch available while another Host owns the port.
+                    state.port_busy = true;
+                    self.auto_wake.wait_for(&mut state, delay * 5);
+                }
+                Err(error) if retries > 0 => {
+                    state.port_busy = false;
                     tracing::warn!("remote access has not started yet: {error}");
                     retries -= 1;
                     self.auto_wake.wait_for(&mut state, delay);
@@ -575,30 +591,51 @@ fn host_dir() -> io::Result<HostLocation> {
     Ok((super::profile_dir().join("Host"), None))
 }
 
-/// The Host started from a terminal keeps its state in `root`, the one of the
-/// application in `Host` below it. Devices that are paired must find the same
-/// Host again, so the application takes over from the terminal only if nobody
-/// is paired with its own.
+/// Pick the Host once, before listening or changing a pairing. The marker
+/// lives in the application's directory, never in the old CLI state file.
 #[cfg(target_os = "linux")]
 fn known_host(root: std::path::PathBuf) -> io::Result<HostLocation> {
-    // An unreadable state is an error, never a reason for a new identity.
+    use deskpane_host::config::HostStore;
+    use std::io::Write as _;
     let own = root.join("Host");
+    let marker = own.join("application-host");
     let unreadable = |dir: &std::path::Path, err: io::Error| {
         io::Error::other(tr::pairings_unreadable(dir.display(), err))
     };
     let own_devices = deskpane_host::local::saved_devices(&own).map_err(|e| unreadable(&own, e))?;
     let devices = deskpane_host::local::earlier_devices(&root).map_err(|e| unreadable(&root, e))?;
-    if devices.is_empty() {
-        return Ok((own, None));
-    }
-    // An explicit off choice wins even after the last device was revoked.
-    if own_devices.is_empty()
-        && !deskpane_host::config::HostStore::turned_off(&own)
-            .map_err(|e| unreadable(&own, io::Error::other(e)))?
-    {
+    let off = HostStore::turned_off(&own).map_err(|e| unreadable(&own, io::Error::other(e)))?;
+    let select = || -> io::Result<bool> {
+        loop {
+            match std::fs::read(&marker) {
+                Ok(choice) if choice == b"application" => return Ok(false),
+                Ok(choice) if choice == b"legacy" => {
+                    if !root.join("host_state.json").try_exists()? {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    return Ok(true);
+                }
+                Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+            let legacy = own_devices.is_empty() && !off && !devices.is_empty();
+            std::fs::create_dir_all(&own)?;
+            let mut temp = tempfile::NamedTempFile::new_in(&own)?;
+            temp.write_all(if legacy { b"legacy" } else { b"application" })?;
+            temp.as_file().sync_all()?;
+            match temp.persist_noclobber(&marker) {
+                Ok(_) => return Ok(legacy),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.error),
+            }
+        }
+    };
+    if select().map_err(|e| unreadable(&marker, e))? && !off {
         Ok((root, None))
     } else {
-        Ok((own, Some(Earlier { dir: root, devices })))
+        let earlier = (!devices.is_empty()).then_some(Earlier { dir: root, devices });
+        Ok((own, earlier))
     }
 }
 
@@ -742,6 +779,46 @@ mod linux_tests {
     }
 
     #[test]
+    fn a_legacy_host_stays_off_after_its_last_device_is_revoked() {
+        with_legacy_pairing(|root| {
+            let control = LocalHostControl::default();
+            control.start_by_default().unwrap();
+            control.turn_off().unwrap();
+            let last = control.status().saved_devices.remove(0);
+            control.revoke(last.id).unwrap();
+            control.close_panel();
+            let restarted = LocalHostControl::default();
+            restarted.start_by_default().unwrap();
+            assert_eq!(host_dir().unwrap().0, root);
+            assert_eq!(restarted.owner(), HostOwner::Application(false));
+            assert_eq!(
+                restarted.opens.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn removing_the_last_app_pairing_never_restores_legacy_access() {
+        with_legacy_pairing(|root| {
+            pair(&root.join("Host"), "b");
+            let control = LocalHostControl::default();
+            control.start_by_default().unwrap();
+            let online = control.status().snapshot.unwrap();
+            control.revoke(online.devices[0].id.clone()).unwrap();
+            control.close_panel();
+            let restarted = LocalHostControl::default();
+            restarted.start_by_default().unwrap();
+            let status = restarted.status();
+            let now = status.snapshot.unwrap();
+            assert_eq!(now.fingerprint, online.fingerprint);
+            assert!(now.devices.is_empty());
+            assert_eq!(status.earlier.unwrap().names(), "a");
+            restarted.close_panel();
+        });
+    }
+
+    #[test]
     fn an_explicit_off_choice_beats_an_enabled_legacy_host() {
         with_legacy_pairing(|root| {
             HostStore::new(root.join("Host"))
@@ -760,7 +837,7 @@ mod linux_tests {
             let status = control.status();
             assert_eq!(status.snapshot.unwrap().devices[0].name, "a");
             assert!(status.earlier.is_none());
-            assert!(!root.join("Host").exists());
+            assert!(!root.join("Host/host_state.json").exists());
             control.close_panel();
         });
     }
@@ -797,11 +874,9 @@ mod linux_tests {
             }
             let (dir, left) = known_host(root.clone()).unwrap();
             assert_eq!(dir, root.join(expected), "{terminal} {application}");
-            assert_eq!(
-                root.exists(),
-                terminal || application,
-                "looking creates nothing"
-            );
+            assert!(root.join("Host/application-host").is_file());
+            assert_eq!(root.join("host_state.json").exists(), terminal);
+            assert_eq!(root.join("Host/host_state.json").exists(), application);
             // Only with pairings in both places does anyone have to pair again,
             // and only until that has happened.
             assert_eq!(left.is_some(), terminal && application);
@@ -856,6 +931,39 @@ pub(crate) mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn the_timer_retries_only_on_loopback_until_the_port_is_released() {
+        isolated_test(|| {
+            let control = LocalHostControl::default();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut held = Some(listener);
+            let mut attempts = 0;
+            let delay = Duration::from_millis(10);
+            let start = std::time::Instant::now();
+            control
+                .retry_default_start(delay, |_| {
+                    attempts += 1;
+                    let result = std::net::TcpListener::bind(address);
+                    if attempts == 1 {
+                        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+                        drop(held.take());
+                        return Err(io::ErrorKind::AddrInUse.into());
+                    }
+                    assert!(control.status().starting);
+                    assert_eq!(
+                        control.status().state_error.as_deref(),
+                        Some(tr::another_host_runs())
+                    );
+                    result.map(drop)
+                })
+                .unwrap();
+            assert_eq!(attempts, 2);
+            assert!(start.elapsed() >= delay);
+            assert!(!control.status().starting);
+        });
     }
 
     pub(crate) fn with_busy_port(turn_off: impl FnOnce(std::sync::Arc<LocalHostControl>)) {

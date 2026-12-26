@@ -4488,6 +4488,9 @@ fn adopt_unnamed_host(
     host_id: &str,
     welcome_name: &str,
 ) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let replacement = welcome_name.trim();
     if replacement.is_empty() || replacement == deskpane_host::config::UNNAMED {
         return;
@@ -4669,7 +4672,7 @@ mod tests {
         super::adopt_unnamed_host(&store, &mut data, "h2", "OtherName");
         assert_eq!(
             data.hosts.iter().find(|h| h.host_id == "h1").unwrap().host_name,
-            "workstation"
+            if cfg!(target_os = "linux") { "workstation" } else { deskpane_host::config::UNNAMED }
         );
         assert_eq!(
             data.hosts.iter().find(|h| h.host_id == "h2").unwrap().host_name,
@@ -4679,7 +4682,7 @@ mod tests {
         let reloaded = store.load();
         assert_eq!(
             reloaded.hosts.iter().find(|h| h.host_id == "h1").unwrap().host_name,
-            "workstation"
+            if cfg!(target_os = "linux") { "workstation" } else { deskpane_host::config::UNNAMED }
         );
     }
 }

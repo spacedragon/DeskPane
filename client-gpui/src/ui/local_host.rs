@@ -32,9 +32,6 @@ use crate::platform::local_host::{LocalHostControl, ServiceTask, Status};
 use crate::ui::theme::{format_duration_hms, status_dot, tokens};
 
 const POLL: Duration = Duration::from_millis(500);
-/// Retry starting the local Host about every 10 seconds when another Host holds the port.
-const RETRY_ROUNDS: u32 = 20;
-
 /// The system already tells the local user: Windows through the notice of the
 /// active tray, Linux through the indicator of its desktop portal. The banner
 /// stays, but no page or focus changes under their hands.
@@ -92,7 +89,6 @@ pub struct LocalHostPanel {
     status: Status,
     router: RoleRouter,
     busy: bool,
-    retry_start: bool,
     error: Option<String>,
     confirm: Option<Confirm>,
     #[cfg(windows)]
@@ -119,7 +115,6 @@ impl LocalHostPanel {
         cx.spawn(async move |this, cx| {
             if let Err(error) = start.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.retry_start = error.kind() == std::io::ErrorKind::AddrInUse;
                     this.error = Some(error.to_string());
                     cx.notify();
                 });
@@ -133,22 +128,11 @@ impl LocalHostPanel {
                 loop {
                     // The driver changes rarely and enumerating it costs more.
                     let driver = round.is_multiple_of(20);
-                    let try_start = round > 0
-                        && round.is_multiple_of(RETRY_ROUNDS)
-                        && this
-                            .read_with(cx, |this, _| {
-                                this.retry_start
-                                    && !this.busy
-                                    && this.status.owner == HostOwner::Application(false)
-                            })
-                            .unwrap_or(false);
                     round = round.wrapping_add(1);
                     let control = control.clone();
-                    let (start_result, status, detection) = cx
+                    let (status, detection) = cx
                         .background_spawn(async move {
-                            let start_result = try_start.then(|| control.start_by_default());
                             (
-                                start_result,
                                 control.status(),
                                 driver.then(|| (
                                     control.display_driver(),
@@ -165,19 +149,6 @@ impl LocalHostPanel {
                         return;
                     }
                     let applied = this.update(cx, |this, cx| {
-                        if let Some(result) = start_result {
-                            match result {
-                                Ok(()) => {
-                                    this.retry_start = false;
-                                    this.error = None;
-                                }
-                                Err(error) => {
-                                    this.retry_start =
-                                        error.kind() == std::io::ErrorKind::AddrInUse;
-                                    this.error = Some(error.to_string());
-                                }
-                            }
-                        }
                         if let Some(drivers) = detection {
                             this.driver = drivers.0;
                             this.driver_support = drivers.1;
@@ -208,7 +179,6 @@ impl LocalHostPanel {
             },
             router: RoleRouter::default(),
             busy: false,
-            retry_start: false,
             error: None,
             confirm: None,
             #[cfg(windows)]
@@ -240,15 +210,6 @@ impl LocalHostPanel {
             self.router = RoleRouter::default();
             false
         };
-        if matches!(
-            status.owner,
-            HostOwner::Application(true) | HostOwner::Service(_)
-        ) {
-            self.retry_start = false;
-            if self.error.as_deref() == Some(tr::another_host_runs()) {
-                self.error = None;
-            }
-        }
         if took_control && !QUIET {
             let name = status.snapshot.as_ref().and_then(|s| s.controller.clone());
             cx.emit(LocalHostEvent::Controlled(name.unwrap_or_default()));

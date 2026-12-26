@@ -72,7 +72,7 @@ pub fn computer_name() -> String {
     let var = |name| std::env::var(name).ok();
     let name = var("COMPUTERNAME").or_else(|| var("HOSTNAME"));
     // Desktops do not export it.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let name = name.or_else(|| {
         let mut name = [0; 256];
         let failed = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) } != 0;
@@ -337,6 +337,7 @@ impl HostStore {
     pub(crate) fn read_state(&self) -> Result<HostState, ConfigError> {
         let mut state: HostState = serde_json::from_str(&fs::read_to_string(self.state_path())?)?;
         state.trust_pairings();
+        #[cfg(target_os = "linux")]
         if state.host_name == UNNAMED {
             state.host_name = computer_name();
         }
@@ -572,7 +573,7 @@ mod tests {
             ..Default::default()
         };
         store.save_state(&state).unwrap();
-        assert_eq!(store.load_state().unwrap().host_name, computer_name());
+        assert_eq!(store.load_state().unwrap().host_name, if cfg!(target_os = "linux") { computer_name() } else { UNNAMED.into() });
 
         state.host_name = "Custom-Name".into();
         store.save_state(&state).unwrap();
