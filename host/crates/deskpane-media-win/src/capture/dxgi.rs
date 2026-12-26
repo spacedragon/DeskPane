@@ -573,7 +573,7 @@ impl CaptureBackend for DxgiCaptureBackend {
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedGpuFrame>, CaptureError> {
         self.first_poll.get_or_insert_with(Instant::now);
-        self.sample = AcquireSample::default();
+        self.sample = AcquireSample { source_updates: Some(0), ..Default::default() };
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource: Option<IDXGIResource> = None;
 
@@ -615,6 +615,9 @@ impl CaptureBackend for DxgiCaptureBackend {
             dupl: &self.duplication,
         };
 
+        // Count here, before a newer present replaces a parked image. DXGI
+        // reports zero for pointer-only updates and coalesces desktop presents.
+        self.sample.source_updates = Some(frame_info.AccumulatedFrames.max(u32::from(frame_info.LastPresentTime != 0)));
         self.sample.protected = frame_info.ProtectedContentMaskedOut.as_bool();
         self.first.observe_mask(self.sample.protected);
         self.cursor_provider.update_from_frame(

@@ -100,6 +100,8 @@ pub enum SnapshotResult {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AcquireSample {
+    /// Desktop presents since the prior poll, before sampling. None for unmeasured sources.
+    pub source_updates: Option<u32>,
     pub game_buffer: Option<u32>,
     pub hold_skip: bool,
     pub pressure_skip: bool,
