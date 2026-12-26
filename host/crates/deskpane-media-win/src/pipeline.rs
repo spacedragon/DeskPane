@@ -904,11 +904,12 @@ fn run_windows_display_pipeline<F>(
                         let mut desired = quality.target(target, coded_ceiling, tier, now);
                         let normal = started && !restarted && !request && !masked && capture.ordinary()
                             && !held && plan == Recovery::Normal && !conversion.awaiting_nv12_key;
+                        let resize_blocked = resolution.constrained(&budget, now, pressure);
                         if !normal || acquire.missing_texture {
                             resolution.interrupt();
                         } else if resolution.observe(now, target, native, quality.exhausted(desired),
-                            (!idle && !acquire.pointer_only).then_some(blocked || (resolution.half() && pressure)))
-                            && !pressure && !blocked && (!idle || reuse_latest && last_bgra.is_some())
+                            (!idle && !acquire.pointer_only).then_some(resize_blocked))
+                            && !pressure && !resize_blocked && (!idle || reuse_latest && last_bgra.is_some())
                         {
                             let half = !resolution.half();
                             let initial = if half {

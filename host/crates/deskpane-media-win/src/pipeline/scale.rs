@@ -21,7 +21,9 @@ pub(super) struct Resolution {
     path: u32,
     window: Window,
     consecutive: u32,
-    probes: u32,
+    native_since: Option<Instant>,
+    relapses: u32,
+    last_stall: Option<Instant>,
     failures: u32,
     recovered_since: Option<Instant>,
     native_retry_used: bool,
@@ -43,11 +45,27 @@ impl Resolution {
         self.reduced_at_bps.is_some()
     }
 
+    /// One frame of byte debt already rules out a safe restore. Only hard
+    /// budget admission failures count toward a reduction.
+    pub(super) fn constrained(
+        &self,
+        budget: &super::budget::Budget,
+        now: Instant,
+        pressure: bool,
+    ) -> bool {
+        if self.half() {
+            pressure || budget.under_pressure(now)
+        } else {
+            budget.blocked(now)
+        }
+    }
+
     pub(super) fn interrupt(&mut self) {
         self.window = Window::default();
         self.consecutive = 0;
         self.last_sample = None;
         self.recovered_since = None;
+        self.last_stall = None;
     }
 
     /// Only ordinary deltas enter the size estimate. Discard the largest
@@ -87,6 +105,12 @@ impl Resolution {
                 self.failures = 0;
             }
         }
+        // Even during construction cooldown, crossing below the threshold
+        // invalidates the time earned on a better path.
+        if !recovered {
+            self.recovered_since = None;
+            self.last_stall = None;
+        }
         // A failed speculative restore must not keep a genuinely recovered
         // path waiting. Do this at most once per reduced-size session.
         let early_retry = recovered && self.failures > 0 && !self.native_retry_used;
@@ -97,24 +121,37 @@ impl Resolution {
         if !early_retry && (self.cooldown.is_some_and(|until| now < until) || self.failures >= 3) {
             return false;
         }
-        if now.duration_since(last) >= Duration::from_secs(1) {
+        let idle_for = now.duration_since(last).as_secs();
+        if idle_for > 0 && debt.is_some() {
             self.interrupt();
             self.last_sample = Some(now);
-            self.recovered_since = recovered.then_some(now);
-            return self.half() && debt.is_none();
         }
-        // Once the path can fund native detail, count time, not frames.
-        // Repairs interrupt observation. An isolated blocked slot delays
-        // the switch to the next safe picture without restarting the clock.
+        let still = debt.is_none() && idle_for >= self.restore_seconds(1);
+        if still && !early_retry {
+            self.recovered_since = recovered.then_some(now);
+            return self.half();
+        }
+        // A larger budget can still be saturated. Two stalls within a
+        // second cancel the trial, even across a window boundary. A single
+        // stall defers the switch but preserves sparse desktops' elapsed time.
         if recovered {
+            if debt == Some(true)
+                && self
+                    .last_stall
+                    .replace(now)
+                    .is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(1))
+            {
+                self.recovered_since = None;
+                return false;
+            }
             if self.recovered_since.is_none() {
                 self.window = Window::default();
                 self.consecutive = 0;
             }
             let since = *self.recovered_since.get_or_insert(now);
-            return debt == Some(false) && now.duration_since(since) >= Duration::from_secs(4);
+            return (debt == Some(false) || still)
+                && now.duration_since(since).as_secs() >= self.restore_seconds(4);
         }
-        self.recovered_since = None;
         if !self.half() && (!exhausted || path >= native) {
             self.interrupt();
             return false;
@@ -156,9 +193,15 @@ impl Resolution {
         self.ready()
     }
 
+    // All routes back to native share one backoff. A budget jump changes
+    // the evidence required, never the history of failed native trials.
+    fn restore_seconds(&self, base: u64) -> u64 {
+        (base << self.relapses).min(60)
+    }
+
     fn ready(&self) -> bool {
         let seconds = if self.half() {
-            6 << self.probes.min(3)
+            self.restore_seconds(6) as u32
         } else {
             2
         };
@@ -166,17 +209,19 @@ impl Resolution {
     }
 
     pub(super) fn applied(&mut self, now: Instant, path: u32) {
-        if let Some(entry) = self.reduced_at_bps {
-            self.probes = if path < entry.saturating_mul(2) {
-                self.probes + 1
-            } else {
-                0
+        let reduce = !self.half();
+        if reduce {
+            self.relapses = match self.native_since {
+                Some(start) if now.duration_since(start) < Duration::from_secs(60) => {
+                    (self.relapses + 1).min(6)
+                }
+                _ => 0,
             };
         }
-        let reduce = !self.half();
         *self = Self {
             enabled: self.enabled,
-            probes: self.probes,
+            relapses: self.relapses,
+            native_since: (!reduce).then_some(now),
             path,
             reduced_at_bps: reduce.then_some(path),
             last_sample: Some(now),
@@ -299,41 +344,156 @@ mod tests {
         ));
     }
 
-    fn restored_at(interval_ms: u64, jitter: bool, stall: bool) -> u64 {
-        let t = Instant::now();
-        let mut c = Resolution::new(true, 3840, 2160);
-        c.applied(t, 2_000_000);
-        let start = t + Duration::from_secs(5);
-        for i in 0..36_000 {
-            let ms = if interval_ms == 0 {
-                i * 1000 / 60
-            } else {
-                i * interval_ms + if jitter && i % 2 == 1 { 11 } else { 0 }
-            };
-            let pressure = stall && (i % 180 == 0 || i == 240);
-            let now = start + Duration::from_millis(ms);
-            if c.observe(now, 75_000_000, NATIVE, false, Some(pressure)) {
-                assert!(!pressure);
-                return ms;
+    #[test]
+    fn resize_on_virtual_desktop_traces() {
+        use super::super::budget::Budget;
+        #[derive(Debug, Clone, Copy)]
+        enum Trace {
+            Stall(u64),
+            Debt,
+            SoftDebt,
+            Released,
+            Flap,
+            CleanFlap,
+            Sparse(u64, bool),
+            Isolated,
+            Saturated,
+            Idle,
+            Burst,
+            Failed,
+        }
+        use Trace::*;
+        const LOW: u32 = 2_000_000;
+        const HIGH: u32 = 4_000_000;
+        // Expected switch times in ms. The two flapping traces exercise
+        // both rejection under load and backoff after genuinely clean trials.
+        let cases: &[(Trace, u64, &[u64])] = &[
+            (Stall(3), 25, &[]),
+            (Stall(6), 25, &[]),
+            (Debt, 25, &[]),
+            (SoftDebt, 25, &[]),
+            (Released, 12, &[9000]),
+            (Flap, 600, &[]),
+            (CleanFlap, 600, &[4000, 22016, 48000, 62016, 96000, 106033]),
+            (Sparse(500, false), 6, &[4000]),
+            (Sparse(550, false), 6, &[4400]),
+            (Sparse(500, true), 6, &[4000]),
+            (Sparse(550, true), 6, &[4400]),
+            (Sparse(667, true), 6, &[4002]),
+            (Isolated, 8, &[4016]),
+            (Saturated, 600, &[]),
+            (Idle, 3, &[1000]),
+            (Burst, 10, &[]),
+            (Failed, 20, &[14000]),
+        ];
+        let mut mismatches = Vec::new();
+        for &(trace, seconds, expected) in cases {
+            let t = Instant::now();
+            let mut c = Resolution::new(true, 3840, 2160);
+            if !matches!(trace, Burst) {
+                c.applied(t, LOW);
+                if matches!(trace, Failed) {
+                    c.failed(t + Duration::from_secs(2));
+                }
             }
-            if !pressure {
-                c.delta(10_000, 60);
+            let start = if matches!(trace, Idle) {
+                t
+            } else {
+                t + Duration::from_secs(5)
+            };
+            let mut budget = Budget::new(start, 60, LOW);
+            let mut switches = Vec::new();
+            for i in 0..seconds * 60 {
+                let elapsed = match trace {
+                    Sparse(ms, jitter) => {
+                        Duration::from_millis(i * ms + if jitter && i % 2 == 1 { 11 } else { 0 })
+                    }
+                    _ => Duration::from_secs_f64(i as f64 / 60.),
+                };
+                let sec = elapsed.as_secs();
+                if sec >= seconds {
+                    break;
+                }
+                let now = start + elapsed;
+                let path = match trace {
+                    Flap if sec % 20 >= 6 => LOW,
+                    CleanFlap if sec % 40 >= 20 => LOW,
+                    Saturated | Idle | Burst => LOW,
+                    Failed if sec < 10 && sec % 2 == 1 => 3_800_000,
+                    Sparse(..) | Isolated => 75_000_000,
+                    _ => HIGH,
+                };
+                if budget.target != path {
+                    budget.change(now, path);
+                }
+                let pressure = match trace {
+                    Stall(n) => i % n == 0,
+                    Released => sec < 5,
+                    Flap => path == HIGH && i % 6 == 0,
+                    Isolated => i % 180 == 0 || i == 240,
+                    _ => false,
+                };
+                let blocked = budget.blocked(now);
+                let constrained = c.constrained(&budget, now, pressure);
+                let sample = (!matches!(trace, Idle)).then_some(constrained);
+                if c.observe(now, path, NATIVE, true, sample) && !pressure && !constrained {
+                    switches.push(elapsed.as_millis() as u64);
+                    c.applied(now, path);
+                    if !matches!(trace, Flap | CleanFlap) {
+                        break;
+                    }
+                }
+                if !blocked && !pressure && sample.is_some() {
+                    let bytes = match trace {
+                        Debt => 10_000,
+                        SoftDebt if i % 6 == 0 => 18_000,
+                        SoftDebt => 4_000,
+                        Burst if i == 56 => 239_875,
+                        Flap if !c.half() => 19_000,
+                        CleanFlap if !c.half() && path == LOW => 19_000,
+                        _ => (path / 480 * 95 / 100) as usize,
+                    };
+                    budget.charge(now, bytes);
+                    c.delta(bytes, 60);
+                }
+            }
+            if switches != expected {
+                mismatches.push(format!("{trace:?}: {switches:?}, expected {expected:?}"));
             }
         }
-        panic!("native resolution never restored");
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[test]
-    fn sparse_updates_restore_on_the_first_safe_frame_after_four_seconds() {
-        assert_eq!(restored_at(500, false, false), 4000);
-        assert_eq!(restored_at(550, false, false), 4400);
-        assert_eq!(restored_at(500, true, false), 4000);
-        assert_eq!(restored_at(550, true, false), 4400);
-    }
-
-    #[test]
-    fn isolated_pressure_delays_only_the_unsafe_frame() {
-        assert_eq!(restored_at(0, false, true), 4016);
+    fn backoff_survives_changes_of_evidence_until_native_is_stable() {
+        let mut c = Resolution::new(true, 3840, 2160);
+        let mut now = Instant::now();
+        // Alternate spare capacity and budget jumps. After a minute at
+        // native the next reduction starts with the original six windows.
+        for (path, wait, native_seconds) in [
+            (PATH, 6, 59),
+            (NATIVE, 8, 59),
+            (PATH, 24, 59),
+            (NATIVE, 32, 59),
+            (PATH, 60, 59),
+            (NATIVE, 60, 60),
+            (PATH, 6, 60),
+        ] {
+            c.applied(now, PATH);
+            now += Duration::from_secs(1);
+            for i in 0..=wait * 60 {
+                let at = now + Duration::from_secs_f64(i as f64 / 60.);
+                assert_eq!(
+                    c.observe(at, path, NATIVE, false, Some(false)),
+                    i == wait * 60,
+                    "expected {wait}s, slot {i}"
+                );
+                c.delta(10_000, 60);
+            }
+            now += Duration::from_secs(wait);
+            c.applied(now, path);
+            now += Duration::from_secs(native_seconds);
+        }
     }
 
     #[test]
