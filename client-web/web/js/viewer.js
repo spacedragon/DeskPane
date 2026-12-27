@@ -375,7 +375,7 @@ export class Viewer {
       else pointer(event);
     });
     stage.addEventListener('pointerup', (event) => {
-      if (event.pointerType === 'touch') touch.up(event.pointerId, event.timeStamp);
+      if (event.pointerType === 'touch') touch.up(event.pointerId, event.timeStamp, event.clientX, event.clientY);
       else pointer(event);
     });
     stage.addEventListener('pointercancel', (event) => {
@@ -402,8 +402,11 @@ export class Viewer {
     const stage = $('stage');
     const typing = $('typing');
     const press = (event) => {
+      if (event.isComposing) return;
       const name = keyName(event);
-      if (!name || event.isComposing) return;
+      const stale = event.type === 'keydown' && !input.fresh(event.code || event.key, event.repeat);
+      if (stale && event.target === typing) return event.preventDefault();
+      if (!name) return;
       if (event.type === 'keydown' && event.target === typing) {
         // Characters come as text, so that phone keyboards and layouts work.
         const text = event.key.length === 1 || ['Enter', 'Backspace', 'Unidentified', 'Dead', 'Process'].includes(event.key);

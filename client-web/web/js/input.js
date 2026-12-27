@@ -64,6 +64,8 @@ export class Input {
   #buttons = new Set();
   /** What the mouse itself holds, also while nothing is sent. */
   #bits = 0;
+  /** Keys of the typing field, which reach the Host as text. */
+  #typing = new Set();
   #command = false;
   #control = false;
   #synthetic = false;
@@ -92,12 +94,14 @@ export class Input {
     if (this.active) this.release(reason);
     this.epoch = epoch;
     this.turn++;
+    this.#typing.clear();
   }
 
   /** Lets go of everything, here and on the Host. */
   release(reason) {
     this.#keys.clear();
     this.#buttons.clear();
+    this.#typing.clear();
     this.#command = this.#control = this.#synthetic = false;
     this.#chord = { armed: false, other: 0 };
     if (this.active) this.send('release_all_input', { reason });
@@ -152,6 +156,12 @@ export class Input {
     if (repeat && !this.#keys.has(name)) return false;
     this.#key(name, pressed, repeat);
     return this.#releaseChord(name, pressed);
+  }
+
+  /** Whether a key that types text went down since control last changed. */
+  fresh(code, repeat) {
+    if (!repeat) this.#typing.add(code);
+    return this.#typing.has(code);
   }
 
   /** A modifier of the key bar. It means itself, also where Command exists. */

@@ -31,6 +31,36 @@ async function connected(t, options) {
   return all;
 }
 
+/**
+ * A busy computer rebuilds the picture now and then, which pauses control for a
+ * moment and rightly drops what is pressed meanwhile. Repeats `action` only if
+ * that happened during it.
+ */
+async function undisturbed(page, action) {
+  const turns = () => page.evaluate(() => {
+    const stage = document.getElementById('stage');
+    if (window.turns === undefined) {
+      window.turns = 0;
+      new MutationObserver(() => window.turns++).observe(stage, { attributeFilter: ['class'] });
+    }
+    return [window.turns, stage.classList.contains('controlling')].join();
+  });
+  for (let i = 0; i < 10; i++) {
+    let before;
+    await until('control', async () => (before = await turns()).endsWith('true'));
+    await action();
+    // Whatever was sent has arrived by then.
+    await page.waitForTimeout(250);
+    if (await turns() === before) return;
+  }
+  throw new Error('control never lasted');
+}
+
+async function holdW(page, host) {
+  await undisturbed(page, async () => { await page.keyboard.up('KeyW'); await page.keyboard.down('KeyW'); });
+  await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+}
+
 const moves = async (page) => {
   const before = await barcode(page);
   await until('the picture moves', async () => (await barcode(page)) !== before);
@@ -139,11 +169,13 @@ describe(BROWSER, { concurrency: 4 }, () => {
     const { host, page } = await connected(t);
     await host('inputs');
     const box = await page.locator('#picture').boundingBox();
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.down({ button: 'right' });
-    await page.mouse.up({ button: 'right' });
-    await page.mouse.wheel(0, 100);
-    await page.keyboard.press('Shift+KeyB');
+    await undisturbed(page, async () => {
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down({ button: 'right' });
+      await page.mouse.up({ button: 'right' });
+      await page.mouse.wheel(0, 100);
+      await page.keyboard.press('Shift+KeyB');
+    });
     let inputs = '';
     await until('the key', async () => (inputs += (await host('inputs')).join('\n')).includes('KeyB, pressed: false'));
     assert.match(inputs, /desktop_x: (639|640), desktop_y: (359|360)/);
@@ -151,8 +183,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.match(inputs, /Wheel.*-120/);
     assert.match(inputs, /ShiftLeft, pressed: true/);
 
-    await page.keyboard.down('KeyW');
-    await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+    await holdW(page, host);
     await page.locator('#control').click();
     await until('W is released', async () => (await host('inputs')).join().includes('KeyW, pressed: false'));
     await page.keyboard.up('KeyW');
@@ -170,17 +201,20 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.ok(wide || picture.y - stage.y > 5, 'there is a bar beside the picture');
     const bar = wide ? [stage.x + 2, stage.y + 300] : [stage.x + 300, stage.y + 2];
     const middle = [picture.x + picture.width / 2, picture.y + picture.height / 2];
-    await page.mouse.move(...bar);
-    await host('inputs');
-    await page.mouse.down();
-    await page.mouse.move(...middle, { steps: 3 });
     let seen = '';
     const sent = async (text) => (seen += (await host('inputs')).join('\n')).includes(text);
-    await until('the pointer', () => sent('desktop_x: 640'));
-    await page.mouse.up();
-    await page.mouse.down();
-    await page.mouse.move(...bar, { steps: 3 });
-    await page.mouse.up();
+    await undisturbed(page, async () => {
+      await page.mouse.move(...bar);
+      await sent('');
+      seen = '';
+      await page.mouse.down();
+      await page.mouse.move(...middle, { steps: 3 });
+      await until('the pointer', () => sent('desktop_x: 640'));
+      await page.mouse.up();
+      await page.mouse.down();
+      await page.mouse.move(...bar, { steps: 3 });
+      await page.mouse.up();
+    });
     await until('the release', () => sent('Left, pressed: false'));
     await page.waitForTimeout(200);
     await sent('');
@@ -205,20 +239,25 @@ describe(BROWSER, { concurrency: 4 }, () => {
 
     await page.mouse.move(x, y);
     for (const first of ['paused', 'controlling']) {
-      if (first === 'paused') await pause();
-      await page.mouse.down();
-      if (first === 'controlling') { await until('the press', () => sent('Left, pressed: true')); await pause(); }
+      if (first === 'paused') {
+        await pause();
+        await page.mouse.down();
+      } else {
+        await undisturbed(page, async () => { await page.mouse.up(); await sent(''); seen = ''; await page.mouse.down(); });
+        assert.ok(await sent('Left, pressed: true'));
+        await pause();
+      }
       await resume();
       await sent('');
       seen = '';
-      await page.mouse.move(x + 40, y, { steps: 4 });
-      await until('the pointer', () => sent('desktop_x'));
+      await undisturbed(page, async () => { await page.mouse.move(x, y); await page.mouse.move(x + 40, y, { steps: 4 }); });
+      assert.ok(await sent('desktop_x'));
       await page.mouse.up();
       await page.waitForTimeout(200);
       await sent('');
       assert.equal(presses(), 0, seen);
-      await page.mouse.click(x, y);
-      await until('a new click', () => sent('Left, pressed: false'));
+      await undisturbed(page, async () => { await sent(''); seen = ''; await page.mouse.click(x, y); });
+      assert.ok(await sent('Left, pressed: false'));
       assert.equal(presses(), 1);
       seen = '';
     }
@@ -241,18 +280,20 @@ describe(BROWSER, { concurrency: 4 }, () => {
       await page.waitForTimeout(700);
       await sent('');
       assert.equal(presses(), 0, seen);
-      await touch('touchStart', [x, y]);
-      await touch('touchEnd');
-      await until('a new tap', () => sent('Left, pressed: false'));
+      await undisturbed(page, async () => { await sent(''); seen = ''; await touch('touchStart', [x, y]); await touch('touchEnd'); });
+      assert.ok(await sent('Left, pressed: false'));
       assert.equal(presses(), 1);
     }
 
     // Both fingers of one event arrive one after the other.
-    seen = '';
-    await touch('touchStart', [x, y - 60], [x, y]);
-    for (const way of [20, 40, 60]) await touch('touchMove', [x, y - 60 + way], [x, y + way]);
-    await touch('touchEnd');
-    await until('scrolling', () => sent('Wheel'));
+    await undisturbed(page, async () => {
+      await sent('');
+      seen = '';
+      await touch('touchStart', [x, y - 60], [x, y]);
+      for (const way of [20, 40, 60]) await touch('touchMove', [x, y - 60 + way], [x, y + way]);
+      await touch('touchEnd');
+    });
+    assert.ok(await sent('Wheel'));
     assert.deepEqual(await page.locator('#picture').boundingBox(), picture, 'the picture was not zoomed');
     await touch('touchStart', [x, y - 60], [x, y]);
     for (const way of [20, 40, 60]) await touch('touchMove', [x, y - 60], [x, y + way]);
@@ -260,10 +301,65 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.ok((await page.locator('#picture').boundingBox()).width > picture.width * 1.5, 'one finger at rest still zooms');
   });
 
+  it('a key held in the typing field does not type on after a pause', async (t) => {
+    const { host, page, context } = await connected(t);
+    const click = (id) => page.evaluate((name) => document.getElementById(name).click(), id);
+    const controlling = (on) => until(`control ${on}`, () => page.evaluate(
+      (wanted) => document.getElementById('stage').classList.contains('controlling') === wanted, on));
+    await click('keyboard');
+    let seen = '';
+    const sent = async (text) => (seen += (await host('inputs')).join('\n')).includes(text);
+    for (const [key, name] of [['a', 'KeyA'], ['Backspace', 'Backspace']]) {
+      const count = () => seen.split(`${name}, pressed: true`).length - 1;
+      const twice = async () => {
+        await page.keyboard.up(key);
+        await sent('');
+        seen = '';
+        await page.keyboard.down(key);
+        await page.keyboard.down(key);
+      };
+      await undisturbed(page, twice);
+      await sent('');
+      assert.equal(count(), 2, 'the key and its repeat');
+      await click('control');
+      await controlling(false);
+      await page.keyboard.down(key);
+      await click('control');
+      await controlling(true);
+      await sent('');
+      seen = '';
+      await page.keyboard.down(key);
+      await page.keyboard.down(key);
+      await page.waitForTimeout(200);
+      await sent('');
+      assert.equal(count(), 0, seen);
+      assert.ok(await page.locator('#typing').evaluate((node) => node === document.activeElement));
+      await undisturbed(page, twice);
+      await page.keyboard.up(key);
+      await sent('');
+      assert.equal(count(), 2, 'a new press and its repeat');
+      seen = '';
+    }
+    // Only Chrome lets a test compose text like an input method.
+    if (BROWSER !== 'chrome') return;
+    const cdp = await context.newCDPSession(page);
+    await undisturbed(page, async () => {
+      await sent('');
+      seen = '';
+      await cdp.send('Input.imeSetComposition', { text: 'x', selectionStart: 1, selectionEnd: 1 });
+      await cdp.send('Input.imeSetComposition', { text: 'xy', selectionStart: 2, selectionEnd: 2 });
+      await page.waitForTimeout(100);
+      await sent('');
+      assert.equal(seen, '', 'nothing is typed while composing');
+      await cdp.send('Input.insertText', { text: 'xy' });
+    });
+    await sent('');
+    assert.deepEqual([...seen.matchAll(/(\w+), pressed: true/g)].map(([, name]) => name), ['KeyX', 'KeyY']);
+  });
+
   it('disconnecting releases a held key and frees the Host at once', async (t) => {
     const { host, page } = await connected(t);
-    await page.keyboard.down('KeyW');
-    await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+    await holdW(page, host);
     await page.locator('#leave').click();
     await until('W is released', async () => (await host('inputs')).join().includes('KeyW, pressed: false'), 1500);
     await until('the Host is free', async () => (await host('active')) === null, 1500);
@@ -275,8 +371,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
 
   it('closing the page releases a held key', async (t) => {
     const { host, page } = await connected(t);
-    await page.keyboard.down('KeyW');
-    await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+    await holdW(page, host);
     await page.close();
     await until('W is released', async () => (await host('inputs')).join().includes('KeyW, pressed: false'), 9000);
   });
@@ -343,8 +438,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
 
   it('a protected desktop stops input until it is shown', async (t) => {
     const { host, page } = await connected(t);
-    await page.keyboard.down('KeyW');
-    await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+    await holdW(page, host);
     await host('switch');
     await until('W is released', async () => (await host('inputs')).join().includes('KeyW, pressed: false'));
     await page.keyboard.up('KeyW');
@@ -372,8 +466,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
 
   it('the Host can end the session for good', async (t) => {
     const { host, page } = await connected(t);
-    await page.keyboard.down('KeyW');
-    await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'));
+    await holdW(page, host);
     await host('end');
     await until('the reason', async () => (await cover(page)).includes('was used, withdrawn or has expired'));
     await until('W is released', async () => (await host('inputs')).join().includes('KeyW, pressed: false'));
@@ -443,8 +536,7 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await page.locator('#stage').focus();
 
     // Input counts when it arrives, however late the picture shows the effect.
-    await page.keyboard.down('KeyW');
-    await until('W is held', async () => (await host('inputs')).join().includes('KeyW, pressed: true'), 3000);
+    await holdW(page, host);
     const asked = await host('keys');
     const seen = new Set();
     for (const end = Date.now() + 7000; Date.now() < end;) {
@@ -488,11 +580,13 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await page.locator('#touch').selectOption('direct');
     const picture = await page.locator('#picture').boundingBox();
     await page.locator('#more').click();
-    await host('inputs');
-    await page.touchscreen.tap(stage.x + 100, picture.y - 20);
-    await page.touchscreen.tap(picture.x + picture.width / 2, picture.y + picture.height / 2);
-    seen = '';
-    await until('one tap', async () => (seen += (await host('inputs')).join('\n')).includes('Left, pressed: false'));
+    await undisturbed(page, async () => {
+      await host('inputs');
+      await page.touchscreen.tap(stage.x + 100, picture.y - 20);
+      await page.touchscreen.tap(picture.x + picture.width / 2, picture.y + picture.height / 2);
+    });
+    seen = (await host('inputs')).join('\n');
+    assert.ok(seen.includes('Left, pressed: false'));
     assert.equal(seen.split('Left, pressed: true').length, 2, seen);
     assert.match(seen, /desktop_x: 6[34]\d/);
   });

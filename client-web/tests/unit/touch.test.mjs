@@ -246,3 +246,59 @@ test('two fingers zoom while control is paused and across its return', () => {
   touch.up(2, 110);
   assert.deepEqual(log(), []);
 });
+
+test('a pinch of one report still zooms once a finger lifts', () => {
+  for (const [direct, inside] of [[false, true], [true, true], [true, false]]) {
+    for (const first of [1, 2]) {
+      const { touch, log } = start(direct);
+      touch.down(1, 100, 100, 0, inside);
+      touch.down(2, 200, 100, 5, inside);
+      log();
+      touch.move(2, 250, 100);
+      touch.up(first, 100, first === 1 ? 100 : 250, 100);
+      touch.up(3 - first, 110, first === 1 ? 250 : 100, 100);
+      assert.deepEqual(log(), ['zoom 1.5 175 100', 'pan 25 0'], `finger ${first} lifts first`);
+    }
+  }
+});
+
+test('a short scroll stays one, also if only the lift tells of the second finger', () => {
+  for (const [a, b] of [[1, 2], [2, 1]]) {
+    const { touch, log } = start();
+    const y = (id) => (id === 1 ? 100 : 200);
+    const begin = () => { touch.down(1, 100, 100, 0); touch.down(2, 100, 200, 5); };
+    begin();
+    touch.move(a, 100, y(a) + 20);
+    touch.move(b, 100, y(b) + 20);
+    touch.up(a, 100, 100, y(a) + 20);
+    touch.up(b, 100, 100, y(b) + 20);
+    assert.deepEqual(log(), ['scroll 0 20']);
+    begin();
+    touch.move(a, 100, y(a) + 20);
+    touch.up(b, 100, 100, y(b) + 20);
+    touch.up(a, 100, 100, y(a) + 20);
+    assert.deepEqual(log(), ['scroll 0 20']);
+  }
+});
+
+test('a tap from before control changed does not turn the next touch into a drag', () => {
+  for (const before of [null, 7]) {
+    const { input, touch, log } = controlled(false);
+    input.allow(before);
+    touch.down(1, 50, 50, 0);
+    touch.up(1, 60);
+    input.allow(null);
+    input.allow(8);
+    log();
+    touch.down(1, 50, 50, 150);
+    touch.move(1, 90, 90);
+    touch.up(1, 300);
+    assert.deepEqual(log(), [], `before ${before}`);
+    touch.down(1, 50, 50, 1000);
+    touch.up(1, 1060);
+    touch.down(1, 50, 50, 1150);
+    touch.move(1, 90, 90);
+    touch.up(1, 1300);
+    assert.deepEqual(log(), ['+left', '-left', '+left', '-left'], 'tap and drag in one turn');
+  }
+});

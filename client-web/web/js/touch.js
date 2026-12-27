@@ -49,7 +49,7 @@ export class Touch {
       if (!this.#aimed) return;
       if (this.direct) this.act.moveTo(x, y);
       // A tap and then a touch that moves drags, as on a laptop.
-      this.#dragReady = !this.direct && this.#tap !== null && t - this.#tap < TAP_MS;
+      this.#dragReady = !this.direct && this.#tap?.turn === this.#turn && t - this.#tap.t < TAP_MS;
       this.#held = this.later(() => this.#hold(), HOLD_MS);
     } else {
       this.#stopHold();
@@ -140,8 +140,16 @@ export class Touch {
     this.#pair = { ...now, kind: was.kind };
   }
 
-  up(id, t) {
-    if (!this.#points.delete(id)) return;
+  /** `x` and `y` tell where the finger left. */
+  up(id, t, x, y) {
+    const point = this.#points.get(id);
+    if (!point) return;
+    // Fingers may leave before both have reported. This is the last report.
+    if (this.#moved && this.#pair && !this.#pair.kind) {
+      Object.assign(point, { x: x ?? point.x, y: y ?? point.y });
+      this.#two(id);
+    }
+    this.#points.delete(id);
     this.#pair = null;
     if (this.#points.size) return;
     this.#stopHold();
@@ -150,7 +158,7 @@ export class Touch {
     if (!this.#aimed || !this.#current || this.#moved || t - this.#began > HOLD_MS) return;
     if (this.#most === 1) {
       this.act.click('left');
-      this.#tap = t;
+      this.#tap = { t, turn: this.#turn };
     } else if (this.#most === 2) {
       this.act.click('right');
     }

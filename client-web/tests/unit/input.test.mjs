@@ -179,3 +179,19 @@ test('a key that was held before control changed does not repeat into it', () =>
   input.key('key_w', true);
   assert.deepEqual(log(), ['+key_w']);
 });
+
+test('a key of the typing field repeats only under the control it went down in', () => {
+  const { input } = start();
+  assert.ok(input.fresh('KeyA', false));
+  assert.ok(input.fresh('KeyA', true));
+  assert.ok(!input.fresh('Backspace', true), 'it went down elsewhere');
+  input.allow(null);
+  assert.ok(input.fresh('KeyB', false));
+  input.allow(7);
+  assert.ok(!input.fresh('KeyA', true));
+  assert.ok(!input.fresh('KeyB', true));
+  assert.ok(input.fresh('KeyA', false));
+  assert.ok(input.fresh('KeyA', true));
+  input.release('window_blur');
+  assert.ok(!input.fresh('KeyA', true));
+});
