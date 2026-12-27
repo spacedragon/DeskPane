@@ -154,9 +154,10 @@ fn distance(base_ms: u64) -> Duration {
 }
 
 /// A long path takes seconds to open its congestion window, and frames beyond
-/// it only wait here until they are too old. Two windows keep it growing.
-fn open_window(bytes: u64, base_ms: u64, cwnd: u64) -> u64 {
-    if distance(base_ms).is_zero() { bytes } else { bytes.min(cwnd.saturating_mul(2)) }
+/// it only wait here until they are too old. Two windows keep it growing. One
+/// `frame` always fits an empty path, or nothing would ever open the window.
+fn open_window(bytes: u64, base_ms: u64, cwnd: u64, frame: u64) -> u64 {
+    if distance(base_ms).is_zero() { bytes } else { bytes.min(cwnd.saturating_mul(2).max(frame)) }
 }
 
 fn flight_limits(
@@ -639,9 +640,9 @@ impl Gate {
                 period,
                 false,
             );
-            let bytes = open_window(bytes, self.rate.base_ms, self.cwnd);
             let estimate =
                 u64::from(self.rate.effective()) / 8 / u64::from(self.stats.target_fps.max(1));
+            let bytes = open_window(bytes, self.rate.base_ms, self.cwnd, estimate);
             let blocked = (self.paced_media && self.reservation != Some(self.seq))
                 || self.tracker.in_flight_bytes() + estimate > bytes
                 || self.tracker.in_flight_frames() >= frames;
@@ -927,6 +928,8 @@ impl Gate {
     }
 
     fn delivery(&mut self, event: DeliveryEvent) {
+        // There is room again, also when nothing below concerns this frame.
+        self.publish_rate();
         let (epoch, seq, fault) = match event {
             DeliveryEvent::Acked { epoch, seq, .. } => (epoch, seq, None),
             DeliveryEvent::Expired { epoch, seq, bytes, .. } =>
@@ -2145,7 +2148,7 @@ impl ActiveVideoStream {
                 } else { pace };
                 let (mut byte_cap, frame_cap) = flight_limits(target_bps, rtt, base_ms, period, is_key);
                 if !is_key {
-                    byte_cap = open_window(byte_cap, base_ms, cwnd);
+                    byte_cap = open_window(byte_cap, base_ms, cwnd, bytes);
                 }
                 if is_key && !recovery {
                     // Legacy producers have no compact repair contract.
@@ -3639,9 +3642,11 @@ mod tests {
         assert_eq!(distance(150), Duration::ZERO);
         assert_eq!(distance(5000), Duration::from_millis(850));
         // While the congestion window is small, it is the limit there.
-        assert_eq!(open_window(bytes, 600, 12_000), 24_000);
-        assert_eq!(open_window(bytes, 600, u64::MAX), bytes);
-        assert_eq!(open_window(bytes, 20, 12_000), bytes);
+        assert_eq!(open_window(bytes, 600, 12_000, 9_000), 24_000);
+        assert_eq!(open_window(bytes, 600, 12_000, 66_666), 66_666);
+        assert_eq!(open_window(bytes, 600, 12_000, u64::MAX), bytes);
+        assert_eq!(open_window(bytes, 600, u64::MAX, 9_000), bytes);
+        assert_eq!(open_window(bytes, 20, 12_000, 9_000), bytes);
     }
 
     #[test]
