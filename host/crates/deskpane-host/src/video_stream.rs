@@ -3650,6 +3650,22 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_distant_path_never_pauses_the_producer() {
+        // A picture at 8 Mbps and 15 fps takes 66 666 bytes.
+        for (base_ms, cwnd) in [(100, 24_000), (200, 24_000), (200, 40_000), (1000, 1_200)] {
+            let ctrl = Arc::new(RecoveryControl::default());
+            let mut g = Gate::new(15);
+            g.recovery = Some(ctrl.clone());
+            g.rate = rate::Rate::new(8_000_000, base_ms);
+            let rtt = Duration::from_millis(base_ms);
+            g.select_route(Route { id: PathId::ZERO, rtt, sent: 1, lost: 0, cwnd });
+            g.publish_rate();
+            assert_eq!(ctrl.target_bps.load(Ordering::Acquire), 8_000_000);
+            assert!(!ctrl.backpressure.load(Ordering::Acquire), "{base_ms} ms, {cwnd} bytes");
+        }
+    }
+
+    #[test]
     fn time_allowances_do_not_shrink_above_60_fps() {
         let rtt = Duration::from_millis(40);
         let at = |fps| flight_limits(60_000_000, rtt, 0, frame_period(fps), false);
