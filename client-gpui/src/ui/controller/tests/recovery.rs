@@ -46,6 +46,7 @@ impl LocalClipboard for Board {
 #[derive(Default)]
 struct Trace {
     dials: Vec<Instant>,
+    first_connection: Option<tokio::sync::oneshot::Sender<deskpane_iroh::Connection>>,
     welcomes: Vec<(bool, Option<u64>)>,
     errors: usize,
     dropped: usize,
@@ -78,6 +79,9 @@ impl HostTransport for Limited {
             check_loopback(target);
             self.1.lock().dials.push(Instant::now());
             let mut c = self.0.connect(target).await?;
+            if let Some(first) = self.1.lock().first_connection.take() {
+                first.send(c.iroh_connection.clone().unwrap()).unwrap();
+            }
             c.stream = Box::new(Stream(c.stream, self.1.clone()));
             Ok(c)
         })
@@ -306,6 +310,13 @@ fn isolate() {
 fn loopback_host(
     desktop: Arc<dyn DesktopBackend>,
 ) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServer, PairedHostRecord, IrohTransport) {
+    loopback_with_updater(desktop, None)
+}
+
+fn loopback_with_updater(
+    desktop: Arc<dyn DesktopBackend>,
+    updater: Option<deskpane_host::update::Prepare>,
+) -> (tempfile::TempDir, Arc<HostRuntime>, IrohServer, PairedHostRecord, IrohTransport) {
     let rt = shared_runtime();
     let dir = tempfile::tempdir().unwrap();
     let key = crate::platform::profile_dir().join("client_iroh.key");
@@ -324,6 +335,7 @@ fn loopback_host(
     });
     store.save_state(&state).unwrap();
     let mut host = HostRuntime::new(store, state, desktop, false, None);
+    host.updater = updater;
     host.video_stream_provider = None;
     host.audio_stream_provider = None;
     host.scene_source = None;
@@ -353,6 +365,389 @@ fn loopback_host(
     };
 
     (dir, host, server, record, IrohTransport::new(key))
+}
+
+/// Use real bound sockets and local Host replies for the watchdog probes.
+/// Each restart shares the same temporary TLS and QUIC keys.
+fn check_foreground_bindings() {
+    use crate::update::install::watchdog::exercise_probe;
+    use deskpane_host::local::{ForegroundHost, ForegroundOptions, Request};
+    use std::net::UdpSocket;
+    assert!(deskpane_iroh::loopback_only());
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostStore::new(dir.path()).unwrap();
+    let original = store.load_state().unwrap();
+    let bind = |port| UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let probe = |configured: u16| {
+        std::fs::write(dir.path().join("iroh.json"),
+            format!(r#"{{"relay_url":"off","bind_port":{configured}}}"#)).unwrap();
+        let host = ForegroundHost::start(ForegroundOptions {
+            dir: dir.path().to_owned(),
+            listen: ([127, 0, 0, 1], 0).into(),
+            desktop: Arc::new(MockDesktopBackend::default()),
+            input_error: Box::new(|| None),
+            ordinary: || true,
+            configure: Box::new(|_| {}),
+        }).unwrap();
+        let start = Instant::now();
+        loop {
+            let status = host.call(Request::PanelStatus {}).unwrap();
+            if let Some(ticket) = status.iroh.unwrap().ticket {
+                let addr = deskpane_iroh::parse_ticket(&ticket).unwrap();
+                let port = addr.ip_addrs().next().unwrap().port();
+                return (status.foreground.unwrap(), port);
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let port = bind(0).local_addr().unwrap().port();
+    let (fixed, actual) = probe(port);
+    assert_eq!(actual, port);
+    assert_eq!(fixed.fixed_quic_port, Some(port));
+    let mut changed = original.clone();
+    changed.host_id = "different-host".into();
+    store.save_state(&changed).unwrap();
+    let (wrong, _) = probe(port);
+    assert_eq!(wrong, deskpane_host::local::ForegroundBinding {
+        host_id: changed.host_id, ..fixed.clone()
+    });
+    exercise_probe(fixed.clone(), Some(wrong), false);
+    store.save_state(&original).unwrap();
+
+    let _busy = bind(port);
+    let (fallback, actual) = probe(port);
+    assert_ne!(actual, port);
+    assert_eq!(fallback, deskpane_host::local::ForegroundBinding {
+        fixed_quic_port: None, ..fixed.clone()
+    });
+    exercise_probe(fixed, Some(fallback.clone()), false);
+    let _previous = bind(actual);
+    let (next, changed_port) = probe(port);
+    assert_ne!(actual, changed_port);
+    exercise_probe(fallback, Some(next), true);
+
+    let (dynamic, actual) = probe(0);
+    let _previous = bind(actual);
+    let (next, changed_port) = probe(0);
+    assert_ne!(actual, changed_port);
+    assert_eq!(dynamic.fixed_quic_port, None);
+    exercise_probe(dynamic, Some(next), true);
+}
+
+/// Simulate an installer that had to put the previous executable back.
+/// The same paired Host comes back on the same loopback address. The
+/// controller must keep retrying without changing its saved preference.
+#[test]
+fn host_update_reconnects_and_detects_rollback() {
+    isolate();
+    check_foreground_bindings();
+    exercise_recovery(Recovery::Rollback);
+}
+
+#[test]
+fn host_update_expiry_discards_late_welcome_routes_and_commit() {
+    isolate();
+    exercise_recovery(Recovery::Late);
+}
+
+#[test]
+fn host_update_retries_after_a_delayed_stop() {
+    isolate();
+    exercise_recovery(Recovery::Staging);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Recovery {
+    Rollback,
+    Late,
+    Staging,
+}
+
+fn exercise_recovery(scenario: Recovery) {
+    use deskpane_host::update::{Outcome, Prepared};
+    use deskpane_protocol::HostUpdate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TARGET: &str = "999.0.0";
+    static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+    let (dir, host, server, record, transport) = loopback_with_updater(
+        Arc::new(MockDesktopBackend::default()),
+        Some(|_, action| Box::pin(async move {
+            Ok(match action {
+                HostUpdate::Check => Outcome::Available(TARGET.into()),
+                HostUpdate::Install => Outcome::Ready(Prepared {
+                    version: TARGET.into(),
+                    install: Box::new(|| {
+                        INSTALLS.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                }),
+            })
+        })),
+    );
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let (first, connection) = tokio::sync::oneshot::channel();
+    let staging = scenario == Recovery::Staging;
+    if staging {
+        trace.lock().first_connection = Some(first);
+    }
+    let (client, events) = HostSessionClient::new(Arc::new(Limited(transport, trace.clone())));
+    client.set_local_clipboard(true);
+    // All instances use one binary. Translate the replacement's version in
+    // Welcome and its real commit notice, leaving the predecessor untouched.
+    let (tx, incoming) = async_channel::unbounded();
+    let (hold, held) = async_channel::bounded(1);
+    let original = record.clone();
+    let port = server.bound_sockets()[0].port();
+    let alternate = if port == 39450 { 39451 } else { 39450 };
+    shared_runtime().spawn(async move {
+        let mut welcomes = 0;
+        let replacement = if staging { 3 } else { 2 };
+        while let Ok(mut event) = events.recv().await {
+            if let HostClientEvent::Connected { welcome, routes, .. } = &mut event {
+                welcomes += 1;
+                if staging && welcomes == 2 {
+                    assert!(welcome.capabilities.host_update_commit);
+                    *routes = Some(Box::new(crate::transport::RouteRefresh::changed_loopback_route(&original, alternate)));
+                }
+                if welcomes == replacement {
+                    assert!(welcome.capabilities.host_update_commit);
+                    welcome.capabilities.host_update = Some(TARGET.to_owned());
+                    if scenario == Recovery::Late {
+                        hold.try_send(event).unwrap();
+                        break;
+                    }
+                    if !staging {
+                        welcome.displays.clear();
+                        welcome.selected_display = None;
+                        welcome.capabilities.virtual_display = false;
+                    }
+                }
+            }
+            if staging && let HostClientEvent::HostUpdateStatus(_, deskpane_protocol::HostUpdateStatus::Committed { version }) = &mut event {
+                if welcomes == 2 {
+                    assert_eq!(version, deskpane_host::VERSION);
+                    hold.try_send(event).unwrap();
+                    continue;
+                }
+                assert_eq!(welcomes, 3);
+                *version = TARGET.into();
+            }
+            if tx.try_send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let mut app = TestAppContext::single();
+    app.update(gpui_kit::init);
+    let ctrl = app.new(|cx| AppController::new(None, None, cx));
+    ctrl.update(&mut app, |ctrl, cx| {
+        ctrl.host_client = Arc::new(client);
+        ctrl._host_task = AppController::spawn_host_events(incoming, cx);
+        ctrl.local_clipboard = Box::new(Board::default());
+    });
+    let mut s = Session { app: &mut app, ctrl, host: () };
+    let id = &record.host_id;
+    s.save(&record);
+    s.connect(id);
+    s.ctrl.update(s.app, |ctrl, cx| {
+        assert!(!ctrl.auto_reconnect);
+        assert_eq!(ctrl.host_software(id).2, Some(HostUpdate::Check));
+        assert_eq!(ctrl.host_software("other").2, None);
+        ctrl.request_host_update(id, HostUpdate::Check, cx);
+    });
+    s.until("update offered", |ctrl| ctrl.host_software(id).2 == Some(HostUpdate::Install));
+    s.ctrl.update(s.app, |ctrl, cx| {
+        ctrl.request_host_update(id, HostUpdate::Install, cx);
+        ctrl.request_host_update(id, HostUpdate::Install, cx);
+        assert_eq!(ctrl.host_software(id).2, None);
+    });
+    s.until("restart announced", |ctrl| {
+        ctrl.host_update.restarting(Some(id)) && INSTALLS.load(Ordering::SeqCst) == 1
+    });
+    let pairing = s.ctrl.read_with(s.app, |ctrl, _| ctrl.store_data.hosts[0].clone());
+    let rt = shared_runtime();
+    if staging {
+        // Lose the link without stopping the outgoing Host or its listener.
+        rt.block_on(connection).unwrap().close(0u32.into(), b"staging");
+        s.until("outgoing Host during staging", |ctrl| ctrl.is_host_connected_for(id) && !held.is_empty());
+        s.ctrl.update(s.app, |ctrl, cx| {
+            ctrl.handle_host_event(held.try_recv().unwrap(), cx);
+            assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
+            assert_eq!(ctrl.pairing_store.load().hosts[0].address, pairing.address);
+            assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+            assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(deskpane_host::VERSION)));
+            assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
+            assert_eq!(ctrl.host_software(id).2, None);
+            ctrl.request_host_update(id, HostUpdate::Install, cx);
+            assert_eq!(trace.lock().dials.len(), 2);
+        });
+    }
+    rt.block_on(server.shutdown());
+    s.until("link lost", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
+    s.until("Host retired", |_| host.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
+    drop(host);
+    let store = HostStore::new(dir.path()).unwrap();
+    let state = store.load_state().unwrap();
+    let mut candidate = HostRuntime::new(store, state, Arc::new(MockDesktopBackend::default()), false, None);
+    let (commit, pending) = tokio::sync::watch::channel(false);
+    candidate.update_committed = pending;
+    candidate.video_stream_provider = None;
+    candidate.audio_stream_provider = None;
+    candidate.scene_source = None;
+    candidate.gamepad_source = None;
+    let candidate = Arc::new(candidate);
+    // The previous QUIC tasks can still be draining after the desktop
+    // slot clears. A fallback port would put this fixture out of reach.
+    let restart = |runtime| {
+        let start = Instant::now();
+        while let Err(err) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+            assert!(start.elapsed() < Duration::from_secs(2), "UDP {port} still busy");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let server = rt.block_on(IrohServer::start_with_options(runtime, port, true)).unwrap().unwrap();
+        assert_eq!(server.bound_sockets()[0].port(), port);
+        server
+    };
+    let server = restart(candidate.clone());
+    if staging {
+        s.until("replacement after delayed stop", |ctrl| ctrl.is_host_connected_for(id));
+        s.ctrl.read_with(s.app, |ctrl, _| {
+            assert!(ctrl.host_update.restarting(Some(id)));
+            assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(TARGET)));
+        });
+        commit.send_replace(true);
+        s.until("verified replacement", |ctrl| ctrl.host_software(id).1 == Some(tr::updated_to(TARGET)));
+        s.ctrl.update(s.app, |ctrl, _| {
+            assert!(!ctrl.auto_reconnect && !ctrl.host_update.restarting(Some(id)));
+            assert_eq!(trace.lock().dials.len(), 3);
+            assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+            let saved = ctrl.pairing_store.load();
+            assert_eq!(saved.hosts[0].host_id, pairing.host_id);
+            assert_eq!(saved.hosts[0].cert_fingerprint, pairing.cert_fingerprint);
+            assert_eq!(saved.hosts[0].auth_token, pairing.auth_token);
+            ctrl.disconnect_host();
+        });
+        rt.block_on(server.shutdown());
+        return;
+    }
+    if scenario == Recovery::Late {
+        s.until("recovery dial before expiry", |_| !held.is_empty());
+        let mut connected = held.try_recv().unwrap();
+        let HostClientEvent::Connected { session_id, routes, .. } = &mut connected else { unreachable!() };
+        let session = *session_id;
+        *routes = Some(Box::new(crate::transport::RouteRefresh::changed_loopback_route(&pairing, alternate)));
+        s.ctrl.update(s.app, |ctrl, cx| {
+            assert!(ctrl.host_client.is_current_session(session));
+            assert_eq!(ctrl.host_update.recovery_session, Some(session));
+            assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+            ctrl.host_update.expire(Instant::now() + Duration::from_secs(151));
+            ctrl.handle_host_event(connected, cx);
+            ctrl.handle_host_event(HostClientEvent::HostUpdateStatus(session,
+                deskpane_protocol::HostUpdateStatus::Committed { version: TARGET.into() }), cx);
+            assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_unverified().into()));
+            assert!(!ctrl.is_host_connected_for(id) && !ctrl.host_update.restarting(Some(id)));
+            assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
+            let disk = ctrl.pairing_store.load();
+            assert_eq!(disk.hosts[0].address, pairing.address);
+            assert_eq!(disk.hosts[0].cert_fingerprint, pairing.cert_fingerprint);
+            assert_eq!(disk.hosts[0].auth_token, pairing.auth_token);
+            assert_eq!(trace.lock().dials.len(), 2);
+            assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+            ctrl.disconnect_host();
+        });
+        rt.block_on(server.shutdown());
+        return;
+    }
+    s.until("provisional Welcome", |ctrl| ctrl.is_host_connected_for(id));
+    s.ctrl.read_with(s.app, |ctrl, _| {
+        assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.desired_control_state(), ControlState::ViewOnly);
+        assert!(!ctrl.desktop_access.available && !ctrl.input_controller.has_control());
+        assert_eq!(ctrl.store_data.hosts[0].address, pairing.address);
+        assert_eq!(ctrl.host_software(id).0, Some(tr::host_update_version(TARGET)));
+        assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
+        assert_eq!(ctrl.host_software(id).2, None);
+    });
+    rt.block_on(server.shutdown());
+    s.until("rollback disconnect", |ctrl| matches!(ctrl.host_link(), HostLink::Error(_)));
+    s.until("replacement retired", |_| candidate.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
+    drop(candidate);
+
+    // A different Host ID on the same authenticated endpoint cannot update
+    // the saved routes or satisfy verification, even if it claims commit.
+    let store = HostStore::new(dir.path()).unwrap();
+    let mut changed = store.load_state().unwrap();
+    changed.host_id = "different-host".into();
+    let provisional = tempfile::tempdir().unwrap();
+    let other = HostStore::new(provisional.path()).unwrap();
+    other.save_state(&changed).unwrap();
+    std::fs::copy(dir.path().join("host_iroh.key"), provisional.path().join("host_iroh.key")).unwrap();
+    let mut wrong = HostRuntime::new(other, changed, Arc::new(MockDesktopBackend::default()), false, None);
+    wrong.video_stream_provider = None;
+    wrong.audio_stream_provider = None;
+    wrong.scene_source = None;
+    wrong.gamepad_source = None;
+    let wrong = Arc::new(wrong);
+    let server = restart(wrong.clone());
+    s.until("reject the provisional Host ID", |ctrl| {
+        matches!(ctrl.host_link(), HostLink::Error(reason) if reason == tr::host_identity_changed())
+    });
+    s.ctrl.read_with(s.app, |ctrl, _| {
+        assert!(!ctrl.auto_reconnect && ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_restart(TARGET)));
+        let saved = &ctrl.store_data.hosts[0];
+        assert_eq!(saved.host_id, pairing.host_id);
+        assert_eq!(saved.address, pairing.address);
+        assert_eq!(saved.cert_fingerprint, pairing.cert_fingerprint);
+        assert_eq!(saved.auth_token, pairing.auth_token);
+    });
+    rt.block_on(server.shutdown());
+    s.until("wrong Host retired", |_| wrong.active_session_client_id.try_lock().is_ok_and(|slot| slot.is_none()));
+    drop(wrong);
+    // An unrelated listener can now occupy the former Host port. Even a
+    // successful TCP connection and GUI frame must leave rollback available.
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let state_file = dir.path().join("host_state.json");
+    let before = std::fs::read(&state_file).unwrap();
+    let failed = deskpane_host::local::ForegroundHost::start(deskpane_host::local::ForegroundOptions {
+        dir: dir.path().to_owned(),
+        listen: occupied.local_addr().unwrap(),
+        desktop: Arc::new(MockDesktopBackend::default()),
+        input_error: Box::new(|| None),
+        ordinary: || true,
+        configure: Box::new(|_| {}),
+    });
+    assert!(failed.is_err());
+    crate::update::install::watchdog::exercise_replacement(false);
+    assert_eq!(std::fs::read(&state_file).unwrap(), before);
+    drop(occupied);
+    let store = HostStore::new(dir.path()).unwrap();
+    let saved = store.load_state().unwrap();
+    assert_eq!(saved.paired_clients[0].auth_token, record.auth_token);
+    let mut restored = HostRuntime::new(store, saved, Arc::new(MockDesktopBackend::default()), false, None);
+    restored.video_stream_provider = None;
+    restored.audio_stream_provider = None;
+    restored.scene_source = None;
+    restored.gamepad_source = None;
+    let server = restart(Arc::new(restored));
+    s.until("automatic reconnection", |ctrl| ctrl.is_host_connected_for(id));
+    s.ctrl.update(s.app, |ctrl, _| {
+        assert!(!ctrl.auto_reconnect);
+        assert!(ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.host_software(id).2, None);
+        ctrl.host_update.expire(Instant::now() + Duration::from_secs(151));
+        assert!(!ctrl.host_update.restarting(Some(id)));
+        assert_eq!(ctrl.host_software(id).1, Some(tr::host_update_mismatch(TARGET)));
+        assert_eq!(ctrl.desired_control_state(), ControlState::ViewOnly);
+        assert!(!ctrl.input_controller.has_control());
+        assert_eq!(trace.lock().dials.len(), 4);
+        assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+        ctrl.disconnect_host();
+    });
+    rt.block_on(server.shutdown());
 }
 
 #[test]

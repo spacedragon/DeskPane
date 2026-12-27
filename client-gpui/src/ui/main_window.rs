@@ -1793,6 +1793,30 @@ impl MainWindowView {
             )
     }
 
+    fn host_software_card(&self, id: &str, cx: &Context<Self>) -> Div {
+        use deskpane_protocol::HostUpdate;
+        let (version, message, action) = self.controller.read(cx).host_software(id);
+        let mut heading = section_title(LucideIcon::Monitor, tr::host_update_title());
+        if let Some(action) = action {
+            let host_id = id.to_owned();
+            let controller = self.controller.clone();
+            let install = action == HostUpdate::Install;
+            let button = Button::new("update-host")
+                .label(if install { tr::host_update_now() } else { tr::check_for_updates() })
+                .small()
+                .when(!install, |button| button.outline())
+                .on_click(move |_, _, cx| controller.update(cx, |ctrl, cx| {
+                    ctrl.request_host_update(&host_id, action, cx);
+                }));
+            heading = heading.child(div().flex_1()).child(button);
+        }
+        settings_card()
+            .child(heading)
+            .when_some(version, |card, version| card.child(div().text_size(px(13.)).child(version)))
+            .when_some(message, |card, message| card.child(setting_hint(message)))
+            .when(action == Some(HostUpdate::Install), |card| card.child(setting_hint(tr::host_update_interrupts())))
+    }
+
     fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ctrl = self.controller.read(cx);
         let prefs = ctrl.profile(Surface::Settings);
@@ -1849,6 +1873,9 @@ impl MainWindowView {
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
+                    .when_some(ctrl.selected_host(), |column, host| {
+                        column.child(self.host_software_card(&host.host_id, cx))
+                    })
                     .child(
                         settings_card()
                             .child(

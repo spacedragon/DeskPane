@@ -10,6 +10,8 @@ mod clipboard;
 mod installer;
 mod ipc;
 mod service;
+mod update;
+pub use update::handoff_update;
 mod ui;
 pub(crate) use ui::bar;
 
@@ -89,7 +91,7 @@ fn confirm(msg: &str) -> bool {
 pub fn main(role: Role) -> ! {
     // Only interactive roles read the user's preferences. The service and its
     // agent run as LocalSystem and exchange language-neutral data.
-    if !matches!(role, Role::Service | Role::Agent | Role::AudioDefault) {
+    if !matches!(role, Role::Service | Role::Agent | Role::AudioDefault | Role::ServiceUpdate) {
         let profile = std::env::var_os("DESKPANE_PROFILE_DIR")
             .filter(|p| !p.is_empty()).map(PathBuf::from)
             .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("DeskPane/Client")));
@@ -128,6 +130,7 @@ fn run(role: &Role) -> Result<()> {
                 _ => Err(denied()),
             }
         }
+        Role::ServiceUpdate if is_system()? && session()? == 0 => installer::manage(role),
         Role::Install | Role::Upgrade | Role::Uninstall | Role::Start | Role::Stop if admin() => {
             installer::manage(role)
         }

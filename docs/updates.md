@@ -2,6 +2,18 @@
 
 DeskPane asks GitHub for the newest release at launch and about once a day. **Settings → About DeskPane** turns this off. **Check for updates** works either way. Nothing is downloaded or installed before a click on **Update and restart**.
 
+## Update a paired Host
+
+In the shared client, open the desktop in control mode and leave that session open. Select the same device in the main window, open **Device settings → Host software**, then choose **Check for updates**. The current version comes from the authenticated Host. When a newer release is available, **Update Host** downloads, verifies and installs it. Restarting interrupts desktop and terminal sessions. Pairings, identities and settings stay in place.
+
+The client shows progress and any failure. After a restart it retries the desktop connection using the existing pairing, even if automatic reconnection is off. It checks the device, Host identity and expected version, then waits for the Host to confirm that the installer has committed the update. If an early connection drops before confirmation, the client keeps retrying within the original verification period. The old Host may still answer while the installer prepares the new version. If the connected Host still reports a different version at the end of the verification period, the client reports a possible rollback. If it cannot verify the Host, it prompts you to reconnect. Closing the session stops retries. A network loss before installation cancels preparation. After installation begins, the Host finishes or tries to restore the previous version independently.
+
+- Only the paired desktop controller can request an update. No additional switch or approval is required. Pausing control, revoking the device or ending the session before handoff cancels the request.
+- The Host selects its own release and package from the official GitHub repository using the version rules below. The client cannot supply a version, download location, file or command. The package and checksum share the [same trust boundary](#what-the-checksum-does-not-prove).
+- A packaged Windows or Linux application uses its existing write access. A copy of the old program waits for the old application to exit before launching the replacement. The new application has 45 seconds to show its window and get a response from its own enabled Host with the original Host ID, TLS fingerprint and QUIC identity. If the old Host used its configured fixed UDP port, the replacement must bind that port. A Host already using a dynamic port may change ports. A window alone or another process listening on the port cannot confirm the update. On failure the copy restores and starts the old program.
+- An installed Windows service uses its existing SYSTEM supervisor and the service installer's upgrade, health check and rollback. Before committing, the replacement must answer the authenticated local probe, keep TLS listening with the original Host identity and fingerprint, and preserve the previous QUIC endpoint and any fixed listening ports. A healthy local probe alone cannot confirm the update. Its protected update events carry no arguments. This path cannot install a missing service or request elevation. The local interactive update flow still uses UAC.
+- Older Hosts need a local update first. Standalone and command-line Hosts, development builds and installations without sufficient access cannot be updated remotely.
+
 ## Which release is offered
 
 - Version numbers decide, compared as semantic versions. An older or equal version is never offered or installed.

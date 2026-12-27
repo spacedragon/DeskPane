@@ -25,18 +25,57 @@ async fn wait_for_stop(id: u32, stop: &Handle, port: u16, host: &LocalHost) {
 
 /// An installer start has a fresh SYSTEM-only event. Exercise our actual
 /// authenticated status handler after TLS, transport and IPC initialization.
-async fn confirm_ready(id: u32) {
+async fn confirm_ready(
+    id: u32,
+    pending: Option<&update::Pending>,
+    host: &LocalHost,
+    server: &crate::server::RunningHostServer,
+) {
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, service::ready_event(id).as_ptr()) };
     if let Ok(event) = Handle::new(event) {
         loop {
-            if call_async(Request::Status {}, Some(std::process::id()))
-                .await
-                .is_ok()
-            {
+            if let Ok(status) = call_async(Request::Status {}, Some(std::process::id())).await {
+                if let Some(check) = pending {
+                    let quic = host.live_quic();
+                    let actual = ServiceIdentity {
+                        console: id,
+                        host: host.runtime.state.lock().await.host_id.clone(),
+                        fingerprint: status.fingerprint,
+                        tls_port: server.local_addr.port(),
+                        endpoint: status
+                            .iroh
+                            .filter(|_| quic.is_some())
+                            .map(|i| i.endpoint_id),
+                        fixed_quic_port: quic.and_then(|listener| listener.fixed_port(server.local_addr.port())),
+                    };
+                    if !status.enabled || !server.listening() || !check.expected.accepts(&actual) {
+                        // Keep the installer's existing bounded readiness
+                        // window. An IPC response alone cannot release it.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    if unsafe { SetEvent(check.checked.0) } == 0 {
+                        break;
+                    }
+                }
                 unsafe { SetEvent(event.0) };
                 break;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    // A new child may also start after supervisor readiness but before
+    // installer commit. It must wait even without its own ready event.
+    if let Some(check) = pending {
+        loop {
+            match unsafe { WaitForSingleObject(check.committed.0, 0) } {
+                WAIT_TIMEOUT => tokio::time::sleep(Duration::from_millis(100)).await,
+                WAIT_OBJECT_0 => {
+                    crate::update::installation().send_replace(true);
+                    break;
+                }
+                _ => break,
+            }
         }
     }
     std::future::pending().await
@@ -45,6 +84,10 @@ async fn confirm_ready(id: u32) {
 pub fn run(id: u32) -> Result<()> {
     let stop =
         Handle::new(unsafe { OpenEventW(SYNCHRONIZE, 0, service::stop_event(id).as_ptr()) })?;
+    let pending = update::pending()?;
+    if pending.is_some() {
+        crate::update::installation().send_replace(false);
+    }
     let store = HostStore::new(root()?.join("state")).map_err(io::Error::other)?;
     let state = store.load_state().map_err(io::Error::other)?;
     let identity = store
@@ -90,6 +133,14 @@ pub fn run(id: u32) -> Result<()> {
             .await
             .map_err(io::Error::other)?;
             let iroh = start_iroh(&runtime, server.local_addr.port()).await;
+            update::remember(ServiceIdentity {
+                console: id,
+                host: runtime.state.lock().await.host_id.clone(),
+                fingerprint: identity.fingerprint_sha256.clone(),
+                tls_port: server.local_addr.port(),
+                endpoint: iroh.as_ref().map(|listener| listener.status().endpoint_id),
+                fixed_quic_port: iroh.as_ref().and_then(|listener| listener.fixed_port(server.local_addr.port())),
+            });
             let mut host = LocalHost::new(
                 runtime,
                 identity.fingerprint_sha256.clone(),
@@ -104,7 +155,7 @@ pub fn run(id: u32) -> Result<()> {
                 res = ipc::serve(id, Channel::Clipboard, &host) => res,
                 res = ipc::serve(id, Channel::ClipboardImage, &host) => res,
                 res = host.approvals(rx) => res,
-                () = confirm_ready(id) => unreachable!(),
+                () = confirm_ready(id, pending.as_ref(), &host, &server) => unreachable!(),
                 () = wait_for_stop(id, &stop, server.local_addr.port(), &host) => Ok(()),
             };
             host.stop().await;

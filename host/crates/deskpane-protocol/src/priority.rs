@@ -52,6 +52,8 @@ impl MessagePriority {
             | MessageBody::Pong(_)
             | MessageBody::DisplayState(_)
             | MessageBody::SelectDisplay(_)
+            | MessageBody::HostUpdate(_)
+            | MessageBody::HostUpdateStatus(_)
             | MessageBody::ControlState(_)
             | MessageBody::ClipboardPolicy { .. }
             | MessageBody::ReleaseAllInput(_)

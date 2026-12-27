@@ -73,6 +73,7 @@ pub struct Updater {
     automatic: bool,
     checked: Option<(SystemTime, bool)>,
     busy: Option<Rc<dyn Fn(&App) -> bool>>,
+    installation: Option<update::remote::Exclusive>,
     work: Option<Task<()>>,
     _clock: Task<()>,
 }
@@ -109,6 +110,7 @@ impl Updater {
             automatic,
             checked: None,
             busy: None,
+            installation: None,
             work: None,
             _clock: clock,
         }
@@ -178,6 +180,11 @@ impl Updater {
             Phase::Available(release) | Phase::Failed(release, _) => release.clone(),
             _ => return,
         };
+        let Some(guard) = update::remote::Exclusive::acquire() else {
+            self.fail(release, Error::Other(tr::host_update_busy().into()), cx);
+            return;
+        };
+        self.installation = Some(guard);
         self.phase = Phase::Downloading(release.clone(), 0, None);
         cx.notify();
         let dir = update::downloads();
@@ -242,6 +249,7 @@ impl Updater {
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
         match std::mem::take(&mut self.phase) {
             Phase::Downloading(release, ..) | Phase::Ready(release, _) => {
+                self.installation = None;
                 self.work = None;
                 self.phase = Phase::Available(release);
             }
@@ -266,6 +274,7 @@ impl Updater {
 
     fn fail(&mut self, release: Release, error: Error, cx: &mut Context<Self>) {
         tracing::warn!(?error, version = %release.version, "update failed");
+        self.installation = None;
         self.phase = Phase::Failed(release, error);
         cx.notify();
     }

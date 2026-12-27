@@ -95,6 +95,7 @@ impl Visit {
             client, events, session, joined, clip, local: Fake::default(), images: Default::default(),
             files: FileClipboardController::new("client".into(), 0), access: Default::default(),
             owner: ClipboardOwner::new(Some(dir.path().join("clipboard-owner"))),
+            context: String::new(),
             wanted: false, focused: true, host: "host".into(), too_large: 0, _dir: Some(dir),
         };
         let mut input = InputSessionController::default();

@@ -50,6 +50,7 @@ pub use media::{
     MEDIA_FLAG_IS_FEC_PARITY, MEDIA_FLAG_IS_IDR, MEDIA_HEADER_LEN,
 };
 pub use messages::{
+    HostUpdate, HostUpdateStatus, UpdateFailure,
     AppScene, Scene, HostWindow, VideoPolicy, VideoHealth, VideoPresented, VideoStartup,
     AudioCaptureMode, AudioCodec, AudioStreamState, AudioStreamStatus, Capabilities, CaptureTarget,
     ClipboardAck, ClipboardToggle, ClipboardUpdate, ControlState, DisplayState, ErrorCode,

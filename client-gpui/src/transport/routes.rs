@@ -25,6 +25,11 @@ impl std::fmt::Debug for RouteRefresh {
 }
 
 impl RouteRefresh {
+    #[cfg(all(test, deskpane_isolated_tests, target_os = "macos"))]
+    pub(crate) fn changed_loopback_route(record: &PairedHostRecord, port: u16) -> Self {
+        Self::merge(record, Some(([127, 0, 0, 1], port).into()), None).unwrap()
+    }
+
     pub(super) fn after_welcome(
         record: &PairedHostRecord,
         conn: &Connection,

@@ -85,7 +85,17 @@ A Host can give out one key that opens one session, for a client that is not pai
 3. The client opens the session with an ordinary `hello`. It may come back with the same token within 3 minutes after a connection was lost. The Host keeps the token in memory only.
 4. Closing the QUIC connection with application code `0x20` ends the session for good. So do another key that is redeemed, pausing remote access and ending it on the Host.
 
-A temporary session has no `terminal`, `clipboard_text`, file or gamepad rights, whatever its `hello` asks for. Hosts without this feature answer with the usual rejection of a wrong code.
+A temporary session has no `terminal`, `clipboard_text`, file or gamepad rights and cannot update the Host, whatever its `hello` asks for. Hosts without this feature answer with the usual rejection of a wrong code.
+
+#### Updating a Host
+
+A desktop client requests `capabilities.host_update` with an empty string and `control_state` enabled. The Host answers with its running version in `capabilities.host_update`. Absence means no negotiation. Neither peer sends update messages to an older peer.
+
+- `host_update` has a single string payload, either `"check"` or `"install"`. The Host selects the release again for installation. There are no client-supplied installation parameters.
+- `host_update_status` has a `phase` of `checking`, `current`, `available`, `downloading`, `verifying`, `restarting`, `committed` or `failed`. Available through restarting carry the target `version`. The `committed` phase carries the installed `version`. Downloading includes a nullable integer `percent`. A failure carries a stable `reason` from `UpdateFailure`.
+- Only an authenticated, paired desktop with confirmed control and keyboard and pointer support can initiate an operation. Preparation is scoped to that visit. After flushing `restarting`, the Host sends a fresh `ping` and requires the matching `pong` on that stream within the heartbeat timeout. The client replies automatically. The Host processes queued commands and checks the live connection, current control and saved pairing again before passing the installer to a waiting worker. A pause, withdrawal or disconnect before that transfer cancels installation. A disconnect after transfer cannot cancel replacement or rollback.
+- During recovery, reconnect with the original pairing and set `capabilities.host_update_commit` to `true` in the desktop Hello alongside `host_update` and `control_state`. The Host echoes the flag in Welcome. The flag defaults to false. Only a session that negotiated it receives `HostUpdateStatus::Committed` (wire phase `committed`), once the watchdog or service installer commits, or immediately after Welcome if already committed.
+- A matching Welcome is provisional. Report success only after a matching `committed` version on that same authenticated session with the original Host ID and expected Welcome version. Reject a changed Host ID before accepting routes or status. Keep retrying interrupted verification with the original bounded deadline even when ordinary automatic reconnect is off. The outgoing Host may still accept connections while staging the replacement. Its Welcome and `committed` describe the outgoing version only. Keep the original verification deadline and saved routes until the target version commits. At expiry report a version mismatch if the original Host is still connected with a known different version. Otherwise report an unverified result.
 
 ### 2. Heartbeat & Display State
 

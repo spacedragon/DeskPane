@@ -38,6 +38,7 @@ pub mod session;
 mod temporary;
 mod session_images;
 pub mod terminal;
+pub mod update;
 pub mod video_stream;
 pub mod virtual_display;
 #[cfg(any(windows, test))]

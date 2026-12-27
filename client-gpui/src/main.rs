@@ -59,8 +59,15 @@ impl CliOptions {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == install::watchdog::WATCH) {
+        std::process::exit(i32::from(install::watchdog::run().is_err()));
+    }
     #[cfg(target_os = "linux")]
     deskpane_host::cli::run_linux_host_if_requested();
+    // The GUI Host and the installed agent share the package updater.
+    // The standalone CLI has no application restart contract.
+    #[cfg(any(windows, target_os = "linux"))]
+    deskpane_gpui::update::remote::register();
     // One program for every role. On Windows the service, its agent and tray
     // and the installer run from here too.
     if matches!(deskpane_host::role::Role::of_process(), deskpane_host::role::Role::App) {
@@ -81,7 +88,9 @@ fn main() {
         install::update_service();
     }
     let arrival = install::Arrival::of_process();
-    let updated = arrival.is_some();
+    // Only a local update may report immediate success or offer a service
+    // upgrade with a UAC prompt. The watchdog starts after the old app exits.
+    let updated = arrival.as_ref().is_some_and(|a| !a.requires_host());
 
     #[cfg(target_os = "linux")]
     let connected = deskpane_gpui::platform::display::begin();
@@ -102,11 +111,20 @@ fn main() {
     };
 
     #[cfg(windows)]
+    let arrival = arrival.and_then(|arrival| {
+        // Local updates still have to release the old instance first.
+        if arrival.requires_host() {
+            Some(arrival)
+        } else {
+            arrival.ready();
+            None
+        }
+    });
+
+    #[cfg(windows)]
     let (tray, tray_events) = {
         use deskpane_gpui::platform::tray::{self, Instance};
-        // After an update the previous version waits for this one and then quits.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        arrival.map(install::Arrival::ready);
         let started = loop {
             match tray::start() {
                 Ok((Instance::Running, _)) if updated && std::time::Instant::now() < deadline => {
@@ -168,6 +186,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             deskpane_gpui::ui::dock::install(&controller, cx);
             let local_control = std::sync::Arc::new(LocalHostControl::default());
+            install::watchdog::attach(&local_control);
             let local_host = cx.new(|cx| LocalHostPanel::new(local_control.clone(), cx));
 
             #[cfg(target_os = "linux")]
@@ -391,8 +410,7 @@ fn main() {
                     ctrl_main.clone(),
                     tray,
                 );
-                // The previous version quits once this one shows its window.
-                #[cfg(not(windows))]
+                // Remote updates also require a healthy foreground Host.
                 if let Some(arrival) = arrival {
                     window.on_next_frame(move |_, _| arrival.ready());
                 }

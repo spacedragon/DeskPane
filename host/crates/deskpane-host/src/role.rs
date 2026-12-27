@@ -31,6 +31,8 @@ pub enum Role {
     Install,
     /// Updates the installed service, and never installs one.
     Upgrade,
+    /// The supervisor's verified replacement, launched in Session 0.
+    ServiceUpdate,
     Uninstall,
     Start,
     Stop,
@@ -64,6 +66,7 @@ impl Role {
             "--audio-default" => Self::AudioDefault,
             "--install" => Self::Install,
             "--upgrade" => Self::Upgrade,
+            "--service-update" => Self::ServiceUpdate,
             "--uninstall" => Self::Uninstall,
             "--start" => Self::Start,
             "--stop" => Self::Stop,
@@ -101,6 +104,7 @@ impl Role {
             Self::AudioDefault => "--audio-default".into(),
             Self::Install => "--install".into(),
             Self::Upgrade => "--upgrade".into(),
+            Self::ServiceUpdate => "--service-update".into(),
             Self::Uninstall => "--uninstall".into(),
             Self::Start => "--start".into(),
             Self::Stop => "--stop".into(),
@@ -117,7 +121,7 @@ impl Role {
     pub fn unattended(&self) -> bool {
         matches!(
             self,
-            Self::Service | Self::Agent | Self::Tray | Self::AudioDefault
+            Self::Service | Self::Agent | Self::Tray | Self::AudioDefault | Self::ServiceUpdate
         )
     }
 }
@@ -190,6 +194,7 @@ mod tests {
             Role::AudioDefault,
             Role::Install,
             Role::Upgrade,
+            Role::ServiceUpdate,
             Role::Uninstall,
             Role::Start,
             Role::Stop,

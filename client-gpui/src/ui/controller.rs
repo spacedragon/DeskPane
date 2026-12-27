@@ -1,6 +1,7 @@
 use deskpane_i18n as tr;
 actions!(deskpane, [QuitApp]);
 mod device;
+mod host_update;
 mod gamepad;
 mod clipboard_access;
 mod images;
@@ -308,6 +309,7 @@ pub struct AppController {
     pub brightness: f32,
     pub forward_system_shortcuts: bool,
     pub relative_mouse_mode: bool,
+    host_update: host_update::Remote,
     pub auto_reconnect: bool,
     pub release_hint_until: Option<Instant>,
     pub session_toast: Option<AppNotice>,
@@ -667,6 +669,7 @@ impl AppController {
             brightness: 1.0,
             forward_system_shortcuts: true,
             relative_mouse_mode: false,
+            host_update: Default::default(),
             auto_reconnect: false,
             release_hint_until: None,
             session_toast: None,
@@ -787,8 +790,8 @@ impl AppController {
                     .timer(Duration::from_millis(200))
                     .await;
                 ticks = ticks.wrapping_add(1);
-                let should_exit =
-                    auto_exit_secs.is_some_and(|secs| start.elapsed() >= Duration::from_secs(secs));
+                let should_exit = crate::update::remote::replaced()
+                    || auto_exit_secs.is_some_and(|secs| start.elapsed() >= Duration::from_secs(secs));
                 let alive = this
                     .update(cx, |ctrl, cx| {
                         let shown = ctrl.presented_frames;
@@ -1903,9 +1906,10 @@ impl AppController {
         }
 
         // 4. Only retry link failures, with a bounded delay between attempts.
+        self.host_update.expire(Instant::now());
+        let restarting = self.host_update.restarting(self.session_host_id());
         if !self.manual_disconnect
-            && self.lifecycle.should_auto_reconnect(self.auto_reconnect)
-            && let Some(seconds) = self.lifecycle.retry_delay()
+            && let Some(seconds) = self.lifecycle.reconnect_delay(self.auto_reconnect, restarting)
             && self.last_disconnect_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(seconds))
         {
             self.last_disconnect_at = None;
@@ -2106,12 +2110,17 @@ impl AppController {
                     self.host_client.disconnect();
                     return;
                 }
-                if let Some(routes) = routes
-                    && let Some(host) = self.store_data.hosts.iter_mut().find(|h| h.host_id == host_id)
-                    && routes.apply(&self.pairing_store, host).is_err()
+                if !self.host_update.connected(session_id, &host_id, &welcome.host_id,
+                    welcome.capabilities.host_update.clone().filter(|v| !v.is_empty() && v.len() <= 128))
                 {
-                    tracing::warn!("Could not persist updated Host routes");
+                    // The recovery deadline elapsed during this handshake.
+                    // Do not adopt its routes, desktop state or control grant.
+                    self.host_client.disconnect();
+                    self.lifecycle.on_host_disconnected(tr::host_update_unverified().into());
+                    self.last_disconnect_at = None;
+                    return;
                 }
+                self.host_routes(routes);
                 adopt_unnamed_host(
                     &self.pairing_store,
                     &mut self.store_data,
@@ -2314,6 +2323,11 @@ impl AppController {
                 if moved && self.video_router.network_video_active {
                     let start_audio = self.host_supports_audio_stream && !self.video_router.network_audio_active;
                     self.start_active_network_video_stream(start_audio);
+                }
+            }
+            HostClientEvent::HostUpdateStatus(session, status) => {
+                if self.host_client.is_current_session(session) {
+                    self.report_host_update(status);
                 }
             }
             HostClientEvent::VirtualDisplayStatus(status) => {
@@ -2682,6 +2696,7 @@ impl AppController {
                 self.push_session_toast(NoticeLevel::Error, tr::host_error(&message));
             }
             HostClientEvent::Disconnected { reason, .. } => {
+                self.host_update.disconnected();
                 self.preview.clear();
                 self.app_scene = None;
                 self.virtual_display = None;
@@ -2908,13 +2923,17 @@ impl AppController {
         self.file_clipboard_controller.reset();
         self.sync_clipboard_access();
         self.clipboard_controller.for_host(&record.host_id);
-        self.host_client.connect_desktop(
+        let expected = self.host_update.expected_identity(Some(&record.host_id));
+        let recovering = expected.is_some();
+        let session = self.host_client.connect_desktop(
             record,
             self.store_data.client_id.clone(),
             self.store_data.client_name.clone(),
             explicit,
             self.keeps_last_picture(),
+            expected,
         );
+        self.host_update.set_recovery_session(recovering.then_some(session));
     }
 
     fn connect_host_by_id(&mut self, host_id: &str) {
@@ -2960,6 +2979,7 @@ impl AppController {
     }
 
     pub fn disconnect_host(&mut self) {
+        self.host_update = Default::default();
         self.manual_disconnect = true;
         self.stop_network_video_stream("disconnect");
         let msgs = self.input_controller.release_all("disconnect");
@@ -2975,6 +2995,7 @@ impl AppController {
     }
 
     fn finish_desktop_session(&mut self, reason: &'static str) -> Option<SessionCommand> {
+        self.host_update = Default::default();
         self.manual_disconnect = true;
         let layout = self.virtual_display_layout();
         // Media stops need a live link. on_exit clears it, and the gamepad
