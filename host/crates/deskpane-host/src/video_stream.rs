@@ -2161,7 +2161,8 @@ impl ActiveVideoStream {
                         && tracker_task.in_flight_frames() < frame_cap
                 };
                 let wait_limit = if chain {
-                    CHAIN_WAIT
+                    // Room comes back only after a whole round trip.
+                    CHAIN_WAIT + distance(base_ms)
                 } else {
                     (slack(period) * 2).min(budget / 2)
                 };
