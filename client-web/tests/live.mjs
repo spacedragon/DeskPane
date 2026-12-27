@@ -198,7 +198,10 @@ async function run(file, seconds, report) {
   const enter = async () => { await page.fill('#key', key); await page.click('#go'); };
   const live = async (limit) => {
     await until('the picture', async () => {
-      if (await page.locator('#cover').isVisible() && await page.locator('#cover-spinner').isHidden()) throw new Error(await covered());
+      // In one step, because the cover can go away at any moment.
+      if (await page.evaluate(() => !document.getElementById('cover').hidden && document.getElementById('cover-spinner').hidden)) {
+        throw new Error(await covered());
+      }
       return page.locator('#stage.controlling').count();
     }, limit);
   };
