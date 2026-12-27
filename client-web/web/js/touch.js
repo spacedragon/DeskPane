@@ -93,7 +93,7 @@ export class Touch {
       if (Math.hypot(x - point.x0, y - point.y0) < SLOP) return;
       this.#moved = true;
       this.#stopHold();
-      if (this.#points.size === 1 && this.#aimed && (this.direct || this.#dragReady)) {
+      if (this.#most === 1 && this.#aimed && (this.direct || this.#dragReady)) {
         if (this.direct) this.act.moveTo(point.x0, point.y0);
         this.#startDrag();
       }

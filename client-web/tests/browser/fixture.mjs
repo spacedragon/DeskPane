@@ -91,8 +91,15 @@ const TYPES = {
 /** Serves the package. Only the port of the relay changes in its policy. */
 export async function serve(relay) {
   const requests = [];
+  /** Ends of addresses to refuse once each. */
+  const refuse = [];
   const server = http.createServer(async (request, response) => {
     requests.push(request.url);
+    const refused = refuse.findIndex((end) => request.url.endsWith(end));
+    if (refused >= 0) {
+      refuse.splice(refused, 1);
+      return response.writeHead(503).end();
+    }
     const file = path.join(PAGE, path.normalize(new URL(request.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
     try {
       let data = await readFile(file);
@@ -106,6 +113,7 @@ export async function serve(relay) {
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
     requests,
+    refuse,
     stop() { server.closeAllConnections(); server.close(); },
   };
 }

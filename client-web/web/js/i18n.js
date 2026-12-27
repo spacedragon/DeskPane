@@ -46,6 +46,7 @@ const TEXT = {
   sound_off: ['Muted. Turn sound on', '已静音，点按开启声音', '已靜音，點按開啟聲音'],
   sound_unsupported: ['This browser cannot play the Host’s sound', '此浏览器无法播放主机的声音', '此瀏覽器無法播放主機的聲音'],
   sound_not_shared: ['The Host does not share its sound', '主机没有共享声音', '主機沒有分享聲音'],
+  sound_not_loaded: ['The sound could not be loaded. Select Sound to try again.', '无法加载声音，请点按“声音”重试', '無法載入聲音，請點按「聲音」重試'],
   sound_failed: ['The Host could not start its sound', '主机无法启动声音', '主機無法啟動聲音'],
   keyboard: ['Keyboard', '键盘', '鍵盤'],
   fullscreen: ['Full screen', '全屏', '全螢幕'],

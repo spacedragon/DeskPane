@@ -28,6 +28,8 @@ export class Sound {
 
   constructor(format) {
     this.format = format;
+    /** The player did not load. `unlock` tries again. */
+    this.failed = false;
     this.packets = 0;
     this.buffered = 0;
   }
@@ -36,18 +38,33 @@ export class Sound {
   async unlock() {
     if (!this.format) return;
     if (this.#context) return this.resume();
+    this.failed = false;
+    try {
+      await this.#open();
+    } catch (error) {
+      this.close();
+      this.failed = true;
+      throw error;
+    }
+  }
+
+  async #open() {
     // Without this an iPhone stays silent while its mute switch is on.
     if (navigator.audioSession) navigator.audioSession.type = 'playback';
     const context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
     this.#context = context;
-    const resumed = this.resume();
-    await context.audioWorklet.addModule(new URL('./playback.js', import.meta.url));
+    this.resume();
+    try {
+      await context.audioWorklet.addModule(new URL('./playback.js', import.meta.url));
+    } catch (error) {
+      if (this.#context === context) throw error;
+    }
+    // Closed meanwhile, and perhaps opened again.
     if (this.#context !== context) return;
     const node = new AudioWorkletNode(context, 'playback', { numberOfInputs: 0, outputChannelCount: [2] });
     node.port.onmessage = ({ data }) => { this.buffered = data; };
     node.connect(context.destination);
     this.#node = node;
-    await resumed;
   }
 
   async resume() {
@@ -119,5 +136,6 @@ export class Sound {
     this.#node = null;
     this.#context?.close().catch(() => {});
     this.#context = null;
+    this.failed = false;
   }
 }

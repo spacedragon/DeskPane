@@ -235,6 +235,20 @@ describe(BROWSER, { concurrency: 4 }, () => {
     await buffered('[1-9]\\d*');
   });
 
+  it('sound that did not load can be tried again in the same session', async (t) => {
+    const { host, page, site } = await setup(t);
+    site.refuse.push('/playback.js');
+    await connect(page, await host('key'));
+    await page.getByText('The sound could not be loaded').waitFor();
+    assert.equal(await page.locator('#sound').getAttribute('aria-label'), 'Muted. Turn sound on');
+    await until('the Host stops its sound', async () => !(await host('sounding')));
+    await page.locator('#sound').click();
+    await page.locator('#more').click();
+    await until('buffered sound', async () => /Sound buffer\s+[1-9]\d* ms/.test(await page.locator('#stats').innerText()));
+    assert.equal(site.requests.filter((url) => url.endsWith('/playback.js')).length, 2);
+    assert.equal((await host('sessions')).length, 1);
+  });
+
   it('says that a Host shares no sound', async (t) => {
     const { host, page } = await connected(t, { host: { codecs: ['h264', 'silent'] } });
     assert.ok(await page.locator('#sound').isDisabled());

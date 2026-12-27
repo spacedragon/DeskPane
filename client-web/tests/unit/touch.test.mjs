@@ -115,6 +115,21 @@ test('direct: a finger beside the picture presses nothing', () => {
   assert.deepEqual(log(), ['zoom 1.5 75 5', 'pan 25 0']);
 });
 
+test('the finger that stays after a two-finger touch presses nothing', () => {
+  for (const direct of [true, false]) {
+    const { touch, log } = start(direct);
+    if (!direct) { touch.down(1, 50, 50, 0); touch.up(1, 50); }
+    touch.down(1, 50, 50, 100, true);
+    touch.down(2, 0, 5, 110, false);
+    log();
+    touch.up(1, 150);
+    touch.move(2, 60, 60);
+    touch.move(2, 90, 90);
+    touch.up(2, 400);
+    assert.deepEqual(log(), []);
+  }
+});
+
 test('direct: a drag that began on the picture ends beside it', () => {
   const { touch, log } = start(true);
   touch.down(1, 10, 10, 0, true);

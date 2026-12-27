@@ -80,7 +80,7 @@ export class Viewer {
     this.canvas.classList.remove('live');
     this.view.fit();
     this.input.release('disconnect');
-    this.sound.unlock().catch(() => {});
+    this.#startSound();
     this.sound.muted = this.#settings.muted;
     $('host-name').textContent = '';
     this.#openPanel(false);
@@ -107,7 +107,7 @@ export class Viewer {
       picture: this.picture,
       input: this.input,
       sound: this.sound,
-      listening: !this.#settings.muted,
+      listening: this.#listening,
       codecs: this.codecs,
       control: this.#settings.control,
       policy: this.#policy(),
@@ -191,6 +191,21 @@ export class Viewer {
     this.#sleep();
   }
 
+  /** What the user wants and the browser can do. */
+  get #listening() {
+    return !this.#settings.muted && !this.sound.failed;
+  }
+
+  async #startSound() {
+    try {
+      await this.sound.unlock();
+    } catch {
+      if (this.#desktop) this.#desktop.listening = this.#listening;
+      this.#toast(t('sound_not_loaded'));
+      this.render();
+    }
+  }
+
   #policy() {
     return { game: false, max_mbps: this.#settings.limit ?? null };
   }
@@ -225,8 +240,8 @@ export class Viewer {
     const missing = this.#noSound();
     const playable = !missing;
     sound.disabled = !playable;
-    sound.querySelector('use').setAttribute('href', playable && !this.#settings.muted ? '#i-sound' : '#i-muted');
-    label(sound, t(missing ?? (this.#settings.muted ? 'sound_off' : 'sound_on')));
+    sound.querySelector('use').setAttribute('href', playable && this.#listening ? '#i-sound' : '#i-muted');
+    label(sound, t(missing ?? (this.#listening ? 'sound_on' : 'sound_off')));
     label($('full'), t(this.#fullscreen ? 'exit_fullscreen' : 'fullscreen'));
     $('full').querySelector('use').setAttribute('href', this.#fullscreen ? '#i-unfull' : '#i-full');
     $('keyboard').hidden = !TOUCH;
@@ -484,10 +499,11 @@ export class Viewer {
       store({ control });
     };
     $('sound').onclick = () => {
-      store({ muted: !settings.muted });
-      this.sound.muted = settings.muted;
-      if (this.#desktop) this.#desktop.listening = !settings.muted;
-      if (!settings.muted) this.sound.unlock().catch(() => {});
+      const muted = this.#listening;
+      this.sound.muted = muted;
+      if (!muted) this.#startSound();
+      store({ muted });
+      if (this.#desktop) this.#desktop.listening = this.#listening;
     };
     $('full').onclick = () => (this.#fullscreen ? this.#exitFullscreen() : this.#enterFullscreen());
     $('more').onclick = () => this.#openPanel($('panel').hidden);
