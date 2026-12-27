@@ -787,7 +787,7 @@ fn run_windows_display_pipeline<F>(
                     tracing::trace!(target: "video_timing", stream_id = config.stream_id,
                         mono_us = monotonic_us(), "capture_start");
                     let fresh = capture.acquire_frame(timeout).map_err(|e| {
-                        media_only = matches!(&e, crate::capture::CaptureError::AccessLost(s) if s == "DXGI_ERROR_ACCESS_LOST");
+                        media_only = capture_worker::duplication_lost(&e);
                         e.to_string()
                     })?;
                     if capture.sample.protected && !masked {
@@ -1093,8 +1093,8 @@ fn run_windows_display_pipeline<F>(
                         return Err(err.to_string());
                     }
                     if !frames.is_empty() && !capture.still_current() {
-                        media_only = false;
-                        return Err("desktop changed during encode".into());
+                        media_only = capture.lost_duplication();
+                        return Err("capture invalidated during encode".into());
                     }
                     acquire.encoder_restarted = key.replacement.is_some() && frames.iter().any(|f| f.is_idr);
                     if !on_event(StreamPipelineEvent::Capture {
@@ -1164,7 +1164,7 @@ fn run_windows_display_pipeline<F>(
             })();
             // Fence inputs before potentially slow GPU/codec teardown.
             if let Err(reason) = &run {
-                let same = media_only && capture.still_current();
+                let same = media_only && capture.can_restart_media();
                 if !reported || (media_outage && !same) {
                     media_outage = same;
                     tracing::warn!(%reason, "desktop invalidated");

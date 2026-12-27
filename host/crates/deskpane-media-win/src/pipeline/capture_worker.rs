@@ -12,7 +12,7 @@ use crate::{
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Condvar, Mutex,
+        mpsc, Arc, Condvar, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -68,16 +68,36 @@ impl Update {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Invalidation {
+    DuplicationLost,
+    Boundary,
+}
+
+pub(super) fn duplication_lost(error: &CaptureError) -> bool {
+    matches!(error, CaptureError::AccessLost(reason) if reason == "DXGI_ERROR_ACCESS_LOST")
+}
+
 #[derive(Default)]
 struct Mailbox {
     pending: Mutex<Option<Result<Update, CaptureError>>>,
     ready: Condvar,
     stop: AtomicBool,
-    invalid: AtomicBool,
+    invalid: OnceLock<Invalidation>,
     waiting: AtomicBool,
 }
 
 impl Mailbox {
+    fn invalidate(&self, error: Option<&CaptureError>) {
+        // Both cases retire all pixels. Only a lost duplication can keep
+        // the input binding, and only after checking the desktop again.
+        let _ = self.invalid.set(if error.is_some_and(duplication_lost) {
+            Invalidation::DuplicationLost
+        } else {
+            Invalidation::Boundary
+        });
+    }
+
     fn publish(&self, mut update: Result<Update, CaptureError>) {
         let mut pending = self.pending.lock().unwrap();
         if let (Ok(new), Some(Ok(old))) = (&mut update, pending.take()) {
@@ -95,7 +115,7 @@ impl Mailbox {
             pending = self
                 .ready
                 .wait_timeout_while(pending, Duration::from_millis(ms.into()), |slot| {
-                    slot.is_none() && !self.invalid.load(Ordering::Acquire)
+                    slot.is_none() && self.invalid.get().is_none()
                 })
                 .unwrap()
                 .0;
@@ -199,11 +219,12 @@ impl Source {
                 Err(_) => true,
             };
             if terminal {
+                // Fence delayed encoder output before clearing previews or
+                // notifying the consumer.
+                mailbox.invalidate(update.as_ref().err());
                 if let Some(control) = &self.control {
                     control.preview.clear();
                 }
-                // Fence delayed encoder output before notifying the consumer.
-                mailbox.invalid.store(true, Ordering::Release);
             }
             mailbox.publish(update);
             if terminal {
@@ -307,7 +328,7 @@ impl Capture {
                     struct Invalidate<'a>(&'a Mailbox);
                     impl Drop for Invalidate<'_> {
                         fn drop(&mut self) {
-                            self.0.invalid.store(true, Ordering::Release);
+                            self.0.invalidate(None);
                             self.0.ready.notify_one();
                         }
                     }
@@ -359,9 +380,24 @@ impl Capture {
         Ok(update.image)
     }
 
+    fn invalidation(&self) -> Option<Invalidation> {
+        match &self.driver {
+            Driver::Worker(m, _) => m.invalid.get().copied(),
+            Driver::Inline(_) => None,
+        }
+    }
+
     pub fn still_current(&self) -> bool {
-        !matches!(&self.driver, Driver::Worker(m, _) if m.invalid.load(Ordering::Acquire))
-            && current_desktop_id() == Ok(self.binding.desktop)
+        current_desktop_id() == Ok(self.binding.desktop) && self.invalidation().is_none()
+    }
+
+    pub fn can_restart_media(&self) -> bool {
+        current_desktop_id() == Ok(self.binding.desktop)
+            && self.invalidation() != Some(Invalidation::Boundary)
+    }
+
+    pub fn lost_duplication(&self) -> bool {
+        self.invalidation() == Some(Invalidation::DuplicationLost)
     }
 
     pub fn ordinary(&self) -> bool {
@@ -393,6 +429,22 @@ mod tests {
                 ..Default::default()
             },
             image: None,
+        }
+    }
+
+    #[test]
+    fn worker_exit_preserves_the_reason_for_retiring_captured_pixels() {
+        let lost = CaptureError::AccessLost("DXGI_ERROR_ACCESS_LOST".into());
+        let changed = CaptureError::AccessLost("input desktop changed or unavailable".into());
+        for (error, expected) in [
+            (Some(&lost), Invalidation::DuplicationLost),
+            (Some(&changed), Invalidation::Boundary),
+            (None, Invalidation::Boundary),
+        ] {
+            let mailbox = Mailbox::default();
+            mailbox.invalidate(error);
+            mailbox.invalidate(None);
+            assert_eq!(mailbox.invalid.get(), Some(&expected));
         }
     }
 
