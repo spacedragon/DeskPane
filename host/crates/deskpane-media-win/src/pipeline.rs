@@ -662,12 +662,7 @@ fn run_windows_display_pipeline<F>(
                     let restarted = key.replacement.is_some();
                     media_only = false;
 
-                    let game_mode = config
-                        .recovery
-                        .as_ref()
-                        .is_some_and(|c| !c.media.load(Ordering::Acquire));
                     cadence.request(requested());
-                    pacer.set_game(game_mode);
                     pacer.set_fps(cadence.fps());
                     if cadence.budget_fps() != fps {
                         resolution.set_fps(cadence.budget_fps());
@@ -841,7 +836,6 @@ fn run_windows_display_pipeline<F>(
                             || conversion.awaiting_nv12_key || key.pending && pacer.has_waiting(),
                         fresh,
                         present_at,
-                        acquire.pointer_only,
                         |f| f.force_idr,
                     );
                     acquire.surplus = resolved.surplus;
@@ -1451,11 +1445,11 @@ fn repairs_keep_their_request_until_current_pixels_exist() {
     assert_eq!(input.take(now, true, false, &force, Some(&ctrl)).unwrap(), (true, Recovery::Compact));
     assert!(!force.load(Ordering::Acquire));
     let mut pacer = FramePacer::new(30);
-    assert_eq!(pacer.resolve(start,false,Some(1),None,false,|_|false).frame, Some(1));
-    assert!(pacer.resolve(start + std::time::Duration::from_millis(8),false,Some(2),None,false,|_|false).frame.is_none());
+    assert_eq!(pacer.resolve(start,false,Some(1),None,|_|false).frame, Some(1));
+    assert!(pacer.resolve(start + std::time::Duration::from_millis(8),false,Some(2),None,|_|false).frame.is_none());
     force.store(true,Ordering::Release);
     let (force, _) = input.take(now, pacer.has_waiting(), false, &force, None).unwrap();
-    let frame = pacer.resolve(start + std::time::Duration::from_millis(9), force, None,None,false,|_|false);
+    let frame = pacer.resolve(start + std::time::Duration::from_millis(9), force, None,None,|_|false);
     assert_eq!(frame.frame, Some(2));
     assert!(!pacer.has_waiting());
 }

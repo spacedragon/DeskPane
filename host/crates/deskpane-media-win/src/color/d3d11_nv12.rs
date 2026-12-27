@@ -32,6 +32,7 @@ use crate::color::{ColorMatrix, YuvMatrixCoefficients};
 /// before BGRA -> NV12 `420f` Full-Range conversion.
 #[derive(Debug, Clone)]
 pub struct Plan1CursorOverlay {
+    pub masked: bool,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -76,7 +77,12 @@ float3 composite(uint2 clamped) {
         int2 rel = int2(clamped) - cursor_pos;
         if (rel.x >= 0 && rel.y >= 0 && rel.x < int(cursor_size.x) && rel.y < int(cursor_size.y)) {
             float4 cur = cursor_bgra.Load(int3(rel, 0));
-            rgb = lerp(rgb, cur.rgb, cur.a);
+            if (cursor_enabled == 2) {
+                // Masked color or monochrome: replace, or combine inverse colors.
+                rgb = cur.a == 0 ? cur.rgb : cur.rgb * (1 - rgb) + rgb * (1 - cur.rgb);
+            } else {
+                rgb = lerp(rgb, cur.rgb, cur.a);
+            }
         }
     }
     return rgb;
@@ -296,7 +302,7 @@ impl D3d11Nv12Converter {
                             *cursor_shape_id = overlay.shape_id;
                             *cursor_dims = (overlay.width, overlay.height);
                         }
-                        cursor_enabled = 1;
+                        cursor_enabled = if overlay.masked { 2 } else { 1 };
                         cur_pos = [overlay.x, overlay.y];
                         cur_size = [overlay.width, overlay.height];
                     }

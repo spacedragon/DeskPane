@@ -45,7 +45,7 @@ pub struct CursorBitmapPayload {
     pub hotspot_x: i32,
     pub hotspot_y: i32,
     pub format: CursorBitmapFormat,
-    /// Tightly packed BGRA32 pixels (already converted from monochrome/masked when needed).
+    /// Tightly packed BGRA32. For masked and monochrome cursors, alpha selects replace or XOR.
     pub bgra_pixels: Vec<u8>,
 }
 

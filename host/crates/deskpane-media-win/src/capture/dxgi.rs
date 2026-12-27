@@ -71,7 +71,7 @@ impl DxgiCursorProvider {
         dupl: &IDXGIOutputDuplication,
         frame_info: &DXGI_OUTDUPL_FRAME_INFO,
         scratch: &mut Vec<u8>,
-    ) {
+    ) -> Result<(), CaptureError> {
         let mut changed = false;
         if frame_info.LastMouseUpdateTime != 0 {
             let next_pos = CursorPosition {
@@ -100,7 +100,8 @@ impl DxgiCursorProvider {
                     &mut shape_info,
                 )
             };
-            if res.is_ok() && required > 0 {
+            res.map_err(|e| CaptureError::Backend(format!("GetFramePointerShape failed: {e}")))?;
+            if required > 0 {
                 let raw = &scratch[..(required as usize).min(scratch.len())];
                 if let Some(payload) = decode_dxgi_pointer_shape(&shape_info, raw) {
                     let shape_id = hash_cursor_bytes(
@@ -119,9 +120,10 @@ impl DxgiCursorProvider {
                         position: self.position,
                         payload: if shape_changed { Some(payload) } else { None },
                     });
-                    return;
+                    return Ok(());
                 }
             }
+            return Err(CaptureError::Backend("invalid DXGI pointer shape".into()));
         }
 
         if changed {
@@ -132,6 +134,7 @@ impl DxgiCursorProvider {
                 payload: None,
             });
         }
+        Ok(())
     }
 
     pub fn plan1_overlay(&self) -> Option<Plan1CursorOverlay> {
@@ -140,8 +143,10 @@ impl DxgiCursorProvider {
         }
         let bmp = self.current_bitmap.as_ref()?;
         Some(Plan1CursorOverlay {
-            x: self.position.x - bmp.hotspot_x,
-            y: self.position.y - bmp.hotspot_y,
+            // DXGI already reports the top-left corner, not the hot spot.
+            x: self.position.x,
+            y: self.position.y,
+            masked: bmp.format != CursorBitmapFormat::Bgra32,
             width: bmp.width,
             height: bmp.height,
             shape_id: self.last_shape_id,
@@ -167,9 +172,10 @@ fn decode_dxgi_pointer_shape(
     }
 
     let shape_type = info.Type;
-    if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+    let masked = shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32;
+    if masked || shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
         let h = info.Height;
-        if h == 0 || raw.len() < pitch * (h as usize) {
+        if h == 0 || pitch < (w as usize) * 4 || raw.len() < pitch * (h as usize) {
             return None;
         }
         let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
@@ -183,52 +189,13 @@ fn decode_dxgi_pointer_shape(
             height: h,
             hotspot_x: info.HotSpot.x,
             hotspot_y: info.HotSpot.y,
-            format: CursorBitmapFormat::Bgra32,
-            bgra_pixels: bgra,
-        })
-    } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
-        let h = info.Height;
-        if h == 0 || raw.len() < pitch * (h as usize) {
-            return None;
-        }
-        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-        for row in 0..(h as usize) {
-            for col in 0..(w as usize) {
-                let s = row * pitch + col * 4;
-                let d = (row * (w as usize) + col) * 4;
-                let mask_flag = raw[s + 3];
-                if mask_flag == 0 {
-                    // Opaque pixel
-                    bgra[d] = raw[s];
-                    bgra[d + 1] = raw[s + 1];
-                    bgra[d + 2] = raw[s + 2];
-                    bgra[d + 3] = 255;
-                } else {
-                    // XOR pixel -> render crisp dark outline or transparent if 0x000000
-                    let is_black = raw[s] == 0 && raw[s + 1] == 0 && raw[s + 2] == 0;
-                    if is_black {
-                        bgra[d..d + 4].fill(0);
-                    } else {
-                        bgra[d] = raw[s];
-                        bgra[d + 1] = raw[s + 1];
-                        bgra[d + 2] = raw[s + 2];
-                        bgra[d + 3] = 255;
-                    }
-                }
-            }
-        }
-        Some(CursorBitmapPayload {
-            width: w,
-            height: h,
-            hotspot_x: info.HotSpot.x,
-            hotspot_y: info.HotSpot.y,
-            format: CursorBitmapFormat::MaskedColor,
+            format: if masked { CursorBitmapFormat::MaskedColor } else { CursorBitmapFormat::Bgra32 },
             bgra_pixels: bgra,
         })
     } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
         // Monochrome shape stores AND mask in top half and XOR mask in bottom half.
         let h = info.Height / 2;
-        if h == 0 || raw.len() < pitch * (info.Height as usize) {
+        if h == 0 || pitch < (w as usize).div_ceil(8) || raw.len() < pitch * (info.Height as usize) {
             return None;
         }
         let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
@@ -239,33 +206,10 @@ fn decode_dxgi_pointer_shape(
                 let and_bit = (raw[row * pitch + byte_idx] & bit_mask) != 0;
                 let xor_bit = (raw[(row + h as usize) * pitch + byte_idx] & bit_mask) != 0;
                 let d = (row * (w as usize) + col) * 4;
-                match (and_bit, xor_bit) {
-                    (false, false) => {
-                        // Opaque black
-                        bgra[d] = 0;
-                        bgra[d + 1] = 0;
-                        bgra[d + 2] = 0;
-                        bgra[d + 3] = 255;
-                    }
-                    (false, true) => {
-                        // Opaque white
-                        bgra[d] = 255;
-                        bgra[d + 1] = 255;
-                        bgra[d + 2] = 255;
-                        bgra[d + 3] = 255;
-                    }
-                    (true, false) => {
-                        // Transparent
-                        bgra[d..d + 4].fill(0);
-                    }
-                    (true, true) => {
-                        // Inverted (XOR) -> crisp black with white-compatible visibility
-                        bgra[d] = 24;
-                        bgra[d + 1] = 24;
-                        bgra[d + 2] = 24;
-                        bgra[d + 3] = 255;
-                    }
-                }
+                // Store monochrome cursors in the same mask representation
+                // as masked-color ones: replace (0) or invert/blend (255).
+                bgra[d..d + 3].fill(if xor_bit { 255 } else { 0 });
+                bgra[d + 3] = if and_bit { 255 } else { 0 };
             }
         }
         Some(CursorBitmapPayload {
@@ -630,17 +574,26 @@ impl CaptureBackend for DxgiCaptureBackend {
 
         // Count here, before a newer present replaces a parked image. DXGI
         // reports zero for pointer-only updates and coalesces desktop presents.
-        self.sample.source_updates = Some(frame_info.AccumulatedFrames.max(u32::from(frame_info.LastPresentTime != 0)));
+        if frame_info.LastPresentTime != 0 {
+            self.sample.source_updates = Some(frame_info.AccumulatedFrames.max(1));
+        }
         self.sample.protected = frame_info.ProtectedContentMaskedOut.as_bool();
         self.first.observe_mask(self.sample.protected);
         self.cursor_provider.update_from_frame(
             &self.duplication,
             &frame_info,
             &mut self.pointer_scratch,
-        );
+        )?;
+        let updated_at = frame_info.LastPresentTime.max(frame_info.LastMouseUpdateTime);
         // A successful acquire may describe only the pointer. Retain its
         // shape, but never bootstrap from its potentially empty texture.
-        match classify(frame_info.LastPresentTime, frame_info.AccumulatedFrames, desktop_resource.is_some()) {
+        match classify(frame_info.LastPresentTime, frame_info.LastMouseUpdateTime,
+            frame_info.PointerShapeBufferSize, desktop_resource.is_some()) {
+            Acquired::Empty => {
+                self.sample.wait_timeout = !self.sample.protected;
+                drop(_release_guard);
+                return self.initial_snapshot();
+            }
             Acquired::PointerOnly => {
                 self.sample.pointer_only = true;
                 if self.missing_image {
@@ -648,7 +601,8 @@ impl CaptureBackend for DxgiCaptureBackend {
                 }
                 drop(_release_guard);
                 if self.first.ready() {
-                    return Ok(Some(self.frame(None)));
+                    let at = self.present_instant(updated_at, Instant::now());
+                    return Ok(Some(self.frame(at)));
                 }
                 return self.initial_snapshot();
             }
@@ -696,7 +650,7 @@ impl CaptureBackend for DxgiCaptureBackend {
             self.context.CopyResource(&*self.staging_gpu_tex, &src_tex);
         }
 
-        let present_at = self.present_instant(frame_info.LastPresentTime, Instant::now());
+        let present_at = self.present_instant(updated_at, Instant::now());
         drop(_release_guard);
         Ok(Some(self.frame(present_at)))
     }
@@ -942,5 +896,51 @@ mod metadata_tests {
         assert!(attributable(0, 512));
         assert!(!attributable(256, 257));
         assert!(!attributable(0, 513));
+    }
+}
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn visibility_affects_the_overlay_not_delivery_or_shape_retention() {
+        let mut provider = DxgiCursorProvider {
+            position: CursorPosition { x: 12, y: -3, visible: false },
+            ..Default::default()
+        };
+        let info = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+            Width: 2, Height: 2, Pitch: 8,
+            HotSpot: windows::Win32::Foundation::POINT { x: 1, y: 1 },
+        };
+        provider.current_bitmap = decode_dxgi_pointer_shape(&info, &[255; 16]);
+        assert!(provider.plan1_overlay().is_none());
+        provider.position.visible = true;
+        let shown = provider.plan1_overlay().unwrap();
+        assert_eq!((shown.x, shown.y), (12, -3));
+        assert!(!shown.masked);
+        provider.position.visible = false;
+        assert!(provider.plan1_overlay().is_none());
+        provider.current_bitmap = decode_dxgi_pointer_shape(&info, &[33; 16]);
+        provider.position.visible = true;
+        assert_eq!(provider.plan1_overlay().unwrap().bgra_pixels, [33; 16]);
+    }
+
+    #[test]
+    fn monochrome_preserves_replace_transparent_and_inverse_masks() {
+        let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,
+            Width: 4, Height: 2, Pitch: 1, ..Default::default()
+        };
+        let bitmap = decode_dxgi_pointer_shape(&info, &[0x30, 0x50]).unwrap();
+        assert_eq!(bitmap.bgra_pixels, [
+            0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255
+        ]);
+        info.Type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32;
+        info.Height = 1;
+        assert!(decode_dxgi_pointer_shape(&info, &[0; 16]).is_none());
+        info.Pitch = 16;
+        let color = decode_dxgi_pointer_shape(&info, &bitmap.bgra_pixels).unwrap();
+        assert_eq!(color.bgra_pixels, bitmap.bgra_pixels);
     }
 }
