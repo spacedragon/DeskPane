@@ -4,18 +4,19 @@ use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Acquired {
+    Empty,
     PointerOnly,
     NoTexture,
     Image,
 }
 
-pub(super) fn classify(last_present: i64, accumulated: u32, surface: bool) -> Acquired {
-    if last_present == 0 && accumulated == 0 {
+pub(super) fn classify(present: i64, mouse: i64, shape_bytes: u32, surface: bool) -> Acquired {
+    if present != 0 {
+        if surface { Acquired::Image } else { Acquired::NoTexture }
+    } else if mouse != 0 || shape_bytes != 0 {
         Acquired::PointerOnly
-    } else if surface {
-        Acquired::Image
     } else {
-        Acquired::NoTexture
+        Acquired::Empty
     }
 }
 
@@ -90,12 +91,14 @@ mod tests {
     #[test]
     fn pointer_only_and_missing_texture_never_prime_a_new_binding() {
         let first = FirstImage::default();
-        assert_eq!(classify(0, 0, true), Acquired::PointerOnly);
-        assert_eq!(classify(0, 0, false), Acquired::PointerOnly);
-        assert_eq!(classify(17, 1, false), Acquired::NoTexture);
+        assert_eq!(classify(0, 0, 0, true), Acquired::Empty);
+        assert_eq!(classify(0, 0, 0, false), Acquired::Empty);
+        assert_eq!(classify(0, 7, 0, true), Acquired::PointerOnly);
+        assert_eq!(classify(0, 0, 64, false), Acquired::PointerOnly);
+        assert_eq!(classify(17, 9, 8, false), Acquired::NoTexture);
         assert!(!first.ready());
-        assert_eq!(classify(0, 1, true), Acquired::Image);
-        assert_eq!(classify(91, 0, true), Acquired::Image);
+        assert_eq!(classify(17, 9, 8, true), Acquired::Image);
+        assert_eq!(classify(91, 0, 0, true), Acquired::Image);
     }
 
     #[test]

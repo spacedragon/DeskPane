@@ -839,12 +839,12 @@ impl MftHardwareEncoder {
                             self.expected = None;
                             let info = unsafe { out_s.GetUINT32(&INFO) }.ok();
                             match intent {
-                                Recovery::Mark if !is_idr && info == Some(0) => {
+                                Recovery::Mark(id) if !is_idr && info == Some(0) => {
                                     if let Some(poc) =
                                         super::ltr::poc(&self.cached_ps, &annex_b, None)
                                     {
-                                        self.slot = Some((ts, poc));
-                                        recovery = Recovery::Mark;
+                                        self.slot = Some((id, poc));
+                                        recovery = intent;
                                     }
                                 }
                                 Recovery::Ltr(key) if !is_idr && info == Some(0x1ffff) => {
@@ -1009,7 +1009,7 @@ impl HardwareVideoEncoder for MftHardwareEncoder {
             {
                 self.slot = None;
                 if configure(api, &MARK, 0u32.into()).is_ok() {
-                    self.expected = Some((capture_ts_us, Recovery::Mark));
+                    self.expected = Some((capture_ts_us, Recovery::Mark(capture_ts_us)));
                     self.since_mark = 2;
                 } else {
                     self.ltr = false;

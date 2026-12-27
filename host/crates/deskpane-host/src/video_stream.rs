@@ -39,7 +39,9 @@ use deskpane_iroh::{
     iroh::endpoint::PathId, selected_path_rtt, send_media_uni_frame_tracked, Connection, DeliveryEvent,
     InFlightVideoTracker, PacedUniSendConfig, TrackedUniSendOutcome, UniMediaSendStats,
 };
-use deskpane_media_win::{ColorMatrix, StreamPipelineConfig, StreamPipelineEvent};
+use deskpane_media_win::{
+    pipeline::CaptureGeneration, ColorMatrix, StreamPipelineConfig, StreamPipelineEvent,
+};
 use deskpane_protocol::{
     CaptureTarget, MediaDatagramHeader, StartStream, VideoChroma, VideoStreamState,
     VideoStreamStatus,
@@ -1014,11 +1016,11 @@ impl Gate {
     }
 
     fn reference(&self) -> Option<(u16, u64)> {
-        let (seq, ts, at) = self.mark?;
+        let (seq, reference_id, at) = self.mark?;
         (at.elapsed() < Duration::from_secs(2)
             && self.sent.contains(&seq)
             && self.seq.wrapping_sub(seq) < 7)
-            .then_some((seq, ts))
+            .then_some((seq, reference_id))
     }
 
     fn request_repair(&mut self, epoch: Option<u32>, mark: Option<u16>) {
@@ -1040,7 +1042,7 @@ impl Gate {
         let plan = self
             .reference()
             .filter(|(seq, _)| Some(*seq) == mark)
-            .map_or(Recovery::Compact, |(_, ts)| Recovery::Ltr(ts));
+            .map_or(Recovery::Compact, |(_, id)| Recovery::Ltr(id));
         if plan == Recovery::Compact && self.failures > 0 && self.repair.is_none() {
             self.failure();
         } else {
@@ -1372,11 +1374,29 @@ impl Drop for Release {
 
 struct Queued {
     _release: Option<Release>,
+    generation: Option<CaptureGeneration>,
     ticket: u32,
     frame: EncodedVideoFrame,
     at: Instant,
     seq: u16,
     epoch: u32,
+}
+
+// The transport future resets any unfinished QUIC stream when dropped.
+// Check revocation first even when capacity and cancellation race.
+async fn send_while_current<T>(
+    generation: Option<&CaptureGeneration>,
+    write: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if let Some(generation) = generation {
+        tokio::select! {
+            biased;
+            _ = generation.retired() => None,
+            outcome = write => Some(outcome),
+        }
+    } else {
+        Some(write.await)
+    }
 }
 
 /// Control and capture liveness never wait behind a frame or QUIC write.
@@ -1455,7 +1475,11 @@ impl VideoSink {
     }
 
     pub fn push(&self, event: StreamPipelineEvent) -> bool {
-        let release = matches!(event, StreamPipelineEvent::Frame(_))
+        let generation = match &event {
+            StreamPipelineEvent::CapturedFrame(_, generation) => Some(generation.clone()),
+            _ => None,
+        };
+        let release = (generation.is_some() || matches!(event, StreamPipelineEvent::Frame(_)))
             .then(|| self.release.clone().map(Release))
             .flatten();
         if self.frames.is_closed() {
@@ -1463,7 +1487,7 @@ impl VideoSink {
         }
         let site = match &event {
             StreamPipelineEvent::Capture { .. } => "capture",
-            StreamPipelineEvent::Frame(_) => "frame",
+            StreamPipelineEvent::Frame(_) | StreamPipelineEvent::CapturedFrame(..) => "frame",
             _ => "pipeline",
         };
         let mut g = lock_gate(&self.gate, site);
@@ -1581,6 +1605,11 @@ impl VideoSink {
                     }
                 }
                 g.bind(Some(desktop_id));
+                if acquire.missing_texture {
+                    // Retire dependent frames and outstanding repairs without
+                    // changing the input binding on this confirmed desktop.
+                    g.invalidate();
+                }
                 g.follow_fps(acquire.fps);
                 // Windows reports admission decisions with its capture cadence.
                 if acquire.fps != 0 && !idle && !acquire.hold_skip && !acquire.budget_skip {
@@ -1651,7 +1680,11 @@ impl VideoSink {
                 }
                 return true;
             }
-            StreamPipelineEvent::Frame(frame) => {
+            StreamPipelineEvent::Frame(frame) | StreamPipelineEvent::CapturedFrame(frame, _) => {
+                if generation.as_ref().is_some_and(|g| !g.current()) {
+                    g.stats.skipped += 1;
+                    return true;
+                }
                 g.capture_alive = Instant::now();
                 let elapsed = g.stream_start.elapsed().as_millis() as u64;
                 g.startup.first_encoded_ms.get_or_insert(elapsed);
@@ -1664,7 +1697,7 @@ impl VideoSink {
                     g.previous_output = None;
                 } else {
                     g.observe_delta(frame.annex_b.len(), frame.capture_ts_us,
-                        frame.recovery == Recovery::Mark, false);
+                        matches!(frame.recovery, Recovery::Mark(_)), false);
                 }
                 let ltr = matches!(frame.recovery, Recovery::Ltr(_))
                     && g.repair
@@ -1672,8 +1705,8 @@ impl VideoSink {
                 if frame.is_idr {
                     g.mark = None;
                 }
-                if frame.recovery == Recovery::Mark {
-                    g.mark = Some((g.seq, frame.capture_ts_us, Instant::now()));
+                if let Recovery::Mark(reference_id) = frame.recovery {
+                    g.mark = Some((g.seq, reference_id, Instant::now()));
                 }
                 if g.retry_at.is_some()
                     || g.fence
@@ -1752,6 +1785,7 @@ impl VideoSink {
                     capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(), "enqueue");
                 let queued = Queued {
                     _release: release,
+                    generation,
                     ticket: g.ticket,
                     frame,
                     seq: g.seq,
@@ -1943,6 +1977,7 @@ impl ActiveVideoStream {
                 };
                 let Some(Queued {
                     _release,
+                    generation,
                     ticket,
                     frame,
                     at,
@@ -1954,6 +1989,7 @@ impl ActiveVideoStream {
                 };
                 tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
                     "dequeue");
+                let revoked = || generation.as_ref().is_some_and(|g| !g.current());
                 let is_key = frame.is_idr || matches!(frame.recovery, Recovery::Ltr(_));
                 let route = selected_route(&conn);
                 let rtt = route.map_or(Duration::from_millis(20), |r| r.rtt);
@@ -1969,6 +2005,7 @@ impl ActiveVideoStream {
                         let period = frame_period(g.stats.target_fps);
                         if g.epoch != epoch
                             || g.ticket != ticket
+                            || revoked()
                             || !g.yields(Instant::now(), bytes, rtt, period)
                         {
                             break;
@@ -2018,7 +2055,7 @@ impl ActiveVideoStream {
                         g.stats.queue_max_us = queued_us;
                         g.stats.queue_peak_seq = seq;
                     }
-                    if g.epoch != epoch || g.ticket != ticket {
+                    if g.epoch != epoch || g.ticket != ticket || revoked() {
                         g.stats.skipped += 1;
                         continue;
                     }
@@ -2096,7 +2133,7 @@ impl ActiveVideoStream {
                         .min(Duration::from_millis(4));
                     tracker_task.wait_for_capacity(remain).await;
                     let g = lock_gate(&shared, "capacity");
-                    if g.epoch != epoch || g.ticket != ticket {
+                    if g.epoch != epoch || g.ticket != ticket || revoked() {
                         break;
                     }
                 }
@@ -2115,7 +2152,7 @@ impl ActiveVideoStream {
                 if visibility {
                     header.set_video_epoch(epoch);
                     header.set_ltr(
-                        frame.recovery == Recovery::Mark,
+                        matches!(frame.recovery, Recovery::Mark(_)),
                         matches!(frame.recovery, Recovery::Ltr(_)),
                     );
                 }
@@ -2142,7 +2179,7 @@ impl ActiveVideoStream {
                 let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
                 let (probe, sample) = {
                     let mut g = lock_gate(&shared, "admission");
-                    if g.epoch != epoch || g.ticket != ticket {
+                    if g.epoch != epoch || g.ticket != ticket || revoked() {
                         g.stats.skipped += 1;
                         continue;
                     }
@@ -2184,21 +2221,29 @@ impl ActiveVideoStream {
                 } else {
                     tracing::trace!(target: "video_timing", epoch, seq, mono_us = monotonic_us(),
                         queued_us, queue_us, yielded, pace, "send_admission");
-                    Some(
-                        send_media_uni_frame_tracked(
-                            &conn,
-                            &header,
-                            &frame.annex_b,
-                            PacedUniSendConfig {
-                                frame_timeout: budget.saturating_sub(at.elapsed()),
-                                pacing_bps: Some(pace),
-                                chunk_bytes,
-                            },
-                            Some(&mut cancel_rx),
-                            &mut stats,
-                        )
-                        .await,
-                    )
+                    let write = send_media_uni_frame_tracked(
+                        &conn,
+                        &header,
+                        &frame.annex_b,
+                        PacedUniSendConfig {
+                            frame_timeout: budget.saturating_sub(at.elapsed()),
+                            pacing_bps: Some(pace),
+                            chunk_bytes,
+                        },
+                        Some(&mut cancel_rx),
+                        &mut stats,
+                    );
+                    Some(send_while_current(generation.as_ref(), write).await.unwrap_or_else(|| {
+                        // The write may have been cancelled before its first poll.
+                        stats.last = VideoTrace {
+                            stage: TraceStage::Superseded,
+                            epoch: Some(epoch),
+                            seq: Some(seq),
+                            bytes: frame.annex_b.len() as u32,
+                            ..Default::default()
+                        };
+                        Ok(TrackedUniSendOutcome::Cancelled)
+                    }))
                 };
 
                 let (end, send_us, mut g) = finish_send(
@@ -2226,7 +2271,7 @@ impl ActiveVideoStream {
                     stats.last
                 };
                 record.queue_us = queue_us;
-                let stale = g.epoch != epoch || g.ticket != ticket;
+                let stale = g.epoch != epoch || g.ticket != ticket || revoked();
                 if stale && record.stage == TraceStage::Complete {
                     record.stage = TraceStage::Superseded;
                 }
@@ -3303,6 +3348,49 @@ mod tests {
     }
 
     #[test]
+    fn ltr_feedback_preserves_the_encoder_id_across_capture_time_restoration() {
+        const SLOT: u64 = 50_001;
+        for retired in [false, true] {
+            let ctrl = Arc::new(RecoveryControl::default());
+            let mut g = Gate::new(120);
+            g.recovery = Some(ctrl.clone());
+            g.format = Some(status(0, VideoStreamState::Running, None));
+            g.awaiting_key = false;
+            let epoch = g.epoch;
+            let gate = Arc::new(Mutex::new(g));
+            let (frames, mut rx) = mpsc::channel(2);
+            let (status, _control) = mpsc::unbounded_channel();
+            let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+            let generation = CaptureGeneration::default();
+            let push = |recovery, capture_ts_us, is_idr| {
+                assert!(sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+                    recovery, capture_ts_us, is_idr,
+                    codec: deskpane_protocol::VideoCodec::Hevc,
+                    width: 1280, height: 720, annex_b: vec![1],
+                }, generation.clone())));
+            };
+            push(Recovery::Mark(SLOT), 42, false);
+            let mark = rx.try_recv().unwrap();
+            assert_eq!(mark.frame.capture_ts_us, 42);
+            {
+                let mut g = gate.lock().unwrap();
+                g.sent.push_back(mark.seq);
+                g.request_repair(Some(epoch), Some(mark.seq));
+            }
+            let plan = std::mem::take(&mut *ctrl.pending.lock().unwrap());
+            assert_eq!(plan, Recovery::Ltr(SLOT));
+            // A slot retired after feedback must yield an independent IDR.
+            push(if retired { Recovery::Compact } else { plan }, 43, retired);
+            let repair = rx.try_recv().unwrap();
+            let g = gate.lock().unwrap();
+            assert_eq!(repair.frame.is_idr, retired);
+            assert_eq!(repair.epoch != epoch, retired);
+            assert_eq!(g.repair.unwrap().plan, repair.frame.recovery);
+            assert_eq!(g.repair.unwrap().seq, Some(repair.seq));
+        }
+    }
+
+    #[test]
     fn recovery_is_scoped_bounded_and_acknowledged_once() {
         let mut g = Gate::new(60);
         let ctrl = Arc::new(RecoveryControl::default());
@@ -3840,6 +3928,81 @@ mod tests {
             );
             assert!(s.first_sent_ms.is_none());
         }
+    }
+
+    #[test]
+    fn one_missing_surface_retires_video_but_preserves_confirmed_input() {
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        let (frames, _rx) = mpsc::channel(2);
+        let (status, _control) = mpsc::unbounded_channel();
+        let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+        let (video, input) = {
+            let mut g = gate.lock().unwrap();
+            g.bind(Some(7));
+            let epoch = g.epoch;
+            g.sent.push_back(1);
+            g.ack(VideoPresented { epoch, seq: 1 });
+            assert!(g.accepts_input(g.input_epoch, true));
+            (epoch, g.input_epoch)
+        };
+        for (desktop_id, missing_texture) in [(7, true), (7, false), (8, false)] {
+            assert!(sink.push(StreamPipelineEvent::Capture {
+                acquire: deskpane_media_win::pipeline::AcquireSample {
+                    missing_texture,
+                    ..Default::default()
+                },
+                polled_at: Instant::now(),
+                desktop_id,
+                idle: missing_texture,
+                reused: false,
+                wait_us: 0,
+                convert_us: 0,
+                encode_us: 0,
+                target_bps: 45_000_000,
+                rate: (true, None),
+            }));
+            let g = gate.lock().unwrap();
+            assert_ne!(g.epoch, video);
+            assert_eq!(g.accepts_input(input, true), desktop_id == 7);
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_generation_fences_a_batch_queued_frames_and_a_stalled_write() {
+        let gate = Arc::new(Mutex::new(Gate::new(60)));
+        let (frames, mut rx) = mpsc::channel(2);
+        let (status, _control) = mpsc::unbounded_channel();
+        let sink = VideoSink { frames, status, gate: gate.clone(), token: 1, release: None };
+        let generation = CaptureGeneration::default();
+        let push = || sink.push(StreamPipelineEvent::CapturedFrame(EncodedVideoFrame {
+            recovery: Default::default(),
+            codec: deskpane_protocol::VideoCodec::Hevc,
+            is_idr: true,
+            capture_ts_us: 1,
+            width: 10,
+            height: 10,
+            annex_b: vec![1],
+        }, generation.clone()));
+        assert!(push());
+        let queued = rx.try_recv().unwrap();
+        let epoch = queued.epoch;
+        let (entered, writing) = tokio::sync::oneshot::channel();
+        let active = queued.generation.clone();
+        let write = tokio::spawn(async move {
+            send_while_current(active.as_ref(), async {
+                entered.send(()).unwrap();
+                std::future::pending::<()>().await
+            }).await
+        });
+        writing.await.unwrap();
+        generation.retire();
+        assert!(push());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(gate.lock().unwrap().epoch, epoch);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), write).await.unwrap().unwrap(), None);
+        assert_eq!(send_while_current(queued.generation.as_ref(), async {
+            panic!("a queued stale frame started a write");
+        }).await, None::<()>);
     }
 
     #[test]

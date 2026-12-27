@@ -20,7 +20,9 @@ pub enum Recovery {
     #[default]
     Normal,
     Anchor,
-    Mark,
+    /// Encoder reference ID, independent of the picture's capture time.
+    Mark(u64),
+    /// Use the same encoder ID that was confirmed by Mark.
     Ltr(u64),
     Compact,
     Full,

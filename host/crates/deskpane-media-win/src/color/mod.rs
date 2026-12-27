@@ -2,6 +2,8 @@
 pub mod d3d11_ayuv;
 #[cfg(windows)]
 pub mod d3d11_nv12;
+#[cfg(all(windows, test))]
+mod cursor_tests;
 
 /// Target YCbCr color matrix for BGRA -> NV12 Full-Range (`420f`) GPU conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

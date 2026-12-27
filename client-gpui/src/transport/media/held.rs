@@ -95,7 +95,7 @@ async fn run(size: usize, plan: Recovery) {
             n,
             len,
             if n == 3 && guarded {
-                Recovery::Mark
+                Recovery::Mark(n)
             } else {
                 Recovery::Normal
             },

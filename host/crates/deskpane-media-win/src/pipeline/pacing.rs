@@ -10,14 +10,6 @@
 use super::cadence::Sampler;
 use std::time::{Duration, Instant};
 
-/// In game mode, ignore pointer-only DXGI updates while real game frames have
-/// arrived within this window (~33 ms). The latest cursor position is read at
-/// conversion time (`plan1_cursor_overlay`) and rides on the next game frame.
-/// Without one, the newest ignored update is emitted when the window ends, so
-/// the position where the pointer came to rest is never lost. Pointer-only
-/// updates of a static picture emit immediately.
-pub(super) const GAME_POINTER_ONLY_SUPPRESS_WINDOW: Duration = Duration::from_millis(33);
-
 /// Outcome of feeding one capture poll into [`FramePacer`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedFrame<T> {
@@ -33,10 +25,6 @@ pub struct FramePacer<T> {
     sampler: Sampler,
     waiting: Option<T>,
     retry: bool,
-    game: bool,
-    last_real_frame_at: Option<Instant>,
-    /// Newest pointer-only update that no emitted frame has shown yet.
-    held_pointer: Option<T>,
 }
 
 impl<T> FramePacer<T> {
@@ -45,18 +33,11 @@ impl<T> FramePacer<T> {
             sampler: Sampler::new(fps),
             waiting: None,
             retry: false,
-            game: false,
-            last_real_frame_at: None,
-            held_pointer: None,
         }
     }
 
     pub fn set_fps(&mut self, fps: u32) {
         self.sampler.set_fps(fps);
-    }
-
-    pub fn set_game(&mut self, game: bool) {
-        self.game = game;
     }
 
     pub fn has_waiting(&self) -> bool {
@@ -67,8 +48,6 @@ impl<T> FramePacer<T> {
     pub fn clear_waiting(&mut self) {
         self.waiting = None;
         self.retry = false;
-        self.last_real_frame_at = None;
-        self.held_pointer = None;
     }
 
     /// This slot never reached the encoder. Keep polling DXGI for a newer
@@ -123,69 +102,9 @@ impl<T> FramePacer<T> {
         }
     }
 
-    fn should_suppress_pointer_only(
-        &self,
-        now: Instant,
-        immediate: bool,
-        pointer_only: bool,
-        force_idr: bool,
-    ) -> bool {
-        self.game
-            && pointer_only
-            && !immediate
-            && !force_idr
-            && self.last_real_frame_at.is_some_and(|at| {
-                now.saturating_duration_since(at) <= GAME_POINTER_ONLY_SUPPRESS_WINDOW
-            })
-    }
-
-    /// Resolves one capture poll into the frame to encode (if any).
+    /// Desktop and pointer updates share a single sampling grid. Each image
+    /// already contains the latest desktop lease and its pointer state.
     pub fn resolve<F>(
-        &mut self,
-        now: Instant,
-        immediate: bool,
-        fresh: Option<T>,
-        present_at: Option<Instant>,
-        pointer_only: bool,
-        is_force_idr: F,
-    ) -> ResolvedFrame<T>
-    where
-        F: Fn(&T) -> bool,
-    {
-        if fresh.is_some() && !pointer_only {
-            self.last_real_frame_at = Some(now);
-        }
-
-        let force_idr = fresh.as_ref().is_some_and(&is_force_idr);
-        let fresh = if self.should_suppress_pointer_only(now, immediate, pointer_only, force_idr) {
-            self.held_pointer = fresh.or(self.held_pointer.take());
-            None
-        } else {
-            fresh
-        };
-        let release = fresh.is_none()
-            && self.held_pointer.is_some()
-            && !self.should_suppress_pointer_only(now, immediate, true, false);
-        let fresh = if release {
-            self.held_pointer.take()
-        } else {
-            fresh
-        };
-
-        let mut resolved = self.pace(now, immediate, fresh, present_at, is_force_idr);
-        if release {
-            // Not a new picture, so it must not count as a desktop update.
-            resolved.surplus = false;
-            resolved.waited = resolved.frame.is_some();
-        }
-        if resolved.frame.is_some() {
-            // Conversion reads the newest cursor position for every frame.
-            self.held_pointer = None;
-        }
-        resolved
-    }
-
-    fn pace<F>(
         &mut self,
         now: Instant,
         immediate: bool,
@@ -422,7 +341,6 @@ mod tests {
         }
 
         let mut pacer = FramePacer::<(usize, f64)>::new(target_fps);
-        pacer.set_game(true);
         let mut legacy_sampler = Sampler::new(target_fps);
         let mut legacy_waiting: Option<(usize, f64)> = None;
 
@@ -492,7 +410,7 @@ mod tests {
                     now_ms = after;
                     let present_at = fresh.map(|(_, v)| to_instant(v));
                     let res =
-                        pacer.resolve(to_instant(now_ms), false, fresh, present_at, false, |_| {
+                        pacer.resolve(to_instant(now_ms), false, fresh, present_at, |_| {
                             false
                         });
                     surplus += u32::from(res.surplus);
@@ -654,10 +572,9 @@ mod tests {
     #[test]
     fn every_mode_immediately_recovers_from_encoder_overload() {
         use super::super::cadence::Cadence;
-        for (mode, game) in [("office", false), ("game", true), ("media", false)] {
+        for mode in ["office", "game", "media"] {
             let mut cadence = Cadence::new(60);
             let mut pacer = FramePacer::new(cadence.fps());
-            pacer.set_game(game);
             let start = Instant::now();
             let mut now = start;
             let mut next = 0u32;
@@ -669,7 +586,7 @@ mod tests {
                 while vsync(next + 1) <= now {
                     next += 1;
                 }
-                let frame = pacer.resolve(now, false, Some(next), Some(vsync(next)), false, |_| false);
+                let frame = pacer.resolve(now, false, Some(next), Some(vsync(next)), |_| false);
                 next += 1;
                 if frame.frame.is_some() {
                     cadence.sampled(now);
@@ -703,14 +620,14 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(
             pacer
-                .resolve(t0, false, Some(1u32), Some(t0), false, |_| false)
+                .resolve(t0, false, Some(1u32), Some(t0), |_| false)
                 .frame,
             Some(1)
         );
         let t1 = t0 + Duration::from_millis(5);
         assert_eq!(
             pacer
-                .resolve(t1, false, Some(2u32), Some(t1), false, |_| false)
+                .resolve(t1, false, Some(2u32), Some(t1), |_| false)
                 .frame,
             None
         );
@@ -741,218 +658,45 @@ mod tests {
     }
 
     #[test]
-    fn game_mode_suppresses_pointer_only_during_active_rendering_and_keeps_static_cursor_live() {
-        let base = Instant::now();
-        // 60 fps and 81 fps games with continuous 250 Hz mouse movement under a 120 fps cap
-        // must send at the game frame rate instead of climbing to 120 fps.
-        for game_hz in [60.0f64, 81.0f64] {
-            let mut pacer = FramePacer::<u32>::new(120);
-            pacer.set_game(true);
-            let secs = 10.0f64;
-            let game_step_ms = 1000.0 / game_hz;
-            let mouse_step_ms = 4.0; // 250 Hz pointer-only DXGI events
-            let mut next_game_ms = 0.0f64;
-            let mut next_mouse_ms = 1.0f64;
-            let mut encoded_real = 0u32;
-            let mut encoded_pointer = 0u32;
-            let mut seq = 0u32;
-
-            while next_game_ms.min(next_mouse_ms) < secs * 1000.0 {
-                let is_game = next_game_ms <= next_mouse_ms;
-                let t_ms = if is_game {
-                    let t = next_game_ms;
-                    next_game_ms += game_step_ms;
-                    t
-                } else {
-                    let t = next_mouse_ms;
-                    next_mouse_ms += mouse_step_ms;
-                    t
-                };
-                let now = base + Duration::from_secs_f64(t_ms / 1000.0);
-                seq += 1;
-                let res = pacer.resolve(
-                    now,
-                    false,
-                    Some(seq),
-                    is_game.then_some(now),
-                    !is_game,
-                    |_| false,
-                );
-                if res.frame.is_some() {
-                    if is_game {
-                        encoded_real += 1;
-                    } else {
-                        encoded_pointer += 1;
-                    }
-                }
-            }
-            let total_fps = f64::from(encoded_real + encoded_pointer) / secs;
-            assert_eq!(
-                encoded_pointer, 0,
-                "game_hz={game_hz}: expected 0 pointer-only encodes during active game"
-            );
-            assert!(
-                (total_fps - game_hz).abs() / game_hz < 0.02,
-                "game_hz={game_hz}: total_fps={total_fps:.2}"
-            );
-        }
-
-        // Once the screen stops updating (>33 ms since last real frame), pointer-only
-        // movement must emit promptly so menus/static scenes remain responsive.
-        let mut pacer = FramePacer::<u32>::new(120);
-        pacer.set_game(true);
-        let t0 = Instant::now();
-        assert_eq!(
-            pacer
-                .resolve(t0, false, Some(1), Some(t0), false, |_| false)
-                .frame,
-            Some(1)
-        );
-        // Mouse move 10 ms after real frame is suppressed.
-        let t_active = t0 + Duration::from_millis(10);
-        assert_eq!(
-            pacer
-                .resolve(t_active, false, Some(2), None, true, |_| false)
-                .frame,
-            None
-        );
-        // Mouse move 40 ms after last real frame (static picture) is emitted.
-        let t_static = t0 + Duration::from_millis(40);
-        assert_eq!(
-            pacer
-                .resolve(t_static, false, Some(3), None, true, |_| false)
-                .frame,
-            Some(3)
-        );
-
-        // In Office/Media mode (game = false), pointer-only updates are never suppressed.
-        pacer.set_game(false);
-        let t_office = t_static + Duration::from_millis(20);
-        assert_eq!(
-            pacer
-                .resolve(t_office, false, Some(4), Some(t_office), false, |_| false)
-                .frame,
-            Some(4)
-        );
-        let t_office_mouse = t_office + Duration::from_millis(10);
-        assert_eq!(
-            pacer
-                .resolve(t_office_mouse, false, Some(5), None, true, |_| false)
-                .frame,
-            Some(5)
-        );
+    fn interleaved_pointer_and_desktop_updates_use_one_cap_and_the_newest_state() {
+        let start = Instant::now();
+        let mut pacer = FramePacer::new(120);
+        let mut poll = |ms, frame| {
+            let now = start + Duration::from_millis(ms);
+            pacer.resolve(now, false, frame, Some(now), |_| false).frame
+        };
+        // (desktop sequence, pointer sequence). No grace period after a present.
+        assert_eq!(poll(0, Some((1, 0))), Some((1, 0)));
+        assert_eq!(poll(9, Some((1, 1))), Some((1, 1)));
+        assert_eq!(poll(10, Some((2, 1))), None);
+        assert_eq!(poll(12, Some((2, 2))), None);
+        assert_eq!(poll(17, None), Some((2, 2)));
+        assert_eq!(poll(18, Some((2, 3))), None);
+        assert_eq!(poll(26, Some((3, 3))), Some((3, 3)));
+        assert_eq!(poll(100, None), None);
     }
 
     #[test]
-    fn last_pointer_position_is_sent_once_after_the_picture_stops() {
-        let t0 = Instant::now();
-        let at = |ms| t0 + Duration::from_millis(ms);
-        let game = || {
-            let mut pacer = FramePacer::<u32>::new(120);
-            pacer.set_game(true);
-            let first = pacer.resolve(at(0), false, Some(1), Some(at(0)), false, |_| false);
-            assert_eq!(first.frame, Some(1));
-            for (ms, id) in [(10, 2), (20, 3)] {
-                let held = pacer.resolve(at(ms), false, Some(id), None, true, |_| false);
-                assert_eq!((held.frame, held.surplus), (None, false));
+    fn pointer_only_burst_is_bounded_and_releases_the_last_position() {
+        let start = Instant::now();
+        let mut pacer = FramePacer::new(120);
+        let mut delivered = vec![];
+        for ms in 0..=1010 {
+            let now = start + Duration::from_millis(ms);
+            let update = (ms < 1000).then_some(ms);
+            if let Some(id) = pacer.resolve(now, false, update, None, |_| false).frame {
+                delivered.push(id);
             }
-            pacer
-        };
-
-        // The pointer stops inside the window and the picture never changes
-        // again. Its last position goes out once, when the window ends.
-        let mut pacer = game();
-        assert_eq!(
-            pacer
-                .resolve(at(33), false, None, None, false, |_| false)
-                .frame,
-            None
-        );
-        let last = pacer.resolve(at(34), false, None, None, false, |_| false);
-        assert_eq!(
-            (last.frame, last.waited, last.surplus),
-            (Some(3), true, false)
-        );
-        for step in 0..100 {
-            let idle = pacer.resolve(at(42 + step * 8), false, None, None, false, |_| false);
-            assert_eq!(idle.frame, None);
         }
-
-        // A new game frame inside the window already shows that position.
-        let mut pacer = game();
-        let next = pacer.resolve(at(25), false, Some(4), Some(at(25)), false, |_| false);
-        assert_eq!(next.frame, Some(4));
-        for step in 0..100 {
-            let idle = pacer.resolve(at(33 + step * 8), false, None, None, false, |_| false);
-            assert_eq!(idle.frame, None);
-        }
-
-        // So does a pointer move after the window, and a forced repair.
-        let mut pacer = game();
-        let moved = pacer.resolve(at(40), false, Some(5), None, true, |_| false);
-        assert_eq!(moved.frame, Some(5));
-        assert_eq!(
-            pacer
-                .resolve(at(80), false, None, None, false, |_| false)
-                .frame,
-            None
-        );
-        let mut pacer = game();
-        let repair = pacer.resolve(at(22), true, None, None, false, |_| false);
-        assert_eq!(repair.frame, Some(3));
-        assert_eq!(
-            pacer
-                .resolve(at(80), false, None, None, false, |_| false)
-                .frame,
-            None
-        );
-
-        // A masked or changed desktop discards it.
-        let mut pacer = game();
-        pacer.clear_waiting();
-        assert_eq!(
-            pacer
-                .resolve(at(40), false, None, None, false, |_| false)
-                .frame,
-            None
-        );
-
-        // At a target slower than the window it waits for its slot, unlike a
-        // desktop update, and is still sent once.
-        let mut pacer = FramePacer::<u32>::new(15);
-        pacer.set_game(true);
-        assert!(pacer
-            .resolve(at(0), false, Some(1), Some(at(0)), false, |_| false)
-            .frame
-            .is_some());
-        assert_eq!(
-            pacer
-                .resolve(at(20), false, Some(2), None, true, |_| false)
-                .frame,
-            None
-        );
-        let parked = pacer.resolve(at(40), false, None, None, false, |_| false);
-        assert_eq!((parked.frame, parked.surplus), (None, false));
-        assert!(pacer.has_waiting());
-        assert_eq!(
-            pacer
-                .resolve(at(67), false, None, None, false, |_| false)
-                .frame,
-            Some(2)
-        );
-        assert_eq!(
-            pacer
-                .resolve(at(200), false, None, None, false, |_| false)
-                .frame,
-            None
-        );
+        assert!((120..=121).contains(&delivered.len()));
+        assert_eq!(delivered.last(), Some(&999));
     }
 
     #[test]
     fn static_screen_emits_no_duplicates_and_resumes_immediately() {
         let mut pacer = FramePacer::new(120);
         let t0 = Instant::now();
-        let first = pacer.resolve(t0, false, Some(1u32), Some(t0), false, |_| false);
+        let first = pacer.resolve(t0, false, Some(1u32), Some(t0), |_| false);
         assert_eq!(first.frame, Some(1));
         assert!(!pacer.has_waiting());
 
@@ -960,14 +704,14 @@ mod tests {
         for step in 1..=200 {
             let now = t0 + Duration::from_millis(step * 25);
             assert_eq!(pacer.next_acquire_timeout_ms(now, false, 120, true), 8);
-            let idle = pacer.resolve(now, false, None, None, false, |_| false);
+            let idle = pacer.resolve(now, false, None, None, |_| false);
             assert_eq!(idle.frame, None);
             assert!(!idle.waited);
         }
 
         // First motion frame after silence is accepted immediately.
         let resume = t0 + Duration::from_secs(5) + Duration::from_millis(7);
-        let next = pacer.resolve(resume, false, Some(2u32), Some(resume), false, |_| false);
+        let next = pacer.resolve(resume, false, Some(2u32), Some(resume), |_| false);
         assert_eq!(next.frame, Some(2));
         assert!(!next.surplus);
     }
@@ -978,14 +722,14 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(
             pacer
-                .resolve(t0, false, Some(1u32), Some(t0), false, |_| false)
+                .resolve(t0, false, Some(1u32), Some(t0), |_| false)
                 .frame,
             Some(1)
         );
 
         // Early frame at +5 ms is parked.
         let t1 = t0 + Duration::from_millis(5);
-        let parked = pacer.resolve(t1, false, Some(2u32), Some(t1), false, |_| false);
+        let parked = pacer.resolve(t1, false, Some(2u32), Some(t1), |_| false);
         assert_eq!(parked.frame, None);
         assert!(parked.surplus);
         assert!(!parked.overwritten);
@@ -994,7 +738,7 @@ mod tests {
 
         // A second surplus frame before due legitimately reports overwritten = true.
         let t1b = t0 + Duration::from_millis(8);
-        let replaced = pacer.resolve(t1b, false, Some(20u32), Some(t1b), false, |_| false);
+        let replaced = pacer.resolve(t1b, false, Some(20u32), Some(t1b), |_| false);
         assert_eq!(replaced.frame, None);
         assert!(replaced.surplus);
         assert!(replaced.overwritten);
@@ -1010,7 +754,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             |_| false,
         );
         assert_eq!(after_clear.frame, None);
@@ -1020,26 +763,26 @@ mod tests {
         let t2 = t0 + Duration::from_millis(20);
         assert_eq!(
             pacer
-                .resolve(t2, false, Some(3u32), Some(t2), false, |_| false)
+                .resolve(t2, false, Some(3u32), Some(t2), |_| false)
                 .frame,
             Some(3)
         );
         let t3 = t2 + Duration::from_millis(6);
         assert_eq!(
             pacer
-                .resolve(t3, false, Some(4u32), Some(t3), false, |_| false)
+                .resolve(t3, false, Some(4u32), Some(t3), |_| false)
                 .frame,
             None
         );
         let due = t2 + Duration::from_millis(17);
-        let emitted = pacer.resolve(due, false, None, None, false, |_| false);
+        let emitted = pacer.resolve(due, false, None, None, |_| false);
         assert_eq!(emitted.frame, Some(4));
         assert!(emitted.waited);
 
         let t4 = due + Duration::from_millis(5);
         assert_eq!(
             pacer
-                .resolve(t4, false, Some(5u32), Some(t4), false, |_| false)
+                .resolve(t4, false, Some(5u32), Some(t4), |_| false)
                 .frame,
             None
         );
@@ -1049,7 +792,6 @@ mod tests {
             false,
             Some(6u32),
             Some(due2 - Duration::from_millis(1)),
-            false,
             |_| false,
         );
         assert_eq!(fresher.frame, Some(6));
@@ -1063,7 +805,7 @@ mod tests {
         let t = Instant::now();
         let ms = Duration::from_millis;
         let resolve = |p: &mut FramePacer<u32>, dt, image, immediate| {
-            p.resolve(t + ms(dt), immediate, image, None, false, |_| false).frame
+            p.resolve(t + ms(dt), immediate, image, None, |_| false).frame
         };
         assert_eq!(resolve(&mut p, 0, Some(1), false), Some(1));
         p.pressure_skip();
@@ -1086,21 +828,21 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(
             pacer
-                .resolve(t0, false, Some(1u32), Some(t0), false, |_| false)
+                .resolve(t0, false, Some(1u32), Some(t0), |_| false)
                 .frame,
             Some(1)
         );
         let t1 = t0 + Duration::from_millis(5);
         assert_eq!(
             pacer
-                .resolve(t1, false, Some(2u32), Some(t1), false, |_| false)
+                .resolve(t1, false, Some(2u32), Some(t1), |_| false)
                 .frame,
             None
         );
         assert!(pacer.has_waiting());
 
         let repair_t = t0 + Duration::from_millis(7);
-        let repaired = pacer.resolve(repair_t, true, None, None, false, |_| false);
+        let repaired = pacer.resolve(repair_t, true, None, None, |_| false);
         assert_eq!(repaired.frame, Some(2));
         assert!(!pacer.has_waiting());
         assert_eq!(
@@ -1110,7 +852,6 @@ mod tests {
                     false,
                     None,
                     None,
-                    false,
                     |_| false
                 )
                 .frame,

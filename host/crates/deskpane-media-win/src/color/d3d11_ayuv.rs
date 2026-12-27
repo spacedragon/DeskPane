@@ -53,7 +53,14 @@ float3 composite(uint2 coord) {
         int2 rel = int2(coord) - cursor_pos;
         if (rel.x >= 0 && rel.y >= 0 && rel.x < int(cursor_size.x) && rel.y < int(cursor_size.y)) {
             float4 cur = cursor_bgra.Load(int3(rel, 0));
-            rgb = lerp(rgb, cur.rgb, cur.a);
+            if (cursor_enabled == 2) {
+                // DXGI masked color selects replacement or byte-wise XOR.
+                uint3 background = uint3(round(rgb * 255.0));
+                uint3 mask = uint3(round(cur.rgb * 255.0));
+                rgb = cur.a == 0 ? cur.rgb : float3(background ^ mask) / 255.0;
+            } else {
+                rgb = lerp(rgb, cur.rgb, cur.a);
+            }
         }
     }
 
@@ -240,7 +247,7 @@ impl D3d11AyuvConverter {
                     self.cursor_shape_id = overlay.shape_id;
                     self.cursor_dims = (overlay.width, overlay.height);
                 }
-                cursor_enabled = 1;
+                cursor_enabled = if overlay.masked { 2 } else { 1 };
                 cur_pos = [overlay.x, overlay.y];
                 cur_size = [overlay.width, overlay.height];
             }
