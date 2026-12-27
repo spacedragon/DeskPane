@@ -270,7 +270,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unused_keys_and_abandoned_sessions_expire() {
-        let host = host();
+        let host = Arc::new(host());
         let late = host.runtime.offer_session().await.unwrap();
         tokio::time::advance(CODE_TTL).await;
         assert_eq!(host.runtime.temporary.lock().unwrap().remaining_secs(), 0);
@@ -278,14 +278,23 @@ mod tests {
 
         let secret = host.runtime.offer_session().await.unwrap();
         let hello = host.redeem("iroh:a", &secret).await.unwrap();
+        // The state refresh waits for a real disk thread. A blocking task
+        // keeps Tokio from advancing the expiry timer during that wait.
+        let accepts = || async {
+            let host = host.clone();
+            let hello = hello.clone();
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(host.accepts(&hello))
+            }).await.unwrap()
+        };
         *host.runtime.active_session_client_id.lock().await = Some("iroh:a".into());
         tokio::time::sleep(RECONNECT * 3).await;
-        assert!(host.accepts(&hello).await, "a session in use has no time limit");
+        assert!(accepts().await, "a session in use has no time limit");
         *host.runtime.active_session_client_id.lock().await = None;
         tokio::time::sleep(RECONNECT - Duration::from_secs(5)).await;
-        assert!(host.accepts(&hello).await, "it can reconnect for a while");
+        assert!(accepts().await, "it can reconnect for a while");
         tokio::time::sleep(Duration::from_secs(10)).await;
-        assert!(!host.accepts(&hello).await);
+        assert!(!accepts().await);
     }
 
     #[tokio::test]
