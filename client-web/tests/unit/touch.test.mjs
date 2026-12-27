@@ -183,16 +183,19 @@ function controlled(direct) {
   const sent = [];
   let timer = null;
   let zoomed = 0;
+  let panned = 0;
   const input = new Input((type, p) => {
+    if (p.event?.kind === 'mouse_wheel') sent.push('wheel');
     if (p.event?.kind === 'mouse_button') sent.push(`${p.event.pressed ? '+' : '-'}${p.event.button}`);
   });
   const touch = new Touch({
-    moveBy() {}, moveTo() {}, scroll() {}, pan() {}, zoom() { zoomed++; },
+    moveBy() {}, moveTo() {}, pan() { panned++; }, zoom() { zoomed++; },
+    scroll: (dx, dy) => input.wheel(dx, dy),
     press: (button) => input.button(button, true),
     lift: (button) => input.button(button, false),
     click: (button) => { input.button(button, true); input.button(button, false); },
   }, { direct, turn: () => input.turn, later: (f) => (timer = f), cancel: () => { timer = null; } });
-  return { input, touch, hold: () => timer?.(), log: () => sent.splice(0), zoomed: () => zoomed };
+  return { input, touch, hold: () => timer?.(), log: () => sent.splice(0), zoomed: () => zoomed, panned: () => panned };
 }
 
 test('a touch from before control changed presses nothing afterwards', () => {
@@ -262,23 +265,45 @@ test('a pinch of one report still zooms once a finger lifts', () => {
   }
 });
 
-test('a short scroll stays one, also if only the lift tells of the second finger', () => {
+test('a short scroll stays one, whichever finger lifts first', () => {
   for (const [a, b] of [[1, 2], [2, 1]]) {
     const { touch, log } = start();
     const y = (id) => (id === 1 ? 100 : 200);
     const begin = () => { touch.down(1, 100, 100, 0); touch.down(2, 100, 200, 5); };
+    const lift = (...ids) => ids.forEach((id) => touch.up(id, 100, 100, y(id) + 20));
+    for (const [name, moves, lifts] of [
+      ['both reported', [a, b], [a, b]],
+      ['only the first reported, the other lifts first', [a], [b, a]],
+      ['only the first reported and lifts first', [a], [a, b]],
+      ['only the lifts tell', [], [a, b]],
+    ]) {
+      begin();
+      for (const id of moves) touch.move(id, 100, y(id) + 20);
+      lift(...lifts);
+      assert.deepEqual(log(), ['scroll 0 20'], name);
+    }
+    // The second finger reports only after the first has left.
     begin();
     touch.move(a, 100, y(a) + 20);
+    touch.up(a, 100, 100, y(a) + 20);
     touch.move(b, 100, y(b) + 20);
-    touch.up(a, 100, 100, y(a) + 20);
-    touch.up(b, 100, 100, y(b) + 20);
-    assert.deepEqual(log(), ['scroll 0 20']);
-    begin();
-    touch.move(a, 100, y(a) + 20);
-    touch.up(b, 100, 100, y(b) + 20);
-    touch.up(a, 100, 100, y(a) + 20);
-    assert.deepEqual(log(), ['scroll 0 20']);
+    touch.move(b, 100, y(b) + 60);
+    touch.up(b, 200, 100, y(b) + 60);
+    assert.deepEqual(log(), ['scroll 0 20'], 'one finger alone does not scroll on');
   }
+});
+
+test('a finger that lands decides what the one that left had begun', () => {
+  const { touch, log } = start();
+  touch.down(1, 100, 100, 0);
+  touch.down(2, 200, 100, 5);
+  touch.move(2, 250, 100);
+  touch.up(2, 50, 250, 100);
+  touch.down(3, 200, 100, 80);
+  assert.deepEqual(log(), ['zoom 1.5 175 100', 'pan 25 0']);
+  touch.move(3, 200, 130);
+  touch.move(1, 100, 130);
+  assert.deepEqual(log(), ['scroll 0 30'], 'a gesture of its own');
 });
 
 test('a tap from before control changed does not turn the next touch into a drag', () => {
@@ -301,4 +326,46 @@ test('a tap from before control changed does not turn the next touch into a drag
     touch.up(1, 1300);
     assert.deepEqual(log(), ['+left', '-left', '+left', '-left'], 'tap and drag in one turn');
   }
+});
+
+test('two fingers from before control changed do not scroll afterwards', () => {
+  for (const direct of [true, false]) {
+    for (const before of [null, 7]) {
+      for (const [name, paused, resumed] of [
+        ['only lifts after it', [20], []], ['begins after it', [], [20, 40]], ['goes on after it', [20, 40], [60, 80]],
+      ]) {
+        const { input, touch, log } = controlled(direct);
+        input.allow(before);
+        const to = (way) => { touch.move(1, 100, 100 + way); touch.move(2, 100, 200 + way); };
+        touch.down(1, 100, 100, 0);
+        touch.down(2, 100, 200, 5);
+        input.allow(null);
+        if (name === 'only lifts after it') touch.move(1, 100, 120);
+        else paused.forEach(to);
+        input.allow(7);
+        resumed.forEach(to);
+        const end = 100 + ([...paused, ...resumed].at(-1));
+        touch.up(1, 100, 100, end);
+        touch.up(2, 110, 100, end + 100);
+        assert.deepEqual(log(), [], `${name}, direct ${direct}, before ${before}`);
+        touch.down(1, 100, 100, 1000);
+        touch.down(2, 100, 200, 1005);
+        to(20);
+        touch.up(1, 1100, 100, 120);
+        touch.up(2, 1110, 100, 220);
+        assert.deepEqual(log(), ['wheel'], 'a new gesture scrolls');
+      }
+    }
+  }
+});
+
+test('a pinch that began while paused still zooms and pans after it', () => {
+  const { input, touch, log, zoomed, panned } = controlled(true);
+  touch.down(1, 100, 100, 0);
+  touch.down(2, 200, 100, 5);
+  touch.move(2, 250, 100);
+  input.allow(7);
+  touch.up(1, 100, 100, 100);
+  touch.up(2, 110, 250, 100);
+  assert.deepEqual([zoomed(), panned(), log()], [1, 1, []]);
 });

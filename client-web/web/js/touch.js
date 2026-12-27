@@ -25,6 +25,8 @@ export class Touch {
   #dragging = false;
   #held = null;
   #pair = null;
+  /** Where the first of two fingers left, while the other may still tell what they did. */
+  #gone = null;
   #tap = null;
   #turn = 0;
 
@@ -35,6 +37,8 @@ export class Touch {
 
   /** `inside` tells whether the finger is on the picture. */
   down(id, x, y, t, inside = true) {
+    // The finger that stayed was at rest.
+    if (this.#gone) this.#last([...this.#points.keys()][0]);
     this.#points.set(id, { x, y, x0: x, y0: y });
     this.#most = Math.max(this.#most, this.#points.size);
     if (this.#points.size === 1) {
@@ -64,7 +68,7 @@ export class Touch {
   }
 
   #shape() {
-    const points = [...this.#points.values()];
+    const points = [...this.#points.values(), ...(this.#gone ? [this.#gone] : [])];
     return { ...mid(points), span: span(points) };
   }
 
@@ -111,9 +115,17 @@ export class Touch {
       if (!this.#aimed) return;
       if (this.direct) this.act.moveTo(x, y);
       else this.act.moveBy(dx, dy);
+    } else if (this.#gone) {
+      this.#last(id);
     } else if (this.#pair) {
       this.#two(id);
     }
+  }
+
+  /** The last report about two fingers. */
+  #last(id) {
+    this.#two(id);
+    this.#pair = this.#gone = null;
   }
 
   #two(id) {
@@ -134,7 +146,7 @@ export class Touch {
     if (was.kind === 'zoom') {
       this.act.zoom(now.span / (was.span || 1), now.x, now.y);
       this.act.pan(now.x - was.x, now.y - was.y);
-    } else {
+    } else if (this.#current) {
       this.act.scroll(now.x - was.x, now.y - was.y);
     }
     this.#pair = { ...now, kind: was.kind };
@@ -144,13 +156,8 @@ export class Touch {
   up(id, t, x, y) {
     const point = this.#points.get(id);
     if (!point) return;
-    // Fingers may leave before both have reported. This is the last report.
-    if (this.#moved && this.#pair && !this.#pair.kind) {
-      Object.assign(point, { x: x ?? point.x, y: y ?? point.y });
-      this.#two(id);
-    }
+    this.#part(id, point, x ?? point.x, y ?? point.y);
     this.#points.delete(id);
-    this.#pair = null;
     if (this.#points.size) return;
     this.#stopHold();
     this.#endDrag();
@@ -164,11 +171,30 @@ export class Touch {
     }
   }
 
+  /** One of two fingers leaves, perhaps before both have reported. */
+  #part(id, point, x, y) {
+    if (!this.#pair || this.#pair.kind) {
+      this.#pair = null;
+      return;
+    }
+    if (Math.hypot(x - point.x0, y - point.y0) >= SLOP) this.#moved = true;
+    if (!this.#moved) {
+      this.#pair = null;
+      return;
+    }
+    [point.x, point.y] = [x, y];
+    if (this.#gone) return this.#last(id);
+    // Its own second report would not show that the other finger was at rest.
+    if (this.#pair.last !== id) this.#two(id);
+    if (!this.#pair.kind && this.#pair.last === id) this.#gone = point;
+    else this.#pair = null;
+  }
+
   /** The system took the touches over, or control ended. */
   reset() {
     this.#stopHold();
     this.#points.clear();
-    this.#pair = null;
+    this.#pair = this.#gone = null;
     this.#tap = null;
     this.#endDrag();
   }
