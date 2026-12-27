@@ -710,6 +710,7 @@ fn run_windows_display_pipeline<F>(
                                     resolution = scale::Resolution::new(config.adaptive_encoding, width, height);
                                     converter = next_conv;
                                     encoder = next_enc;
+                                    output.pending.clear();
                                     codec = encoder.codec();
                                     tier = encoder.tier();
                                     (native, ceiling) = rates_for(codec, tier, fps);
@@ -919,6 +920,7 @@ fn run_windows_display_pipeline<F>(
                                 Ok((next_converter, next_encoder)) => {
                                     converter = next_converter;
                                     encoder = next_encoder;
+                                    output.pending.clear();
                                     resolution.applied(now, target);
                                     restored = !half;
                                     intel_change = quality::IntelRateChange::default();
@@ -982,6 +984,7 @@ fn run_windows_display_pipeline<F>(
                             };
                             if let Some(next) = next {
                                 encoder = next;
+                                output.pending.clear();
                                 key.replacing(created.elapsed());
                             }
                         }
@@ -1058,7 +1061,6 @@ fn run_windows_display_pipeline<F>(
                     if skip {
                         refresh |= !idle;
                     } else if let Some((_, ts)) = &sample {
-                        output.submitted(*ts);
                         if refine {
                             still.refining(*ts);
                         } else if !idle || restored || (refresh && reuse_latest) {
@@ -1068,13 +1070,15 @@ fn run_windows_display_pipeline<F>(
                         picture.encoded();
                     }
                     acquire.ordinary = Some(capture.ordinary() && picture.clear(masked));
-                    let frames = match sample {
+                    let mut frames = match sample {
                         Some(_) if skip => encoder.drain_ready().map_err(|e| {
                             runtime_failure = Some(policy::classify_runtime_error(tier, codec, &e));
                             e.to_string()
                         })?,
                         Some((tex, ts)) => encoder
-                            .encode_nv12(&tex, ts, force)
+                            .encode_nv12(&tex, output.submit(
+                                crate::capture::dxgi::qpc_us(), ts, capture.generation(),
+                            )?, force)
                             .map_err(|e| {
                                 runtime_failure = Some(policy::classify_runtime_error(tier, codec, &e));
                                 e.to_string()
@@ -1085,6 +1089,15 @@ fn run_windows_display_pipeline<F>(
                         })?,
                     };
                     let encode_us = encode.elapsed().as_micros() as u64;
+                    // Restore delivery time only for an exact match. Never
+                    // let an old IDR confirm the replacement or clear stalls.
+                    frames.retain_mut(|frame| {
+                        let Some(ts) = output.restore(frame.capture_ts_us, frame.is_idr) else {
+                            return false;
+                        };
+                        frame.capture_ts_us = ts;
+                        true
+                    });
                     if let Some(frame) = frames.first() {
                         tracing::trace!(target: "video_timing", stream_id = config.stream_id,
                             capture_ts_us = frame.capture_ts_us, mono_us = monotonic_us(),
@@ -1133,9 +1146,6 @@ fn run_windows_display_pipeline<F>(
                     for encoded in frames {
                         if !capture.generation().current() {
                             break;
-                        }
-                        if !output.accepts(encoded.capture_ts_us) {
-                            continue;
                         }
                         // A replacement must independently seed the decoder.
                         if !conversion.accept_output(active_chroma, encoded.is_idr)
@@ -1252,39 +1262,54 @@ fn run_windows_display_pipeline<F>(
     }
 }
 
-// Delayed encoder outputs carry the QPC timestamp of their original input.
-// A newly valid generation must never adopt an older encoder's queued IDR.
+// Use the codec's sample-time field as a unique submission ID, in real
+// microseconds to preserve codec timing. Capture times need not be ordered
+// or unique and are restored before any output leaves the codec boundary.
 #[cfg(any(windows, test))]
 #[derive(Default)]
-enum OutputFence {
-    #[default]
-    Initial,
-    Missing,
-    Recovered(u64),
+struct OutputFence {
+    last_id: u64,
+    pending: std::collections::VecDeque<(u64, u64, CaptureGeneration)>,
+    missing: bool,
+    needs_idr: bool,
 }
 
 #[cfg(any(windows, test))]
 impl OutputFence {
     fn missing(&mut self) {
-        *self = Self::Missing;
+        self.pending.clear();
+        self.missing = true;
+        self.needs_idr = true;
     }
 
     fn waiting(&self) -> bool {
-        matches!(self, Self::Missing)
+        self.missing
     }
 
-    fn submitted(&mut self, timestamp: u64) {
-        if self.waiting() {
-            *self = Self::Recovered(timestamp);
+    fn submit(&mut self, now_us: u64, captured: u64, generation: &CaptureGeneration) -> Result<u64, String> {
+        // Keep about a half-second of delayed samples at the maximum
+        // frame rate. A wedged codec must not grow the ledger indefinitely.
+        if self.pending.len() >= 256 {
+            return Err("unmatched video encoder submissions".into());
         }
+        self.last_id = now_us.max(self.last_id + 1);
+        self.pending.push_back((self.last_id, captured, generation.clone()));
+        self.missing = false;
+        Ok(self.last_id)
     }
 
-    fn accepts(&self, timestamp: u64) -> bool {
-        match self {
-            Self::Initial => true,
-            Self::Missing => false,
-            Self::Recovered(first) => timestamp >= *first,
+    fn restore(&mut self, id: u64, idr: bool) -> Option<u64> {
+        let index = self.pending.iter().position(|entry| entry.0 == id)?;
+        let (_, captured, generation) = self.pending.remove(index)?;
+        if !generation.current() || (self.needs_idr && !idr) {
+            return None;
         }
+        if self.needs_idr {
+            // An earlier submission cannot depend on this new key.
+            self.pending.retain(|entry| entry.0 > id);
+        }
+        self.needs_idr = false;
+        Some(captured)
     }
 }
 
@@ -1508,15 +1533,31 @@ fn missing_surface_fences_delayed_outputs_until_the_new_input() {
     key.missing_surface();
     assert!(!key.first_timeout(std::time::Duration::from_secs(30), false));
     let mut output = OutputFence::default();
-    assert!(output.accepts(10));
+    let old = CaptureGeneration::default();
+    let current = CaptureGeneration::default();
+    let early = output.submit(1, 900, &old).unwrap();
+    let late = output.submit(2, 900, &old).unwrap();
+    old.retire();
+    assert_eq!(output.restore(early, true), None);
     output.missing();
-    assert!(!output.accepts(10));
-    output.submitted(20);
-    output.submitted(30);
-    assert!(!output.accepts(10));
-    assert!(output.accepts(20));
+    assert!(output.waiting());
+    let delta = output.submit(2, 900, &current).unwrap();
+    let pre_key = output.submit(2, 950, &current).unwrap();
+    let key = output.submit(2, 30, &current).unwrap();
+    let next = output.submit(2, 12, &current).unwrap();
+    assert_ne!(delta, late);
+    assert_eq!(output.restore(late, true), None);
+    assert_eq!(output.restore(delta, false), None);
+    assert_eq!(output.restore(key, true), Some(30));
+    assert_eq!(output.restore(pre_key, false), None);
+    assert_eq!(output.restore(key, true), None);
+    assert_eq!(output.restore(next, false), Some(12));
+    let delayed = output.submit(4, 50, &current).unwrap();
+    let newer = output.submit(5, 20, &current).unwrap();
+    assert_eq!(output.restore(newer, false), Some(20));
+    assert_eq!(output.restore(delayed, true), Some(50));
     output.missing();
-    assert!(!output.accepts(30));
+    assert_eq!(output.restore(newer, true), None);
 }
 
 #[test]

@@ -109,12 +109,17 @@ pub(super) fn duplication_lost(error: &CaptureError) -> bool {
 }
 
 #[derive(Default)]
+struct Slot {
+    update: Option<Result<Update, CaptureError>>,
+    deadline: Option<Instant>,
+}
+
+#[derive(Default)]
 struct Mailbox {
-    pending: Mutex<Option<Result<Update, CaptureError>>>,
+    pending: Mutex<Slot>,
     ready: Condvar,
     stop: AtomicBool,
     invalid: OnceLock<Invalidation>,
-    waiting: AtomicBool,
 }
 
 impl Mailbox {
@@ -130,29 +135,55 @@ impl Mailbox {
 
     fn publish(&self, mut update: Result<Update, CaptureError>) {
         let mut pending = self.pending.lock().unwrap();
-        if let (Ok(new), Some(Ok(old))) = (&mut update, pending.take()) {
+        if let (Ok(new), Some(Ok(old))) = (&mut update, pending.update.take()) {
             new.replace(old);
         }
-        *pending = Some(update);
-        self.waiting.store(false, Ordering::Release);
+        pending.update = Some(update);
+        pending.deadline = None;
         self.ready.notify_one();
     }
 
     fn take(&self, ms: u32) -> Result<Update, CaptureError> {
         let mut pending = self.pending.lock().unwrap();
-        if ms != 0 && pending.is_none() {
-            self.waiting.store(true, Ordering::Release);
+        if ms != 0 && pending.update.is_none() {
+            let budget = Duration::from_millis(ms.into());
+            pending.deadline = Some(Instant::now() + budget);
             pending = self
                 .ready
-                .wait_timeout_while(pending, Duration::from_millis(ms.into()), |slot| {
-                    slot.is_none() && self.invalid.get().is_none()
+                .wait_timeout_while(pending, budget, |slot| {
+                    slot.update.is_none() && self.invalid.get().is_none()
                 })
                 .unwrap()
                 .0;
-            self.waiting.store(false, Ordering::Release);
+            pending.deadline = None;
         }
-        pending.take().unwrap_or_else(|| Ok(Update::idle()))
+        pending.update.take().unwrap_or_else(|| Ok(Update::idle()))
     }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending.lock().unwrap().deadline
+    }
+
+    fn stopped_error(&self) -> CaptureError {
+        // A terminal publish can race the consumer between take and
+        // is_finished. The recorded terminal reason survives thread exit.
+        match self.invalid.get() {
+            Some(Invalidation::DuplicationLost) => {
+                CaptureError::AccessLost("DXGI_ERROR_ACCESS_LOST".into())
+            }
+            _ => CaptureError::AccessLost("capture worker stopped".into()),
+        }
+    }
+}
+
+// Leave a millisecond for driver return and scheduling. DXGI waits are
+// integral milliseconds and cannot be cancelled once in progress.
+fn driver_wait(deadline: Option<Instant>, now: Instant) -> u32 {
+    let remaining = deadline.map_or(Duration::ZERO, |end| end.saturating_duration_since(now));
+    if remaining <= Duration::from_millis(2) {
+        return 0;
+    }
+    (remaining.as_millis() - 1).min(8) as u32
 }
 
 struct Source {
@@ -171,7 +202,7 @@ impl Drop for Source {
 }
 
 impl Source {
-    fn poll(&mut self, ms: u32) -> Result<Update, CaptureError> {
+    fn poll(&mut self, timeout: impl FnOnce() -> u32) -> Result<Update, CaptureError> {
         let capture = &mut self.dxgi;
         let control = self.control.as_deref();
         capture.foreground = control.and_then(RecoveryControl::foreground);
@@ -179,7 +210,7 @@ impl Source {
             .filter(|_| capture.ordinary() && !self.masked)
             .and_then(|c| c.preview.begin());
         let fresh = capture
-            .acquire_frame(ms)
+            .acquire_frame(timeout())
             .inspect_err(|_| self.generation.retire())?;
         let sample = capture.sample;
         if sample.protected && !self.masked {
@@ -225,7 +256,8 @@ impl Source {
             // asleep. During conversion/encode, wait outside the driver.
             // Do not immediately poll again after publishing an update. Ask
             // for at most a quarter of a frame interval between busy polls.
-            if !first && !mailbox.waiting.load(Ordering::Acquire) {
+            let deadline = mailbox.deadline();
+            if !first && driver_wait(deadline, Instant::now()) == 0 {
                 let fps = self
                     .control
                     .as_ref()
@@ -233,6 +265,11 @@ impl Source {
                     .filter(|fps| *fps != 0)
                     .unwrap_or(self.initial_fps);
                 let idle = Duration::from_micros((250_000 / fps.max(1)).min(2_000).into());
+                let idle = if deadline.is_some() {
+                    idle.min(Duration::from_micros(500))
+                } else {
+                    idle
+                };
                 if timer.is_high_resolution() {
                     timer.sleep_for(idle);
                 } else {
@@ -240,8 +277,8 @@ impl Source {
                 }
             }
             first = false;
-            let waiting = mailbox.waiting.load(Ordering::Acquire);
-            let update = self.poll(if waiting { 8 } else { 0 });
+            // Never reuse a budget observed before a sleep or a previous poll.
+            let update = self.poll(|| driver_wait(mailbox.deadline(), Instant::now()));
             if mailbox.stop.load(Ordering::Acquire) {
                 break;
             }
@@ -408,12 +445,12 @@ impl Capture {
             Driver::Worker(mailbox, worker) => {
                 let update = mailbox.take(ms)?;
                 if !update.sample.protected && worker.as_ref().is_some_and(|w| w.is_finished()) {
-                    return Err(CaptureError::AccessLost("capture worker stopped".into()));
+                    return Err(mailbox.stopped_error());
                 }
                 update
             }
             Driver::Inline(source) => {
-                let update = source.poll(ms)?;
+                let update = source.poll(|| ms)?;
                 if !update.sample.wait_timeout {
                     source.masked = update.sample.protected;
                 }
@@ -546,6 +583,43 @@ mod tests {
     }
 
     #[test]
+    fn loss_between_take_and_worker_exit_keeps_only_verified_input() {
+        let mailbox = Mailbox::default();
+        mailbox.publish(Ok(update(1)));
+        let _taken = mailbox.take(0).unwrap();
+        let lost = CaptureError::AccessLost("DXGI_ERROR_ACCESS_LOST".into());
+        mailbox.invalidate(Some(&lost));
+        mailbox.publish(Err(lost));
+        mailbox.invalidate(None);
+        let error = mailbox.stopped_error();
+        assert!(duplication_lost(&error));
+        let reason = mailbox.invalid.get().copied();
+        assert!(can_keep_input(reason, Ok(7), 7));
+        assert!(!can_keep_input(reason, Ok(8), 7));
+        assert!(!can_keep_input(reason, Err("unknown".into()), 7));
+        assert!(!duplication_lost(&Mailbox::default().stopped_error()));
+    }
+
+    #[test]
+    fn a_poll_that_outlives_its_consumer_cannot_renew_the_driver_budget() {
+        let now = Instant::now();
+        let deadline = Some(now + Duration::from_millis(8));
+        assert_eq!(driver_wait(None, now), 0);
+        assert_eq!(driver_wait(deadline, now), 7);
+        assert_eq!(driver_wait(deadline, now + Duration::from_millis(6)), 0);
+        assert_eq!(driver_wait(deadline, now + Duration::from_millis(9)), 0);
+        assert_eq!(driver_wait(Some(now + Duration::from_millis(2)), now), 0);
+        assert_eq!(driver_wait(Some(now + Duration::from_millis(33)), now), 8);
+        let mailbox = Mailbox::default();
+        // The driver returns after the consumer has already timed out.
+        assert!(mailbox.take(2).unwrap().sample.wait_timeout);
+        assert!(mailbox.deadline().is_none());
+        mailbox.publish(Ok(update(3)));
+        assert_eq!(driver_wait(mailbox.deadline(), Instant::now()), 0);
+        assert_eq!(mailbox.take(0).unwrap().sample.fps, 3);
+    }
+
+    #[test]
     fn slow_consumer_sees_only_the_latest_poll_and_all_present_counts() {
         let mailbox = Mailbox::default();
         for n in 1..=100 {
@@ -566,12 +640,12 @@ mod tests {
         let waiter = mailbox.clone();
         let worker = thread::spawn(move || waiter.take(5000).unwrap().sample);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !mailbox.waiting.load(Ordering::Acquire) {
+        while mailbox.deadline().is_none() {
             assert!(Instant::now() < deadline, "consumer did not enter wait");
             thread::yield_now();
         }
         mailbox.publish(Ok(update(2)));
-        assert!(!mailbox.waiting.load(Ordering::Acquire));
+        assert!(mailbox.deadline().is_none());
         assert_eq!(worker.join().unwrap().source_updates, Some(2));
     }
 
@@ -580,11 +654,11 @@ mod tests {
         let mailbox = Mailbox::default();
         mailbox.publish(Ok(update(1)));
         assert_eq!(mailbox.take(8).unwrap().sample.fps, 1);
-        assert!(!mailbox.waiting.load(Ordering::Acquire));
+        assert!(mailbox.deadline().is_none());
         assert!(mailbox.take(0).unwrap().sample.wait_timeout);
-        assert!(!mailbox.waiting.load(Ordering::Acquire));
+        assert!(mailbox.deadline().is_none());
         assert!(mailbox.take(1).unwrap().sample.wait_timeout);
-        assert!(!mailbox.waiting.load(Ordering::Acquire));
+        assert!(mailbox.deadline().is_none());
     }
 
     #[test]
