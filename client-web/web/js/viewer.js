@@ -349,7 +349,7 @@ export class Viewer {
       scroll: (dx, dy) => input.wheel(...this.wheel.add({ deltaX: -dx * 2, deltaY: -dy * 2, deltaMode: 0 })),
       zoom: (factor, x, y) => view.zoomBy(factor, x, y),
       pan: (dx, dy) => view.pan(dx, dy),
-    }, { later: (f, ms) => setTimeout(f, ms), cancel: (id) => clearTimeout(id) });
+    }, { turn: () => input.turn, later: (f, ms) => setTimeout(f, ms), cancel: (id) => clearTimeout(id) });
     this.touch = touch;
     touch.direct = this.#settings.direct;
 

@@ -147,3 +147,35 @@ test('small wheel steps add up in whole units, away from the user is positive', 
   for (let i = 0; i < 100; i++) sum += wheel.add({ deltaX: 0, deltaY: 0.5, deltaMode: 0 })[1];
   assert.ok(Math.abs(sum + 60) <= 1, String(sum));
 });
+
+test('a mouse button from before control changed has to be pressed again', () => {
+  for (const before of [null, 7]) {
+    const { input, log } = start();
+    input.allow(before);
+    input.buttons(1);
+    input.allow(null);
+    input.allow(7);
+    log();
+    input.buttons(1);
+    input.buttons(3);
+    assert.deepEqual(log(), ['+right'], 'only the button that went down now');
+    input.buttons(0);
+    input.buttons(1);
+    input.buttons(0);
+    assert.deepEqual(log(), ['-right', '+left', '-left']);
+  }
+});
+
+test('a key that was held before control changed does not repeat into it', () => {
+  const { input, log } = start();
+  input.key('key_w', true);
+  input.key('key_w', true, true);
+  input.allow(null);
+  input.allow(8);
+  log();
+  input.key('key_w', true, true);
+  input.key('key_w', false);
+  assert.deepEqual(log(), []);
+  input.key('key_w', true);
+  assert.deepEqual(log(), ['+key_w']);
+});

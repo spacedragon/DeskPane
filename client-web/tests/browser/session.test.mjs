@@ -188,6 +188,78 @@ describe(BROWSER, { concurrency: 4 }, () => {
     assert.equal(seen.split('Left, pressed: false').length, 2, 'let go once');
   });
 
+  it('a press from before a pause does nothing after it', async (t) => {
+    const phone = BROWSER !== 'firefox' && { context: { hasTouch: true } };
+    const { host, page, context } = await connected(t, phone || {});
+    const picture = await page.locator('#picture').boundingBox();
+    const [x, y] = [Math.round(picture.x + picture.width / 2), Math.round(picture.y + picture.height / 2)];
+    const controlling = (on) => until(`control ${on}`, () => page.evaluate(
+      (wanted) => document.getElementById('stage').classList.contains('controlling') === wanted, on));
+    // Not a real click, which would let go of the button that is held.
+    const toggle = () => page.evaluate(() => document.getElementById('control').click());
+    const pause = async () => { await toggle(); await controlling(false); };
+    const resume = async () => { await toggle(); await controlling(true); };
+    let seen = '';
+    const sent = async (text) => (seen += (await host('inputs')).join('\n')).includes(text);
+    const presses = () => seen.split('pressed: true').length - 1;
+
+    await page.mouse.move(x, y);
+    for (const first of ['paused', 'controlling']) {
+      if (first === 'paused') await pause();
+      await page.mouse.down();
+      if (first === 'controlling') { await until('the press', () => sent('Left, pressed: true')); await pause(); }
+      await resume();
+      await sent('');
+      seen = '';
+      await page.mouse.move(x + 40, y, { steps: 4 });
+      await until('the pointer', () => sent('desktop_x'));
+      await page.mouse.up();
+      await page.waitForTimeout(200);
+      await sent('');
+      assert.equal(presses(), 0, seen);
+      await page.mouse.click(x, y);
+      await until('a new click', () => sent('Left, pressed: false'));
+      assert.equal(presses(), 1);
+      seen = '';
+    }
+
+    // Only Chrome lets a test hold a finger down.
+    if (BROWSER !== 'chrome') return;
+    await page.locator('#more').click();
+    await page.locator('#touch').selectOption('direct');
+    await page.locator('#more').click();
+    const cdp = await context.newCDPSession(page);
+    const touch = (type, ...points) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([px, py], id) => ({ x: px, y: py, id })) });
+    for (const move of [false, true]) {
+      await pause();
+      await touch('touchStart', [x, y]);
+      await resume();
+      await sent('');
+      seen = '';
+      if (move) for (const way of [20, 40, 60]) await touch('touchMove', [x + way, y]);
+      await touch('touchEnd');
+      await page.waitForTimeout(700);
+      await sent('');
+      assert.equal(presses(), 0, seen);
+      await touch('touchStart', [x, y]);
+      await touch('touchEnd');
+      await until('a new tap', () => sent('Left, pressed: false'));
+      assert.equal(presses(), 1);
+    }
+
+    // Both fingers of one event arrive one after the other.
+    seen = '';
+    await touch('touchStart', [x, y - 60], [x, y]);
+    for (const way of [20, 40, 60]) await touch('touchMove', [x, y - 60 + way], [x, y + way]);
+    await touch('touchEnd');
+    await until('scrolling', () => sent('Wheel'));
+    assert.deepEqual(await page.locator('#picture').boundingBox(), picture, 'the picture was not zoomed');
+    await touch('touchStart', [x, y - 60], [x, y]);
+    for (const way of [20, 40, 60]) await touch('touchMove', [x, y - 60], [x, y + way]);
+    await touch('touchEnd');
+    assert.ok((await page.locator('#picture').boundingBox()).width > picture.width * 1.5, 'one finger at rest still zooms');
+  });
+
   it('disconnecting releases a held key and frees the Host at once', async (t) => {
     const { host, page } = await connected(t);
     await page.keyboard.down('KeyW');

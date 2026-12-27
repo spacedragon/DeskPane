@@ -26,9 +26,11 @@ export class Touch {
   #held = null;
   #pair = null;
   #tap = null;
+  #turn = 0;
 
-  constructor(act, { direct = false, later = setTimeout, cancel = clearTimeout } = {}) {
-    Object.assign(this, { act, direct, later, cancel });
+  /** `turn()` changes with control. A touch from an earlier turn presses nothing. */
+  constructor(act, { direct = false, turn = () => 0, later = setTimeout, cancel = clearTimeout } = {}) {
+    Object.assign(this, { act, direct, turn, later, cancel });
   }
 
   /** `inside` tells whether the finger is on the picture. */
@@ -38,6 +40,7 @@ export class Touch {
     if (this.#points.size === 1) {
       this.#most = 1;
       this.#began = t;
+      this.#turn = this.turn();
       this.#moved = false;
       this.#dragging = false;
       this.#dragReady = false;
@@ -51,10 +54,14 @@ export class Touch {
     } else {
       this.#stopHold();
       this.#endDrag();
-      this.#pair = this.#points.size === 2 ? { ...this.#shape(), kind: null } : null;
+      this.#pair = this.#points.size === 2 ? { ...this.#shape(), kind: null, last: null, seen: null } : null;
     }
   }
   #dragReady = false;
+
+  get #current() {
+    return this.#turn === this.turn();
+  }
 
   #shape() {
     const points = [...this.#points.values()];
@@ -70,6 +77,7 @@ export class Touch {
     this.#held = null;
     if (this.#moved || this.#points.size !== 1) return;
     this.#moved = true;
+    if (!this.#current) return;
     if (this.#dragReady) this.#startDrag();
     else if (this.direct) this.act.click('right');
     else this.#startDrag();
@@ -93,7 +101,7 @@ export class Touch {
       if (Math.hypot(x - point.x0, y - point.y0) < SLOP) return;
       this.#moved = true;
       this.#stopHold();
-      if (this.#most === 1 && this.#aimed && (this.direct || this.#dragReady)) {
+      if (this.#most === 1 && this.#aimed && this.#current && (this.direct || this.#dragReady)) {
         if (this.direct) this.act.moveTo(point.x0, point.y0);
         this.#startDrag();
       }
@@ -104,15 +112,22 @@ export class Touch {
       if (this.direct) this.act.moveTo(x, y);
       else this.act.moveBy(dx, dy);
     } else if (this.#pair) {
-      this.#two();
+      this.#two(id);
     }
   }
 
-  #two() {
+  #two(id) {
     const [was, now] = [this.#pair, this.#shape()];
     if (!was.kind) {
-      const travel = Math.hypot(now.x - was.x, now.y - was.y);
-      const spread = Math.abs(now.span - was.span);
+      // Fingers that move together still report one after the other, and the
+      // first report alone looks like a pinch. So wait for the other finger, or
+      // for the same one again, which shows that the other was at rest.
+      const rested = was.last === id;
+      const shape = rested ? was.seen : was.last === null ? null : now;
+      [was.last, was.seen] = [shape === now ? null : id, now];
+      if (!shape) return;
+      const travel = Math.hypot(shape.x - was.x, shape.y - was.y);
+      const spread = Math.abs(shape.span - was.span);
       if (Math.max(travel, spread) < SLOP) return;
       was.kind = spread > travel ? 'zoom' : 'scroll';
     }
@@ -132,7 +147,7 @@ export class Touch {
     this.#stopHold();
     this.#endDrag();
     this.#tap = null;
-    if (!this.#aimed || this.#moved || t - this.#began > HOLD_MS) return;
+    if (!this.#aimed || !this.#current || this.#moved || t - this.#began > HOLD_MS) return;
     if (this.#most === 1) {
       this.act.click('left');
       this.#tap = t;

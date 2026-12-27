@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Input } from '../../web/js/input.js';
 import { Touch } from '../../web/js/touch.js';
 
 function start(direct = false) {
@@ -57,6 +58,7 @@ test('two fingers scroll or zoom, never both, and never click afterwards', () =>
   assert.ok(log().every((action) => action.startsWith('scroll')));
   touch.down(1, 100, 100, 1000);
   touch.down(2, 200, 100, 1005);
+  touch.move(2, 225, 100);
   touch.move(2, 250, 100);
   assert.deepEqual(log(), ['zoom 1.5 175 100', 'pan 25 0']);
   touch.reset();
@@ -111,6 +113,7 @@ test('direct: a finger beside the picture presses nothing', () => {
   assert.deepEqual(log(), []);
   touch.down(1, 0, 5, 6000, false);
   touch.down(2, 100, 5, 6010);
+  touch.move(2, 125, 5);
   touch.move(2, 150, 5);
   assert.deepEqual(log(), ['zoom 1.5 75 5', 'pan 25 0']);
 });
@@ -144,4 +147,102 @@ test('touchpad: the finger may be anywhere', () => {
   touch.down(1, 5, 5, 0, false);
   touch.up(1, 60);
   assert.deepEqual(log(), ['click left']);
+});
+
+test('two fingers in line scroll along it, whichever reports first', () => {
+  for (const order of [[1, 2], [2, 1]]) {
+    for (const [dx, dy] of [[0, 1], [0, -1], [1, 0]]) {
+      const { touch, log } = start();
+      const at = (id, way) => [200 + dx * way + (id - 1) * dx * 100, 300 + dy * way + (id - 1) * dy * 100];
+      touch.down(1, ...at(1, 0), 0);
+      touch.down(2, ...at(2, 0), 5);
+      for (const way of [20, 40, 60]) for (const id of order) touch.move(id, ...at(id, way));
+      const seen = log().map((action) => action.split(' '));
+      assert.ok(seen.every(([name]) => name === 'scroll'), seen.join(' | '));
+      const sum = (i) => seen.reduce((all, action) => all + Number(action[i]), 0);
+      assert.deepEqual([sum(1), sum(2)], [dx * 60, dy * 60], 'nothing of the way is lost');
+    }
+  }
+});
+
+test('a pinch zooms with both fingers or with one at rest', () => {
+  for (const moving of [[1], [2], [1, 2], [2, 1]]) {
+    const { touch, log } = start();
+    touch.down(1, 100, 100, 0);
+    touch.down(2, 100, 200, 5);
+    for (const way of [15, 30, 45]) for (const id of moving) touch.move(id, 100, id === 1 ? 100 - way : 200 + way);
+    const seen = log();
+    assert.ok(seen.length && seen.every((action) => /^(zoom|pan)/.test(action)), seen.join(' | '));
+    const factor = seen.filter((action) => action.startsWith('zoom')).reduce((all, action) => all * action.split(' ')[1], 1);
+    assert.ok(Math.abs(factor - (1 + 0.45 * moving.length)) < 0.03, `${factor}`);
+  }
+});
+
+/** Touches that reach the real rules for input. */
+function controlled(direct) {
+  const sent = [];
+  let timer = null;
+  let zoomed = 0;
+  const input = new Input((type, p) => {
+    if (p.event?.kind === 'mouse_button') sent.push(`${p.event.pressed ? '+' : '-'}${p.event.button}`);
+  });
+  const touch = new Touch({
+    moveBy() {}, moveTo() {}, scroll() {}, pan() {}, zoom() { zoomed++; },
+    press: (button) => input.button(button, true),
+    lift: (button) => input.button(button, false),
+    click: (button) => { input.button(button, true); input.button(button, false); },
+  }, { direct, turn: () => input.turn, later: (f) => (timer = f), cancel: () => { timer = null; } });
+  return { input, touch, hold: () => timer?.(), log: () => sent.splice(0), zoomed: () => zoomed };
+}
+
+test('a touch from before control changed presses nothing afterwards', () => {
+  for (const direct of [true, false]) {
+    // Down while paused, or down while controlling and paused in between. Control may name the same desktop again.
+    for (const before of [null, 7]) {
+      const change = (input) => { input.allow(null); input.allow(7); };
+      const gestures = {
+        tap: ({ input, touch }) => { touch.down(1, 50, 50, 0); change(input); touch.up(1, 60); },
+        hold: ({ input, touch, hold }) => { touch.down(1, 50, 50, 0); change(input); hold(); touch.move(1, 90, 90); touch.up(1, 900); },
+        drag: ({ input, touch }) => { touch.down(1, 50, 50, 0); change(input); touch.move(1, 90, 90); touch.up(1, 300); },
+        'right tap': ({ input, touch }) => { touch.down(1, 50, 50, 0); change(input); touch.down(2, 90, 50, 20); touch.up(1, 60); touch.up(2, 70); },
+      };
+      for (const [name, gesture] of Object.entries(gestures)) {
+        const all = controlled(direct);
+        all.input.allow(before);
+        gesture(all);
+        assert.deepEqual(all.log(), [], `${name}, direct ${direct}, before ${before}`);
+        all.touch.down(1, 50, 50, 5000);
+        all.touch.up(1, 5060);
+        assert.deepEqual(all.log(), ['+left', '-left'], `a new tap after ${name}`);
+      }
+    }
+  }
+});
+
+test('a drag that control interrupted is not taken up again', () => {
+  const { input, touch, log } = controlled(true);
+  input.allow(7);
+  touch.down(1, 50, 50, 0);
+  touch.move(1, 90, 90);
+  input.allow(null);
+  input.allow(8);
+  touch.move(1, 120, 120);
+  touch.up(1, 300);
+  assert.deepEqual(log(), ['+left']);
+});
+
+test('two fingers zoom while control is paused and across its return', () => {
+  const { input, touch, log, zoomed } = controlled(true);
+  touch.down(1, 100, 100, 0);
+  touch.down(2, 200, 100, 5);
+  touch.move(2, 230, 100);
+  touch.move(2, 260, 100);
+  const paused = zoomed();
+  assert.ok(paused > 0);
+  input.allow(7);
+  touch.move(2, 300, 100);
+  assert.ok(zoomed() > paused);
+  touch.up(1, 100);
+  touch.up(2, 110);
+  assert.deepEqual(log(), []);
 });

@@ -62,6 +62,8 @@ export class Input {
   #seq = 0;
   #keys = new Set();
   #buttons = new Set();
+  /** What the mouse itself holds, also while nothing is sent. */
+  #bits = 0;
   #command = false;
   #control = false;
   #synthetic = false;
@@ -76,6 +78,8 @@ export class Input {
     this.mac = mac;
     /** The picture that input refers to. Null while input is not allowed. */
     this.epoch = null;
+    /** Counts the changes of control. A gesture is worth only the turn it began in. */
+    this.turn = 0;
   }
 
   get active() {
@@ -87,6 +91,7 @@ export class Input {
     if (epoch === this.epoch) return;
     if (this.active) this.release(reason);
     this.epoch = epoch;
+    this.turn++;
   }
 
   /** Lets go of everything, here and on the Host. */
@@ -143,6 +148,8 @@ export class Input {
         return false;
       }
     }
+    // Held since before control came back. It has to be pressed again.
+    if (repeat && !this.#keys.has(name)) return false;
     this.#key(name, pressed, repeat);
     return this.#releaseChord(name, pressed);
   }
@@ -201,9 +208,17 @@ export class Input {
     this.#emit({ kind: 'mouse_button', button, pressed });
   }
 
-  /** Follows the bits of `PointerEvent.buttons`. */
+  /**
+   * Follows the bits of `PointerEvent.buttons`. A button that was let go on the
+   * Host meanwhile stays so until it goes down again.
+   */
   buttons(bits) {
-    for (const [name, bit] of BUTTONS) this.button(name, (bits & bit) !== 0);
+    const fresh = bits & ~this.#bits;
+    this.#bits = bits;
+    for (const [name, bit] of BUTTONS) {
+      if (fresh & bit) this.button(name, true);
+      else if (!(bits & bit)) this.button(name, false);
+    }
   }
 
   /** Units of 120 per notch, positive towards the top and the left. */
