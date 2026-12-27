@@ -100,7 +100,7 @@ impl DxgiCursorProvider {
                     &mut shape_info,
                 )
             };
-            res.map_err(|e| CaptureError::Backend(format!("GetFramePointerShape failed: {e}")))?;
+            res.map_err(|e| duplication_error("GetFramePointerShape", e))?;
             if required > 0 {
                 let raw = &scratch[..(required as usize).min(scratch.len())];
                 if let Some(payload) = decode_dxgi_pointer_shape(&shape_info, raw) {
@@ -523,6 +523,14 @@ impl Drop for BoundDesktop {
     }
 }
 
+fn duplication_error(operation: &str, error: windows::core::Error) -> CaptureError {
+    match error.code() {
+        DXGI_ERROR_ACCESS_LOST => CaptureError::AccessLost("DXGI_ERROR_ACCESS_LOST".into()),
+        E_ACCESSDENIED => CaptureError::SecureDesktopProtected(format!("{operation} E_ACCESSDENIED")),
+        _ => CaptureError::Backend(format!("{operation} failed: {error}")),
+    }
+}
+
 impl CaptureBackend for DxgiCaptureBackend {
     fn target(&self) -> &CaptureTarget {
         &self.target
@@ -554,17 +562,7 @@ impl CaptureBackend for DxgiCaptureBackend {
                 self.sample.wait_timeout = true;
                 return self.initial_snapshot();
             }
-            if code == DXGI_ERROR_ACCESS_LOST {
-                return Err(CaptureError::AccessLost("DXGI_ERROR_ACCESS_LOST".into()));
-            }
-            if code == E_ACCESSDENIED {
-                return Err(CaptureError::SecureDesktopProtected(
-                    "AcquireNextFrame E_ACCESSDENIED".into(),
-                ));
-            }
-            return Err(CaptureError::Backend(format!(
-                "AcquireNextFrame failed: {err}"
-            )));
+            return Err(duplication_error("AcquireNextFrame", err));
         }
 
         // Always release the DXGI frame before returning!
@@ -901,6 +899,16 @@ mod metadata_tests {
 #[cfg(test)]
 mod cursor_tests {
     use super::*;
+
+    #[test]
+    fn shape_and_frame_access_loss_use_the_same_recovery_path() {
+        for operation in ["GetFramePointerShape", "AcquireNextFrame"] {
+            let error = duplication_error(operation, DXGI_ERROR_ACCESS_LOST.into());
+            assert!(matches!(error, CaptureError::AccessLost(reason) if reason == "DXGI_ERROR_ACCESS_LOST"));
+            assert!(matches!(duplication_error(operation, E_ACCESSDENIED.into()),
+                CaptureError::SecureDesktopProtected(_)));
+        }
+    }
 
     #[test]
     fn visibility_affects_the_overlay_not_delivery_or_shape_retention() {

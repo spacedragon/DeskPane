@@ -1,6 +1,8 @@
 //! One desktop binding per worker. Only the D3D device, protected immediate
 //! context and leased copies cross threads, never an acquired DXGI resource.
-use super::{AcquireSample, RecoveryControl, SnapshotResult, StreamPipelineConfig};
+use super::{
+    AcquireSample, CaptureGeneration, RecoveryControl, SnapshotResult, StreamPipelineConfig,
+};
 use crate::{
     capture::{
         dxgi::{current_desktop_id, DxgiCaptureBackend},
@@ -35,9 +37,30 @@ pub(super) struct Image {
 struct Update {
     sample: AcquireSample,
     image: Option<Image>,
+    replacement: Option<CaptureGeneration>,
 }
 
 impl Update {
+    fn new(sample: AcquireSample, generation: &mut CaptureGeneration) -> Self {
+        let replacement = sample.missing_texture.then(|| {
+            generation.retire();
+            *generation = CaptureGeneration::default();
+            generation.clone()
+        });
+        Self {
+            sample,
+            image: None,
+            replacement,
+        }
+    }
+
+    fn apply(self, generation: &mut CaptureGeneration) -> (AcquireSample, Option<Image>) {
+        if let Some(next) = self.replacement {
+            *generation = next;
+        }
+        (self.sample, self.image)
+    }
+
     fn idle() -> Self {
         Self {
             sample: AcquireSample {
@@ -46,10 +69,17 @@ impl Update {
                 ..Default::default()
             },
             image: None,
+            replacement: None,
         }
     }
 
     fn replace(&mut self, older: Self) {
+        // A valid image may overtake a missing present before the next
+        // encoder poll. Carry the discontinuity along with the new image.
+        if self.replacement.is_none() {
+            self.replacement = older.replacement;
+        }
+        self.sample.missing_texture |= older.sample.missing_texture;
         self.sample.source_updates = Some(
             self.sample
                 .source_updates
@@ -126,11 +156,18 @@ impl Mailbox {
 }
 
 struct Source {
+    generation: CaptureGeneration,
     dxgi: DxgiCaptureBackend,
     control: Option<Arc<RecoveryControl>>,
     masked: bool,
     cursor: bool,
     initial_fps: u32,
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.generation.retire();
+    }
 }
 
 impl Source {
@@ -141,8 +178,14 @@ impl Source {
         let ticket = control
             .filter(|_| capture.ordinary() && !self.masked)
             .and_then(|c| c.preview.begin());
-        let fresh = capture.acquire_frame(ms)?;
+        let fresh = capture
+            .acquire_frame(ms)
+            .inspect_err(|_| self.generation.retire())?;
         let sample = capture.sample;
+        if sample.protected && !self.masked {
+            self.generation.retire();
+        }
+        let mut update = Update::new(sample, &mut self.generation);
         if let Some(c) = control {
             if !capture.ordinary() || sample.protected || sample.missing_texture {
                 c.preview.clear();
@@ -158,7 +201,7 @@ impl Source {
                 });
             }
         }
-        let image = fresh.map(|frame| Image {
+        update.image = fresh.map(|frame| Image {
             width: frame.width,
             height: frame.height,
             texture: capture.lease(),
@@ -170,7 +213,7 @@ impl Source {
                 .then(|| capture.plan1_cursor_overlay())
                 .flatten(),
         });
-        Ok(Update { sample, image })
+        Ok(update)
     }
 
     fn run(&mut self, mailbox: &Mailbox) {
@@ -214,7 +257,7 @@ impl Source {
                     if !u.sample.wait_timeout {
                         self.masked = u.sample.protected;
                     }
-                    mask_edge || u.sample.missing_texture
+                    mask_edge
                 }
                 Err(_) => true,
             };
@@ -235,6 +278,7 @@ impl Source {
 }
 
 struct Binding {
+    generation: CaptureGeneration,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     dimensions: (u32, u32),
@@ -242,9 +286,11 @@ struct Binding {
     ordinary: bool,
 }
 
-impl From<&DxgiCaptureBackend> for Binding {
-    fn from(c: &DxgiCaptureBackend) -> Self {
+impl From<&Source> for Binding {
+    fn from(source: &Source) -> Self {
+        let c = &source.dxgi;
         Self {
+            generation: source.generation.clone(),
             device: c.device().clone(),
             context: c.context().clone(),
             dimensions: c.dimensions(),
@@ -288,6 +334,7 @@ impl Capture {
         let cursor = config.cursor_mode == deskpane_protocol::StreamCursorMode::RemoteOnly;
         let open = move |display| -> Result<Source, String> {
             Ok(Source {
+                generation: CaptureGeneration::default(),
                 dxgi: DxgiCaptureBackend::new(id, display)?,
                 control: control.clone(),
                 masked,
@@ -323,7 +370,7 @@ impl Capture {
                 if !source.dxgi.parallel_safe() {
                     return;
                 }
-                if tx.send(Ok(Binding::from(&source.dxgi))).is_ok() {
+                if tx.send(Ok(Binding::from(&source))).is_ok() {
                     // A panic must not leave a reusable picture behind.
                     struct Invalidate<'a>(&'a Mailbox);
                     impl Drop for Invalidate<'_> {
@@ -350,7 +397,7 @@ impl Capture {
         tracing::warn!("parallel capture unavailable, using inline DXGI");
         let source = open(display)?;
         Ok(Self {
-            binding: Binding::from(&source.dxgi),
+            binding: Binding::from(&source),
             driver: Driver::Inline(Box::new(source)),
             sample: Default::default(),
         })
@@ -360,10 +407,7 @@ impl Capture {
         let update = match &mut self.driver {
             Driver::Worker(mailbox, worker) => {
                 let update = mailbox.take(ms)?;
-                if update.sample.missing_texture
-                    || (!update.sample.protected
-                        && worker.as_ref().is_some_and(|w| w.is_finished()))
-                {
+                if !update.sample.protected && worker.as_ref().is_some_and(|w| w.is_finished()) {
                     return Err(CaptureError::AccessLost("capture worker stopped".into()));
                 }
                 update
@@ -376,8 +420,13 @@ impl Capture {
                 update
             }
         };
-        self.sample = update.sample;
-        Ok(update.image)
+        let (sample, image) = update.apply(&mut self.binding.generation);
+        self.sample = sample;
+        Ok(image)
+    }
+
+    pub fn generation(&self) -> &CaptureGeneration {
+        &self.binding.generation
     }
 
     fn invalidation(&self) -> Option<Invalidation> {
@@ -392,8 +441,11 @@ impl Capture {
     }
 
     pub fn can_restart_media(&self) -> bool {
-        current_desktop_id() == Ok(self.binding.desktop)
-            && self.invalidation() != Some(Invalidation::Boundary)
+        can_keep_input(
+            self.invalidation(),
+            current_desktop_id(),
+            self.binding.desktop,
+        )
     }
 
     pub fn lost_duplication(&self) -> bool {
@@ -417,6 +469,10 @@ impl Capture {
     }
 }
 
+fn can_keep_input(reason: Option<Invalidation>, desktop: Result<u64, String>, bound: u64) -> bool {
+    desktop == Ok(bound) && reason != Some(Invalidation::Boundary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +485,40 @@ mod tests {
                 ..Default::default()
             },
             image: None,
+            replacement: None,
+        }
+    }
+
+    #[test]
+    fn one_missing_present_revokes_the_old_generation_in_both_drivers() {
+        for worker in [false, true] {
+            let mut source = CaptureGeneration::default();
+            let mut encoder = source.clone();
+            let old = encoder.clone();
+            let gap = Update::new(
+                AcquireSample {
+                    missing_texture: true,
+                    ..Default::default()
+                },
+                &mut source,
+            );
+            assert!(!old.current());
+            assert!(source.current());
+            let next = Update::new(AcquireSample::default(), &mut source);
+            let delivered = if worker {
+                let mailbox = Mailbox::default();
+                mailbox.publish(Ok(gap));
+                mailbox.publish(Ok(next));
+                mailbox.take(0).unwrap()
+            } else {
+                assert!(gap.apply(&mut encoder).0.missing_texture);
+                next
+            };
+            assert_eq!(delivered.apply(&mut encoder).0.missing_texture, worker);
+            assert!(encoder.current());
+            assert!(!old.current());
+            source.retire();
+            assert!(!encoder.current());
         }
     }
 
@@ -445,6 +535,13 @@ mod tests {
             mailbox.invalidate(error);
             mailbox.invalidate(None);
             assert_eq!(mailbox.invalid.get(), Some(&expected));
+            let reason = mailbox.invalid.get().copied();
+            assert_eq!(
+                can_keep_input(reason, Ok(7), 7),
+                expected == Invalidation::DuplicationLost
+            );
+            assert!(!can_keep_input(reason, Ok(8), 7));
+            assert!(!can_keep_input(reason, Err("unknown".into()), 7));
         }
     }
 

@@ -10,6 +10,8 @@ use crate::{ColorMatrix, EncodedVideoFrame, EncoderTier};
 mod budget;
 mod cadence;
 mod pacing;
+mod generation;
+pub use generation::CaptureGeneration;
 #[cfg(windows)]
 mod capture_worker;
 #[cfg(any(windows, target_os = "linux", test))]
@@ -173,6 +175,8 @@ pub enum StreamPipelineEvent {
         rate: (bool, Option<u32>),
     },
     Frame(EncodedVideoFrame),
+    /// Windows output may be revoked independently of the Host media epoch.
+    CapturedFrame(EncodedVideoFrame, CaptureGeneration),
     /// An unsendable reference was discarded before any bytes were queued.
     OversizeDelta { bytes: usize, limit: usize, capture_ts_us: u64, marked_ltr: bool },
     MediaRestart {
@@ -648,6 +652,7 @@ fn run_windows_display_pipeline<F>(
             let mut stalled_since = None;
             let mut media_only = false;
             let mut last_bgra: Option<capture_worker::Image> = None;
+            let mut output = OutputFence::default();
             let run = (|| -> Result<(), String> {
                 while !stop.load(Ordering::Acquire) {
                     let before = std::time::Instant::now();
@@ -821,13 +826,17 @@ fn run_windows_display_pipeline<F>(
                         last_bgra = None;
                         still.invalidate();
                         refresh = false;
+                        output.missing();
+                        stalled_since = None;
+                        picture = Default::default();
+                        key.missing_surface();
                     }
                     use crate::encode::Recovery;
                     let sampled = std::time::Instant::now();
                     let valid = fresh.is_some() || pacer.has_waiting() || still.can_reuse(false) || last_bgra.is_some();
                     let (requested_key, plan) = repair_input.take(
                         sampled, valid, acquire.missing_texture, &force_idr, config.recovery.as_deref(),
-                    )?;
+                    ).inspect_err(|_| media_only = true)?;
                     let present_at = fresh.as_ref().and_then(|f| f.present_at);
                     let resume = !acquire.missing_texture && (resume || pacer.release_pressure(blocked()));
                     let resolved = pacer.resolve(
@@ -842,6 +851,11 @@ fn run_windows_display_pipeline<F>(
                     acquire.waited = resolved.waited;
                     let fresh = resolved.frame;
                     let idle = fresh.is_none();
+                    if output.waiting() && !idle {
+                        // Do not force a repair from a stale converter while
+                        // the first new picture is still in the pacing slot.
+                        key.replacing(created.elapsed());
+                    }
                     if !idle {
                         cadence.sampled(sampled);
                     }
@@ -1005,10 +1019,11 @@ fn run_windows_display_pipeline<F>(
                     let convert = std::time::Instant::now();
                     let sample_bits = encoder.config().bitrate_bps / encoder.config().fps.max(1);
                     let refine = improve && !force && !ltr && !refresh && still.ready(now, sample_bits);
-                    let reuse = valid && (force || ltr || refine || (reuse_latest && refresh && !hold));
+                    let reuse = valid && (!output.waiting() || last_bgra.is_some())
+                        && (force || ltr || refine || (reuse_latest && refresh && !hold));
                     let sample = if fresh.is_none() && !reuse {
                         None
-                    } else if fresh.is_none() && converter.last_output_texture().is_some() {
+                    } else if fresh.is_none() && !output.waiting() && converter.last_output_texture().is_some() {
                         converter.last_output_texture().cloned().map(|tex| (tex, crate::capture::dxgi::qpc_us()))
                     } else if fresh.is_some() || last_bgra.is_some() {
                         let ts = fresh.as_ref().map_or_else(crate::capture::dxgi::qpc_us, |f| f.capture_ts_us);
@@ -1043,6 +1058,7 @@ fn run_windows_display_pipeline<F>(
                     if skip {
                         refresh |= !idle;
                     } else if let Some((_, ts)) = &sample {
+                        output.submitted(*ts);
                         if refine {
                             still.refining(*ts);
                         } else if !idle || restored || (refresh && reuse_latest) {
@@ -1115,6 +1131,12 @@ fn run_windows_display_pipeline<F>(
                     // Save the request before confirm() clears pending on delayed output.
                     let requested_idr = force || key.pending || explicit;
                     for encoded in frames {
+                        if !capture.generation().current() {
+                            break;
+                        }
+                        if !output.accepts(encoded.capture_ts_us) {
+                            continue;
+                        }
                         // A replacement must independently seed the decoder.
                         if !conversion.accept_output(active_chroma, encoded.is_idr)
                             || !key.accept_output(encoded.is_idr)
@@ -1154,6 +1176,17 @@ fn run_windows_display_pipeline<F>(
                                 still.output(frame.capture_ts_us);
                             }
                             local_cut |= matches!(event, StreamPipelineEvent::OversizeDelta { .. });
+                            // Started and Capture callbacks can yield to a
+                            // concurrent invalidation, as can any earlier
+                            // output in the same hardware codec batch.
+                            if !capture.generation().current() {
+                                break;
+                            }
+                            let event = match event {
+                                StreamPipelineEvent::Frame(frame) =>
+                                    StreamPipelineEvent::CapturedFrame(frame, capture.generation().clone()),
+                                other => other,
+                            };
                             if !on_event(event) {
                                 return Ok(());
                             }
@@ -1163,6 +1196,7 @@ fn run_windows_display_pipeline<F>(
                 Ok(())
             })();
             // Fence inputs before potentially slow GPU/codec teardown.
+            capture.generation().retire();
             if let Err(reason) = &run {
                 let same = media_only && capture.can_restart_media();
                 if !reported || (media_outage && !same) {
@@ -1218,6 +1252,42 @@ fn run_windows_display_pipeline<F>(
     }
 }
 
+// Delayed encoder outputs carry the QPC timestamp of their original input.
+// A newly valid generation must never adopt an older encoder's queued IDR.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+enum OutputFence {
+    #[default]
+    Initial,
+    Missing,
+    Recovered(u64),
+}
+
+#[cfg(any(windows, test))]
+impl OutputFence {
+    fn missing(&mut self) {
+        *self = Self::Missing;
+    }
+
+    fn waiting(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    fn submitted(&mut self, timestamp: u64) {
+        if self.waiting() {
+            *self = Self::Recovered(timestamp);
+        }
+    }
+
+    fn accepts(&self, timestamp: u64) -> bool {
+        match self {
+            Self::Initial => true,
+            Self::Missing => false,
+            Self::Recovered(first) => timestamp >= *first,
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct RepairInput {
@@ -1269,6 +1339,15 @@ struct KeyRecovery {
 
 #[cfg(any(windows, test))]
 impl KeyRecovery {
+    fn missing_surface(&mut self) {
+        // This is still the same duplication. Its first-picture deadline
+        // must not turn a single late gap into a stream restart.
+        *self = Self {
+            first_seen: self.first_seen,
+            ..Self::default()
+        };
+    }
+
     fn replacing(&mut self, now: std::time::Duration) {
         self.replacement = Some(now);
     }
@@ -1420,6 +1499,24 @@ fn replacement_needs_an_idr_by_its_deadline_even_with_continuous_deltas() {
     assert!(key.accept_output(true));
     assert!(key.check(Duration::from_secs(5)).is_ok());
     assert!(key.accept_output(false));
+}
+
+#[test]
+fn missing_surface_fences_delayed_outputs_until_the_new_input() {
+    let mut key = KeyRecovery::default();
+    assert!(!key.first_timeout(std::time::Duration::ZERO, true));
+    key.missing_surface();
+    assert!(!key.first_timeout(std::time::Duration::from_secs(30), false));
+    let mut output = OutputFence::default();
+    assert!(output.accepts(10));
+    output.missing();
+    assert!(!output.accepts(10));
+    output.submitted(20);
+    output.submitted(30);
+    assert!(!output.accepts(10));
+    assert!(output.accepts(20));
+    output.missing();
+    assert!(!output.accepts(30));
 }
 
 #[test]
